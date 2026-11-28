@@ -135,6 +135,9 @@ CREATE TABLE auth_deployments (
     -- prepares the deployment's resources meanwhile, so no instance gets a
     -- stream the import has yet to restore.
     importing INTEGER NOT NULL DEFAULT 0 CHECK (importing IN (0, 1)),
+    -- The content digest of the bundle it was imported from. Only an import
+    -- of that same bundle finishes loading its data.
+    import_digest TEXT CHECK (import_digest IS NULL OR length(import_digest) > 0),
     UNIQUE (deployment_id, participant_id)
 );
 

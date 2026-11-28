@@ -429,6 +429,214 @@ async fn deployment_data_waiting_for_an_instance_is_reported_until_a_retry_finis
     source.shutdown().await.unwrap();
 }
 
+/// The named entries of container content, after its 20-byte header, framed
+/// as `design/auth/installation-export.md` describes both containers.
+fn entries(content: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut rest = &content[20..];
+    let take = |rest: &mut &[u8], count: usize| {
+        let (part, after) = rest.split_at(count);
+        *rest = after;
+        part.to_vec()
+    };
+    let mut entries = Vec::new();
+    while !rest.is_empty() {
+        let length = u16::from_be_bytes(take(&mut rest, 2).try_into().unwrap());
+        let name = String::from_utf8(take(&mut rest, usize::from(length))).unwrap();
+        let mut bytes = Vec::new();
+        loop {
+            let length = u32::from_be_bytes(take(&mut rest, 4).try_into().unwrap()) as usize;
+            if length == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&take(&mut rest, length));
+        }
+        entries.push((name, bytes));
+    }
+    entries
+}
+
+/// Container content with `header` and `entries`.
+fn framed(header: &[u8], entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut content = header.to_vec();
+    for (name, bytes) in entries {
+        content.extend_from_slice(&u16::try_from(name.len()).unwrap().to_be_bytes());
+        content.extend_from_slice(name.as_bytes());
+        for chunk in bytes.chunks(64 * 1024) {
+            content.extend_from_slice(&u32::try_from(chunk.len()).unwrap().to_be_bytes());
+            content.extend_from_slice(chunk);
+        }
+        content.extend_from_slice(&0u32.to_be_bytes());
+    }
+    content
+}
+
+/// The installation export `file` with `change` made to the JSON document
+/// `document` of `deployment`'s bundle, whose manifest then lists it as it
+/// is, written to `out` under the same passphrase.
+fn changed_bundle(
+    file: &std::path::Path,
+    deployment: &str,
+    document: &str,
+    change: impl FnOnce(&mut Value),
+    out: &std::path::Path,
+) {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+    use trellis_bootstrap::envelope::{Decryptor, Encryptor, INSTALLATION};
+    let mut content = Vec::new();
+    Decryptor::open(
+        std::io::BufReader::new(std::fs::File::open(file).unwrap()),
+        INSTALLATION,
+        PASSPHRASE,
+    )
+    .unwrap()
+    .read_to_end(&mut content)
+    .unwrap();
+    let mut installation = entries(&content);
+    let (_, bundle) = installation
+        .iter_mut()
+        .find(|(name, _)| *name == format!("deployments/{deployment}.bundle"))
+        .expect("the deployment's bundle");
+    let mut parts = entries(bundle);
+    let (_, bytes) = parts.iter_mut().find(|(name, _)| name == document).unwrap();
+    let mut value: Value = serde_json::from_slice(bytes).unwrap();
+    change(&mut value);
+    *bytes = serde_json::to_vec(&value).unwrap();
+    let listed: Vec<Value> = parts
+        .iter()
+        .filter(|(name, _)| name != "manifest.json")
+        .map(|(name, bytes)| {
+            let sha256: String = sha2::Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            json!({ "name": name, "size": bytes.len(), "sha256": sha256 })
+        })
+        .collect();
+    let (_, manifest) = parts
+        .iter_mut()
+        .find(|(name, _)| name == "manifest.json")
+        .unwrap();
+    let mut value: Value = serde_json::from_slice(manifest).unwrap();
+    value["entries"] = Value::Array(listed);
+    *manifest = serde_json::to_vec(&value).unwrap();
+    *bundle = framed(&bundle[..20], &parts);
+    let mut sealed = Encryptor::new(Vec::new(), INSTALLATION, PASSPHRASE).unwrap();
+    sealed
+        .write(&framed(&content[..20], &installation))
+        .unwrap();
+    std::fs::write(out, sealed.finish().unwrap()).unwrap();
+}
+
+/// A deployment whose data waits after an import finishes only from the
+/// bundle its records came from. A retry whose bundle for it is refused,
+/// or is another export's, leaves the data unloaded and reports the
+/// deployment as skipped with the reason; the import it came from then
+/// finishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_deployment_finishes_only_from_its_own_bundle() {
+    let mut source = TrellisTestRuntime::builder().start().await.unwrap();
+    let mut target = TrellisTestRuntime::builder().start().await.unwrap();
+    let source_streams = jetstream(&source).await;
+    let platform_streams = stream_names(&source_streams).await;
+    let service = source.register_service::<Moving>("pending").await.unwrap();
+    let deployment = service.deployment_id().to_owned();
+    // The service's own KV stream, which the export carries.
+    let kv_stream = stream_names(&source_streams)
+        .await
+        .into_iter()
+        .find(|name| name.starts_with("KV_TRELLIS_RESOURCE_") && !platform_streams.contains(name))
+        .expect("the service's KV stream");
+    let admin = administrator(&mut source).await;
+    let instance = instances(&admin, &deployment).await.remove(0);
+    admin
+        .service_instances_disable(&wire(json!({
+            "instanceId": instance["instanceId"],
+            "expectedRevision": instance["revision"],
+            "idempotencyKey": key()
+        })))
+        .await
+        .unwrap();
+    drop(admin);
+    let file = source.workdir().join("installation.trellis-installation");
+    source
+        .export_installation(None, &file, PASSPHRASE)
+        .await
+        .unwrap();
+    let later = source.workdir().join("later.trellis-installation");
+    source
+        .export_installation(None, &later, PASSPHRASE)
+        .await
+        .unwrap();
+    // The same export with a bundle for the deployment that an import
+    // refuses: the deployment is in a state there is no such thing as.
+    let refused = source.workdir().join("refused.trellis-installation");
+    changed_bundle(
+        &file,
+        &deployment,
+        "deployment.json",
+        |document| document["state"] = json!("retired"),
+        &refused,
+    );
+
+    let first = target
+        .import_installation(&file, PASSPHRASE, InstallationImport::Apply, Some(&source))
+        .await
+        .unwrap();
+    assert!(
+        listed(&first["import"], "pending", "deploymentData", &deployment),
+        "{first}"
+    );
+    let admin = administrator(&mut target).await;
+    let instance = instances(&admin, &deployment).await.remove(0);
+    admin
+        .service_instances_enable(&wire(json!({
+            "instanceId": instance["instanceId"],
+            "expectedRevision": instance["revision"],
+            "idempotencyKey": key()
+        })))
+        .await
+        .unwrap();
+    drop(admin);
+    let target_streams = jetstream(&target).await;
+
+    for (retry, reason) in [
+        (&refused, "unknown state retired"),
+        (&later, "imported from another bundle"),
+    ] {
+        for mode in [InstallationImport::Check, InstallationImport::Apply] {
+            let report = target
+                .import_installation(retry, PASSPHRASE, mode, None)
+                .await
+                .unwrap();
+            let skipped = report["import"]["skipped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["kind"] == "deployment" && item["id"] == deployment.as_str())
+                .unwrap_or_else(|| panic!("the deployment is reported skipped: {report}"));
+            assert!(
+                skipped["reason"].as_str().unwrap().contains(reason),
+                "{report}"
+            );
+            assert!(
+                !stream_names(&target_streams).await.contains(&kv_stream),
+                "the refused bundle's data did not load: {report}"
+            );
+        }
+    }
+
+    let finished = target
+        .import_installation(&file, PASSPHRASE, InstallationImport::Apply, None)
+        .await
+        .unwrap();
+    assert_eq!(finished["import"]["pending"], json!([]), "{finished}");
+    assert!(stream_names(&target_streams).await.contains(&kv_stream));
+
+    target.shutdown().await.unwrap();
+    source.shutdown().await.unwrap();
+}
+
 /// The principal a client of `auth` signed in as.
 async fn principal(auth: &trellis_auth_v1::Client) -> String {
     auth.users_resolve(&wire(json!({})))

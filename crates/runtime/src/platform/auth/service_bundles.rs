@@ -2465,14 +2465,16 @@ fn apply(
     )?;
     connection.execute(
         "INSERT INTO auth_deployments(deployment_id,participant_id,participant_kind,state,\
-        expires_at,title,imported_at,importing) VALUES(?1,?2,?5,'active',?3,?4,?6,1)",
+        expires_at,title,imported_at,importing,import_digest) \
+        VALUES(?1,?2,?5,'active',?3,?4,?6,1,?7)",
         params![
             deployment_id,
             participant_id,
             deployment.expires_at,
             deployment.title,
             kind,
-            now
+            now,
+            bundle.received.digest
         ],
     )?;
     SqliteAuthorizationStore::install_deployment_in_transaction(
@@ -2755,13 +2757,18 @@ async fn import(
         return Err(refused(&store, &actor, &deployment_id, error).await);
     }
     // An import of this deployment that stopped before its data loaded goes
-    // on: its records are here, and its data loads again from the bundle.
+    // on: its records are here, and its data loads again from the bundle
+    // they came from, and from no other.
     let resuming = {
         let deployment_id = deployment_id.clone();
         store
             .transaction_blocking(move |connection| importing(connection, &deployment_id))
             .await?
     };
+    if let Err(error) = same_import(&deployment_id, resuming.as_deref(), &bundle) {
+        return Err(refused(&store, &actor, &deployment_id, error).await);
+    }
+    let resuming = resuming.is_some();
     if !resuming {
         // What the Auth database names is reported before what NATS holds,
         // so an existing deployment is named rather than one of its streams.
@@ -2813,17 +2820,35 @@ async fn import(
     output(true, resuming, &replaces, &report)
 }
 
-/// Whether `deployment_id` is a deployment whose import has not loaded its
-/// data yet.
-fn importing(connection: &Connection, deployment_id: &str) -> Result<bool, AuthError> {
+/// The content digest of the bundle `deployment_id` was imported from, when
+/// that import has not loaded its data yet.
+fn importing(connection: &Connection, deployment_id: &str) -> Result<Option<String>, AuthError> {
     Ok(connection
         .query_row(
-            "SELECT importing FROM auth_deployments WHERE deployment_id=?1",
+            "SELECT import_digest FROM auth_deployments WHERE deployment_id=?1 \
+            AND importing=1",
             [deployment_id],
             |row| row.get(0),
         )
         .optional()?
-        .unwrap_or(false))
+        .flatten())
+}
+
+/// Refuse `bundle` when `deployment_id` waits on an import, whose bundle has
+/// the content digest `pending`, from another bundle: its records came from
+/// that one, so only that one finishes it.
+fn same_import(
+    deployment_id: &str,
+    pending: Option<&str>,
+    bundle: &Bundle,
+) -> Result<(), AuthError> {
+    match pending {
+        Some(pending) if pending != bundle.received.digest => Err(AuthError::Conflict(format!(
+            "deployment {deployment_id} was imported from another bundle, whose data has not \
+            loaded yet; import that same bundle again to finish it"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Whether the stream `name` exists.
@@ -3043,17 +3068,32 @@ where
     Ok(())
 }
 
-/// Read and verify a bundle an installation import carries, as a service
-/// import does before it changes anything, with what loading it would
-/// replace. Device deployments are allowed.
+/// Read and verify the bundle an installation import carries for
+/// `deployment_id`, as a service import does before it changes anything,
+/// with what loading it would replace. Device deployments are allowed.
 pub(super) async fn prepare_import(
+    store: &Arc<SqliteAuthorizationStore>,
     nats: &async_nats::Client,
     directory: &Path,
+    deployment_id: &str,
     mut reader: impl AsyncRead + Unpin,
 ) -> Result<(Bundle, Vec<Value>), AuthError> {
     let bundle = Arc::new(parse(receive(&mut reader, directory).await?)?);
+    if bundle.deployment.deployment_id != deployment_id {
+        return Err(damaged(format!(
+            "the bundle for deployment {deployment_id} holds deployment {}",
+            bundle.deployment.deployment_id
+        )));
+    }
     let checked = Arc::clone(&bundle);
     blocking(move || validate(&checked, true)).await?;
+    let pending = {
+        let deployment_id = deployment_id.to_owned();
+        store
+            .transaction_blocking(move |connection| importing(connection, &deployment_id))
+            .await?
+    };
+    same_import(deployment_id, pending.as_deref(), &bundle)?;
     let replaces = existing(nats, &bundle).await?;
     let bundle = Arc::try_unwrap(bundle).map_err(|_| AuthError::Unavailable)?;
     Ok((bundle, replaces))
@@ -3077,24 +3117,23 @@ pub(super) fn apply_import(
     apply(connection, storage, bundle, &input, actor, now, true).map(|_| ())
 }
 
-/// Load the data of the bundle `reader` sends when its deployment's import
-/// has not loaded it yet, and return its report; `None` when there is
-/// nothing to load. With anything to replace and no `replace`, nothing
-/// changes, and the report's `replaces` names it with `complete` false.
+/// Load the data of `bundle`, which [`prepare_import`] verified, when the
+/// import of its deployment from that same bundle has not loaded it yet,
+/// and return its report; `None` when there is nothing to load. With
+/// anything to replace and no `replace`, nothing changes, and the report's
+/// `replaces` names it with `complete` false.
 pub(super) async fn finish_import(
     storage: &OAuthStorage,
     nats: &async_nats::Client,
-    directory: &Path,
-    mut reader: impl AsyncRead + Unpin,
+    bundle: &Bundle,
     replace: bool,
 ) -> Result<Option<Value>, AuthError> {
-    let bundle = parse(receive(&mut reader, directory).await?)?;
     let store = Arc::clone(&storage.authority);
     let deployment_id = bundle.deployment.deployment_id.clone();
-    if !store
+    let pending = store
         .transaction_blocking(move |connection| importing(connection, &deployment_id))
-        .await?
-    {
+        .await?;
+    if pending.as_deref() != Some(bundle.received.digest.as_str()) {
         return Ok(None);
     }
     let mut report = bundle.report.clone();
@@ -3103,14 +3142,14 @@ pub(super) async fn finish_import(
         &bundle.deployment,
         &store.settings.oauth_origin(),
     ));
-    let replaces = existing(nats, &bundle).await?;
+    let replaces = existing(nats, bundle).await?;
     report["replaces"] = Value::Array(replaces.clone());
     if !replace && !replaces.is_empty() {
         report["complete"] = Value::Bool(false);
         return Ok(Some(report));
     }
     let quiet = |_: &str, _: u64| std::future::ready(Ok::<(), AuthError>(()));
-    load(&store, nats, &bundle, replace, &mut report, &quiet).await?;
+    load(&store, nats, bundle, replace, &mut report, &quiet).await?;
     Ok(Some(report))
 }
 
@@ -3138,7 +3177,7 @@ pub(super) fn waits_for_an_instance(
     connection: &Connection,
     deployment_id: &str,
 ) -> Result<bool, AuthError> {
-    Ok(importing(connection, deployment_id)? && !can_run(connection, deployment_id)?)
+    Ok(importing(connection, deployment_id)?.is_some() && !can_run(connection, deployment_id)?)
 }
 
 /// Record a refused import in the audit and return why.

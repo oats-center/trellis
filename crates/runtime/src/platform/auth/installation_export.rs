@@ -2275,7 +2275,15 @@ pub(crate) async fn import(
     let mut not_understood = received.not_understood.clone();
     for (deployment_id, spool) in &received.bundles {
         let reader = service_bundles::spool_reader(Arc::clone(spool));
-        match service_bundles::prepare_import(nats, directory, reader).await {
+        match service_bundles::prepare_import(
+            &storage.authority,
+            nats,
+            directory,
+            deployment_id,
+            reader,
+        )
+        .await
+        {
             Ok((bundle, replaces)) => {
                 not_understood.extend(
                     bundle
@@ -2298,10 +2306,14 @@ pub(crate) async fn import(
     }
     let now = crate::clock::unix_now();
     let received = Arc::new(received);
+    // Only the bundles verified here are applied and finished: one refused
+    // stays refused, though an earlier run left its deployment waiting.
+    let bundles = Arc::new(bundles);
     let mut outcome = {
-        let (storage, received, bundles) = (storage.clone(), Arc::clone(&received), bundles);
+        let (storage, received, bundles) =
+            (storage.clone(), Arc::clone(&received), Arc::clone(&bundles));
         let waiting: Vec<String> = if check {
-            received.bundles.iter().map(|(id, _)| id.clone()).collect()
+            bundles.iter().map(|(id, _)| id.clone()).collect()
         } else {
             Vec::new()
         };
@@ -2347,9 +2359,8 @@ pub(crate) async fn import(
     // the same import again finishes one that stopped here.
     let mut deployments = Vec::new();
     if !check {
-        for (deployment_id, spool) in &received.bundles {
-            let reader = service_bundles::spool_reader(Arc::clone(spool));
-            match service_bundles::finish_import(storage, nats, directory, reader, replace).await {
+        for (deployment_id, bundle) in bundles.iter() {
+            match service_bundles::finish_import(storage, nats, bundle, replace).await {
                 Ok(Some(report)) => {
                     let replaces = report["replaces"]
                         .as_array()

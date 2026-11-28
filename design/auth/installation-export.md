@@ -202,7 +202,12 @@ ready. A deployment whose data did not finish loading is reported under
 (the deployment or every instance is disabled, or it has none) has its data
 loaded and its waiting jobs moved once the deployment and an instance are
 enabled, or one is provisioned, and the import runs again; one whose
-loading failed loads all of its data again when the import runs again. What
+loading failed loads all of its data again when the import runs again.
+Only the deployment's own bundle, as this run verified it, finishes it: a
+bundle that names another deployment than its entry, fails the service
+import's checks, or is not the one the waiting deployment was imported
+from is reported under `skipped` with the reason, and its data never
+loads, so a retry from another export leaves the deployment waiting. What
 loading would replace in NATS under the deployment's own names, such as
 the streams a failed load left, is listed in the item's `replaces`, and
 nothing of it changes without `--replace-existing`; on a terminal the

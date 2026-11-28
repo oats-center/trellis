@@ -6561,6 +6561,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing-subscriber",
+ "trellis-bootstrap",
  "trellis-idl",
  "trellis-models",
  "trellis-protocol",

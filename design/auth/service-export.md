@@ -609,7 +609,10 @@ refused.
 If step 5 fails, or stops for want of an instance, running the import
 again goes on with it: the deployment is still importing, so Auth skips
 steps 2 to 4 for its records and loads all of its data again from the
-bundle it is given. What the earlier attempt restored or queued is in the
+bundle it is given. That has to be the bundle its records came from: the
+deployment keeps that bundle's content digest while it is importing, and
+any other bundle for it, another export of the same deployment included,
+is refused. What the earlier attempt restored or queued is in the
 list of step 2, so a retry after a failure in the middle of step 5 asks
 for approval. Readiness is read again, so an instance provisioned or
 enabled since the last attempt lets the import finish. A resource does
