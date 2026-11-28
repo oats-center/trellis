@@ -36,6 +36,7 @@ url = { workspace = true }
 
 [dev-dependencies]
 trellis-bootstrap = { path = "../bootstrap" }
+rexpect = "0.7.1"
 trellis-rs = { path = "../trellis", version = "0.100.0-rc.56" }
 trellis-runtime-apis = { path = "../runtime-apis" }
 trellis-idl = { path = "../idl" }

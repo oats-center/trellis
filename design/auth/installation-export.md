@@ -201,8 +201,10 @@ from is reported under `skipped` with the reason, and its data never
 loads, so a retry from another export leaves the deployment waiting. What
 loading would replace in NATS under the deployment's own names, such as
 the streams a failed load left, is listed in the item's `replaces`, and
-nothing of it changes without `--replace-existing`; on a terminal the
-command asks instead and runs the import again with the answer. Records
+nothing of it changes without `--replace-existing`. On a terminal the
+command previews the import first, as `--check` does, asks when the
+preview lists anything to replace, and then runs the import once with the
+answer, so the report it prints is the whole import's. Records
 already there are found the same the second time and change nothing. The
 text output lists the pending items under "Not finished yet" with that
 step, and `--check` reports the same items, `replaces` included.

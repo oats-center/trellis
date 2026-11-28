@@ -672,7 +672,7 @@ impl<W: std::io::Write> std::io::Write for SealedWriter<'_, W> {
 pub(crate) async fn import(args: ImportArgs) -> miette::Result<()> {
     let passphrase = passphrase(args.passphrase_file.as_deref(), false)?;
     let config = installation_config(&args.profile)?;
-    let run = |replace: bool| {
+    let run = |check: bool, replace: bool| {
         let (config, passphrase) = (&config, &passphrase);
         let path = &args.file;
         async move {
@@ -683,38 +683,41 @@ pub(crate) async fn import(args: ImportArgs) -> miette::Result<()> {
                 trellis_bootstrap::envelope::INSTALLATION,
                 passphrase,
             )?;
-            trellis_runtime::platform::import_installation(config, &mut opened, args.check, replace)
+            trellis_runtime::platform::import_installation(config, &mut opened, check, replace)
                 .await
                 .into_diagnostic()
         }
     };
-    let mut report = run(args.replace_existing).await?;
     // Data a deployment's import would replace: an interrupted import's
-    // streams, say. On a terminal the operator is asked, and the import runs
-    // again with the answer; otherwise the report names them.
-    let in_the_way: Vec<String> = report["pending"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|item| item["replaces"].is_array())
-        .map(|item| {
-            format!(
-                "  deployment {}: {}",
-                item["id"].as_str().unwrap_or_default(),
-                item["reason"].as_str().unwrap_or_default()
-            )
-        })
-        .collect();
-    if !args.check && !in_the_way.is_empty() && crate::interactive() {
-        eprintln!(
-            "Loading these deployments' data replaces what this installation's NATS holds \
-            under their names:\n{}",
-            in_the_way.join("\n")
-        );
-        if crate::confirm("Replace it with the export's data?")? {
-            report = run(true).await?;
+    // streams, say. On a terminal a preview finds it and the operator is
+    // asked first, so the import runs once, with the answer, and its report
+    // is the whole import's; otherwise the report names it.
+    let mut replace = args.replace_existing;
+    if !args.check && !replace && crate::interactive() {
+        let preview = run(true, false).await?;
+        let in_the_way: Vec<String> = preview["pending"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["replaces"].is_array())
+            .map(|item| {
+                format!(
+                    "  deployment {}: {}",
+                    item["id"].as_str().unwrap_or_default(),
+                    item["reason"].as_str().unwrap_or_default()
+                )
+            })
+            .collect();
+        if !in_the_way.is_empty() {
+            eprintln!(
+                "Loading these deployments' data replaces what this installation's NATS \
+                holds under their names:\n{}",
+                in_the_way.join("\n")
+            );
+            replace = crate::confirm("Replace it with the export's data?")?;
         }
     }
+    let report = run(args.check, replace).await?;
     if args.format == OutputFormat::Json {
         print_json(&json!({ "import": report }));
         return Ok(());

@@ -142,8 +142,10 @@ yet", with what finishes it:
 - a service whose data would replace what this installation's NATS already
   holds under the service's own names, such as the streams a load that
   stopped partway left, is named with that list and loads nothing. On a
-  terminal the import asks whether to replace it and runs again if you
-  agree; otherwise run it again with `--replace-existing`.
+  terminal the import checks for this first and asks whether to replace
+  it, before changing anything, then imports once with your answer, so its
+  report covers everything it did; otherwise run it again with
+  `--replace-existing`.
 
 Records already imported are skipped. `--check` already lists a service with
 no instance that can run, and a service whose data would replace something,

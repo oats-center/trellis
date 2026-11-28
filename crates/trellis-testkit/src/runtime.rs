@@ -1120,6 +1120,18 @@ impl TrellisTestRuntime {
     pub fn server_version(&self) -> &str {
         &self.distribution.version
     }
+
+    /// A `trellis-server` command of the running server's release for this
+    /// runtime's installation: `args`, then `--config` and the installation's
+    /// config file. The test runs it as an operator would, at a terminal say;
+    /// for a command that needs the server stopped, such as `import`, call
+    /// [`Self::stop_server`] first and [`Self::restart`] after.
+    #[must_use]
+    pub fn server_command(&self, args: &[&std::ffi::OsStr]) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.distribution.server);
+        command.args(args).arg("--config").arg(&self.config);
+        command
+    }
     /// The `trellis` CLI of the same Trellis as the running server, for
     /// commands of that release: a published release's own CLI, downloaded
     /// once and checked against the checksum published with it, or for a

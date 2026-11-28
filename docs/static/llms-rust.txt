@@ -499,6 +499,10 @@ newer than `version`) and restarts with the build under test; `cli()` is the
 `trellis` CLI of the running server's release (that release's published,
 checksum-verified CLI, or `TRELLIS_TEST_CLI_BIN` for a server given by path),
 for driving each installation with its own release's commands;
+`server_command(&args)` is a `std::process::Command` for that release's
+`trellis-server` with `args` and the installation's `--config`, for a test
+that runs a server command itself, such as an `import` on a pseudo-terminal
+between `stop_server()` and `restart()`;
 shutdown/cancellation reaps owned children before sandbox cleanup.
 
 Live user tests use `TrellisTestRuntime::create_user` (or

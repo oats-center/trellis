@@ -6548,6 +6548,7 @@ dependencies = [
  "libc",
  "rcgen",
  "reqwest",
+ "rexpect",
  "runtime-trellis",
  "rustls",
  "semver",

@@ -10,6 +10,7 @@ use runtime_trellis::apps::runtime_trellis_native_state_caller as state_caller;
 use runtime_trellis::participants::runtime_trellis_moving_service::{
     types::Value as Payload, Participant as Moving, Provider as MovingProvider,
 };
+use runtime_trellis::participants::runtime_trellis_operation_provider::Participant as OperationProvider;
 use serde_json::{json, Value};
 use trellis_rs::auth::{discover_native_oauth, NativeCredentialScope, NativeOAuthClient};
 use trellis_rs::client::UserConnectOptions;
@@ -632,6 +633,100 @@ async fn a_waiting_deployment_finishes_only_from_its_own_bundle() {
         .unwrap();
     assert_eq!(finished["import"]["pending"], json!([]), "{finished}");
     assert!(stream_names(&target_streams).await.contains(&kv_stream));
+
+    target.shutdown().await.unwrap();
+    source.shutdown().await.unwrap();
+}
+
+/// At a terminal, an import whose data would replace a stream already here
+/// asks before it changes anything, then imports once with the answer: its
+/// report names every deployment it created, the one that loaded without
+/// asking and the one whose stream it replaced, and nothing is left to do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_at_a_terminal_asks_first_and_reports_everything_it_did() {
+    let mut source = TrellisTestRuntime::builder().start().await.unwrap();
+    let mut target = TrellisTestRuntime::builder().start().await.unwrap();
+    let source_streams = jetstream(&source).await;
+    let loads = source
+        .register_service::<OperationProvider>("loads")
+        .await
+        .unwrap()
+        .deployment_id()
+        .to_owned();
+    let known = stream_names(&source_streams).await;
+    let replaces = source
+        .register_service::<Moving>("replaces")
+        .await
+        .unwrap()
+        .deployment_id()
+        .to_owned();
+    // The replaced service's own KV stream, which the export carries.
+    let replaced_stream = stream_names(&source_streams)
+        .await
+        .into_iter()
+        .find(|name| name.starts_with("KV_TRELLIS_RESOURCE_") && !known.contains(name))
+        .expect("the service's KV stream");
+    let file = source.workdir().join("installation.trellis-installation");
+    source
+        .export_installation(None, &file, PASSPHRASE)
+        .await
+        .unwrap();
+    let target_streams = jetstream(&target).await;
+    let bucket = replaced_stream.trim_start_matches("KV_").to_owned();
+    let in_the_way = target_streams
+        .create_stream(async_nats::jetstream::stream::Config {
+            name: replaced_stream.clone(),
+            subjects: vec![format!("$KV.{bucket}.>")],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .cached_info()
+        .created;
+
+    target.stop_server().await.unwrap();
+    let passphrase = target.workdir().join("passphrase");
+    std::fs::write(&passphrase, PASSPHRASE).unwrap();
+    let command = target.server_command(&[
+        "import".as_ref(),
+        file.as_os_str(),
+        "--passphrase-file".as_ref(),
+        passphrase.as_os_str(),
+    ]);
+    let (transcript, status) = tokio::task::spawn_blocking(move || {
+        let mut session = rexpect::session::spawn_command(command, Some(120_000)).unwrap();
+        session
+            .exp_string("Replace it with the export's data?")
+            .unwrap();
+        session.send_line("y").unwrap();
+        let transcript = session.exp_eof().unwrap();
+        (
+            transcript,
+            format!("{:?}", session.process().wait().unwrap()),
+        )
+    })
+    .await
+    .unwrap();
+    target.restart().await.unwrap();
+    assert!(status.ends_with(", 0)"), "{status}: {transcript}");
+    let created = transcript
+        .split_once("Created:")
+        .and_then(|(_, rest)| rest.split_once("Found here as the same:"))
+        .map(|(created, _)| created)
+        .unwrap_or_else(|| panic!("the report lists what it created: {transcript}"));
+    for deployment in [&loads, &replaces] {
+        assert!(
+            created.contains(&format!("deployment {deployment}")),
+            "{deployment} is listed as created: {transcript}"
+        );
+    }
+    assert!(!transcript.contains("Not finished yet"), "{transcript}");
+    let mut stream = target_streams.get_stream(&replaced_stream).await.unwrap();
+    assert_ne!(
+        stream.info().await.unwrap().created,
+        in_the_way,
+        "the stream in the way was replaced"
+    );
 
     target.shutdown().await.unwrap();
     source.shutdown().await.unwrap();
