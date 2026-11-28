@@ -1584,8 +1584,6 @@ struct Received {
     manifest: Manifest,
     documents: BTreeMap<String, Vec<u8>>,
     spools: BTreeMap<String, Arc<Spool>>,
-    /// Entries a newer Trellis wrote that this build does not read.
-    unknown: Vec<String>,
     digest: String,
     size: u64,
 }
@@ -1629,15 +1627,15 @@ async fn receive(
     let format = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
     if format == 0 || format > FORMAT {
         return Err(AuthError::Invalid(format!(
-            "the bundle has container format {format}, and this Trellis reads formats 1 to \
-            {FORMAT}; import it with a Trellis release that reads format {format}"
+            "the bundle has container format {format}, and this Trellis {} reads formats 1 to \
+            {FORMAT}; a later release made it, so import it into that release or a later one",
+            env!("CARGO_PKG_VERSION")
         )));
     }
     size += 20;
     let mut documents = BTreeMap::new();
     let mut spools = BTreeMap::new();
     let mut received: Vec<ManifestEntry> = Vec::new();
-    let mut unknown = Vec::new();
     let mut manifest = None;
     loop {
         let mut length = [0; 2];
@@ -1651,8 +1649,9 @@ async fn receive(
         read_part(stream, &mut hash, &mut name, false).await?;
         let name = String::from_utf8(name).map_err(|_| damaged("an entry name is not text"))?;
         // The entries this build reads: each document once, the jobs, and a
-        // snapshot named after a resource ID. Any other entry is one a newer
-        // Trellis added; it is checked against the manifest, then left out.
+        // snapshot named after a resource ID. Any other entry is one an
+        // earlier release wrote and this one no longer reads; it is checked
+        // against the manifest, then left out.
         let snapshot = name
             .strip_prefix("resources/")
             .and_then(|rest| rest.strip_suffix(".snapshot"));
@@ -1670,9 +1669,6 @@ async fn receive(
         ]
         .contains(&name.as_str());
         let read = document || snapshot.is_some() || name == JOBS;
-        if !read {
-            unknown.push(name.clone());
-        }
         if received.len() == MAX_ENTRIES {
             return Err(damaged(format!("it has more than {MAX_ENTRIES} entries")));
         }
@@ -1714,12 +1710,12 @@ async fn receive(
         }
         let sha256 = hex(&entry_hash.finalize());
         if name == MANIFEST {
-            manifest = Some(
-                serde_json::from_slice::<Manifest>(&kept)
-                    .map_err(|error| damaged(format!("its manifest: {error}")))?,
-            );
-            // Kept with the documents so that its fields are read like theirs.
-            documents.insert(name, kept);
+            let read = serde_json::from_slice::<Manifest>(&kept)
+                .map_err(|error| damaged(format!("its manifest: {error}")))?;
+            // A later release's bundle is refused for that, before what it
+            // holds is checked against what this release writes.
+            made_here_or_earlier(&read.trellis_version, "the bundle")?;
+            manifest = Some(read);
             continue;
         }
         match spooled {
@@ -1760,7 +1756,6 @@ async fn receive(
         manifest,
         documents,
         spools,
-        unknown,
         digest: URL_SAFE_NO_PAD.encode(hash.finalize()),
         size,
     })
@@ -1776,66 +1771,6 @@ pub(super) struct Bundle {
     resources: Vec<BundledResource>,
     access: AccessDocument,
     report: Value,
-}
-
-impl Bundle {
-    /// What a newer Trellis wrote into the bundle that this build does not
-    /// read, as its report says it.
-    pub(super) fn not_understood(&self) -> impl Iterator<Item = &str> {
-        self.report["notUnderstood"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-    }
-}
-
-/// Remove from `value` each field that `known` does not have, adding the
-/// path of each one that holds something, under `at`, to `found`.
-///
-/// `known` is the shape this build reads: an object names its fields, a
-/// list of one element is the shape of every element and a longer list that
-/// of each element in turn, and anything else is a value read whole.
-pub(super) fn unread_fields(
-    value: &mut Value,
-    known: &Value,
-    at: &str,
-    found: &mut BTreeSet<String>,
-) {
-    match (value, known) {
-        (Value::Object(fields), Value::Object(shape)) => fields.retain(|name, field| {
-            let path = if at.is_empty() {
-                name.clone()
-            } else {
-                format!("{at}.{name}")
-            };
-            match shape.get(name) {
-                Some(shape) => {
-                    unread_fields(field, shape, &path, found);
-                    true
-                }
-                None => {
-                    if !field.is_null() {
-                        found.insert(path);
-                    }
-                    false
-                }
-            }
-        }),
-        (Value::Array(items), Value::Array(shape)) => {
-            for (index, item) in items.iter_mut().enumerate() {
-                let shape = if shape.len() == 1 {
-                    shape.first()
-                } else {
-                    shape.get(index)
-                };
-                if let Some(shape) = shape {
-                    unread_fields(item, shape, &format!("{at}[]"), found);
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 /// The JSON document `name`, as an older format's is converted by `convert`.
@@ -1871,35 +1806,45 @@ pub(super) fn decoded<T: serde::de::DeserializeOwned>(
 }
 
 /// The document `name` as this build reads it, after `convert` brings an
-/// older format's to this one. Each field it holds that this build does not
-/// read, which a newer Trellis added, is added to `unread`.
-fn document<T: serde::de::DeserializeOwned + Serialize>(
+/// older format's to this one. A field it does not read, which an earlier
+/// release wrote and this one dropped, is left out.
+fn document<T: serde::de::DeserializeOwned>(
     received: &Received,
     name: &str,
-    unread: &mut Vec<String>,
     convert: impl FnOnce(&mut Value),
 ) -> Result<T, AuthError> {
-    let mut value = document_value(received, name, convert)?;
-    let read: T = decoded(value.clone(), name)?;
-    let mut fields = BTreeSet::new();
-    unread_fields(&mut value, &serde_json::to_value(&read)?, "", &mut fields);
-    unread.extend(
-        fields
-            .into_iter()
-            .map(|field| format!("field {field} of {name}")),
-    );
-    Ok(read)
+    decoded(document_value(received, name, convert)?, name)
+}
+
+/// Refuse what `made_by`, the Trellis release that wrote it, wrote when that
+/// is a later release than this one: a release reads what it and every
+/// earlier release write, and nothing a later one does. `what` names it.
+pub(super) fn made_here_or_earlier(made_by: &str, what: &str) -> Result<(), AuthError> {
+    let release = |text: &str| {
+        semver::Version::parse(text).map(|mut version| {
+            version.build = semver::BuildMetadata::EMPTY;
+            version
+        })
+    };
+    let here = env!("CARGO_PKG_VERSION");
+    let made = release(made_by).map_err(|_| {
+        AuthError::Invalid(format!(
+            "{what} names {made_by:?} as the Trellis release that made it, which is not a \
+            release"
+        ))
+    })?;
+    if made > release(here).expect("this build's version is a release") {
+        return Err(AuthError::Invalid(format!(
+            "{what} was made by Trellis {made_by}, and this is Trellis {here}; import it into \
+            Trellis {made_by} or later"
+        )));
+    }
+    Ok(())
 }
 
 fn parse(received: Received) -> Result<Bundle, AuthError> {
     let format = received.format;
-    let mut unread: Vec<String> = received
-        .unknown
-        .iter()
-        .map(|name| format!("entry {name}"))
-        .collect();
-    let _: Manifest = document(&received, MANIFEST, &mut unread, |_| {})?;
-    let deployment: DeploymentDocument = document(&received, DEPLOYMENT, &mut unread, |value| {
+    let deployment: DeploymentDocument = document(&received, DEPLOYMENT, |value| {
         // Format 1 does not say whether the deployment was disabled; the
         // releases that wrote it imported every deployment enabled.
         if let (1, Some(fields)) = (format, value.as_object_mut()) {
@@ -1968,21 +1913,12 @@ fn parse(received: Received) -> Result<Bundle, AuthError> {
         }
         AccessDocument::default()
     } else {
-        document(&received, ACCESS, &mut unread, |_| {})?
+        document(&received, ACCESS, |_| {})?
     };
-    let evidence = document(&received, EVIDENCE, &mut unread, |_| {})?;
-    let instances = document(&received, INSTANCES, &mut unread, |_| {})?;
-    let settings = document(&received, SETTINGS, &mut unread, |_| {})?;
-    let resources = document(&received, RESOURCES, &mut unread, |_| {})?;
-    let version = &received.manifest.trellis_version;
-    report["notUnderstood"] = unread
-        .into_iter()
-        .map(|part| {
-            Value::String(format!(
-                "{part}: made by a newer Trellis ({version}), not read by this one"
-            ))
-        })
-        .collect();
+    let evidence = document(&received, EVIDENCE, |_| {})?;
+    let instances = document(&received, INSTANCES, |_| {})?;
+    let settings = document(&received, SETTINGS, |_| {})?;
+    let resources = document(&received, RESOURCES, |_| {})?;
     Ok(Bundle {
         evidence,
         instances,

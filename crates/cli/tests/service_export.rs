@@ -1492,38 +1492,25 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
     assert!(!new_cli.has_deployment(&moving_id).await);
     assert_eq!(streams().await, before);
 
-    // `keeper` moves in a bundle as a newer Trellis may write it: with an
-    // entry and a field this one does not read, which the import leaves
-    // out and names. Then the same crafted bundle runs again, as a retry of
-    // an interrupted import does: `keeper`'s stream and record are intact.
-    let newer = {
+    // `keeper` moves in a bundle as an earlier release may have written it:
+    // with an entry and a field this one no longer reads, which the import
+    // reads past. Then the same crafted bundle runs again, as a retry of an
+    // interrupted import does: `keeper`'s stream and record are intact.
+    let earlier = {
         let mut entries = read_bundle(&keeper_file, &passphrase);
         let mut deployment = bundle::document(&entries, "deployment.json");
-        deployment["futureField"] = json!({ "added": "later" });
+        deployment["droppedField"] = json!({ "removed": "since" });
         bundle::set_document(&mut entries, "deployment.json", &deployment);
-        let mut manifest = bundle::document(&entries, "manifest.json");
-        manifest["trellisVersion"] = json!("999.0.0");
-        bundle::set_document(&mut entries, "manifest.json", &manifest);
-        entries.insert(0, ("future/notes.json".into(), b"{}".to_vec()));
-        let file = work.join("keeper-newer.trellis-service");
+        entries.insert(0, ("dropped/notes.json".into(), b"{}".to_vec()));
+        let file = work.join("keeper-earlier.trellis-service");
         write_bundle(entries, &passphrase, &file);
         file
     };
-    let moved_keeper = import(&new_cli, &newer, &passphrase).await;
+    let moved_keeper = import(&new_cli, &earlier, &passphrase).await;
     assert!(
         moved_keeper.status.success(),
         "{}",
         String::from_utf8_lossy(&moved_keeper.stderr)
-    );
-    let moved_report: Value = serde_json::from_slice(&moved_keeper.stdout).unwrap();
-    assert_eq!(
-        moved_report["import"]["report"]["notUnderstood"],
-        json!([
-            "entry future/notes.json: made by a newer Trellis (999.0.0), not read by this one",
-            "field futureField of deployment.json: made by a newer Trellis (999.0.0), not read \
-            by this one",
-        ]),
-        "{moved_report}"
     );
     let kept_messages = jetstream
         .get_stream(&kept_stream)
@@ -1609,8 +1596,39 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
                 path(&passphrase),
             ])
             .await
-            .contains("containerformat3,andthisTrellisreadsformats1to2"),
-        "the refusal names the formats this Trellis reads"
+            .contains("containerformat3,"),
+        "the refusal names the format"
+    );
+    // A bundle a later release made, as that release records itself in the
+    // manifest.
+    let here = env!("CARGO_PKG_VERSION");
+    let later = {
+        let here = semver::Version::parse(here).unwrap();
+        semver::Version::new(here.major, here.minor + 1, 0).to_string()
+    };
+    let newer = {
+        let mut entries = moving_entries.clone();
+        let mut manifest = bundle::document(&entries, "manifest.json");
+        manifest["trellisVersion"] = json!(later);
+        bundle::set_document(&mut entries, "manifest.json", &manifest);
+        let file = work.join("newer.trellis-service");
+        write_bundle(entries, &passphrase, &file);
+        file
+    };
+    let refusal = new_cli
+        .refusal(&[
+            "svc",
+            "import",
+            path(&newer),
+            "--passphrase-file",
+            path(&passphrase),
+        ])
+        .await;
+    assert!(
+        refusal.contains(&format!(
+            "madebyTrellis{later},andthisisTrellis{here};importitintoTrellis{later}orlater"
+        )),
+        "{refusal}"
     );
     // A report that is not a JSON object, and one whose field has the
     // wrong type, which the import's answer could not carry.
@@ -1648,6 +1666,7 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
         deletes,
         undecodable,
         later_format,
+        newer,
         listed_report,
         wrong_report,
     ] {

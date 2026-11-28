@@ -2,10 +2,8 @@
 //! `trellis svc import`, each run by the CLI of the release its installation
 //! runs. A bundle Trellis 0.100.0-rc.55 exported, in the format from before
 //! bundles carried roles and grants, imports into the build under test,
-//! whose report says what the bundle did not carry. A bundle the build under
-//! test exports imports into the previous release, its role with it, and so
-//! does one with a field a newer Trellis may add, which that release reads
-//! past.
+//! whose report says what the bundle did not carry. A bundle the previous
+//! release exports imports into the build under test, its role with it.
 //!
 //! Needs `TRELLIS_TEST_SERVER_BIN` and `TRELLIS_TEST_CLI_BIN`, the build under
 //! test; the earlier releases are downloaded and checked against their
@@ -18,13 +16,9 @@ use runtime_trellis::participants::runtime_trellis_moving_service::{
     Participant as Moving, Provider as MovingProvider,
 };
 use serde_json::{json, Value};
-use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
-use trellis_rs::auth::{discover_native_oauth, NativeCredentialScope, NativeOAuthClient};
-use trellis_rs::client::UserConnectOptions;
-use trellis_rs::generated::Client;
+use trellis_rs::auth::discover_native_oauth;
 use trellis_rs::service::ServiceConnectOptions;
-use trellis_runtime_apis::apis::trellis_auth_v1;
 use trellis_testkit::{NativeSource, TestServiceIdentity, TrellisTestRuntime};
 
 /// The last release whose bundles have container format 1.
@@ -200,148 +194,6 @@ async fn moved_label(runtime: &TrellisTestRuntime, seed: &str) -> String {
         .clone()
 }
 
-/// A client of `runtime`'s administrator that may export and import
-/// services, signed in through the CLI's device flow.
-async fn administrator(runtime: &mut TrellisTestRuntime) -> Client {
-    let server = discover_native_oauth(runtime.trellis_url(), &runtime.trust_roots())
-        .await
-        .unwrap();
-    let native = NativeOAuthClient::open(
-        runtime
-            .workdir()
-            .join(format!("admin-{}", ulid::Ulid::generate())),
-        NativeCredentialScope {
-            issuer: server.issuer.clone(),
-            instance_id: server.trust.instance_id.clone(),
-            account: server.trust.account.clone(),
-            client_id: "trellis.cli".into(),
-            credential_handle: ulid::Ulid::generate(),
-        },
-        server.trust.clone(),
-    )
-    .await
-    .unwrap();
-    let device = native
-        .start_device(&json!([{
-            "type": "trellis_capabilities",
-            "required": [
-                "trellis.auth.v1:users.manage",
-                "trellis.auth.v1:config.manageSecrets"
-            ],
-            "optional": []
-        }]))
-        .await
-        .unwrap();
-    runtime
-        .approve_device_login("trellis.cli", device.user_code())
-        .await
-        .unwrap();
-    Client::connect_user(UserConnectOptions::new(
-        server.nats_servers,
-        30_000,
-        device.complete().await.unwrap(),
-    ))
-    .await
-    .unwrap()
-}
-
-fn wire<T: serde::de::DeserializeOwned>(value: Value) -> T {
-    serde_json::from_value(value).unwrap()
-}
-
-/// The content of a bundle of `deployment`, which `client`'s installation
-/// exports, as Auth sends it before the CLI seals it.
-async fn exported_content(client: &Client, deployment: &str) -> Vec<u8> {
-    let auth = trellis_auth_v1::Client::from_generated(client.clone());
-    let operation = auth
-        .deployments_export()
-        .start(&wire(json!({ "deploymentId": deployment })))
-        .await
-        .unwrap();
-    let finished = operation.wait().await.unwrap();
-    let finished = serde_json::to_value(
-        finished
-            .output
-            .unwrap_or_else(|| panic!("the export failed: {:?}", finished.error)),
-    )
-    .unwrap();
-    let download = auth
-        .deployments_exports_download(&wire(json!({ "exportId": finished["exportId"] })))
-        .await
-        .unwrap();
-    let grant = trellis_rs::client::download_transfer_grant_from_value(
-        serde_json::to_value(download.transfer.unwrap()).unwrap(),
-    )
-    .unwrap();
-    let mut content = Vec::new();
-    client
-        .download_transfer_into(&grant, &mut content)
-        .await
-        .unwrap();
-    content
-}
-
-/// `content` with `change` applied to its `deployment.json`, and its
-/// manifest listing the entries as they then are, framed as
-/// `design/auth/service-export.md` describes.
-fn with_deployment(content: &[u8], change: impl FnOnce(&mut Value)) -> Vec<u8> {
-    fn take<'a>(content: &'a [u8], at: &mut usize, count: usize) -> &'a [u8] {
-        *at += count;
-        &content[*at - count..*at]
-    }
-    assert_eq!(&content[..16], b"TRELLIS-SERVICE\n");
-    let mut at = 20;
-    let mut entries = Vec::new();
-    while at < content.len() {
-        let length = u16::from_be_bytes(take(content, &mut at, 2).try_into().unwrap());
-        let name = String::from_utf8(take(content, &mut at, length.into()).to_vec()).unwrap();
-        let mut bytes = Vec::new();
-        loop {
-            let length = u32::from_be_bytes(take(content, &mut at, 4).try_into().unwrap());
-            if length == 0 {
-                break;
-            }
-            bytes.extend_from_slice(take(content, &mut at, length as usize));
-        }
-        entries.push((name, bytes));
-    }
-    let (_, manifest) = entries.pop().unwrap();
-    let mut manifest: Value = serde_json::from_slice(&manifest).unwrap();
-    for (name, bytes) in &mut entries {
-        if name == "deployment.json" {
-            let mut deployment: Value = serde_json::from_slice(bytes).unwrap();
-            change(&mut deployment);
-            *bytes = serde_json::to_vec(&deployment).unwrap();
-            break;
-        }
-    }
-    manifest["entries"] = entries
-        .iter()
-        .map(|(name, bytes)| {
-            let sha256: String = Sha256::digest(bytes)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            json!({ "name": name, "size": bytes.len(), "sha256": sha256 })
-        })
-        .collect();
-    entries.push((
-        "manifest.json".into(),
-        serde_json::to_vec(&manifest).unwrap(),
-    ));
-    let mut framed = content[..20].to_vec();
-    for (name, bytes) in entries {
-        framed.extend_from_slice(&u16::try_from(name.len()).unwrap().to_be_bytes());
-        framed.extend_from_slice(name.as_bytes());
-        for chunk in bytes.chunks(64 * 1024) {
-            framed.extend_from_slice(&u32::try_from(chunk.len()).unwrap().to_be_bytes());
-            framed.extend_from_slice(chunk);
-        }
-        framed.extend_from_slice(&0u32.to_be_bytes());
-    }
-    framed
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bundle_from_before_roles_moved_imports_into_this_build() {
     let mut old = TrellisTestRuntime::builder()
@@ -394,19 +246,16 @@ async fn a_bundle_from_before_roles_moved_imports_into_this_build() {
             .any(|item| item.as_str().unwrap().ends_with(&hint)),
         "{report}"
     );
-    assert_eq!(report["notUnderstood"], json!([]), "{report}");
     assert_eq!(moved_label(&new, service.seed()).await, "moved label");
 
     new.shutdown().await.unwrap();
     old.shutdown().await.unwrap();
 }
 
-/// A service the previous release made moves to this build and back to
-/// a fresh installation of the previous release. The IDs this build makes
-/// carry a kind prefix the previous release may not read, so the service
-/// and its role come from that release, with the IDs it makes.
+/// A service the previous release made moves to this build with the CLI of
+/// each release, its role with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bundle_this_build_exports_imports_into_the_previous_release() {
+async fn a_bundle_the_previous_release_exports_imports_into_this_build() {
     let mut new = TrellisTestRuntime::builder()
         .native(current())
         .start()
@@ -415,67 +264,15 @@ async fn a_bundle_this_build_exports_imports_into_the_previous_release() {
     let release = new.server_version().to_owned();
     let new_cli = Cli::login(&mut new).await;
     let mut origin = TrellisTestRuntime::builder()
-        .native(NativeSource::PreviousRelease(release.clone()))
+        .native(NativeSource::PreviousRelease(release))
         .start()
         .await
         .unwrap();
     let origin_cli = Cli::login(&mut origin).await;
     let service = moving_service(&mut origin, &origin_cli).await;
-    let (arrived, passphrase) = export(&origin, &origin_cli, &service).await;
-    new_cli
-        .json(&[
-            "svc",
-            "import",
-            path(&arrived),
-            "--passphrase-file",
-            path(&passphrase),
-        ])
-        .await;
-    origin.shutdown().await.unwrap();
-    let (file, passphrase) = export(&new, &new_cli, &service).await;
-    let content = exported_content(&administrator(&mut new).await, service.deployment_id()).await;
+    let (file, passphrase) = export(&origin, &origin_cli, &service).await;
 
-    let mut old = TrellisTestRuntime::builder()
-        .native(NativeSource::PreviousRelease(release))
-        .start()
-        .await
-        .unwrap();
-    // A field a newer Trellis may add to the deployment, which the previous
-    // release reads past: its check of the bundle finds nothing wrong.
-    let newer = with_deployment(&content, |deployment| {
-        deployment["futureField"] = json!({ "added": "later" });
-    });
-    let auth = trellis_auth_v1::Client::from_generated(administrator(&mut old).await);
-    // 0.100.0-rc.56 reads only a bare invocation ID, not the operation ID
-    // with its prefix that this build's client makes.
-    let operation = auth
-        .deployments_import()
-        .start_with_invocation_id(
-            ulid::Ulid::generate().to_string(),
-            &wire(json!({ "check": true })),
-        )
-        .await
-        .unwrap();
-    operation.upload_from(&mut newer.as_slice()).await.unwrap();
-    let checked = operation.wait().await.unwrap();
-    let checked = serde_json::to_value(
-        checked
-            .output
-            .unwrap_or_else(|| panic!("the check was refused: {:?}", checked.error)),
-    )
-    .unwrap();
-    assert_eq!(checked["applied"], false, "{checked}");
-    assert_eq!(
-        checked["report"]["deploymentId"],
-        service.deployment_id(),
-        "{checked}"
-    );
-    drop(auth);
-
-    // The bundle itself moves with the previous release's CLI, and its role
-    // with it.
-    let old_cli = Cli::login(&mut old).await;
-    let imported = old_cli
+    let imported = new_cli
         .json(&[
             "svc",
             "import",
@@ -494,8 +291,8 @@ async fn a_bundle_this_build_exports_imports_into_the_previous_release() {
             .any(|item| item["kind"] == "role" && item["role"] == "Pingers"),
         "{report}"
     );
-    assert_eq!(moved_label(&old, service.seed()).await, "moved label");
+    assert_eq!(moved_label(&new, service.seed()).await, "moved label");
 
-    old.shutdown().await.unwrap();
     new.shutdown().await.unwrap();
+    origin.shutdown().await.unwrap();
 }

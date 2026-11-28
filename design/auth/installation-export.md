@@ -1,6 +1,6 @@
 ---
 title: Moving an Installation
-description: Export a whole installation's configuration as plain, versioned records with every service and device, and import it into another installation on a release older or newer than the one that wrote it.
+description: Export a whole installation's configuration as plain, versioned records with every service and device, and import it into another installation on the same release or a later one.
 ---
 
 # Design: Moving an Installation
@@ -14,11 +14,10 @@ first stable release into a later stable release, which migrates it
 forward; before the first stable release a backup restores only into the
 release candidate that took it, because each candidate may edit its schema's
 baseline in place. An installation export carries the configuration as
-plain records instead: from the release after 0.100.0-rc.56 on, an export
-of any Trellis release imports into any of them, older or newer, release
-candidates included (see [between releases](#between-releases)), without
-setting anything up again and without re-keying the user IDs services
-stored.
+plain records instead: an export imports into its own release and into
+every later one, release candidates included (see
+[between releases](#between-releases)), without setting anything up again
+and without re-keying the user IDs services stored.
 
 ## Prerequisites
 
@@ -88,44 +87,36 @@ changes the export only when a kind's list does.
 
 ## Between releases
 
-Every release after 0.100.0-rc.56 reads the exports of every release, older
-or newer, release candidates included. Exports stay readable in both
-directions by these rules, which every change to the format follows:
+An export imports into the release that made it and into every later
+release, release candidates included. It never moves to an earlier release:
+an installation goes back by importing an export that release made. These
+rules keep every earlier export readable:
 
-- **The envelope stays readable.** The passphrase envelope and the container
-  framing never change in a way an earlier release cannot read. The
-  container format number, 1 so far, marks only such a change. An import
-  reads every format up to the highest it knows and refuses a higher one,
-  naming both; a release that needed one would keep writing the old format
-  where it could.
-- **Content grows by addition.** A release adds optional fields, record
-  kinds and entries. It never removes, renames or retypes what an earlier
-  release reads, so a kind keeps its format number as it grows.
-- **Readers skip what they do not know.** An import reads past a field, a
-  record kind or an entry it does not read, and a kind's records in a format
-  newer than it knows, and lists each in the report's `notUnderstood`, as
-  made by a newer Trellis, with the version `meta.json` names. A field it
-  does not know is dropped before a record is written, so it never reaches a
-  table. A null field holds nothing and is not listed.
-- **An incompatible change is a new kind.** When a kind must change in a way
-  earlier releases cannot read, the new shape is a new kind beside the old
-  one, and the exporter keeps writing the old one where it can. An import
-  converts each older format of a kind it ever wrote to the current one;
-  every kind is at format 1, so there is nothing to convert yet.
+- **An export names its release.** `meta.json`, always the first entry,
+  records the release that made the export as `trellisVersion`. An import
+  refuses an export of a later release as soon as it reads `meta.json`,
+  before anything changes, naming both releases: "the export was made by
+  Trellis X, and this is Trellis Y; import it into Trellis X or later".
+  `--check` refuses it the same way.
+- **The envelope and framing stay readable.** The passphrase envelope and
+  the container framing never change in a way a later release cannot read.
+  The container format number, 1 so far, marks such a change; an import
+  reads every format up to its own and refuses a higher one as the work of a
+  later release.
+- **Every earlier shape is converted.** An import converts each earlier
+  format of a kind to the current one; every kind is at format 1, so there
+  is nothing to convert yet. A field, a record kind or an entry this release
+  no longer reads, which an earlier release wrote, is left out, and a field
+  is dropped before a record is written, so it never reaches a table. A
+  kind's records in a format newer than this release writes are damage,
+  since no earlier release wrote them.
 
 The service bundles inside follow the rules of
-[service-export.md](./service-export.md#between-releases), and the report
-names what each one's import did not read under its deployment.
+[service-export.md](./service-export.md#between-releases).
 
-**Trellis 0.100.0-rc.56**, the first release with installation exports, reads
-them more strictly than these rules. It refuses a container format other
-than 1, a record kind, an entry or a kind format it does not know, and it
-writes the fields of `oidcProviders` and `oauthClients` records, users'
-`profile` and `portalThemes` records straight into its tables, so it refuses
-a field of those that it lacks. It reads past a field added anywhere else.
-An export of a later release imports into rc.56 as long as it adds only such
-fields; one that adds a record kind or an entry, or a field of those four
-records, does not.
+**Trellis 0.100.0-rc.56**, the first release with installation exports, does
+not check the release an export names, so it is no place to move a later
+release's export to.
 
 ## Record kinds
 
@@ -333,7 +324,6 @@ administrator  the exported administrator's ID, this installation's, and what it
 access         recreated and skipped roles, members and grants, as a service import reports them
 deployments    each deployment's service import report, or the error that stopped its data loading
 notCarried     what an installation export leaves out
-notUnderstood  each entry, record kind, kind format and field a newer Trellis wrote that the import left out
 ```
 
 ## What is not carried

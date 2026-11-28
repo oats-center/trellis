@@ -393,24 +393,23 @@ events, Operations, remembered consent). Both need `users.manage` and `config.ma
 reconnect with their existing seed once their Trellis URL points at the new
 installation; restart each one.
 
-Which release reads an installation export or service bundle: 0.100.0-rc.55
-and earlier read only service bundles of rc.55 and earlier (format 1) and
-have no installation import; 0.100.0-rc.56 reads only files of rc.56 and
-later (it refuses a format-1 bundle), and refuses a record kind, bundle entry
-or other part it does not know, and a new field on an app, OIDC provider,
-user profile or theme record, and reads only bare IDs, so what a later release
-created (prefixed IDs) does not import into it; every later release reads the
-files of every release, older or newer. Check the
+Which release reads an installation export or service bundle: a file
+imports into the release that made it and into every later release, never
+into an earlier one. Each file records the release that made it (`meta.json`
+or the bundle manifest's `trellisVersion`), and an import refuses a later
+release's file before changing anything, `--check` included, naming both
+releases ("made by Trellis X, and this is Trellis Y; import it into Trellis X
+or later"). An import converts every earlier format, and reads past a field,
+record kind or bundle entry an earlier release wrote that it no longer
+reads, never writing it. 0.100.0-rc.55 and earlier read only format-1
+service bundles and have no installation import, and 0.100.0-rc.56 reads
+only files of rc.56; neither checks the release a file names. Check the
 destination's release before stopping the source. A backup restores only
 into its own release, and migrates forward only between stable (non-rc)
-releases. Releases after rc.56 only add to these files (optional fields,
-record kinds, bundle entries) and never change the passphrase envelope or
-framing incompatibly; an import reads past what it does not know, never
-writing it, and lists each part under `notUnderstood` ("Not understood, left
-out" in text) as made by a newer Trellis. A bundle from 0.100.0-rc.55 or
-earlier carries no roles or grants: its `leftBehind` says so and names the
-roles, and each directly granted capability with how many held it, to
-recreate, and the deployment arrives enabled.
+releases. A bundle from 0.100.0-rc.55 or earlier carries no roles or grants:
+its `leftBehind` says so and names the roles, and each directly granted
+capability with how many held it, to recreate, and the deployment arrives
+enabled.
 
 `trellis-server --dev` runs a development installation in
 `<user data>/trellis/dev` (or `--config <dir>`), creating it the first time:

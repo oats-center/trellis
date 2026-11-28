@@ -1,6 +1,6 @@
 ---
 title: "Moving an installation"
-description: "Export a whole Trellis installation, with its users, roles, apps, sign-in setup, themes, services and devices, and import it into another installation on any release."
+description: "Export a whole Trellis installation, with its users, roles, apps, sign-in setup, themes, services and devices, and import it into another installation on the same release or a later one."
 ---
 
 # Moving an installation
@@ -152,20 +152,13 @@ shows only when you run the import.
 
 ## Exports, backups and releases
 
-Trellis 0.100.0-rc.56 is the first release with exports, and what an export
-imports into depends on the release that reads it:
-
-- rc.56 refuses an export with a record kind or other part it does not
-  know, or with a new field on an app, OIDC provider, user profile or theme,
-  so an export from a later release that adds one does not import into it.
-  It reads only bare IDs: a later release's export imports into rc.56 only
-  what rc.56 or earlier made, and leaves out the roles and refuses the
-  users and deployments the later release created, whose IDs start with
-  their kind's letters.
-- Every release after rc.56 reads the exports of every release, older or
-  newer. A newer Trellis only adds to exports, and an older one reads past
-  what it added: the report lists each part under "Not understood, left
-  out".
+An export imports into the release that made it and into any later
+release, starting with 0.100.0-rc.56, the first release with exports. It
+does not import into an earlier one: the import, and its `--check`, refuse
+it before changing anything, with a message that names both releases, such
+as "the export was made by Trellis 0.101.0, and this is Trellis 0.100.0;
+import it into Trellis 0.101.0 or later". rc.56 itself doesn't check the
+release an export names, so don't move a later release's export to it.
 
 Check the destination's release before you stop the source.
 

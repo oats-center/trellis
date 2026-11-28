@@ -83,7 +83,7 @@ const PROFILE_FIELDS: &str = "display_name,given_name,family_name,display_name_s
 const THEME_FIELDS: &str = "client_id,theme_json,logo_format,logo,stylesheet";
 
 /// The fields this build reads in a record of `kind`, as
-/// [`service_bundles::unread_fields`] takes a shape. Every field an export
+/// [`drop_unread_fields`] takes a shape. Every field an export
 /// writes is here, so that an import of it reads all of it.
 fn shape(kind: &str) -> Value {
     let fields = |list: &str| {
@@ -914,18 +914,50 @@ fn current_records(
     }
 }
 
-/// What a read installation export holds: records by kind, each
-/// deployment's bundle content in a file of its own, and what a newer
-/// Trellis wrote that this build does not read.
+/// Remove from `value` each field that `known`, a [`shape`], does not have:
+/// one an earlier release wrote and this one dropped, which must not reach
+/// a table.
+///
+/// An object names its fields, a list of one element is the shape of every
+/// element and a longer list that of each element in turn, and anything
+/// else is a value read whole.
+fn drop_unread_fields(value: &mut Value, known: &Value) {
+    match (value, known) {
+        (Value::Object(fields), Value::Object(shape)) => fields.retain(|name, field| {
+            shape.get(name).is_some_and(|shape| {
+                drop_unread_fields(field, shape);
+                true
+            })
+        }),
+        (Value::Array(items), Value::Array(shape)) => {
+            for (index, item) in items.iter_mut().enumerate() {
+                let shape = if shape.len() == 1 {
+                    shape.first()
+                } else {
+                    shape.get(index)
+                };
+                if let Some(shape) = shape {
+                    drop_unread_fields(item, shape);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What a read installation export holds: records by kind, and each
+/// deployment's bundle content in a file of its own.
 pub(super) struct Received {
     pub(super) meta: Value,
     pub(super) records: BTreeMap<String, Vec<Value>>,
     pub(super) bundles: Vec<(String, Arc<service_bundles::Spool>)>,
-    pub(super) not_understood: Vec<String>,
 }
 
 /// Read the content `input` holds, refusing a record entry larger than
-/// `limit` bytes, and spool each bundle into `directory`.
+/// `limit` bytes, and spool each bundle into `directory`. An export a later
+/// release made is refused as soon as its `meta.json`, the first entry,
+/// says so. An entry, a record kind or a field this release does not read,
+/// which an earlier release wrote and this one dropped, is left out.
 fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Received, AuthError> {
     let mut header = [0; 20];
     input.read_exact(&mut header).map_err(io)?;
@@ -935,22 +967,20 @@ fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Recei
     let format = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
     if format == 0 || format > FORMAT {
         return Err(AuthError::Invalid(format!(
-            "the export has container format {format}, and this Trellis reads formats 1 to \
-            {FORMAT}; import it with a Trellis release that reads format {format}"
+            "the export has container format {format}, and this Trellis {} reads formats 1 to \
+            {FORMAT}; a later release made it, so import it into that release or a later one",
+            env!("CARGO_PKG_VERSION")
         )));
     }
     let mut received = Received {
         meta: Value::Null,
         records: BTreeMap::new(),
         bundles: Vec::new(),
-        not_understood: Vec::new(),
     };
-    // What a newer Trellis wrote: entries, records of kinds or formats this
-    // build does not know with how many there are, and fields.
-    let mut entries = Vec::new();
-    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
-    let mut fields = BTreeSet::new();
     while let Some(name) = read_name(input)? {
+        if received.meta.is_null() && name != "meta.json" {
+            return Err(damaged(format!("its first entry is {name}, not meta.json")));
+        }
         let kind = name
             .strip_prefix("records/")
             .and_then(|rest| rest.strip_suffix(".json"));
@@ -959,7 +989,6 @@ fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Recei
             .and_then(|rest| rest.strip_suffix(".bundle"));
         if name != "meta.json" && kind.is_none() && bundle.is_none() {
             read_entry(input, &mut std::io::sink(), usize::MAX)?;
-            entries.push(format!("entry {name}"));
             continue;
         }
         if let Some(deployment) = bundle {
@@ -990,13 +1019,14 @@ fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Recei
             return Err(damaged(format!("{name} is not a JSON object")));
         };
         let Some(kind) = kind else {
-            let mut found = BTreeSet::new();
-            service_bundles::unread_fields(&mut document, &shape("meta"), "", &mut found);
-            fields.extend(
-                found
-                    .into_iter()
-                    .map(|field| format!("field {field} of meta.json")),
-            );
+            if !received.meta.is_null() {
+                return Err(damaged("it has a second meta.json"));
+            }
+            let made_by = document["trellisVersion"]
+                .as_str()
+                .ok_or_else(|| damaged("meta.json names no Trellis version"))?;
+            service_bundles::made_here_or_earlier(made_by, "the export")?;
+            drop_unread_fields(&mut document, &shape("meta"));
             received.meta = document;
             continue;
         };
@@ -1006,38 +1036,23 @@ fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Recei
         let format = document["format"]
             .as_u64()
             .ok_or_else(|| damaged(format!("{name} has no format")))?;
-        let current = KINDS
+        let Some(current) = KINDS
             .iter()
             .find(|(known, _)| *known == kind)
-            .map(|(_, current)| u64::from(*current));
-        let mut records = match current {
-            None => {
-                *kinds.entry(format!("{kind} records")).or_default() += records.len();
-                continue;
-            }
-            Some(current) if format > current => {
-                *kinds
-                    .entry(format!("{kind} records in format {format}"))
-                    .or_default() += records.len();
-                continue;
-            }
-            Some(current) => current_records(kind, format, current, records)?,
+            .map(|(_, current)| u64::from(*current))
+        else {
+            continue;
         };
+        let mut records = current_records(kind, format, current, records)?;
         let known = shape(kind);
-        let mut found = BTreeSet::new();
         for record in &mut records {
             if let Some(field) = misshapen(record, &known, "") {
                 return Err(damaged(format!(
                     "{name}: field {field} of a {kind} record is not what this Trellis reads"
                 )));
             }
-            service_bundles::unread_fields(record, &known, "", &mut found);
+            drop_unread_fields(record, &known);
         }
-        fields.extend(
-            found
-                .into_iter()
-                .map(|field| format!("field {field} of {kind} records")),
-        );
         // A kind's records may come in several entries.
         received
             .records
@@ -1048,20 +1063,6 @@ fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Recei
     if received.meta.is_null() {
         return Err(damaged("it has no meta.json"));
     }
-    let version = received.meta["trellisVersion"]
-        .as_str()
-        .unwrap_or("version not given")
-        .to_owned();
-    received.not_understood = entries
-        .into_iter()
-        .chain(
-            kinds
-                .into_iter()
-                .map(|(kind, count)| format!("{count} {kind}")),
-        )
-        .chain(fields)
-        .map(|part| format!("{part}: made by a newer Trellis ({version}), not read by this one"))
-        .collect();
     Ok(received)
 }
 
@@ -2272,7 +2273,6 @@ pub(crate) async fn import(
     // What loading each deployment's data would replace without approval,
     // which a preview reports.
     let mut in_the_way = Vec::new();
-    let mut not_understood = received.not_understood.clone();
     for (deployment_id, spool) in &received.bundles {
         let reader = service_bundles::spool_reader(Arc::clone(spool));
         match service_bundles::prepare_import(
@@ -2285,11 +2285,6 @@ pub(crate) async fn import(
         .await
         {
             Ok((bundle, replaces)) => {
-                not_understood.extend(
-                    bundle
-                        .not_understood()
-                        .map(|item| format!("deployment {deployment_id}: {item}")),
-                );
                 if !replace && !replaces.is_empty() {
                     in_the_way.push((deployment_id.clone(), replaces));
                 }
@@ -2528,7 +2523,6 @@ pub(crate) async fn import(
         "access": outcome.access,
         "deployments": deployments,
         "notCarried": NOT_CARRIED,
-        "notUnderstood": not_understood,
     }))
 }
 
@@ -2544,7 +2538,12 @@ mod tests {
     ) -> Result<Vec<u8>, AuthError> {
         let mut out = MAGIC.to_vec();
         out.extend_from_slice(&FORMAT.to_be_bytes());
-        write_entry(&mut out, "meta.json", &mut b"{}".as_slice())?;
+        let meta = json!({ "trellisVersion": env!("CARGO_PKG_VERSION") });
+        write_entry(
+            &mut out,
+            "meta.json",
+            &mut serde_json::to_vec(&meta)?.as_slice(),
+        )?;
         write_records(&mut out, records, limit)?;
         Ok(out)
     }

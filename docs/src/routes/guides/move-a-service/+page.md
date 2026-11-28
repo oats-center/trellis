@@ -128,9 +128,7 @@ It ends with a report:
   the same ID under another username, which gets nothing; or a role this
   installation already has under the same ID with another name or other
   capabilities, which it leaves as it is;
-- what stayed behind, such as events a consumer had not processed yet;
-- under "Not understood, left out", any part a newer Trellis added to the
-  bundle that this one does not read.
+- what stayed behind, such as events a consumer had not processed yet.
 
 A role or grant the import skips changes nothing, and the rest still applies.
 To recreate a skipped member later, create their account and give them the
@@ -165,20 +163,16 @@ trellis --profile new svc import orders.trellis-service
 
 ## Between releases
 
-What a bundle imports into depends on the release that reads it:
+A bundle imports into the release that exported it and into any later
+release. It does not import into an earlier one: the import refuses it
+before changing anything, with a message that names both releases, such as
+"the bundle was made by Trellis 0.101.0, and this is Trellis 0.100.0;
+import it into Trellis 0.101.0 or later". Upgrade the destination first, or
+move the service between installations on the same release.
 
-- Trellis 0.100.0-rc.55 and earlier read only the bundles of rc.55 and
-  earlier. They refuse a bundle from any later release before reading it,
-  so a service cannot move back to them from a newer installation.
-- Trellis 0.100.0-rc.56 reads only the bundles of rc.56 and later releases:
-  it refuses a bundle of rc.55 or earlier, and a bundle with a part it does
-  not know, so a bundle from a later release that adds one does not import
-  into rc.56 either. It reads only bare IDs, so a service a later release
-  created, whose IDs start with their kind's letters, does not import into
-  rc.56; one that rc.56 or earlier created and that moved on does.
-- Every release after rc.56 reads the bundles of every release, older or
-  newer. A newer Trellis only adds to bundles, and an older one reads past
-  what it added and lists it in the report under "Not understood, left out".
+Trellis 0.100.0-rc.56 reads only the bundles of rc.56, and rc.55 and
+earlier only their own format. Neither checks the release a bundle names,
+so don't move a later release's bundle to them.
 
 Check the destination's release before you stop the service at the source.
 

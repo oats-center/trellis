@@ -10,12 +10,12 @@ and this project adheres to
 
 ### Changed
 
-- Any release's installation export or service bundle imports into any other
-  release, older or newer. Importers read every earlier format, and leave out
-  and report under `notUnderstood` what a newer Trellis wrote that they don't
-  know. A service bundle from rc.55 or earlier imports without its roles and
-  grants and names them, including directly granted capabilities. A backup
-  still restores only into its own release.
+- An installation export or service bundle imports into its own release or
+  any later one. A later release's file is refused before anything changes,
+  with a message naming both releases. Imports read every earlier format. A
+  service bundle from rc.55 or earlier imports without its roles and grants
+  and names them, including directly granted capabilities. A backup still
+  restores only into its own release (#195).
 - Generated IDs carry a type prefix of one or two letters before the ULID:
   `U` user, `S`/`SI` service deployment and instance, `D`/`DI` device
   deployment and instance, `R` role, `SE` session, `J` job, `O` operation,

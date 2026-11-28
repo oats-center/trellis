@@ -294,12 +294,12 @@ fn export_content(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     content
 }
 
-/// An export a newer Trellis wrote imports here: what this Trellis reads
-/// arrives, and the entries, record kinds and fields the newer one added,
-/// and records of a kind in a newer format, are left out and named. This
-/// Trellis's own export has nothing it leaves out.
+/// An export a later release made is refused before the import changes
+/// anything, naming both releases, and so is its preview. One an earlier
+/// release made imports, reading past an entry, a record kind and fields
+/// that release wrote and this one no longer reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_export_a_newer_trellis_wrote_imports_without_what_it_added() {
+async fn an_export_imports_only_into_its_own_release_or_a_later_one() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let directory = tempfile::tempdir().unwrap();
     let ports = reserve(2);
@@ -312,71 +312,75 @@ async fn an_export_a_newer_trellis_wrote_imports_without_what_it_added() {
     })
     .await;
     let content = exported(&source).await;
-    let own = crate::platform::import_installation(
-        &target,
-        &mut std::io::Cursor::new(&content),
-        true,
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(own["notUnderstood"], serde_json::json!([]), "{own}");
+    // The entries of `content` as release `version` writes it.
+    let made_by = |version: &str| {
+        let mut entries = export_entries(&content);
+        let (_, meta) = entries
+            .iter_mut()
+            .find(|(name, _)| name == "meta.json")
+            .unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(meta).unwrap();
+        document["trellisVersion"] = serde_json::json!(version);
+        *meta = serde_json::to_vec(&document).unwrap();
+        entries
+    };
 
-    let mut entries = export_entries(&content);
+    let here = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let later = semver::Version::new(here.major, here.minor + 1, 0).to_string();
+    let newer = export_content(&made_by(&later));
+    for check in [true, false] {
+        let refused = crate::platform::import_installation(
+            &target,
+            &mut std::io::Cursor::new(&newer),
+            check,
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            refused.contains(&format!(
+                "made by Trellis {later}, and this is Trellis {here}; import it into Trellis \
+                {later} or later"
+            )),
+            "{refused}"
+        );
+    }
+    assert!(!has_user(&target, &person).await);
+
+    let mut entries = made_by("0.100.0-rc.55");
     for (name, bytes) in &mut entries {
-        let mut document: serde_json::Value = match name.as_str() {
-            "meta.json" | "records/users.json" => serde_json::from_slice(bytes).unwrap(),
-            _ => continue,
-        };
-        if name == "meta.json" {
-            document["trellisVersion"] = serde_json::json!("999.0.0");
+        if name != "records/users.json" {
+            continue;
         }
-        for user in document["records"].as_array_mut().into_iter().flatten() {
-            user["futureField"] = serde_json::json!(1);
+        let mut document: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        for user in document["records"].as_array_mut().unwrap() {
+            user["droppedField"] = serde_json::json!(1);
             if user["profile"].is_object() {
-                user["profile"]["future_column"] = serde_json::json!("later");
+                user["profile"]["dropped_column"] = serde_json::json!("earlier");
             }
         }
         *bytes = serde_json::to_vec(&document).unwrap();
     }
-    let record = |kind: &str, format: u32, records: serde_json::Value| {
-        (
-            format!("records/{kind}.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "kind": kind, "format": format, "records": records
-            }))
-            .unwrap(),
-        )
-    };
-    entries.push(record("futureThings", 1, serde_json::json!([{}, {}])));
-    entries.push(record(
-        "grants",
-        2,
-        serde_json::json!([{ "userId": person, "capability": "later" }]),
+    entries.push((
+        "records/droppedThings.json".into(),
+        serde_json::to_vec(&serde_json::json!({
+            "kind": "droppedThings", "format": 1, "records": [{}, {}]
+        }))
+        .unwrap(),
     ));
-    entries.push(("notes/readme.txt".into(), b"later".to_vec()));
+    entries.push(("notes/readme.txt".into(), b"earlier".to_vec()));
+    let older = export_content(&entries);
     let report = crate::platform::import_installation(
         &target,
-        &mut std::io::Cursor::new(export_content(&entries)),
+        &mut std::io::Cursor::new(older),
         false,
         false,
     )
     .await
     .unwrap();
+    assert_eq!(report["source"]["trellisVersion"], "0.100.0-rc.55");
     assert!(has_user(&target, &person).await);
-    let newer =
-        |part: &str| format!("{part}: made by a newer Trellis (999.0.0), not read by this one");
-    assert_eq!(
-        report["notUnderstood"],
-        serde_json::json!([
-            newer("entry notes/readme.txt"),
-            newer("2 futureThings records"),
-            newer("1 grants records in format 2"),
-            newer("field futureField of users records"),
-            newer("field profile.future_column of users records"),
-        ]),
-        "{report}"
-    );
 }
 
 /// JetStream of the installation `config`'s broker, as Trellis's own user.
@@ -578,7 +582,6 @@ fn exported_records(source: &OAuthStorage, now: i64) -> Received {
             .map(|(kind, records)| (kind.to_owned(), records))
             .collect(),
         bundles: Vec::new(),
-        not_understood: Vec::new(),
     }
 }
 
