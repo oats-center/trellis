@@ -3023,14 +3023,27 @@ pub(super) async fn prepare_import(
     }
     let checked = Arc::clone(&bundle);
     blocking(move || validate(&checked, true)).await?;
-    let pending = {
+    let (present, pending) = {
         let deployment_id = deployment_id.to_owned();
         store
-            .transaction_blocking(move |connection| importing(connection, &deployment_id))
+            .transaction_blocking(move |connection| {
+                let present: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM auth_deployments WHERE deployment_id=?1)",
+                    [&deployment_id],
+                    |row| row.get(0),
+                )?;
+                Ok((present, importing(connection, &deployment_id)?))
+            })
             .await?
     };
     same_import(deployment_id, pending.as_deref(), &bundle)?;
-    let replaces = existing(nats, &bundle).await?;
+    // A deployment already restored here has nothing left to load, so
+    // finishing the import leaves its streams alone.
+    let replaces = if present && pending.is_none() {
+        Vec::new()
+    } else {
+        existing(nats, &bundle).await?
+    };
     let bundle = Arc::try_unwrap(bundle).map_err(|_| AuthError::Unavailable)?;
     Ok((bundle, replaces))
 }

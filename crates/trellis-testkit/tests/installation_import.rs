@@ -386,6 +386,21 @@ async fn deployment_data_waiting_for_an_instance_is_reported_until_a_retry_finis
     let (replaced, _) = left(target_streams.clone(), kv_stream.clone()).await;
     assert_ne!(replaced, in_the_way, "the stream was replaced");
 
+    // Restored now: the same export again would replace nothing of it.
+    let repeat = target
+        .import_installation(&file, PASSPHRASE, InstallationImport::Check, None)
+        .await
+        .unwrap();
+    assert!(!names_it(&repeat["import"]), "{repeat}");
+    assert!(
+        repeat["import"]["pending"]
+            .as_array()
+            .is_none_or(|items| items
+                .iter()
+                .all(|item| item["replaces"].as_array().is_none_or(Vec::is_empty))),
+        "{repeat}"
+    );
+
     let server = discover_native_oauth(target.trellis_url(), &target.trust_roots())
         .await
         .unwrap();
