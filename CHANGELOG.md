@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.100.0-rc.57] - 2026-11-28
+
 ### Changed
 
 - An installation export or service bundle imports into its own release or
@@ -30,6 +32,12 @@ and this project adheres to
 
 ### Fixed
 
+- An interrupted installation import finishes a waiting deployment only from
+  the bundle it was imported from. An interactive `trellis-server import`
+  previews, asks only when something would be replaced, then imports once and
+  reports every deployment. Importing an export again asks to replace nothing
+  for a deployment already restored.
+- TypeScript operation providers accept the same invocation IDs as Rust ones.
 - A job redelivered to the host that is still running it is left to that
   attempt, in both the TypeScript and Rust runtimes, so a stalled host never
   runs a handler twice.

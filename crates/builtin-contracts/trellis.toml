@@ -1,6 +1,6 @@
 [package]
 name = "trellis"
-version = "0.100.0-rc.56"
+version = "0.100.0-rc.57"
 
 [sources]
 types = "src/builtin_source/types.trellis"
