@@ -20,6 +20,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter("warn")
         .with_writer(std::io::stderr)
         .init();
+    // Sends each start it reads straight to a deployment's Operation
+    // subject, signed as any client request is, without the client's own
+    // check of the invocation ID, and reports whether the provider accepted
+    // or refused it. Each line is `{"deploymentId", "invocationId", "value"}`.
+    if std::env::args().any(|argument| argument == "--probe") {
+        use runtime_trellis::apis::runtime_trellis_runtime_v1::operations::Work;
+        use trellis_rs::client::{
+            ApiSurfaceKind, CatalogActionIdentity, PermissionAction, TrellisClient,
+        };
+        let client = TrellisClient::connect_user(
+            trellis_runtime_acceptance::user_options::<Request>(10_000).await?,
+        )
+        .await?;
+        emit(json!({"ready":"probe"}));
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        while let Some(line) = lines.next_line().await? {
+            let command: serde_json::Value = serde_json::from_str(&line)?;
+            let deployment = command["deploymentId"].as_str().ok_or("deploymentId")?;
+            let invocation = command["invocationId"].as_str().ok_or("invocationId")?;
+            let subject = trellis_rs::protocol::derive_bound_operation_subject(
+                Work::API_ID,
+                deployment,
+                "Work",
+            )?;
+            let started = client
+                .request_json_value(
+                    Work::API_ID,
+                    CatalogActionIdentity {
+                        kind: ApiSurfaceKind::Operation,
+                        name: "Work".into(),
+                        direction: PermissionAction::Invoke,
+                    },
+                    &subject,
+                    &json!({"invocationId": invocation, "input": {"value": command["value"]}}),
+                )
+                .await;
+            // A provider refuses with an error reply; anything else, such
+            // as no reply in time, is neither.
+            let outcome = match started {
+                Ok(reply) if reply["kind"] == "accepted" => "accepted".to_owned(),
+                Ok(reply) => format!("answered {reply}"),
+                Err(trellis_rs::client::TrellisClientError::RpcError(_)) => "refused".to_owned(),
+                Err(error) => format!("failed: {error}"),
+            };
+            emit(json!({"probe": invocation, "deploymentId": deployment, "outcome": outcome}));
+        }
+        return Ok(());
+    }
     if std::env::args().any(|argument| argument == "--caller") {
         let client = Client::from_generated(
             GeneratedClient::connect_user(

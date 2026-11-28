@@ -27,6 +27,7 @@ import {
 } from "../../operations.ts";
 import { base64urlEncode, utf8 } from "../../auth/utils.ts";
 import { transferConstants } from "../../auth/protocol_wasm.ts";
+import { parseId } from "../../values.ts";
 
 import { encodeSchema, type JsonValue, parseSchema } from "../../codec.ts";
 import {
@@ -2397,8 +2398,13 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
         Array.isArray(jsonData) ||
         typeof (jsonData as Record<string, unknown>).invocationId !==
           "string" ||
-        !/^(?:[A-Z]{1,2})?[0-9A-HJKMNP-TV-Z]{26}$/u.test(
-          (jsonData as Record<string, string>).invocationId,
+        // An operation ID, bare as earlier releases made them or with the
+        // operation prefix, as the Rust router and the clients accept.
+        isErr(
+          parseId(
+            (jsonData as Record<string, string>).invocationId,
+            "operation",
+          ),
         ) ||
         !("input" in jsonData)
       ) {
@@ -2408,7 +2414,7 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
               {
                 path: "",
                 message:
-                  "Operation start requires a ULID invocationId and input",
+                  "Operation start requires an operation invocationId and input",
               },
             ],
           }),

@@ -21,7 +21,9 @@ committed stores of a current, accepted provider binding; caller capabilities do
 not grant raw access to the workflow repository or staging store.
 
 Acceptance persists one deployment-scoped record before reply. The caller
-creates a stable invocation ULID. A digest binds Operation identity, canonical
+creates a stable invocation ID: an operation ID (`O` and a ULID), or a bare
+ULID as earlier releases made them. The clients and every provider, Rust or
+TypeScript, accept exactly these and refuse any other ID. A digest binds Operation identity, canonical
 typed input, and initiating principal/participant. Repeating the same ID/digest
 within that deployment returns the existing operation; different content conflicts.
 Deduplication does not span deployments. An uncertain start must not be
