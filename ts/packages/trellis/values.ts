@@ -101,10 +101,10 @@ export function newId(kind: IdKind): Ulid {
 }
 
 /**
- * Parse an ID that came from outside as an ID of one of `kinds`: a bare ULID,
- * as IDs made before prefixes are, or one with the prefix of one of them. The
- * text is kept as it is; what parses is only uppercase letters and digits, so
- * it is one NATS subject token.
+ * Parse an ID that came from outside as an ID of one of `kinds`: the prefix of
+ * one of them, then a canonical ULID. A bare ULID is an ID of no kind and is
+ * refused. The text is kept as it is; what parses is only uppercase letters
+ * and digits, so it is one NATS subject token.
  *
  * @param value The ID's text.
  * @param kinds The kinds it may be.
@@ -117,7 +117,7 @@ export function parseId(
   const parsed = parseUlid(value);
   if (isErr(parsed)) return parsed;
   const prefix = value.slice(0, value.length - 26);
-  if (prefix === "" || kinds.some((kind) => ID_PREFIXES[kind] === prefix)) {
+  if (kinds.some((kind) => ID_PREFIXES[kind] === prefix)) {
     return parsed;
   }
   return err(

@@ -1,6 +1,6 @@
 //! Real SQLite aggregate replacement, CAS, identity, and replay behavior.
 
-use super::{fixture, id, mutation, policy, AuthError, PolicyMutation, NOW};
+use super::{fixture, mutation, policy, AuthError, PolicyMutation, NOW};
 use crate::platform::auth::{
     rpc_policy_aggregates::put_mapping,
     rpc_users::{delete_mapping, read_mapping},
@@ -10,7 +10,7 @@ use trellis_runtime_apis::__types::trellis::*;
 #[test]
 fn multi_role_mapping_atomic_replace_delete_and_typed_replay() {
     let f = fixture();
-    let provider_id = id();
+    let provider_id = trellis_protocol::model::IdKind::OidcProvider.generate();
     let provider = crate::platform::auth::lifecycle::OidcProviderRegistration {
         provider_id: provider_id.clone(),
         issuer: "https://identity.example".into(),
@@ -32,7 +32,10 @@ fn multi_role_mapping_atomic_replace_delete_and_typed_replay() {
             )
         })
         .unwrap();
-    let roles = [id(), id()];
+    let roles = [
+        trellis_protocol::model::IdKind::Role.generate(),
+        trellis_protocol::model::IdKind::Role.generate(),
+    ];
     for (role_id, capability) in roles.iter().zip([&f.read, &f.write]) {
         policy(
             &f.store,
@@ -73,7 +76,13 @@ fn multi_role_mapping_atomic_replace_delete_and_typed_replay() {
         Err(AuthError::Conflict(_))
     ));
     let invalid = AuthOIDCRoleMappingPutRequest {
-        role_ids: vec![roles[0].parse().unwrap(), id().parse().unwrap()],
+        role_ids: vec![
+            roles[0].parse().unwrap(),
+            trellis_protocol::model::IdKind::Role
+                .generate()
+                .parse()
+                .unwrap(),
+        ],
         expected_revision: 2.into(),
         idempotency_key: trellis_protocol::model::Ulid::generate().into(),
         ..update.clone()

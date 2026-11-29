@@ -1492,21 +1492,10 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
     assert!(!new_cli.has_deployment(&moving_id).await);
     assert_eq!(streams().await, before);
 
-    // `keeper` moves in a bundle as an earlier release may have written it:
-    // with an entry and a field this one no longer reads, which the import
-    // reads past. Then the same crafted bundle runs again, as a retry of an
-    // interrupted import does: `keeper`'s stream and record are intact.
-    let earlier = {
-        let mut entries = read_bundle(&keeper_file, &passphrase);
-        let mut deployment = bundle::document(&entries, "deployment.json");
-        deployment["droppedField"] = json!({ "removed": "since" });
-        bundle::set_document(&mut entries, "deployment.json", &deployment);
-        entries.insert(0, ("dropped/notes.json".into(), b"{}".to_vec()));
-        let file = work.join("keeper-earlier.trellis-service");
-        write_bundle(entries, &passphrase, &file);
-        file
-    };
-    let moved_keeper = import(&new_cli, &earlier, &passphrase).await;
+    // `keeper` moves in the bundle its export wrote. Then the crafted bundle
+    // that claims its stream runs again, as a retry of an interrupted import
+    // does: `keeper`'s stream and record are intact.
+    let moved_keeper = import(&new_cli, &keeper_file, &passphrase).await;
     assert!(
         moved_keeper.status.success(),
         "{}",
@@ -1630,6 +1619,70 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
         )),
         "{refusal}"
     );
+    // A bundle an earlier release candidate made: release candidates import
+    // only their own.
+    let earlier = "0.100.0-rc.55";
+    let candidate = {
+        let mut entries = moving_entries.clone();
+        let mut manifest = bundle::document(&entries, "manifest.json");
+        manifest["trellisVersion"] = json!(earlier);
+        bundle::set_document(&mut entries, "manifest.json", &manifest);
+        let file = work.join("candidate.trellis-service");
+        write_bundle(entries, &passphrase, &file);
+        file
+    };
+    let refusal = new_cli
+        .refusal(&[
+            "svc",
+            "import",
+            path(&candidate),
+            "--passphrase-file",
+            path(&passphrase),
+        ])
+        .await;
+    assert!(
+        refusal.contains(&format!(
+            "madebyTrellis{earlier},areleasecandidatebeforethisTrellis{here};\
+            releasecandidatesdon'timporteachother'sexports"
+        )),
+        "{refusal}"
+    );
+    // An entry and a document field this release does not write.
+    let unknown_entry = {
+        let mut entries = moving_entries.clone();
+        entries.insert(0, ("dropped/notes.json".into(), b"{}".to_vec()));
+        let file = work.join("unknown-entry.trellis-service");
+        write_bundle(entries, &passphrase, &file);
+        file
+    };
+    let unknown_field = {
+        let mut entries = moving_entries.clone();
+        let mut deployment = bundle::document(&entries, "deployment.json");
+        deployment["droppedField"] = json!({ "removed": "since" });
+        bundle::set_document(&mut entries, "deployment.json", &deployment);
+        let file = work.join("unknown-field.trellis-service");
+        write_bundle(entries, &passphrase, &file);
+        file
+    };
+    for (file, names) in [
+        (
+            &unknown_entry,
+            "anentry\"dropped/notes.json\"noTrelliswrites",
+        ),
+        (&unknown_field, "unknownfield`droppedField`"),
+    ] {
+        let refusal = new_cli
+            .refusal(&[
+                "svc",
+                "import",
+                path(file),
+                "--passphrase-file",
+                path(&passphrase),
+                "--check",
+            ])
+            .await;
+        assert!(refusal.contains(names), "{refusal}");
+    }
     // A report that is not a JSON object, and one whose field has the
     // wrong type, which the import's answer could not carry.
     let report_as = |name: &str, report: Value| {
@@ -1667,6 +1720,9 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
         undecodable,
         later_format,
         newer,
+        candidate,
+        unknown_entry,
+        unknown_field,
         listed_report,
         wrong_report,
     ] {

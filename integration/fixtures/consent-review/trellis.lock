@@ -4,13 +4,13 @@ root = "localhost/consent-review-fixture"
 [[packages]]
 id = "localhost/consent-review-fixture"
 version = "0.100.0"
-digest = "j0Q71XMsLuCQ2iTt0Mz75_hZG1OtV8YlhSyY4mYWTTU"
-distribution-digest = "sha256:e73329621d601fac035f96853e696f23195b42cfa7c37d5dcd6116b68751e53b"
+digest = "U0swCYnVkJJPOWzeBLOHzVQovAFsLqky4SO7--3ctQI"
+distribution-digest = "sha256:97a21122c5272e6ab19b5ec4f4786622d3e160a72998baf6a627a892e5524c8b"
 
 [[packages.dependencies]]
 id = "trellis"
 version = "0.100.0-rc.57"
-digest = "yJsynVNiCFcm5Etr3BWZqnK08i_XS56GN08dSWo6TO8"
+digest = "16Vi_nV9BKgUnUt97vZTVj0UUCEKsS8a4lRe1tVdJiI"
 
 [packages.source]
 kind = "path"
@@ -19,8 +19,8 @@ path = "."
 [[packages]]
 id = "trellis"
 version = "0.100.0-rc.57"
-digest = "yJsynVNiCFcm5Etr3BWZqnK08i_XS56GN08dSWo6TO8"
-distribution-digest = "sha256:5b213748ef03af9ab6e63bc4e32b9a9e6047718a07493a1ecfbaffaef930e8a8"
+digest = "16Vi_nV9BKgUnUt97vZTVj0UUCEKsS8a4lRe1tVdJiI"
+distribution-digest = "sha256:28c641b6f03406c8582c08d8fe3c0c624e2881def9aac48c1c4df4da030a9380"
 dependencies = []
 
 [packages.source]

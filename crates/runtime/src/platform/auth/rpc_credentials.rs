@@ -3,6 +3,7 @@
 use super::sqlite::timestamp;
 use super::Administration;
 use crate::platform::auth::blocking;
+use crate::platform::auth::rpc::{requested_id, DEPLOYMENT_KINDS, PRINCIPAL_KINDS};
 use std::sync::Arc;
 
 use crate::platform::auth::sqlite::Connection;
@@ -365,7 +366,11 @@ pub(crate) fn register_credential_rpc<P: ParticipantDescriptor>(
                     .query_map(
                         params![
                             cursor,
-                            input.principal_id.as_ref().map(ToString::to_string),
+                            input
+                                .principal_id
+                                .as_ref()
+                                .map(|id| requested_id(id, PRINCIPAL_KINDS))
+                                .transpose()?,
                             input
                                 .authorization_session_id
                                 .as_ref()
@@ -413,11 +418,26 @@ pub(crate) fn register_credential_rpc<P: ParticipantDescriptor>(
                     .query_map(
                         params![
                             cursor,
-                            input.principal_id.as_ref().map(ToString::to_string),
+                            input
+                                .principal_id
+                                .as_ref()
+                                .map(|id| requested_id(id, PRINCIPAL_KINDS))
+                                .transpose()?,
                             input.client_id.as_ref().map(|id| id.as_ref()),
-                            input.login_session_id.as_ref().map(ToString::to_string),
+                            input
+                                .login_session_id
+                                .as_ref()
+                                .map(|id| requested_id(
+                                    id,
+                                    &[trellis_protocol::model::IdKind::Session]
+                                ))
+                                .transpose()?,
                             input.oauth_grant_id.as_ref().map(ToString::to_string),
-                            input.deployment_id.as_ref().map(ToString::to_string),
+                            input
+                                .deployment_id
+                                .as_ref()
+                                .map(|id| requested_id(id, DEPLOYMENT_KINDS))
+                                .transpose()?,
                             state.as_ref().and_then(|state| state.as_str()),
                             limit + 1
                         ],
@@ -447,8 +467,10 @@ pub(crate) fn register_credential_rpc<P: ParticipantDescriptor>(
                         &identity.actor,
                         Administration::ManagePrincipals,
                     )?;
-                    let scope =
-                        EnforcementScope::Session(input.authorization_session_id.to_string());
+                    let scope = EnforcementScope::Session(requested_id(
+                        &input.authorization_session_id,
+                        &[trellis_protocol::model::IdKind::Session],
+                    )?);
                     let root = Mutation {
                         request_digest: digest(&scope)?,
                         ..identity.clone()
@@ -967,7 +989,10 @@ pub(super) fn revoke_login(
     now: i64,
 ) -> Result<AuthMutationResult, AuthError> {
     store.mutate(identity, "rpc.login.revoke", input, now, |connection| {
-        let login = input.login_session_id.to_string();
+        let login = requested_id(
+            &input.login_session_id,
+            &[trellis_protocol::model::IdKind::Session],
+        )?;
         let (owner, revision): (String, u64) = connection
             .query_row(
                 "SELECT principal_id,revision FROM auth_login_sessions WHERE login_session_id=?1",

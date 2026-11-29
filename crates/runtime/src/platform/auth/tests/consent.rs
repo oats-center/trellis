@@ -5,7 +5,7 @@ fn shortened_deadline_retires_outstanding_context_unless_another_path_preserves_
     for alternative in [false, true] {
         let f = fixture();
         if alternative {
-            let role_id = id();
+            let role_id = trellis_protocol::model::IdKind::Role.generate();
             policy(
                 &f.store,
                 &f.admin,

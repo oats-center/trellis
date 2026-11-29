@@ -1,6 +1,7 @@
 //! Enrollment secrets, self-enrolled service instances, and the retirement of
 //! instances that stay offline (design/auth/instance-enrollment.md).
 
+use crate::platform::auth::rpc::{requested_id, DEPLOYMENT_KINDS};
 use std::sync::Arc;
 use trellis_protocol::model::IdKind;
 
@@ -230,7 +231,7 @@ fn issue_secret(
         input,
         now,
         |connection| {
-            let deployment = input.deployment_id.to_string();
+            let deployment = requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?;
             require_issuer(connection, &identity.actor, &deployment)?;
             let expires = input.expires_at.as_ref().map(unix).transpose()?;
             if expires.is_some_and(|expires| expires <= now) {
@@ -300,7 +301,7 @@ fn update_secret(
         input,
         now,
         |connection| {
-            let secret = input.secret_id.to_string();
+            let secret = requested_id(&input.secret_id, &[IdKind::EnrollmentSecret])?;
             let (deployment, revoked): (String, Option<i64>) = connection
                 .query_row(
                     "SELECT deployment_id,revoked_at FROM auth_enrollment_secrets \
@@ -366,7 +367,7 @@ fn revoke_secret(
         input,
         now,
         |connection| {
-            let secret = input.secret_id.to_string();
+            let secret = requested_id(&input.secret_id, &[IdKind::EnrollmentSecret])?;
             let (deployment, revoked): (String, Option<i64>) = connection
                 .query_row(
                     "SELECT deployment_id,revoked_at FROM auth_enrollment_secrets \
@@ -631,7 +632,11 @@ fn list_secrets(
             WHERE deployment_id=?1 AND secret_id>?2 ORDER BY secret_id LIMIT ?3",
         )?
         .query_map(
-            params![input.deployment_id.to_string(), cursor, limit + 1],
+            params![
+                requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?,
+                cursor,
+                limit + 1
+            ],
             |row| row.get::<_, String>(0),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -732,7 +737,11 @@ fn set_policy(
                 &identity.actor,
                 Administration::ManagePrincipals,
             )?;
-            let deployment = input.deployment_id.as_ref().map(ToString::to_string);
+            let deployment = input
+                .deployment_id
+                .as_ref()
+                .map(|id| requested_id(id, DEPLOYMENT_KINDS))
+                .transpose()?;
             match (&deployment, &input.installation) {
                 (None, Some(policy)) => {
                     connection.execute(

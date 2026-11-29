@@ -5,16 +5,17 @@ import { isErr, isOk } from "@oatscenter/result";
 
 import { newId, parseId } from "./values.ts";
 
-test("an ID parses bare or with its kind's prefix, kept as given", () => {
+test("an ID parses only with its kind's prefix, kept as given", () => {
   const bare = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
-  for (const text of [bare, `S${bare}`, `D${bare}`]) {
+  for (const text of [`S${bare}`, `D${bare}`]) {
     const parsed = parseId(text, "serviceDeployment", "deviceDeployment");
     assert.ok(isOk(parsed), text);
     assert.equal(parsed.take() as string, text);
   }
-  // Another kind's prefix, lowercase, or anything that would change a NATS
-  // subject is refused.
+  // A bare ULID, another kind's prefix, lowercase, or anything that would
+  // change a NATS subject is refused.
   for (const text of [
+    bare,
     `U${bare}`,
     `SI${bare}`,
     `s${bare}`,

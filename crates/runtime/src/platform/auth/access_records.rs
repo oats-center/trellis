@@ -23,6 +23,7 @@ use super::{AuthError, Mutation, SqliteAuthorizationStore};
 /// A user named by access records.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub(super) struct UserRef {
     /// The user's Trellis user ID in the exporting installation.
     pub(super) user_id: String,
@@ -33,6 +34,7 @@ pub(super) struct UserRef {
 /// provider with the provider's subject for them.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub(super) struct SignIn {
     /// `local`, or the OIDC provider's ID.
     pub(super) provider: String,
@@ -45,6 +47,7 @@ pub(super) struct SignIn {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub(super) struct RoleRecord {
     pub(super) role_id: String,
     pub(super) title: String,
@@ -58,6 +61,7 @@ pub(super) struct RoleRecord {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub(super) struct Member {
     pub(super) user_id: String,
     pub(super) expires_at: Option<i64>,
@@ -65,6 +69,7 @@ pub(super) struct Member {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub(super) struct GrantRecord {
     pub(super) user_id: String,
     pub(super) capability: String,
@@ -75,6 +80,7 @@ pub(super) struct GrantRecord {
 /// administrator set as the app's implied consent.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub(super) struct AppConsentRecord {
     pub(super) client_id: String,
     pub(super) capabilities: Vec<String>,
@@ -82,6 +88,7 @@ pub(super) struct AppConsentRecord {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub(super) struct AccessDocument {
     pub(super) users: Vec<UserRef>,
     pub(super) roles: Vec<RoleRecord>,

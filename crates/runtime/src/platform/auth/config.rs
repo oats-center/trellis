@@ -984,6 +984,7 @@ fn current(connection: &Connection, key: &str) -> Result<Option<Stored>, AuthErr
 /// bundle carries them. Only the current revision moves: deleting older
 /// revisions is how a replaced secret stops existing.
 #[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct BundledSettings {
     pub(super) values: Map<String, Value>,
     pub(super) secrets: Map<String, Value>,

@@ -1,6 +1,6 @@
 ---
 title: Moving an Installation
-description: Export a whole installation's configuration as plain, versioned records with every service and device, and import it into another installation on the same release or a later one.
+description: Export a whole installation's configuration as plain, versioned records with every service and device, and import it into another installation on the same release, or from the first stable release on a later one.
 ---
 
 # Design: Moving an Installation
@@ -14,8 +14,8 @@ first stable release into a later stable release, which migrates it
 forward; before the first stable release a backup restores only into the
 release candidate that took it, because each candidate may edit its schema's
 baseline in place. An installation export carries the configuration as
-plain records instead: an export imports into its own release and into
-every later one, release candidates included (see
+plain records instead: an export imports into its own release and, from the
+first stable release on, into every later one (see
 [between releases](#between-releases)), without setting anything up again
 and without re-keying the user IDs services stored.
 
@@ -87,29 +87,30 @@ changes the export only when a kind's list does.
 
 ## Between releases
 
-An export imports into the release that made it and into every later
-release, release candidates included. It never moves to an earlier release:
-an installation goes back by importing an export that release made. These
-rules keep every earlier export readable:
+An export imports into the release that made it. From the first stable
+release, 0.100.0, on, it also imports into every later release, release
+candidates of a later version included. A release candidate imports only its
+own exports: each candidate may change what it writes without converting
+what an earlier candidate wrote. An export never moves to an earlier
+release: an installation goes back by importing an export that release made.
 
 - **An export names its release.** `meta.json`, always the first entry,
   records the release that made the export as `trellisVersion`. An import
-  refuses an export of a later release as soon as it reads `meta.json`,
-  before anything changes, naming both releases: "the export was made by
-  Trellis X, and this is Trellis Y; import it into Trellis X or later".
-  `--check` refuses it the same way.
-- **The envelope and framing stay readable.** The passphrase envelope and
-  the container framing never change in a way a later release cannot read.
-  The container format number, 1 so far, marks such a change; an import
-  reads every format up to its own and refuses a higher one as the work of a
-  later release.
-- **Every earlier shape is converted.** An import converts each earlier
-  format of a kind to the current one; every kind is at format 1, so there
-  is nothing to convert yet. A field, a record kind or an entry this release
-  no longer reads, which an earlier release wrote, is left out, and a field
-  is dropped before a record is written, so it never reaches a table. A
-  kind's records in a format newer than this release writes are damage,
-  since no earlier release wrote them.
+  checks it as soon as it reads `meta.json`, before anything changes, and
+  `--check` the same way. It refuses an export of a later release, naming
+  both releases: "the export was made by Trellis X, and this is Trellis Y;
+  import it into Trellis X or later". It refuses an export of an earlier
+  release candidate the same way: "the export was made by Trellis X, a
+  release candidate before this Trellis Y; release candidates don't import
+  each other's exports, so import it into Trellis X".
+- **An import reads exactly what its release writes.** A record kind, an
+  entry or a field the release does not write is damage, and so is a kind's
+  records in another format; the import refuses the export and names it.
+- **The format numbers are for stable releases.** The container format, 1
+  so far, and each record kind's format mark a change a later release makes.
+  From the first stable release on, a release that changes them reads and
+  converts every earlier stable release's, so that release's exports keep
+  importing.
 
 The service bundles inside follow the rules of
 [service-export.md](./service-export.md#between-releases).

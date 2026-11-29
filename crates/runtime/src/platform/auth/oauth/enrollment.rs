@@ -1,6 +1,7 @@
 //! Device enrollment and companion association share Auth's authoritative store.
 use super::super::Administration;
 use crate::platform::auth::blocking;
+use crate::platform::auth::rpc::{requested_id, DEPLOYMENT_KINDS, INSTANCE_KINDS};
 use std::sync::Arc;
 use trellis_protocol::model::IdKind;
 
@@ -29,11 +30,14 @@ pub(crate) fn register_rpc<P: trellis_rs::generated::ParticipantDescriptor>(
                 store.transaction(|connection| {
                     confirm(
                         connection,
-                        &input.review_id.to_string(),
+                        &requested_id(&input.review_id, &[IdKind::Review])?,
                         &input.confirmation_code,
                     )?;
                     Ok(AuthDeviceReviewResponse {
-                        review: read_review(connection, &input.review_id.to_string())?,
+                        review: read_review(
+                            connection,
+                            &requested_id(&input.review_id, &[IdKind::Review])?,
+                        )?,
                         extra: Default::default(),
                     })
                 })
@@ -286,7 +290,7 @@ fn decide(
                 &identity.actor,
                 Administration::ManagePrincipals,
             )?;
-            let id = input.review_id.to_string();
+            let id = requested_id(&input.review_id, &[IdKind::Review])?;
             confirm(connection, &id, &input.confirmation_code)?;
             let review = read_review(connection, &id)?;
             if review.state != AuthDeviceReviewState::Pending {
@@ -386,7 +390,7 @@ fn attach(
         input,
         now,
         |connection| {
-            let review_id = input.review_id.to_string();
+            let review_id = requested_id(&input.review_id, &[IdKind::Review])?;
             confirm(connection, &review_id, &input.confirmation_code)?;
             let review = read_review(connection, &review_id)?;
             if review.state != AuthDeviceReviewState::Approved {
@@ -646,7 +650,7 @@ fn revoke(
         input,
         now,
         |connection| {
-            let instance = input.instance_id.to_string();
+            let instance = requested_id(&input.instance_id, INSTANCE_KINDS)?;
             let (grant, owner, revision, revoked): (String, String, u64, Option<i64>) = connection
                 .query_row(
                     "SELECT c.oauth_grant_id,g.principal_id,c.revision,g.revoked_at \
@@ -991,7 +995,7 @@ pub(crate) fn provision(
                     &identity.actor,
                     Administration::ManagePrincipals,
                 )?;
-                let deployment = input.deployment_id.to_string();
+                let deployment = requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?;
                 let kind: String = connection.query_row(
                     "SELECT participant_kind FROM auth_deployments WHERE deployment_id=?1",
                     [&deployment],

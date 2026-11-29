@@ -159,7 +159,7 @@ fn linked_profile_keeps_manual_choices_and_unlink_removes_only_upstream_data() {
         .unwrap()
         .user;
     let actor = user.principal_id.to_string();
-    let provider = id();
+    let provider = trellis_protocol::model::IdKind::OidcProvider.generate();
     let registration = crate::platform::auth::lifecycle::OidcProviderRegistration {
         provider_id: provider.clone(),
         issuer: "https://identity.example".into(),
@@ -346,7 +346,7 @@ fn the_picture_comes_from_the_creating_provider_or_the_owners_choice_else_gravat
         .unwrap()
         .principal_id;
     let register = |title: &str, issuer: &str| {
-        let provider = id();
+        let provider = trellis_protocol::model::IdKind::OidcProvider.generate();
         let registration = crate::platform::auth::lifecycle::OidcProviderRegistration {
             provider_id: provider.clone(),
             issuer: issuer.into(),

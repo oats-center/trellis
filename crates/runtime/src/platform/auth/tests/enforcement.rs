@@ -163,7 +163,7 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
         != 0
     {}
     let unused_role = PolicyMutation::RolePut {
-        role_id: id(),
+        role_id: trellis_protocol::model::IdKind::Role.generate(),
         expected_revision: 0,
         title: "Unused role".into(),
         description: "No assignments".into(),

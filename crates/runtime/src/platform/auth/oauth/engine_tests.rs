@@ -2282,7 +2282,7 @@ async fn oauth_authorization_redirect_login_consent_and_redemption_bind_the_same
         ("approved", &approved),
     ];
     let unrelated = PolicyMutation::RolePut {
-        role_id: id(),
+        role_id: trellis_protocol::model::IdKind::Role.generate(),
         expected_revision: 0,
         title: "Unassigned role".into(),
         description: "This role is not part of the displayed authorization".into(),

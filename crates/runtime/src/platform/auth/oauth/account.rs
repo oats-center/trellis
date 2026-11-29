@@ -13,6 +13,7 @@ use super::{
     OAuthEngine, OAuthStorage,
 };
 use crate::platform::auth::blocking;
+use crate::platform::auth::rpc::requested_id;
 use crate::platform::auth::sqlite::Connection;
 use axum::{
     extract::{Path, Query, State},
@@ -183,7 +184,7 @@ pub(crate) fn create_reset(
         now,
         |connection| {
             reset_requester(connection, &identity.actor, requester_session, now)?;
-            let target = input.user_id.to_string();
+            let target = requested_id(&input.user_id, &[trellis_protocol::model::IdKind::User])?;
             let protected: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 \
                 FROM auth_bootstrap_administrator \
@@ -276,7 +277,10 @@ pub(crate) fn create_link(
             if !user {
                 return Err(AuthError::Denied);
             }
-            let provider = input.provider_id.to_string();
+            let provider = requested_id(
+                &input.provider_id,
+                &[trellis_protocol::model::IdKind::OidcProvider],
+            )?;
             let revision: u64 = connection
                 .query_row(
                     "SELECT revision FROM auth_oidc_providers \
@@ -1458,7 +1462,7 @@ mod tests {
         let f = fixture();
         let authority = f.store;
         let storage = OAuthStorage::new(authority.clone(), &[19; 32]).unwrap();
-        let provider = id();
+        let provider = trellis_protocol::model::IdKind::OidcProvider.generate();
         let registration = OidcProviderRegistration {
             provider_id: provider.clone(),
             issuer: "https://identity.example".into(),

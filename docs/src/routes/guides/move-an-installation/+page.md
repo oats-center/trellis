@@ -1,6 +1,6 @@
 ---
 title: "Moving an installation"
-description: "Export a whole Trellis installation, with its users, roles, apps, sign-in setup, themes, services and devices, and import it into another installation on the same release or a later one."
+description: "Export a whole Trellis installation, with its users, roles, apps, sign-in setup, themes, services and devices, and import it into another installation on the same release, or from 0.100.0 on a later one."
 ---
 
 # Moving an installation
@@ -154,18 +154,25 @@ shows only when you run the import.
 
 ## Exports, backups and releases
 
-An export imports into the release that made it and into any later
-release, starting with 0.100.0-rc.56, the first release with exports. It
-does not import into an earlier one: the import, and its `--check`, refuse
-it before changing anything, with a message that names both releases, such
-as "the export was made by Trellis 0.101.0, and this is Trellis 0.100.0;
-import it into Trellis 0.101.0 or later". rc.56 itself doesn't check the
-release an export names, so don't move a later release's export to it.
+An export imports into the release that made it. From the first stable
+release, 0.100.0, on, it also imports into any later release. A release
+candidate's export imports only into that same release candidate: a later
+release refuses it, with a message such as "the export was made by Trellis
+0.100.0-rc.57, a release candidate before this Trellis 0.100.0-rc.58;
+release candidates don't import each other's exports". To move an
+installation, run the same release at both ends.
+
+An export never imports into an earlier release. The import, and its
+`--check`, refuse it before changing anything, with a message that names
+both releases, such as "the export was made by Trellis 0.101.0, and this is
+Trellis 0.100.0; import it into Trellis 0.101.0 or later". 0.100.0-rc.56
+and earlier don't check the release an export names, so don't move a later
+release's export to them.
 
 Check the destination's release before you stop the source.
 
 A backup is for the same release. `trellis-server restore` puts back a backup
 of its own release, and once Trellis has stable releases, one an earlier
-stable release took, which it migrates forward. Before then it refuses a
-backup from another release candidate: restore it with the release that took
-it, then move the installation with an export and import.
+stable release took, which it migrates forward. A release candidate restores
+only its own backups, as it imports only its own exports: restore a backup
+with the release that took it.

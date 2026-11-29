@@ -352,11 +352,10 @@ whole content, the **content digest**, is recorded in both installations'
 audit entries and printed in the report.
 
 Import reads the entries above, each once, with a snapshot named after a
-resource ID, and at most 1024 entries in all. An entry with another name is
-one an earlier release wrote and this one no longer reads: it is checked
-against the manifest like the rest, then left out. Import holds a JSON
-document of up
-to 16 MiB in memory and spools the snapshots and jobs to disk; a content
+resource ID, and at most 1024 entries in all. An entry with another name, or
+a document field the release does not write, is damage: the import refuses
+the bundle and names it, once the manifest has named the release that made
+the bundle. Import holds a JSON document of up to 16 MiB in memory and spools the snapshots and jobs to disk; a content
 chunk is at most 1 MiB and a line of `jobs.jsonl` at most 8 MiB.
 
 **Encryption.** The CLI encrypts the content with the operator's passphrase
@@ -396,43 +395,39 @@ confirm: it would prove nothing the passphrase does not.
 
 ### Between releases
 
-A bundle imports into the release that exported it and into every later
-release, release candidates included. Release candidates edit database
-baselines in place, so a bundle, not a backup, is how a service crosses
-them. A bundle never moves to an earlier release: a service goes back by
-importing a bundle that release exported. These rules keep every earlier
-bundle readable:
+A bundle imports into the release that exported it. From the first stable
+release, 0.100.0, on, it also imports into every later release, release
+candidates of a later version included. A release candidate imports only its
+own bundles: each candidate may change what it writes without converting
+what an earlier candidate wrote. A bundle never moves to an earlier release:
+a service goes back by importing a bundle that release exported.
 
 - **A bundle names its release.** The manifest's `trellisVersion` is the
-  release that exported it. An import refuses a bundle of a later release
-  before it changes anything, naming both releases: "the bundle was made by
-  Trellis X, and this is Trellis Y; import it into Trellis X or later". The
-  check runs as soon as the manifest arrives, before the content is checked
-  against what this release writes.
-- **The envelope and framing stay readable.** The passphrase envelope (its
-  `trellis-service-bundle v1` header) and the container framing never change
-  in a way a later release cannot read. The container format number marks
-  such a change; an import reads every format up to its own and refuses a
-  higher one as the work of a later release.
-- **Every earlier shape is converted.** An import converts each earlier
-  container format to the current one, as the table below lists. A field or
-  an entry this release no longer reads, which an earlier release wrote, is
-  left out.
+  release that exported it. The check runs as soon as the manifest arrives,
+  before anything changes and before the content is checked against what
+  this release writes. An import refuses a bundle of a later release, naming
+  both releases: "the bundle was made by Trellis X, and this is Trellis Y;
+  import it into Trellis X or later". It refuses a bundle of an earlier
+  release candidate the same way: "the bundle was made by Trellis X, a
+  release candidate before this Trellis Y; release candidates don't import
+  each other's exports, so import it into Trellis X".
+- **An import reads exactly what its release writes.** The container
+  format is 2; an import refuses a higher one as the work of a later
+  release, and a lower one, which only release candidates wrote, as the work
+  of an earlier release candidate. An entry or a document field the release
+  does not write is damage.
+- **The format number is for stable releases.** The passphrase envelope
+  (its `trellis-service-bundle v1` header) and the container format mark a
+  change a later release makes. From the first stable release on, a release
+  that changes them reads and converts every earlier stable release's
+  bundles, so they keep importing.
 
 `evidence.json` is the build's package evidence as the IDL defines it. A
 service built with an IDL newer than the importing Trellis knows is refused
 there, as deploying that build would be.
 
-An import converts every earlier container format:
-
-| Format | Written by                        | Read as                                                                                                                                                                                                                                                                          |
-| ------ | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1      | Trellis 0.100.0-rc.55 and earlier | No `access.json`: the bundle carries no roles or grants. The report's `roles` and `grants` are empty, and `leftBehind` says so and names the roles, and the capabilities granted directly with how many held each, to recreate by hand. No deployment state: it arrives enabled. |
-| 2      | every later release               | As described here.                                                                                                                                                                                                                                                               |
-
-**Trellis 0.100.0-rc.56** reads format 2 only, and **0.100.0-rc.55 and
-earlier** format 1 only. They do not check the release a bundle names, so
-they are no place to move a later release's bundle to.
+**Trellis 0.100.0-rc.56** and earlier do not check the release a bundle
+names, so they are no place to move a later release's bundle to.
 
 ## Commands
 

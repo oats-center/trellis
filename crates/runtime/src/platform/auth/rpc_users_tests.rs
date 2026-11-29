@@ -294,7 +294,7 @@ fn provider_disable_blocks_verified_login_and_stale_delete_cannot_remove_it() {
         .initialize_administrator("admin", Some("administrator password"), None, None, NOW)
         .map(|initialized| initialized.principal_id)
         .unwrap();
-    let provider = id();
+    let provider = trellis_protocol::model::IdKind::OidcProvider.generate();
     let registration = crate::platform::auth::lifecycle::OidcProviderRegistration {
         provider_id: provider.clone(),
         issuer: "https://identity.example".into(),
@@ -1968,7 +1968,10 @@ fn a_creation_recorded_before_linked_sign_ins_replays_its_result() {
     let linked = AuthUserCreateRequest {
         user_id: None,
         identities: Some(vec![AuthUserFindIdentity {
-            provider_id: id().parse().unwrap(),
+            provider_id: trellis_protocol::model::IdKind::OidcProvider
+                .generate()
+                .parse()
+                .unwrap(),
             subject: "auth0|earlier".into(),
             extra: Default::default(),
         }]),

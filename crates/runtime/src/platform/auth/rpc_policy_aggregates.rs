@@ -2,6 +2,7 @@
 
 use super::Administration;
 use crate::platform::auth::blocking;
+use crate::platform::auth::rpc::requested_id;
 use std::sync::Arc;
 use trellis_protocol::model::IdKind;
 
@@ -69,7 +70,7 @@ pub(super) fn put_mapping(
                     "SELECT config_json FROM auth_oidc_providers \
                     WHERE provider_id=?1 \
                     AND state='active'",
-                    [input.provider_id.to_string()],
+                    [requested_id(&input.provider_id, &[IdKind::OidcProvider])?],
                     |row| row.get(0),
                 )
                 .optional()?
@@ -86,10 +87,14 @@ pub(super) fn put_mapping(
                 identity,
                 &PolicyMutation::OidcMappingPut {
                     mapping_id: mapping_id.clone(),
-                    provider_id: input.provider_id.to_string(),
+                    provider_id: requested_id(&input.provider_id, &[IdKind::OidcProvider])?,
                     claim_name: claim_name.into(),
                     claim_value: input.external_role.to_string(),
-                    role_ids: input.role_ids.iter().map(ToString::to_string).collect(),
+                    role_ids: input
+                        .role_ids
+                        .iter()
+                        .map(|id| requested_id(id, &[IdKind::Role]))
+                        .collect::<Result<_, _>>()?,
                     expected_revision: input.expected_revision.0,
                 },
                 now,

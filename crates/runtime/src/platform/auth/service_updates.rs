@@ -5,6 +5,7 @@
 //! does waits for an administrator. Either way the submitting instance moves to
 //! the installed revision only when that revision is exactly its own build.
 
+use crate::platform::auth::rpc::{requested_id, DEPLOYMENT_KINDS};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use trellis_protocol::model::IdKind;
@@ -81,7 +82,7 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                     };
                     // An update of another deployment is answered as one
                     // that doesn't exist, after the same lookup.
-                    let update = input.update_id.to_string();
+                    let update = requested_id(&input.update_id, &[IdKind::ServiceUpdate])?;
                     let owner: Option<String> = connection
                         .query_row(
                             "SELECT deployment_id FROM auth_service_updates WHERE update_id=?1",
@@ -141,7 +142,11 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                         Administration::ManagePrincipals,
                     )?;
                     Ok(AuthServiceUpdateResponse {
-                        update: read_update(connection, &store, &input.update_id.to_string())?,
+                        update: read_update(
+                            connection,
+                            &store,
+                            &requested_id(&input.update_id, &[IdKind::ServiceUpdate])?,
+                        )?,
                         extra: Default::default(),
                     })
                 })
@@ -1168,7 +1173,7 @@ fn decide(
                 &identity.actor,
                 Administration::ManagePrincipals,
             )?;
-            let update = input.update_id.to_string();
+            let update = requested_id(&input.update_id, &[IdKind::ServiceUpdate])?;
             let (deployment, participant, evidence, base, _, state, revision): (
                 String,
                 String,
@@ -1428,7 +1433,11 @@ fn read_updates(
         .query_map(
             params![
                 cursor,
-                input.deployment_id.as_ref().map(ToString::to_string),
+                input
+                    .deployment_id
+                    .as_ref()
+                    .map(|id| requested_id(id, DEPLOYMENT_KINDS))
+                    .transpose()?,
                 limit + 1
             ],
             |row| row.get::<_, String>(0),
@@ -1712,7 +1721,7 @@ pub(super) fn remove_claim(
                 &identity.actor,
                 Administration::ManagePrincipals,
             )?;
-            let claim = input.claim_id.to_string();
+            let claim = requested_id(&input.claim_id, &[IdKind::ServiceClaim])?;
             let (principal, state, revision): (String, String, u64) = connection
                 .query_row(
                     "SELECT principal_id,state,revision FROM auth_service_claims WHERE claim_id=?1",

@@ -400,22 +400,20 @@ reconnect with their existing seed once their Trellis URL points at the new
 installation; restart each one.
 
 Which release reads an installation export or service bundle: a file
-imports into the release that made it and into every later release, never
-into an earlier one. Each file records the release that made it (`meta.json`
-or the bundle manifest's `trellisVersion`), and an import refuses a later
-release's file before changing anything, `--check` included, naming both
-releases ("made by Trellis X, and this is Trellis Y; import it into Trellis X
-or later"). An import converts every earlier format, and reads past a field,
-record kind or bundle entry an earlier release wrote that it no longer
-reads, never writing it. 0.100.0-rc.55 and earlier read only format-1
-service bundles and have no installation import, and 0.100.0-rc.56 reads
-only files of rc.56; neither checks the release a file names. Check the
-destination's release before stopping the source. A backup restores only
-into its own release, and migrates forward only between stable (non-rc)
-releases. A bundle from 0.100.0-rc.55 or earlier carries no roles or grants:
-its `leftBehind` says so and names the roles, and each directly granted
-capability with how many held it, to recreate, and the deployment arrives
-enabled.
+imports into the release that made it, and from the first stable release,
+0.100.0, on into every later release; never into an earlier one. A release
+candidate imports only its own files, so move between release candidates by
+running the same release at both ends. Each file records the release that
+made it (`meta.json` or the bundle manifest's `trellisVersion`), and an
+import checks it before changing anything, `--check` included: it refuses a
+later release's file ("made by Trellis X, and this is Trellis Y; import it
+into Trellis X or later") and an earlier release candidate's ("made by
+Trellis X, a release candidate before this Trellis Y; release candidates
+don't import each other's exports"). An entry, record kind or field the
+release does not write is damage and refused. 0.100.0-rc.56 and earlier
+don't check the release a file names. Check the destination's release
+before stopping the source. A backup restores only into its own release,
+and migrates forward only between stable (non-rc) releases.
 
 `trellis-server --dev` runs a development installation in
 `<user data>/trellis/dev` (or `--config <dir>`), creating it the first time:
@@ -1866,12 +1864,14 @@ Declare these dependencies only when the application uses them:
   acts as, `R` role, `RA` role assignment, `G` direct grant, `SE` session,
   `J` job, `O` operation, `E` enrollment or provisioning secret, `C` service
   claim, `SU` service update, `RV` review, `OP` OIDC provider, `OM` OIDC role
-  mapping, `L` linked sign-in, `X` service export. IDs made by 0.100.0-rc.56
-  and earlier are bare ULIDs and keep working unchanged, so store an ID as the
-  text you were given and never add, strip or rely on a prefix. An ID is only
-  uppercase letters and digits, so it is one NATS subject token. The IDL
-  `ulid` type accepts both forms; parse IDs that come from outside with the
-  SDK's ID parser, which also checks the kind.
+  mapping, `L` linked sign-in, `X` service export. Store an ID as the text
+  you were given and never add or strip a prefix. An ID is only uppercase
+  letters and digits, so it is one NATS subject token. Trellis takes an ID of
+  a kind only with its prefix: a bare ULID where a user, deployment or other
+  kinded ID belongs is refused as `ValidationError`, as a malformed ID is.
+  IDs of no kind, such as idempotency keys, stay bare ULIDs. The IDL `ulid`
+  type carries both, so parse IDs that come from outside with the SDK's ID
+  parser, which checks the kind.
 - Auth mutation errors say why, in a message fit to show a person. An unknown
   target is `AuthError` `not_found` naming its kind and ID ("no user <id>"). A
   target in the wrong state is a validation error saying which state ("session
@@ -2009,8 +2009,8 @@ and `newUlid()`, or parse untrusted strings with `parseTimestamp(value)` and
 `parseUlid(value)`, which return `Result<_, ValidationError>`. A `Ulid` may
 carry its kind's prefix (see IDs in the core guide): `newId(kind)` makes an ID
 of a kind, such as `newId("job")`, and `parseId(value, ...kinds)` parses an ID
-from outside as one of those kinds, bare or prefixed, and refuses another
-kind's; `ID_PREFIXES` lists the prefixes. Timestamps are
+from outside as one of those kinds, accepting only their prefixes and
+refusing a bare ULID or another kind's; `ID_PREFIXES` lists the prefixes. Timestamps are
 normalized to canonical UTC RFC 3339, for example `2026-10-26T02:00:00.5Z`:
 
 ```ts
@@ -2619,7 +2619,7 @@ Cargo resolved `trellis-protocol` from. Use
 `Ulid` keeps an ID's kind prefix (see IDs in the core guide) and its text as
 given; `IdKind::Job.generate()` makes an ID of a kind, and
 `parse_id(text, &[IdKind::User])` parses one from outside as one of the kinds,
-bare or prefixed, refusing another kind's.
+accepting only their prefixes and refusing a bare ULID or another kind's.
 The binding comes from the exact source the lock names (a path, a git commit,
 or a registry archive with the locked checksum), never from another
 same-version copy. A locked source missing from the local Cargo cache, or a

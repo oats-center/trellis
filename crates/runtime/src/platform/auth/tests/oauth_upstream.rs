@@ -332,7 +332,7 @@ staticPasswords:
     Arc::get_mut(&mut f.store).unwrap().settings.oauth_issuer = origin.clone();
     let authority = f.store;
     let storage = OAuthStorage::new(authority.clone(), &[19; 32]).unwrap();
-    let provider = id();
+    let provider = trellis_protocol::model::IdKind::OidcProvider.generate();
     // Nothing on this machine vouches for the fixture CA, so Auth trusts it
     // only because the administrator pins it, through the provider Put path.
     let put = trellis_runtime_apis::__types::trellis::AuthOIDCProviderPutRequest {
@@ -404,7 +404,7 @@ staticPasswords:
     .unwrap()
     .user
     .principal_id;
-    let group_role = id();
+    let group_role = trellis_protocol::model::IdKind::Role.generate();
     let role = PolicyMutation::RolePut {
         role_id: group_role.clone(),
         title: "Upstream writers".into(),
@@ -414,7 +414,7 @@ staticPasswords:
     };
     crate::platform::auth::tests::apply_policy(&authority, &mutation(&f.admin, &role), &role, NOW)
         .unwrap();
-    let reader_role = id();
+    let reader_role = trellis_protocol::model::IdKind::Role.generate();
     let reader = PolicyMutation::RolePut {
         role_id: reader_role.clone(),
         title: "Upstream readers".into(),
@@ -429,7 +429,7 @@ staticPasswords:
         NOW,
     )
     .unwrap();
-    let mapping_id = id();
+    let mapping_id = trellis_protocol::model::IdKind::OidcRoleMapping.generate();
     let mapping = PolicyMutation::OidcMappingPut {
         mapping_id: mapping_id.clone(),
         provider_id: provider.clone(),
@@ -1106,7 +1106,7 @@ staticPasswords:
     // OIDC sign-in started from the device approval page, which has no OAuth
     // transaction, returns there signed in: the review is then refused only for
     // its code, not for a missing login.
-    let review = id();
+    let review = trellis_protocol::model::IdKind::Review.generate();
     let review_jar = Arc::new(reqwest::cookie::Jar::default());
     let review_http = reqwest::Client::builder()
         .no_proxy()
@@ -1746,10 +1746,10 @@ fn a_deleted_provider_frees_its_issuer_for_a_new_provider() {
             )
         })
     };
-    let first = id();
+    let first = trellis_protocol::model::IdKind::OidcProvider.generate();
     register(first.clone()).unwrap();
     // Two live providers cannot share an issuer, and the refusal says why.
-    match register(id()) {
+    match register(trellis_protocol::model::IdKind::OidcProvider.generate()) {
         Err(AuthError::Invalid(detail)) => assert!(detail.contains("already uses this issuer")),
         other => panic!("a second live provider with the same issuer: {other:?}"),
     }
@@ -1766,5 +1766,5 @@ fn a_deleted_provider_frees_its_issuer_for_a_new_provider() {
         NOW + 1,
     )
     .unwrap();
-    register(id()).unwrap();
+    register(trellis_protocol::model::IdKind::OidcProvider.generate()).unwrap();
 }

@@ -49,9 +49,9 @@ test("explicit memory custody retains an unsubmitted successor and its signing k
     ["verify"],
   );
   await first.install({
-    principalId: ulid(),
+    principalId: `U${ulid()}`,
     oauthGrantId: ulid(),
-    loginSessionId: ulid(),
+    loginSessionId: `SE${ulid()}`,
     refreshToken: "predecessor",
   });
   assert.equal(await first.beginRotation(), "predecessor");
@@ -88,9 +88,9 @@ test("an ambiguous refresh remains spent when the process-local family is acquir
   const custody = new MemoryNativeOAuthCustody();
   const first = await custody.acquire(scope, trust);
   await first.install({
-    principalId: ulid(),
+    principalId: `U${ulid()}`,
     oauthGrantId: ulid(),
-    loginSessionId: ulid(),
+    loginSessionId: `SE${ulid()}`,
     refreshToken: "one-use",
   });
   await first.beginRotation();
@@ -148,9 +148,9 @@ test("scope replacement and account-switch reauthorization preserve the existing
   const custody = new MemoryNativeOAuthCustody();
   const first = await custody.acquire(scope, trust);
   const grant = {
-    principalId: ulid(),
+    principalId: `U${ulid()}`,
     oauthGrantId: ulid(),
-    loginSessionId: ulid(),
+    loginSessionId: `SE${ulid()}`,
     refreshToken: "original",
   };
   await first.install(grant);
@@ -158,7 +158,7 @@ test("scope replacement and account-switch reauthorization preserve the existing
     async () =>
       await first.install({
         ...grant,
-        principalId: ulid(),
+        principalId: `U${ulid()}`,
         refreshToken: "foreign",
       }),
     { reason: "InvalidCredential" },
@@ -180,9 +180,9 @@ test("a default client cannot implicitly resume another process-local credential
   const custody = new MemoryNativeOAuthCustody();
   const original = await custody.acquire(scope, trust);
   await original.install({
-    principalId: ulid(),
+    principalId: `U${ulid()}`,
     oauthGrantId: ulid(),
-    loginSessionId: ulid(),
+    loginSessionId: `SE${ulid()}`,
     refreshToken: "owned",
   });
   await original.close();

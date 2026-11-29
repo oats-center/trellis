@@ -3,6 +3,7 @@
 use super::sqlite::{changed_since, timestamp};
 use super::Administration;
 use crate::platform::auth::blocking;
+use crate::platform::auth::rpc::{requested_id, DEPLOYMENT_KINDS, INSTANCE_KINDS};
 use std::sync::Arc;
 use trellis_rs::generated::TrellisError;
 use trellis_rs::service::{DeclaredRpcError, ServerError};
@@ -65,7 +66,10 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
         ManagePrincipals,
         |connection: &Connection, input: &AuthDeploymentGetRequest| {
             Ok(AuthDeploymentGetResponse {
-                deployment: read_deployment(connection, &input.deployment_id.to_string())?,
+                deployment: read_deployment(
+                    connection,
+                    &requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?,
+                )?,
                 extra: Default::default(),
             })
         }
@@ -264,7 +268,8 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            let deployment = input.deployment_id.to_string();
+            let deployment =
+                requested_id(&input.deployment_id, DEPLOYMENT_KINDS).map_err(rpc_error)?;
             let now = crate::clock::unix_now();
             let active = input.identity_public_key.is_some();
             let response = blocking(move || {
@@ -462,7 +467,7 @@ pub(super) fn apply_deployment(
                 &identity.actor,
                 Administration::ManagePrincipals,
             )?;
-            let deployment = input.deployment_id.to_string();
+            let deployment = requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?;
             let current = read_deployment(connection, &deployment)?;
             if current.state == AuthDeploymentState::Removed {
                 return Err(AuthError::Invalid(format!(
@@ -581,7 +586,7 @@ pub(super) async fn provision_service_instance(
     super::resources::prepare_for_instance(
         store,
         operational,
-        &input.deployment_id.to_string(),
+        &requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?,
         now,
     )
     .await?;
@@ -606,7 +611,7 @@ pub(super) fn change_deployment(
                 &identity.actor,
                 Administration::ManagePrincipals,
             )?;
-            let deployment = input.deployment_id.to_string();
+            let deployment = requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?;
             let current = read_deployment(connection, &deployment)?;
             if current.state == AuthDeploymentState::Removed {
                 return Err(AuthError::Invalid(format!(
@@ -725,7 +730,7 @@ pub(super) fn provision_instance(
                 &identity.actor,
                 Administration::ManagePrincipals,
             )?;
-            let deployment = input.deployment_id.to_string();
+            let deployment = requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?;
             let current = read_deployment(connection, &deployment)?;
             if current.kind.as_str() != kind {
                 return Err(AuthError::Invalid("deployment kind mismatch".into()));
@@ -770,7 +775,7 @@ pub(super) fn change_instance(
                 &identity.actor,
                 Administration::ManagePrincipals,
             )?;
-            let instance_id = input.instance_id.to_string();
+            let instance_id = requested_id(&input.instance_id, INSTANCE_KINDS)?;
             let instance = read_instance(connection, &instance_id)?;
             if instance.principal.kind.as_str() != kind {
                 return Err(AuthError::NotFound(format!(
@@ -1149,7 +1154,10 @@ pub(super) fn accept_api(
         let acceptance = reviewed_acceptance(
             connection,
             ApiAcceptance {
-                review_id: input.review_id.to_string(),
+                review_id: requested_id(
+                    &input.review_id,
+                    &[trellis_protocol::model::IdKind::Review],
+                )?,
                 reviewed_digest: input.canonical_digest.to_string(),
                 force: false,
                 acknowledge_breakage: false,
@@ -1188,7 +1196,10 @@ pub(super) fn force_replace_api(
             let acceptance = reviewed_acceptance(
                 connection,
                 ApiAcceptance {
-                    review_id: input.review_id.to_string(),
+                    review_id: requested_id(
+                        &input.review_id,
+                        &[trellis_protocol::model::IdKind::Review],
+                    )?,
                     reviewed_digest: input.canonical_digest.to_string(),
                     force: true,
                     acknowledge_breakage: input.acknowledge_breakage,
@@ -1661,7 +1672,11 @@ pub(super) fn read_instances(
         .query_map(
             params![
                 cursor,
-                input.deployment_id.as_ref().map(ToString::to_string),
+                input
+                    .deployment_id
+                    .as_ref()
+                    .map(|id| requested_id(id, DEPLOYMENT_KINDS))
+                    .transpose()?,
                 kind,
                 limit + 1
             ],

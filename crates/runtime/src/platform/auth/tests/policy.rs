@@ -1,6 +1,6 @@
 //! SQLite projection checks following real policy mutations and catalog acceptance.
 
-use super::{fixture, id, mutation, policy, AuthError, PolicyMutation, NOW};
+use super::{fixture, mutation, policy, AuthError, PolicyMutation, NOW};
 use crate::platform::auth::rpc_policy::{
     assign_role, delete_role, grant_capability, put_role, read_assignments, read_capabilities,
     read_effective_access, read_grants, read_role, read_roles, revoke_assignment, revoke_grant,
@@ -490,7 +490,10 @@ fn grant_ids_survive_updates_replay_after_revoke_and_reject_stale_tuple_ids() {
 #[test]
 fn role_queries_follow_updates_paginate_and_hide_deleted_definitions() {
     let f = fixture();
-    let mut ids = vec![id(), id()];
+    let mut ids = vec![
+        trellis_protocol::model::IdKind::Role.generate(),
+        trellis_protocol::model::IdKind::Role.generate(),
+    ];
     ids.sort();
     for role_id in &ids {
         policy(

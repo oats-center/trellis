@@ -163,23 +163,21 @@ trellis --profile new svc import orders.trellis-service
 
 ## Between releases
 
-A bundle imports into the release that exported it and into any later
-release. It does not import into an earlier one: the import refuses it
-before changing anything, with a message that names both releases, such as
-"the bundle was made by Trellis 0.101.0, and this is Trellis 0.100.0;
-import it into Trellis 0.101.0 or later". Upgrade the destination first, or
-move the service between installations on the same release.
+A bundle imports into the release that exported it. From the first stable
+release, 0.100.0, on, it also imports into any later release. A release
+candidate's bundle imports only into that same release candidate: a later
+release refuses it, with a message such as "the bundle was made by Trellis
+0.100.0-rc.57, a release candidate before this Trellis 0.100.0-rc.58;
+release candidates don't import each other's exports". Move the service
+between installations on the same release.
 
-Trellis 0.100.0-rc.56 reads only the bundles of rc.56, and rc.55 and
-earlier only their own format. Neither checks the release a bundle names,
-so don't move a later release's bundle to them.
+A bundle never imports into an earlier release. The import refuses it before
+changing anything, with a message that names both releases, such as "the
+bundle was made by Trellis 0.101.0, and this is Trellis 0.100.0; import it
+into Trellis 0.101.0 or later". 0.100.0-rc.56 and earlier don't check the
+release a bundle names, so don't move a later release's bundle to them.
 
 Check the destination's release before you stop the service at the source.
-
-A bundle from Trellis 0.100.0-rc.55 or earlier carries no roles or grants.
-Its report says so under what stayed behind and names the roles, and the
-capabilities granted directly with how many people held each, to recreate
-by hand. The deployment arrives enabled even if it was disabled.
 
 ## Point the processes at the new installation
 

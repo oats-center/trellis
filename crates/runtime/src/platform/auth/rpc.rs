@@ -231,6 +231,38 @@ pub(super) fn mutation(
     })
 }
 
+/// The kinds a deployment ID is.
+pub(super) const DEPLOYMENT_KINDS: &[trellis_protocol::model::IdKind] = &[
+    trellis_protocol::model::IdKind::ServiceDeployment,
+    trellis_protocol::model::IdKind::DeviceDeployment,
+];
+/// The kinds an instance ID is.
+pub(super) const INSTANCE_KINDS: &[trellis_protocol::model::IdKind] = &[
+    trellis_protocol::model::IdKind::ServiceInstance,
+    trellis_protocol::model::IdKind::DeviceInstance,
+];
+/// The kinds a principal ID is: a user, or what an instance acts as.
+pub(super) const PRINCIPAL_KINDS: &[trellis_protocol::model::IdKind] = &[
+    trellis_protocol::model::IdKind::User,
+    trellis_protocol::model::IdKind::InstancePrincipal,
+];
+
+/// The text of `id`, an ID a request names, when it is an ID of one of
+/// `kinds`. Any other ID, a bare ULID included, is refused as invalid, as a
+/// malformed one is, rather than looked up and not found.
+pub(super) fn requested_id(
+    id: &trellis_protocol::model::Ulid,
+    kinds: &[trellis_protocol::model::IdKind],
+) -> Result<String, AuthError> {
+    if id.is_one_of(kinds) {
+        return Ok(id.to_string());
+    }
+    Err(AuthError::Invalid(format!(
+        "{id} is not {}",
+        kinds.first().map_or("an ID", |kind| kind.noun())
+    )))
+}
+
 /// Return fixed contract classifications, never internal failure text. Only a
 /// validation failure says what was wrong with the caller's own input.
 pub(super) fn rpc_error(error: AuthError) -> ServerError {

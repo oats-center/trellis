@@ -3,6 +3,7 @@
 //! their verifiers read. Intake reads all of it as one [`WebhookEndpointRecord`]
 //! per endpoint the installed build declares.
 
+use crate::platform::auth::rpc::{requested_id, DEPLOYMENT_KINDS};
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
@@ -112,7 +113,7 @@ pub(super) fn update(
             &identity.actor,
             Administration::ManagePrincipals,
         )?;
-        let deployment = input.deployment_id.to_string();
+        let deployment = requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?;
         let endpoint = input.endpoint.as_str();
         let enabled: bool = connection
             .query_row(

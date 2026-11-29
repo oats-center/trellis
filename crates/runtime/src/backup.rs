@@ -1151,8 +1151,9 @@ pub fn restore(
 /// an earlier one's backup restores and is migrated, as a start would
 /// migrate its databases. A release candidate's databases come from a
 /// baseline that later candidates edit in place, so a release candidate
-/// restores only its own backups; an installation export moves one to
-/// another release.
+/// restores only its own backups, as it imports only its own installation
+/// exports. A stable release's installation moves to a release candidate
+/// after it with an installation export.
 ///
 /// # Errors
 ///
@@ -1176,11 +1177,20 @@ fn restorable(taken: &str, running: &str) -> Result<bool, BackupError> {
                 trellis-server {running}; restore it with {taken} or later"
             )))
         }
+        (Ok(taken_version), Ok(running_version))
+            if taken_version.pre.is_empty() && taken_version < running_version =>
+        {
+            Err(BackupError::Refused(format!(
+                "this backup was taken by trellis-server {taken}, and this is trellis-server \
+                {running}; a release candidate restores only its own backups. Restore it with \
+                trellis-server {taken}, then move the installation to {running} with \
+                `trellis-server export` there and `trellis-server import` here"
+            )))
+        }
         _ => Err(BackupError::Refused(format!(
             "this backup was taken by trellis-server {taken}, and this is trellis-server \
-            {running}; a release candidate restores only its own backups. Restore it with \
-            trellis-server {taken}, then move the installation to {running} with \
-            `trellis-server export` there and `trellis-server import` here"
+            {running}; a release candidate restores only its own backups and imports only its \
+            own exports. Restore it with trellis-server {taken}"
         ))),
     }
 }
@@ -1421,26 +1431,30 @@ mod tests {
             .is_file());
     }
 
-    /// Before the first stable release a backup restores only into the
-    /// release candidate that took it, and the refusal sends the operator to
-    /// an installation export, the way to move to another release. From then
-    /// on an earlier stable release's backup restores, and its databases are
-    /// migrated forward; a newer one's is refused. No baseline has later
-    /// migrations yet, so the migration itself runs only when that happens.
+    /// A release candidate's backup restores only into the release candidate
+    /// that took it, and since a release candidate imports only its own
+    /// exports too, the refusal names no move. A stable release's backup is
+    /// refused by a later release candidate, which sends the operator to an
+    /// installation export, the way to move to it. Between stable releases
+    /// an earlier one's backup restores, and its databases are migrated
+    /// forward; a newer one's is refused. No baseline has later migrations
+    /// yet, so the migration itself runs only when that happens.
     #[test]
     fn a_backup_restores_into_its_own_release_or_a_later_stable_one() {
         assert!(!restorable("0.100.0-rc.55", "0.100.0-rc.55").unwrap());
-        for (taken, running) in [
-            ("0.100.0-rc.55", "0.100.0-rc.56"),
-            ("0.100.0-rc.56", "0.100.0-rc.55"),
-            ("0.100.0-rc.56", "0.100.0"),
+        for (taken, running, moves) in [
+            ("0.100.0-rc.55", "0.100.0-rc.56", false),
+            ("0.100.0-rc.56", "0.100.0-rc.55", false),
+            ("0.100.0-rc.56", "0.100.0", false),
+            ("0.100.0", "0.100.1-rc.1", true),
         ] {
             let Err(BackupError::Refused(reason)) = restorable(taken, running) else {
                 panic!("{taken} restored into {running}");
             };
-            assert!(
+            assert_eq!(
                 reason.contains("`trellis-server export`")
                     && reason.contains("`trellis-server import`"),
+                moves,
                 "{reason}"
             );
         }

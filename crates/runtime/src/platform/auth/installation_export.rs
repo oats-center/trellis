@@ -35,10 +35,11 @@ use super::{AuthError, Mutation, OAuthStorage, SqliteAuthorizationStore};
 
 /// The first bytes of the content, before the container's format number.
 const MAGIC: &[u8; 16] = b"TRELLIS-INSTALL\n";
-/// The container format this build writes: how entries are framed. A newer
-/// Trellis keeps writing it and adds only record kinds, entries and fields,
-/// which this one reads past and reports, so an export of any release
-/// imports into any other. See `design/auth/installation-export.md`.
+/// The container format this build writes and reads: how entries are
+/// framed. An export imports into the release that made it and, from the
+/// first stable release on, into every later one; a later release that
+/// changes the format reads this one too. See
+/// `design/auth/installation-export.md`.
 const FORMAT: u32 = 1;
 /// The largest content chunk accepted, and the size this build writes.
 const MAX_CHUNK: usize = 1 << 20;
@@ -50,11 +51,10 @@ const MAX_RECORDS: usize = 256 << 20;
 /// settings move.
 const BUILTIN_CLIENTS: [&str; 2] = ["trellis.console", "trellis.cli"];
 
-/// Every record kind with the format this build writes. A kind grows only
-/// by new fields, which keep its format; a change an earlier release could
-/// not read adds a new kind beside it. An import converts an older format
-/// of a kind to this one before it reads the records, and reads past a
-/// kind, or a newer format of one, that it does not know.
+/// Every record kind with the format this build writes, and reads. A record
+/// kind, entry or field this build does not write is damage. From the first
+/// stable release on, a release that changes a kind's records gives it a new
+/// format and converts each earlier stable release's to it.
 const KINDS: [(&str, u32); 11] = [
     ("signInSettings", 1),
     ("oidcProviders", 1),
@@ -82,9 +82,8 @@ const PROFILE_FIELDS: &str = "display_name,given_name,family_name,display_name_s
 /// The columns a Portal theme record carries.
 const THEME_FIELDS: &str = "client_id,theme_json,logo_format,logo,stylesheet";
 
-/// The fields this build reads in a record of `kind`, as
-/// [`drop_unread_fields`] takes a shape. Every field an export
-/// writes is here, so that an import of it reads all of it.
+/// The fields this build writes and reads in a record of `kind`, as
+/// [`misshapen`] takes a shape. A field that is not here is damage.
 fn shape(kind: &str) -> Value {
     let fields = |list: &str| {
         Value::Object(
@@ -138,10 +137,15 @@ fn shape(kind: &str) -> Value {
     }
 }
 
-/// The first part of `value` whose JSON type does not fit `known`, a
-/// [`shape`]: an object where it names fields, a list where it has one, and
-/// an object for a field read whole that it marks `"object"`; `None` when
-/// every part fits. A null field holds nothing and fits anything.
+/// The first part of `value` that does not fit `known`, a [`shape`]: a
+/// field it does not name, or one whose JSON type differs, an object where
+/// it names fields, a list where it has one, and an object for a field read
+/// whole that it marks `"object"`; `None` when every part fits. A null
+/// field holds nothing and fits anything.
+///
+/// An object names its fields, a list of one element is the shape of every
+/// element and a longer list that of each element in turn, and anything
+/// else is a value read whole.
 fn misshapen(value: &Value, known: &Value, at: &str) -> Option<String> {
     let here = || {
         if at.is_empty() {
@@ -158,9 +162,10 @@ fn misshapen(value: &Value, known: &Value, at: &str) -> Option<String> {
             } else {
                 format!("{at}.{name}")
             };
-            shape
-                .get(name)
-                .and_then(|shape| misshapen(field, shape, &path))
+            match shape.get(name) {
+                Some(shape) => misshapen(field, shape, &path),
+                None => Some(path),
+            }
         }),
         (Value::Array(items), Value::Array(shape)) => {
             items.iter().enumerate().find_map(|(index, item)| {
@@ -895,56 +900,6 @@ pub(crate) async fn export(
 // ---------------------------------------------------------------------------
 // Import.
 
-/// The records of one kind, in format `format`, as this build's format
-/// `current` of the kind has them. Every kind is at its first format, so
-/// there is nothing older to convert yet; a later format adds the
-/// conversion from each earlier one here.
-fn current_records(
-    kind: &str,
-    format: u64,
-    current: u64,
-    records: Vec<Value>,
-) -> Result<Vec<Value>, AuthError> {
-    if format == current {
-        Ok(records)
-    } else {
-        Err(damaged(format!(
-            "its {kind} records have format {format}, which no Trellis wrote"
-        )))
-    }
-}
-
-/// Remove from `value` each field that `known`, a [`shape`], does not have:
-/// one an earlier release wrote and this one dropped, which must not reach
-/// a table.
-///
-/// An object names its fields, a list of one element is the shape of every
-/// element and a longer list that of each element in turn, and anything
-/// else is a value read whole.
-fn drop_unread_fields(value: &mut Value, known: &Value) {
-    match (value, known) {
-        (Value::Object(fields), Value::Object(shape)) => fields.retain(|name, field| {
-            shape.get(name).is_some_and(|shape| {
-                drop_unread_fields(field, shape);
-                true
-            })
-        }),
-        (Value::Array(items), Value::Array(shape)) => {
-            for (index, item) in items.iter_mut().enumerate() {
-                let shape = if shape.len() == 1 {
-                    shape.first()
-                } else {
-                    shape.get(index)
-                };
-                if let Some(shape) = shape {
-                    drop_unread_fields(item, shape);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 /// What a read installation export holds: records by kind, and each
 /// deployment's bundle content in a file of its own.
 pub(super) struct Received {
@@ -954,10 +909,10 @@ pub(super) struct Received {
 }
 
 /// Read the content `input` holds, refusing a record entry larger than
-/// `limit` bytes, and spool each bundle into `directory`. An export a later
-/// release made is refused as soon as its `meta.json`, the first entry,
-/// says so. An entry, a record kind or a field this release does not read,
-/// which an earlier release wrote and this one dropped, is left out.
+/// `limit` bytes, and spool each bundle into `directory`. An export another
+/// release made that this one does not import is refused as soon as its
+/// `meta.json`, the first entry, says so. An entry, a record kind or a
+/// field this release does not write is damage.
 fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Received, AuthError> {
     let mut header = [0; 20];
     input.read_exact(&mut header).map_err(io)?;
@@ -967,7 +922,7 @@ fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Recei
     let format = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
     if format == 0 || format > FORMAT {
         return Err(AuthError::Invalid(format!(
-            "the export has container format {format}, and this Trellis {} reads formats 1 to \
+            "the export has container format {format}, and this Trellis {} reads format \
             {FORMAT}; a later release made it, so import it into that release or a later one",
             env!("CARGO_PKG_VERSION")
         )));
@@ -988,8 +943,7 @@ fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Recei
             .strip_prefix("deployments/")
             .and_then(|rest| rest.strip_suffix(".bundle"));
         if name != "meta.json" && kind.is_none() && bundle.is_none() {
-            read_entry(input, &mut std::io::sink(), usize::MAX)?;
-            continue;
+            return Err(damaged(format!("it has an entry {name} no Trellis writes")));
         }
         if let Some(deployment) = bundle {
             if trellis_protocol::model::parse_id(
@@ -1025,8 +979,12 @@ fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Recei
             let made_by = document["trellisVersion"]
                 .as_str()
                 .ok_or_else(|| damaged("meta.json names no Trellis version"))?;
-            service_bundles::made_here_or_earlier(made_by, "the export")?;
-            drop_unread_fields(&mut document, &shape("meta"));
+            service_bundles::importable(made_by, env!("CARGO_PKG_VERSION"), "the export")?;
+            if let Some(field) = misshapen(&document, &shape("meta"), "") {
+                return Err(damaged(format!(
+                    "meta.json: field {field} is not what this Trellis reads"
+                )));
+            }
             received.meta = document;
             continue;
         };
@@ -1041,17 +999,22 @@ fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Recei
             .find(|(known, _)| *known == kind)
             .map(|(_, current)| u64::from(*current))
         else {
-            continue;
+            return Err(damaged(format!(
+                "it has {kind} records, which no Trellis writes"
+            )));
         };
-        let mut records = current_records(kind, format, current, records)?;
+        if format != current {
+            return Err(damaged(format!(
+                "its {kind} records have format {format}, which no Trellis wrote"
+            )));
+        }
         let known = shape(kind);
-        for record in &mut records {
+        for record in &records {
             if let Some(field) = misshapen(record, &known, "") {
                 return Err(damaged(format!(
                     "{name}: field {field} of a {kind} record is not what this Trellis reads"
                 )));
             }
-            drop_unread_fields(record, &known);
         }
         // A kind's records may come in several entries.
         received

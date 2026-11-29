@@ -31,8 +31,8 @@ fn native_oauth_admission_authenticates_scope_time_and_identity_in_packaged_wasm
             audience_nats_account: account.clone(),
             oauth_grant_id: "01JY0000000000000000000002".into(),
             refresh_family_id: "refresh-family".into(),
-            login_session_id: "01JY0000000000000000000003".into(),
-            principal_id: "01JY0000000000000000000004".into(),
+            login_session_id: "SE01JY0000000000000000000003".into(),
+            principal_id: "U01JY0000000000000000000004".into(),
             client_id: "https://app.example/native.json".into(),
             binding: OAuthAdmissionBinding::Native {
                 native_dpop_jkt: jkt.clone(),
@@ -62,7 +62,7 @@ fn native_oauth_admission_authenticates_scope_time_and_identity_in_packaged_wasm
         signed
     );
     let mut forged = signed.clone();
-    forged.credential.principal_id = "01JY0000000000000000000005".into();
+    forged.credential.principal_id = "U01JY0000000000000000000005".into();
     assert!(verify_oauth_admission(
         &serde_json::to_vec(&forged).unwrap(),
         &issuer,

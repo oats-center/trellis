@@ -3,6 +3,7 @@
 use super::sqlite::timestamp;
 use super::Administration;
 use crate::platform::auth::blocking;
+use crate::platform::auth::rpc::requested_id;
 use std::sync::Arc;
 use trellis_protocol::model::IdKind;
 
@@ -41,7 +42,7 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
                         user: read_user(
                             &store,
                             connection,
-                            &input.user_id.to_string(),
+                            &requested_id(&input.user_id, &[IdKind::User])?,
                             administrative,
                         )?,
                         extra: Default::default(),
@@ -206,7 +207,11 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
                     )?;
                     let mut ids = statement
                         .query_map(
-                            params![input.provider_id.to_string(), cursor, limit + 1],
+                            params![
+                                requested_id(&input.provider_id, &[IdKind::OidcProvider])?,
+                                cursor,
+                                limit + 1
+                            ],
                             |row| row.get::<_, String>(0),
                         )?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -274,7 +279,10 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
                         Administration::ManagePrincipals,
                     )?;
                     Ok(AuthOIDCProviderGetResponse {
-                        provider: read_provider(connection, &input.provider_id.to_string())?,
+                        provider: read_provider(
+                            connection,
+                            &requested_id(&input.provider_id, &[IdKind::OidcProvider])?,
+                        )?,
                         extra: Default::default(),
                     })
                 })
@@ -706,7 +714,10 @@ pub(super) fn unlink_identity(
                     WHERE identity_id=?1 \
                     AND principal_id=?2 \
                     AND provider!='local'",
-                    params![input.identity_id.to_string(), identity.actor],
+                    params![
+                        requested_id(&input.identity_id, &[IdKind::LinkedSignIn])?,
+                        identity.actor
+                    ],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?
@@ -733,7 +744,7 @@ pub(super) fn unlink_identity(
                 connection,
                 identity,
                 &identity.actor,
-                &input.identity_id.to_string(),
+                &requested_id(&input.identity_id, &[IdKind::LinkedSignIn])?,
                 (&provider, &subject),
                 now,
             )?;
@@ -943,7 +954,7 @@ pub(super) fn link_user_identity(
         input,
         now,
         |connection| {
-            let principal = input.user_id.to_string();
+            let principal = requested_id(&input.user_id, &[IdKind::User])?;
             require_identity_administration(connection, &identity.actor, &principal)?;
             let user = read_user(store, connection, &principal, true)?;
             if !user
@@ -989,7 +1000,7 @@ pub(super) fn unlink_user_identity(
         input,
         now,
         |connection| {
-            let principal = input.user_id.to_string();
+            let principal = requested_id(&input.user_id, &[IdKind::User])?;
             require_identity_administration(connection, &identity.actor, &principal)?;
             read_user(store, connection, &principal, true)?;
             let provider = input.identity.provider_id.to_string();
@@ -1050,12 +1061,15 @@ pub(super) fn find_user(
     input: &AuthUserFindRequest,
 ) -> Result<AuthUserFindResponse, AuthError> {
     let principal: Option<String> = match (&input.user_id, &input.identity) {
-        (Some(user), None) => Some(user.to_string()),
+        (Some(user), None) => Some(requested_id(user, &[IdKind::User])?),
         (None, Some(identity)) => connection
             .query_row(
                 "SELECT principal_id FROM auth_provider_identities \
                 WHERE provider=?1 AND provider_subject=?2 AND provider!='local'",
-                params![identity.provider_id.to_string(), identity.subject],
+                params![
+                    requested_id(&identity.provider_id, &[IdKind::OidcProvider])?,
+                    identity.subject
+                ],
                 |row| row.get(0),
             )
             .optional()?,
@@ -1408,7 +1422,7 @@ pub(super) fn update_user(
     now: i64,
 ) -> Result<AuthUserGetResponse, AuthError> {
     store.mutate(identity, "rpc.users.update", input, now, |connection| {
-        let principal = input.user_id.to_string();
+        let principal = requested_id(&input.user_id, &[IdKind::User])?;
         read_user(store, connection, &principal, true)?;
         apply_policy_in_transaction(
             connection,
@@ -1460,7 +1474,7 @@ pub(super) fn delete_user(
     now: i64,
 ) -> Result<AuthMutationResult, AuthError> {
     store.mutate(identity, "rpc.users.delete", input, now, |connection| {
-        let principal = input.user_id.to_string();
+        let principal = requested_id(&input.user_id, &[IdKind::User])?;
         read_user(store, connection, &principal, true)?;
         let revision = apply_policy_in_transaction(
             connection,
@@ -1804,7 +1818,7 @@ fn set_provider_state(
                 &identity.actor,
                 Administration::ManagePrincipals,
             )?;
-            let provider = input.provider_id.to_string();
+            let provider = requested_id(&input.provider_id, &[IdKind::OidcProvider])?;
             if connection.execute(
                 "UPDATE auth_oidc_providers \
                 SET state=?1,revision=revision+1,updated_at=?2 \
@@ -1924,7 +1938,7 @@ pub(super) fn delete_mapping(
                 connection,
                 identity,
                 &PolicyMutation::OidcMappingDelete {
-                    mapping_id: input.mapping_id.to_string(),
+                    mapping_id: requested_id(&input.mapping_id, &[IdKind::OidcRoleMapping])?,
                     expected_revision: input.expected_revision.0 .0,
                 },
                 now,

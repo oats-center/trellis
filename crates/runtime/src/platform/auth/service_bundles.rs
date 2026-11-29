@@ -23,6 +23,7 @@
 //! read; `manifest.json` comes last and names every other entry with its size
 //! and SHA-256.
 
+use crate::platform::auth::rpc::{requested_id, DEPLOYMENT_KINDS};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -55,12 +56,11 @@ use super::{
 };
 use crate::backup::{restore_stream_from, snapshot_stream_into};
 
-/// The container format this build writes: how entries and the manifest
-/// are framed. A newer Trellis keeps writing it and adds only entries and
-/// fields, which this one reads past and reports, so a bundle of any release
-/// imports into any other. An import reads every earlier format too: format
-/// 1, which Trellis 0.100.0-rc.55 and earlier wrote, has no `access.json`
-/// and no deployment state. See `design/auth/service-export.md`.
+/// The container format this build writes and reads: how entries and the
+/// manifest are framed. A bundle imports into the release that made it and,
+/// from the first stable release on, into every later one; a later release
+/// that changes the format reads this one too. See
+/// `design/auth/service-export.md`.
 const FORMAT: u32 = 2;
 /// The first bytes of the content, before the format number.
 const MAGIC: &[u8; 16] = b"TRELLIS-SERVICE\n";
@@ -156,7 +156,7 @@ pub(super) fn register<P: ParticipantDescriptor>(
         async move {
             let actor =
                 caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
-            let export_id = input.export_id.to_string();
+            let export_id = requested_id(&input.export_id, &[IdKind::Export]).map_err(rpc_error)?;
             let now = crate::clock::unix_now();
             let (spool, size, content_digest) =
                 exports.finished(&export_id, &actor, now).ok_or_else(|| {
@@ -723,6 +723,7 @@ fn hex(bytes: &[u8]) -> String {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct DeploymentDocument {
     deployment_id: String,
     title: String,
@@ -737,6 +738,7 @@ struct DeploymentDocument {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct InstancePolicy {
     retire_offline: Option<bool>,
     retire_offline_after: Option<i64>,
@@ -745,6 +747,7 @@ struct InstancePolicy {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct WebhookEndpoint {
     endpoint: String,
     service_name: String,
@@ -755,6 +758,7 @@ struct WebhookEndpoint {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct WebhookUrl {
     url_id: String,
     current: bool,
@@ -763,6 +767,7 @@ struct WebhookUrl {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct WebhookSetting {
     endpoint: String,
     setting: String,
@@ -771,6 +776,7 @@ struct WebhookSetting {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct InstancesDocument {
     instances: Vec<BundledInstance>,
     enrollment_secrets: Vec<BundledEnrollmentSecret>,
@@ -778,6 +784,7 @@ struct InstancesDocument {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct BundledInstance {
     instance_id: String,
     principal_id: String,
@@ -790,6 +797,7 @@ struct BundledInstance {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct BundledEnrollmentSecret {
     secret_id: String,
     title: String,
@@ -809,6 +817,7 @@ struct BundledEnrollmentSecret {
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct SettingsDocument {
     deployment: Option<BundledSettings>,
     instances: BTreeMap<String, BundledSettings>,
@@ -816,6 +825,7 @@ struct SettingsDocument {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct BundledResource {
     /// `kv`, `store` or `job`.
     kind: String,
@@ -833,6 +843,7 @@ struct BundledResource {
 
 /// One job lifecycle message, published again as it was.
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct JobMessage {
     subject: String,
     headers: Vec<(String, String)>,
@@ -1132,7 +1143,7 @@ async fn export(
     >,
 ) -> Result<operations::DeploymentsExportOutput, AuthError> {
     let actor = operator(context)?;
-    let deployment_id = input.deployment_id.to_string();
+    let deployment_id = requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?;
     let storage = engine.server.store().clone();
     let store = Arc::clone(&storage.authority);
     let exported_at = crate::clock::unix_now();
@@ -1579,8 +1590,6 @@ async fn copy_unfinished_jobs(
 
 /// A bundle's content, received and checked against its manifest.
 struct Received {
-    /// The container format, from 1 to [`FORMAT`].
-    format: u32,
     manifest: Manifest,
     documents: BTreeMap<String, Vec<u8>>,
     spools: BTreeMap<String, Arc<Spool>>,
@@ -1625,10 +1634,20 @@ async fn receive(
         return Err(damaged("it is not a Trellis service bundle"));
     }
     let format = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
-    if format == 0 || format > FORMAT {
+    if format == 0 {
+        return Err(damaged("it has container format 0"));
+    }
+    if format > FORMAT {
         return Err(AuthError::Invalid(format!(
-            "the bundle has container format {format}, and this Trellis {} reads formats 1 to \
+            "the bundle has container format {format}, and this Trellis {} reads format \
             {FORMAT}; a later release made it, so import it into that release or a later one",
+            env!("CARGO_PKG_VERSION")
+        )));
+    }
+    if format < FORMAT {
+        return Err(AuthError::Invalid(format!(
+            "the bundle has container format {format}, which a release candidate before this \
+            Trellis {} wrote; release candidates don't import each other's exports",
             env!("CARGO_PKG_VERSION")
         )));
     }
@@ -1637,6 +1656,7 @@ async fn receive(
     let mut spools = BTreeMap::new();
     let mut received: Vec<ManifestEntry> = Vec::new();
     let mut manifest = None;
+    let mut unknown = None;
     loop {
         let mut length = [0; 2];
         if !read_part(stream, &mut hash, &mut length, true).await? {
@@ -1648,10 +1668,9 @@ async fn receive(
         let mut name = vec![0; usize::from(u16::from_be_bytes(length))];
         read_part(stream, &mut hash, &mut name, false).await?;
         let name = String::from_utf8(name).map_err(|_| damaged("an entry name is not text"))?;
-        // The entries this build reads: each document once, the jobs, and a
-        // snapshot named after a resource ID. Any other entry is one an
-        // earlier release wrote and this one no longer reads; it is checked
-        // against the manifest, then left out.
+        // The entries this build writes: each document once, the jobs, and a
+        // snapshot named after a resource ID. Any other entry is damage,
+        // refused once the manifest has said which release made the bundle.
         let snapshot = name
             .strip_prefix("resources/")
             .and_then(|rest| rest.strip_suffix(".snapshot"));
@@ -1669,6 +1688,9 @@ async fn receive(
         ]
         .contains(&name.as_str());
         let read = document || snapshot.is_some() || name == JOBS;
+        if !read && unknown.is_none() {
+            unknown = Some(name.clone());
+        }
         if received.len() == MAX_ENTRIES {
             return Err(damaged(format!("it has more than {MAX_ENTRIES} entries")));
         }
@@ -1712,9 +1734,13 @@ async fn receive(
         if name == MANIFEST {
             let read = serde_json::from_slice::<Manifest>(&kept)
                 .map_err(|error| damaged(format!("its manifest: {error}")))?;
-            // A later release's bundle is refused for that, before what it
-            // holds is checked against what this release writes.
-            made_here_or_earlier(&read.trellis_version, "the bundle")?;
+            // A bundle of another release is refused for that, before what
+            // it holds is checked against what this release writes.
+            importable(
+                &read.trellis_version,
+                env!("CARGO_PKG_VERSION"),
+                "the bundle",
+            )?;
             manifest = Some(read);
             continue;
         }
@@ -1738,6 +1764,11 @@ async fn receive(
     if manifest.format != format {
         return Err(damaged("its manifest names another format"));
     }
+    if let Some(name) = unknown {
+        return Err(damaged(format!(
+            "it has an entry {name:?} no Trellis writes"
+        )));
+    }
     let mut listed = manifest.entries.clone();
     listed.sort_by(|left, right| left.name.cmp(&right.name));
     received.sort_by(|left, right| left.name.cmp(&right.name));
@@ -1752,7 +1783,6 @@ async fn receive(
         )));
     }
     Ok(Received {
-        format,
         manifest,
         documents,
         spools,
@@ -1773,20 +1803,13 @@ pub(super) struct Bundle {
     report: Value,
 }
 
-/// The JSON document `name`, as an older format's is converted by `convert`.
-fn document_value(
-    received: &Received,
-    name: &str,
-    convert: impl FnOnce(&mut Value),
-) -> Result<Value, AuthError> {
+/// The JSON document `name`.
+fn document_value(received: &Received, name: &str) -> Result<Value, AuthError> {
     let bytes = received
         .documents
         .get(name)
         .ok_or_else(|| damaged(format!("it has no {name}")))?;
-    let mut value =
-        serde_json::from_slice(bytes).map_err(|error| damaged(format!("{name}: {error}")))?;
-    convert(&mut value);
-    Ok(value)
+    serde_json::from_slice(bytes).map_err(|error| damaged(format!("{name}: {error}")))
 }
 
 /// `value` read as `T`, refused as damaged naming the field of document
@@ -1805,120 +1828,64 @@ pub(super) fn decoded<T: serde::de::DeserializeOwned>(
     })
 }
 
-/// The document `name` as this build reads it, after `convert` brings an
-/// older format's to this one. A field it does not read, which an earlier
-/// release wrote and this one dropped, is left out.
+/// The document `name` as this build reads it. A field this build does not
+/// write is refused as damage.
 fn document<T: serde::de::DeserializeOwned>(
     received: &Received,
     name: &str,
-    convert: impl FnOnce(&mut Value),
 ) -> Result<T, AuthError> {
-    decoded(document_value(received, name, convert)?, name)
+    decoded(document_value(received, name)?, name)
 }
 
-/// Refuse what `made_by`, the Trellis release that wrote it, wrote when that
-/// is a later release than this one: a release reads what it and every
-/// earlier release write, and nothing a later one does. `what` names it.
-pub(super) fn made_here_or_earlier(made_by: &str, what: &str) -> Result<(), AuthError> {
+/// Refuse what `made_by`, the Trellis release that wrote it, wrote when
+/// release `here` does not import it: one a later release made, and one an
+/// earlier release candidate made. A release imports its own exports and
+/// every earlier stable release's, so the promise starts at the first stable
+/// release, 0.100.0; every release before it is a candidate. `what` names it.
+pub(super) fn importable(made_by: &str, here: &str, what: &str) -> Result<(), AuthError> {
     let release = |text: &str| {
         semver::Version::parse(text).map(|mut version| {
             version.build = semver::BuildMetadata::EMPTY;
             version
         })
     };
-    let here = env!("CARGO_PKG_VERSION");
     let made = release(made_by).map_err(|_| {
         AuthError::Invalid(format!(
             "{what} names {made_by:?} as the Trellis release that made it, which is not a \
             release"
         ))
     })?;
-    if made > release(here).expect("this build's version is a release") {
+    let running = release(here).expect("this build's version is a release");
+    if made > running {
         return Err(AuthError::Invalid(format!(
             "{what} was made by Trellis {made_by}, and this is Trellis {here}; import it into \
             Trellis {made_by} or later"
+        )));
+    }
+    if made < running && !made.pre.is_empty() {
+        return Err(AuthError::Invalid(format!(
+            "{what} was made by Trellis {made_by}, a release candidate before this Trellis \
+            {here}; release candidates don't import each other's exports, so import it into \
+            Trellis {made_by}"
         )));
     }
     Ok(())
 }
 
 fn parse(received: Received) -> Result<Bundle, AuthError> {
-    let format = received.format;
-    let deployment: DeploymentDocument = document(&received, DEPLOYMENT, |value| {
-        // Format 1 does not say whether the deployment was disabled; the
-        // releases that wrote it imported every deployment enabled.
-        if let (1, Some(fields)) = (format, value.as_object_mut()) {
-            fields.insert("state".into(), json!("active"));
-        }
-    })?;
+    let deployment: DeploymentDocument = document(&received, DEPLOYMENT)?;
     if deployment.deployment_id != received.manifest.deployment_id {
         return Err(damaged("its manifest names another deployment"));
     }
-    let mut report = document_value(&received, REPORT, |_| {})?;
+    let report = document_value(&received, REPORT)?;
     if !report.is_object() {
         return Err(damaged(format!("{REPORT} is not a JSON object")));
     }
-    let access = if format == 1 {
-        // Format 1 counted the roles and grants of the service's APIs and
-        // carried none of them.
-        let roles: Vec<&str> = report["roles"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|role| role["name"].as_str())
-            .collect();
-        let grants: Vec<String> = report["grants"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|grant| {
-                let capability = grant["capability"].as_str()?;
-                Some(match grant["principals"].as_str() {
-                    Some(count) => format!("{capability} ({count} held it)"),
-                    None => capability.to_owned(),
-                })
-            })
-            .collect();
-        let version = &received.manifest.trellis_version;
-        let mut recreate = Vec::new();
-        if !roles.is_empty() {
-            recreate.push(format!("the roles {}", roles.join(", ")));
-        }
-        if !grants.is_empty() {
-            recreate.push(format!(
-                "the capabilities granted directly {}",
-                grants.join(", ")
-            ));
-        }
-        let left = [
-            format!(
-                "roles and direct grants of the service's APIs: Trellis {version} made this \
-                bundle before bundles carried them{}",
-                if recreate.is_empty() {
-                    String::new()
-                } else {
-                    format!("; recreate {} by hand", recreate.join(", and "))
-                }
-            ),
-            format!(
-                "whether the deployment was disabled: Trellis {version} did not record it, so \
-                it arrives enabled"
-            ),
-        ];
-        report["roles"] = json!([]);
-        report["grants"] = json!([]);
-        match report["leftBehind"].as_array_mut() {
-            Some(behind) => behind.extend(left.into_iter().map(Value::String)),
-            None => report["leftBehind"] = json!(left),
-        }
-        AccessDocument::default()
-    } else {
-        document(&received, ACCESS, |_| {})?
-    };
-    let evidence = document(&received, EVIDENCE, |_| {})?;
-    let instances = document(&received, INSTANCES, |_| {})?;
-    let settings = document(&received, SETTINGS, |_| {})?;
-    let resources = document(&received, RESOURCES, |_| {})?;
+    let access = document(&received, ACCESS)?;
+    let evidence = document(&received, EVIDENCE)?;
+    let instances = document(&received, INSTANCES)?;
+    let settings = document(&received, SETTINGS)?;
+    let resources = document(&received, RESOURCES)?;
     Ok(Bundle {
         evidence,
         instances,
@@ -2040,8 +2007,7 @@ fn validate(bundle: &Bundle, devices: bool) -> Result<(), AuthError> {
     let deployment = &bundle.deployment;
     let deployment_id = deployment.deployment_id.as_str();
     let participant_id = deployment.participant_id.as_str();
-    // An ID of one of `kinds`, bare as rc.56 and earlier wrote them or with
-    // its kind's prefix.
+    // An ID of one of `kinds`, with its kind's prefix.
     let ulid =
         |text: &str, kinds: &[IdKind]| trellis_protocol::model::parse_id(text, kinds).is_ok();
     let (deployment_kind, instance_kind) = if devices {
@@ -2169,7 +2135,8 @@ fn validate(bundle: &Bundle, devices: bool) -> Result<(), AuthError> {
         ))?;
         let refuse = || damaged(format!("resource {} {}", resource.kind, resource.name));
         if expected != resource.resource_id
-            || !ulid(&resource.allocation_id, &[])
+            || !trellis_protocol::model::Ulid::parse(&resource.allocation_id)
+                .is_ok_and(|id| id.prefix().is_empty())
             || !resources.insert(resource.resource_id.as_str())
         {
             return Err(refuse());
@@ -3157,4 +3124,62 @@ async fn refused(
         tracing::warn!(error = %audit, "cannot audit a refused import");
     }
     error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::importable;
+
+    /// A release imports its own exports, and from the first stable release
+    /// on every earlier stable release's, into a later release candidate
+    /// too. A later release's export is refused, and so is an earlier
+    /// release candidate's, naming the release that made it.
+    #[test]
+    fn an_export_imports_into_its_own_release_and_later_stable_ones() {
+        for (made, here) in [
+            ("0.100.0-rc.57", "0.100.0-rc.57"),
+            ("0.100.0-rc.57+abc", "0.100.0-rc.57"),
+            ("0.100.0", "0.100.0"),
+            ("0.100.0", "0.101.0"),
+            ("0.100.0", "0.100.1-rc.1"),
+        ] {
+            assert!(
+                importable(made, here, "the export").is_ok(),
+                "{made} into {here}"
+            );
+        }
+        for (made, here, says) in [
+            (
+                "0.100.0-rc.56",
+                "0.100.0-rc.57",
+                "made by Trellis 0.100.0-rc.56, a release candidate before this Trellis \
+                0.100.0-rc.57; release candidates don't import each other's exports",
+            ),
+            (
+                "0.100.0-rc.57",
+                "0.100.0",
+                "a release candidate before this",
+            ),
+            (
+                "0.100.1-rc.1",
+                "0.100.1-rc.2",
+                "a release candidate before this",
+            ),
+            (
+                "0.100.0-rc.58",
+                "0.100.0-rc.57",
+                "import it into Trellis 0.100.0-rc.58 or later",
+            ),
+            (
+                "0.101.0",
+                "0.100.0",
+                "import it into Trellis 0.101.0 or later",
+            ),
+        ] {
+            let refused = importable(made, here, "the export")
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains(says), "{made} into {here}: {refused}");
+        }
+    }
 }

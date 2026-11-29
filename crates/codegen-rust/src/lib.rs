@@ -4044,7 +4044,7 @@ fn descriptors_and_facades_use_generated_support() {
 #[test]
 fn bound_models_keep_type_identity_and_additive_wire_fields() {
     let wire = serde_json::json!({
-        "principalId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "principalId": "U01ARZ3NDEKTSV4RRFFQ69G5FAV",
         "displayName": "Peer",
         "emailVerified": false,
         "futureLabel": 7

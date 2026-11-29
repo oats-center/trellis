@@ -40,7 +40,7 @@ for (const patch of [
   if (!result.ok) assert.equal(result.error.code, "ScopeMismatch");
 }
 for (const patch of [
-  { principalId: "01JY0000000000000000000009" },
+  { principalId: "U01JY0000000000000000000009" },
   { clientId: "https://other.example/native.json" },
   { runtimeId: Buffer.alloc(16, 42).toString("base64url") },
 ]) {

@@ -4,7 +4,7 @@ use super::*;
 fn latest_verified_oidc_claims_and_freshness_bound_issuance_without_removing_direct_rights() {
     let f = fixture();
     let provider = super::super::lifecycle::OidcProviderRegistration {
-        provider_id: id(),
+        provider_id: trellis_protocol::model::IdKind::OidcProvider.generate(),
         issuer: "https://identity.example".into(),
         display_name: "Identity".into(),
         client_id: "trellis".into(),
@@ -35,7 +35,7 @@ fn latest_verified_oidc_claims_and_freshness_bound_issuance_without_removing_dir
             )
         })
         .unwrap();
-    let role = id();
+    let role = trellis_protocol::model::IdKind::Role.generate();
     policy(
         &f.store,
         &f.admin,
@@ -52,7 +52,7 @@ fn latest_verified_oidc_claims_and_freshness_bound_issuance_without_removing_dir
         &f.store,
         &f.admin,
         PolicyMutation::OidcMappingPut {
-            mapping_id: id(),
+            mapping_id: trellis_protocol::model::IdKind::OidcRoleMapping.generate(),
             provider_id: provider.provider_id.clone(),
             claim_name: "/groups".into(),
             claim_value: "readers".into(),
@@ -229,7 +229,7 @@ fn issues_verifiable_authority_and_retains_it_after_restart_and_expiry() {
 #[test]
 fn union_survives_one_entitlement_path_and_required_loss_retires_the_session() {
     let f = fixture();
-    let role_id = id();
+    let role_id = trellis_protocol::model::IdKind::Role.generate();
     policy(
         &f.store,
         &f.admin,

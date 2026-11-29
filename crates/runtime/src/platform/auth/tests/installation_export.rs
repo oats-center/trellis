@@ -295,9 +295,8 @@ fn export_content(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
 }
 
 /// An export a later release made is refused before the import changes
-/// anything, naming both releases, and so is its preview. One an earlier
-/// release made imports, reading past an entry, a record kind and fields
-/// that release wrote and this one no longer reads.
+/// anything, naming both releases, and so is its preview, and so is one an
+/// earlier release candidate made. The release's own export imports.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_export_imports_only_into_its_own_release_or_a_later_one() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -348,38 +347,40 @@ async fn an_export_imports_only_into_its_own_release_or_a_later_one() {
     }
     assert!(!has_user(&target, &person).await);
 
-    let mut entries = made_by("0.100.0-rc.55");
-    for (name, bytes) in &mut entries {
-        if name != "records/users.json" {
-            continue;
-        }
-        let mut document: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-        for user in document["records"].as_array_mut().unwrap() {
-            user["droppedField"] = serde_json::json!(1);
-            if user["profile"].is_object() {
-                user["profile"]["dropped_column"] = serde_json::json!("earlier");
-            }
-        }
-        *bytes = serde_json::to_vec(&document).unwrap();
+    // An earlier release candidate's export is refused the same way, naming
+    // the release that made it: release candidates import only their own.
+    let earlier = "0.100.0-rc.55";
+    let candidate = export_content(&made_by(earlier));
+    for check in [true, false] {
+        let refused = crate::platform::import_installation(
+            &target,
+            &mut std::io::Cursor::new(&candidate),
+            check,
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            refused.contains(&format!(
+                "made by Trellis {earlier}, a release candidate before this Trellis {here}; \
+                release candidates don't import each other's exports"
+            )),
+            "{refused}"
+        );
     }
-    entries.push((
-        "records/droppedThings.json".into(),
-        serde_json::to_vec(&serde_json::json!({
-            "kind": "droppedThings", "format": 1, "records": [{}, {}]
-        }))
-        .unwrap(),
-    ));
-    entries.push(("notes/readme.txt".into(), b"earlier".to_vec()));
-    let older = export_content(&entries);
+    assert!(!has_user(&target, &person).await);
+
+    // The export as its own release made it imports.
     let report = crate::platform::import_installation(
         &target,
-        &mut std::io::Cursor::new(older),
+        &mut std::io::Cursor::new(&content),
         false,
         false,
     )
     .await
     .unwrap();
-    assert_eq!(report["source"]["trellisVersion"], "0.100.0-rc.55");
+    assert_eq!(report["source"]["trellisVersion"], here.to_string());
     assert!(has_user(&target, &person).await);
 }
 
@@ -618,7 +619,7 @@ fn read<T: rusqlite::types::FromSql>(
 /// Registers an OIDC provider for `issuer` on `store`, as `admin`.
 fn provider(store: &SqliteAuthorizationStore, admin: &str, issuer: &str) -> String {
     let registration = super::super::lifecycle::OidcProviderRegistration {
-        provider_id: id(),
+        provider_id: trellis_protocol::model::IdKind::OidcProvider.generate(),
         issuer: issuer.into(),
         display_name: "Company identity".into(),
         client_id: "trellis".into(),
@@ -651,7 +652,7 @@ fn role_mappings_move_through_disabled_providers() {
     let f = fixture();
     let switched_off = provider(&f.store, &f.admin, "https://disabled.example.com/");
     let gone = provider(&f.store, &f.admin, "https://deleted.example.com/");
-    let role = id();
+    let role = trellis_protocol::model::IdKind::Role.generate();
     policy(
         &f.store,
         &f.admin,
@@ -667,7 +668,7 @@ fn role_mappings_move_through_disabled_providers() {
     let mappings: Vec<String> = [&switched_off, &gone]
         .into_iter()
         .map(|provider| {
-            let mapping = id();
+            let mapping = trellis_protocol::model::IdKind::OidcRoleMapping.generate();
             policy(
                 &f.store,
                 &f.admin,
@@ -753,7 +754,7 @@ fn only_access_the_source_still_honours_moves() {
         },
         NOW,
     );
-    let role = id();
+    let role = trellis_protocol::model::IdKind::Role.generate();
     policy(
         &f.store,
         &f.admin,
@@ -873,11 +874,11 @@ fn consent_moves_only_where_the_new_installation_asks_the_same() {
     );
 }
 
-/// An export whose documents have the wrong JSON shape is refused, by the
-/// preview and the import alike, with an error naming the entry and the
-/// field, and nothing of it arrives: a document that is not an object, a
-/// record part that should be an object, and a State declaration that is
-/// not one.
+/// An export whose documents are not what this release writes is refused,
+/// by the preview and the import alike, with an error naming the entry and
+/// the field, and nothing of it arrives: a field, a record kind or an entry
+/// it does not write, a document that is not an object, a record part that
+/// should be an object, and a State declaration that is not one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_misshapen_export_is_refused_naming_where() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -909,14 +910,35 @@ async fn a_misshapen_export_is_refused_naming_where() {
             .1,
     )
     .unwrap();
+    let mut unread = users.clone();
     for user in users["records"].as_array_mut().unwrap() {
         user["profile"] = serde_json::json!("a profile");
+    }
+    for user in unread["records"].as_array_mut().unwrap() {
+        user["profile"]["dropped_column"] = serde_json::json!("unread");
     }
     let state = serde_json::json!({ "kind": "state", "format": 1, "records": [{
         "owner": "user", "userId": person, "namespace": "app", "name": "notes",
         "declaration": "not a declaration", "revision": 1,
     }]});
     for (content, names) in [
+        // What this release does not write: a field, a record kind and an
+        // entry.
+        (
+            changed("records/users.json", unread),
+            "records/users.json: field profile.dropped_column of a users record",
+        ),
+        (
+            changed(
+                "records/droppedThings.json",
+                serde_json::json!({ "kind": "droppedThings", "format": 1, "records": [{}] }),
+            ),
+            "it has droppedThings records, which no Trellis writes",
+        ),
+        (
+            changed("notes/readme.json", serde_json::json!({})),
+            "it has an entry notes/readme.json no Trellis writes",
+        ),
         (
             changed("records/users.json", serde_json::json!([])),
             "records/users.json is not a JSON object",

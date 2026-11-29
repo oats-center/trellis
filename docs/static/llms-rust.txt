@@ -57,7 +57,7 @@ Cargo resolved `trellis-protocol` from. Use
 `Ulid` keeps an ID's kind prefix (see IDs in the core guide) and its text as
 given; `IdKind::Job.generate()` makes an ID of a kind, and
 `parse_id(text, &[IdKind::User])` parses one from outside as one of the kinds,
-bare or prefixed, refusing another kind's.
+accepting only their prefixes and refusing a bare ULID or another kind's.
 The binding comes from the exact source the lock names (a path, a git commit,
 or a registry archive with the locked checksum), never from another
 same-version copy. A locked source missing from the local Cargo cache, or a

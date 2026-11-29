@@ -319,10 +319,12 @@ use integer `ms`, `s`, `m`, `h`, or `d`; capacities use `B`, `KiB`, `MiB`, or
 On JSON wires, 64-bit integers are canonical decimal strings, bytes are padded
 standard base64, timestamps decode RFC3339 (except leap seconds) and emit
 canonical UTC RFC3339, ULIDs are uppercase and may follow a one- or two-letter
-prefix naming the ID's kind (`U01J...` for a user; a bare ULID is still a
-`ulid`), and models are open to unknown fields. The type does not check the
-kind; a provider that takes an ID of one kind checks its prefix with the
-shared ID parser. Optional absence and nullable `null` are different. Enums retain an
+prefix naming the ID's kind (`U01J...` for a user), and models are open to
+unknown fields. A bare ULID is a `ulid` of no kind, such as an idempotency
+key or an ID a service makes for its own records. The type does not check
+the kind, since it carries both; a provider that takes an ID of one kind
+checks it with the shared ID parser, which accepts only that kind's prefix
+followed by a ULID, and refuses a bare ULID as invalid input. Optional absence and nullable `null` are different. Enums retain an
 unknown-symbol arm.
 
 ## Canonicalization and evidence

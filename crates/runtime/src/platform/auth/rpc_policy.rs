@@ -3,6 +3,7 @@
 use super::sqlite::timestamp;
 use super::Administration;
 use crate::platform::auth::blocking;
+use crate::platform::auth::rpc::{requested_id, PRINCIPAL_KINDS};
 use std::sync::Arc;
 use trellis_protocol::model::IdKind;
 
@@ -56,7 +57,10 @@ pub(crate) fn register_policy_rpc<P: ParticipantDescriptor>(
                         Administration::ManageRoles,
                     )?;
                     Ok(AuthRoleGetResponse {
-                        role: read_role(connection, &input.role_id.to_string())?,
+                        role: read_role(
+                            connection,
+                            &requested_id(&input.role_id, &[IdKind::Role])?,
+                        )?,
                         extra: Default::default(),
                     })
                 })
@@ -163,7 +167,7 @@ pub(crate) fn register_policy_rpc<P: ParticipantDescriptor>(
                     )?;
                     read_effective_access(
                         connection,
-                        &input.principal_id.to_string(),
+                        &requested_id(&input.principal_id, PRINCIPAL_KINDS)?,
                         crate::clock::unix_now(),
                     )
                 })
@@ -218,7 +222,7 @@ pub(super) fn delete_role(
 ) -> Result<AuthMutationResult, AuthError> {
     store.mutate(identity, "rpc.roles.delete", input, now, |connection| {
         let command = PolicyMutation::RoleDelete {
-            role_id: input.role_id.to_string(),
+            role_id: requested_id(&input.role_id, &[IdKind::Role])?,
             expected_revision: input.expected_revision.0 .0,
         };
         let revision =
@@ -243,8 +247,8 @@ pub(super) fn assign_role(
         input,
         now,
         |connection| {
-            let principal_id = input.principal_id.to_string();
-            let role_id = input.role_id.to_string();
+            let principal_id = requested_id(&input.principal_id, PRINCIPAL_KINDS)?;
+            let role_id = requested_id(&input.role_id, &[IdKind::Role])?;
             let command = PolicyMutation::RoleAssign {
                 principal_id: principal_id.clone(),
                 role_id: role_id.clone(),
@@ -294,7 +298,10 @@ pub(super) fn revoke_assignment(
         now,
         |connection| {
             // Resolve only after idempotency replay, inside the mutation transaction.
-            let assignment = read_assignment(connection, &input.assignment_id.to_string())?;
+            let assignment = read_assignment(
+                connection,
+                &requested_id(&input.assignment_id, &[IdKind::RoleAssignment])?,
+            )?;
             let (generation, _) = super::policy::role(connection, &assignment.role_id.to_string())?;
             if generation != assignment.role_identity_generation.0 .0 {
                 return Err(AuthError::Conflict(format!(
@@ -330,7 +337,7 @@ pub(super) fn grant_capability(
         input,
         now,
         |connection| {
-            let principal_id = input.principal_id.to_string();
+            let principal_id = requested_id(&input.principal_id, PRINCIPAL_KINDS)?;
             let capability_id = input.capability_id.to_string();
             let command = PolicyMutation::CapabilityGrant {
                 principal_id: principal_id.clone(),
@@ -384,7 +391,10 @@ pub(super) fn revoke_grant(
         input,
         now,
         |connection| {
-            let grant = read_grant(connection, &input.grant_id.to_string())?;
+            let grant = read_grant(
+                connection,
+                &requested_id(&input.grant_id, &[IdKind::Grant])?,
+            )?;
             let capability =
                 super::policy::capability(connection, &grant.capability.capability_id)?;
             if capability.identity_generation.get() != grant.capability.identity_generation.0 .0 {
@@ -494,8 +504,16 @@ pub(super) fn read_assignments(
         .query_map(
             params![
                 cursor,
-                input.principal_id.as_ref().map(ToString::to_string),
-                input.role_id.as_ref().map(ToString::to_string),
+                input
+                    .principal_id
+                    .as_ref()
+                    .map(|id| requested_id(id, PRINCIPAL_KINDS))
+                    .transpose()?,
+                input
+                    .role_id
+                    .as_ref()
+                    .map(|id| requested_id(id, &[IdKind::Role]))
+                    .transpose()?,
                 limit + 1
             ],
             |row| row.get::<_, String>(0),
@@ -528,7 +546,11 @@ pub(super) fn read_grants(
         .query_map(
             params![
                 cursor,
-                input.principal_id.as_ref().map(ToString::to_string),
+                input
+                    .principal_id
+                    .as_ref()
+                    .map(|id| requested_id(id, PRINCIPAL_KINDS))
+                    .transpose()?,
                 input.capability_id.as_ref().map(|value| value.as_ref()),
                 limit + 1
             ],

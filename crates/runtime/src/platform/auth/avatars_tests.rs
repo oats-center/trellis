@@ -76,7 +76,7 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
         .unwrap()
         .user;
     let owner = user.principal_id.to_string();
-    let provider = id();
+    let provider = trellis_protocol::model::IdKind::OidcProvider.generate();
     let registration = crate::platform::auth::lifecycle::OidcProviderRegistration {
         provider_id: provider.clone(),
         issuer: "https://identity.example".into(),

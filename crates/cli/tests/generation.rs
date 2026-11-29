@@ -308,7 +308,7 @@ api who@v1 {
     let identity = r#"
 fn main() {
     let wire = serde_json::json!({
-        "principalId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "principalId": "U01ARZ3NDEKTSV4RRFFQ69G5FAV",
         "displayName": "Peer",
         "emailVerified": true
     });
@@ -324,7 +324,7 @@ fn main() {
     use builtin_consumer::types::AuthUser;
     assert_ne!(TypeId::of::<AuthUser>(), TypeId::of::<trellis_models::trellis::AuthUser>());
     let wire = serde_json::json!({
-        "principalId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "principalId": "U01ARZ3NDEKTSV4RRFFQ69G5FAV",
         "displayName": "Peer",
         "emailVerified": true
     });

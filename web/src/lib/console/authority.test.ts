@@ -231,7 +231,7 @@ test("U28 a thrown loader is classified, not propagated", async () => {
 
 test("U29 identity change is principal and login-session scoped, not connection scoped", () => {
   const base = {
-    principalId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    principalId: "U01ARZ3NDEKTSV4RRFFQ69G5FAV",
     loginSessionId: "session-a",
     connectionId: "connection-1",
   };
@@ -252,7 +252,7 @@ test("U29 identity change is principal and login-session scoped, not connection 
   );
   equal(
     ConsoleAuthorityCore.identityChanged(base, {
-      principalId: "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      principalId: "U01ARZ3NDEKTSV4RRFFQ69G5FAW",
       loginSessionId: "session-b",
       connectionId: "connection-1",
     }),

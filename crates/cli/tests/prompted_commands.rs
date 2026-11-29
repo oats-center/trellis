@@ -1175,7 +1175,7 @@ async fn role_changes_say_why_they_are_refused() {
         "2"
     );
 
-    let missing = ulid::Ulid::generate().to_string();
+    let missing = trellis_protocol::model::IdKind::Role.generate();
     let unknown = cli.script(&["roles", "delete", &missing]).await;
     assert!(
         refused_with(&unknown, &format!("no role {missing}")),
@@ -1341,7 +1341,7 @@ async fn an_id_names_only_what_has_that_id() {
     let enabled = |shown: Value| shown["account"]["principal"]["enabled"].clone();
 
     // No user has this ID, but it is another user's username.
-    let missing = ulid::Ulid::generate().to_string();
+    let missing = trellis_protocol::model::IdKind::User.generate();
     let namesake = cli
         .json(&["users", "create", "--username", &missing.to_lowercase()])
         .await["user"]["principalId"]
@@ -1365,7 +1365,7 @@ async fn an_id_names_only_what_has_that_id() {
     );
 
     // No role has this ID, but it is another role's name.
-    let missing_role = ulid::Ulid::generate().to_string();
+    let missing_role = trellis_protocol::model::IdKind::Role.generate();
     let named = cli
         .json(&[
             "roles",
@@ -1444,7 +1444,7 @@ async fn a_deployment_id_names_only_the_deployment_with_that_id() {
 
     let mut runtime = TrellisTestRuntime::builder().start().await.unwrap();
     // No deployment has this ID, but it is another deployment's title.
-    let missing = ulid::Ulid::generate().to_string();
+    let missing = trellis_protocol::model::IdKind::ServiceDeployment.generate();
     let namesake = runtime
         .register_service::<Participant>(&missing)
         .await
@@ -1486,7 +1486,7 @@ async fn removal_acts_only_on_the_deployment_it_reports() {
     use runtime_trellis::participants::runtime_trellis_provider::Participant;
 
     let mut runtime = TrellisTestRuntime::builder().start().await.unwrap();
-    let missing = ulid::Ulid::generate().to_string();
+    let missing = trellis_protocol::model::IdKind::ServiceDeployment.generate();
     let namesake = runtime
         .register_service::<Participant>(&missing)
         .await

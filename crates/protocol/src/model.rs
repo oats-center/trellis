@@ -161,9 +161,11 @@ pub enum TimestampError {
 /// An IDL `ulid`: a canonical uppercase ULID, optionally after the one- or
 /// two-letter prefix that names its kind, such as `U` for a user.
 ///
-/// It reads and writes its text unchanged, so an ID made before prefixes,
-/// a bare ULID, stays bare. Every character is an uppercase letter or a
-/// digit, so an ID is always one NATS subject token.
+/// Every ID Trellis makes of an [`IdKind`] has its kind's prefix; a bare
+/// ULID is an ID of no kind, such as an idempotency key or an ID a service
+/// makes for itself. It reads and writes its text unchanged. Every character
+/// is an uppercase letter or a digit, so an ID is always one NATS subject
+/// token.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Ulid {
     /// The prefix's letters, padded with zeros, which no prefix holds.
@@ -217,11 +219,11 @@ impl Ulid {
         std::str::from_utf8(&self.prefix[..length]).unwrap_or_default()
     }
 
-    /// Whether this is an ID of one of `kinds`: a bare ULID, or one with
-    /// the prefix of one of them.
+    /// Whether this is an ID of one of `kinds`: one with the prefix of one
+    /// of them. A bare ULID is an ID of no kind.
     pub fn is_one_of(&self, kinds: &[IdKind]) -> bool {
         let prefix = self.prefix();
-        prefix.is_empty() || kinds.iter().any(|kind| kind.prefix() == prefix)
+        kinds.iter().any(|kind| kind.prefix() == prefix)
     }
 }
 /// The length of a canonical ULID.
@@ -374,9 +376,9 @@ impl IdKind {
 }
 
 /// Parse `text`, an ID that came from outside, as an ID of one of `kinds`:
-/// a bare ULID, as IDs made before prefixes are, or one with a prefix of one
-/// of them. It is refused when it is anything else, so what it returns is
-/// made only of uppercase letters and digits.
+/// the prefix of one of them, then a canonical ULID. It is refused when it
+/// is anything else, a bare ULID included, so what it returns is made only
+/// of uppercase letters and digits.
 pub fn parse_id(text: &str, kinds: &[IdKind]) -> Result<Ulid, UlidError> {
     let id = Ulid::parse(text)?;
     if !id.is_one_of(kinds) {
@@ -510,15 +512,15 @@ pub mod serde_base64 {
 mod tests {
     use super::{parse_id, IdKind, Ulid};
 
-    /// An ID from outside parses as the kinds it may be: bare, as rc.56
-    /// and earlier made them, or with one of their prefixes, and its text
-    /// comes back unchanged. Anything that could change a NATS subject, a
-    /// lowercase spelling, or another kind's prefix is refused.
+    /// An ID from outside parses as the kinds it may be only with one of
+    /// their prefixes, and its text comes back unchanged. A bare ULID,
+    /// anything that could change a NATS subject, a lowercase spelling, or
+    /// another kind's prefix is refused.
     #[test]
-    fn an_id_parses_bare_or_with_its_kinds_prefix_only() {
+    fn an_id_parses_only_with_its_kinds_prefix() {
         let bare = "01KQ8Z9Y2C3D4E5F6G7H8J9K0M";
         let deployments = [IdKind::ServiceDeployment, IdKind::DeviceDeployment];
-        for text in [bare.to_owned(), format!("S{bare}"), format!("D{bare}")] {
+        for text in [format!("S{bare}"), format!("D{bare}")] {
             let parsed = parse_id(&text, &deployments).unwrap();
             assert_eq!(parsed.to_string(), text);
             assert_eq!(
@@ -527,6 +529,7 @@ mod tests {
             );
         }
         for text in [
+            bare.to_owned(),
             format!("U{bare}"),
             format!("SI{bare}"),
             format!("s{bare}"),
@@ -540,7 +543,9 @@ mod tests {
         ] {
             assert!(parse_id(&text, &deployments).is_err(), "{text:?} parsed");
         }
-        // The IDL type takes any kind's prefix, and a new ID carries its own.
+        // The IDL type takes a bare ULID, an ID of no kind, and any kind's
+        // prefix; a new ID carries its own.
+        assert_eq!(Ulid::parse(bare).unwrap().prefix(), "");
         let made = IdKind::ServiceInstance.generate();
         assert!(made.starts_with("SI") && made.len() == 28, "{made}");
         assert_eq!(Ulid::parse(&made).unwrap().prefix(), "SI");

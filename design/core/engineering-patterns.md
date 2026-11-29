@@ -59,14 +59,17 @@ found, and failed. A `match` that folds `Err` into `None`, or a
 
 An ID Trellis makes is a ULID after a one- or two-letter prefix naming its
 kind (`U` user, `S` service deployment, `SI` service instance, `J` job, and
-the rest `trellis_protocol::model::IdKind` lists). An ID made before
-prefixes is a bare ULID and stays one: nothing rewrites a stored ID, since
-services keep user IDs. An ID that comes in from outside (an RPC input, a
-URL, a CLI argument, a bundle or an export) is parsed once with the shared
-parser for its kinds, `parse_id` in Rust and `parseId` in TypeScript, which
-accepts the bare form and the kinds' prefixes, and guarantees only `[0-9A-Z]`
-so the ID is one NATS subject token. Past that boundary it is not checked
-again; storage keeps no length checks on IDs.
+the rest `trellis_protocol::model::IdKind` lists). An ID that comes in from
+outside (an RPC input, a URL, a CLI argument, a bundle or an export) is
+parsed once with the shared parser for its kinds, `parse_id` in Rust and
+`parseId` in TypeScript, which accepts only the kinds' prefixes followed by a
+canonical ULID, and guarantees only `[0-9A-Z]` so the ID is one NATS subject
+token. A bare ULID is refused there like any malformed ID, and an Auth RPC
+that names a record by a bare or another kind's ID is refused as invalid
+input rather than answered "not found". IDs of no kind stay bare ULIDs:
+idempotency keys, request and event IDs, audit rows, error references,
+resource allocations and the installation's own ID. Past that boundary an
+ID is not checked again; storage keeps no length checks on IDs.
 
 ### Tests assert on error codes and types, never on prose
 

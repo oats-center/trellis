@@ -2398,8 +2398,8 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
         Array.isArray(jsonData) ||
         typeof (jsonData as Record<string, unknown>).invocationId !==
           "string" ||
-        // An operation ID, bare as earlier releases made them or with the
-        // operation prefix, as the Rust router and the clients accept.
+        // An operation ID, with the operation prefix, as the Rust router and
+        // the clients accept.
         isErr(
           parseId(
             (jsonData as Record<string, string>).invocationId,
