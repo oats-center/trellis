@@ -8,6 +8,24 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- An ID of a kind is taken only with its prefix. A bare ULID where a user,
+  deployment, role or other kinded ID belongs is refused as `ValidationError`,
+  like a malformed ID, by `parse_id` and `parseId`, by Auth RPCs that name a
+  record (a lookup no longer answers `not_found` for one), and by imports.
+  rc.57 said bare IDs were still accepted; they no longer are. IDs of no kind,
+  such as idempotency keys, stay bare.
+- Exports from release candidates import only into the same release. An
+  installation export or service bundle from an earlier release candidate is
+  refused, naming the release that made it. From 0.100.0 on, an export imports
+  into its own release and every later one. A later release's export is still
+  refused.
+- An import refuses an entry, record kind or field its release doesn't write,
+  instead of skipping it. Service bundles from rc.55 and earlier (container
+  format 1) are refused.
+- The import result's `replaces` list is always present.
+
 ## [0.100.0-rc.57] - 2026-11-28
 
 ### Changed
