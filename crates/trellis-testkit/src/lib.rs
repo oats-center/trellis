@@ -35,7 +35,7 @@ mod process;
 mod runtime;
 mod sandbox;
 
-pub use distribution::NativeSource;
+pub use distribution::{previous_release_version, NativeSource};
 pub use error::{TrellisTestError, TrellisTestErrorKind, TrellisTestStage};
 pub use identity::{
     TestClientIdentity, TestRegisteredNativeClient, TestServiceIdentity, TestUserIdentity,

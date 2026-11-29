@@ -11,6 +11,8 @@
 //!
 //! Needs `TRELLIS_TEST_SERVER_BIN`, the build under test; the earlier release
 //! is downloaded and checked against its published checksum.
+#[path = "support/previous_release.rs"]
+mod previous_release;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -516,6 +518,19 @@ async fn the_build_upgrades_the_previous_release_or_refuses_it_only_between_rele
         let version = text.trim().trim_start_matches("trellis-server ");
         semver::Version::parse(version.split('+').next().unwrap()).unwrap()
     };
+    // Decided before starting it: release candidates promise each other
+    // nothing, and this build's client need not even sign in to one.
+    let resolved = trellis_testkit::previous_release_version(&release.to_string())
+        .await
+        .unwrap();
+    if !previous_release::runs_from(
+        &resolved,
+        "the_build_upgrades_the_previous_release_or_refuses_it_only_between_release_candidates",
+        "release candidates promise each other no upgrade; this upgrade runs once the \
+        previous release is a stable release",
+    ) {
+        return;
+    }
     let mut runtime = TrellisTestRuntime::builder()
         .native(NativeSource::PreviousRelease(release.to_string()))
         .start()
@@ -524,17 +539,7 @@ async fn the_build_upgrades_the_previous_release_or_refuses_it_only_between_rele
     let previous = semver::Version::parse(runtime.server_version()).unwrap();
     assert!(previous <= release, "{previous} is newer than {release}");
     let candidates = !release.pre.is_empty() || !previous.pre.is_empty();
-    // Release candidates promise each other nothing, so this build's client
-    // need not speak to the earlier one: only the refusal is checked then.
-    let installation = if candidates {
-        eprintln!(
-            "not run: filling and verifying data, because Trellis {previous} is a release \
-            candidate this build's client does not speak to"
-        );
-        None
-    } else {
-        Some(populate(&mut runtime).await)
-    };
+    let installation = populate(&mut runtime).await;
     eprintln!(
         "upgrading {previous} to {release} ({})",
         if candidates {
@@ -595,9 +600,7 @@ async fn the_build_upgrades_the_previous_release_or_refuses_it_only_between_rele
     } else {
         eprintln!("Trellis {release} upgraded the installation");
     }
-    if let Some(installation) = &installation {
-        verify(&mut runtime, installation).await;
-    }
+    verify(&mut runtime, &installation).await;
     runtime.shutdown().await.unwrap();
 }
 

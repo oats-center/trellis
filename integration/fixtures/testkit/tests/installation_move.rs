@@ -252,20 +252,24 @@ async fn an_installation_moves_from_the_previous_release_without_setup() {
             .unwrap()
             .to_owned()
     };
-    let mut old = TrellisTestRuntime::builder()
+    // Decided before starting it: this build's client need not even sign in
+    // to an earlier release candidate.
+    let previous = trellis_testkit::previous_release_version(&release)
+        .await
+        .unwrap();
+    if !previous_release::moves_from(
+        &previous,
+        "an_installation_moves_from_the_previous_release_without_setup",
+    ) {
+        return;
+    }
+    let old = TrellisTestRuntime::builder()
         .native(NativeSource::PreviousRelease(release))
         .admin_username(ADMIN.0)
         .admin_password(ADMIN.1)
         .start()
         .await
         .unwrap();
-    if !previous_release::moves_from(
-        old.server_version(),
-        "an_installation_moves_from_the_previous_release_without_setup",
-    ) {
-        old.shutdown().await.unwrap();
-        return;
-    }
     moves(old).await;
 }
 

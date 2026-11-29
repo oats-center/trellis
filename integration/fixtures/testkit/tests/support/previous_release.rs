@@ -9,7 +9,21 @@ use std::io::Write as _;
 /// runs, is a stable release this build imports from. When it is not, this
 /// says why the move `test` does not run, on the terminal itself, past the
 /// test harness's capture, so the job's output shows it.
+#[allow(dead_code, reason = "the upgrade test uses runs_from alone")]
 pub fn moves_from(previous: &str, test: &str) -> bool {
+    runs_from(
+        previous,
+        test,
+        "release candidates import only their own exports; this move runs once the \
+        previous release is a stable release",
+    )
+}
+
+/// Whether a test against the previous release `previous` runs: only when it
+/// is a stable release, as release candidates promise each other nothing and
+/// this build's client need not even sign in to one. When it is not, this
+/// says why `test` does not run, giving `reason`, on the terminal itself.
+pub fn runs_from(previous: &str, test: &str, reason: &str) -> bool {
     let version = semver::Version::parse(previous).expect("a release version");
     if version.pre.is_empty() {
         return true;
@@ -17,8 +31,7 @@ pub fn moves_from(previous: &str, test: &str) -> bool {
     let _ = writeln!(
         std::io::stderr(),
         "{test}: not run: the previous release, Trellis {previous}, is a release candidate, \
-        and release candidates import only their own exports; this move runs once the \
-        previous release is a stable release"
+        and {reason}"
     );
     false
 }

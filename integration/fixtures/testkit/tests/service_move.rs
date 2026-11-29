@@ -218,18 +218,22 @@ async fn moved_label(runtime: &TrellisTestRuntime, seed: &str) -> String {
 /// CLI of each release, its role with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bundle_the_previous_release_exports_imports_into_this_build() {
+    // Decided before starting it: this build's client need not even sign in
+    // to an earlier release candidate.
+    let previous = trellis_testkit::previous_release_version(&release())
+        .await
+        .unwrap();
+    if !previous_release::moves_from(
+        &previous,
+        "a_bundle_the_previous_release_exports_imports_into_this_build",
+    ) {
+        return;
+    }
     let mut origin = TrellisTestRuntime::builder()
         .native(NativeSource::PreviousRelease(release()))
         .start()
         .await
         .unwrap();
-    if !previous_release::moves_from(
-        origin.server_version(),
-        "a_bundle_the_previous_release_exports_imports_into_this_build",
-    ) {
-        origin.shutdown().await.unwrap();
-        return;
-    }
     let mut new = TrellisTestRuntime::builder()
         .native(current())
         .start()

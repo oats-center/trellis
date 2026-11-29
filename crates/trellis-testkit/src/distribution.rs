@@ -161,6 +161,20 @@ async fn release_version(cache: &Path, upgraded: Option<&str>) -> Result<String,
     Ok(version)
 }
 
+/// The release [`NativeSource::PreviousRelease`] with `upgraded` resolves to,
+/// found without downloading or starting it, so a test can decide whether to
+/// run before it starts anything.
+///
+/// # Errors
+/// Fails when the release listing cannot be read, or no published release is
+/// no newer than `upgraded`.
+pub async fn previous_release_version(upgraded: &str) -> Result<String, TrellisTestError> {
+    let _ = target()?;
+    let cache = cache_dir()?;
+    private_dir(&cache)?;
+    release_version(&cache, Some(upgraded)).await
+}
+
 /// GitHub's largest release listing page.
 const RELEASES_PER_PAGE: usize = 100;
 
