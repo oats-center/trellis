@@ -8,6 +8,12 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- A Rust Live subscription whose session ends while it is about to wait now
+  sees the end instead of waiting forever, and a reader waiting during
+  activation is woken when the session becomes active.
+
 ## [0.100.0-rc.58] - 2026-11-29
 
 ### Changed
