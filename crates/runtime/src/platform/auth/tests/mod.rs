@@ -14,7 +14,7 @@ use trellis_protocol::{
     SessionAuthorityPurpose, SessionAuthorityVerificationInput, SessionAuthorityVerificationPolicy,
 };
 
-use super::sqlite::{digest, id};
+use super::sqlite::digest;
 use super::*;
 
 mod administration;
@@ -153,7 +153,7 @@ pub(super) fn resolve_authority(
 pub(super) fn mutation(actor: &str, input: &impl Serialize) -> Mutation {
     Mutation {
         actor: actor.into(),
-        request_id: id(),
+        request_id: trellis_protocol::model::IdKind::Request.generate(),
         request_digest: digest(input).unwrap(),
         session: None,
     }
@@ -179,7 +179,10 @@ pub(super) fn rotate_issuer(
 ) -> Result<trellis_protocol::SignedIssuerRotation, AuthError> {
     let input = trellis_runtime_apis::types::AuthIssuerRotateRequest {
         expected_current_key_id: store.issuer()?.key_id.into(),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     let rotation = store.rotate_issuer(&mutation(actor, &input), &input, now)?;
@@ -196,8 +199,14 @@ pub(super) fn create_user(store: &SqliteAuthorizationStore, actor: &str, now: i6
         family_name: None,
         email: None,
         identities: None,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
-        username: id().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
+        username: ulid::Ulid::generate()
+            .to_string()
+            .to_ascii_lowercase()
+            .into(),
         display_name: "Test user".to_owned().into(),
         password: None,
         extra: Default::default(),
@@ -250,9 +259,9 @@ pub(super) fn oauth_family(
         )
         .unwrap();
     let storage = super::oauth::OAuthStorage::new(Arc::new(authority), &[17; 32]).unwrap();
-    let family = id();
+    let family = ulid::Ulid::generate().to_string();
     let mut record = RefreshTokenRecord::new(
-        id(),
+        ulid::Ulid::generate().to_string(),
         oauth_as::client::ClientId::new(client),
         Some(grant.into()),
         ScopeSet::empty(),
@@ -330,7 +339,7 @@ pub(super) fn open(directory: &tempfile::TempDir, key: SigningKey) -> SqliteAuth
             avatar_external_fetch_enabled: true,
             administration: Default::default(),
             nats_sentinel: Some("sentinel-user-jwt".into()),
-            instance_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            instance_id: "IN01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
             account: account_key().into(),
             oauth_issuer: "https://auth.example".into(),
             console_origin: Some("https://trellis.example".into()),
@@ -606,7 +615,7 @@ pub(crate) fn removed_and_kept_deployments() -> (
             "participantId": participant,
             "kind": "service",
             "title": title,
-            "idempotencyKey": ulid::Ulid::generate().to_string()
+            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
         }))
         .unwrap();
         super::rpc_deployments::create_deployment(
@@ -621,7 +630,7 @@ pub(crate) fn removed_and_kept_deployments() -> (
     let remove: AuthDeploymentMutationRequest = serde_json::from_value(serde_json::json!({
         "deploymentId": removed.deployment_id,
         "expectedRevision": removed.revision,
-        "idempotencyKey": ulid::Ulid::generate().to_string()
+        "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
     super::rpc_deployments::change_deployment(

@@ -224,7 +224,11 @@ impl VerifiedIssuerMetadata {
 impl IssuerMetadata {
     /// Validate bounded, canonical identifiers and hash the complete statement.
     pub fn digest(&self) -> Result<[u8; 32], ProtocolError> {
-        validate_id(&self.request.trellis_instance_id, "trellisInstanceId")?;
+        validate_id(
+            &self.request.trellis_instance_id,
+            "trellisInstanceId",
+            &[crate::model::IdKind::Installation],
+        )?;
         decode_base64url::<32>(&self.issuer_key_id)?;
         decode_base64url::<16>(&self.request.request_nonce)?;
         validate_subject(&self.request_subject)?;
@@ -239,7 +243,11 @@ impl IssuerMetadata {
             IssuerMetadataQuery::AuthorityStatus {
                 authorization_session_id,
             } => {
-                validate_id(authorization_session_id, "authorizationSessionId")?;
+                validate_id(
+                    authorization_session_id,
+                    "authorizationSessionId",
+                    &[crate::model::IdKind::Session],
+                )?;
             }
             IssuerMetadataQuery::IssuerChain {
                 pinned_key_id,

@@ -5,7 +5,6 @@ use std::{
 };
 
 use super::super::oauth::{OAuthEngine, OAuthStorage, TokenError, TrellisTokenResponse};
-use super::super::sqlite::id;
 use super::super::tests::*;
 use super::super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -45,7 +44,7 @@ async fn managed_client_updates_select_flows_and_redeem_native_and_browser_codes
             &guest.csrf,
             &URL_SAFE_NO_PAD.encode([87; 32]),
             ("admin", "a strong bootstrap password"),
-            &id(),
+            &trellis_protocol::model::IdKind::Request.generate(),
             now,
         )
         .unwrap();
@@ -85,7 +84,7 @@ async fn managed_client_updates_select_flows_and_redeem_native_and_browser_codes
                 "development":true,
                 "impliedConsent": [],
                 "expectedRevision":revision.to_string(),
-                "idempotencyKey":id()
+                "idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()
             }))
             .unwrap();
         if kind == "browser" {
@@ -232,7 +231,7 @@ async fn cimd_client_cannot_receive_administrative_delegation_from_a_privileged_
         "token_endpoint_auth_method":"none",
         "grant_types": ["authorization_code","refresh_token"],
         "response_types": ["code"],
-        "trellis_companion": {"deploymentId":id(),"requestId":"public.Companion"}
+        "trellis_companion": {"deploymentId":trellis_protocol::model::IdKind::ServiceDeployment.generate(),"requestId":"public.Companion"}
     });
     let body = serde_json::to_vec(&metadata).unwrap();
     let mut policy = CimdPolicy::new();
@@ -363,7 +362,10 @@ async fn provisional_client_capacity_recovers_without_breaking_an_approved_refre
             observed_at: SystemTime::now(),
         }
     };
-    let approved_id = format!("https://{}.example/client.json", id().to_ascii_lowercase());
+    let approved_id = format!(
+        "https://{}.example/client.json",
+        ulid::Ulid::generate().to_string().to_ascii_lowercase()
+    );
     let mut approval = grant_request(&f.principal, &login, &f.read, &f.write, now);
     approval.client_id = approved_id.clone();
     approval.expires_at = now + 3600;
@@ -434,7 +436,10 @@ async fn provisional_client_capacity_recovers_without_breaking_an_approved_refre
         .unwrap();
     let mut abandoned = Vec::new();
     for _ in 0..128 {
-        let client_id = format!("https://{}.example/client.json", id().to_ascii_lowercase());
+        let client_id = format!(
+            "https://{}.example/client.json",
+            ulid::Ulid::generate().to_string().to_ascii_lowercase()
+        );
         engine
             .server
             .store()
@@ -455,7 +460,10 @@ async fn provisional_client_capacity_recovers_without_breaking_an_approved_refre
             .is_err());
         abandoned.push(ClientId::new(client_id));
     }
-    let next_id = format!("https://{}.example/client.json", id().to_ascii_lowercase());
+    let next_id = format!(
+        "https://{}.example/client.json",
+        ulid::Ulid::generate().to_string().to_ascii_lowercase()
+    );
     assert!(matches!(
         engine
             .server
@@ -924,7 +932,7 @@ pub(in crate::platform::auth) async fn dpop_with_nonce(
         "htm":"POST",
         "htu":token_uri,
         "iat":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
-        "jti":id(),
+        "jti":ulid::Ulid::generate().to_string(),
         "trellis_runtime_id":runtime,
         "trellis_nats_jkt": URL_SAFE_NO_PAD.encode(Sha256::digest(
                 super::super::sqlite::json(&public).unwrap().as_bytes(),
@@ -1555,7 +1563,10 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
             ("username", "admin"),
             ("password", "a strong bootstrap password"),
             ("csrf", &csrf),
-            ("request_id", &id()),
+            (
+                "request_id",
+                &trellis_protocol::model::IdKind::Request.generate(),
+            ),
         ])
         .send()
         .await
@@ -1573,7 +1584,13 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         .post(format!("{origin}/portal/logout"))
         .header("Origin", &origin)
         .header("Cookie", &guest_cookie)
-        .form(&[("csrf", &csrf), ("request_id", &id())])
+        .form(&[
+            ("csrf", &csrf),
+            (
+                "request_id",
+                &trellis_protocol::model::IdKind::Request.generate(),
+            ),
+        ])
         .send()
         .await
         .unwrap();
@@ -1585,7 +1602,13 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         .post(format!("{origin}/portal/logout"))
         .header("Origin", &origin)
         .header("Cookie", &authenticated_cookie)
-        .form(&[("csrf", &csrf), ("request_id", &id())])
+        .form(&[
+            ("csrf", &csrf),
+            (
+                "request_id",
+                &trellis_protocol::model::IdKind::Request.generate(),
+            ),
+        ])
         .send()
         .await
         .unwrap();
@@ -1594,7 +1617,13 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         .post(format!("{origin}/portal/logout"))
         .header("Origin", &origin)
         .header("Cookie", &authenticated_cookie)
-        .form(&[("csrf", &csrf), ("request_id", &id())])
+        .form(&[
+            ("csrf", &csrf),
+            (
+                "request_id",
+                &trellis_protocol::model::IdKind::Request.generate(),
+            ),
+        ])
         .send()
         .await
         .unwrap();
@@ -2022,7 +2051,7 @@ fn portal_local_login_rotates_cookie_survives_restart_and_logout_invalidates_ret
     let f = fixture();
     let guest = f.store.create_portal_session(NOW).unwrap();
     let replacement = URL_SAFE_NO_PAD.encode([19; 32]);
-    let request_id = id();
+    let request_id = trellis_protocol::model::IdKind::Request.generate();
     assert!(f
         .store
         .portal_local_login(
@@ -2124,7 +2153,7 @@ async fn oauth_authorization_redirect_login_consent_and_redemption_bind_the_same
         .unwrap();
     let key = EcdsaP256Key::generate("native-flow");
     let verifier = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
-    let state = id();
+    let state = ulid::Ulid::generate().to_string();
     let mut authorize = url::Url::parse(&format!("{origin}/authorize")).unwrap();
     authorize.query_pairs_mut().extend_pairs([
         ("client_id", "native-client".to_owned()),
@@ -2466,7 +2495,13 @@ async fn oauth_authorization_redirect_login_consent_and_redemption_bind_the_same
         .post(format!("{origin}/portal/logout"))
         .header("Origin", &origin)
         .header("Cookie", cookie)
-        .form(&[("csrf", &csrf), ("request_id", &id())])
+        .form(&[
+            ("csrf", &csrf),
+            (
+                "request_id",
+                &trellis_protocol::model::IdKind::Request.generate(),
+            ),
+        ])
         .send()
         .await
         .unwrap();
@@ -2496,7 +2531,10 @@ async fn people_create_their_own_account_only_where_the_installation_and_the_app
             title: "Members".to_string().into(),
             description: String::new().into(),
             capability_ids: vec![f.read.clone().into()],
-            idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+            idempotency_key: trellis_protocol::model::Ulid::generate_for(
+                trellis_protocol::model::IdKind::IdempotencyKey,
+            )
+            .into(),
             assign_to_new_users: true,
             extra: Default::default(),
         };
@@ -2511,7 +2549,10 @@ async fn people_create_their_own_account_only_where_the_installation_and_the_app
                 local_sign_up: true,
                 password_min_length: 12.into(),
                 expected_revision: AuthRevision(1u64.into()),
-                idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+                idempotency_key: trellis_protocol::model::Ulid::generate_for(
+                    trellis_protocol::model::IdKind::IdempotencyKey,
+                )
+                .into(),
                 extra: Default::default(),
             };
             super::super::sign_in::update(&f.store, &mutation(&f.admin, &open), &open, now)
@@ -2548,7 +2589,7 @@ async fn people_create_their_own_account_only_where_the_installation_and_the_app
                     URL_SAFE_NO_PAD.encode(Sha256::digest(b"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG")),
                 ),
                 ("code_challenge_method", "S256".into()),
-                ("state", id()),
+                ("state", ulid::Ulid::generate().to_string()),
                 ("dpop_jkt", key.public_jwk().thumbprint()),
                 (
                     "trellis_dpop_jwk",
@@ -2638,7 +2679,10 @@ async fn people_create_their_own_account_only_where_the_installation_and_the_app
                 extra: Default::default(),
             },
             expected_revision: AuthRevision(1u64.into()),
-            idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+            idempotency_key: trellis_protocol::model::Ulid::generate_for(
+                trellis_protocol::model::IdKind::IdempotencyKey,
+            )
+            .into(),
             extra: Default::default(),
         };
         let allowed = super::super::rpc_credentials::update_client_sign_up(

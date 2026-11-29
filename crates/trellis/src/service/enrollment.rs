@@ -83,7 +83,7 @@ async fn signed_post(
     mut fields: serde_json::Value,
 ) -> Result<serde_json::Value, TrellisClientError> {
     let identity = SessionAuth::from_seed_base64url(seed)?;
-    let request_id = ulid::Ulid::generate().to_string();
+    let request_id = trellis_protocol::model::IdKind::Request.generate();
     let http = crate::client::http_client_builder(roots)?
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))

@@ -36,7 +36,7 @@ async fn claimed(admin: &TrellisClient, server: &NativeOAuthServer, title: &str)
                 "title": title,
                 "instanceTitle": title,
                 "identityPublicKey": session_public_key(&seed).unwrap(),
-                "idempotencyKey": ulid::Ulid::generate().to_string(),
+                "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
             }),
         )
         .await

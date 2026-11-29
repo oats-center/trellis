@@ -158,14 +158,13 @@ pub enum TimestampError {
     Range,
 }
 
-/// An IDL `ulid`: a canonical uppercase ULID, optionally after the one- or
-/// two-letter prefix that names its kind, such as `U` for a user.
+/// An IDL `ulid`: an ID Trellis makes, the one- or two-letter prefix that
+/// names its kind, such as `U` for a user, then a canonical uppercase ULID.
 ///
-/// Every ID Trellis makes of an [`IdKind`] has its kind's prefix; a bare
-/// ULID is an ID of no kind, such as an idempotency key or an ID a service
-/// makes for itself. It reads and writes its text unchanged. Every character
-/// is an uppercase letter or a digit, so an ID is always one NATS subject
-/// token.
+/// Every character is an uppercase letter or a digit, so an ID is always one
+/// NATS subject token. It reads and writes its text unchanged. A ULID without
+/// a prefix is not one; an ID a service makes for its own records is a
+/// [`BareUlid`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Ulid {
     /// The prefix's letters, padded with zeros, which no prefix holds.
@@ -173,34 +172,27 @@ pub struct Ulid {
     value: ulid::Ulid,
 }
 impl Ulid {
-    /// Parse a canonical ULID with an optional prefix of one or two
-    /// uppercase letters.
+    /// Parse a canonical ULID after a prefix of one or two uppercase
+    /// letters. The prefix is not checked against the kinds; [`parse_id`]
+    /// does that.
     pub fn parse(value: &str) -> Result<Self, UlidError> {
         let split = value.len().saturating_sub(ULID_LENGTH);
         let (prefix, rest) = value
             .split_at_checked(split)
             .ok_or(UlidError::NonCanonical)?;
+        if prefix.is_empty() {
+            return Err(UlidError::Bare);
+        }
         if prefix.len() > 2 || !prefix.bytes().all(|byte| byte.is_ascii_uppercase()) {
             return Err(UlidError::Prefix);
         }
-        let parsed = rest.parse::<ulid::Ulid>().map_err(UlidError::Invalid)?;
-        if parsed.to_string() != rest {
-            return Err(UlidError::NonCanonical);
-        }
+        let parsed = canonical_ulid(rest)?;
         let mut letters = [0; 2];
         letters[..prefix.len()].copy_from_slice(prefix.as_bytes());
         Ok(Self {
             prefix: letters,
             value: parsed,
         })
-    }
-
-    /// Generate a new bare ULID from the current time and system randomness.
-    pub fn generate() -> Self {
-        Self {
-            prefix: [0; 2],
-            value: ulid::Ulid::generate(),
-        }
     }
 
     /// Generate a new ID of `kind`: its prefix, then a new ULID.
@@ -213,21 +205,29 @@ impl Ulid {
         }
     }
 
-    /// The prefix naming the ID's kind; empty for a bare ULID.
+    /// The prefix naming the ID's kind.
     pub fn prefix(&self) -> &str {
         let length = self.prefix.iter().take_while(|byte| **byte != 0).count();
         std::str::from_utf8(&self.prefix[..length]).unwrap_or_default()
     }
 
     /// Whether this is an ID of one of `kinds`: one with the prefix of one
-    /// of them. A bare ULID is an ID of no kind.
+    /// of them.
     pub fn is_one_of(&self, kinds: &[IdKind]) -> bool {
         let prefix = self.prefix();
         kinds.iter().any(|kind| kind.prefix() == prefix)
     }
 }
-/// The length of a canonical ULID.
+/// The length of a canonical ULID, and of a random token after its prefix.
 const ULID_LENGTH: usize = 26;
+/// Parse `text` as a canonical uppercase ULID and nothing else.
+fn canonical_ulid(text: &str) -> Result<ulid::Ulid, UlidError> {
+    let parsed = text.parse::<ulid::Ulid>().map_err(UlidError::Invalid)?;
+    if parsed.to_string() != text {
+        return Err(UlidError::NonCanonical);
+    }
+    Ok(parsed)
+}
 impl std::fmt::Display for Ulid {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.prefix())?;
@@ -250,7 +250,45 @@ impl<'de> Deserialize<'de> for Ulid {
         Self::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
-/// Invalid or non-canonical ULID.
+
+/// An IDL `bare_ulid`: a canonical uppercase ULID with no prefix, for the IDs
+/// a service makes for its own records. Trellis never makes one.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct BareUlid(ulid::Ulid);
+impl BareUlid {
+    /// Parse a canonical uppercase ULID with nothing before it.
+    pub fn parse(value: &str) -> Result<Self, UlidError> {
+        canonical_ulid(value).map(Self)
+    }
+
+    /// Generate a new ULID from the current time and system randomness.
+    pub fn generate() -> Self {
+        Self(ulid::Ulid::generate())
+    }
+}
+impl std::fmt::Display for BareUlid {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+impl std::str::FromStr for BareUlid {
+    type Err = UlidError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+impl Serialize for BareUlid {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+impl<'de> Deserialize<'de> for BareUlid {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Invalid or non-canonical ID.
 #[derive(Debug, thiserror::Error)]
 pub enum UlidError {
     /// The value is not a ULID.
@@ -259,12 +297,19 @@ pub enum UlidError {
     /// The value does not use uppercase canonical spelling.
     #[error("ULID must use uppercase canonical spelling")]
     NonCanonical,
+    /// A ULID with no prefix where an ID of a kind belongs.
+    #[error("an ID starts with the prefix naming its kind")]
+    Bare,
     /// What comes before the ULID is not one or two uppercase letters.
     #[error("an ID's prefix is one or two uppercase letters")]
     Prefix,
     /// The prefix names another kind of ID.
     #[error("{0} is not {1}")]
     Kind(String, &'static str),
+    /// A random token without its kind's prefix and 26 characters of
+    /// uppercase Crockford base32 holding 128 bits.
+    #[error("{0} is not {1}")]
+    Token(String, &'static str),
 }
 
 /// A kind of ID Trellis makes, each with its own prefix.
@@ -313,6 +358,55 @@ pub enum IdKind {
     LinkedSignIn,
     /// A service export (`X`).
     Export,
+    /// A request (`RQ`).
+    Request,
+    /// The reference of a failure, shown to users (`ER`).
+    ErrorReference,
+    /// An event (`EV`).
+    Event,
+    /// An entry in the security audit (`AU`).
+    Audit,
+    /// An idempotency key, which callers make (`IK`).
+    IdempotencyKey,
+    /// The allocation behind a resource (`AL`).
+    Allocation,
+    /// A Trellis installation (`IN`).
+    Installation,
+    /// A webhook delivery (`WD`).
+    WebhookDelivery,
+    /// One attempt to deliver a webhook request (`WA`).
+    WebhookAttempt,
+    /// A health heartbeat (`HB`).
+    Heartbeat,
+    /// An OAuth grant: the delegation an app holds (`OG`).
+    OauthGrant,
+    /// A Portal session (`PS`).
+    PortalSession,
+    /// An OAuth authorization in progress (`OT`).
+    OauthTransaction,
+    /// Enforcement work after a revocation or change (`WK`).
+    EnforcementWork,
+    /// A connection's attachment to the broker (`AT`).
+    Attachment,
+    /// A device connection while it activates (`CN`).
+    Connection,
+    /// The consent shown to a user once (`CP`).
+    ConsentPresentation,
+    /// A notice to an API's providers (`NT`).
+    ProviderNotice,
+    /// The holder of a claim or lease: a worker, an executor or one claim
+    /// of queued work (`OW`).
+    Owner,
+    /// A job submission (`JS`).
+    JobSubmission,
+    /// A job waiting on another (`JW`).
+    JobWait,
+    /// A projection of the health history (`PJ`).
+    Projection,
+    /// A running process that has no instance ID of its own (`PI`).
+    ProcessInstance,
+    /// A password reset or sign-in link waiting to be completed (`AF`).
+    AccountFlow,
 }
 impl IdKind {
     /// The prefix this kind's IDs start with.
@@ -339,6 +433,30 @@ impl IdKind {
             Self::OidcRoleMapping => "OM",
             Self::LinkedSignIn => "L",
             Self::Export => "X",
+            Self::Request => "RQ",
+            Self::ErrorReference => "ER",
+            Self::Event => "EV",
+            Self::Audit => "AU",
+            Self::IdempotencyKey => "IK",
+            Self::Allocation => "AL",
+            Self::Installation => "IN",
+            Self::WebhookDelivery => "WD",
+            Self::WebhookAttempt => "WA",
+            Self::Heartbeat => "HB",
+            Self::OauthGrant => "OG",
+            Self::PortalSession => "PS",
+            Self::OauthTransaction => "OT",
+            Self::EnforcementWork => "WK",
+            Self::Attachment => "AT",
+            Self::Connection => "CN",
+            Self::ConsentPresentation => "CP",
+            Self::ProviderNotice => "NT",
+            Self::Owner => "OW",
+            Self::JobSubmission => "JS",
+            Self::JobWait => "JW",
+            Self::Projection => "PJ",
+            Self::ProcessInstance => "PI",
+            Self::AccountFlow => "AF",
         }
     }
 
@@ -366,6 +484,30 @@ impl IdKind {
             Self::OidcRoleMapping => "an OIDC role mapping ID",
             Self::LinkedSignIn => "a linked sign-in ID",
             Self::Export => "an export ID",
+            Self::Request => "a request ID",
+            Self::ErrorReference => "an error reference",
+            Self::Event => "an event ID",
+            Self::Audit => "an audit entry ID",
+            Self::IdempotencyKey => "an idempotency key",
+            Self::Allocation => "an allocation ID",
+            Self::Installation => "an installation ID",
+            Self::WebhookDelivery => "a webhook delivery ID",
+            Self::WebhookAttempt => "a webhook attempt ID",
+            Self::Heartbeat => "a heartbeat ID",
+            Self::OauthGrant => "an OAuth grant ID",
+            Self::PortalSession => "a Portal session ID",
+            Self::OauthTransaction => "an OAuth transaction ID",
+            Self::EnforcementWork => "an enforcement work ID",
+            Self::Attachment => "an attachment ID",
+            Self::Connection => "a connection ID",
+            Self::ConsentPresentation => "a consent presentation ID",
+            Self::ProviderNotice => "a provider notice ID",
+            Self::Owner => "an owner ID",
+            Self::JobSubmission => "a job submission ID",
+            Self::JobWait => "a job wait ID",
+            Self::Projection => "a projection ID",
+            Self::ProcessInstance => "a process instance ID",
+            Self::AccountFlow => "an account flow ID",
         }
     }
 
@@ -388,6 +530,91 @@ pub fn parse_id(text: &str, kinds: &[IdKind]) -> Result<Ulid, UlidError> {
         ));
     }
     Ok(id)
+}
+
+/// A kind of random token Trellis makes: its prefix, then 128 random bits as
+/// 26 characters of uppercase Crockford base32, the alphabet of a ULID.
+///
+/// A token is a capability: whoever knows it may use it. So it is not a
+/// ULID, which carries only 80 random bits after a timestamp, and is not
+/// made monotonically.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum TokenKind {
+    /// The path segment of a webhook URL (`WH`).
+    WebhookUrl,
+    /// A transfer (`TR`).
+    Transfer,
+    /// A Live session (`LS`).
+    LiveSession,
+    /// The opening of a Live observation or session (`LO`).
+    LiveOpen,
+    /// A Live challenge (`LC`).
+    LiveChallenge,
+}
+impl TokenKind {
+    /// The prefix this kind's tokens start with.
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::WebhookUrl => "WH",
+            Self::Transfer => "TR",
+            Self::LiveSession => "LS",
+            Self::LiveOpen => "LO",
+            Self::LiveChallenge => "LC",
+        }
+    }
+
+    /// The kind's name in words, for an error.
+    pub const fn noun(self) -> &'static str {
+        match self {
+            Self::WebhookUrl => "a webhook URL ID",
+            Self::Transfer => "a transfer ID",
+            Self::LiveSession => "a Live session ID",
+            Self::LiveOpen => "a Live open ID",
+            Self::LiveChallenge => "a Live challenge ID",
+        }
+    }
+
+    /// A new token of this kind from the operating system's random number
+    /// generator.
+    ///
+    /// # Errors
+    ///
+    /// Returns the generator's error when it fails.
+    pub fn generate(self) -> Result<String, getrandom::Error> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes)?;
+        // The 26-character Crockford base32 of the 128 bits.
+        let random = ulid::Ulid::from_bytes(bytes);
+        Ok(format!("{}{random}", self.prefix()))
+    }
+}
+
+/// Check `text`, a token that came from outside, as a token of `kind`: its
+/// prefix, then 26 characters of uppercase Crockford base32 holding 128 bits.
+///
+/// # Errors
+///
+/// Returns [`UlidError::Token`] for anything else.
+pub fn parse_token(text: &str, kind: TokenKind) -> Result<&str, UlidError> {
+    let refused = || UlidError::Token(text.to_owned(), kind.noun());
+    let random = text.strip_prefix(kind.prefix()).ok_or_else(refused)?;
+    // 26 characters hold 130 bits; the first holds only the top three, so it
+    // is at most `7`.
+    let crockford = |byte: u8| {
+        matches!(
+            byte,
+            b'0'..=b'9' | b'A'..=b'H' | b'J' | b'K' | b'M' | b'N' | b'P'..=b'T' | b'V'..=b'Z'
+        )
+    };
+    let bytes = random.as_bytes();
+    if bytes.len() != ULID_LENGTH
+        || !matches!(bytes[0], b'0'..=b'7')
+        || !bytes.iter().copied().all(crockford)
+    {
+        return Err(refused());
+    }
+    Ok(text)
 }
 
 /// Standard serializable fields carried by declared errors.
@@ -510,7 +737,7 @@ pub mod serde_base64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_id, IdKind, Ulid};
+    use super::{parse_id, parse_token, BareUlid, IdKind, TokenKind, Ulid};
 
     /// An ID from outside parses as the kinds it may be only with one of
     /// their prefixes, and its text comes back unchanged. A bare ULID,
@@ -543,13 +770,95 @@ mod tests {
         ] {
             assert!(parse_id(&text, &deployments).is_err(), "{text:?} parsed");
         }
-        // The IDL type takes a bare ULID, an ID of no kind, and any kind's
-        // prefix; a new ID carries its own.
-        assert_eq!(Ulid::parse(bare).unwrap().prefix(), "");
+        // The IDL `ulid` takes any kind's prefix but never a bare ULID; a
+        // new ID carries its own prefix.
+        assert!(Ulid::parse(bare).is_err());
+        assert!(serde_json::from_value::<Ulid>(serde_json::json!(bare)).is_err());
         let made = IdKind::ServiceInstance.generate();
         assert!(made.starts_with("SI") && made.len() == 28, "{made}");
         assert_eq!(Ulid::parse(&made).unwrap().prefix(), "SI");
         assert!(parse_id(&made, &[IdKind::ServiceInstance]).is_ok());
         assert!(parse_id(&made, &[IdKind::ServiceDeployment]).is_err());
+        // A service's own records take a bare ULID and nothing else.
+        assert_eq!(BareUlid::parse(bare).unwrap().to_string(), bare);
+        assert!(BareUlid::parse(&made).is_err());
+        assert!(BareUlid::parse(&bare.to_ascii_lowercase()).is_err());
+    }
+
+    /// The kinds that used to be bare parse with their own prefix only: not
+    /// bare, not lowercase, not another kind's prefix, not one character
+    /// short or long.
+    #[test]
+    fn the_formerly_bare_kinds_parse_only_with_their_own_prefix() {
+        let kinds = [
+            (IdKind::Request, "RQ"),
+            (IdKind::ErrorReference, "ER"),
+            (IdKind::Event, "EV"),
+            (IdKind::Audit, "AU"),
+            (IdKind::IdempotencyKey, "IK"),
+            (IdKind::Allocation, "AL"),
+            (IdKind::Installation, "IN"),
+            (IdKind::WebhookDelivery, "WD"),
+            (IdKind::WebhookAttempt, "WA"),
+            (IdKind::Heartbeat, "HB"),
+            (IdKind::OauthGrant, "OG"),
+            (IdKind::PortalSession, "PS"),
+            (IdKind::OauthTransaction, "OT"),
+        ];
+        for (kind, prefix) in kinds {
+            let made = kind.generate();
+            assert_eq!(&made[..2], prefix);
+            assert_eq!(parse_id(&made, &[kind]).unwrap().to_string(), made);
+            let ulid = &made[2..];
+            let other = if kind == IdKind::Request {
+                IdKind::ErrorReference
+            } else {
+                IdKind::Request
+            };
+            for wrong in [
+                ulid.to_owned(),
+                made.to_ascii_lowercase(),
+                format!("{}{ulid}", prefix.to_ascii_lowercase()),
+                format!("{}{ulid}", other.prefix()),
+                made[..made.len() - 1].to_owned(),
+                format!("{made}0"),
+            ] {
+                assert!(parse_id(&wrong, &[kind]).is_err(), "{wrong:?} parsed");
+            }
+        }
+    }
+
+    /// A random token parses only as its own kind, with 26 Crockford
+    /// characters holding 128 bits, and two tokens differ.
+    #[test]
+    fn a_random_token_parses_only_as_its_kind() {
+        for kind in [TokenKind::WebhookUrl, TokenKind::Transfer] {
+            let made = kind.generate().unwrap();
+            assert_eq!(made.len(), 28, "{made}");
+            assert!(made.starts_with(kind.prefix()));
+            assert_eq!(parse_token(&made, kind).unwrap(), made);
+            assert_ne!(kind.generate().unwrap(), made);
+            let random = &made[2..];
+            let other = if kind == TokenKind::Transfer {
+                TokenKind::WebhookUrl
+            } else {
+                TokenKind::Transfer
+            };
+            for wrong in [
+                random.to_owned(),
+                made.to_ascii_lowercase(),
+                format!("{}{random}", other.prefix()),
+                format!("{}{random}", kind.prefix().to_ascii_lowercase()),
+                made[..made.len() - 1].to_owned(),
+                format!("{made}0"),
+                // 130 bits, more than a token holds.
+                format!("{}8{}", kind.prefix(), &random[1..]),
+                // `U` is not Crockford.
+                format!("{}0{}U", kind.prefix(), &random[1..25]),
+                format!("{}{}.>", kind.prefix(), &random[..24]),
+            ] {
+                assert!(parse_token(&wrong, kind).is_err(), "{wrong:?} parsed");
+            }
+        }
     }
 }

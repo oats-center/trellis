@@ -126,13 +126,16 @@ where
                 message: "live opening omitted its open id".to_owned(),
             }]),
         })?;
-    trellis_protocol::parse_nonce(open_id, ["openId"]).map_err(|error| {
-        ServerError::Validation {
-            issues: Box::new(vec![ValidationIssue {
-                path: "/openId".to_owned(),
-                message: error.to_string(),
-            }]),
-        }
+    trellis_protocol::parse_nonce(
+        open_id,
+        trellis_protocol::model::TokenKind::LiveOpen,
+        ["openId"],
+    )
+    .map_err(|error| ServerError::Validation {
+        issues: Box::new(vec![ValidationIssue {
+            path: "/openId".to_owned(),
+            message: error.to_string(),
+        }]),
     })?;
     let receive_max_payload_bytes = value
         .get("receiveMaxPayloadBytes")
@@ -230,13 +233,16 @@ pub(crate) fn parse_operation_watch_open(
             }]),
         });
     }
-    trellis_protocol::parse_nonce(&open.observation.open_id, ["openId"]).map_err(|error| {
-        ServerError::Validation {
-            issues: Box::new(vec![ValidationIssue {
-                path: "/observation/openId".to_owned(),
-                message: error.to_string(),
-            }]),
-        }
+    trellis_protocol::parse_nonce(
+        &open.observation.open_id,
+        trellis_protocol::model::TokenKind::LiveOpen,
+        ["openId"],
+    )
+    .map_err(|error| ServerError::Validation {
+        issues: Box::new(vec![ValidationIssue {
+            path: "/observation/openId".to_owned(),
+            message: error.to_string(),
+        }]),
     })?;
     if open.operation_id.is_empty() {
         return Err(ServerError::Validation {

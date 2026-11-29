@@ -70,7 +70,7 @@ async fn transient_previews_preserve_durable_progress_through_completion() {
                 "principalId":me.principal.principal_id,
                 "capabilityId":capability,
                 "expectedRevision":"0",
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
             })))
             .await
             .unwrap();
@@ -215,7 +215,7 @@ async fn signed_cancel_waits_for_the_handlers_joined_blocking_child() {
                 "principalId":me.principal.principal_id,
                 "capabilityId":capability,
                 "expectedRevision":"0",
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
             })))
             .await
             .unwrap();
@@ -336,7 +336,7 @@ async fn rust_successor_resumes_interrupted_cancellation_before_terminal_acknowl
                 "principalId":me.principal.principal_id,
                 "capabilityId":capability,
                 "expectedRevision":"0",
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
             })))
             .await
             .unwrap();
@@ -432,7 +432,7 @@ async fn cancelled_operation_recovers_cleanup_after_its_provider_process_is_kill
                 "principalId":me.principal.principal_id,
                 "capabilityId":capability,
                 "expectedRevision":"0",
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
             })))
             .await
             .unwrap();
@@ -458,9 +458,7 @@ async fn cancelled_operation_recovers_cleanup_after_its_provider_process_is_kill
     let start_worker = |hold_cleanup| {
         let mut process = tokio::process::Command::new(node.trim());
         process
-            .args([
-                "ts/packages/trellis/native/operation_lifecycle_worker.ts",
-            ])
+            .args(["ts/packages/trellis/native/operation_lifecycle_worker.ts"])
             .current_dir("../../..")
             .env("NODE_EXTRA_CA_CERTS", runtime.trust_roots()[0].clone())
             .stdin(Stdio::piped())

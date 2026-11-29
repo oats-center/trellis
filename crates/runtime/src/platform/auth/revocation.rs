@@ -8,7 +8,7 @@ use trellis_runtime_apis::{apis::trellis_auth_v1::events, types::AuthSecurityEve
 use super::authorization_sessions::{loses_authority, session_credential};
 use super::policy::evaluate;
 use super::sqlite::{
-    decode, digest, id, json, AuthError, Connection, Mutation, SqliteAuthorizationStore,
+    decode, digest, json, AuthError, Connection, Mutation, SqliteAuthorizationStore,
 };
 
 fn enqueue_attachment_event<D>(
@@ -29,7 +29,10 @@ where
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let event = AuthSecurityEvent {
-        event_id: id().parse().map_err(|_| AuthError::Unavailable)?,
+        event_id: trellis_protocol::model::IdKind::Event
+            .generate()
+            .parse()
+            .map_err(|_| AuthError::Unavailable)?,
         occurred_at: super::sqlite::timestamp(now)?,
         principal_id: Some(principal.parse().map_err(|_| AuthError::Unavailable)?),
         authorization_session_id: Some(session.parse().map_err(|_| AuthError::Unavailable)?),
@@ -95,7 +98,7 @@ pub(super) fn enqueue_scope(
     scope: &EnforcementScope,
     now: i64,
 ) -> Result<String, AuthError> {
-    let work = id();
+    let work = trellis_protocol::model::IdKind::EnforcementWork.generate();
     let encoded = json(scope)?;
     // Work naming one credential or identity takes the targeted lane, so a
     // revocation never waits behind a scan of every session.
@@ -425,7 +428,7 @@ impl SqliteAuthorizationStore {
                 };
             let policy = self.compile_transport(connection, &plan, &issued.authority.unsigned)?;
             let attachment = Attachment {
-                attachment_id: id(),
+                attachment_id: trellis_protocol::model::IdKind::Attachment.generate(),
                 server_id: server_id.into(),
                 broker_client_id,
                 authorization_session_id: issued
@@ -788,7 +791,7 @@ impl SqliteAuthorizationStore {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut effects = Vec::new();
             for (action_id, kind, payload, attempts) in rows {
-                let claim_token = id();
+                let claim_token = trellis_protocol::model::IdKind::Owner.generate();
                 connection.execute(
                     "UPDATE auth_post_commit_actions \
                     SET claimed_until=?1,claim_token=?2 \

@@ -43,7 +43,7 @@ fn caller(f: &Fixture, issued: &IssuedAuthority) -> AuthenticatedCaller {
         action: "Get".into(),
         subject: "documents.Get".into(),
         reply_subject: Some(format!("{}.reply", issued.authority.unsigned.inbox_prefix)),
-        request_id: id(),
+        request_id: trellis_protocol::model::IdKind::Request.generate(),
         issued_at: NOW,
     };
     let payload = br#"{"id":"document"}"#;

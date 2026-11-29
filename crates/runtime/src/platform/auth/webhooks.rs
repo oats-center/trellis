@@ -6,7 +6,6 @@
 use crate::platform::auth::rpc::{requested_id, DEPLOYMENT_KINDS};
 use std::collections::{BTreeMap, BTreeSet};
 
-use base64::Engine as _;
 use rusqlite::{params, OptionalExtension};
 use trellis_idl::{ResourceDefinition, WebhookDefinition, WebhookVerifier};
 use trellis_runtime_apis::__types::trellis::{
@@ -19,9 +18,11 @@ use super::oauth::storage::OAuthStorage;
 use super::sqlite::{decode, Connection, Mutation, SqliteAuthorizationStore};
 use super::AuthError;
 
-/// A new random URL ID: 128 random bits as 22 characters of base64url.
-fn url_id() -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>())
+/// A new random URL ID: `WH`, then 128 random bits.
+fn url_id() -> Result<String, AuthError> {
+    trellis_protocol::model::TokenKind::WebhookUrl
+        .generate()
+        .map_err(|_| AuthError::Unavailable)
 }
 
 /// The URL's service segment: the deployment's name, lowercased, with runs of
@@ -66,7 +67,7 @@ pub(super) fn declare_endpoint(
         connection.execute(
             "INSERT INTO auth_webhook_urls(url_id,deployment_id,endpoint,current,created_at) \
             VALUES(?1,?2,?3,1,?4)",
-            params![url_id(), deployment, endpoint, now],
+            params![url_id()?, deployment, endpoint, now],
         )?;
     }
     Ok(())
@@ -144,7 +145,7 @@ pub(super) fn update(
                 connection.execute(
                     "INSERT INTO auth_webhook_urls(url_id,deployment_id,endpoint,current,created_at) \
                     VALUES(?1,?2,?3,1,?4)",
-                    params![url_id(), deployment, endpoint, now],
+                    params![url_id()?, deployment, endpoint, now],
                 )?;
                 enabled
             }

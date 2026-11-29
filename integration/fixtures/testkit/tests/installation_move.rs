@@ -36,6 +36,7 @@ use trellis_rs::auth::{discover_native_oauth, NativeCredentialScope, NativeOAuth
 use trellis_rs::client::{DeviceConnectOptions, UserConnectOptions};
 use trellis_rs::generated::{Client, ParticipantDescriptor};
 use trellis_rs::jobs::JobProcessError;
+use trellis_rs::protocol::model::IdKind;
 use trellis_rs::service::ServiceConnectOptions;
 use trellis_runtime_apis::apis::trellis_auth_v1;
 use trellis_test_fixture::participants::trellis_test_fixture_unsupported_device::Participant as Device;
@@ -159,7 +160,7 @@ async fn put_theme(auth: &trellis_auth_v1::Client, name: &str) {
         "darkColors": {},
         "copy": { "signInTitle": "Welcome back" },
         "expectedRevision": "0",
-        "idempotencyKey": ulid::Ulid::generate().to_string()
+        "idempotencyKey": IdKind::IdempotencyKey.generate()
     })))
     .await
     .unwrap();
@@ -176,7 +177,7 @@ async fn set_password_length(auth: &trellis_auth_v1::Client, length: u32) {
     stricter["passwordMinLength"] = json!(length);
     stricter["expectedRevision"] = stricter["revision"].clone();
     stricter.as_object_mut().unwrap().remove("revision");
-    stricter["idempotencyKey"] = json!(ulid::Ulid::generate().to_string());
+    stricter["idempotencyKey"] = json!(IdKind::IdempotencyKey.generate());
     auth.sign_in_settings_update(&wire(stricter)).await.unwrap();
 }
 
@@ -205,7 +206,7 @@ async fn saved(
         Client::connect_user(login.connect_options()).await.unwrap(),
     );
     let (state, _) = caller
-        .saved_resource("0", ulid::Ulid::generate().to_string().parse().unwrap())
+        .saved_resource("0", IdKind::IdempotencyKey.generate().parse().unwrap())
         .await
         .unwrap();
     if let Some(value) = write {
@@ -302,7 +303,7 @@ async fn moves(mut old: TrellisTestRuntime) {
             "kind": "device",
             "participantId": Device::ID,
             "packageEvidence": Device::package_evidence(),
-            "idempotencyKey": ulid::Ulid::generate().to_string()
+            "idempotencyKey": IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap()
@@ -313,7 +314,7 @@ async fn moves(mut old: TrellisTestRuntime) {
             "deploymentId": device_deployment.deployment_id,
             "title": "Moving device",
             "identityPublicKey": device_key,
-            "idempotencyKey": ulid::Ulid::generate().to_string()
+            "idempotencyKey": IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap();
@@ -323,7 +324,7 @@ async fn moves(mut old: TrellisTestRuntime) {
             "kind": "device",
             "participantId": state_device::Participant::ID,
             "packageEvidence": state_device::Participant::package_evidence(),
-            "idempotencyKey": ulid::Ulid::generate().to_string()
+            "idempotencyKey": IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap()
@@ -334,7 +335,7 @@ async fn moves(mut old: TrellisTestRuntime) {
             "deploymentId": sensor_deployment.deployment_id,
             "title": "Moving sensor",
             "identityPublicKey": sensor_key,
-            "idempotencyKey": ulid::Ulid::generate().to_string()
+            "idempotencyKey": IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap();
@@ -367,7 +368,7 @@ async fn moves(mut old: TrellisTestRuntime) {
     let pingers = admin
         .roles_put(&wire(json!({
             "expectedRevision": "0",
-            "idempotencyKey": ulid::Ulid::generate().to_string(),
+            "idempotencyKey": IdKind::IdempotencyKey.generate(),
             "title": "Pingers",
             "description": "Reach the moving service.",
             "capabilityIds": [ping],
@@ -384,7 +385,7 @@ async fn moves(mut old: TrellisTestRuntime) {
                 "principalId": member,
                 "roleId": pingers,
                 "expectedRevision": "0",
-                "idempotencyKey": ulid::Ulid::generate().to_string()
+                "idempotencyKey": IdKind::IdempotencyKey.generate()
             })))
             .await
             .unwrap();
@@ -698,7 +699,7 @@ async fn moves(mut old: TrellisTestRuntime) {
             "development": false,
             "impliedConsent": [],
             "expectedRevision": "0",
-            "idempotencyKey": ulid::Ulid::generate().to_string()
+            "idempotencyKey": IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap();

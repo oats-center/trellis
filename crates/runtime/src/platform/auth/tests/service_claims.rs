@@ -39,7 +39,7 @@ fn a_waiting_claim_may_only_submit_its_service_and_a_removed_one_is_turned_away(
         "title": "third-party",
         "instanceTitle": "third-party",
         "identityPublicKey": URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes()),
-        "idempotencyKey": id(),
+        "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
     }))
     .unwrap();
     let claim = super::super::service_updates::create_claim(
@@ -75,7 +75,7 @@ fn a_waiting_claim_may_only_submit_its_service_and_a_removed_one_is_turned_away(
     let remove: AuthServiceClaimRemoveRequest = serde_json::from_value(serde_json::json!({
         "claimId": claim.claim_id,
         "expectedRevision": claim.revision,
-        "idempotencyKey": id(),
+        "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
     }))
     .unwrap();
     super::super::service_updates::remove_claim(
@@ -98,7 +98,7 @@ fn a_claim_with_a_malformed_identity_key_says_what_is_wrong_with_it() {
         "title": "third-party",
         "instanceTitle": "third-party",
         "identityPublicKey": padded,
-        "idempotencyKey": id(),
+        "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
     }))
     .unwrap();
     match super::super::service_updates::create_claim(

@@ -93,7 +93,11 @@ pub(crate) fn response_signing_digest_sha256(
     crate::validate_api_id(&response.api_id)?;
     validate_text(&response.action, &["action"])?;
     validate_subject(&response.subject)?;
-    validate_id(&response.request_id, "requestId")?;
+    validate_id(
+        &response.request_id,
+        "requestId",
+        &[crate::model::IdKind::Request],
+    )?;
     if response.api_generation.get() == 0 || response.issued_at < 0 {
         return Err(authorization_error(
             AuthorizationErrorCode::InvalidFormat,

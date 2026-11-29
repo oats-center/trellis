@@ -55,7 +55,7 @@ port = 39123
 servers = "nats://127.0.0.1:4222"
 
 [auth]
-instance_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+instance_id = "IN01ARZ3NDEKTSV4RRFFQ69G5FAV"
 
 [auth.authorization]
 context_lifetime_seconds = 300
@@ -430,8 +430,12 @@ fn console_serves_on_the_trellis_origin_or_a_distinct_one_of_the_same_scheme() {
         "http://127.0.0.1:39123"
     );
     for (before, after) in [
-        ("instance_id = \"01ARZ3NDEKTSV4RRFFQ69G5FAV\"", ""),
-        ("01ARZ3NDEKTSV4RRFFQ69G5FAV", "01arz3ndektsv4rrffq69g5fav"),
+        ("instance_id = \"IN01ARZ3NDEKTSV4RRFFQ69G5FAV\"", ""),
+        (
+            "IN01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "in01arz3ndektsv4rrffq69g5fav",
+        ),
+        ("IN01ARZ3NDEKTSV4RRFFQ69G5FAV", "01ARZ3NDEKTSV4RRFFQ69G5FAV"),
         ("nats://127.0.0.1:4222", "nats://broker.example:4222"),
         ("nats://127.0.0.1:4222", "ws://broker.example:4222"),
         ("nats://127.0.0.1:4222", "nats://192.168.1.1:4222"),

@@ -1701,7 +1701,7 @@ fn ref_label(kind: DeploymentKind, id: &str) -> String {
 }
 
 fn cli_idempotency_key() -> String {
-    ulid::Ulid::generate().to_string()
+    trellis_protocol::model::IdKind::IdempotencyKey.generate()
 }
 
 /// The service deployment, or the waiting service claim, `id` names by ID or

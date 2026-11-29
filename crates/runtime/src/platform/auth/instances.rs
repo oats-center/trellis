@@ -15,7 +15,7 @@ use trellis_runtime_apis::{
     apis::trellis_auth_v1::Provider,
 };
 
-use super::sqlite::{id, timestamp, Connection};
+use super::sqlite::{timestamp, Connection};
 use super::{
     rpc::{caller, mutation, rpc_error},
     AuthError, EnforcementScope, Mutation, OAuthEngine, SqliteAuthorizationStore,
@@ -179,7 +179,14 @@ fn audit(
     connection.execute(
         "INSERT INTO auth_security_audit(audit_id,actor_principal_id,kind,\
         target_id,data_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
-        params![id(), actor, kind, target, data.to_string(), now],
+        params![
+            trellis_protocol::model::IdKind::Audit.generate(),
+            actor,
+            kind,
+            target,
+            data.to_string(),
+            now
+        ],
     )?;
     Ok(())
 }

@@ -500,7 +500,7 @@ fn reveal_secret(
                 "INSERT INTO auth_security_audit(audit_id,actor_principal_id,kind,\
                 target_id,data_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
                 params![
-                    super::sqlite::id(),
+                    trellis_protocol::model::IdKind::Audit.generate(),
                     actor,
                     REVEAL_AUDIT_KIND,
                     target.key(),
@@ -1686,7 +1686,7 @@ fn announce(
     now: i64,
 ) -> Result<(), AuthError> {
     let event: AuthConfigChanged = serde_json::from_value(json!({
-        "eventId": super::sqlite::id(),
+        "eventId": trellis_protocol::model::IdKind::Event.generate(),
         "occurredAt": timestamp(now)?,
         "deploymentId": target.deployment(),
         "instanceId": target.instance(),

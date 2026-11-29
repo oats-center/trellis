@@ -210,7 +210,7 @@ fn overlapping_callout_attachments_resolve_only_the_signed_exact_socket() {
     }
     for bad in [
         AdmissionGet {
-            attachment_id: id(),
+            attachment_id: trellis_protocol::model::IdKind::Attachment.generate(),
             ..request.clone()
         },
         AdmissionGet {
@@ -414,7 +414,7 @@ fn own_context_requires_an_admitted_runtime_and_binds_the_exact_reply_before_pol
     let issued = issue_authority(&f.store, &f.admission, None, NOW).unwrap();
     let subject = admission_get_subject(&f.admission.session_public_key).unwrap();
     let reply = format!("{}.initial", f.admission.inbox_prefix);
-    let attachment_id = id();
+    let attachment_id = trellis_protocol::model::IdKind::Attachment.generate();
     let request = AdmissionGet {
         trellis_instance_id: f.store.settings.instance_id.clone(),
         runtime_id: f.admission.runtime_id.clone(),
@@ -621,7 +621,7 @@ async fn own_context_errors_never_publish_to_another_keys_reply_namespace() {
             trellis_instance_id: instance_id,
             runtime_id: URL_SAFE_NO_PAD.encode([88; 16]),
             session_public_key: public,
-            attachment_id: id(),
+            attachment_id: trellis_protocol::model::IdKind::Attachment.generate(),
             request_nonce: URL_SAFE_NO_PAD.encode([89; 16]),
             issued_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)

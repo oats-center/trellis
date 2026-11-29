@@ -192,7 +192,7 @@ async fn users_without_roles_use_their_own_account_and_not_anyone_elses() {
     fn input<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
         serde_json::from_value(value).unwrap()
     }
-    let key = || ulid::Ulid::generate().to_string();
+    let key = || trellis_rs::protocol::model::IdKind::IdempotencyKey.generate();
     let mut runtime = TrellisTestRuntime::builder().start().await.unwrap();
     // Neither user is given a role or a capability.
     let alice = runtime.create_user("Alice").await.unwrap();

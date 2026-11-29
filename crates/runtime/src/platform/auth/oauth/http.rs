@@ -651,10 +651,10 @@ async fn authorize(
     }
     // An app asking for more names its current grant, which approval widens.
     let mut extended = pairs.iter().filter(|(key, _)| key == "trellis_grant");
-    if extended
-        .next()
-        .is_some_and(|(_, grant)| ulid::Ulid::from_string(grant).is_err())
-        || extended.next().is_some()
+    if extended.next().is_some_and(|(_, grant)| {
+        trellis_protocol::model::parse_id(grant, &[trellis_protocol::model::IdKind::OauthGrant])
+            .is_err()
+    }) || extended.next().is_some()
     {
         return error(ErrorCode::InvalidRequest);
     }
@@ -685,7 +685,7 @@ async fn authorize(
     let cookies = portal_cookie(&headers, "__Host-trellis-portal")
         .zip(portal_cookie(&headers, "__Host-trellis-portal-csrf"));
     let client_id = validated.client_id.as_str().to_owned();
-    let transaction = super::super::sqlite::id();
+    let transaction = trellis_protocol::model::IdKind::OauthTransaction.generate();
     let flow_transaction = transaction.clone();
     // OpenID's `prompt=login` signs in afresh.
     let fresh = pairs
@@ -774,10 +774,10 @@ async fn login_page(
         Ok(form) => form,
         Err(response) => return error(response.error),
     };
-    let Some(transaction) = form
-        .get("transaction")
-        .filter(|id| ulid::Ulid::from_string(id).is_ok())
-    else {
+    let Some(transaction) = form.get("transaction").filter(|id| {
+        trellis_protocol::model::parse_id(id, &[trellis_protocol::model::IdKind::OauthTransaction])
+            .is_ok()
+    }) else {
         return error(ErrorCode::InvalidRequest);
     };
     let (Some(cookie), Some(csrf)) = (
@@ -887,10 +887,10 @@ async fn consent_page(
         Ok(form) => form,
         Err(response) => return error(response.error),
     };
-    let Some(transaction) = form
-        .get("transaction")
-        .filter(|id| ulid::Ulid::from_string(id).is_ok())
-    else {
+    let Some(transaction) = form.get("transaction").filter(|id| {
+        trellis_protocol::model::parse_id(id, &[trellis_protocol::model::IdKind::OauthTransaction])
+            .is_ok()
+    }) else {
         return error(ErrorCode::InvalidRequest);
     };
     // A device sign-in reaches its consent only through its earlier steps,
@@ -1336,7 +1336,7 @@ async fn consent_data(
                     "selected":selected
                 }));
             }
-            let presentation_id = super::super::sqlite::id();
+            let presentation_id = trellis_protocol::model::IdKind::ConsentPresentation.generate();
             let presentation = super::portal::ConsentPresentation {
                 id: presentation_id.clone(),
                 principal_id: login.principal_id.clone(),
@@ -1432,7 +1432,11 @@ async fn approve(
         return error(ErrorCode::InvalidRequest);
     };
     if !["approve", "deny"].contains(&decision.as_str())
-        || ulid::Ulid::from_string(transaction).is_err()
+        || trellis_protocol::model::parse_id(
+            transaction,
+            &[trellis_protocol::model::IdKind::OauthTransaction],
+        )
+        .is_err()
     {
         return error(ErrorCode::InvalidRequest);
     }
@@ -1754,7 +1758,17 @@ async fn portal_login(
     ) else {
         return error(ErrorCode::InvalidRequest);
     };
-    if ulid::Ulid::from_string(request_id).is_err() {
+    // The Portal names the sign-in by its OAuth transaction; a sign-in of
+    // its own names its request.
+    if trellis_protocol::model::parse_id(
+        request_id,
+        &[
+            trellis_protocol::model::IdKind::OauthTransaction,
+            trellis_protocol::model::IdKind::Request,
+        ],
+    )
+    .is_err()
+    {
         return error(ErrorCode::InvalidRequest);
     }
     let mut replacement = [0u8; 32];
@@ -1853,7 +1867,12 @@ async fn portal_sign_up(
     ) else {
         return error(ErrorCode::InvalidRequest);
     };
-    if ulid::Ulid::from_string(&transaction).is_err() {
+    if trellis_protocol::model::parse_id(
+        &transaction,
+        &[trellis_protocol::model::IdKind::OauthTransaction],
+    )
+    .is_err()
+    {
         return error(ErrorCode::InvalidRequest);
     }
     let account = super::portal::LocalSignUp {
@@ -1960,6 +1979,11 @@ async fn portal_logout(
     let (Some(csrf), Some(request_id)) = (form.get("csrf"), form.get("request_id")) else {
         return error(ErrorCode::InvalidRequest);
     };
+    if trellis_protocol::model::parse_id(request_id, &[trellis_protocol::model::IdKind::Request])
+        .is_err()
+    {
+        return error(ErrorCode::InvalidRequest);
+    }
     let now = crate::clock::unix_now();
     let authority = engine.server.store().authority.clone();
     let (csrf, request_id) = (csrf.clone(), request_id.clone());
@@ -2059,7 +2083,13 @@ async fn switch_account(
         form.get("review"),
         form.get("link"),
     ) {
-        (Some(transaction), None, None) if ulid::Ulid::from_string(transaction).is_ok() => {
+        (Some(transaction), None, None)
+            if trellis_protocol::model::parse_id(
+                transaction,
+                &[trellis_protocol::model::IdKind::OauthTransaction],
+            )
+            .is_ok() =>
+        {
             format!("/login?transaction={transaction}")
         }
         (None, Some(review), None) => {

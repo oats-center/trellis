@@ -74,7 +74,7 @@ async fn delegation_revocation_is_atomic_idempotent_and_grant_scoped() {
         .unwrap();
     let request = serde_json::from_value(serde_json::json!({
         "delegationId": target_grant, "expectedRevision": delegation.delegation.revision,
-        "idempotencyKey": ulid::Ulid::generate().to_string()
+        "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
     let revoked = admin.delegations_revoke(&request).await.unwrap();

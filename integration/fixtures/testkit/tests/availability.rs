@@ -360,7 +360,7 @@ async fn optional_operation_approval_decline_reduction_and_authorized_expansion(
             "impliedConsent": [],
             "development":true,
             "expectedRevision":"0",
-            "idempotencyKey":ulid::Ulid::generate().to_string()
+            "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap();
@@ -370,7 +370,7 @@ async fn optional_operation_approval_decline_reduction_and_authorized_expansion(
             "username":format!("optional-{}",ulid::Ulid::generate()),
             "password":password,
             "displayName":"Optional fixture",
-            "idempotencyKey":ulid::Ulid::generate().to_string()
+            "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap()
@@ -384,7 +384,7 @@ async fn optional_operation_approval_decline_reduction_and_authorized_expansion(
                 "principalId":principal,
                 "capabilityId":capability,
                 "expectedRevision":"0",
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
             })))
             .await
             .unwrap();
@@ -484,7 +484,7 @@ async fn optional_operation_approval_decline_reduction_and_authorized_expansion(
         .capability_grants_revoke(&wire(json!({
             "grantId":grant.grant_id,
             "expectedRevision":grant.revision,
-            "idempotencyKey":ulid::Ulid::generate().to_string()
+            "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap();
@@ -505,7 +505,7 @@ async fn optional_operation_approval_decline_reduction_and_authorized_expansion(
             "principalId":principal,
             "capabilityId":extend,
             "expectedRevision":"0",
-            "idempotencyKey":ulid::Ulid::generate().to_string()
+            "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap();
@@ -659,7 +659,7 @@ async fn generated_kv_is_usable_after_readiness_and_reconnection_preserves_data(
             "deploymentId":identity.deployment_id(),
             "expectedRevision":deployment.revision,
             "packageEvidence":omitted,
-            "idempotencyKey":ulid::Ulid::generate().to_string()
+            "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap();
@@ -685,7 +685,7 @@ async fn generated_kv_is_usable_after_readiness_and_reconnection_preserves_data(
         .resources_remove(&wire(json!({
             "resourceId":allocation.resource_id,
             "expectedRevision":allocation.revision,
-            "idempotencyKey":ulid::Ulid::generate().to_string()
+            "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap();
@@ -699,7 +699,7 @@ async fn generated_kv_is_usable_after_readiness_and_reconnection_preserves_data(
             "deploymentId":identity.deployment_id(),
             "expectedRevision":deployment.revision,
             "packageEvidence":Participant::package_evidence(),
-            "idempotencyKey":ulid::Ulid::generate().to_string()
+            "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap();
@@ -709,7 +709,7 @@ async fn generated_kv_is_usable_after_readiness_and_reconnection_preserves_data(
             "deploymentId":identity.deployment_id(),
             "identityPublicKey":public_key,
             "title":"replacement incarnation",
-            "idempotencyKey":ulid::Ulid::generate().to_string()
+            "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap();

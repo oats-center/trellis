@@ -347,8 +347,11 @@ pub enum Primitive {
     Bytes,
     /// Canonical UTC RFC3339 timestamp.
     Timestamp,
-    /// Canonical uppercase ULID, optionally after a one- or two-letter kind prefix.
+    /// An ID Trellis makes: the one- or two-letter prefix naming its kind,
+    /// then a canonical uppercase ULID.
     Ulid,
+    /// A canonical uppercase ULID with no prefix, for a service's own records.
+    BareUlid,
     /// Any JSON value, carried unchecked: object, array, string, number, bool,
     /// or null.
     Json,

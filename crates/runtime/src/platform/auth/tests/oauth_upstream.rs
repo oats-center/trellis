@@ -116,8 +116,8 @@ async fn upstream_oidc_verifies_nonce_and_maps_real_signed_group_claims_into_tre
     let callback = url::Url::parse(&format!("{origin}/portal/oidc/callback")).unwrap();
     let config = certificate.directory.path().join("dex.yaml");
     let database = certificate.directory.path().join("dex.sqlite");
-    let user_id = id();
-    let newcomer_id = id();
+    let user_id = trellis_protocol::model::IdKind::User.generate();
+    let newcomer_id = trellis_protocol::model::IdKind::User.generate();
     let secret = "upstream-integration-client-secret";
     std::fs::write(
         &config,
@@ -350,7 +350,10 @@ staticPasswords:
         prompt_after_sign_out: None,
         authorization_parameters: None,
         expected_revision: 0u64.into(),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     let put_identity = mutation(&f.admin, &put);
@@ -371,7 +374,10 @@ staticPasswords:
         display_name: "Alice".to_string().into(),
         password: Some("initial alice password".to_string().into()),
         identities: None,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     f.principal = super::super::rpc_users::create_user(
@@ -392,7 +398,10 @@ staticPasswords:
         email: Some("admin@example.com".into()),
         password: None,
         identities: None,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         ..account.clone()
     };
     let shadow = super::super::rpc_users::create_user(
@@ -470,7 +479,10 @@ staticPasswords:
         .as_secs() as i64;
     let browser_request = trellis_runtime_apis::__types::trellis::AuthIdentityLinkCreateRequest {
         provider_id: provider.parse().unwrap(),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     let browser_link = super::super::oauth::account::create_link(
@@ -482,7 +494,10 @@ staticPasswords:
     .unwrap();
     let admin_request = trellis_runtime_apis::__types::trellis::AuthIdentityLinkCreateRequest {
         provider_id: provider.parse().unwrap(),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     let admin_link = super::super::oauth::account::create_link(
@@ -500,7 +515,10 @@ staticPasswords:
         )
         .env("TRELLIS_TEST_OIDC_ISSUER", issuer.as_str())
         .env("TRELLIS_TEST_ADMIN_LINK_URI", &admin_link.authorization_url)
-        .env("TRELLIS_TEST_WRONG_PROVIDER", id())
+        .env(
+            "TRELLIS_TEST_WRONG_PROVIDER",
+            trellis_protocol::model::IdKind::OidcProvider.generate(),
+        )
         .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .kill_on_drop(true)
         .output();
@@ -532,7 +550,10 @@ staticPasswords:
     ] {
         let request = trellis_runtime_apis::__types::trellis::AuthIdentityLinkCreateRequest {
             provider_id: provider.parse().unwrap(),
-            idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+            idempotency_key: trellis_protocol::model::Ulid::generate_for(
+                trellis_protocol::model::IdKind::IdempotencyKey,
+            )
+            .into(),
             extra: Default::default(),
         };
         let created = super::super::oauth::account::create_link(
@@ -575,7 +596,10 @@ staticPasswords:
             assert_eq!(login.status(), reqwest::StatusCode::SEE_OTHER);
             let wrong = trellis_runtime_apis::__types::trellis::AuthIdentityLinkCreateRequest {
                 provider_id: provider.parse().unwrap(),
-                idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+                idempotency_key: trellis_protocol::model::Ulid::generate_for(
+                    trellis_protocol::model::IdKind::IdempotencyKey,
+                )
+                .into(),
                 extra: Default::default(),
             };
             let wrong = super::super::oauth::account::create_link(
@@ -752,7 +776,10 @@ staticPasswords:
             let reset_request =
                 trellis_runtime_apis::__types::trellis::AuthPasswordResetCreateRequest {
                     user_id: f.principal.parse().unwrap(),
-                    idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+                    idempotency_key: trellis_protocol::model::Ulid::generate_for(
+                        trellis_protocol::model::IdKind::IdempotencyKey,
+                    )
+                    .into(),
                     extra: Default::default(),
                 };
             let reset = super::super::oauth::account::create_reset(
@@ -770,7 +797,7 @@ staticPasswords:
                     &before.csrf,
                     &"r".repeat(43),
                     ("alice", "initial alice password"),
-                    &id(),
+                    &trellis_protocol::model::IdKind::Request.generate(),
                     current,
                 )
                 .unwrap();
@@ -877,7 +904,7 @@ staticPasswords:
                     &after.csrf,
                     &"s".repeat(43),
                     ("alice", "updated alice password"),
-                    &id(),
+                    &trellis_protocol::model::IdKind::Request.generate(),
                     current
                 )
                 .is_ok());
@@ -892,7 +919,13 @@ staticPasswords:
         assert!(http
             .post(format!("{origin}/portal/logout"))
             .header("Origin", &origin)
-            .form(&[("csrf", csrf), ("request_id", id().as_str())])
+            .form(&[
+                ("csrf", csrf),
+                (
+                    "request_id",
+                    trellis_protocol::model::IdKind::Request.generate().as_str()
+                )
+            ])
             .send()
             .await
             .unwrap()
@@ -906,7 +939,7 @@ staticPasswords:
         ("client_id", "native-client".into()),
         ("redirect_uri", "http://127.0.0.1:9123/callback".into()),
         ("response_type", "code".into()),
-        ("state", id()),
+        ("state", ulid::Ulid::generate().to_string()),
         (
             "code_challenge",
             URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
@@ -1296,7 +1329,10 @@ staticPasswords:
     let delete = trellis_runtime_apis::__types::trellis::AuthOIDCRoleMappingDeleteRequest {
         mapping_id: mapping_id.parse().unwrap(),
         expected_revision: trellis_runtime_apis::__types::trellis::AuthRevision(1.into()),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     let delete_identity = mutation(&f.admin, &delete);
@@ -1344,7 +1380,7 @@ staticPasswords:
             ("client_id", "native-client".to_owned()),
             ("redirect_uri", "http://127.0.0.1:9123/callback".into()),
             ("response_type", "code".into()),
-            ("state", id()),
+            ("state", ulid::Ulid::generate().to_string()),
             (
                 "code_challenge",
                 URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
@@ -1443,7 +1479,10 @@ staticPasswords:
             extra: Default::default(),
         },
         expected_revision: revision,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     super::super::rpc_credentials::update_client_sign_up(
@@ -1541,14 +1580,20 @@ staticPasswords:
     let delete = trellis_runtime_apis::__types::trellis::AuthUserDeleteRequest {
         user_id: found.user.principal_id,
         expected_revision: found.user.account.as_ref().unwrap().principal.revision,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     super::super::rpc_users::delete_user(&authority, &mutation(&f.admin, &delete), &delete, now)
         .unwrap();
     assert!(find_newcomer().is_none());
     let retry = trellis_runtime_apis::__types::trellis::AuthUserDeleteRequest {
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         ..delete
     };
     assert!(matches!(
@@ -1578,7 +1623,10 @@ staticPasswords:
             certificate_fingerprint: Some(fingerprint),
             prompt_after_sign_out: None,
             expected_revision: expected_revision.into(),
-            idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+            idempotency_key: trellis_protocol::model::Ulid::generate_for(
+                trellis_protocol::model::IdKind::IdempotencyKey,
+            )
+            .into(),
             ..put.clone()
         }
     };
@@ -1640,7 +1688,10 @@ staticPasswords:
         |revision| trellis_runtime_apis::__types::trellis::AuthOIDCProviderMutationRequest {
             provider_id: repinned.provider.provider_id,
             expected_revision: revision,
-            idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+            idempotency_key: trellis_protocol::model::Ulid::generate_for(
+                trellis_protocol::model::IdKind::IdempotencyKey,
+            )
+            .into(),
             extra: Default::default(),
         };
     let off = state_change(repinned.provider.revision);
@@ -1756,7 +1807,10 @@ fn a_deleted_provider_frees_its_issuer_for_a_new_provider() {
     let delete = trellis_runtime_apis::__types::trellis::AuthOIDCProviderMutationRequest {
         provider_id: first.parse().unwrap(),
         expected_revision: trellis_runtime_apis::__types::trellis::AuthRevision(1.into()),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     super::super::rpc_users::delete_provider(

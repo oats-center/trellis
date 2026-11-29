@@ -58,13 +58,11 @@ impl ProvisionedAdmission {
         {
             return Err(invalid());
         }
-        if ulid::Ulid::from_string(&self.trellis_instance_id)
-            .map_err(|_| invalid())?
-            .to_string()
-            != self.trellis_instance_id
-        {
-            return Err(invalid());
-        }
+        crate::model::parse_id(
+            &self.trellis_instance_id,
+            &[crate::model::IdKind::Installation],
+        )
+        .map_err(|_| invalid())?;
         canonical::<32>(&self.credential_id)?;
         canonical::<16>(&self.runtime_id)?;
         let key = nkeys::KeyPair::from_public_key(&self.ephemeral_nkey).map_err(|_| invalid())?;
@@ -133,10 +131,10 @@ mod attachment_proof_tests {
         let subject = admission_get_subject(&public).unwrap();
         let reply = format!("{}.reply", admission_inbox_prefix(&public).unwrap());
         let request = AdmissionGet {
-            trellis_instance_id: "01JY0000000000000000000001".into(),
+            trellis_instance_id: "IN01JY0000000000000000000001".into(),
             runtime_id: URL_SAFE_NO_PAD.encode([8; 16]),
             session_public_key: public,
-            attachment_id: "01JY0000000000000000000002".into(),
+            attachment_id: "AT01JY0000000000000000000002".into(),
             request_nonce: URL_SAFE_NO_PAD.encode([7; 16]),
             issued_at: 100,
         };
@@ -180,14 +178,14 @@ mod attachment_proof_tests {
         let response = AdmissionContext {
             format: crate::ADMISSION_GET_DOMAIN_V1.into(),
             issuer_key_id: URL_SAFE_NO_PAD.encode(Sha256::digest(key.verifying_key().as_bytes())),
-            trellis_instance_id: "01JY0000000000000000000001".into(),
+            trellis_instance_id: "IN01JY0000000000000000000001".into(),
             audience_nats_account: "A".into(),
             runtime_id: URL_SAFE_NO_PAD.encode([8; 16]),
             request_nonce: URL_SAFE_NO_PAD.encode([7; 16]),
             request_subject: admission_get_subject(&public).unwrap(),
             reply_subject: format!("{}.reply", admission_inbox_prefix(&public).unwrap()),
             session_authority: "{}".into(),
-            registry: serde_json::json!({ "attachmentId": "01JY0000000000000000000002" }),
+            registry: serde_json::json!({ "attachmentId": "AT01JY0000000000000000000002" }),
             issued_at: 100,
             expires_at: 130,
         };
@@ -295,7 +293,11 @@ fn admission_get_digest(
     reply: &str,
 ) -> Result<[u8; 32], ProtocolError> {
     canonical::<16>(&request.runtime_id)?;
-    crate::authorization::validate_id(&request.attachment_id, "attachmentId")?;
+    crate::authorization::validate_id(
+        &request.attachment_id,
+        "attachmentId",
+        &[crate::model::IdKind::Attachment],
+    )?;
     canonical::<16>(&request.request_nonce)?;
     if request.trellis_instance_id.is_empty()
         || request.trellis_instance_id.len() > 256

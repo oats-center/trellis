@@ -1308,7 +1308,7 @@ CREATE TABLE auth_webhook_endpoints (
 -- An endpoint's random URL IDs: one current, and earlier ones that keep
 -- working until an administrator retires them.
 CREATE TABLE auth_webhook_urls (
-    url_id TEXT PRIMARY KEY CHECK (length(url_id) = 22),
+    url_id TEXT PRIMARY KEY CHECK (length(url_id) = 28),
     deployment_id TEXT NOT NULL,
     endpoint TEXT NOT NULL,
     current INTEGER NOT NULL CHECK (current IN (0, 1)),

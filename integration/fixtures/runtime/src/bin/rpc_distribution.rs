@@ -1,12 +1,12 @@
 //! A real RPC provider whose accepted mutations remain independently observable.
 
-use trellis_rs::__internal::{RuntimeOwner as _, RuntimeService as _};
 use runtime_trellis::participants::runtime_trellis_transport_growth_operation_provider::{
     Participant, Provider,
 };
 use runtime_trellis::types::{Empty, Value};
 use std::io::Write as _;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
+use trellis_rs::__internal::{RuntimeOwner as _, RuntimeService as _};
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

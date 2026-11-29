@@ -6,7 +6,7 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
     use tokio::io::AsyncBufReadExt;
     let f = fixture();
     let issued = issue_authority(&f.store, &f.admission, None, NOW).unwrap();
-    let attachment = id();
+    let attachment = trellis_protocol::model::IdKind::Attachment.generate();
     let marker = format!(
         "{}{attachment}",
         super::super::broker::ATTACHMENT_MARKER_PREFIX
@@ -81,14 +81,14 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
     let jetstream = async_nats::jetstream::new(publisher.clone());
     let material = jetstream
         .create_key_value(async_nats::jetstream::kv::Config {
-            bucket: format!("material_{}", id()),
+            bucket: format!("material_{}", ulid::Ulid::generate().to_string()),
             ..Default::default()
         })
         .await
         .unwrap();
     let revocations = jetstream
         .create_key_value(async_nats::jetstream::kv::Config {
-            bucket: format!("revocations_{}", id()),
+            bucket: format!("revocations_{}", ulid::Ulid::generate().to_string()),
             limit_markers: Some(Duration::from_secs(10)),
             ..Default::default()
         })
@@ -113,9 +113,14 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
         .unwrap()["cid"]
         .as_u64()
         .unwrap();
-    super::super::broker::close_attachment(&system, &server_id, cid, &id())
-        .await
-        .unwrap();
+    super::super::broker::close_attachment(
+        &system,
+        &server_id,
+        cid,
+        &trellis_protocol::model::IdKind::Attachment.generate(),
+    )
+    .await
+    .unwrap();
     app.flush().await.unwrap(); // A reused CID is not authority to kick this user.
                                 // A server that no longer exists holds no socket to close.
     super::super::broker::close_attachment(&system, "UNKNOWN_SERVER", cid, &attachment)
@@ -240,7 +245,7 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
     signed
         .verify(
             &f.store.issuer().unwrap(),
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "IN01ARZ3NDEKTSV4RRFFQ69G5FAV",
             account_key(),
         )
         .unwrap();
@@ -306,7 +311,7 @@ fn hard_grant_revocation_blocks_offline_reissue_and_preserves_signed_cutoff() {
     revocation
         .verify(
             &restarted.issuer().unwrap(),
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "IN01ARZ3NDEKTSV4RRFFQ69G5FAV",
             account_key(),
         )
         .unwrap();
@@ -340,7 +345,7 @@ fn targeted_enforcement_preempts_a_queued_broad_scan_and_wakes_workers() {
         .transaction(|connection| {
             super::super::revocation::enqueue_scope(
                 connection,
-                &EnforcementScope::Session(id()),
+                &EnforcementScope::Session(trellis_protocol::model::IdKind::Session.generate()),
                 NOW,
             )
         })
@@ -387,7 +392,7 @@ fn a_failed_page_marks_its_own_work_stuck_after_the_queue_changes() {
         .transaction(|connection| {
             super::super::revocation::enqueue_scope(
                 connection,
-                &EnforcementScope::Session(id()),
+                &EnforcementScope::Session(trellis_protocol::model::IdKind::Session.generate()),
                 NOW,
             )
         })

@@ -692,6 +692,7 @@ fn primitive(name: &str) -> miette::Result<Primitive> {
         "bytes" => Primitive::Bytes,
         "timestamp" => Primitive::Timestamp,
         "ulid" => Primitive::Ulid,
+        "bare_ulid" => Primitive::BareUlid,
         "json" => Primitive::Json,
         _ => return Err(miette!("unknown primitive '{name}'")),
     })

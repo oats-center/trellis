@@ -992,10 +992,18 @@ pub fn classify_transport_authorization(
     serde_json::to_string(&class).map_err(|error| JsError::new(&error.to_string()))
 }
 
-/// Generate one canonical live-session nonce from the operating system RNG.
+/// Generate one Live nonce of `kind` (`session`, `open` or `challenge`) from
+/// the operating system RNG: its prefix, then 128 random bits.
 #[wasm_bindgen]
-pub fn live_generate_nonce() -> Result<String, JsError> {
-    trellis_protocol::generate_nonce().map_err(|error| JsError::new(&error.to_string()))
+pub fn live_generate_nonce(kind: &str) -> Result<String, JsError> {
+    use trellis_protocol::model::TokenKind;
+    let kind = match kind {
+        "session" => TokenKind::LiveSession,
+        "open" => TokenKind::LiveOpen,
+        "challenge" => TokenKind::LiveChallenge,
+        _ => return Err(JsError::new(&format!("unknown Live nonce kind {kind}"))),
+    };
+    trellis_protocol::generate_nonce(kind).map_err(|error| JsError::new(&error.to_string()))
 }
 
 /// Parse one strict JSON live control and return its canonical projection.

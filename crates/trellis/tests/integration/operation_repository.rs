@@ -97,7 +97,7 @@ async fn operation_records_persist_and_lease_writes_are_fenced() {
         .await
         .unwrap();
     let repository = KvOperationRepository::new(store);
-    let operation = record(ulid::Ulid::generate().to_string());
+    let operation = record(trellis_protocol::model::IdKind::Operation.generate());
     let operation_id = operation.invocation_id.clone();
     let created = repository.create(operation).await.unwrap();
     assert_eq!(
@@ -176,7 +176,7 @@ async fn operation_records_persist_and_lease_writes_are_fenced() {
         .await
         .is_err());
 
-    let millisecond_fence_id = ulid::Ulid::generate().to_string();
+    let millisecond_fence_id = trellis_protocol::model::IdKind::Operation.generate();
     repository
         .create(record(millisecond_fence_id.clone()))
         .await
@@ -310,7 +310,7 @@ async fn operation_records_persist_and_lease_writes_are_fenced() {
         .await
         .is_err());
 
-    let capacity_id = ulid::Ulid::generate().to_string();
+    let capacity_id = trellis_protocol::model::IdKind::Operation.generate();
     repository
         .create(record(capacity_id.clone()))
         .await
@@ -361,7 +361,7 @@ async fn operation_records_persist_and_lease_writes_are_fenced() {
     oversized_record.signals = (0..20)
         .map(|index| DurableOperationSignal {
             sequence: index + 1,
-            request_id: ulid::Ulid::generate().to_string(),
+            request_id: trellis_protocol::model::IdKind::Request.generate(),
             name: "resume".to_owned(),
             payload: json!("x".repeat(60 * 1024)),
             acknowledged: false,
@@ -400,7 +400,7 @@ async fn operation_records_persist_and_lease_writes_are_fenced() {
         .await
         .unwrap();
     let other_repository = KvOperationRepository::new(other_store);
-    let shared_id = ulid::Ulid::generate().to_string();
+    let shared_id = trellis_protocol::model::IdKind::Operation.generate();
     let deployment_a = repository.create(record(shared_id.clone())).await.unwrap();
     let mut other_operation = record(shared_id.clone());
     other_operation.deployment_id = "other-deployment".to_owned();

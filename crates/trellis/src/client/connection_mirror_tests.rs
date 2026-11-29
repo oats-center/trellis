@@ -65,7 +65,10 @@ async fn own_policy_reduction_rebinds_the_mirror_without_reviving_the_retired_se
         display_name: "Mirror user".to_string().into(),
         password: Some("ordinary mirror user password".to_string().into()),
         identities: None,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     let user: AuthUserGetResponse = serde_json::from_value(
@@ -89,7 +92,10 @@ async fn own_policy_reduction_rebinds_the_mirror_without_reviving_the_retired_se
         capability_id: Query::CALLER_CAPABILITIES[0].to_string().into(),
         expected_revision: 0.into(),
         expires_at: None,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     admin
@@ -110,7 +116,10 @@ async fn own_policy_reduction_rebinds_the_mirror_without_reviving_the_retired_se
         capability_id: inspect.clone().into(),
         expected_revision: 0.into(),
         expires_at: None,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     let granted: AuthCapabilityGrantResponse = serde_json::from_value(
@@ -308,7 +317,10 @@ async fn own_policy_reduction_rebinds_the_mirror_without_reviving_the_retired_se
     let revoke = AuthCapabilityRevokeRequest {
         grant_id: granted.grant.grant_id,
         expected_revision: granted.grant.revision,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     admin
@@ -372,7 +384,10 @@ async fn own_policy_reduction_rebinds_the_mirror_without_reviving_the_retired_se
             .unwrap()
             .parse()
             .unwrap(),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     admin
@@ -529,12 +544,12 @@ async fn requests_proceed_while_the_revocation_mirror_is_down_and_cutoffs_apply_
         action: action.name.clone(),
         subject: Query::SUBJECT.into(),
         reply_subject: Some(peer.nats().new_inbox()),
-        request_id: ulid::Ulid::generate().to_string(),
+        request_id: trellis_protocol::model::IdKind::Request.generate(),
         issued_at: peer.authorization_owner().policy().now_unix_seconds,
     };
     let peer_request = |opening: &trellis_protocol::SessionRequest| {
         let fresh = trellis_protocol::SessionRequest {
-            request_id: ulid::Ulid::generate().to_string(),
+            request_id: trellis_protocol::model::IdKind::Request.generate(),
             issued_at: peer.authorization_owner().policy().now_unix_seconds,
             ..opening.clone()
         };
@@ -594,7 +609,10 @@ async fn requests_proceed_while_the_revocation_mirror_is_down_and_cutoffs_apply_
             .unwrap()
             .parse()
             .unwrap(),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     admin

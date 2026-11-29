@@ -8,7 +8,6 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
-use ulid::Ulid;
 
 use crate::client::{subject::SubjectError, EventDescriptor};
 use crate::jobs::{OutboxJobOutcome, PreparedJobSubmission};
@@ -57,7 +56,8 @@ impl PreparedTrellisEvent {
             .map_err(|error| SubjectError::InvalidPayload(error.to_string()))?;
         let event_id = event_id.into();
         let event_time = event_time.into();
-        if Ulid::from_string(&event_id).is_err()
+        if trellis_protocol::model::parse_id(&event_id, &[trellis_protocol::model::IdKind::Event])
+            .is_err()
             || OffsetDateTime::parse(&event_time, &Rfc3339).is_err()
         {
             return Err(SubjectError::InvalidPayload(
@@ -95,7 +95,7 @@ impl PreparedTrellisEvent {
             subject: subject.into(),
             payload,
             headers,
-            event_id: Ulid::generate().to_string(),
+            event_id: trellis_protocol::model::IdKind::Event.generate(),
             event_time: now_rfc3339(),
             descriptor_identity,
         }

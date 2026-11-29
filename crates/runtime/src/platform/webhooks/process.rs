@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use trellis_idl::{WebhookMode, WebhookVerifier};
+use trellis_protocol::model::IdKind;
 
 use super::records::Outcome;
 use super::request::{Check, Disposition, StoredRequest};
@@ -79,7 +80,8 @@ mod body {
 /// What verification concluded.
 #[derive(Debug)]
 pub(crate) enum Verdict {
-    /// Genuine; published as `Received` with the event ID `delivery_id`.
+    /// Genuine; published as `Received` for `delivery_id`, under the event ID
+    /// with the same ULID.
     Accepted {
         delivery_id: String,
         matched: Option<KeyMatch>,
@@ -490,9 +492,9 @@ impl Webhooks {
             .as_deref()
             .map(|key| super::dedupe_entry(&request.deployment_id, &request.endpoint, key));
         let mut claimed = None;
-        let mut delivery_id = request.attempt_id.clone();
+        let mut delivery_id = request.fresh_delivery_id();
         if let Some(entry) = &kept_key {
-            match self.claim(entry, &request.attempt_id, endpoint).await {
+            match self.claim(entry, &delivery_id, endpoint).await {
                 Ok(Claim::Duplicate { status, answer }) => {
                     return Verdict::Duplicate {
                         matched,
@@ -571,7 +573,7 @@ impl Webhooks {
     async fn claim(
         &self,
         entry: &str,
-        attempt_id: &str,
+        fresh_delivery_id: &str,
         endpoint: &Endpoint,
     ) -> Result<Claim, String> {
         use async_nats::jetstream::kv::Operation;
@@ -601,10 +603,10 @@ impl Webhooks {
                 None => self
                     .inner
                     .dedupe
-                    .create(entry, claim(attempt_id)?.into())
+                    .create(entry, claim(fresh_delivery_id)?.into())
                     .await
                     .ok()
-                    .map(|revision| (revision, attempt_id.to_owned())),
+                    .map(|revision| (revision, fresh_delivery_id.to_owned())),
                 Some(found) => {
                     let kept = serde_json::from_slice::<Kept>(&found.value)
                         .ok()
@@ -624,7 +626,7 @@ impl Webhooks {
                             continue;
                         }
                         Some(kept) => kept.delivery_id,
-                        None => attempt_id.to_owned(),
+                        None => fresh_delivery_id.to_owned(),
                     };
                     self.inner
                         .dedupe
@@ -661,7 +663,7 @@ impl Webhooks {
     ) -> Result<Decision, String> {
         let deadline = super::now_ms().saturating_add(i64::try_from(deadline_ms).unwrap_or(0));
         let payload = serde_json::json!({
-            "delivery": request.delivery(&request.attempt_id, checks, dedupe_key),
+            "delivery": request.delivery(&request.fresh_delivery_id(), checks, dedupe_key),
             "mode": match mode { WebhookMode::Async => "async", WebhookMode::Sync => "sync" },
             "attempt": attempt,
             "deadline": super::rfc3339(deadline),
@@ -712,7 +714,15 @@ impl Webhooks {
             Self::received_subject(&request.deployment_id, &request.endpoint),
             payload.into(),
             descriptor,
-            delivery_id.to_owned(),
+            // The event is the delivery's: the same ULID, under the event
+            // kind, so a retried publish keeps its event ID.
+            format!(
+                "{}{}",
+                IdKind::Event.prefix(),
+                delivery_id
+                    .strip_prefix(IdKind::WebhookDelivery.prefix())
+                    .unwrap_or(delivery_id)
+            ),
             super::rfc3339(super::now_ms()),
         )
         .map_err(|error| error.to_string())?;

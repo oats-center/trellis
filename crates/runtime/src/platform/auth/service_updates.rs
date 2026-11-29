@@ -22,7 +22,7 @@ use trellis_runtime_apis::{
 use super::catalog::{resolve_api, ApiAcceptance};
 use super::deployments::{CONSUMER_RUNTIME_CAPABILITY, JOB_HISTORY_CAPABILITY};
 use super::rpc::{caller, mutation, rpc_error};
-use super::sqlite::{changed_since, decode, digest, id, json, timestamp, Connection};
+use super::sqlite::{changed_since, decode, digest, json, timestamp, Connection};
 use super::{
     blocking, Administration, AuthError, EnforcementScope, Mutation, SqliteAuthorizationStore,
 };
@@ -930,7 +930,7 @@ fn submit(
         if !needs_approval {
             let identity = Mutation {
                 actor: principal.into(),
-                request_id: id(),
+                request_id: trellis_protocol::model::IdKind::Request.generate(),
                 request_digest: digest(&update)?,
                 session: None,
             };
@@ -1098,7 +1098,7 @@ pub(super) fn upgrade_builtin(
     )?;
     let identity = Mutation {
         actor: administrator.into(),
-        request_id: id(),
+        request_id: trellis_protocol::model::IdKind::Request.generate(),
         request_digest: digest(&update)?,
         session: None,
     };

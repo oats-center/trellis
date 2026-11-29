@@ -8,7 +8,7 @@ use sha2::{Digest as _, Sha256};
 use trellis_protocol::model::IdKind;
 
 use super::super::revocation::{enqueue_scope, EnforcementScope};
-use super::super::sqlite::{digest, id, AuthError, Mutation, SqliteAuthorizationStore};
+use super::super::sqlite::{digest, AuthError, Mutation, SqliteAuthorizationStore};
 
 /// What someone enters to create their own local account.
 pub(crate) struct LocalSignUp {
@@ -304,7 +304,7 @@ impl SqliteAuthorizationStore {
         getrandom::fill(&mut secrets).map_err(|_| AuthError::Unavailable)?;
         let cookie = URL_SAFE_NO_PAD.encode(&secrets[..32]);
         let csrf = URL_SAFE_NO_PAD.encode(&secrets[32..]);
-        let session_id = id();
+        let session_id = trellis_protocol::model::IdKind::PortalSession.generate();
         let cookie_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes()));
         let csrf_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(csrf.as_bytes()));
         self.transaction(|connection| {
@@ -532,7 +532,9 @@ impl SqliteAuthorizationStore {
         let principal = principal.to_owned();
         // Keep the password and its hash out of the audited input.
         let input = (&username, name, email);
-        let request = trellis_protocol::model::Ulid::generate();
+        let request = trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        );
         let mutation = Mutation {
             actor: principal.clone(),
             request_id: request.to_string(),

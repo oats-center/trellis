@@ -662,7 +662,10 @@ mod tests {
                 secret: AuthRegistrySecret("hub token".into()),
                 extra: Default::default(),
             }),
-            idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+            idempotency_key: trellis_protocol::model::Ulid::generate_for(
+                trellis_protocol::model::IdKind::IdempotencyKey,
+            )
+            .into(),
             extra: Default::default(),
         };
         put(&storage, &mutation(&admin, &input), &input, NOW).unwrap();

@@ -33,7 +33,7 @@ fn wire<T: serde::de::DeserializeOwned>(value: Value) -> T {
 }
 
 fn key() -> String {
-    ulid::Ulid::generate().to_string()
+    trellis_protocol::model::IdKind::IdempotencyKey.generate()
 }
 
 /// A native OAuth client of `runtime` for `client_id`, with its trust and

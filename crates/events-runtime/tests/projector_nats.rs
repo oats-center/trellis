@@ -198,7 +198,9 @@ async fn signed_projection_preserves_order_and_durable_retention_gaps() {
             changed_at: now.clone(),
             last_seen_at: now.clone(),
             header: HealthStatusChangedEventHeader {
-                id: HealthStatusChangedEventHeaderId(ulid::Ulid::generate().to_string()),
+                id: HealthStatusChangedEventHeaderId(
+                    trellis_protocol::model::IdKind::Event.generate(),
+                ),
                 time: now,
                 extra: Default::default(),
             },
@@ -425,7 +427,7 @@ async fn signed_projection_preserves_order_and_durable_retention_gaps() {
             serde_json::from_str(raw.headers.get("Trellis-Session-Event").unwrap().as_str())
                 .unwrap();
         event.authority_digest = signer.digest().to_owned();
-        event.event_id = ulid::Ulid::generate().to_string();
+        event.event_id = trellis_protocol::model::IdKind::Event.generate();
         event.event_time = time::OffsetDateTime::from_unix_timestamp(issued_at)
             .unwrap()
             .format(&time::format_description::well_known::Rfc3339)
@@ -479,7 +481,10 @@ async fn signed_projection_preserves_order_and_durable_retention_gaps() {
         admin
             .authorization_sessions_revoke(&AuthAuthorizationSessionRevokeRequest {
                 authorization_session_id: session.authorization_session_id,
-                idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+                idempotency_key: trellis_protocol::model::Ulid::generate_for(
+                    trellis_protocol::model::IdKind::IdempotencyKey,
+                )
+                .into(),
                 extra: Default::default(),
             })
             .await

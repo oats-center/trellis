@@ -34,20 +34,20 @@ fn issued() -> (
         UnsignedSessionAuthority {
             format: SESSION_AUTHORITY_FORMAT_V1.into(),
             issuer_key_id: key_id,
-            trellis_instance_id: "01JY0000000000000000000001".into(),
+            trellis_instance_id: "IN01JY0000000000000000000001".into(),
             audience_nats_account: "application-account".into(),
-            principal_id: "01JY0000000000000000000002".into(),
+            principal_id: "U01JY0000000000000000000002".into(),
             principal_kind: PrincipalKind::User,
             binding: SessionBinding::Browser {
                 client_id: "https://app.example/client.json".into(),
                 origin: "https://app.example".into(),
             },
-            authorization_session_id: "01JY0000000000000000000003".into(),
+            authorization_session_id: "SE01JY0000000000000000000003".into(),
             runtime_id: URL_SAFE_NO_PAD.encode([4; 16]),
             session_public_key: URL_SAFE_NO_PAD.encode(runtime.verifying_key().as_bytes()),
             inbox_prefix: "_INBOX.runtime".into(),
-            login_session_id: Some("01JY0000000000000000000004".into()),
-            oauth_grant_id: Some("01JY0000000000000000000005".into()),
+            login_session_id: Some("SE01JY0000000000000000000004".into()),
+            oauth_grant_id: Some("OG01JY0000000000000000000005".into()),
             capabilities: vec![CapabilityAuthority {
                 capability_id: "documents::read".into(),
                 identity_generation: U64s::new(1),
@@ -173,8 +173,8 @@ fn provider_publication_requires_exact_signed_implementation_and_never_grants_ca
         trellis_instance_id: initial.unsigned.trellis_instance_id.clone(),
         audience_nats_account: initial.unsigned.audience_nats_account.clone(),
         principal_id: initial.unsigned.principal_id.clone(),
-        deployment_id: "01JY0000000000000000000006".into(),
-        instance_id: "01JY0000000000000000000007".into(),
+        deployment_id: "S01JY0000000000000000000006".into(),
+        instance_id: "SI01JY0000000000000000000007".into(),
         session_public_key: initial.unsigned.session_public_key.clone(),
         api_id: catalog.api_id.clone(),
         generation: catalog.generation,
@@ -228,7 +228,7 @@ fn provider_publication_requires_exact_signed_implementation_and_never_grants_ca
             .unwrap());
     }
     let mut forged = certificate.clone();
-    forged.instance_id = "01JY0000000000000000000008".into();
+    forged.instance_id = "SI01JY0000000000000000000008".into();
     assert!(forged
         .authorizes_event_publication(&pinned, &authority, &catalog, &publish, 1_110)
         .is_err());
@@ -250,15 +250,15 @@ fn provider_publication_requires_exact_signed_implementation_and_never_grants_ca
         match field {
             "instance" => {
                 if let SessionBinding::Service { instance_id, .. } = &mut altered.binding {
-                    *instance_id = "01JY0000000000000000000008".into();
+                    *instance_id = "SI01JY0000000000000000000008".into();
                 }
             }
-            "principal" => altered.principal_id = "01JY0000000000000000000008".into(),
+            "principal" => altered.principal_id = "U01JY0000000000000000000008".into(),
             "deployment" => {
                 if let SessionBinding::Service { deployment_id, .. } = &mut altered.binding {
-                    *deployment_id = "01JY0000000000000000000008".into();
+                    *deployment_id = "S01JY0000000000000000000008".into();
                 }
-                altered.provider_bindings[0].deployment_id = "01JY0000000000000000000008".into();
+                altered.provider_bindings[0].deployment_id = "S01JY0000000000000000000008".into();
             }
             "key" => {
                 altered.session_public_key = URL_SAFE_NO_PAD
@@ -393,9 +393,9 @@ fn certified_responses_bind_opening_bytes_action_destination_and_result_kind() {
         issuer_key_id: pinned.key_id.clone(),
         trellis_instance_id: caller.unsigned.trellis_instance_id.clone(),
         audience_nats_account: caller.unsigned.audience_nats_account.clone(),
-        principal_id: "01JY0000000000000000000006".into(),
-        deployment_id: "01JY0000000000000000000007".into(),
-        instance_id: "01JY0000000000000000000008".into(),
+        principal_id: "U01JY0000000000000000000006".into(),
+        deployment_id: "S01JY0000000000000000000007".into(),
+        instance_id: "SI01JY0000000000000000000008".into(),
         session_public_key: URL_SAFE_NO_PAD.encode(provider_key.verifying_key().as_bytes()),
         api_id: "documents@v1".into(),
         generation: U64s::new(1),
@@ -418,7 +418,7 @@ fn certified_responses_bind_opening_bytes_action_destination_and_result_kind() {
         instance_id: certificate.instance_id.clone(),
         participant_id: "documents.service".into(),
     };
-    provider_body.authorization_session_id = "01JY0000000000000000000009".into();
+    provider_body.authorization_session_id = "SE01JY0000000000000000000009".into();
     provider_body.session_public_key = certificate.session_public_key.clone();
     provider_body.login_session_id = None;
     provider_body.oauth_grant_id = None;
@@ -449,7 +449,7 @@ fn certified_responses_bind_opening_bytes_action_destination_and_result_kind() {
         action: action.name.clone(),
         subject: "documents.get".into(),
         reply_subject: Some("_INBOX.runtime.reply".into()),
-        request_id: "01JY0000000000000000000010".into(),
+        request_id: "RQ01JY0000000000000000000010".into(),
         issued_at: policy.now_unix_seconds,
     };
     let pending_digest = session_request_signing_digest(&request, b"original opening").unwrap();
@@ -481,10 +481,10 @@ fn certified_responses_bind_opening_bytes_action_destination_and_result_kind() {
         .unwrap();
     // Even an authentic provider cannot claim another deployment as the owner
     // of a returned durable handle: signing the payload is not sufficient.
-    let forged_owner = "01JY0000000000000000000011";
+    let forged_owner = "S01JY0000000000000000000011";
     let forged_reference = serde_json::to_vec(&serde_json::json!({
         "kind": "accepted", "ref": {
-            "id": "01JY0000000000000000000012", "service": "documents",
+            "id": "O01JY0000000000000000000012", "service": "documents",
             "operation": "Generate", "deploymentId": forged_owner,
         },
     }))
@@ -688,7 +688,7 @@ fn historical_event_is_judged_at_its_signing_time_and_original_publication() {
         accepted_revision: U64s::new(3),
         action: "Documents.Changed".into(),
         subject: "event.documents.Changed".into(),
-        event_id: "01JY0000000000000000000006".into(),
+        event_id: "EV01JY0000000000000000000006".into(),
         event_time: "1970-01-01T00:16:40Z".into(),
         issued_at: 1_190,
     };
@@ -800,7 +800,7 @@ fn event_proof_binds_descriptor_subject_payload_and_api_stamp() {
         accepted_revision: U64s::new(3),
         action: "Documents.Changed".into(),
         subject: "event.documents.Changed".into(),
-        event_id: "01JY0000000000000000000006".into(),
+        event_id: "EV01JY0000000000000000000006".into(),
         event_time: "1970-01-01T00:18:30Z".into(),
         issued_at: 1_110,
     };
@@ -872,7 +872,7 @@ fn a_verified_user_request_carries_the_signed_profile_and_a_service_never_does()
             action: "Documents.Get".into(),
             subject: "rpc.documents.Get".into(),
             reply_subject: Some("_INBOX.runtime.reply".into()),
-            request_id: "01JY0000000000000000000006".into(),
+            request_id: "RQ01JY0000000000000000000006".into(),
             issued_at: 1_110,
         };
         let payload = br#"{"id":"document-1"}"#;
@@ -906,8 +906,8 @@ fn a_verified_user_request_carries_the_signed_profile_and_a_service_never_does()
     let mut service = signed.unsigned;
     service.principal_kind = PrincipalKind::Service;
     service.binding = SessionBinding::Service {
-        deployment_id: "01JY0000000000000000000009".into(),
-        instance_id: "01JY0000000000000000000010".into(),
+        deployment_id: "S01JY0000000000000000000009".into(),
+        instance_id: "SI01JY0000000000000000000010".into(),
         participant_id: "documents.service".into(),
     };
     service.login_session_id = None;
@@ -938,7 +938,7 @@ fn signed_authority_and_exact_request_survive_serialization_but_reject_transplan
         action: "Documents.Get".into(),
         subject: "rpc.documents.Get".into(),
         reply_subject: Some("_INBOX.runtime.reply".into()),
-        request_id: "01JY0000000000000000000006".into(),
+        request_id: "RQ01JY0000000000000000000006".into(),
         issued_at: 1_110,
     };
     let payload = br#"{"id":"document-1","unknown":{"retained":true}}"#;
@@ -959,7 +959,7 @@ fn signed_authority_and_exact_request_survive_serialization_but_reject_transplan
     let routes = trellis_protocol::transfer::derive_transfer_subjects(
         "provider-runtime",
         &authority.authority().runtime_id,
-        "AAAAAAAAAAAAAAAAAAAAAA",
+        "TR00000000000000000000000000",
     )
     .unwrap();
     let mut transfer_request = request.clone();
@@ -967,9 +967,10 @@ fn signed_authority_and_exact_request_survive_serialization_but_reject_transplan
     for (reply, allowed) in [
         (routes.signal_subject.clone(), true),
         (
-            routes
-                .signal_subject
-                .replace("AAAAAAAAAAAAAAAAAAAAAA", "BBBBBBBBBBBBBBBBBBBBBB"),
+            routes.signal_subject.replace(
+                "TR00000000000000000000000000",
+                "TR11111111111111111111111111",
+            ),
             false,
         ),
         (routes.control_subject.clone(), false),
@@ -1001,7 +1002,7 @@ fn signed_authority_and_exact_request_survive_serialization_but_reject_transplan
             1 => changed.reply_subject = Some("_INBOX.runtime.other".into()),
             2 => changed.action = "Documents.Delete".into(),
             3 => changed.accepted_revision = U64s::new(4),
-            _ => changed.request_id = "01JY0000000000000000000007".into(),
+            _ => changed.request_id = "RQ01JY0000000000000000000007".into(),
         }
         assert!(verify(&changed, payload).is_err());
     }
@@ -1045,7 +1046,7 @@ fn authority_scope_expiry_and_logical_revocation_fail_closed() {
     )
     .is_err());
     assert!(verify(
-        "01JY0000000000000000000009",
+        "IN01JY0000000000000000000009",
         "application-account",
         &policy,
         None
@@ -1214,7 +1215,7 @@ fn current_issuer_metadata_authenticates_only_the_requested_historical_key() {
             ..request.clone()
         },
         IssuerMetadataRequest {
-            trellis_instance_id: "01JY0000000000000000000009".into(),
+            trellis_instance_id: "IN01JY0000000000000000000009".into(),
             ..request.clone()
         },
         IssuerMetadataRequest {
@@ -1447,7 +1448,7 @@ fn native_signed_request_verifies_in_packaged_wasm() {
         action: "Documents.Get".into(),
         subject: "rpc.documents.Get".into(),
         reply_subject: Some("_INBOX.runtime.reply".into()),
-        request_id: "01JY0000000000000000000006".into(),
+        request_id: "RQ01JY0000000000000000000006".into(),
         issued_at: 1_110,
     };
     let payload = r#"{"id":"document-1","unknown":{"retained":true}}"#;
@@ -1481,7 +1482,7 @@ fn native_signed_request_verifies_in_packaged_wasm() {
         accepted_revision: U64s::new(3),
         action: "Documents.Changed".into(),
         subject: "event.documents.Changed".into(),
-        event_id: "01JY0000000000000000000007".into(),
+        event_id: "EV01JY0000000000000000000007".into(),
         event_time: "1970-01-01T00:16:40Z".into(),
         issued_at: 1_190,
     };

@@ -5,7 +5,6 @@ use std::{sync::Arc, time::UNIX_EPOCH};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
 use super::super::oauth::{OAuthEngine, OAuthStorage};
-use super::super::sqlite::id;
 use super::super::tests::*;
 use super::super::*;
 
@@ -63,7 +62,7 @@ async fn browsers_get_portal_pages_for_unusable_flows_and_one_answer_for_every_u
             &session.csrf,
             &signed_in,
             ("admin", "a strong bootstrap password"),
-            &id(),
+            &trellis_protocol::model::IdKind::Request.generate(),
             now,
         )
         .unwrap();
@@ -72,7 +71,7 @@ async fn browsers_get_portal_pages_for_unusable_flows_and_one_answer_for_every_u
         session.csrf
     );
     // The code step of a device sign-in this person signed in for.
-    let entering = id();
+    let entering = trellis_protocol::model::IdKind::OauthTransaction.generate();
     engine
         .server
         .store()
@@ -166,7 +165,7 @@ async fn browsers_get_portal_pages_for_unusable_flows_and_one_answer_for_every_u
 
     // An authorization this browser can no longer continue starts again with
     // its original request; a used one, whose record is gone, is explained.
-    let lapsed = id();
+    let lapsed = trellis_protocol::model::IdKind::OauthTransaction.generate();
     engine
         .server
         .store()
@@ -204,7 +203,10 @@ async fn browsers_get_portal_pages_for_unusable_flows_and_one_answer_for_every_u
         );
     }
     let used = http
-        .get(format!("{origin}/consent?transaction={}", id()))
+        .get(format!(
+            "{origin}/consent?transaction={}",
+            trellis_protocol::model::IdKind::OauthTransaction.generate()
+        ))
         .header("Cookie", &cookies)
         .send()
         .await

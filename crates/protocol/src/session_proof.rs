@@ -13,7 +13,6 @@ use crate::{canonicalize_json, ProtocolError, SessionProofErrorCode};
 pub const SESSION_PROOF_FORMAT_V1: &str = "trellis.session-proof.v1";
 
 const MAXIMUM_SAFE_JSON_INTEGER: i64 = 9_007_199_254_740_991;
-const MAXIMUM_REQUEST_ID_BYTES: usize = 256;
 const MAXIMUM_TEXT_BYTES: usize = 16 * 1024;
 const MAXIMUM_PROOF_WINDOW_MS: i64 = 5 * 60 * 1_000;
 
@@ -719,16 +718,14 @@ fn validate_safe_integer(value: i64, path: &[&str]) -> Result<(), ProtocolError>
 }
 
 fn validate_request_id(value: &str) -> Result<(), ProtocolError> {
-    validate_text(value, &["requestId"])?;
-    if value.len() <= MAXIMUM_REQUEST_ID_BYTES {
-        Ok(())
-    } else {
-        Err(proof_error(
+    crate::model::parse_id(value, &[crate::model::IdKind::Request]).map_err(|_| {
+        proof_error(
             SessionProofErrorCode::InvalidFormat,
             ["requestId"],
-            "request ID exceeds 256 UTF-8 bytes",
-        ))
-    }
+            "request ID must be RQ followed by a canonical ULID",
+        )
+    })?;
+    Ok(())
 }
 
 fn validate_text(value: &str, path: &[&str]) -> Result<(), ProtocolError> {
@@ -831,8 +828,8 @@ mod tests {
             unsigned_request: json!({
                 "identityKeyId":derived_key_id(&identity.verifying_key()),
                 "sessionKey":encode_base64url(session.verifying_key().as_bytes()),
-                "connectionId":"01JY0000000000000000000001",
-                "requestId":"01JY0000000000000000000002",
+                "connectionId":"CN01JY0000000000000000000001",
+                "requestId":"RQ01JY0000000000000000000002",
                 "participantId":"example.device",
                 "iat":1_750_000_000_000_i64,
                 "name":"device one", "extension":{"value":1}
@@ -861,8 +858,8 @@ mod tests {
         )
         .is_err());
         for (field, value) in [
-            ("connectionId", json!("01JY0000000000000000000003")),
-            ("requestId", json!("01JY0000000000000000000004")),
+            ("connectionId", json!("CN01JY0000000000000000000003")),
+            ("requestId", json!("RQ01JY0000000000000000000004")),
             ("iat", json!(enrollment.issued_at() + 1)),
             ("participantId", json!("example.another-device")),
             ("name", json!("changed name")),

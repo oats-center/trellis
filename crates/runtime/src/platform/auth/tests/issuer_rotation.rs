@@ -75,7 +75,7 @@ fn rotation_authenticates_the_new_pin_and_rejects_forgery_and_rollback() {
     let installed = rotation
         .verify_successor(
             &previous,
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "IN01ARZ3NDEKTSV4RRFFQ69G5FAV",
             account_key(),
             0,
             NOW + 1,
@@ -86,7 +86,7 @@ fn rotation_authenticates_the_new_pin_and_rejects_forgery_and_rollback() {
     assert!(forged
         .verify_successor(
             &previous,
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "IN01ARZ3NDEKTSV4RRFFQ69G5FAV",
             account_key(),
             0,
             NOW + 1
@@ -95,7 +95,7 @@ fn rotation_authenticates_the_new_pin_and_rejects_forgery_and_rollback() {
     assert!(rotation
         .verify_successor(
             &installed,
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "IN01ARZ3NDEKTSV4RRFFQ69G5FAV",
             account_key(),
             1,
             NOW + 1
@@ -141,7 +141,10 @@ fn issuer_rotation_replay_does_not_rotate_again_and_stale_requests_do_not_change
     let original = f.store.issuer().unwrap();
     let input = trellis_runtime_apis::types::AuthIssuerRotateRequest {
         expected_current_key_id: original.key_id.clone().into(),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     let identity = mutation(&f.admin, &input);
@@ -153,7 +156,10 @@ fn issuer_rotation_replay_does_not_rotate_again_and_stale_requests_do_not_change
     );
     // While the successor is announced, Auth refuses another rotation.
     let announced = trellis_runtime_apis::types::AuthIssuerRotateRequest {
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         ..input.clone()
     };
     assert!(matches!(

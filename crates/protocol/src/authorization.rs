@@ -113,12 +113,16 @@ fn verifying_key(value: &str) -> Result<VerifyingKey, ProtocolError> {
     Ok(key)
 }
 
-pub(crate) fn validate_id(value: &str, field: &str) -> Result<(), ProtocolError> {
-    if crate::model::Ulid::parse(value).is_err() {
+pub(crate) fn validate_id(
+    value: &str,
+    field: &'static str,
+    kinds: &[crate::model::IdKind],
+) -> Result<(), ProtocolError> {
+    if crate::model::parse_id(value, kinds).is_err() {
         return Err(authorization_error(
             AuthorizationErrorCode::InvalidFormat,
             [field],
-            "identifier must be a canonical ULID, with or without its kind's prefix",
+            "identifier must be its kind's prefix followed by a canonical ULID",
         ));
     }
     Ok(())
@@ -611,16 +615,24 @@ fn validate_authority(body: &UnsignedSessionAuthority) -> Result<(), ProtocolErr
             "unsupported authority format",
         ));
     }
-    for (field, value) in [
-        ("trellisInstanceId", body.trellis_instance_id.as_str()),
-        ("principalId", body.principal_id.as_str()),
-        (
-            "authorizationSessionId",
-            body.authorization_session_id.as_str(),
-        ),
-    ] {
-        validate_id(value, field)?;
-    }
+    validate_id(
+        &body.trellis_instance_id,
+        "trellisInstanceId",
+        &[crate::model::IdKind::Installation],
+    )?;
+    validate_id(
+        &body.principal_id,
+        "principalId",
+        &[
+            crate::model::IdKind::User,
+            crate::model::IdKind::InstancePrincipal,
+        ],
+    )?;
+    validate_id(
+        &body.authorization_session_id,
+        "authorizationSessionId",
+        &[crate::model::IdKind::Session],
+    )?;
     validate_text(&body.audience_nats_account, &["audienceNatsAccount"])?;
     decode_base64url::<32>(&body.issuer_key_id)?;
     decode_base64url::<16>(&body.runtime_id)?;
@@ -681,8 +693,17 @@ fn validate_authority(body: &UnsignedSessionAuthority) -> Result<(), ProtocolErr
             },
             PrincipalKind::Service,
         ) if participant_id.is_empty() => {
-            validate_id(deployment_id, "deploymentId")?;
-            validate_id(instance_id, "instanceId")?;
+            // Both name the claim itself until an administrator approves it.
+            validate_id(
+                deployment_id,
+                "deploymentId",
+                &[crate::model::IdKind::ServiceClaim],
+            )?;
+            validate_id(
+                instance_id,
+                "instanceId",
+                &[crate::model::IdKind::ServiceClaim],
+            )?;
         }
         (
             SessionBinding::Service {
@@ -700,8 +721,22 @@ fn validate_authority(body: &UnsignedSessionAuthority) -> Result<(), ProtocolErr
             },
             PrincipalKind::Device,
         ) => {
-            validate_id(deployment_id, "deploymentId")?;
-            validate_id(instance_id, "instanceId")?;
+            validate_id(
+                deployment_id,
+                "deploymentId",
+                &[
+                    crate::model::IdKind::ServiceDeployment,
+                    crate::model::IdKind::DeviceDeployment,
+                ],
+            )?;
+            validate_id(
+                instance_id,
+                "instanceId",
+                &[
+                    crate::model::IdKind::ServiceInstance,
+                    crate::model::IdKind::DeviceInstance,
+                ],
+            )?;
             validate_text(participant_id, &["binding", "participantId"])?;
         }
         _ => {
@@ -718,8 +753,8 @@ fn validate_authority(body: &UnsignedSessionAuthority) -> Result<(), ProtocolErr
         &body.oauth_grant_id,
     ) {
         (PrincipalKind::User, Some(login), Some(grant)) => {
-            validate_id(login, "loginSessionId")?;
-            validate_id(grant, "oauthGrantId")?;
+            validate_id(login, "loginSessionId", &[crate::model::IdKind::Session])?;
+            validate_id(grant, "oauthGrantId", &[crate::model::IdKind::OauthGrant])?;
             if body.resource_bindings_digest.is_some() || !body.provider_bindings.is_empty() {
                 return Err(authorization_error(
                     AuthorizationErrorCode::InvalidFormat,
@@ -760,7 +795,14 @@ fn validate_authority(body: &UnsignedSessionAuthority) -> Result<(), ProtocolErr
     }
     for provider in &body.provider_bindings {
         crate::validate_api_id(&provider.api_id)?;
-        validate_id(&provider.deployment_id, "deploymentId")?;
+        validate_id(
+            &provider.deployment_id,
+            "deploymentId",
+            &[
+                crate::model::IdKind::ServiceDeployment,
+                crate::model::IdKind::DeviceDeployment,
+            ],
+        )?;
         decode_base64url::<32>(&provider.implementation_digest)?;
         decode_base64url::<32>(&provider.provider_certificate_digest)?;
         let deployment = match &body.binding {
@@ -1052,7 +1094,11 @@ pub(crate) fn request_signing_digest_sha256(
     if let Some(reply) = &request.reply_subject {
         validate_subject(reply)?;
     }
-    validate_id(&request.request_id, "requestId")?;
+    validate_id(
+        &request.request_id,
+        "requestId",
+        &[crate::model::IdKind::Request],
+    )?;
     if request.api_generation.get() == 0
         || request.accepted_revision.get() == 0
         || request.issued_at < 0
@@ -1321,7 +1367,7 @@ pub(crate) fn event_signing_digest_sha256(
     crate::validate_api_id(&event.api_id)?;
     validate_text(&event.action, &["action"])?;
     validate_subject(&event.subject)?;
-    validate_id(&event.event_id, "eventId")?;
+    validate_id(&event.event_id, "eventId", &[crate::model::IdKind::Event])?;
     validate_text(&event.event_time, &["eventTime"])?;
     if event.issued_at < 0 {
         return Err(authorization_error(

@@ -752,10 +752,10 @@ fn is_lower_hex(value: &str) -> bool {
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// A new error ID: a ULID, the same form the TypeScript SDK uses, so an
-/// operator searches for every reference the same way.
+/// A new error reference: `ER` and a ULID, the same form the TypeScript SDK
+/// uses, so an operator searches for every reference the same way.
 pub(super) fn error_id() -> String {
-    ulid::Ulid::generate().to_string()
+    trellis_protocol::model::IdKind::ErrorReference.generate()
 }
 
 /// Outcome classification for one dispatched server request.

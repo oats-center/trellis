@@ -529,7 +529,7 @@ mod tests {
             response: None,
             hard_expires_at: Some(200),
         };
-        let jwt = keys.authorized_user_jwt(&user, &policy, "01ARZ3NDEKTSV4RRFFQ69G5FAV")?;
+        let jwt = keys.authorized_user_jwt(&user, &policy, "AT01ARZ3NDEKTSV4RRFFQ69G5FAV")?;
         let decoded = Claims::<User>::decode(&jwt)?;
         assert_eq!(decoded.iss, keys.target_signing_key.public_key());
         assert_eq!(

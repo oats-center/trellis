@@ -1059,8 +1059,9 @@ where
     {
         let base_subject = self.owner_subject()?;
         let publish_subject = control_subject(&base_subject);
-        let open_id = trellis_protocol::generate_nonce()
-            .map_err(|error| TrellisClientError::LiveProtocol(error.to_string()))?;
+        let open_id =
+            trellis_protocol::generate_nonce(trellis_protocol::model::TokenKind::LiveOpen)
+                .map_err(|error| TrellisClientError::LiveProtocol(error.to_string()))?;
         // Pin one generation for the whole operation observation.
         let deadline = self.transport.transport_deadline();
         let lease = self

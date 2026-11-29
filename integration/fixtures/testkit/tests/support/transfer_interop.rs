@@ -25,9 +25,7 @@ async fn rust_upload_to_typescript_reads_persisted_bytes() {
         .unwrap();
     assert!(node.status.success());
     let mut provider = tokio::process::Command::new(String::from_utf8(node.stdout).unwrap().trim())
-        .args([
-            "ts/packages/trellis/native/transfer_interop_provider.ts",
-        ])
+        .args(["ts/packages/trellis/native/transfer_interop_provider.ts"])
         .current_dir("../../..")
         .env("NODE_EXTRA_CA_CERTS", runtime.trust_roots()[0].clone())
         .stdin(Stdio::piped())
@@ -72,7 +70,7 @@ async fn rust_upload_to_typescript_reads_persisted_bytes() {
             "username":format!("transfer-{}",ulid::Ulid::generate()),
             "password":password,
             "displayName":"Transfer caller",
-            "idempotencyKey":ulid::Ulid::generate().to_string()
+            "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap()
@@ -83,7 +81,7 @@ async fn rust_upload_to_typescript_reads_persisted_bytes() {
                 "principalId":user.principal_id,
                 "capabilityId":capability,
                 "expectedRevision":"0",
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
             })))
             .await
             .unwrap();
@@ -99,7 +97,7 @@ async fn rust_upload_to_typescript_reads_persisted_bytes() {
             "impliedConsent": [],
             "development":true,
             "expectedRevision":"0",
-            "idempotencyKey":ulid::Ulid::generate().to_string()
+            "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap();
@@ -285,7 +283,7 @@ async fn typescript_upload_cancellation_and_live_renewal_reduction_against_rust(
             "username":format!("transfer-{}",ulid::Ulid::generate()),
             "password":password,
             "displayName":"Transfer caller",
-            "idempotencyKey":ulid::Ulid::generate().to_string()
+            "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap()
@@ -296,7 +294,7 @@ async fn typescript_upload_cancellation_and_live_renewal_reduction_against_rust(
                 "principalId":user.principal_id,
                 "capabilityId":capability,
                 "expectedRevision":"0",
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
             })))
             .await
             .unwrap();
@@ -312,7 +310,7 @@ async fn typescript_upload_cancellation_and_live_renewal_reduction_against_rust(
             "impliedConsent": [],
             "development":true,
             "expectedRevision":"0",
-            "idempotencyKey":ulid::Ulid::generate().to_string()
+            "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap();
@@ -323,9 +321,7 @@ async fn typescript_upload_cancellation_and_live_renewal_reduction_against_rust(
         .unwrap();
     assert!(node.status.success());
     let mut caller = tokio::process::Command::new(String::from_utf8(node.stdout).unwrap().trim())
-        .args([
-            "ts/packages/trellis/native/transfer_interop_caller.ts",
-        ])
+        .args(["ts/packages/trellis/native/transfer_interop_caller.ts"])
         .current_dir("../../..")
         .env("NODE_EXTRA_CA_CERTS", runtime.trust_roots()[0].clone())
         .stdin(Stdio::piped())
@@ -377,7 +373,7 @@ async fn typescript_upload_cancellation_and_live_renewal_reduction_against_rust(
                     .capability_grants_revoke(&wire(json!({
                         "grantId":grant.grant_id,
                         "expectedRevision":grant.revision,
-                        "idempotencyKey":ulid::Ulid::generate().to_string()
+                        "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
                     })))
                     .await
                     .unwrap();

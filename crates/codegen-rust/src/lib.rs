@@ -716,7 +716,7 @@ fn render_internal_types(
     let mut out = format!(
         "// Shared nominal wire definitions.\n\npub use \
         {protocol}::model::{{present_optional, Bytes, CursorPage, CursorPageInfo, \
-        CursorQuery, Int64, Nullable, Number, Timestamp, Uint64, Ulid}};\n\n",
+        BareUlid, CursorQuery, Int64, Nullable, Number, Timestamp, Uint64, Ulid}};\n\n",
     );
     let recursive = recursive_model_edges(graph);
     for package in graph.packages().values() {
@@ -897,9 +897,10 @@ fn render_type_definition(
                 | Primitive::Uint32
                 | Primitive::Int64
                 | Primitive::Uint64 => "Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord",
-                Primitive::String | Primitive::Timestamp | Primitive::Ulid => {
-                    "Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash"
-                }
+                Primitive::String
+                | Primitive::Timestamp
+                | Primitive::Ulid
+                | Primitive::BareUlid => "Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash",
             };
             let mut out = format!(
                 "{docs}#[derive({derives}, serde::Serialize, serde::Deserialize)]\n\
@@ -908,7 +909,7 @@ fn render_type_definition(
                 -> &Self::Target {{ &self.0 }} }}\nimpl From<{inner}> for {name} {{ fn \
                 from(value: {inner}) -> Self {{ Self(value) }} }}\n"
             );
-            if primitive == Primitive::Ulid {
+            if matches!(primitive, Primitive::Ulid | Primitive::BareUlid) {
                 out.push_str(&format!(
                     "impl std::fmt::Display for {name} {{ fn fmt(&self, formatter: &mut \
                     std::fmt::Formatter<'_>) -> std::fmt::Result {{ self.0.fmt(formatter) }} }}\n"
@@ -976,6 +977,7 @@ fn render_expr(
             Primitive::Bytes => "crate::__types::Bytes".into(),
             Primitive::Timestamp => "crate::__types::Timestamp".into(),
             Primitive::Ulid => "crate::__types::Ulid".into(),
+            Primitive::BareUlid => "crate::__types::BareUlid".into(),
             Primitive::Json => "serde_json::Value".into(),
         },
         TypeExpression::Named(reference) => {
@@ -4133,10 +4135,10 @@ fn download_output_round_trips_transfer_grant() {
         },
         provider: TransferIdentity { connection_id: "provider".into(), session_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into() },
         consumer: TransferIdentity { connection_id: "consumer".into(), session_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into() },
-        transfer_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
-        data_subject: "transfer.v1.download.data.cHJvdmlkZXI.Y29uc3VtZXI.AAAAAAAAAAAAAAAAAAAAAA".into(),
-        control_subject: "transfer.v1.control.cHJvdmlkZXI.Y29uc3VtZXI.AAAAAAAAAAAAAAAAAAAAAA".into(),
-        signal_subject: "transfer.v1.signal.cHJvdmlkZXI.Y29uc3VtZXI.AAAAAAAAAAAAAAAAAAAAAA".into(),
+        transfer_id: "TR00000000000000000000000000".into(),
+        data_subject: "transfer.v1.download.data.cHJvdmlkZXI.Y29uc3VtZXI.TR00000000000000000000000000".into(),
+        control_subject: "transfer.v1.control.cHJvdmlkZXI.Y29uc3VtZXI.TR00000000000000000000000000".into(),
+        signal_subject: "transfer.v1.signal.cHJvdmlkZXI.Y29uc3VtZXI.TR00000000000000000000000000".into(),
         expires_at: "2030-01-01T00:00:00Z".into(),
         max_frame_bytes: 1_048_576,
         window_frames: 16,

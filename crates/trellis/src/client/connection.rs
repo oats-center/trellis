@@ -589,7 +589,7 @@ fn build_health_heartbeat(
     let degraded = count(HealthCheckStatus::Degraded);
     Ok(HealthHeartbeatSample {
         sample: HealthHeartbeatSampleSample {
-            id: ulid::Ulid::generate().to_string(),
+            id: trellis_protocol::model::IdKind::Heartbeat.generate(),
             time: now_rfc3339(),
             extra: Default::default(),
         },
@@ -2309,8 +2309,9 @@ impl TrellisClient {
             )
             .await?;
         let receive_max_payload_bytes = lease.nats().max_payload() as u64;
-        let open_id = trellis_protocol::generate_nonce()
-            .map_err(|error| TrellisClientError::LiveProtocol(error.to_string()))?;
+        let open_id =
+            trellis_protocol::generate_nonce(trellis_protocol::model::TokenKind::LiveOpen)
+                .map_err(|error| TrellisClientError::LiveProtocol(error.to_string()))?;
         let body = serde_json::json!({
             "format": trellis_protocol::LIVE_VERSION,
             "type": "open",

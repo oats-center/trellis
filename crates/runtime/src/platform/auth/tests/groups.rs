@@ -293,7 +293,7 @@ fn deploying_a_service_that_uses_an_unaccepted_api_accepts_it_once() {
                 "participantId": reader.identity().as_str(),
                 "kind": "service",
                 "title": title,
-                "idempotencyKey": ulid::Ulid::generate().to_string()
+                "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
             }))
             .unwrap();
         super::super::rpc_deployments::create_deployment(

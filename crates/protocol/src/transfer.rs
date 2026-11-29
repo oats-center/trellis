@@ -71,16 +71,19 @@ pub fn parse_transfer_counter(value: &str) -> Result<u64, ProtocolError> {
     })
 }
 
-/// Generate a high-entropy canonical 128-bit transfer ID.
+/// Generate a transfer ID: `TR`, then 128 random bits.
 pub fn generate_transfer_id() -> Result<String, ProtocolError> {
-    live::generate_nonce().map_err(|_| invalid("transferId", "random number generation failed"))
+    crate::model::TokenKind::Transfer
+        .generate()
+        .map_err(|_| invalid("transferId", "random number generation failed"))
 }
 
-/// Validate a transfer ID as a canonical 128-bit random token.
+/// Validate a transfer ID: `TR`, then 128 random bits as 26 characters of
+/// Crockford base32.
 pub fn validate_transfer_id(value: &str) -> Result<(), ProtocolError> {
-    live::parse_nonce(value, ["transferId"])
+    crate::model::parse_token(value, crate::model::TokenKind::Transfer)
         .map(|_| ())
-        .map_err(|_| invalid("transferId", "expected canonical 128-bit base64url token"))
+        .map_err(|_| invalid("transferId", "expected TR and a 128-bit random token"))
 }
 
 /// Caller-facing transfer direction, not a backend storage operation.
@@ -1414,7 +1417,7 @@ mod tests {
     use serde_json::json;
 
     fn id() -> String {
-        URL_SAFE_NO_PAD.encode([7u8; 16])
+        format!("TR{}", ulid::Ulid::from_bytes([7u8; 16]))
     }
     fn object_digest(payload: &[u8]) -> String {
         format!(
@@ -1638,7 +1641,7 @@ mod tests {
         )
         .is_err());
         let mut another_session = descriptor.clone();
-        another_session.transfer_id = URL_SAFE_NO_PAD.encode([9; 16]);
+        another_session.transfer_id = format!("TR{}", ulid::Ulid::from_bytes([9u8; 16]));
         assert!(verify_transfer_server_proof(
             &proof,
             &context,

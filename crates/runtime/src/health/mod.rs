@@ -30,7 +30,6 @@ use trellis_runtime_apis::types::{
     Bytes as WireBytes, HealthSummaryRequest, HealthWatchFrame,
     HealthWatchRequest as HealthWatchInput,
 };
-use ulid::Ulid;
 
 use crate::ownership::OwnerGroup;
 use crate::shutdown::StopHandle;
@@ -700,7 +699,11 @@ fn validate_sample(
         "healthy" | "degraded" | "unhealthy"
     ) || !(1_000..=600_000).contains(&sample.participant.publish_interval_ms.0 .0)
         || sample.checks.len() > 64
-        || Ulid::from_string(&sample.sample.id).is_err()
+        || trellis_protocol::model::parse_id(
+            &sample.sample.id,
+            &[trellis_protocol::model::IdKind::Heartbeat],
+        )
+        .is_err()
         || time::OffsetDateTime::parse(
             &sample.sample.time,
             &time::format_description::well_known::Rfc3339,

@@ -8,10 +8,10 @@ use std::sync::Arc;
 use serde::{de::DeserializeOwned, Serialize};
 
 pub use trellis_protocol::model::{
-    assert_model_binding, decode_typed_error, serde_base64, serde_f64, serde_i64, serde_u64, Bytes,
-    Codec, CodecError, CursorPage, CursorPageInfo, CursorQuery, Int64, ModelPackage, Nullable,
-    Number, SerializableErrorData, Timestamp, TimestampError, TrellisError, Uint64, Ulid,
-    UlidError,
+    assert_model_binding, decode_typed_error, serde_base64, serde_f64, serde_i64, serde_u64,
+    BareUlid, Bytes, Codec, CodecError, CursorPage, CursorPageInfo, CursorQuery, Int64,
+    ModelPackage, Nullable, Number, SerializableErrorData, Timestamp, TimestampError, TrellisError,
+    Uint64, Ulid, UlidError,
 };
 
 /// Generated-code ABI version supported by this runtime.
@@ -1828,10 +1828,10 @@ mod tests {
         assert!(Timestamp::parse("2016-12-31T23:59:60Z").is_err());
         assert!(Timestamp::parse("2026-02-30T12:34:56Z").is_err());
         assert_eq!(
-            Ulid::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+            Ulid::parse("U01ARZ3NDEKTSV4RRFFQ69G5FAV")
                 .unwrap()
                 .to_string(),
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+            "U01ARZ3NDEKTSV4RRFFQ69G5FAV"
         );
     }
 

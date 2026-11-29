@@ -1400,6 +1400,7 @@ fn primitive_name(value: Primitive) -> &'static str {
         Primitive::Bytes => "bytes",
         Primitive::Timestamp => "timestamp",
         Primitive::Ulid => "ulid",
+        Primitive::BareUlid => "bare_ulid",
         Primitive::Json => "json",
     }
 }

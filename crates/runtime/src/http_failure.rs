@@ -64,7 +64,7 @@ pub(crate) async fn assign(request: Request, next: Next) -> Response {
         });
     // The path only: a query can carry codes and tokens.
     let current = Arc::new(HttpRequest {
-        id: ulid::Ulid::generate().to_string(),
+        id: trellis_protocol::model::IdKind::ErrorReference.generate(),
         route: format!("{} {}", request.method(), request.uri().path()),
         trace_id,
         failure: Mutex::new(Failure::default()),

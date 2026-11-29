@@ -100,7 +100,7 @@ pub(super) async fn run(
     let set = |change: Value| {
         let mut request = json!({
             "target": target,
-            "idempotencyKey": ulid::Ulid::generate().to_string(),
+            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
         });
         if let Some(revision) = current.get("revision") {
             request["expectedRevision"] = revision.clone();
@@ -334,7 +334,7 @@ pub(super) async fn run(
                     "target": target,
                     "revision": revision,
                     "expectedRevision": expected,
-                    "idempotencyKey": ulid::Ulid::generate().to_string(),
+                    "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
                 }))?)
                 .await
                 .into_diagnostic()?;
@@ -345,7 +345,7 @@ pub(super) async fn run(
                 .config_revisions_delete(&wire(json!({
                     "target": target,
                     "revision": revision,
-                    "idempotencyKey": ulid::Ulid::generate().to_string(),
+                    "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
                 }))?)
                 .await
                 .into_diagnostic()?;

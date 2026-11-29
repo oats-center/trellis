@@ -19,7 +19,7 @@ async fn client() -> miette::Result<(AuthClient, trellis_rs::generated::Client)>
 }
 
 fn idempotency_key() -> miette::Result<auth_types::AuthIdempotencyKey> {
-    wire(ulid::Ulid::generate().to_string())
+    wire(trellis_protocol::model::IdKind::IdempotencyKey.generate())
 }
 
 /// Seconds in a duration such as `90s`, `10m`, `24h`, `30d` or `2w`.

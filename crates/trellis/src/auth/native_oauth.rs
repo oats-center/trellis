@@ -134,10 +134,12 @@ pub async fn discover_native_oauth(
     let document: DiscoveryDocument =
         serde_json::from_slice(&bytes).map_err(|_| NativeOAuthError::InvalidResponse)?;
     let metadata = document.trellis;
-    let instance = metadata
-        .trellis_instance_id
-        .parse::<ulid::Ulid>()
-        .map_err(|_| NativeOAuthError::InvalidResponse)?;
+    let instance = metadata.trellis_instance_id.as_str();
+    let instance = trellis_protocol::model::parse_id(
+        instance,
+        &[trellis_protocol::model::IdKind::Installation],
+    )
+    .map_err(|_| NativeOAuthError::InvalidResponse)?;
     let account = nkeys::KeyPair::from_public_key(&metadata.audience_nats_account)
         .map_err(|_| NativeOAuthError::InvalidResponse)?;
     if document.issuer != issuer

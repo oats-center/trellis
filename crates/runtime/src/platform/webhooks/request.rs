@@ -160,6 +160,17 @@ impl StoredRequest {
     }
 
     /// The `WebhookDelivery` JSON the decide handler and the event carry.
+    /// The ID of the delivery this attempt makes when it is the first to
+    /// publish it: `WD` and the attempt's own ULID.
+    pub(crate) fn fresh_delivery_id(&self) -> String {
+        use trellis_protocol::model::IdKind;
+        let ulid = self
+            .attempt_id
+            .strip_prefix(IdKind::WebhookAttempt.prefix())
+            .unwrap_or(&self.attempt_id);
+        format!("{}{ulid}", IdKind::WebhookDelivery.prefix())
+    }
+
     pub(crate) fn delivery(
         &self,
         delivery_id: &str,

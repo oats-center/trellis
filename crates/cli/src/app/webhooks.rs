@@ -257,7 +257,7 @@ pub(super) async fn run(format: OutputFormat, id: &str, args: WebhooksArgs) -> m
             "deploymentId": deployment,
             "endpoint": endpoint,
             "change": change,
-            "idempotencyKey": ulid::Ulid::generate().to_string(),
+            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
         });
         if let Some(setting) = setting {
             request["setting"] = json!(setting);

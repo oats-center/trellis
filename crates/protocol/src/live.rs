@@ -24,6 +24,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+use crate::model::TokenKind;
 use crate::{identifiers::validate_logical_name, subjects, ProtocolError};
 
 /// Exact protocol discriminator for every live-session body.
@@ -84,8 +85,6 @@ pub const MAX_CONSUMER_SESSIONS: usize = 64;
 /// Smallest negotiated data body accepted by the protocol.
 pub const MIN_DATA_BODY_BYTES: u64 = 1_024;
 
-const NONCE_BYTES: usize = 16;
-const NONCE_TEXT_LENGTH: usize = 22;
 const MAXIMUM_REASON_MESSAGE_BYTES: usize = 2_048;
 const MAXIMUM_REASON_MESSAGE_SCALARS: usize = 512;
 
@@ -406,46 +405,40 @@ pub fn validate_subject_token(
     Ok(value)
 }
 
-/// Parse and validate one 16-byte random nonce in its canonical encoding.
+/// Parse and validate one random nonce of `kind`: its prefix, then 128
+/// random bits as 26 characters of uppercase Crockford base32.
 ///
 /// # Errors
 ///
-/// Returns [`ProtocolError::Live`] unless the value is exactly the canonical
-/// 22-character base64url encoding of 16 random bytes.
+/// Returns [`ProtocolError::Live`] for anything else, another kind's nonce
+/// included.
 pub fn parse_nonce(
     value: &str,
+    kind: TokenKind,
     tokens: impl IntoIterator<Item = &'static str> + Clone,
 ) -> Result<&str, ProtocolError> {
-    if value.len() != NONCE_TEXT_LENGTH
-        || !is_canonical_token(value)
-        || URL_SAFE_NO_PAD.decode(value).map_or(true, |bytes| {
-            bytes.len() != NONCE_BYTES || URL_SAFE_NO_PAD.encode(&bytes) != value
-        })
-    {
-        return Err(live_error(
+    crate::model::parse_token(value, kind).map_err(|_| {
+        live_error(
             LiveProtocolErrorCode::InvalidNonce,
             tokens,
-            "nonce must be the canonical 22-character encoding of 16 random bytes",
-        ));
-    }
-    Ok(value)
+            "nonce must be its kind's prefix and 26 characters of Crockford base32 holding 128 bits",
+        )
+    })
 }
 
-/// Generate one canonical random nonce from the operating-system RNG.
+/// Generate one random nonce of `kind` from the operating-system RNG.
 ///
 /// # Errors
 ///
 /// Returns [`ProtocolError::Live`] when the operating system RNG fails.
-pub fn generate_nonce() -> Result<String, ProtocolError> {
-    let mut bytes = [0u8; NONCE_BYTES];
-    getrandom::fill(&mut bytes).map_err(|_| {
+pub fn generate_nonce(kind: TokenKind) -> Result<String, ProtocolError> {
+    kind.generate().map_err(|_| {
         live_error(
             LiveProtocolErrorCode::InvalidNonce,
             ["nonce"],
             "operating system random number generator failed",
         )
-    })?;
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
+    })
 }
 
 /// Parse one canonical unsigned 64-bit wire counter.
@@ -1033,7 +1026,7 @@ impl LiveControl {
     /// Returns [`ProtocolError::Live`] for an invalid cursor relationship,
     /// session id, challenge id, or activate invariant.
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        parse_nonce(self.session_id(), ["sessionId"])?;
+        parse_nonce(self.session_id(), TokenKind::LiveSession, ["sessionId"])?;
         match self {
             Self::Activate(control) => {
                 if control.received_seq.get() != 0 || control.consumed_seq.get() != 0 {
@@ -1045,7 +1038,11 @@ impl LiveControl {
                 }
             }
             Self::Pulse(control) => {
-                parse_nonce(&control.challenge_id, ["challengeId"])?;
+                parse_nonce(
+                    &control.challenge_id,
+                    TokenKind::LiveChallenge,
+                    ["challengeId"],
+                )?;
                 validate_cursors(control.received_seq, control.consumed_seq)?;
             }
             Self::Ack(control) => {
@@ -1440,14 +1437,18 @@ pub fn parse_live_frame(raw: &[u8], max_data_body_bytes: u64) -> Result<LiveFram
     };
     match &frame {
         LiveFrame::Data(frame) => {
-            parse_nonce(&frame.session_id, ["sessionId"])?;
+            parse_nonce(&frame.session_id, TokenKind::LiveSession, ["sessionId"])?;
         }
         LiveFrame::Challenge(frame) => {
-            parse_nonce(&frame.session_id, ["sessionId"])?;
-            parse_nonce(&frame.challenge_id, ["challengeId"])?;
+            parse_nonce(&frame.session_id, TokenKind::LiveSession, ["sessionId"])?;
+            parse_nonce(
+                &frame.challenge_id,
+                TokenKind::LiveChallenge,
+                ["challengeId"],
+            )?;
         }
         LiveFrame::End(frame) => {
-            parse_nonce(&frame.session_id, ["sessionId"])?;
+            parse_nonce(&frame.session_id, TokenKind::LiveSession, ["sessionId"])?;
             frame.terminal.validate()?;
         }
     }
@@ -1478,7 +1479,7 @@ pub fn derive_live_data_subject(
     validate_logical_identity(consumer_connection_id, "consumerConnectionId")?;
     let provider = subjects::encode_subject_token(provider_connection_id);
     let consumer = subjects::encode_subject_token(consumer_connection_id);
-    let session = parse_nonce(session_id, ["sessionId"])?;
+    let session = parse_nonce(session_id, TokenKind::LiveSession, ["sessionId"])?;
     Ok(format!("live.v1.data.{provider}.{consumer}.{session}"))
 }
 
@@ -1496,7 +1497,7 @@ pub fn derive_live_observe_subject(
     validate_base_subject(base_subject, ["baseSubject"])?;
     validate_logical_identity(provider_connection_id, "providerConnectionId")?;
     let provider = subjects::encode_subject_token(provider_connection_id);
-    let session = parse_nonce(session_id, ["sessionId"])?;
+    let session = parse_nonce(session_id, TokenKind::LiveSession, ["sessionId"])?;
     Ok(format!("{base_subject}.observe.{provider}.{session}"))
 }
 
@@ -1577,7 +1578,7 @@ pub fn validate_live_subject(subject: &str) -> Result<(), ProtocolError> {
         && tokens[2] == "data"
         && is_canonical_token(tokens[3])
         && is_canonical_token(tokens[4])
-        && parse_nonce(tokens[5], ["sessionId"]).is_ok()
+        && parse_nonce(tokens[5], TokenKind::LiveSession, ["sessionId"]).is_ok()
     {
         return Ok(());
     }
@@ -1593,7 +1594,12 @@ pub fn validate_live_subject(subject: &str) -> Result<(), ProtocolError> {
             }
             let base = tokens[..observe_index].join(".");
             validate_base_subject(&base, ["subject"])?;
-            if parse_nonce(tokens[observe_index + 2], ["sessionId"]).is_ok()
+            if parse_nonce(
+                tokens[observe_index + 2],
+                TokenKind::LiveSession,
+                ["sessionId"],
+            )
+            .is_ok()
                 && validate_subject_token(tokens[observe_index + 1], ["subject"]).is_ok()
             {
                 Ok(())
@@ -1821,7 +1827,7 @@ pub struct LogicalOpenIdentity {
 ///
 /// Returns [`ProtocolError::Live`] for invalid identities or JSON encoding.
 pub fn logical_open_hash(identity: &LogicalOpenIdentity) -> Result<String, ProtocolError> {
-    parse_nonce(&identity.open_id, ["openId"])?;
+    parse_nonce(&identity.open_id, TokenKind::LiveOpen, ["openId"])?;
     validate_logical_identity(&identity.consumer_connection_id, "consumerConnectionId")?;
     validate_subject_token(&identity.consumer_session_key, ["consumerSessionKey"])?;
     validate_logical_identity(&identity.consumer_principal_id, "consumerPrincipalId")?;
@@ -1882,6 +1888,11 @@ mod tests {
     use super::*;
     use crate::encode_subject_token;
 
+    /// A fixed nonce of `kind` made of `byte`.
+    fn nonce(kind: TokenKind, byte: u8) -> String {
+        format!("{}{}", kind.prefix(), ulid::Ulid::from_bytes([byte; 16]))
+    }
+
     fn provider_key() -> SigningKey {
         SigningKey::from_bytes(&[7; 32])
     }
@@ -1891,13 +1902,18 @@ mod tests {
     }
 
     #[test]
-    fn nonces_are_exactly_22_canonical_characters() {
-        let nonce = generate_nonce().unwrap();
-        assert_eq!(nonce.len(), 22);
-        assert_eq!(parse_nonce(&nonce, ["sessionId"]).unwrap(), nonce);
-        assert!(parse_nonce("short", ["sessionId"]).is_err());
-        assert!(parse_nonce(&format!("{nonce}="), ["sessionId"]).is_err());
-        assert!(parse_nonce(&"a".repeat(22), ["sessionId"]).is_err());
+    fn a_nonce_parses_only_as_its_own_kind() {
+        let nonce = generate_nonce(TokenKind::LiveSession).unwrap();
+        assert!(nonce.starts_with("LS") && nonce.len() == 28, "{nonce}");
+        assert_eq!(
+            parse_nonce(&nonce, TokenKind::LiveSession, ["sessionId"]).unwrap(),
+            nonce
+        );
+        let challenge = generate_nonce(TokenKind::LiveChallenge).unwrap();
+        assert!(parse_nonce(&challenge, TokenKind::LiveSession, ["sessionId"]).is_err());
+        assert!(parse_nonce("short", TokenKind::LiveSession, ["sessionId"]).is_err());
+        assert!(parse_nonce(&nonce[2..], TokenKind::LiveSession, ["sessionId"]).is_err());
+        assert!(parse_nonce(&format!("{nonce}="), TokenKind::LiveSession, ["sessionId"]).is_err());
     }
 
     #[test]
@@ -1926,7 +1942,7 @@ mod tests {
 
     #[test]
     fn subject_derivation_matches_the_wire_grammar() {
-        let session = URL_SAFE_NO_PAD.encode([3u8; 16]);
+        let session = nonce(TokenKind::LiveSession, 3);
         let provider = "01JYPROVIDER0000000000000";
         let consumer = "01JYCONSUMER0000000000000";
         let provider_token = encode_subject_token(provider);
@@ -1955,7 +1971,7 @@ mod tests {
 
     #[test]
     fn live_subject_validation_accepts_only_canonical_routes() {
-        let session = URL_SAFE_NO_PAD.encode([4u8; 16]);
+        let session = nonce(TokenKind::LiveSession, 4);
         let provider_token = encode_subject_token("provider-connection");
         let consumer_token = encode_subject_token("consumer-connection");
         assert!(validate_live_subject(
@@ -2073,7 +2089,7 @@ mod tests {
 
     #[test]
     fn control_parsing_is_strict_and_ordered() {
-        let session = URL_SAFE_NO_PAD.encode([5u8; 16]);
+        let session = nonce(TokenKind::LiveSession, 5);
         let body = format!(
             r#"{{"format":"{LIVE_VERSION}","type":"control","sessionId":"{session}","controlSeq":"2","action":"ack","receivedSeq":"4","consumedSeq":"4"}}"#
         );
@@ -2097,9 +2113,10 @@ mod tests {
 
     #[test]
     fn frame_parsing_rejects_unknown_fields_and_types() {
-        let session = URL_SAFE_NO_PAD.encode([6u8; 16]);
+        let session = nonce(TokenKind::LiveSession, 6);
+        let challenge_id = nonce(TokenKind::LiveChallenge, 6);
         let challenge = format!(
-            r#"{{"format":"{LIVE_VERSION}","type":"challenge","sessionId":"{session}","challengeId":"{session}","lastSentSeq":"0"}}"#
+            r#"{{"format":"{LIVE_VERSION}","type":"challenge","sessionId":"{session}","challengeId":"{challenge_id}","lastSentSeq":"0"}}"#
         );
         assert!(matches!(
             parse_live_frame(challenge.as_bytes(), WINDOW_BYTES).unwrap(),
@@ -2120,7 +2137,8 @@ mod tests {
 
     #[test]
     fn data_frames_use_the_negotiated_limit_not_the_opening_limit() {
-        let session = URL_SAFE_NO_PAD.encode([7u8; 16]);
+        let session = nonce(TokenKind::LiveSession, 7);
+        let challenge_id = nonce(TokenKind::LiveChallenge, 7);
         // A legal DATA body above MAX_OPEN_BODY_BYTES must parse when the
         // negotiated window permits it, while CHALLENGE/END stay at the
         // protocol-control limit.
@@ -2141,7 +2159,7 @@ mod tests {
             session
         );
         let oversized_challenge = format!(
-            r#"{{"format":"{LIVE_VERSION}","type":"challenge","sessionId":"{session}","challengeId":"{session}","lastSentSeq":"0","pad":"{}"}}"#,
+            r#"{{"format":"{LIVE_VERSION}","type":"challenge","sessionId":"{session}","challengeId":"{challenge_id}","lastSentSeq":"0","pad":"{}"}}"#,
             "x".repeat(MAX_CONTROL_BODY_BYTES)
         );
         assert!(parse_live_frame(oversized_challenge.as_bytes(), WINDOW_BYTES).is_err());
@@ -2166,7 +2184,7 @@ mod tests {
         let identity = LogicalOpenIdentity {
             kind: LiveSessionKind::Standalone,
             base_subject: "live.v1.route.YXBpQHYx.ZGVwLTAx.Watch".into(),
-            open_id: URL_SAFE_NO_PAD.encode([1u8; 16]),
+            open_id: nonce(TokenKind::LiveOpen, 1),
             consumer_connection_id: "01JYCONNECTION0000000000".into(),
             consumer_session_key: URL_SAFE_NO_PAD.encode([2u8; 32]),
             consumer_principal_id: "01JYPRINCIPAL00000000000".into(),
@@ -2212,7 +2230,7 @@ mod tests {
 
     #[test]
     fn logical_control_hash_distinguishes_body_not_transport_metadata() {
-        let session = URL_SAFE_NO_PAD.encode([7u8; 16]);
+        let session = nonce(TokenKind::LiveSession, 7);
         let body = format!(
             r#"{{"format":"{LIVE_VERSION}","type":"control","sessionId":"{session}","controlSeq":"1","action":"activate","receivedSeq":"0","consumedSeq":"0"}}"#
         );
@@ -2230,9 +2248,9 @@ mod tests {
             format: LIVE_VERSION.into(),
             kind: LiveOfferKind::Offer,
             session_kind: LiveSessionKind::Standalone,
-            open_id: URL_SAFE_NO_PAD.encode([1u8; 16]),
+            open_id: nonce(TokenKind::LiveOpen, 1),
             request_id: "req-1".into(),
-            session_id: URL_SAFE_NO_PAD.encode([2u8; 16]),
+            session_id: nonce(TokenKind::LiveSession, 2),
             base_subject: "live.v1.route.YXBpQHYx.ZGVwLTAx.Watch".into(),
             data_subject: "live.v1.data.A.B.C".into(),
             control_subject: "live.v1.route.YXBpQHYx.ZGVwLTAx.Watch.observe.A.C".into(),

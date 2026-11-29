@@ -207,7 +207,7 @@ fn issues_verifiable_authority_and_retains_it_after_restart_and_expiry() {
     };
     let verified = verify_session_authority(SessionAuthorityVerificationInput {
         issuer: &issuer,
-        trellis_instance_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        trellis_instance_id: "IN01ARZ3NDEKTSV4RRFFQ69G5FAV",
         audience_nats_account: account_key(),
         authority: &issued.authority,
         policy: &policy,
@@ -448,7 +448,7 @@ fn sdk_dispatch_checks_signed_bytes_new_membership_and_session_retirement() {
     let catalog = trellis_protocol::AuthenticatedCatalog::authenticate(
         catalog,
         &issuer,
-        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "IN01ARZ3NDEKTSV4RRFFQ69G5FAV",
         account_key(),
     )
     .unwrap();
@@ -469,7 +469,7 @@ fn sdk_dispatch_checks_signed_bytes_new_membership_and_session_retirement() {
         let authority = Arc::new(
             verify_session_authority(SessionAuthorityVerificationInput {
                 issuer: &issuer,
-                trellis_instance_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                trellis_instance_id: "IN01ARZ3NDEKTSV4RRFFQ69G5FAV",
                 audience_nats_account: account_key(),
                 authority: &candidate.authority,
                 policy: &policy,
@@ -490,7 +490,7 @@ fn sdk_dispatch_checks_signed_bytes_new_membership_and_session_retirement() {
                 "{}.reply",
                 candidate.authority.unsigned.inbox_prefix
             )),
-            request_id: id(),
+            request_id: trellis_protocol::model::IdKind::Request.generate(),
             issued_at: NOW + 1,
         };
         let payload = br#"{"id":"sample"}"#;

@@ -143,7 +143,8 @@ impl ProviderSessionRecord {
             .await
             .map_err(|_| LiveErrorCode::ResourceExhausted)?;
         let session_id =
-            trellis_protocol::generate_nonce().map_err(|_| LiveErrorCode::ProtocolError)?;
+            trellis_protocol::generate_nonce(trellis_protocol::model::TokenKind::LiveSession)
+                .map_err(|_| LiveErrorCode::ProtocolError)?;
         let subjects = ProviderSessionSubjects {
             base_subject: request.base_subject.clone(),
             data_subject: trellis_protocol::derive_live_data_subject(
@@ -313,8 +314,10 @@ impl ProviderSessionRecord {
                 if self.session.phase() != ProviderPhase::Offered {
                     return Err(LiveErrorCode::StaleControl);
                 }
-                let challenge_id =
-                    trellis_protocol::generate_nonce().map_err(|_| LiveErrorCode::ProtocolError)?;
+                let challenge_id = trellis_protocol::generate_nonce(
+                    trellis_protocol::model::TokenKind::LiveChallenge,
+                )
+                .map_err(|_| LiveErrorCode::ProtocolError)?;
                 let last_sent_seq = self.session.flow.highest_sent.load(Ordering::Acquire);
                 self.session.set_phase(ProviderPhase::Activating);
                 if let Ok(mut telemetry) = self.telemetry.lock() {
@@ -904,7 +907,9 @@ impl ProviderSessionRecord {
                 false
             }
             Some(DeadlineAction::ChallengeDue) => {
-                let Ok(challenge_id) = trellis_protocol::generate_nonce() else {
+                let Ok(challenge_id) = trellis_protocol::generate_nonce(
+                    trellis_protocol::model::TokenKind::LiveChallenge,
+                ) else {
                     self.commit_end(provider_failure(
                         LiveErrorCode::ProtocolError,
                         "challenge nonce unavailable",

@@ -321,7 +321,7 @@ fn projects_open_models_and_exact_wire_scalars() {
             "types",
             "types.trellis",
             r#"
-model OrderId { value: ulid; }
+model OrderId { value: bare_ulid; placedBy: ulid; }
 type OrderNote = string(min_length=1, max_length=200);
 model Order { id: OrderId; note?: OrderNote; }
 "#,
@@ -348,9 +348,16 @@ model Order { id: OrderId; note?: OrderNote; }
         schema["$defs"]["ghcr.io/acme/orders.Order"]["additionalProperties"],
         true
     );
+    // A service's own record ID is a bare ULID; an ID Trellis makes, such as
+    // the user who placed the order, carries its kind's prefix.
+    let order_id = &schema["$defs"]["ghcr.io/acme/orders.OrderId"]["properties"];
     assert_eq!(
-        schema["$defs"]["ghcr.io/acme/orders.OrderId"]["properties"]["value"]["pattern"],
-        "^(?:[A-Z]{1,2})?[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+        order_id["value"]["pattern"],
+        "^[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    );
+    assert_eq!(
+        order_id["placedBy"]["pattern"],
+        "^[A-Z]{1,2}[0-7][0-9A-HJKMNP-TV-Z]{25}$"
     );
 }
 

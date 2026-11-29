@@ -29,7 +29,7 @@ model Node {
   note?: json;
   code?: Code;
   at?: timestamp;
-  ref?: ulid;
+  ref?: bare_ulid;
 }
 model Current { root: Node; }
 
@@ -343,7 +343,7 @@ import { request as Caller } from "./typescript/apps/Caller/mod.js";
 import { participant as Worker } from "./typescript/participants/Worker/mod.js";
 import type * as WorkerModule from "./typescript/participants/Worker/mod.js";
 import type { AppRequestDescriptor } from "@oatscenter/trellis/generated";
-import { newUlid, parseTimestamp, parseUlid, timestamp } from "@oatscenter/trellis";
+import { newBareUlid, parseBareUlid, parseTimestamp, timestamp } from "@oatscenter/trellis";
 
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -422,7 +422,7 @@ test("generated TypeScript package exercises WO-03 B2-B4", () => {
   const stamped: typeof node = {
     ...node,
     at: timestamp(new Date(Date.UTC(2026, 9, 26, 2, 0, 0, 500))),
-    ref: newUlid(),
+    ref: newBareUlid(),
   };
   const stampedWire = fetch.input.encode(stamped) as Record<string, unknown>;
   assert(stampedWire.at === "2026-10-26T02:00:00.5Z", "a Date encodes as canonical UTC");
@@ -436,9 +436,9 @@ test("generated TypeScript package exercises WO-03 B2-B4", () => {
   );
   const late = parseTimestamp("yesterday");
   assert(late.isErr() && late.error.name === "ValidationError", "a malformed timestamp is a ValidationError");
-  const existing = parseUlid("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+  const existing = parseBareUlid("01ARZ3NDEKTSV4RRFFQ69G5FAV");
   assert(existing.isOk() && fetch.input.encode({ ...node, ref: existing.orThrow() }) !== undefined, "a parsed ULID fits the model");
-  assert(parseUlid("01arz3ndektsv4rrffq69g5fav").isErr(), "a non-canonical ULID is rejected");
+  assert(parseBareUlid("01arz3ndektsv4rrffq69g5fav").isErr(), "a non-canonical ULID is rejected");
   let rejectedNonFinite = false;
   try {
     fetch.input.encode({ ...node, ratio: Number.NaN });

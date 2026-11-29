@@ -30,7 +30,7 @@ use super::access_records::{
     self, AccessDocument, GrantRecord, Match, RoleRecord, SignIn, UserRef,
 };
 use super::service_bundles;
-use super::sqlite::{decode, digest, id, json, Connection};
+use super::sqlite::{decode, digest, json, Connection};
 use super::{AuthError, Mutation, OAuthStorage, SqliteAuthorizationStore};
 
 /// The first bytes of the content, before the container's format number.
@@ -1376,8 +1376,8 @@ pub(super) fn apply(
         })?;
     let identity = Mutation {
         actor: administrator.clone(),
-        request_id: id(),
-        request_digest: id(),
+        request_id: trellis_protocol::model::IdKind::Request.generate(),
+        request_digest: trellis_protocol::model::IdKind::Request.generate(),
         session: None,
     };
 
@@ -2116,7 +2116,7 @@ pub(super) fn apply(
                 physical
             }
             None => {
-                let allocation = id();
+                let allocation = trellis_protocol::model::IdKind::Allocation.generate();
                 let physical = format!("{resource_id}.{allocation}");
                 let created = record["createdAt"].as_i64().unwrap_or(now);
                 connection.execute(

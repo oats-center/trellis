@@ -998,7 +998,7 @@ mod tests {
             "applied": true,
             "pending": [{
                 "kind": "deploymentData",
-                "id": "01J0000000000000000000000A",
+                "id": "S01J0000000000000000000000A",
                 "reason": reason
             }]
         });
@@ -1007,7 +1007,7 @@ mod tests {
         assert_eq!(lines[0], "Not finished yet:");
         assert_eq!(
             lines[1],
-            format!("  data of deployment 01J0000000000000000000000A: {reason}")
+            format!("  data of deployment S01J0000000000000000000000A: {reason}")
         );
         assert!(lines[2].starts_with("Run the same import again"));
         assert_eq!(

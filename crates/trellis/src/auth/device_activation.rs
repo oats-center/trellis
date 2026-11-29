@@ -31,7 +31,7 @@ impl DeviceActivationAttempt {
         Ok(Self {
             session_key_seed_base64url,
             session_auth,
-            connection_id: ulid::Ulid::generate().to_string(),
+            connection_id: trellis_protocol::model::IdKind::Connection.generate(),
         })
     }
 }

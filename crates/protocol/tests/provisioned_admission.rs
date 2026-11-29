@@ -13,7 +13,7 @@ fn provisioned_possession_cannot_move_to_another_installation_account_or_runtime
     let identity = SigningKey::from_bytes(&[11; 32]);
     let public = URL_SAFE_NO_PAD.encode(identity.verifying_key().as_bytes());
     let session = nkeys::KeyPair::new_user();
-    let instance = "01JY0000000000000000000001";
+    let instance = "IN01JY0000000000000000000001";
     let credential = ProvisionedAdmission {
         format: PROVISIONED_ADMISSION_FORMAT_V1.into(),
         trellis_instance_id: instance.into(),
@@ -40,7 +40,7 @@ fn provisioned_possession_cannot_move_to_another_installation_account_or_runtime
     .is_ok());
     for (target, account, key) in [
         (
-            "01JY0000000000000000000002",
+            "IN01JY0000000000000000000002",
             "application-account",
             session.public_key(),
         ),

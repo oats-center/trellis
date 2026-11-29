@@ -168,7 +168,13 @@ pub(super) async fn entry(
     let now = crate::clock::unix_now();
     match form.get("transaction") {
         None => start_sign_in(&engine, cookies, now).await,
-        Some(transaction) if ulid::Ulid::from_string(transaction).is_ok() => {
+        Some(transaction)
+            if trellis_protocol::model::parse_id(
+                transaction,
+                &[trellis_protocol::model::IdKind::OauthTransaction],
+            )
+            .is_ok() =>
+        {
             let account = form.get("account").is_some_and(|ask| ask == "confirm");
             step(&engine, cookies, transaction, account, now).await
         }
@@ -202,7 +208,7 @@ async fn start_sign_in(
                 (guest.session_id.clone(), Some(guest))
             }
         };
-        let transaction = super::super::sqlite::id();
+        let transaction = trellis_protocol::model::IdKind::OauthTransaction.generate();
         let flow = super::portal::PortalAuthorization {
             presentation: None,
             session_id,
@@ -385,7 +391,13 @@ pub(super) async fn begin(
     ) else {
         return super::http::error(ErrorCode::InvalidRequest);
     };
-    if code.len() > 32 || ulid::Ulid::from_string(transaction).is_err() {
+    if code.len() > 32
+        || trellis_protocol::model::parse_id(
+            transaction,
+            &[trellis_protocol::model::IdKind::OauthTransaction],
+        )
+        .is_err()
+    {
         return super::http::error(ErrorCode::InvalidRequest);
     }
     let now = crate::clock::unix_now();
@@ -522,7 +534,12 @@ pub(super) async fn confirm(
     ) else {
         return super::http::error(ErrorCode::InvalidRequest);
     };
-    if ulid::Ulid::from_string(transaction).is_err() {
+    if trellis_protocol::model::parse_id(
+        transaction,
+        &[trellis_protocol::model::IdKind::OauthTransaction],
+    )
+    .is_err()
+    {
         return super::http::error(ErrorCode::InvalidRequest);
     }
     let now = crate::clock::unix_now();

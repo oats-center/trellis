@@ -126,7 +126,7 @@ mod tests {
         let catalog = SignedCatalogSnapshot {
             format: trellis_protocol::CATALOG_SNAPSHOT_FORMAT_V1.into(),
             issuer_key_id: issuer.key_id.clone(),
-            trellis_instance_id: "01JY0000000000000000000001".into(),
+            trellis_instance_id: "IN01JY0000000000000000000001".into(),
             audience_nats_account: "application-account".into(),
             api_id: "documents@v1".into(),
             generation: U64s::new(1),
@@ -149,9 +149,9 @@ mod tests {
             issuer_key_id: issuer.key_id.clone(),
             trellis_instance_id: catalog.trellis_instance_id.clone(),
             audience_nats_account: catalog.audience_nats_account.clone(),
-            principal_id: "01JY0000000000000000000002".into(),
-            deployment_id: "01JY0000000000000000000003".into(),
-            instance_id: "01JY0000000000000000000004".into(),
+            principal_id: "P01JY0000000000000000000002".into(),
+            deployment_id: "S01JY0000000000000000000003".into(),
+            instance_id: "SI01JY0000000000000000000004".into(),
             session_public_key: URL_SAFE_NO_PAD.encode(runtime_key.verifying_key().as_bytes()),
             api_id: catalog.api_id.clone(),
             generation: catalog.generation,
@@ -179,7 +179,7 @@ mod tests {
                     instance_id: certificate.instance_id.clone(),
                     participant_id: "documents.service".into(),
                 },
-                authorization_session_id: "01JY0000000000000000000005".into(),
+                authorization_session_id: "SE01JY0000000000000000000005".into(),
                 runtime_id: URL_SAFE_NO_PAD.encode([6; 16]),
                 session_public_key: certificate.session_public_key.clone(),
                 inbox_prefix: "_INBOX.runtime".into(),
@@ -238,7 +238,7 @@ mod tests {
             accepted_revision: catalog.accepted_revision,
             action: action.name.clone(),
             subject: subject.into(),
-            event_id: "01JY0000000000000000000006".into(),
+            event_id: "EV01JY0000000000000000000006".into(),
             event_time: time::OffsetDateTime::now_utc()
                 .format(&time::format_description::well_known::Rfc3339)
                 .unwrap(),
@@ -514,20 +514,20 @@ mod tests {
         let body = UnsignedSessionAuthority {
             format: trellis_protocol::SESSION_AUTHORITY_FORMAT_V1.into(),
             issuer_key_id: issuer.key_id.clone(),
-            trellis_instance_id: "01JY0000000000000000000001".into(),
+            trellis_instance_id: "IN01JY0000000000000000000001".into(),
             audience_nats_account: "application-account".into(),
-            principal_id: "01JY0000000000000000000002".into(),
+            principal_id: "U01JY0000000000000000000002".into(),
             principal_kind: PrincipalKind::User,
             binding: SessionBinding::Browser {
                 client_id: "https://app.example/client.json".into(),
                 origin: "https://app.example".into(),
             },
-            authorization_session_id: "01JY0000000000000000000003".into(),
+            authorization_session_id: "SE01JY0000000000000000000003".into(),
             runtime_id: URL_SAFE_NO_PAD.encode([4; 16]),
             session_public_key: URL_SAFE_NO_PAD.encode(runtime_key.verifying_key().as_bytes()),
             inbox_prefix: "_INBOX.runtime".into(),
-            login_session_id: Some("01JY0000000000000000000004".into()),
-            oauth_grant_id: Some("01JY0000000000000000000005".into()),
+            login_session_id: Some("SE01JY0000000000000000000004".into()),
+            oauth_grant_id: Some("OG01JY0000000000000000000005".into()),
             capabilities: vec![],
             apis: vec![AuthorityApi {
                 api_id: "documents@v1".into(),
@@ -603,7 +603,7 @@ mod tests {
             action: "Documents.Get".into(),
             subject: "rpc.v1.documents.Documents.Get".into(),
             reply_subject: Some("_INBOX.runtime.reply".into()),
-            request_id: "01JY0000000000000000000010".into(),
+            request_id: "RQ01JY0000000000000000000010".into(),
             issued_at: now,
         };
         let bytes = br#"{"id":1,"future":true}"#;
@@ -956,7 +956,11 @@ impl AuthorizationOwner {
     ) -> Result<Self, TrellisClientError> {
         trust.issuer.verifying_key()?;
         if trust.issuer.state != AuthorityIssuerState::Active
-            || ulid::Ulid::from_string(&trust.instance_id).is_err()
+            || trellis_protocol::model::parse_id(
+                &trust.instance_id,
+                &[trellis_protocol::model::IdKind::Installation],
+            )
+            .is_err()
             || !URL_SAFE_NO_PAD
                 .decode(&runtime_id)
                 .is_ok_and(|bytes| bytes.len() == 16 && URL_SAFE_NO_PAD.encode(bytes) == runtime_id)

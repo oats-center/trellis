@@ -275,10 +275,13 @@ pub(super) async fn start(
             Some(token.clone()),
         )
     } else {
-        let Some(transaction) = form
-            .get("transaction")
-            .filter(|transaction| ulid::Ulid::from_string(transaction).is_ok())
-        else {
+        let Some(transaction) = form.get("transaction").filter(|transaction| {
+            trellis_protocol::model::parse_id(
+                transaction,
+                &[trellis_protocol::model::IdKind::OauthTransaction],
+            )
+            .is_ok()
+        }) else {
             return error(ErrorCode::InvalidRequest);
         };
         let (flow_transaction, flow_session) = (transaction.clone(), session.clone());
@@ -482,7 +485,7 @@ pub(super) async fn start(
         nonce: nonce.secret().clone(),
         pkce_verifier: verifier.secret().clone(),
         expires_at: deadline.min(now + 300),
-        request_id: super::super::sqlite::id(),
+        request_id: trellis_protocol::model::IdKind::Request.generate(),
         sign_out_prompt: sign_out_prompt.map(str::to_owned),
     };
     let state = state.secret().clone();
@@ -639,7 +642,13 @@ pub(super) async fn callback(
                     .strip_prefix("__Host-trellis-portal-reauth-refused=")
             })
             .flat_map(|value| value.split('.'))
-            .filter(|refused| ulid::Ulid::from_string(refused).is_ok())
+            .filter(|refused| {
+                trellis_protocol::model::parse_id(
+                    refused,
+                    &[trellis_protocol::model::IdKind::OidcProvider],
+                )
+                .is_ok()
+            })
             .map(str::to_owned)
             .collect::<Vec<_>>();
         if !providers.contains(&flow.provider.provider_id) {

@@ -89,7 +89,7 @@ async fn detached_state_retains_values_and_delayed_destroy_cannot_erase_replacem
         "participantId":"trellis.RemovalDevice",
         "kind":"device",
         "title":"State removal",
-        "idempotencyKey":ulid::Ulid::generate().to_string()
+        "idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
     let store = Arc::new(open(&f.directory, SigningKey::from_bytes(&[42; 32])));
@@ -107,7 +107,7 @@ async fn detached_state_retains_values_and_delayed_destroy_cannot_erase_replacem
         "deploymentId":deployment,
         "identityPublicKey":URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&[92;32]).verifying_key().as_bytes()),
         "title":"Device",
-        "idempotencyKey":ulid::Ulid::generate().to_string()
+        "idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()
     })).unwrap();
     super::super::rpc_deployments::provision_instance(
         &store,
@@ -222,7 +222,10 @@ async fn detached_state_retains_values_and_delayed_destroy_cannot_erase_replacem
     let removal = AuthResourceRemoveRequest {
         resource_id: resource.resource_id,
         expected_revision: resource.revision,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     let manual = mutation(&f.admin, &removal);
@@ -422,7 +425,10 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
     let active_remove = AuthResourceRemoveRequest {
         resource_id: active.resource_id.clone(),
         expected_revision: active.revision,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     assert!(matches!(
@@ -449,7 +455,10 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
         deployment_id: current.deployment_id,
         expected_revision: current.revision,
         package_evidence: serde_json::from_value(serde_json::to_value(&omitted).unwrap()).unwrap(),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     super::super::rpc_deployments::apply_deployment(
@@ -490,7 +499,10 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
         acknowledge_unauthenticated_webhooks: None,
         expected_revision: current.revision,
         package_evidence: serde_json::from_value(serde_json::to_value(&original).unwrap()).unwrap(),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         ..apply.clone()
     };
     super::super::rpc_deployments::apply_deployment(
@@ -508,7 +520,10 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
                 .into(),
         ),
         title: "New version process".to_string().into(),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     super::super::rpc_deployments::provision_instance(
@@ -553,7 +568,10 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
         acknowledge_unauthenticated_webhooks: None,
         expected_revision: current.revision,
         package_evidence: serde_json::from_value(serde_json::to_value(&reduced).unwrap()).unwrap(),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         ..apply.clone()
     };
     assert!(matches!(
@@ -569,7 +587,10 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
         acknowledge_shared_apis: None,
         acknowledge_unauthenticated_webhooks: None,
         expected_revision: current.revision,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         ..apply.clone()
     };
     super::super::rpc_deployments::apply_deployment(
@@ -585,7 +606,10 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
     let removal = AuthResourceRemoveRequest {
         resource_id: resource.resource_id.clone(),
         expected_revision: resource.revision,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     assert!(matches!(
@@ -655,7 +679,10 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
         Err(AuthError::Conflict(_))
     ));
     let other_request = AuthResourceRemoveRequest {
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         ..removal.clone()
     };
     assert!(matches!(
@@ -698,7 +725,10 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
         acknowledge_shared_apis: None,
         acknowledge_unauthenticated_webhooks: None,
         expected_revision: current.revision,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         ..readd
     };
     super::super::rpc_deployments::apply_deployment(
@@ -774,7 +804,10 @@ blobs\"; ttl 0; }}{}",
         expected_revision: current.revision,
         package_evidence: serde_json::from_value(serde_json::to_value(changed_kind).unwrap())
             .unwrap(),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     super::super::rpc_deployments::apply_deployment(
@@ -808,7 +841,10 @@ blobs\"; ttl 0; }}{}",
                 .into(),
         ),
         title: "Store version".to_string().into(),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     super::super::rpc_deployments::provision_instance(
@@ -838,7 +874,10 @@ blobs\"; ttl 0; }}{}",
     let remove_kv = AuthResourceRemoveRequest {
         resource_id: retained.resource_id,
         expected_revision: retained.revision,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     remove_resource(
@@ -893,7 +932,7 @@ async fn removal_during_operation_storage_preparation_leaves_no_storage_behind()
             "kind": "service",
             "acknowledgeSharedApis": true,
             "title": title,
-            "idempotencyKey": ulid::Ulid::generate().to_string()
+            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
         }))
         .unwrap();
         let created = super::super::rpc_deployments::create_deployment(
@@ -910,7 +949,7 @@ async fn removal_during_operation_storage_preparation_leaves_no_storage_behind()
                 SigningKey::from_bytes(&[key; 32]).verifying_key().as_bytes()
             ),
             "title": title,
-            "idempotencyKey": ulid::Ulid::generate().to_string()
+            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
         }))
         .unwrap();
         super::super::rpc_deployments::provision_instance(
@@ -1022,7 +1061,7 @@ async fn removal_during_operation_storage_preparation_leaves_no_storage_behind()
     let remove: AuthDeploymentMutationRequest = serde_json::from_value(serde_json::json!({
         "deploymentId": removed.deployment_id,
         "expectedRevision": removed.revision,
-        "idempotencyKey": ulid::Ulid::generate().to_string()
+        "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
     super::super::rpc_deployments::change_deployment(

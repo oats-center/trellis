@@ -406,7 +406,7 @@ impl SourceApp {
             "clientId": client_id,
             "packageEvidence": self.evidence,
             "requestId": self.request_id,
-            "idempotencyKey": ulid::Ulid::generate().to_string(),
+            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
         }))
     }
 }
@@ -1828,7 +1828,7 @@ fn trimmed_optional(value: &Option<String>) -> Option<String> {
 }
 
 fn cli_idempotency_key() -> String {
-    Ulid::generate().to_string()
+    trellis_protocol::model::IdKind::IdempotencyKey.generate()
 }
 
 async fn users_list_command(format: OutputFormat) -> miette::Result<()> {

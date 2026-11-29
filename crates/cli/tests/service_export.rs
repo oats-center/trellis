@@ -690,7 +690,7 @@ async fn an_exported_service_runs_in_another_installation_with_everything_trelli
         &serde_json::from_value(json!({
             "roleId": auditors,
             "expectedRevision": "0",
-            "idempotencyKey": ulid::Ulid::generate().to_string(),
+            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
             "title": "Auditors here",
             "description": "",
             "capabilityIds": ["trellis.auth.v1:users.read"],

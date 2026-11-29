@@ -70,7 +70,8 @@ pub async fn prepare(
         if let Some(auth) = config.auth.as_mut() {
             if auth.instance_id.is_none() {
                 if secrets.instance_id.is_none() {
-                    secrets.instance_id = Some(ulid::Ulid::generate().to_string());
+                    secrets.instance_id =
+                        Some(trellis_protocol::model::IdKind::Installation.generate());
                     changed = true;
                 }
                 auth.instance_id.clone_from(&secrets.instance_id);

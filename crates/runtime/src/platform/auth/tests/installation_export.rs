@@ -414,7 +414,10 @@ async fn person_with_state(config: &crate::RuntimeConfig) -> (String, Vec<u8>) {
             },
             accepts: vec![],
             expected_revision: "0".to_owned().into(),
-            idempotency_key: id().parse().unwrap(),
+            idempotency_key: trellis_protocol::model::IdKind::IdempotencyKey
+                .generate()
+                .parse()
+                .unwrap(),
             extra: Default::default(),
         };
         store
@@ -689,7 +692,10 @@ fn role_mappings_move_through_disabled_providers() {
         let request = trellis_runtime_apis::__types::trellis::AuthOIDCProviderMutationRequest {
             provider_id: provider.parse().unwrap(),
             expected_revision: trellis_runtime_apis::__types::trellis::AuthRevision(1.into()),
-            idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+            idempotency_key: trellis_protocol::model::Ulid::generate_for(
+                trellis_protocol::model::IdKind::IdempotencyKey,
+            )
+            .into(),
             extra: Default::default(),
         };
         let identity = mutation(&f.admin, &request);

@@ -453,7 +453,7 @@ pub(super) async fn materialize(
                     NativeAllocation {
                         kind: kind.into(),
                         resource_id,
-                        allocation_id: super::sqlite::id(),
+                        allocation_id: trellis_protocol::model::IdKind::Allocation.generate(),
                         history: i64::try_from(history).map_err(|_| AuthError::Denied)?,
                         ttl_ms: i64::try_from(ttl_ms).map_err(|_| AuthError::Denied)?,
                         consumer,

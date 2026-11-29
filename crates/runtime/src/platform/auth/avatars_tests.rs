@@ -2,7 +2,6 @@ use super::*;
 use crate::platform::auth::{
     oauth::{OAuthEngine, OAuthStorage},
     rpc_users,
-    sqlite::id,
     tests::{mutation, open},
 };
 use ed25519_dalek::SigningKey;
@@ -69,7 +68,7 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
     let engine = Arc::new(OAuthEngine::new(storage).unwrap());
     let avatars = Avatars::new(store.clone()).unwrap();
     let create: AuthUserCreateRequest = serde_json::from_value(
-        json!({"username":"photo-owner","displayName":"Photo Owner","idempotencyKey":id()}),
+        json!({"username":"photo-owner","displayName":"Photo Owner","idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()}),
     )
     .unwrap();
     let user = rpc_users::create_user(&store, &mutation(&principal, &create), &create, now)
@@ -123,7 +122,7 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
     let choose: AuthUserProfileUpdateRequest = serde_json::from_value(json!({
         "pictureProviderId":provider,
         "expectedRevision":revision.to_string(),
-        "idempotencyKey":id()
+        "idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
     rpc_users::update_profile(&store, &mutation(&owner, &choose), &choose, now).unwrap();
@@ -311,7 +310,7 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
             "userId": owner,
             "enabled": enabled,
             "expectedRevision": revision,
-            "idempotencyKey": id()
+            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
         }))
         .unwrap();
         revision = rpc_users::update_user(&store, &mutation(&principal, &update), &update, now)
@@ -330,7 +329,7 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
     let changed: AuthUserProfileUpdateRequest = serde_json::from_value(json!({
         "displayName":"Renamed owner",
         "expectedRevision":user.account.unwrap().profile_revision,
-        "idempotencyKey":id()
+        "idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
     rpc_users::update_profile(&store, &mutation(&owner, &changed), &changed, now + 1).unwrap();

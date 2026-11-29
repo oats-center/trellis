@@ -130,7 +130,7 @@ async fn handle(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map_or(std::net::IpAddr::from([0, 0, 0, 0]), |info| info.0.ip());
-    let attempt_id = ulid::Ulid::generate().to_string();
+    let attempt_id = trellis_protocol::model::IdKind::WebhookAttempt.generate();
     let received_at_ms = super::now_ms();
     let method = request.method().clone();
     let mut reason = None;

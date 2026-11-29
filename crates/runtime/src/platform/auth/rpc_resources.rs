@@ -210,7 +210,7 @@ pub(super) async fn remove_resource(
     let store_copy = store.clone();
     let identity_copy = identity.clone();
     let input_copy = input.clone();
-    let execution_owner = super::sqlite::id();
+    let execution_owner = trellis_protocol::model::IdKind::Owner.generate();
     let claim_owner = execution_owner.clone();
     let (result, command) = blocking(move || {
         store_copy.transaction(|connection| {

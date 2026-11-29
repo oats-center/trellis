@@ -1741,7 +1741,7 @@ mod tests {
                 super::super::super::sqlite::AuthSettings {
                     avatar_external_fetch_enabled: true,
                     administration: Default::default(),
-                    instance_id: ulid::Ulid::generate().to_string(),
+                    instance_id: trellis_protocol::model::IdKind::Installation.generate(),
                     account: "cimd-retention".into(),
                     oauth_issuer: "https://auth.example".into(),
                     console_origin: Some("https://trellis.example".into()),
@@ -1830,7 +1830,7 @@ mod tests {
                 .validate_authorization_request(&request)
                 .await
                 .unwrap();
-            let transaction = ulid::Ulid::generate().to_string();
+            let transaction = trellis_protocol::model::IdKind::OauthTransaction.generate();
             engine
                 .server
                 .store()

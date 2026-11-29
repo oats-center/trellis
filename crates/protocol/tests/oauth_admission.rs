@@ -19,7 +19,7 @@ fn native_oauth_admission_authenticates_scope_time_and_identity_in_packaged_wasm
         public_key: URL_SAFE_NO_PAD.encode(signing_key.verifying_key().as_bytes()),
         state: AuthorityIssuerState::Active,
     };
-    let instance = "01JY0000000000000000000001";
+    let instance = "IN01JY0000000000000000000001";
     let account = nkeys::KeyPair::new_account().public_key();
     let ephemeral_nkey = nkeys::KeyPair::new_user().public_key();
     let jkt = URL_SAFE_NO_PAD.encode([31; 32]);
@@ -29,7 +29,7 @@ fn native_oauth_admission_authenticates_scope_time_and_identity_in_packaged_wasm
             issuer_key_id: issuer.key_id.clone(),
             trellis_instance_id: instance.into(),
             audience_nats_account: account.clone(),
-            oauth_grant_id: "01JY0000000000000000000002".into(),
+            oauth_grant_id: "OG01JY0000000000000000000002".into(),
             refresh_family_id: "refresh-family".into(),
             login_session_id: "SE01JY0000000000000000000003".into(),
             principal_id: "U01JY0000000000000000000004".into(),

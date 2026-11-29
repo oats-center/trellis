@@ -187,7 +187,7 @@ async fn populate(runtime: &mut TrellisTestRuntime) -> Installation {
         .roles_put(
             &serde_json::from_value(json!({
                 "expectedRevision": "0",
-                "idempotencyKey": ulid::Ulid::generate().to_string(),
+                "idempotencyKey": trellis_rs::protocol::model::IdKind::IdempotencyKey.generate(),
                 "title": "Account readers",
                 "description": "Read their own account.",
                 "capabilityIds": ["trellis.auth.v1:account.read"],
@@ -203,7 +203,7 @@ async fn populate(runtime: &mut TrellisTestRuntime) -> Installation {
                 "principalId": user.principal_id(),
                 "roleId": role.role.role_id,
                 "expectedRevision": "0",
-                "idempotencyKey": ulid::Ulid::generate().to_string()
+                "idempotencyKey": trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
             }))
             .unwrap(),
         )

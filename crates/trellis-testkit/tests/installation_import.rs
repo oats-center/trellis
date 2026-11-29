@@ -65,7 +65,13 @@ async fn saved(
         Client::connect_user(login.connect_options()).await.unwrap(),
     );
     let (state, _) = caller
-        .saved_resource("0", ulid::Ulid::generate().to_string().parse().unwrap())
+        .saved_resource(
+            "0",
+            trellis_protocol::model::IdKind::IdempotencyKey
+                .generate()
+                .parse()
+                .unwrap(),
+        )
         .await
         .unwrap();
     if let Some(value) = write {
@@ -143,7 +149,7 @@ fn wire<T: serde::de::DeserializeOwned>(value: Value) -> T {
 }
 
 fn key() -> String {
-    ulid::Ulid::generate().to_string()
+    trellis_protocol::model::IdKind::IdempotencyKey.generate()
 }
 
 /// `runtime`'s administrator, signed in through the CLI's device flow.

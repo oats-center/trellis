@@ -191,7 +191,12 @@ async fn state_acceptance() -> Result<(), Box<dyn std::error::Error>> {
         .await?,
     );
     let (state, _) = client
-        .saved_resource("0", ulid::Ulid::generate().to_string().parse()?)
+        .saved_resource(
+            "0",
+            trellis_rs::protocol::model::IdKind::IdempotencyKey
+                .generate()
+                .parse()?,
+        )
         .await?;
     let created = state
         .create(&ResourceValue {

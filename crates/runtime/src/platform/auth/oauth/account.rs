@@ -2,9 +2,7 @@
 
 use super::super::Administration;
 use super::super::{
-    rpc_users::hash_password,
-    sqlite::{digest, id},
-    AuthError, Mutation, SqliteAuthorizationStore,
+    rpc_users::hash_password, sqlite::digest, AuthError, Mutation, SqliteAuthorizationStore,
 };
 use super::with_store;
 use super::{
@@ -418,7 +416,7 @@ fn insert(
         expires_at,version) \
         VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?8,1)",
         params![
-            id(),
+            trellis_protocol::model::IdKind::AccountFlow.generate(),
             kind,
             hash(token),
             target,
@@ -586,7 +584,7 @@ pub(crate) fn complete_reset(
             let root = super::super::revocation::EnforcementScope::Login(login);
             let identity = Mutation {
                 actor: action.payload.actor.clone(),
-                request_id: id(),
+                request_id: trellis_protocol::model::IdKind::Request.generate(),
                 request_digest: digest(&root)?,
                 session: None,
             };
@@ -607,7 +605,7 @@ pub(crate) fn complete_reset(
             target_id,data_json,created_at) \
             VALUES(?1,?2,'account.passwordReset.complete',?3,?4,?5)",
             params![
-                id(),
+                trellis_protocol::model::IdKind::Audit.generate(),
                 identity.actor,
                 action.target,
                 serde_json::to_string(&audit)?,
@@ -708,7 +706,7 @@ pub(super) fn complete_link(
             target_id,data_json,created_at) \
             VALUES(?1,?2,'account.identityLink.complete',?3,?4,?5)",
             params![
-                id(),
+                trellis_protocol::model::IdKind::Audit.generate(),
                 identity.actor,
                 action.target,
                 serde_json::to_string(&audit)?,
@@ -1093,7 +1091,7 @@ pub(super) async fn submit(
                 &csrf,
                 &new_cookie,
                 (&username, &password),
-                &id(),
+                &trellis_protocol::model::IdKind::Request.generate(),
                 crate::clock::unix_now(),
             )?;
             if login.principal_id != action.target {
@@ -1369,7 +1367,7 @@ mod tests {
                 &guest.csrf,
                 &self::token().unwrap(),
                 ("operator", "administrator setup password"),
-                &id(),
+                &trellis_protocol::model::IdKind::Request.generate(),
                 restarted_at + 1,
             )
             .unwrap();
@@ -1440,7 +1438,7 @@ mod tests {
                 &guest.csrf,
                 &token().unwrap(),
                 ("admin", "a strong bootstrap password"),
-                &id(),
+                &trellis_protocol::model::IdKind::Request.generate(),
                 now
             ),
             Err(AuthError::Denied)
@@ -1451,7 +1449,7 @@ mod tests {
                 &guest.csrf,
                 &token().unwrap(),
                 ("admin", "replacement administrator password"),
-                &id(),
+                &trellis_protocol::model::IdKind::Request.generate(),
                 now,
             )
             .unwrap();
@@ -1493,7 +1491,7 @@ mod tests {
                 &guest.csrf,
                 &cookie,
                 ("admin", "a strong bootstrap password"),
-                &id(),
+                &trellis_protocol::model::IdKind::Request.generate(),
                 now,
             )
             .unwrap();
@@ -1505,7 +1503,7 @@ mod tests {
                 &other_guest.csrf,
                 &other_cookie,
                 ("admin", "a strong bootstrap password"),
-                &id(),
+                &trellis_protocol::model::IdKind::Request.generate(),
                 now,
             )
             .unwrap();
@@ -1513,7 +1511,10 @@ mod tests {
         for expires in [true, false] {
             let request = AuthIdentityLinkCreateRequest {
                 provider_id: provider.parse().unwrap(),
-                idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+                idempotency_key: trellis_protocol::model::Ulid::generate_for(
+                    trellis_protocol::model::IdKind::IdempotencyKey,
+                )
+                .into(),
                 extra: Default::default(),
             };
             let created = create_link(
@@ -1619,7 +1620,7 @@ mod tests {
                 &handoff,
                 &cookie,
                 &guest.csrf,
-                &id(),
+                &trellis_protocol::model::IdKind::OidcProvider.generate(),
                 now
             )
             .is_err());

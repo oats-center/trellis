@@ -76,7 +76,7 @@ try {
     false,
   );
   const replayed = structuredClone(fixture.verification);
-  replayed.pendingRequest.requestId = "01JY0000000000000000000099";
+  replayed.pendingRequest.requestId = "RQ01JY0000000000000000000099";
   assert.equal((await verify(replayed)).ok, false);
   const unimplemented = structuredClone(fixture.verification);
   unimplemented.action.name = "Documents.Delete";

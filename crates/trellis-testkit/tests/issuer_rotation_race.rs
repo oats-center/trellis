@@ -219,7 +219,7 @@ async fn rotating_and_revoking_in_quick_succession_keeps_trellis_answering() {
             IssuersRotate::SUBJECT,
             json!({
                 "expectedCurrentKeyId": current,
-                "idempotencyKey": ulid::Ulid::generate().to_string(),
+                "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
             }),
         );
         let revocation = async {
@@ -232,7 +232,7 @@ async fn rotating_and_revoking_in_quick_succession_keeps_trellis_answering() {
                         IssuersRevoke::SUBJECT,
                         json!({
                             "keyId": key,
-                            "idempotencyKey": ulid::Ulid::generate().to_string(),
+                            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
                         }),
                     )
                     .await,
@@ -279,7 +279,7 @@ async fn revoke(client: &TrellisClient, key: &str) -> Result<Value, TrellisClien
         IssuersRevoke::SUBJECT,
         json!({
             "keyId": key,
-            "idempotencyKey": ulid::Ulid::generate().to_string(),
+            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
         }),
     )
     .await
@@ -327,7 +327,7 @@ async fn revoking_a_key_as_trellis_retires_it_always_gets_a_definitive_answer() 
                 IssuersRotate::SUBJECT,
                 json!({
                     "expectedCurrentKeyId": key,
-                    "idempotencyKey": ulid::Ulid::generate().to_string(),
+                    "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
                 }),
             ),
             revoke(&client, &key),
@@ -436,7 +436,7 @@ async fn a_rotation_announces_its_key_before_auth_signs_with_it() {
         IssuersRotate::SUBJECT,
         json!({
             "expectedCurrentKeyId": current,
-            "idempotencyKey": ulid::Ulid::generate().to_string(),
+            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
         }),
     )
     .await
@@ -482,7 +482,7 @@ async fn a_rotation_announces_its_key_before_auth_signs_with_it() {
         IssuersRevoke::SUBJECT,
         json!({
             "keyId": current,
-            "idempotencyKey": ulid::Ulid::generate().to_string(),
+            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
         }),
     )
     .await

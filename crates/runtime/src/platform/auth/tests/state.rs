@@ -30,7 +30,10 @@ fn request(source: &str, version: u32, revision: &str) -> StateRegisterRequest {
         },
         accepts: vec![],
         expected_revision: revision.to_owned().into(),
-        idempotency_key: id().parse().unwrap(),
+        idempotency_key: trellis_protocol::model::IdKind::IdempotencyKey
+            .generate()
+            .parse()
+            .unwrap(),
         extra: Default::default(),
     }
 }
@@ -91,7 +94,10 @@ fn state_registration_is_namespace_owned_and_survives_native_key_replacement() {
         durable_dpop_jkt: "first-key".into(),
     };
     let mut native_input = input.clone();
-    native_input.idempotency_key = id().parse().unwrap();
+    native_input.idempotency_key = trellis_protocol::model::IdKind::IdempotencyKey
+        .generate()
+        .parse()
+        .unwrap();
     fixture
         .store
         .register_state(&fixture.principal, &native, &native_input, NOW)
@@ -139,7 +145,10 @@ fn state_registration_cas_replay_and_history_prevent_schema_redefinition() {
         .unwrap_err();
     assert_eq!(conflict.current_revision, registered.revision);
     let mut replacement = stale.clone();
-    replacement.idempotency_key = id().parse().unwrap();
+    replacement.idempotency_key = trellis_protocol::model::IdKind::IdempotencyKey
+        .generate()
+        .parse()
+        .unwrap();
     replacement.expected_revision = registered.revision;
     fixture
         .store

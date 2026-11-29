@@ -3,6 +3,7 @@
 
 use serde_json::json;
 use trellis_idl::WebhookVerifier;
+use trellis_protocol::model::IdKind;
 use trellis_rs::service::{DeclaredRpcError, ServerError};
 use trellis_runtime_apis::apis::trellis_webhooks_v1::Provider;
 
@@ -242,6 +243,13 @@ where
                 ),
                 None => None,
             };
+            if input
+                .before
+                .as_ref()
+                .is_some_and(|before| !before.is_one_of(&[IdKind::WebhookAttempt]))
+            {
+                return Err(invalid("`before` is not a webhook attempt ID"));
+            }
             let attempts = webhooks
                 .inner
                 .records
@@ -270,6 +278,9 @@ where
     provider.register_attempts_inspect(move |_context, input| {
         let webhooks = shared.clone();
         async move {
+            if !input.attempt_id.is_one_of(&[IdKind::WebhookAttempt]) {
+                return Err(invalid("not a webhook attempt ID"));
+            }
             let attempt = webhooks
                 .inner
                 .records
@@ -286,7 +297,9 @@ where
                     .await
                     .ok()
                     .flatten()
-                    .map(|request| request.delivery(&request.attempt_id, &request.checks, None)),
+                    .map(|request| {
+                        request.delivery(&request.fresh_delivery_id(), &request.checks, None)
+                    }),
                 None => None,
             };
             wire(serde_json::json!({ "attempt": attempt, "delivery": delivery }))
@@ -296,6 +309,9 @@ where
     provider.register_attempts_reverify(move |_context, input| {
         let webhooks = shared.clone();
         async move {
+            if !input.attempt_id.is_one_of(&[IdKind::WebhookAttempt]) {
+                return Err(invalid("not a webhook attempt ID"));
+            }
             let attempt = webhooks
                 .reverify(
                     &input.service,

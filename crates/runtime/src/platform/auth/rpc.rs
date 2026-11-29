@@ -220,9 +220,16 @@ pub(super) fn mutation(
     administration: Option<Administration>,
     input: &impl Serialize,
 ) -> Result<Mutation, AuthError> {
+    // Callers make idempotency keys; only an `IK` one names a mutation.
+    let request_id = idempotency_key.to_string();
+    trellis_protocol::model::parse_id(
+        &request_id,
+        &[trellis_protocol::model::IdKind::IdempotencyKey],
+    )
+    .map_err(|error| AuthError::Invalid(error.to_string()))?;
     Ok(Mutation {
         actor: caller(context, administration)?,
-        request_id: idempotency_key.to_string(),
+        request_id,
         request_digest: digest(input)?,
         session: context
             .request()

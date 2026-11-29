@@ -1,12 +1,12 @@
 use super::*;
 use crate::platform::auth::{
     rpc_users,
-    sqlite::id,
     tests::{mutation, open, NOW},
     SqliteAuthorizationStore,
 };
 use ed25519_dalek::SigningKey;
 use serde_json::json;
+use trellis_protocol::model::IdKind;
 use trellis_runtime_apis::{
     AuthUserCreateRequest, AuthUserIdentityUnlinkRequest, AuthUserProfileUpdateRequest,
 };
@@ -52,7 +52,7 @@ fn owner_profile_updates_are_replayable_revision_checked_and_durable_without_cha
         .unwrap()
         .principal_id;
     let create: AuthUserCreateRequest = serde_json::from_value(
-        json!({"username":"alice","displayName":"Shared name","idempotencyKey":id()}),
+        json!({"username":"alice","displayName":"Shared name","idempotencyKey":IdKind::IdempotencyKey.generate()}),
     )
     .unwrap();
     let alice = rpc_users::create_user(&store, &mutation(&admin, &create), &create, NOW)
@@ -62,7 +62,7 @@ fn owner_profile_updates_are_replayable_revision_checked_and_durable_without_cha
         "username":"bob",
         "displayName":"Shared name",
         "email":"same@example.com",
-        "idempotencyKey":id()
+        "idempotencyKey":IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
     let bob = rpc_users::create_user(&store, &mutation(&admin, &create), &create, NOW)
@@ -71,7 +71,8 @@ fn owner_profile_updates_are_replayable_revision_checked_and_durable_without_cha
     let actor = alice.principal_id.to_string();
     let input: AuthUserProfileUpdateRequest = serde_json::from_value(json!({
         "displayName":"Chosen name","givenName":"Alice","familyName":"Owner","email":"same@example.com",
-        "expectedRevision":alice.account.unwrap().profile_revision.0.0.to_string(),"idempotencyKey":id(),
+        "expectedRevision":alice.account.unwrap().profile_revision.0.0.to_string(),
+        "idempotencyKey":IdKind::IdempotencyKey.generate(),
         "userId":bob.principal_id,
     })).unwrap();
     let identity = mutation(&actor, &input);
@@ -113,7 +114,7 @@ fn owner_profile_updates_are_replayable_revision_checked_and_durable_without_cha
         "email":"replace@example.com",
         "clearEmail":true,
         "expectedRevision":account.profile_revision.0.0.to_string(),
-        "idempotencyKey":id()
+        "idempotencyKey":IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
     assert!(matches!(
@@ -123,7 +124,7 @@ fn owner_profile_updates_are_replayable_revision_checked_and_durable_without_cha
     let clear: AuthUserProfileUpdateRequest = serde_json::from_value(json!({
         "clearEmail":true,
         "expectedRevision":account.profile_revision.0.0.to_string(),
-        "idempotencyKey":id()
+        "idempotencyKey":IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
     let cleared = rpc_users::update_profile(&store, &mutation(&actor, &clear), &clear, NOW + 5)
@@ -152,14 +153,14 @@ fn linked_profile_keeps_manual_choices_and_unlink_removes_only_upstream_data() {
         "username":"linked",
         "displayName":"Manual name",
         "password":"linked profile password",
-        "idempotencyKey":id()
+        "idempotencyKey":IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
     let user = rpc_users::create_user(&store, &mutation(&admin, &create), &create, NOW)
         .unwrap()
         .user;
     let actor = user.principal_id.to_string();
-    let provider = trellis_protocol::model::IdKind::OidcProvider.generate();
+    let provider = IdKind::OidcProvider.generate();
     let registration = crate::platform::auth::lifecycle::OidcProviderRegistration {
         provider_id: provider.clone(),
         issuer: "https://identity.example".into(),
@@ -231,7 +232,7 @@ fn linked_profile_keeps_manual_choices_and_unlink_removes_only_upstream_data() {
         "email":"chosen@example.com",
         "givenName":"Chosen",
         "expectedRevision":user.account.unwrap().profile_revision.0.0.to_string(),
-        "idempotencyKey":id()
+        "idempotencyKey":IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
     rpc_users::update_profile(&store, &mutation(&actor, &patch), &patch, NOW + 4).unwrap();
@@ -249,7 +250,7 @@ fn linked_profile_keeps_manual_choices_and_unlink_removes_only_upstream_data() {
     let clear: AuthUserProfileUpdateRequest = serde_json::from_value(json!({
         "clearEmail":true,
         "expectedRevision":current.account.unwrap().profile_revision.0.0.to_string(),
-        "idempotencyKey":id()
+        "idempotencyKey":IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
     assert!(
@@ -274,7 +275,7 @@ fn linked_profile_keeps_manual_choices_and_unlink_removes_only_upstream_data() {
         .unwrap();
     let unlink = AuthUserIdentityUnlinkRequest {
         identity_id: link.identity_id,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(IdKind::IdempotencyKey).into(),
         extra: Default::default(),
     };
     rpc_users::unlink_identity(&store, &mutation(&actor, &unlink), &unlink, NOW + 7).unwrap();
@@ -316,7 +317,7 @@ fn saving_other_profile_fields_keeps_a_default_name_following_the_username() {
     let input: AuthUserProfileUpdateRequest = serde_json::from_value(json!({
         "email":"admin@example.com",
         "expectedRevision":before.account.unwrap().profile_revision.0.0.to_string(),
-        "idempotencyKey":id(),
+        "idempotencyKey":IdKind::IdempotencyKey.generate(),
     }))
     .unwrap();
     let updated = rpc_users::update_profile(&store, &mutation(&admin, &input), &input, NOW + 1)
@@ -346,7 +347,7 @@ fn the_picture_comes_from_the_creating_provider_or_the_owners_choice_else_gravat
         .unwrap()
         .principal_id;
     let register = |title: &str, issuer: &str| {
-        let provider = trellis_protocol::model::IdKind::OidcProvider.generate();
+        let provider = IdKind::OidcProvider.generate();
         let registration = crate::platform::auth::lifecycle::OidcProviderRegistration {
             provider_id: provider.clone(),
             issuer: issuer.into(),
@@ -402,13 +403,13 @@ fn the_picture_comes_from_the_creating_provider_or_the_owners_choice_else_gravat
     let choose = |principal: &str, change: serde_json::Value, now: i64| {
         let mut change = change;
         change["expectedRevision"] = json!(profile(principal).revision.to_string());
-        change["idempotencyKey"] = json!(id());
+        change["idempotencyKey"] = json!(IdKind::IdempotencyKey.generate());
         let input: AuthUserProfileUpdateRequest = serde_json::from_value(change).unwrap();
         rpc_users::update_profile(&store, &mutation(principal, &input), &input, now)
     };
 
     // An OIDC sign-up, as the Portal creates it: no password, one identity.
-    let signed_up = id();
+    let signed_up = IdKind::User.generate();
     store
         .transaction(|connection| rpc_users::insert_user(connection, &signed_up, NOW))
         .unwrap();
@@ -441,7 +442,7 @@ fn the_picture_comes_from_the_creating_provider_or_the_owners_choice_else_gravat
         "username":"password-person",
         "displayName":"Password person",
         "password":"picture account password",
-        "idempotencyKey":id()
+        "idempotencyKey":IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
     let password = rpc_users::create_user(&store, &mutation(&admin, &create), &create, NOW)

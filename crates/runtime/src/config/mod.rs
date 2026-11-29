@@ -191,13 +191,15 @@ impl RuntimeConfig {
             .ok_or(ConfigError::MissingSection {
                 section: "auth.instance_id",
             })?;
-        if ulid::Ulid::from_string(instance).is_err()
-            || instance.len() != 26
-            || instance != instance.to_ascii_uppercase()
+        if trellis_protocol::model::parse_id(
+            instance,
+            &[trellis_protocol::model::IdKind::Installation],
+        )
+        .is_err()
         {
             return Err(invalid_authorization(
                 "instance_id",
-                "must be a canonical installation ULID provisioned at initialization",
+                "must be the installation ID (IN and a ULID) provisioned at initialization",
             ));
         }
         let invalid = |reason| ConfigError::InvalidConsole { reason };

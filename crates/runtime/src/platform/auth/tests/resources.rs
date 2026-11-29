@@ -1,6 +1,7 @@
 //! Real store and broker resource materialization.
 
 use super::*;
+use trellis_protocol::model::IdKind;
 use trellis_runtime_apis::participants::{trellis_health_runtime, trellis_platform};
 
 #[test]
@@ -303,7 +304,7 @@ async fn native_resource_materialization_preserves_data_delivery_and_rejects_for
         .find(|participant| participant.name() == "Owner")
         .unwrap();
     let create: AuthDeploymentCreateRequest = serde_json::from_value(serde_json::json!({
-    "packageEvidence": package, "participantId":owner.identity().as_str(), "kind":"service", "title":"Resources", "idempotencyKey":ulid::Ulid::generate().to_string()
+    "packageEvidence": package, "participantId":owner.identity().as_str(), "kind":"service", "title":"Resources", "idempotencyKey":IdKind::IdempotencyKey.generate()
 })).unwrap();
     let deployed = super::super::rpc_deployments::create_deployment(
         &store,
@@ -318,7 +319,7 @@ async fn native_resource_materialization_preserves_data_delivery_and_rejects_for
                 SigningKey::from_bytes(&[83; 32]).verifying_key().as_bytes()
             ),
             "title": "Resource owner",
-            "idempotencyKey": ulid::Ulid::generate().to_string()
+            "idempotencyKey": IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
     super::super::rpc_deployments::provision_service_instance(
@@ -489,7 +490,7 @@ async fn native_resource_materialization_preserves_data_delivery_and_rejects_for
             serde_json::from_value(serde_json::json!({
                 "resourceId":resource.resource_id,
                 "expectedRevision":resource.revision,
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap();
         let identity = mutation(&f.admin, &input);

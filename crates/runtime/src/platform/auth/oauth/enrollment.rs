@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use trellis_runtime_apis::__types::trellis::AuthDeviceEnrollmentRequest;
 use trellis_runtime_apis::types::*;
 
-use super::super::sqlite::{changed_since, digest, id};
+use super::super::sqlite::{changed_since, digest};
 
 pub(crate) fn register_rpc<P: trellis_rs::generated::ParticipantDescriptor>(
     provider: &mut trellis_runtime_apis::apis::trellis_auth_v1::Provider<'_, P>,
@@ -1206,7 +1206,14 @@ pub(super) async fn portal_decide(
         "expectedRevision":form.get("revision").map(String::as_str).unwrap_or_default(),
         "idempotencyKey":form.get("idempotency_key").map(String::as_str).unwrap_or_default()
     }));
-    let Ok(input) = input else {
+    let Ok(input) = input.and_then(|input| {
+        trellis_protocol::model::parse_id(
+            &input.idempotency_key.to_string(),
+            &[trellis_protocol::model::IdKind::IdempotencyKey],
+        )
+        .map_err(serde::de::Error::custom)
+        .map(|_| input)
+    }) else {
         return back("invalid");
     };
     let identity = match digest(&input) {
@@ -1306,7 +1313,7 @@ pub(super) async fn portal_login(
             &csrf,
             &new_cookie,
             (&username, &password),
-            &id(),
+            &trellis_protocol::model::IdKind::Request.generate(),
             crate::clock::unix_now(),
         )
     })

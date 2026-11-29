@@ -625,6 +625,7 @@ fn render_type_expression(
             Primitive::Bytes => "Uint8Array".into(),
             Primitive::Timestamp => "ReturnType<typeof codecs.timestamp.decode>".into(),
             Primitive::Ulid => "ReturnType<typeof codecs.ulid.decode>".into(),
+            Primitive::BareUlid => "ReturnType<typeof codecs.bareUlid.decode>".into(),
             Primitive::Json => "ReturnType<typeof codecs.json.decode>".into(),
         },
         TypeExpression::Named(reference) if reference.package.as_str() == package => {
@@ -719,6 +720,7 @@ fn render_codec_expression(
                     Primitive::Bytes => "bytes",
                     Primitive::Timestamp => "timestamp",
                     Primitive::Ulid => "ulid",
+                    Primitive::BareUlid => "bareUlid",
                     Primitive::Json => "json",
                 }
             ),
@@ -3034,7 +3036,7 @@ mod tests {
             type Blob = bytes;
             type When = timestamp;
             enum Status { ready; "roles.manage"; }
-            model Node { id: ulid; next?: Node; data: Blob; count: Count; when: When; status: Status; }
+            model Node { id: bare_ulid; next?: Node; data: Blob; count: Count; when: When; status: Status; }
             model Empty {}
             model PrivateV1 { value: string; }
             model PrivateState { entries: list<Node>; lookup: map<Node>; maybe: Node | null; }
@@ -3091,7 +3093,7 @@ if (nativeKind !== "native" || browserKind !== "browser" ||
 }
 const codec = apps.Sensor_Console.request.states.values.codec;
 const decoded = codec.decode(JSON.parse(JSON.stringify(codec.encode({
-  id: codecs.ulid.decode("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+  id: codecs.bareUlid.decode("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
   data: new Uint8Array([0, 127, 255]),
   count: 18446744073709551615n,
   when: codecs.timestamp.decode("2030-01-01T00:00:00Z"),

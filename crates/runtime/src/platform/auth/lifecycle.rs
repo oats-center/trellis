@@ -13,7 +13,7 @@ use trellis_protocol::CapabilityAuthority;
 use super::authorization_sessions::GrantConsentBasis;
 use super::policy::{capability, entitlements, CapabilitySelection};
 use super::revocation::{enqueue_scope, EnforcementScope};
-use super::sqlite::{decode, id, json, AuthError, Connection, Mutation, SqliteAuthorizationStore};
+use super::sqlite::{decode, json, AuthError, Connection, Mutation, SqliteAuthorizationStore};
 
 /// Client metadata marking that someone who manages the platform allowed its
 /// administrative capabilities without asking.
@@ -181,7 +181,11 @@ impl SqliteAuthorizationStore {
         )?;
         connection.execute(
             "INSERT INTO auth_security_audit VALUES(?1,?2,'administrator.bootstrap',?2,'{}',?3)",
-            params![id(), principal, now],
+            params![
+                trellis_protocol::model::IdKind::Audit.generate(),
+                principal,
+                now
+            ],
         )?;
         Ok(())
     }
@@ -1022,7 +1026,7 @@ impl SqliteAuthorizationStore {
                 )?;
                 extended.clone()
             } else {
-                let grant = id();
+                let grant = trellis_protocol::model::IdKind::OauthGrant.generate();
                 connection.execute(
                     "INSERT INTO auth_oauth_grants(oauth_grant_id,principal_id,\
                     login_session_id,client_id,binding_kind,binding_value,\

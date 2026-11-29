@@ -103,7 +103,8 @@ fn trusted_native_device_provisioning_issues_authority_and_replays_its_identity(
     )
     .is_err());
     let mut wrong_installation = signed.credential.clone();
-    wrong_installation.trellis_instance_id = id();
+    wrong_installation.trellis_instance_id =
+        trellis_protocol::model::IdKind::Installation.generate();
     let wrong_installation = trellis_protocol::sign_provisioned_admission(
         wrong_installation,
         &SigningKey::from_bytes(&[11; 32]),

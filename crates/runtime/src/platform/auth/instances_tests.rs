@@ -87,7 +87,10 @@ fn issue(
         max_instances: Some(AuthEnrollmentLimit(max)),
         enrollments_per_hour: Some(AuthEnrollmentLimit(rate)),
         current_build_only: None,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     let issued = issue_secret(&f.store, &mutation(&f.admin, &input), &input, NOW).unwrap();
@@ -118,7 +121,7 @@ fn enrollment(
 ) -> Value {
     signed(
         json!({
-            "requestId": id(),
+            "requestId": trellis_protocol::model::IdKind::Request.generate(),
             "iat": now * 1000,
             "enrollmentSecret": secret,
             "identityKeyId": key_id(key),
@@ -155,7 +158,7 @@ fn enroll_as(
 fn status(f: &Fixture, key: &SigningKey, now: i64) -> AuthServiceIdentityState {
     let request = signed(
         json!({
-            "requestId": id(),
+            "requestId": trellis_protocol::model::IdKind::Request.generate(),
             "iat": now * 1000,
             "identityKeyId": key_id(key),
             "identityPublicKey": public(key),
@@ -253,7 +256,10 @@ fn a_cap_lowered_below_the_roster_admits_no_new_key_until_the_roster_drains_to_i
         enrollments_per_hour: current.enrollments_per_hour,
         current_build_only: current.current_build_only,
         expected_revision: current.revision,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     update_secret(&f.store, &mutation(&f.admin, &input), &input, NOW + 700).unwrap();
@@ -347,7 +353,10 @@ fn revoked_expired_unknown_and_other_services_secrets_are_refused() {
         secret_id: revoked_id.parse().unwrap(),
         retire_instances: None,
         expected_revision: AuthRevision(1.into()),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     revoke_secret(&f.store, &mutation(&f.admin, &revoke), &revoke, NOW).unwrap();
@@ -436,7 +445,10 @@ fn offline_enrolled_instances_retire_after_the_period_but_not_while_disabled() {
         let input = AuthDeploymentMutationRequest {
             deployment_id: deployment.id.parse().unwrap(),
             expected_revision: revision,
-            idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+            idempotency_key: trellis_protocol::model::Ulid::generate_for(
+                trellis_protocol::model::IdKind::IdempotencyKey,
+            )
+            .into(),
             extra: Default::default(),
         };
         super::super::rpc_deployments::change_deployment(
@@ -483,7 +495,10 @@ fn offline_enrolled_instances_retire_after_the_period_but_not_while_disabled() {
             retire_provisioned: Some(true),
             extra: Default::default(),
         }),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     set_policy(&f.store, &mutation(&f.admin, &opt_in), &opt_in, NOW).unwrap();
@@ -515,7 +530,10 @@ fn cleaned_up_instances_keep_tombstones_that_tell_removal_from_retirement() {
     let input = AuthInstanceMutationRequest {
         instance_id: removed.parse().unwrap(),
         expected_revision: revision,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     super::super::rpc_deployments::change_instance(
@@ -601,7 +619,10 @@ fn a_devices_key_is_unregistered_to_service_status_even_once_its_deployment_is_r
             .to_string(),
         kind: AuthDeploymentKind::Device,
         title: "Reader device".to_string().into(),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     let created = create_deployment(&f.store, &mutation(&f.admin, &create), &create, NOW).unwrap();
@@ -610,7 +631,10 @@ fn a_devices_key_is_unregistered_to_service_status_even_once_its_deployment_is_r
         deployment_id: created.deployment.deployment_id,
         identity_public_key: Some(public(&device).into()),
         title: "Reader".to_string().into(),
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     provision_instance(
@@ -631,7 +655,10 @@ fn a_devices_key_is_unregistered_to_service_status_even_once_its_deployment_is_r
     let remove = AuthDeploymentMutationRequest {
         deployment_id: created.deployment.deployment_id,
         expected_revision: created.deployment.revision,
-        idempotency_key: trellis_protocol::model::Ulid::generate().into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
         extra: Default::default(),
     };
     change_deployment(

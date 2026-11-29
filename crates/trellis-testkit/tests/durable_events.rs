@@ -82,7 +82,7 @@ async fn sdk_consumers_preserve_original_publication_through_dlq_replay() {
                     "principalId": user.user.principal_id,
                     "capabilityId":capability,
                     "expectedRevision":"0",
-                    "idempotencyKey":ulid::Ulid::generate().to_string()
+                    "idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()
                 }))
                 .unwrap(),
             )
@@ -366,7 +366,7 @@ async fn sdk_consumers_preserve_original_publication_through_dlq_replay() {
                             "resourceId":consumer.resource_id,
                             "deadLetterId":row.dead_letter_id,
                             "expectedRevision":row.revision,
-                            "requestId":ulid::Ulid::generate().to_string()
+                            "requestId":trellis_protocol::model::IdKind::Request.generate()
                         }))
                         .unwrap()
                     )
@@ -381,7 +381,7 @@ async fn sdk_consumers_preserve_original_publication_through_dlq_replay() {
                             "resourceId":consumer.resource_id,
                             "deadLetterId":row.dead_letter_id,
                             "expectedRevision":row.revision,
-                            "requestId":ulid::Ulid::generate().to_string()
+                            "requestId":trellis_protocol::model::IdKind::Request.generate()
                         }))
                         .unwrap()
                     )
@@ -412,7 +412,7 @@ async fn sdk_consumers_preserve_original_publication_through_dlq_replay() {
                         "resourceId":consumer.resource_id,
                         "deadLetterId":row.dead_letter_id,
                         "expectedRevision":row.revision,
-                        "requestId":ulid::Ulid::generate().to_string()
+                        "requestId":trellis_protocol::model::IdKind::Request.generate()
                     }))
                     .unwrap(),
                 )
@@ -507,7 +507,7 @@ async fn sdk_consumers_preserve_original_publication_through_dlq_replay() {
                             "resourceId":consumer.resource_id,
                             "deadLetterId":row.dead_letter_id,
                             "expectedRevision":row.revision,
-                            "requestId":ulid::Ulid::generate().to_string()
+                            "requestId":trellis_protocol::model::IdKind::Request.generate()
                         }))
                         .unwrap(),
                     )
@@ -614,7 +614,7 @@ async fn sdk_consumers_preserve_original_publication_through_dlq_replay() {
                         "resourceId":consumer.resource_id,
                         "deadLetterId":row.dead_letter_id,
                         "expectedRevision":row.revision,
-                        "requestId":ulid::Ulid::generate().to_string()
+                        "requestId":trellis_protocol::model::IdKind::Request.generate()
                     }))
                     .unwrap(),
                 )
@@ -721,7 +721,7 @@ async fn sdk_consumers_preserve_original_publication_through_dlq_replay() {
                             // Another deployment of this participant already
                             // serves the API in this runtime.
                             "acknowledgeSharedApis":true,
-                            "idempotencyKey":ulid::Ulid::generate().to_string()
+                            "idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()
                         }))
                         .unwrap(),
                     )
@@ -734,7 +734,7 @@ async fn sdk_consumers_preserve_original_publication_through_dlq_replay() {
                         "deploymentId":deployment.deployment_id,
                         "title":"consumer lifecycle instance",
                         "identityPublicKey":key,
-                        "idempotencyKey":ulid::Ulid::generate().to_string()
+                        "idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()
                     }))
                     .unwrap(),
                 )
@@ -789,7 +789,7 @@ async fn sdk_consumers_preserve_original_publication_through_dlq_replay() {
                             "deploymentId":deployment.deployment_id,
                             "packageEvidence":P::package_evidence(),
                             "expectedRevision":deployment.revision,
-                            "idempotencyKey":ulid::Ulid::generate().to_string()
+                            "idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()
                         }))
                         .unwrap(),
                     )
@@ -802,7 +802,7 @@ async fn sdk_consumers_preserve_original_publication_through_dlq_replay() {
                         "deploymentId":deployment.deployment_id,
                         "title":"current Consumer implementation",
                         "identityPublicKey":current_key,
-                        "idempotencyKey":ulid::Ulid::generate().to_string()
+                        "idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()
                     }))
                     .unwrap(),
                 )
@@ -865,7 +865,7 @@ async fn sdk_consumers_preserve_original_publication_through_dlq_replay() {
                         "deploymentId":deployment.deployment_id,
                         "packageEvidence":omitted_evidence,
                         "expectedRevision":added.revision,
-                        "idempotencyKey":ulid::Ulid::generate().to_string()
+                        "idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()
                     }))
                     .unwrap(),
                 )
@@ -882,7 +882,7 @@ async fn sdk_consumers_preserve_original_publication_through_dlq_replay() {
                         "deploymentId":deployment.deployment_id,
                         "title":"current implementation without Consumer",
                         "identityPublicKey":omitted_key,
-                        "idempotencyKey":ulid::Ulid::generate().to_string()
+                        "idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()
                     }))
                     .unwrap(),
                 )

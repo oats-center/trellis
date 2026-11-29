@@ -9,7 +9,6 @@ use trellis_runtime_apis::__types::trellis::HealthHeartbeatSample;
 use trellis_runtime_apis::types::{
     HealthStatusChangedEvent, HealthStatusChangedEventHeader, HealthStatusChangedEventParticipant,
 };
-use ulid::Ulid;
 
 const METRIC_BUCKET_NS: i64 = 5 * 60 * 1_000_000_000;
 
@@ -723,7 +722,7 @@ impl HealthStore {
         connection.execute(
             "INSERT OR IGNORE INTO health_projection_meta (singleton, projection_id)
              VALUES (1, ?1)",
-            [Ulid::generate().to_string()],
+            [trellis_protocol::model::IdKind::Projection.generate()],
         )?;
         Ok(())
     }
@@ -810,7 +809,7 @@ fn insert_transition(
     identity: &HeartbeatIdentity,
     row: TransitionRow<'_>,
 ) -> Result<(), HealthStoreError> {
-    let event_id = Ulid::generate().to_string();
+    let event_id = trellis_protocol::model::IdKind::Event.generate();
     let changed_at = rfc3339(row.changed_at_ns)?;
     let event = HealthStatusChangedEvent {
         header: HealthStatusChangedEventHeader {
@@ -1002,7 +1001,7 @@ mod tests {
         let first = store
             .project_sample(
                 &identity(),
-                &sample("01J00000000000000000000000"),
+                &sample("HB01J00000000000000000000000"),
                 observed,
                 observed,
                 1,
@@ -1020,7 +1019,7 @@ mod tests {
         let resumed = store
             .project_sample(
                 &identity(),
-                &sample("01J00000000000000000000001"),
+                &sample("HB01J00000000000000000000001"),
                 observed + 61_000_000_000,
                 observed + 61_000_000_000,
                 2,

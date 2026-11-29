@@ -56,7 +56,13 @@ async fn writes_refused_for_lack_of_room_name_the_resource() {
             .unwrap(),
     );
     let (state, _) = caller
-        .saved_resource("0", ulid::Ulid::generate().to_string().parse().unwrap())
+        .saved_resource(
+            "0",
+            trellis_protocol::model::IdKind::IdempotencyKey
+                .generate()
+                .parse()
+                .unwrap(),
+        )
         .await
         .unwrap();
     let value = |text: &str| Value {

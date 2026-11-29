@@ -513,7 +513,7 @@ mod tests {
         // A deployment whose last endpoint is gone keeps the Trellis defaults.
         record(
             &records,
-            "01JA0000000000000000000001",
+            "WA01JA0000000000000000000001",
             "gone",
             31 * DAY,
             "accepted",
@@ -521,7 +521,7 @@ mod tests {
         .await;
         record(
             &records,
-            "01JA0000000000000000000002",
+            "WA01JA0000000000000000000002",
             "gone",
             8 * DAY,
             "pending",
@@ -529,7 +529,7 @@ mod tests {
         .await;
         record(
             &records,
-            "01JA0000000000000000000003",
+            "WA01JA0000000000000000000003",
             "gone",
             DAY,
             "accepted",
@@ -538,7 +538,7 @@ mod tests {
         // A deployment that chose a longer record retention keeps it.
         record(
             &records,
-            "01JA0000000000000000000004",
+            "WA01JA0000000000000000000004",
             "kept",
             31 * DAY,
             "accepted",
@@ -547,7 +547,7 @@ mod tests {
         // One that chose a shorter one loses records sooner.
         record(
             &records,
-            "01JA0000000000000000000005",
+            "WA01JA0000000000000000000005",
             "short",
             2 * 3_600_000,
             "accepted",
@@ -575,25 +575,31 @@ mod tests {
             .await
             .expect("swept");
 
-        assert_eq!(outcome(&records, "01JA0000000000000000000001").await, None);
         assert_eq!(
-            outcome(&records, "01JA0000000000000000000002")
+            outcome(&records, "WA01JA0000000000000000000001").await,
+            None
+        );
+        assert_eq!(
+            outcome(&records, "WA01JA0000000000000000000002")
                 .await
                 .as_deref(),
             Some("expired")
         );
         assert_eq!(
-            outcome(&records, "01JA0000000000000000000003")
+            outcome(&records, "WA01JA0000000000000000000003")
                 .await
                 .as_deref(),
             Some("accepted")
         );
         assert_eq!(
-            outcome(&records, "01JA0000000000000000000004")
+            outcome(&records, "WA01JA0000000000000000000004")
                 .await
                 .as_deref(),
             Some("accepted")
         );
-        assert_eq!(outcome(&records, "01JA0000000000000000000005").await, None);
+        assert_eq!(
+            outcome(&records, "WA01JA0000000000000000000005").await,
+            None
+        );
     }
 }

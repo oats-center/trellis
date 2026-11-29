@@ -41,9 +41,11 @@ pub(crate) async fn fetch_own_context(
             .authenticated_user
             .strip_prefix("trellis.auth.v1:")
             .and_then(|id| {
-                ulid::Ulid::from_string(id)
-                    .ok()
-                    .filter(|parsed| parsed.to_string() == id)
+                trellis_protocol::model::parse_id(
+                    id,
+                    &[trellis_protocol::model::IdKind::Attachment],
+                )
+                .ok()
             })
             .ok_or_else(|| {
                 TrellisClientError::AuthorizationUnavailable(

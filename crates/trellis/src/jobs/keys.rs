@@ -984,7 +984,6 @@ fn already_exists(error: &impl std::fmt::Display) -> bool {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
-    use ulid::Ulid;
 
     #[test]
     fn expired_same_job_lease_is_reclaimed_without_terminalizing_the_job() {
@@ -999,8 +998,8 @@ mod recovery_tests {
             stale_policy: JobKeyStalePolicy::Block,
         };
         let input = AcquireSlotInput {
-            job_id: Ulid::generate().to_string(),
-            slot_token: Ulid::generate().to_string(),
+            job_id: trellis_protocol::model::IdKind::Job.generate(),
+            slot_token: trellis_protocol::model::IdKind::Owner.generate(),
             instance_id: "crashed-worker".into(),
             started_at: "2026-10-01T00:00:00Z".into(),
             lease_expires_at: "2026-10-01T00:00:05Z".into(),
@@ -1018,7 +1017,7 @@ mod recovery_tests {
             panic!("initial lease must be acquired");
         };
         let mut restart = input.clone();
-        restart.slot_token = Ulid::generate().to_string();
+        restart.slot_token = trellis_protocol::model::IdKind::Owner.generate();
         restart.instance_id = "restarted-worker".into();
         restart.tries = 2;
         restart.started_at = "2026-10-01T00:00:04Z".into();
@@ -1030,7 +1029,7 @@ mod recovery_tests {
         restart.started_at = "2026-10-01T00:00:05Z".into();
         restart.lease_expires_at = "2026-10-01T00:00:10Z".into();
         let mut other = restart.clone();
-        other.job_id = Ulid::generate().to_string();
+        other.job_id = trellis_protocol::model::IdKind::Job.generate();
         assert!(matches!(
             acquire_active_slot(state.clone(), &policy, other),
             AcquireSlotOutcome::Blocked {
@@ -1072,7 +1071,6 @@ mod recovery_tests {
 #[cfg(test)]
 mod contention_tests {
     use super::*;
-    use ulid::Ulid;
 
     #[tokio::test]
     async fn concurrent_admissions_on_one_key_all_land_across_coordinators() {
@@ -1130,7 +1128,7 @@ mod contention_tests {
             stale_policy: JobKeyStalePolicy::FailStale,
         };
         let ids = (0..32)
-            .map(|_| Ulid::generate().to_string())
+            .map(|_| trellis_protocol::model::IdKind::Job.generate())
             .collect::<Vec<_>>();
         let admissions = ids.iter().enumerate().map(|(index, job_id)| {
             coordinators[index % coordinators.len()].admit(

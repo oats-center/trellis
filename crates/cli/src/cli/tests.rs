@@ -199,7 +199,7 @@ fn an_oidc_subject_starting_with_a_hyphen_is_the_option_value() {
         "users",
         "find",
         "--provider",
-        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "OP01ARZ3NDEKTSV4RRFFQ69G5FAV",
         "--subject",
         subject,
     ])

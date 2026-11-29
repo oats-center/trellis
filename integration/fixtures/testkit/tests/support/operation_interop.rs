@@ -23,9 +23,7 @@ async fn rust_observes_v2_operation_updates_from_an_implementation_only_typescri
         .await
         .unwrap();
     let mut provider = tokio::process::Command::new("node")
-        .args([
-            "ts/packages/trellis/native/operation_interop_provider.ts",
-        ])
+        .args(["ts/packages/trellis/native/operation_interop_provider.ts"])
         .current_dir("../../..")
         .env("NODE_EXTRA_CA_CERTS", runtime.trust_roots()[0].clone())
         .stdin(Stdio::piped())
@@ -76,7 +74,7 @@ async fn rust_observes_v2_operation_updates_from_an_implementation_only_typescri
                 "principalId":me.principal.principal_id,
                 "capabilityId":capability,
                 "expectedRevision":"0",
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
             })))
             .await
             .unwrap();
@@ -194,7 +192,7 @@ async fn typescript_observes_v2_operation_updates_from_an_implementation_only_ru
                 "principalId":me.principal.principal_id,
                 "capabilityId":capability,
                 "expectedRevision":"0",
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
             })))
             .await
             .unwrap();
@@ -210,14 +208,12 @@ async fn typescript_observes_v2_operation_updates_from_an_implementation_only_ru
             "impliedConsent": [],
             "development":true,
             "expectedRevision":"0",
-            "idempotencyKey":ulid::Ulid::generate().to_string()
+            "idempotencyKey":trellis_rs::protocol::model::IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap();
     let mut caller = tokio::process::Command::new("node")
-        .args([
-            "ts/packages/trellis/native/operation_interop_caller.ts",
-        ])
+        .args(["ts/packages/trellis/native/operation_interop_caller.ts"])
         .current_dir("../../..")
         .env("NODE_EXTRA_CA_CERTS", runtime.trust_roots()[0].clone())
         .stdin(Stdio::piped())

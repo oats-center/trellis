@@ -20,7 +20,7 @@ use super::{
     policy::apply_policy_in_transaction,
     revocation::EnforcementScope,
     rpc::{caller, mutation, rpc_error},
-    sqlite::{changed_since, digest, id},
+    sqlite::{changed_since, digest},
     AuthError, Mutation, PolicyMutation, SqliteAuthorizationStore,
 };
 
@@ -805,7 +805,7 @@ fn remove_identity(
         let scope = EnforcementScope::Login(login);
         let root = Mutation {
             actor: identity.actor.clone(),
-            request_id: id(),
+            request_id: trellis_protocol::model::IdKind::Request.generate(),
             request_digest: digest(&scope)?,
             session: identity.session.clone(),
         };
@@ -1658,7 +1658,7 @@ pub(super) fn change_password(
                 let scope = EnforcementScope::Login(sibling);
                 let root = Mutation {
                     actor: identity.actor.clone(),
-                    request_id: id(),
+                    request_id: trellis_protocol::model::IdKind::Request.generate(),
                     request_digest: digest(&scope)?,
                     session: identity.session.clone(),
                 };

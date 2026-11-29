@@ -11,7 +11,6 @@ use trellis_rs::__internal::RuntimeOwner as _;
 use serde::Serialize;
 use thiserror::Error;
 use tokio_util::task::AbortOnDropHandle;
-use ulid::Ulid;
 
 // Twice the listener's drain bound, so a connection it closes at that bound
 // still lets the server finish within this one.
@@ -940,7 +939,7 @@ pub async fn run_with_stop(
     let owner_id = format!(
         "{}-{}",
         config.instance_name.as_deref().unwrap_or("trellis-runtime"),
-        Ulid::generate()
+        trellis_protocol::model::IdKind::Owner.generate()
     );
     let manager = RuntimeOwnership::open(trellis_nats.clone(), &leases, owner_id).await?;
     // Register the OS shutdown signal before any listener becomes observable. A

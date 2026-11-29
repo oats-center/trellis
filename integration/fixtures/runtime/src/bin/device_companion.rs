@@ -27,6 +27,7 @@ use trellis_rs::auth::{
 };
 use trellis_rs::client::{DeviceConnectOptions, UserConnectOptions};
 use trellis_rs::generated::{AppRequestDescriptor, Client};
+use trellis_rs::protocol::model::IdKind;
 use trellis_runtime_apis::{apis::trellis_auth_v1::rpc, AuthDeviceReview};
 
 /// Emits one flushable protocol line the harness can act on immediately.
@@ -131,7 +132,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 review_id: review.review_id,
                 confirmation_code: pending.confirmation_code.clone().into(),
                 expected_revision: review.revision,
-                idempotency_key: trellis_rs::generated::Ulid::generate().into(),
+                idempotency_key: trellis_rs::protocol::model::Ulid::generate_for(
+                    IdKind::IdempotencyKey,
+                )
+                .into(),
                 extra: Default::default(),
             })
             .await?;

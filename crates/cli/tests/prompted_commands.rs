@@ -603,7 +603,7 @@ async fn saving_a_disabled_app_keeps_it_disabled_until_enabled() {
             "redirectUris": ["http://localhost:49762/callback"],
             "development": true, "impliedConsent": [],
             "expectedRevision": revision(&edited),
-            "idempotencyKey": ulid::Ulid::generate().to_string()
+            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
         }))
         .unwrap(),
     )

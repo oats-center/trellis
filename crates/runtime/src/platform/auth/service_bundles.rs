@@ -49,7 +49,7 @@ use trellis_runtime_apis::apis::trellis_auth_v1::{errors, operations, rpc, Provi
 use super::access_records::{AccessDocument, AccessOutcome};
 use super::config::BundledSettings;
 use super::rpc::{caller, rpc_error};
-use super::sqlite::{decode, digest, id, Connection};
+use super::sqlite::{decode, digest, Connection};
 use super::{
     blocking, Administration, AuthError, Mutation, OAuthEngine, OAuthStorage,
     SqliteAuthorizationStore,
@@ -287,7 +287,7 @@ fn failure<E>(error: &AuthError, wrap: impl FnOnce(Kind, SerializableErrorData) 
     wrap(
         kind,
         SerializableErrorData {
-            id: id(),
+            id: trellis_protocol::model::IdKind::ErrorReference.generate(),
             error_type: error_type.to_owned(),
             message,
             context: None,
@@ -391,7 +391,7 @@ impl Spool {
         SystemRandom::new()
             .fill(&mut key)
             .map_err(|_| AuthError::Unavailable)?;
-        let path = directory.join(id());
+        let path = directory.join(ulid::Ulid::generate().to_string());
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1191,7 +1191,13 @@ async fn export(
                 connection.execute(
                     "INSERT INTO auth_security_audit(audit_id,actor_principal_id,kind,\
                     target_id,data_json,created_at) VALUES(?1,?2,'deployment.exported',?3,?4,?5)",
-                    params![id(), actor, deployment_id, audit.to_string(), exported_at],
+                    params![
+                        trellis_protocol::model::IdKind::Audit.generate(),
+                        actor,
+                        deployment_id,
+                        audit.to_string(),
+                        exported_at
+                    ],
                 )?;
                 Ok(())
             })
@@ -2094,9 +2100,11 @@ fn validate(bundle: &Bundle, devices: bool) -> Result<(), AuthError> {
             return Err(damaged(format!("webhook endpoint {}", webhook.endpoint)));
         }
         for url in &webhook.urls {
-            if URL_SAFE_NO_PAD
-                .decode(&url.url_id)
-                .map_or(true, |bytes| bytes.len() != 16)
+            if trellis_protocol::model::parse_token(
+                &url.url_id,
+                trellis_protocol::model::TokenKind::WebhookUrl,
+            )
+            .is_err()
             {
                 return Err(damaged(format!(
                     "a URL of webhook endpoint {}",
@@ -2135,8 +2143,11 @@ fn validate(bundle: &Bundle, devices: bool) -> Result<(), AuthError> {
         ))?;
         let refuse = || damaged(format!("resource {} {}", resource.kind, resource.name));
         if expected != resource.resource_id
-            || !trellis_protocol::model::Ulid::parse(&resource.allocation_id)
-                .is_ok_and(|id| id.prefix().is_empty())
+            || trellis_protocol::model::parse_id(
+                &resource.allocation_id,
+                &[trellis_protocol::model::IdKind::Allocation],
+            )
+            .is_err()
             || !resources.insert(resource.resource_id.as_str())
         {
             return Err(refuse());
@@ -2323,7 +2334,7 @@ fn apply(
     let participant_id = deployment.participant_id.as_str();
     let identity = Mutation {
         actor: actor.to_owned(),
-        request_id: id(),
+        request_id: trellis_protocol::model::IdKind::Request.generate(),
         request_digest: digest(&bundle.received.digest)?,
         session: None,
     };
@@ -2570,7 +2581,7 @@ fn apply(
         "INSERT INTO auth_security_audit(audit_id,actor_principal_id,kind,target_id,data_json,\
         created_at) VALUES(?1,?2,'deployment.imported',?3,?4,?5)",
         params![
-            id(),
+            trellis_protocol::model::IdKind::Audit.generate(),
             actor,
             deployment_id,
             json!({
@@ -3110,7 +3121,7 @@ async fn refused(
                 "INSERT INTO auth_security_audit(audit_id,actor_principal_id,kind,target_id,\
                 data_json,created_at) VALUES(?1,?2,'deployment.importRefused',?3,?4,?5)",
                 params![
-                    id(),
+                    trellis_protocol::model::IdKind::Audit.generate(),
                     actor,
                     deployment,
                     json!({ "reason": reason }).to_string(),

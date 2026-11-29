@@ -7,7 +7,6 @@ use oauth_as::jwt::EcdsaP256Key;
 use sha2::{Digest as _, Sha256};
 
 use super::super::oauth::{OAuthEngine, OAuthStorage};
-use super::super::sqlite::id;
 use super::super::tests::*;
 use super::super::*;
 
@@ -47,7 +46,7 @@ async fn signed_in(mut f: Fixture) -> (Signed, Fixture) {
             &session.csrf,
             &signed_in,
             ("admin", "a strong bootstrap password"),
-            &id(),
+            &trellis_protocol::model::IdKind::Request.generate(),
             now,
         )
         .unwrap();
@@ -92,7 +91,7 @@ fn request(
             )),
         ),
         ("code_challenge_method".into(), "S256".into()),
-        ("state".into(), id()),
+        ("state".into(), ulid::Ulid::generate().to_string()),
         ("dpop_jkt".into(), key.public_jwk().thumbprint()),
         (
             "trellis_dpop_jwk".into(),
@@ -234,7 +233,7 @@ async fn only_the_operators_own_apps_sign_a_signed_in_person_in_without_showing_
         .unwrap();
     let key = EcdsaP256Key::generate("account-flow");
     let pending = |client: &str, redirect: &str, prompt: Option<&str>| {
-        let transaction = id();
+        let transaction = trellis_protocol::model::IdKind::OauthTransaction.generate();
         signed
             .engine
             .server

@@ -22,7 +22,7 @@ fn administrator_without_a_password_cannot_log_in_or_be_seeded_with_a_password_l
                 &guest.csrf,
                 &guest.cookie,
                 ("admin", password),
-                &id(),
+                &trellis_protocol::model::IdKind::Request.generate(),
                 NOW
             ),
             Err(AuthError::Denied)

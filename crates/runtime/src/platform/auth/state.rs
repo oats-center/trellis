@@ -11,7 +11,7 @@ use trellis_runtime_apis::types::{
 };
 
 use super::{
-    sqlite::{decode, digest, id},
+    sqlite::{decode, digest},
     AuthError, Mutation, SqliteAuthorizationStore,
 };
 
@@ -205,9 +205,15 @@ impl SqliteAuthorizationStore {
             representation_version: input.representation.version.0,
             accepted_versions: schemas,
         };
+        let request_id = input.idempotency_key.to_string();
+        trellis_protocol::model::parse_id(
+            &request_id,
+            &[trellis_protocol::model::IdKind::IdempotencyKey],
+        )
+        .map_err(|error| AuthError::Invalid(error.to_string()))?;
         let identity = Mutation {
             actor: principal.into(),
-            request_id: input.idempotency_key.to_string(),
+            request_id,
             request_digest: digest(&(&namespace, input))?,
             session: None,
         };
@@ -274,7 +280,7 @@ impl SqliteAuthorizationStore {
                         params![resource_id, encoded, next, now],
                     )?;
                 } else {
-                    let allocation = id();
+                    let allocation = trellis_protocol::model::IdKind::Allocation.generate();
                     connection.execute(
                         "INSERT INTO auth_resources(resource_id,allocation_id,owner_kind,\
                         owner_id,namespace_json,kind,local_name,commitment_json,physical_id,\

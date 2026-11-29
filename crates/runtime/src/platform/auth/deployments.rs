@@ -16,7 +16,7 @@ use super::authorization_sessions::ProviderImplementation;
 use super::catalog::{action_identity, resolve_api};
 use super::policy::capability;
 use super::sqlite::{
-    decode, digest, id, json, AuthError, Connection, Mutation, SqliteAuthorizationStore,
+    decode, digest, json, AuthError, Connection, Mutation, SqliteAuthorizationStore,
 };
 
 pub(super) const SELF_HEALTH_CAPABILITY: &str = "trellis.health.v1:health.report";
@@ -440,7 +440,11 @@ impl SqliteAuthorizationStore {
         let provisioned = self.provision_deployment(
             &Mutation {
                 actor: admin,
-                request_id: ulid::Ulid::from_bytes(request_bytes).to_string(),
+                request_id: format!(
+                    "{}{}",
+                    IdKind::Request.prefix(),
+                    ulid::Ulid::from_bytes(request_bytes)
+                ),
                 request_digest: digest(&input)?,
                 session: None,
             },
@@ -1191,7 +1195,7 @@ pub(super) fn announce_providers(
         super::revocation::enqueue_effect(
             connection,
             "providers_notice",
-            &serde_json::json!({"apiId": implementation.api_id, "noticeId": id()}),
+            &serde_json::json!({"apiId": implementation.api_id, "noticeId": IdKind::ProviderNotice.generate()}),
             None,
             now,
         )?;

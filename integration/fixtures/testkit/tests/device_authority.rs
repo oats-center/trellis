@@ -5,6 +5,7 @@ use trellis_rs::__internal::RuntimeOwner as _;
 use trellis_rs::auth::{discover_native_oauth, NativeCredentialScope, NativeOAuthClient};
 use trellis_rs::client::{DeviceConnectOptions, UserConnectOptions};
 use trellis_rs::generated::{AppRequestDescriptor, Client, ParticipantDescriptor};
+use trellis_rs::protocol::model::IdKind;
 use trellis_runtime_apis::{
     apis::trellis_auth_v1::Client as AuthClient, apps::trellis_cli::Request,
 };
@@ -108,7 +109,7 @@ async fn typescript_device_companion_uses_independent_native_oauth() {
                 "username":format!("companion-{}",ulid::Ulid::generate()),
                 "password":password,
                 "displayName":"Independent companion user",
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap(),
         )
@@ -122,7 +123,7 @@ async fn typescript_device_companion_uses_independent_native_oauth() {
                     "principalId":user.principal_id,
                     "capabilityId":capability,
                     "expectedRevision":"0",
-                    "idempotencyKey":ulid::Ulid::generate().to_string()
+                    "idempotencyKey":IdKind::IdempotencyKey.generate()
                 }))
                 .unwrap(),
             )
@@ -139,7 +140,7 @@ async fn typescript_device_companion_uses_independent_native_oauth() {
                 "kind":"device",
                 "participantId":Required::ID,
                 "packageEvidence":Required::package_evidence(),
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap(),
         )
@@ -151,16 +152,14 @@ async fn typescript_device_companion_uses_independent_native_oauth() {
             &serde_json::from_value(json!({
                 "deploymentId":deployment.deployment_id,
                 "title":"TypeScript parent",
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap(),
         )
         .await
         .unwrap();
     let mut node = tokio::process::Command::new("node")
-        .args([
-            "ts/packages/trellis/native/device_interop.ts",
-        ])
+        .args(["ts/packages/trellis/native/device_interop.ts"])
         .current_dir("../../..")
         .env("NODE_EXTRA_CA_CERTS", runtime.trust_roots()[0].clone())
         .stdin(Stdio::piped())
@@ -216,7 +215,7 @@ async fn typescript_device_companion_uses_independent_native_oauth() {
                             "confirmationCode":message["confirmationCode"],
                             "expectedRevision":review.revision,
                             "decision":"approved",
-                            "idempotencyKey":ulid::Ulid::generate().to_string()
+                            "idempotencyKey":IdKind::IdempotencyKey.generate()
                         }))
                         .unwrap(),
                     )
@@ -232,7 +231,7 @@ async fn typescript_device_companion_uses_independent_native_oauth() {
                 let revoke = serde_json::from_value(json!({
                     "instanceId":message["instanceId"],
                     "expectedRevision":message["revision"],
-                    "idempotencyKey":ulid::Ulid::generate().to_string()
+                    "idempotencyKey":IdKind::IdempotencyKey.generate()
                 }))
                 .unwrap();
                 assert!(
@@ -286,7 +285,7 @@ async fn retiring_companion_declarations_fences_new_consent_not_existing_grants(
                 "principalId":user.principal.principal_id,
                 "capabilityId":"localhost/trellis-test-fixture.echo.v1:echo.invoke",
                 "expectedRevision":"0",
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap(),
         )
@@ -344,7 +343,7 @@ async fn retiring_companion_declarations_fences_new_consent_not_existing_grants(
                     "kind":"device",
                     "participantId":Required::ID,
                     "packageEvidence":Required::package_evidence(),
-                    "idempotencyKey":ulid::Ulid::generate().to_string()
+                    "idempotencyKey":IdKind::IdempotencyKey.generate()
                 }))
                 .unwrap(),
             )
@@ -392,7 +391,7 @@ async fn retiring_companion_declarations_fences_new_consent_not_existing_grants(
                     &serde_json::from_value(json!({
                         "deploymentId":deployment.deployment_id,
                         "expectedRevision":deployment.revision,
-                        "idempotencyKey":ulid::Ulid::generate().to_string()
+                        "idempotencyKey":IdKind::IdempotencyKey.generate()
                     }))
                     .unwrap(),
                 )
@@ -405,7 +404,7 @@ async fn retiring_companion_declarations_fences_new_consent_not_existing_grants(
                     &serde_json::from_value(json!({
                         "deploymentId":deployment.deployment_id,
                         "expectedRevision":disabled.revision,
-                        "idempotencyKey":ulid::Ulid::generate().to_string()
+                        "idempotencyKey":IdKind::IdempotencyKey.generate()
                     }))
                     .unwrap(),
                 )
@@ -417,7 +416,7 @@ async fn retiring_companion_declarations_fences_new_consent_not_existing_grants(
                 "deploymentId":deployment.deployment_id,
                 "expectedRevision":deployment.revision,
                 "packageEvidence":omitted,
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap();
             let applied = admin.deployments_apply(&apply).await.unwrap().deployment;
@@ -436,7 +435,7 @@ async fn retiring_companion_declarations_fences_new_consent_not_existing_grants(
                         "deploymentId":deployment.deployment_id,
                         "expectedRevision":deployment.revision,
                         "packageEvidence":omitted,
-                        "idempotencyKey":ulid::Ulid::generate().to_string()
+                        "idempotencyKey":IdKind::IdempotencyKey.generate()
                     }))
                     .unwrap()
                 )
@@ -475,7 +474,7 @@ async fn retiring_companion_declarations_fences_new_consent_not_existing_grants(
                         "deploymentId":deployment.deployment_id,
                         "expectedRevision":current.revision,
                         "packageEvidence":Required::package_evidence(),
-                        "idempotencyKey":ulid::Ulid::generate().to_string()
+                        "idempotencyKey":IdKind::IdempotencyKey.generate()
                     }))
                     .unwrap(),
                 )
@@ -532,7 +531,7 @@ async fn enrolled_companions_require_their_own_consent_and_revoke_only_their_gra
                 "principalId":user.principal.principal_id,
                 "capabilityId":"localhost/trellis-test-fixture.echo.v1:echo.invoke",
                 "expectedRevision":"0",
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap(),
         )
@@ -582,7 +581,7 @@ async fn companion_lifecycle<P: ParticipantDescriptor, C: AppRequestDescriptor>(
                     "kind":"device",
                     "participantId":P::ID,
                     "packageEvidence":P::package_evidence(),
-                    "idempotencyKey":ulid::Ulid::generate().to_string()
+                    "idempotencyKey":IdKind::IdempotencyKey.generate()
                 }))
                 .unwrap(),
             )
@@ -597,7 +596,7 @@ async fn companion_lifecycle<P: ParticipantDescriptor, C: AppRequestDescriptor>(
             &serde_json::from_value(json!({
                 "deploymentId":deployment,
                 "title":"Enrolled parent",
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap(),
         )
@@ -674,7 +673,7 @@ async fn companion_lifecycle<P: ParticipantDescriptor, C: AppRequestDescriptor>(
                 "confirmationCode":"00000000",
                 "decision":"approved",
                 "expectedRevision":review.revision,
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap()
         )
@@ -687,7 +686,7 @@ async fn companion_lifecycle<P: ParticipantDescriptor, C: AppRequestDescriptor>(
                 "confirmationCode":pending.confirmation_code,
                 "decision":"approved",
                 "expectedRevision":review.revision,
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap(),
         )
@@ -711,7 +710,7 @@ async fn companion_lifecycle<P: ParticipantDescriptor, C: AppRequestDescriptor>(
         "reviewId":pending.review_id,
         "confirmationCode":pending.confirmation_code,
         "expectedRevision":review.revision,
-        "idempotencyKey":ulid::Ulid::generate().to_string()
+        "idempotencyKey":IdKind::IdempotencyKey.generate()
     });
     assert!(
         admin
@@ -814,13 +813,13 @@ async fn companion_lifecycle<P: ParticipantDescriptor, C: AppRequestDescriptor>(
         let parent_as_app = companion_app::Client::from_generated(parent.clone());
         assert!(
             parent_as_app
-                .saved("0", ulid::Ulid::generate().to_string().parse().unwrap())
+                .saved("0", IdKind::IdempotencyKey.generate().parse().unwrap())
                 .await
                 .is_err(),
             "device authority registered a user State declaration"
         );
         let (user_state, _) = user
-            .saved("0", ulid::Ulid::generate().to_string().parse().unwrap())
+            .saved("0", IdKind::IdempotencyKey.generate().parse().unwrap())
             .await
             .unwrap();
         device_state
@@ -873,7 +872,7 @@ async fn companion_lifecycle<P: ParticipantDescriptor, C: AppRequestDescriptor>(
             &serde_json::from_value(json!({
                 "instanceId":instance.instance_id,
                 "expectedRevision":instance.revision,
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap(),
         )
@@ -886,7 +885,7 @@ async fn companion_lifecycle<P: ParticipantDescriptor, C: AppRequestDescriptor>(
             &serde_json::from_value(json!({
                 "instanceId":instance.instance_id,
                 "expectedRevision":disabled.instance.revision,
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap(),
         )
@@ -897,7 +896,7 @@ async fn companion_lifecycle<P: ParticipantDescriptor, C: AppRequestDescriptor>(
         &serde_json::from_value(json!({
             "instanceId":instance.instance_id,
             "expectedRevision":association.revision,
-            "idempotencyKey":ulid::Ulid::generate().to_string()
+            "idempotencyKey":IdKind::IdempotencyKey.generate()
         }))
         .unwrap(),
     )
@@ -935,14 +934,14 @@ async fn provisioned_device_and_oauth_user_revoke_independently() {
     let admin = AuthClient::from_generated(Client::connect_user(controller).await.unwrap());
     let deployment = admin.deployments_create(&serde_json::from_value(json!({
         "title":"Independent device", "kind":"device", "participantId":Device::ID,
-        "packageEvidence":Device::package_evidence(), "idempotencyKey":ulid::Ulid::generate().to_string()
+        "packageEvidence":Device::package_evidence(), "idempotencyKey":IdKind::IdempotencyKey.generate()
     })).unwrap()).await.unwrap().deployment;
     let (seed, public_key) = trellis_rs::auth::generate_session_keypair();
     let instance = admin
         .devices_provision(
             &serde_json::from_value(json!({
                 "deploymentId":deployment.deployment_id, "title":"Independent device",
-                "identityPublicKey":public_key,"idempotencyKey":ulid::Ulid::generate().to_string()
+                "identityPublicKey":public_key,"idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap(),
         )
@@ -1095,7 +1094,7 @@ async fn provisioned_device_and_oauth_user_revoke_independently() {
     admin
         .sessions_revoke(
             &serde_json::from_value(json!({
-                "loginSessionId":login_id,"idempotencyKey":ulid::Ulid::generate().to_string()
+                "loginSessionId":login_id,"idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap(),
         )
@@ -1108,7 +1107,7 @@ async fn provisioned_device_and_oauth_user_revoke_independently() {
     let second_user = Client::connect_user(second_user).await.unwrap();
     let second_auth = AuthClient::from_generated(second_user.clone());
     admin.devices_disable(&serde_json::from_value(json!({
-        "instanceId":instance.instance_id,"expectedRevision":instance.revision,"idempotencyKey":ulid::Ulid::generate().to_string()
+        "instanceId":instance.instance_id,"expectedRevision":instance.revision,"idempotencyKey":IdKind::IdempotencyKey.generate()
     })).unwrap()).await.unwrap();
     assert!(device.refresh_authorization_context().await.is_err());
     second_user.refresh_authorization_context().await.unwrap();
@@ -1147,7 +1146,7 @@ async fn approving_a_secret_enrolled_device_announces_the_apis_it_provides() {
             &serde_json::from_value(json!({
                 "title":"Echo device", "kind":"device", "participantId":EchoDevice::ID,
                 "packageEvidence":EchoDevice::package_evidence(),
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap(),
         )
@@ -1160,7 +1159,7 @@ async fn approving_a_secret_enrolled_device_announces_the_apis_it_provides() {
         .devices_provision(
             &serde_json::from_value(json!({
                 "deploymentId":deployment.deployment_id, "title":"First echo device",
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap(),
         )
@@ -1221,7 +1220,7 @@ async fn approving_a_secret_enrolled_device_announces_the_apis_it_provides() {
                 "confirmationCode":pending.confirmation_code,
                 "decision":"approved",
                 "expectedRevision":review.revision,
-                "idempotencyKey":ulid::Ulid::generate().to_string()
+                "idempotencyKey":IdKind::IdempotencyKey.generate()
             }))
             .unwrap(),
         )

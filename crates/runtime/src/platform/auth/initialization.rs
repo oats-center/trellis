@@ -5,10 +5,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use trellis_protocol::model::IdKind;
 
-use super::{
-    sqlite::{digest, id},
-    AuthError, ClientRegistration, Mutation, SqliteAuthorizationStore,
-};
+use super::{sqlite::digest, AuthError, ClientRegistration, Mutation, SqliteAuthorizationStore};
 
 pub(crate) const CONSOLE_CLIENT_ID: &str = "trellis.console";
 pub(crate) const CLI_CLIENT_ID: &str = "trellis.cli";
@@ -284,7 +281,7 @@ impl SqliteAuthorizationStore {
                             connection,
                             &Mutation {
                                 actor: principal.clone(),
-                                request_id: id(),
+                                request_id: trellis_protocol::model::IdKind::Request.generate(),
                                 request_digest: digest(registration)?,
                                 session: None,
                             },
@@ -409,7 +406,7 @@ impl super::OAuthStorage {
             }
             let identity = super::Mutation {
                 actor: principal.clone(),
-                request_id: super::sqlite::id(),
+                request_id: trellis_protocol::model::IdKind::Request.generate(),
                 request_digest: super::sqlite::digest(&principal)?,
                 session: None,
             };
@@ -457,7 +454,7 @@ mod tests {
         let mut config: RuntimeConfig = serde_json::from_value(serde_json::json!({
             "http":{"public_origin":"http://localhost:3001","port":3001},
             "auth":{
-                "instance_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "instance_id":"IN01ARZ3NDEKTSV4RRFFQ69G5FAV",
                 "authorization":{"context_lifetime_seconds":300,"allowed_clock_skew_seconds":30}
             }
         }))
@@ -517,7 +514,7 @@ mod tests {
         };
         let grant_identity = Mutation {
             actor: principal.clone(),
-            request_id: id(),
+            request_id: trellis_protocol::model::IdKind::Request.generate(),
             request_digest: digest(&health_grant).unwrap(),
             session: None,
         };
@@ -537,7 +534,7 @@ mod tests {
                 &cookie.csrf,
                 &URL_SAFE_NO_PAD.encode([23u8; 32]),
                 ("administrator", "initial-password"),
-                &id(),
+                &trellis_protocol::model::IdKind::Request.generate(),
                 1001,
             )
             .unwrap();
@@ -623,7 +620,7 @@ mod tests {
                     connection,
                     &Mutation {
                         actor: principal.clone(),
-                        request_id: id(),
+                        request_id: trellis_protocol::model::IdKind::Request.generate(),
                         request_digest: digest(&cli_change).unwrap(),
                         session: None,
                     },
@@ -640,7 +637,7 @@ mod tests {
                     connection,
                     &Mutation {
                         actor: principal.clone(),
-                        request_id: id(),
+                        request_id: trellis_protocol::model::IdKind::Request.generate(),
                         request_digest: digest(&changed).unwrap(),
                         session: None,
                     },
@@ -707,7 +704,7 @@ mod tests {
             &store,
             &Mutation {
                 actor: principal.clone(),
-                request_id: id(),
+                request_id: trellis_protocol::model::IdKind::Request.generate(),
                 request_digest: digest(&disable).unwrap(),
                 session: None,
             },
@@ -724,7 +721,7 @@ mod tests {
             &store,
             &Mutation {
                 actor: principal.clone(),
-                request_id: id(),
+                request_id: trellis_protocol::model::IdKind::Request.generate(),
                 request_digest: digest(&disable_cli).unwrap(),
                 session: None,
             },

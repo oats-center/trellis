@@ -386,10 +386,6 @@ pub(super) fn issuer_key(signer: &SigningKey) -> AuthorityIssuerKey {
     }
 }
 
-pub(super) fn id() -> String {
-    ulid::Ulid::generate().to_string()
-}
-
 pub(crate) fn read_custody_key(
     path: &std::path::Path,
 ) -> Result<[u8; 32], crate::supervisor::RuntimeError> {
@@ -1054,7 +1050,7 @@ impl SqliteAuthorizationStore {
             target_id,data_json,created_at) \
             VALUES(?1,?2,?3,?4,?5,?6)",
             params![
-                id(),
+                trellis_protocol::model::IdKind::Audit.generate(),
                 identity.actor,
                 purpose,
                 identity.request_id,

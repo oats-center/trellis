@@ -1301,8 +1301,8 @@ mod tests {
         let path = database.path().to_owned();
         let records = super::records::Records::open(&path, Duration::from_secs(5)).unwrap();
         for (attempt, deployment) in [
-            ("01JA0000000000000000000001", &removed),
-            ("01JA0000000000000000000002", &kept),
+            ("WA01JA0000000000000000000001", &removed),
+            ("WA01JA0000000000000000000002", &kept),
         ] {
             records
                 .insert(
@@ -1335,7 +1335,7 @@ mod tests {
             nats,
             tokio::sync::watch::channel(None).1,
             &crate::RuntimeConfig::from_toml_str(
-                "[auth]\ninstance_id = \"01ARZ3NDEKTSV4RRFFQ69G5FAV\"\n",
+                "[auth]\ninstance_id = \"IN01ARZ3NDEKTSV4RRFFQ69G5FAV\"\n",
             )
             .unwrap(),
             std::sync::Arc::default(),
@@ -1347,10 +1347,10 @@ mod tests {
             let webhooks = webhooks.clone();
             async move { webhooks.inner.records.get(attempt).await.unwrap().unwrap() }
         };
-        let gone = record("01JA0000000000000000000001").await;
+        let gone = record("WA01JA0000000000000000000001").await;
         assert_eq!(gone.outcome, "expired");
         assert!(!gone.stored, "a record points into a deleted stream");
-        let other = record("01JA0000000000000000000002").await;
+        let other = record("WA01JA0000000000000000000002").await;
         assert_eq!(other.outcome, "pending");
         assert_eq!(other.stream_sequence, Some(1));
         assert_eq!(webhooks.inner.records.pending().await.unwrap(), 1);

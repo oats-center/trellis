@@ -7,6 +7,7 @@ use serde_json::json;
 use std::time::Duration;
 use trellis_rs::generated::Client as GeneratedClient;
 use trellis_rs::generated::ParticipantDescriptor;
+use trellis_rs::protocol::model::IdKind;
 use trellis_runtime_apis::{
     apis::trellis_state_v1::{rpc, Client},
     types::{Bytes, StateRepresentation},
@@ -59,12 +60,12 @@ async fn native_state_registration_cas_watch_and_client_isolation() {
         "representation":representation,
         "accepts": [],
         "expectedRevision":"0",
-        "idempotencyKey":ulid::Ulid::generate().to_string()
+        "idempotencyKey":IdKind::IdempotencyKey.generate()
     }));
     client.register(&registration).await.unwrap();
     let mut stale_registration = registration.clone();
     stale_registration.representation.version = 2.into();
-    stale_registration.idempotency_key = ulid::Ulid::generate().to_string().parse().unwrap();
+    stale_registration.idempotency_key = IdKind::IdempotencyKey.generate().parse().unwrap();
     let conflict = client.register(&stale_registration).await;
     assert!(
         matches!(
@@ -125,7 +126,7 @@ async fn native_state_registration_cas_watch_and_client_isolation() {
             "impliedConsent": [],
             "development":true,
             "expectedRevision":"0",
-            "idempotencyKey":ulid::Ulid::generate().to_string()
+            "idempotencyKey":IdKind::IdempotencyKey.generate()
         })))
         .await
         .unwrap();
@@ -141,7 +142,7 @@ async fn native_state_registration_cas_watch_and_client_isolation() {
     let other_base = GeneratedClient::connect_user(other_options).await.unwrap();
     let other = Client::from_generated(other_base.clone());
     let mut other_registration = registration;
-    other_registration.idempotency_key = ulid::Ulid::generate().to_string().parse().unwrap();
+    other_registration.idempotency_key = IdKind::IdempotencyKey.generate().parse().unwrap();
     other.register(&other_registration).await.unwrap();
     assert!(other.get(&get).await.unwrap().entry.is_none());
     client

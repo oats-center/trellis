@@ -2780,9 +2780,8 @@ async fn open_generation(
         .authenticated_user
         .strip_prefix("trellis.auth.v1:")
         .and_then(|id| {
-            ulid::Ulid::from_string(id)
+            trellis_protocol::model::parse_id(id, &[trellis_protocol::model::IdKind::Attachment])
                 .ok()
-                .filter(|parsed| parsed.to_string() == id)
         })
         .ok_or_else(|| {
             TrellisClientError::TransportUnavailable("broker attachment identity malformed".into())

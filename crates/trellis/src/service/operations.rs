@@ -2493,7 +2493,7 @@ where
             let mut record = current.record;
             let request_id = context
                 .request_id
-                .unwrap_or_else(|| ulid::Ulid::generate().to_string());
+                .unwrap_or_else(|| trellis_protocol::model::IdKind::Request.generate());
             if let Some(existing) = record
                 .signals
                 .iter()

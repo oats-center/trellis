@@ -447,10 +447,10 @@ mod tests {
 
     #[test]
     fn unexpected_error_display_names_its_reference() {
-        let raw = r#"{"id":"01KAQ7Z3M4R5S6T7V8W9X0Y1Z2","type":"UnexpectedError","message":"An unexpected error has occurred","context":{"requestId":"req-1"}}"#;
+        let raw = r#"{"id":"ER01KAQ7Z3M4R5S6T7V8W9X0Y1Z2","type":"UnexpectedError","message":"An unexpected error has occurred","context":{"requestId":"req-1"}}"#;
         assert_eq!(
             format_rpc_error_payload(raw),
-            "An unexpected error has occurred (requestId=req-1) Reference: 01KAQ7Z3M4R5S6T7V8W9X0Y1Z2"
+            "An unexpected error has occurred (requestId=req-1) Reference: ER01KAQ7Z3M4R5S6T7V8W9X0Y1Z2"
         );
     }
 }

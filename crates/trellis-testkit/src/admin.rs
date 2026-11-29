@@ -383,7 +383,7 @@ impl AdminSession {
                 display_name: name.to_owned().into(),
                 password: Some(password.to_owned().into()),
                 identities: None,
-                idempotency_key: wire(ulid::Ulid::generate().to_string())?,
+                idempotency_key: wire(trellis_protocol::model::IdKind::IdempotencyKey.generate())?,
                 extra: Default::default(),
             })
             .await
@@ -425,7 +425,9 @@ impl AdminSession {
                     capability_id: (*capability_id).to_owned().into(),
                     expected_revision: 0.into(),
                     expires_at: None,
-                    idempotency_key: wire(ulid::Ulid::generate().to_string())?,
+                    idempotency_key: wire(
+                        trellis_protocol::model::IdKind::IdempotencyKey.generate(),
+                    )?,
                     extra: Default::default(),
                 })
                 .await
@@ -498,7 +500,9 @@ impl AdminSession {
                         .map_or(0, |value| value.0 .0)
                         .into(),
                     review_id: review.review_id,
-                    idempotency_key: wire(ulid::Ulid::generate().to_string())?,
+                    idempotency_key: wire(
+                        trellis_protocol::model::IdKind::IdempotencyKey.generate(),
+                    )?,
                     mapping_edits: Vec::new(),
                     role_edits: Vec::new(),
                     extra: Default::default(),
@@ -523,7 +527,7 @@ impl AdminSession {
                 package_evidence: wire(P::package_evidence())?,
                 acknowledge_shared_apis: acknowledge_shared_apis.then_some(true),
                 acknowledge_unauthenticated_webhooks: None,
-                idempotency_key: wire(ulid::Ulid::generate().to_string())?,
+                idempotency_key: wire(trellis_protocol::model::IdKind::IdempotencyKey.generate())?,
                 extra: Default::default(),
             })
             .await
@@ -552,7 +556,7 @@ impl AdminSession {
             .deployments_remove(&wire(json!({
                 "deploymentId": deployment_id,
                 "expectedRevision": current.deployment.revision,
-                "idempotencyKey": ulid::Ulid::generate().to_string(),
+                "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
             }))?)
             .await
             .map_err(|error| failure(TrellisTestStage::DeploymentCreateApply, error))?;
@@ -598,7 +602,7 @@ impl AdminSession {
                 "change": "set",
                 "setting": setting,
                 "value": value.map(|value| value.to_string()),
-                "idempotencyKey": ulid::Ulid::generate().to_string(),
+                "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
             }))?)
             .await
             .map_err(|error| failure(TrellisTestStage::ServiceProvisioning, error))?;
@@ -649,7 +653,7 @@ impl AdminSession {
                 "values": values,
                 "secrets": secrets,
                 "expectedRevision": current.revision,
-                "idempotencyKey": ulid::Ulid::generate().to_string(),
+                "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
             }))?)
             .await
             .map_err(|error| failure(TrellisTestStage::ServiceProvisioning, error))?;
@@ -667,7 +671,7 @@ impl AdminSession {
                 deployment_id: wire(deployment_id)?,
                 identity_public_key: Some(key.clone().into()),
                 title: "service".to_owned().into(),
-                idempotency_key: wire(ulid::Ulid::generate().to_string())?,
+                idempotency_key: wire(trellis_protocol::model::IdKind::IdempotencyKey.generate())?,
                 extra: Default::default(),
             })
             .await
@@ -703,7 +707,7 @@ impl AdminSession {
                 redirect_uris: Vec::new(),
                 implied_consent: Vec::new(),
                 expected_revision: 0.into(),
-                idempotency_key: wire(ulid::Ulid::generate().to_string())?,
+                idempotency_key: wire(trellis_protocol::model::IdKind::IdempotencyKey.generate())?,
                 extra: Default::default(),
             })
             .await

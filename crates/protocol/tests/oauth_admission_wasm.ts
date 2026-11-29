@@ -24,7 +24,7 @@ assert.throws(() =>
 );
 
 for (const patch of [
-  { trellisInstanceId: "01JY0000000000000000000009" },
+  { trellisInstanceId: "IN01JY0000000000000000000009" },
   { audienceNatsAccount: "other-account" },
   { ephemeralNkey: "other-key" },
   { nowUnixSeconds: 999 },
