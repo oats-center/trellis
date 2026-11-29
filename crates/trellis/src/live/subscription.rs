@@ -195,6 +195,9 @@ impl<T> ConsumerCore<T> {
             }
             *current = phase;
             drop(current);
+            // A phase change can make queued items deliverable (Activating to
+            // Active) or settle the session, so a pending poll re-evaluates.
+            self.wake();
             if let Ok(mut telemetry) = self.telemetry.lock() {
                 match phase {
                     ConsumerPhase::Prepared => telemetry.prepared(),
@@ -322,6 +325,61 @@ impl<T> ConsumerCore<T> {
                 telemetry.buffered(-(released as i64));
             }
         }
+    }
+
+    /// Poll for the next application item or the terminal outcome.
+    ///
+    /// The waker is registered before any state is read, so an item, pending
+    /// end or terminal outcome recorded concurrently is either seen by the
+    /// reads below or wakes the registered waker; it can never land between a
+    /// read and the registration unseen.
+    pub(crate) fn poll_item(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<T, TrellisClientError>>> {
+        let registered = self
+            .waker
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|waker| waker.will_wake(cx.waker())))
+            .unwrap_or(false);
+        if !registered {
+            // Clone outside the slot lock: cloning runs the executor's code.
+            let waker = cx.waker().clone();
+            if let Ok(mut slot) = self.waker.lock() {
+                *slot = Some(waker);
+            }
+        }
+        if let Some(end) = self.committed_end() {
+            if !end.is_complete() {
+                self.discard_queue();
+                if let Some(error) = end.error() {
+                    if !self.reported_error() {
+                        self.mark_error_reported();
+                        return Poll::Ready(Some(Err(TrellisClientError::Live(error.clone()))));
+                    }
+                }
+                return Poll::Ready(None);
+            }
+            if self.drain_complete().is_some() || !self.has_queued() {
+                return Poll::Ready(None);
+            }
+        }
+        if matches!(
+            self.phase(),
+            ConsumerPhase::Active | ConsumerPhase::Draining
+        ) {
+            if let Some(item) = self.consume() {
+                // Handing out the last queued value commits a pending normal end
+                // immediately; the application need not poll once more.
+                let _ = self.drain_complete();
+                return Poll::Ready(Some(Ok(item.value)));
+            }
+        }
+        if self.drain_complete().is_some() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
     }
 
     /// Actual local cleanup completed; remove the session and release pending.
@@ -584,46 +642,7 @@ impl<T> Stream for LiveSubscription<T> {
                 }
             }
         }
-        if let Some(end) = this.core.committed_end() {
-            if !end.is_complete() {
-                this.core.discard_queue();
-                if let Some(error) = end.error() {
-                    if !this.core.reported_error() {
-                        this.core.mark_error_reported();
-                        return Poll::Ready(Some(Err(TrellisClientError::Live(error.clone()))));
-                    }
-                }
-                return Poll::Ready(None);
-            }
-            if this.core.drain_complete().is_some() || !this.core.has_queued() {
-                return Poll::Ready(None);
-            }
-        }
-        if matches!(
-            this.core.phase(),
-            ConsumerPhase::Active | ConsumerPhase::Draining
-        ) {
-            if let Some(item) = this.core.consume() {
-                // Handing out the last queued value commits a pending normal end
-                // immediately; the application need not poll once more.
-                let _ = this.core.drain_complete();
-                return Poll::Ready(Some(Ok(item.value)));
-            }
-        }
-        if this.core.drain_complete().is_some() {
-            return Poll::Ready(None);
-        }
-        if let Ok(mut slot) = this.core.waker.lock() {
-            *slot = Some(cx.waker().clone());
-        }
-        if matches!(
-            this.core.phase(),
-            ConsumerPhase::Active | ConsumerPhase::Draining
-        ) && (this.core.has_queued() || this.core.committed_end().is_some())
-        {
-            cx.waker().wake_by_ref();
-        }
-        Poll::Pending
+        this.core.poll_item(cx)
     }
 }
 
@@ -1221,6 +1240,117 @@ pub(crate) fn encoded_len(value: &serde_json::Value) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A waker that counts wakes and can commit a session end while it is
+    /// being cloned for registration, the last moment before the store.
+    struct ProbeWaker {
+        core: Arc<ConsumerCore<u8>>,
+        end_on_clone: AtomicBool,
+        wakes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ProbeWaker {
+        fn new(core: &Arc<ConsumerCore<u8>>, end_on_clone: bool) -> Arc<Self> {
+            Arc::new(Self {
+                core: Arc::clone(core),
+                end_on_clone: AtomicBool::new(end_on_clone),
+                wakes: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn wakes(&self) -> usize {
+            self.wakes.load(Ordering::SeqCst)
+        }
+
+        fn waker(probe: &Arc<Self>) -> std::task::Waker {
+            let data = Arc::into_raw(Arc::clone(probe)).cast::<()>();
+            // SAFETY: `data` is an owned `Arc<ProbeWaker>` reference and every
+            // vtable entry below upholds the `RawWaker` contract for it.
+            unsafe { std::task::Waker::from_raw(std::task::RawWaker::new(data, &PROBE_VTABLE)) }
+        }
+    }
+
+    static PROBE_VTABLE: std::task::RawWakerVTable =
+        std::task::RawWakerVTable::new(probe_clone, probe_wake, probe_wake_by_ref, probe_drop);
+
+    unsafe fn probe_clone(data: *const ()) -> std::task::RawWaker {
+        // SAFETY: `data` came from `Arc::into_raw` and is still owned.
+        let probe = unsafe { &*data.cast::<ProbeWaker>() };
+        if probe.end_on_clone.swap(false, Ordering::SeqCst) {
+            probe.core.commit_end(consumer_failure(
+                LiveErrorCode::AuthorizationRevoked,
+                "revoked",
+            ));
+        }
+        // SAFETY: as above; the new reference is released by `probe_drop`.
+        unsafe { Arc::increment_strong_count(data.cast::<ProbeWaker>()) };
+        std::task::RawWaker::new(data, &PROBE_VTABLE)
+    }
+
+    unsafe fn probe_wake(data: *const ()) {
+        // SAFETY: `wake` consumes the owned reference.
+        let probe = unsafe { Arc::from_raw(data.cast::<ProbeWaker>()) };
+        probe.wakes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe fn probe_wake_by_ref(data: *const ()) {
+        // SAFETY: `data` came from `Arc::into_raw` and is still owned.
+        let probe = unsafe { &*data.cast::<ProbeWaker>() };
+        probe.wakes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe fn probe_drop(data: *const ()) {
+        // SAFETY: `drop` releases the owned reference.
+        drop(unsafe { Arc::from_raw(data.cast::<ProbeWaker>()) });
+    }
+
+    #[test]
+    fn end_committed_during_waker_registration_is_not_lost() {
+        // The session fails after the poll began but before its waker is
+        // stored: the commit's wake finds no waker, so the poll itself must
+        // observe the end instead of parking forever.
+        let core = Arc::new(ConsumerCore::<u8>::new(
+            "session".into(),
+            trellis_protocol::LiveSessionKind::Standalone,
+        ));
+        core.set_phase(ConsumerPhase::Active);
+        let probe = ProbeWaker::new(&core, true);
+        let waker = ProbeWaker::waker(&probe);
+        let mut cx = Context::from_waker(&waker);
+        let polled = core.poll_item(&mut cx);
+        core.waker.lock().expect("waker slot").take();
+        match polled {
+            Poll::Ready(Some(Err(TrellisClientError::Live(error)))) => {
+                assert_eq!(error.code(), LiveErrorCode::AuthorizationRevoked);
+            }
+            Poll::Pending => panic!("parked with {} wakes after the end", probe.wakes()),
+            _ => panic!("expected the committed failure"),
+        }
+    }
+
+    #[test]
+    fn activation_wakes_a_poll_holding_queued_items() {
+        // Data admitted while activating is not yet deliverable; committing
+        // activation must wake the parked poll so it hands the item out.
+        let core = Arc::new(ConsumerCore::<u8>::new(
+            "session".into(),
+            trellis_protocol::LiveSessionKind::Standalone,
+        ));
+        core.set_phase(ConsumerPhase::Activating);
+        assert!(core.admit(AdmittedItem {
+            value: 5,
+            encoded_len: 1,
+        }));
+        let probe = ProbeWaker::new(&core, false);
+        let waker = ProbeWaker::waker(&probe);
+        let mut cx = Context::from_waker(&waker);
+        assert!(core.poll_item(&mut cx).is_pending());
+        core.set_phase(ConsumerPhase::Active);
+        assert_eq!(probe.wakes(), 1);
+        let polled = core.poll_item(&mut cx);
+        core.waker.lock().expect("waker slot").take();
+        assert!(matches!(polled, Poll::Ready(Some(Ok(5)))));
+    }
 
     #[test]
     fn waker_recheck_does_not_consume_credit() {
