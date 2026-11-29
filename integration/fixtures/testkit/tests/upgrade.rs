@@ -523,8 +523,18 @@ async fn the_build_upgrades_the_previous_release_or_refuses_it_only_between_rele
         .unwrap();
     let previous = semver::Version::parse(runtime.server_version()).unwrap();
     assert!(previous <= release, "{previous} is newer than {release}");
-    let installation = populate(&mut runtime).await;
     let candidates = !release.pre.is_empty() || !previous.pre.is_empty();
+    // Release candidates promise each other nothing, so this build's client
+    // need not speak to the earlier one: only the refusal is checked then.
+    let installation = if candidates {
+        eprintln!(
+            "not run: filling and verifying data, because Trellis {previous} is a release \
+            candidate this build's client does not speak to"
+        );
+        None
+    } else {
+        Some(populate(&mut runtime).await)
+    };
     eprintln!(
         "upgrading {previous} to {release} ({})",
         if candidates {
@@ -585,7 +595,9 @@ async fn the_build_upgrades_the_previous_release_or_refuses_it_only_between_rele
     } else {
         eprintln!("Trellis {release} upgraded the installation");
     }
-    verify(&mut runtime, &installation).await;
+    if let Some(installation) = &installation {
+        verify(&mut runtime, installation).await;
+    }
     runtime.shutdown().await.unwrap();
 }
 
