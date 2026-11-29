@@ -188,7 +188,7 @@ test(
         // password, so the CLI prints no setup code for it. It keeps the
         // user ID the person has in the installation they come from, which
         // their first sign-in below lands on.
-        const movedId = ulid();
+        const movedId = `U${ulid()}`;
         const created = await run(
           "users",
           "create",

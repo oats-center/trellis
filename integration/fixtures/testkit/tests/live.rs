@@ -1242,7 +1242,7 @@ async fn operation_chosen_invocation_id_replays_and_preserves_availability() {
             .expect("connect caller"),
     );
     let api = caller.trellis_test_fixture_echo_v1();
-    let invocation_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let invocation_id = "O01ARZ3NDEKTSV4RRFFQ69G5FAV";
     let input = value("chosen invocation");
     let operation = api
         .silent()
@@ -1472,7 +1472,7 @@ async fn cancelled_admission_is_atomic_and_replayable() {
         "another native credential has a different creator binding"
     );
 
-    let id = "01J00000000000000000000010";
+    let id = "O01J00000000000000000000010";
     let input = value("cancel-first");
     let operation = api
         .silent()
@@ -1557,7 +1557,7 @@ async fn cancelled_admission_is_atomic_and_replayable() {
         .await
         .expect("connect restricted");
     let restricted_api = EchoClient::from_generated(restricted);
-    let denied_id = "01J00000000000000000000011";
+    let denied_id = "O01J00000000000000000000011";
     assert!(restricted_api
         .silent()
         .start_cancelled_with_invocation_id(denied_id, &value("denied"))
@@ -1596,7 +1596,7 @@ async fn cancelled_admission_is_atomic_and_replayable() {
     assert_eq!(executions.load(Ordering::SeqCst), 2);
 
     // Normal admission wins deterministically, then cancelled admission joins it.
-    let id = "01J00000000000000000000012";
+    let id = "O01J00000000000000000000012";
     let input = value("normal-first");
     let normal = api
         .silent()
@@ -1626,7 +1626,7 @@ async fn cancelled_admission_is_atomic_and_replayable() {
     assert_eq!(business.load(Ordering::SeqCst), 1);
 
     // Concurrent creates must converge to one cleanup and one durable identity.
-    let id = "01J00000000000000000000013";
+    let id = "O01J00000000000000000000013";
     let input = value("race");
     let silent = api.silent();
     let (normal, cancelled) = tokio::join!(
@@ -1655,7 +1655,7 @@ async fn cancelled_admission_is_atomic_and_replayable() {
     assert!(business.load(Ordering::SeqCst) <= 2);
 
     // Completed terminals replay unchanged, and ordinary uncancelled work works.
-    let id = "01J00000000000000000000014";
+    let id = "O01J00000000000000000000014";
     let input = value("complete");
     let completed = api
         .silent()
@@ -1680,7 +1680,7 @@ async fn cancelled_admission_is_atomic_and_replayable() {
     entries.recv().await.expect("completed handler entry");
 
     // Failed cancellation-first cleanup recovers with Requested still seeded.
-    let id = "01J00000000000000000000015";
+    let id = "O01J00000000000000000000015";
     let input = value("retry");
     let retry = api
         .silent()
@@ -1965,7 +1965,7 @@ async fn cancelled_upload_recovers_after_provider_replacement() {
     let input = value("cancelled-upload");
     let operation = api
         .upload()
-        .start_cancelled_with_invocation_id("01J00000000000000000000016", &input)
+        .start_cancelled_with_invocation_id("O01J00000000000000000000016", &input)
         .await
         .expect("admit cancellation-first upload");
     let first = tokio::time::timeout(Duration::from_secs(20), entries.recv())

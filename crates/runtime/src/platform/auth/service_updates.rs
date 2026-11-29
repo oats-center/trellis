@@ -5,7 +5,7 @@
 //! does waits for an administrator. Either way the submitting instance moves to
 //! the installed revision only when that revision is exactly its own build.
 
-use crate::platform::auth::rpc::{requested_id, DEPLOYMENT_KINDS};
+use crate::platform::auth::rpc::requested_id;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use trellis_protocol::model::IdKind;
@@ -1433,10 +1433,21 @@ fn read_updates(
         .query_map(
             params![
                 cursor,
+                // A service still waiting for approval files its updates under
+                // its claim, so the owner is a deployment or a claim.
                 input
                     .deployment_id
                     .as_ref()
-                    .map(|id| requested_id(id, DEPLOYMENT_KINDS))
+                    .map(|id| {
+                        requested_id(
+                            id,
+                            &[
+                                IdKind::ServiceDeployment,
+                                IdKind::DeviceDeployment,
+                                IdKind::ServiceClaim,
+                            ],
+                        )
+                    })
                     .transpose()?,
                 limit + 1
             ],
