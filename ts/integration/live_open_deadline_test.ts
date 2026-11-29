@@ -121,7 +121,8 @@ test("a Live session whose data subscription is refused during activation ends a
           (next) => next,
           (error: unknown) => error,
         );
-        assert.match(await refused, /^live\.v1\.data\./);
+        // A session that ends any other way never subscribes, so the refusal
+        // is awaited only after the session ended on it.
         const end = await Promise.race([
           observation.closed,
           new Promise<"open">((resolve) =>
@@ -131,6 +132,7 @@ test("a Live session whose data subscription is refused during activation ends a
         assert(end !== "open", "the refused Live session never ended");
         assert.equal(end.reason, "disconnected");
         assert.match(String(end.error), /data subscription failed/);
+        assert.match(await refused, /^live\.v1\.data\./);
         // Its 15 s activation reservation never runs out first.
         const elapsed = Date.now() - started;
         assert(elapsed < 3_000, `ended ${elapsed} ms after activation began`);
@@ -191,7 +193,8 @@ test("a Rust Live session whose data subscription is refused during activation e
         // which the caller opens as it starts to activate.
         const refused = gate.refuseNextSubscription("live.v1.data.");
         caller.stdin.write("activate\n");
-        assert.match(await refused, /^live\.v1\.data\./);
+        // A session that ends any other way never subscribes, so the refusal
+        // is awaited only after the session ended on it.
         const end = await runtime.waitFor(
           () => {
             const line = output
@@ -208,8 +211,8 @@ test("a Rust Live session whose data subscription is refused during activation e
           },
           { timeoutMs: 20_000 },
         );
-        assert.equal(end.reason, "disconnected");
-        assert.match(String(end.error), /data subscription failed/);
+        assert.equal(end.reason, "disconnected", JSON.stringify(end));
+        assert.match(String(end.error), /the broker refused it/);
         // Its 15 s activation reservation never runs out first.
         assert(end.ms < 3_000, `ended ${end.ms} ms after activation began`);
         assert.match(
@@ -217,6 +220,7 @@ test("a Rust Live session whose data subscription is refused during activation e
           /^Some\(Err\(/,
           "the caller's read reports the end",
         );
+        assert.match(await refused, /^live\.v1\.data\./);
       } finally {
         caller.kill("SIGKILL");
         await caller.exited;
@@ -226,6 +230,74 @@ test("a Rust Live session whose data subscription is refused during activation e
     },
     { interruptibleNativeProxy: true },
   );
+});
+
+test("a prepared Rust Live session first read after the caller's timeout still activates", async () => {
+  await withTrellisRuntime(async (runtime) => {
+    const identity = await runtime.registerService({
+      name: "live-late-read-provider",
+      contract: participants.Provider.participant,
+    });
+    const service = await TrellisService.connect({
+      trellisUrl: runtime.trellisUrl,
+      participant: participants.Provider.participant,
+      seed: identity.seed,
+    }).orThrow();
+    await service.handleWatch(async ({ emit }) => {
+      await emit({ value: "ready" }).orThrow();
+    });
+    const callerArgv = rustFixtureArgv("caller");
+    const caller = spawnTracked(callerArgv[0], callerArgv.slice(1), {
+      env: {
+        ...process.env,
+        TRELLIS_URL: runtime.trellisUrl,
+        TRELLIS_CA_CERTIFICATE: runtime.caCertificatePath,
+        TRELLIS_CALLER_MODE: "live-activation",
+        XDG_CONFIG_HOME: join(runtime.workdir, "rust-caller-config"),
+      },
+    });
+    caller.stderr.pipe(process.stderr);
+    let output = "";
+    caller.stdout.on("data", (chunk: Buffer) => {
+      output += chunk.toString();
+    });
+    try {
+      await runtime.waitFor(() => /^NATIVE_LOGIN .+\n/m.test(output), {
+        timeoutMs: 60_000,
+      });
+      await authorizeRustNativeLogin(runtime, output, apps.Caller.request);
+      await runtime.waitFor(() => output.includes("prepared\n"), {
+        timeoutMs: 60_000,
+      });
+      // The caller's 5 s request timeout bounds the opening exchange, which
+      // began before "prepared". The session's 15 s reservation began with it,
+      // and the first read comes after the timeout but well within that.
+      await new Promise((resolve) => setTimeout(resolve, 5_500));
+      caller.stdin.write("activate\n");
+      const end = await runtime.waitFor(
+        () => {
+          const line = output
+            .split("\n")
+            .find((candidate) => candidate.startsWith('{"error"'));
+          return line
+            ? (JSON.parse(line) as {
+                first: string;
+                reason: string;
+                error: string | null;
+              })
+            : false;
+        },
+        { timeoutMs: 20_000 },
+      );
+      assert.equal(end.error, null, JSON.stringify(end));
+      assert.match(end.first, /^Some\(Ok\(.*"ready"/);
+    } finally {
+      caller.kill("SIGKILL");
+      await caller.exited;
+      await service.stop();
+      await service.wait();
+    }
+  });
 });
 
 test("every Rust Live session in a burst of data subscription refusals ends at once", async () => {
@@ -283,7 +355,8 @@ test("every Rust Live session in a burst of data subscription refusals ends at o
         // all the sessions open together as they start to activate.
         const refused = gate.refuseNextSubscriptions("live.v1.data.", sessions);
         caller.stdin.write("activate\n");
-        assert.equal(new Set(await refused).size, sessions);
+        // A session that ends any other way never subscribes, so the refusals
+        // are awaited only after every session ended on its own.
         const ends = await runtime.waitFor(
           () => {
             const lines = output
@@ -304,10 +377,11 @@ test("every Rust Live session in a burst of data subscription refusals ends at o
         );
         for (const end of ends) {
           assert.equal(end.reason, "disconnected", JSON.stringify(end));
-          assert.match(String(end.error), /data subscription failed/);
+          assert.match(String(end.error), /the broker refused it/);
           // Its 15 s activation reservation never runs out first.
           assert(end.ms < 3_000, `ended ${end.ms} ms after activation began`);
         }
+        assert.equal(new Set(await refused).size, sessions);
       } finally {
         caller.kill("SIGKILL");
         await caller.exited;

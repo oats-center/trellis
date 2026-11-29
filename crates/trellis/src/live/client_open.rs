@@ -76,14 +76,16 @@ pub(crate) async fn open_client_session(
     request_deadline: std::time::Instant,
 ) -> Result<PreparedClientSession, TrellisClientError> {
     // The caller's transport budget started before acquisition, so the opening
-    // reservation is capped by it without resetting the caller's timeout: the
-    // acquisition time is charged against the same budget.
+    // exchange is a request bounded by the caller's timeout, with the
+    // acquisition time charged against it. The prepared session keeps the full
+    // reservation from that same start: a handle first iterated after the
+    // caller's timeout still activates.
     let request_deadline = tokio::time::Instant::from_std(request_deadline);
     let caller_start = request_deadline
         .checked_sub(Duration::from_millis(client.timeout_ms()))
         .unwrap_or(request_deadline);
-    let reservation_deadline = request_deadline.min(caller_start + reservation_budget());
-    let deadline = reservation_deadline;
+    let reservation_deadline = caller_start + reservation_budget();
+    let deadline = request_deadline.min(reservation_deadline);
     let step_timeout = || {
         deadline
             .min(tokio::time::Instant::now() + Duration::from_millis(client.timeout_ms().max(1)))
@@ -192,7 +194,7 @@ pub(crate) async fn open_client_session(
         &open,
         &request_id,
         &response,
-        deadline,
+        reservation_deadline,
         &consumer,
         &consumer_digest,
         lease,

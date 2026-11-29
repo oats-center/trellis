@@ -76,32 +76,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if std::env::var("TRELLIS_CALLER_MODE").as_deref() == Ok("live-activation") {
-        // Prepare TRELLIS_CALLER_SESSIONS Watches (one by default) on this one
-        // connection, wait until the test has armed the broker, then activate
-        // them together and report how and how fast each session ended.
+        // Prepare TRELLIS_CALLER_SESSIONS Watches (one by default) together on
+        // this one connection, wait until the test has armed the broker, then
+        // activate them together and report how and how fast each session
+        // ended. Each prepared session must be activated within its
+        // reservation, which starts as its opening does.
         let sessions: usize =
             std::env::var("TRELLIS_CALLER_SESSIONS").map_or(Ok(1), |count| count.parse())?;
-        let mut prepared = Vec::with_capacity(sessions);
-        let mut attempts = 0;
-        while prepared.len() < sessions {
-            match runtime
-                .watch(&lives::WatchInput {
-                    extra: Default::default(),
-                })
-                .await
-            {
-                Ok(frames) => prepared.push(frames),
-                // A provider replica holding its per-caller session bound
-                // refuses the opening as resource_exhausted; a retry can reach
-                // another replica.
-                Err(error)
-                    if error.to_string().contains("'resource_exhausted'") && attempts < 100 =>
+        let prepared = futures_util::future::try_join_all((0..sessions).map(|_| async {
+            let mut attempts = 0;
+            loop {
+                match runtime
+                    .watch(&lives::WatchInput {
+                        extra: Default::default(),
+                    })
+                    .await
                 {
-                    attempts += 1;
+                    Ok(frames) => return Ok(frames),
+                    // A provider replica holding its per-caller session bound
+                    // refuses the opening as resource_exhausted; a retry can
+                    // reach another replica.
+                    Err(error)
+                        if error.to_string().contains("'resource_exhausted'") && attempts < 100 =>
+                    {
+                        attempts += 1;
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error.into()),
             }
-        }
+        }))
+        .await?;
         println!("prepared");
         std::io::stdout().flush()?;
         use tokio::io::AsyncBufReadExt as _;

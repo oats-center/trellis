@@ -61,7 +61,9 @@ schemas, constants, and error codes live in the shared protocol crate
    Owner-directed controls carry liveness, cumulative credit, and closure.
 
 A prepared handle that is never iterated expires with its reservation and never
-starts a producer.
+starts a producer. The consumer's reservation starts with the opening and runs
+its full length whatever the caller's timeout: the timeout ends only the
+opening exchange, so a handle first iterated after it still activates.
 
 ## Subjects
 
