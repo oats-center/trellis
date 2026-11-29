@@ -342,14 +342,16 @@ rule applies from the first stable release on without a change to the test.
 The test's second case restarts the candidate on an installation it made
 itself and runs the same checks, so the stable checks run on every candidate.
 
-The same job proves that exports move forward across releases. The
-previous release exports an installation and the candidate imports it with
-nothing left out. A service bundle Trellis 0.100.0-rc.55 exported, in the
-format from before bundles carried roles, imports into the candidate, and so
-does a bundle the previous release exports, its role with it. Each
-installation runs its own release's `trellis` CLI, downloaded beside its
-server. An export never moves to an earlier release, so no test runs one
-backwards.
+The same job proves that exports move. An installation of the candidate
+exports itself, and fresh installations of the candidate import it with
+nothing left out: users, roles, apps, services, devices and State. When the
+previous release is a stable release, an installation it exports and a
+service bundle it exports, its role with it, import into the candidate too,
+each installation running its own release's `trellis` CLI, downloaded beside
+its server. A release candidate imports only its own exports, so while the
+previous release is a release candidate these two moves don't run, and each
+prints a line that says so in the job's output. An export never moves to an
+earlier release, so no test runs one backwards.
 
 To run the tests locally, run `bash scripts/check.sh upgrade`. It builds
 `trellis-server`, `trellis` and the test binaries, then runs the tests as the

@@ -1,8 +1,11 @@
 //! A whole installation moves to another one with `trellis-server export`
-//! and `trellis-server import`, from the previous release to the build under
-//! test: the previous release exports an installation it runs, and a fresh
+//! and `trellis-server import`: an installation exports itself, and a fresh
 //! installation of the build under test imports it with nothing left out
-//! and needs no setup. Its users sign in with their IDs, their roles hold,
+//! and needs no setup. The exporting installation runs the build under test
+//! itself and, when the previous release is a stable release, that release;
+//! a release candidate imports only its own exports, so before the first
+//! stable release the move from the previous release says that it does not
+//! run. Its users sign in with their IDs, their roles hold,
 //! its app signs them in and finds their State, its theme is served, and its
 //! devices and service reconnect with the keys they have, a device finding
 //! its State and the service its settings and waiting job.
@@ -13,10 +16,13 @@
 //! and an app that only share a username or client ID are someone else's,
 //! left as they are and given nothing.
 //!
-//! Needs `TRELLIS_TEST_SERVER_BIN`, the build under test; the earlier release
-//! is downloaded and checked against its published checksum.
+//! Needs `TRELLIS_TEST_SERVER_BIN`, the build under test; the previous
+//! release is downloaded and checked against its published checksum.
 use std::path::PathBuf;
 use std::time::Duration;
+
+#[path = "support/previous_release.rs"]
+mod previous_release;
 
 use runtime_trellis::apps::runtime_trellis_account_caller::Request as AccountCaller;
 use runtime_trellis::apps::runtime_trellis_moving_caller::Request as MovingCaller;
@@ -214,11 +220,26 @@ async fn saved(
     state.get().await.unwrap().map(|entry| entry.value.value)
 }
 
+/// An installation of the build under test moves to fresh installations of
+/// the same build.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_installation_moves_between_releases_without_setup() {
-    let current = current();
+async fn an_installation_moves_to_the_same_release_without_setup() {
+    let old = TrellisTestRuntime::builder()
+        .native(NativeSource::Path { server: current() })
+        .admin_username(ADMIN.0)
+        .admin_password(ADMIN.1)
+        .start()
+        .await
+        .unwrap();
+    moves(old).await;
+}
+
+/// An installation of the previous stable release moves to the build under
+/// test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_installation_moves_from_the_previous_release_without_setup() {
     let release = {
-        let output = std::process::Command::new(&current)
+        let output = std::process::Command::new(current())
             .arg("--version")
             .output()
             .unwrap();
@@ -237,6 +258,20 @@ async fn an_installation_moves_between_releases_without_setup() {
         .start()
         .await
         .unwrap();
+    if !previous_release::moves_from(
+        old.server_version(),
+        "an_installation_moves_from_the_previous_release_without_setup",
+    ) {
+        old.shutdown().await.unwrap();
+        return;
+    }
+    moves(old).await;
+}
+
+/// `old`, an installation, exports itself, and a fresh installation of the
+/// build under test and one in use import it.
+async fn moves(mut old: TrellisTestRuntime) {
+    let current = current();
 
     // The old installation: people with passwords and State, an app, a
     // theme, a stricter password rule, a device with its own key, one that
@@ -428,7 +463,7 @@ async fn an_installation_moves_between_releases_without_setup() {
         Some("21.5 degrees".into())
     );
 
-    // The previous release exports the installation it runs.
+    // The old installation exports itself.
     let file = old.workdir().join("installation.trellis-installation");
     let exported = old
         .export_installation(None, &file, PASSPHRASE)
@@ -509,9 +544,8 @@ async fn an_installation_moves_between_releases_without_setup() {
     .await;
     assert_eq!(principal(&admin).await, new_admin);
     assert!(roles_of(&admin, &new_admin).await.contains(&pingers));
-    // Every deployment keeps the exact ID the earlier release made, bare
-    // ULIDs as rc.56 made them included, so its instances, subjects and
-    // stored references still name it.
+    // Every deployment keeps the exact ID the exporting installation made,
+    // so its instances, subjects and stored references still name it.
     for deployment in [
         device_deployment.deployment_id.to_string(),
         sensor_deployment.deployment_id.to_string(),

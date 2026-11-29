@@ -884,8 +884,10 @@ jobs:
   # The candidate starts on an installation the previous
   # published release made: it must upgrade it once both are stable releases,
   # and may refuse it, changing nothing, only between release candidates.
-  # Installation exports and service bundles move between it and earlier
-  # releases in both directions. The test binaries come from build-fixtures
+  # An installation export moves into a fresh installation of the candidate;
+  # installation exports and service bundles of the previous release move into
+  # it once that release is stable, and until then those moves say they do not
+  # run. The test binaries come from build-fixtures
   # and the server and CLI from build; nothing is rebuilt.
   upgrade:
     name: Upgrade from the previous release

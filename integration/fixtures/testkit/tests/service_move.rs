@@ -1,13 +1,14 @@
-//! A service moves between releases with `trellis svc <ID> export` and
-//! `trellis svc import`, each run by the CLI of the release its installation
-//! runs. A bundle Trellis 0.100.0-rc.55 exported, in the format from before
-//! bundles carried roles and grants, imports into the build under test,
-//! whose report says what the bundle did not carry. A bundle the previous
-//! release exports imports into the build under test, its role with it.
+//! A service moves from the previous release to the build under test with
+//! `trellis svc <ID> export` and `trellis svc import`, each run by the CLI of
+//! the release its installation runs: a bundle the previous release exports
+//! imports into the build under test, its role with it. It runs when the
+//! previous release is a stable release; a release candidate imports only
+//! its own bundles, so before then it says that it does not run. The CLI's
+//! own tests move a service between two installations of one build.
 //!
 //! Needs `TRELLIS_TEST_SERVER_BIN` and `TRELLIS_TEST_CLI_BIN`, the build under
-//! test; the earlier releases are downloaded and checked against their
-//! published checksums.
+//! test; the previous release is downloaded and checked against its
+//! published checksum.
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -21,17 +22,36 @@ use trellis_rs::auth::discover_native_oauth;
 use trellis_rs::service::ServiceConnectOptions;
 use trellis_testkit::{NativeSource, TestServiceIdentity, TrellisTestRuntime};
 
-/// The last release whose bundles have container format 1.
-const FORMAT_ONE: &str = "0.100.0-rc.55";
+#[path = "support/previous_release.rs"]
+mod previous_release;
+
 const PASSPHRASE: &str = "the passphrase of a moving service\n";
+
+/// The server of the build under test.
+fn server() -> PathBuf {
+    std::env::var_os("TRELLIS_TEST_SERVER_BIN")
+        .expect("TRELLIS_TEST_SERVER_BIN names the build under test")
+        .into()
+}
 
 /// The build under test.
 fn current() -> NativeSource {
-    NativeSource::Path {
-        server: std::env::var_os("TRELLIS_TEST_SERVER_BIN")
-            .expect("TRELLIS_TEST_SERVER_BIN names the build under test")
-            .into(),
-    }
+    NativeSource::Path { server: server() }
+}
+
+/// The release of the build under test, without build metadata.
+fn release() -> String {
+    let output = std::process::Command::new(server())
+        .arg("--version")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    text.trim()
+        .trim_start_matches("trellis-server ")
+        .split('+')
+        .next()
+        .unwrap()
+        .to_owned()
 }
 
 /// The `trellis` CLI of one runtime's release, signed in to it as its
@@ -194,80 +214,28 @@ async fn moved_label(runtime: &TrellisTestRuntime, seed: &str) -> String {
         .clone()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bundle_from_before_roles_moved_imports_into_this_build() {
-    let mut old = TrellisTestRuntime::builder()
-        .native(NativeSource::PreviousRelease(FORMAT_ONE.into()))
-        .start()
-        .await
-        .unwrap();
-    assert_eq!(old.server_version(), FORMAT_ONE);
-    let old_cli = Cli::login(&mut old).await;
-    let service = moving_service(&mut old, &old_cli).await;
-    // Someone given the service's API directly, not through a role.
-    let person = old.create_user("Pat").await.unwrap();
-    old.grant_user_capabilities(&person, &[Ping::CALLER_CAPABILITIES[0]])
-        .await
-        .unwrap();
-    let (file, passphrase) = export(&old, &old_cli, &service).await;
-
-    let mut new = TrellisTestRuntime::builder()
-        .native(current())
-        .start()
-        .await
-        .unwrap();
-    let new_cli = Cli::login(&mut new).await;
-    let imported = new_cli
-        .json(&[
-            "svc",
-            "import",
-            path(&file),
-            "--passphrase-file",
-            path(&passphrase),
-        ])
-        .await;
-    let report = &imported["import"]["report"];
-    assert_eq!(report["deploymentId"], service.deployment_id(), "{report}");
-    // The role and the direct grant stayed behind, and the report says so
-    // and names them to recreate, the grant with how many held it.
-    assert_eq!(report["roles"], json!([]), "{report}");
-    assert_eq!(report["grants"], json!([]), "{report}");
-    assert_eq!(report["access"]["recreated"], json!([]), "{report}");
-    let hint = format!(
-        "before bundles carried them; recreate the roles Pingers, and the capabilities \
-        granted directly {} (1 held it) by hand",
-        Ping::CALLER_CAPABILITIES[0]
-    );
-    assert!(
-        report["leftBehind"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item.as_str().unwrap().ends_with(&hint)),
-        "{report}"
-    );
-    assert_eq!(moved_label(&new, service.seed()).await, "moved label");
-
-    new.shutdown().await.unwrap();
-    old.shutdown().await.unwrap();
-}
-
-/// A service the previous release made moves to this build with the CLI of
-/// each release, its role with it.
+/// A service the previous stable release made moves to this build with the
+/// CLI of each release, its role with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bundle_the_previous_release_exports_imports_into_this_build() {
+    let mut origin = TrellisTestRuntime::builder()
+        .native(NativeSource::PreviousRelease(release()))
+        .start()
+        .await
+        .unwrap();
+    if !previous_release::moves_from(
+        origin.server_version(),
+        "a_bundle_the_previous_release_exports_imports_into_this_build",
+    ) {
+        origin.shutdown().await.unwrap();
+        return;
+    }
     let mut new = TrellisTestRuntime::builder()
         .native(current())
         .start()
         .await
         .unwrap();
-    let release = new.server_version().to_owned();
     let new_cli = Cli::login(&mut new).await;
-    let mut origin = TrellisTestRuntime::builder()
-        .native(NativeSource::PreviousRelease(release))
-        .start()
-        .await
-        .unwrap();
     let origin_cli = Cli::login(&mut origin).await;
     let service = moving_service(&mut origin, &origin_cli).await;
     let (file, passphrase) = export(&origin, &origin_cli, &service).await;

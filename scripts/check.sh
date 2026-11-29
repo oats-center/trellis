@@ -212,9 +212,12 @@ job_testkit_tests() {
 }
 
 # Starts the candidate server on an installation the previous published release
-# made, and moves installations and services between the candidate and earlier
-# releases in both directions with `trellis-server export` and `import` and
-# `trellis svc export` and `import`. CI passes the producer-built server, CLI,
+# made, and moves an installation to fresh installations of the candidate with
+# `trellis-server export` and `import`. When the previous release is a stable
+# release, an installation also moves from it to the candidate, and a service
+# with `trellis svc export` and `import`; a release candidate imports only its
+# own exports, so until then those moves print that they do not run. CI passes
+# the producer-built server, CLI,
 # NATS and test binaries; elsewhere the server and CLI are built here and the
 # tests as the build-fixtures job builds them. The tests list releases through
 # the GitHub API; GITHUB_TOKEN lifts its rate limit.
