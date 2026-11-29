@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.100.0-rc.58] - 2026-11-29
+
 ### Changed
 
 - Every Trellis ID now carries a type prefix, and no bare ID is accepted
@@ -32,6 +34,14 @@ and this project adheres to
   instead of skipping it. Service bundles from rc.55 and earlier (container
   format 1) are refused.
 - The import result's `replaces` list is always present.
+
+### Fixed
+
+- A service still waiting for approval lists its updates by its claim ID, so
+  `trellis svc introduced updates` and the Console's review page work again.
+- TypeScript file transfers accept `TR` transfer IDs.
+- A prepared Rust Live session keeps its full activation reservation instead
+  of expiring at the caller's request timeout.
 
 ## [0.100.0-rc.57] - 2026-11-28
 
