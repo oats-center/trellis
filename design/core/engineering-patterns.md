@@ -57,19 +57,40 @@ matched an ID, and a timed-out ID lookup was retried as a name (022c8dfb3,
 found, and failed. A `match` that folds `Err` into `None`, or a
 `.or_else(|| by_name(..))` after an ID lookup, is the bug.
 
-An ID Trellis makes is a ULID after a one- or two-letter prefix naming its
-kind (`U` user, `S` service deployment, `SI` service instance, `J` job, and
-the rest `trellis_protocol::model::IdKind` lists). An ID that comes in from
+An ID Trellis or its SDKs make is a ULID after a one- or two-letter prefix
+naming its kind (`U` user, `S` service deployment, `SI` service instance, `J`
+job, `RQ` request, `ER` error reference, `EV` event, `IK` idempotency key,
+`OG` OAuth grant, `AF` password-reset or identity-link flow, and the rest
+`trellis_protocol::model::IdKind` and the TypeScript `ID_PREFIXES` list). Each is made with its kind, `IdKind::X.generate()` or `newId(kind)`,
+never as a bare ULID. A delegation is an OAuth grant and carries its `OG` ID;
+one record never has two prefixes. An ID that comes in from
 outside (an RPC input, a URL, a CLI argument, a bundle or an export) is
 parsed once with the shared parser for its kinds, `parse_id` in Rust and
 `parseId` in TypeScript, which accepts only the kinds' prefixes followed by a
 canonical ULID, and guarantees only `[0-9A-Z]` so the ID is one NATS subject
 token. A bare ULID is refused there like any malformed ID, and an Auth RPC
 that names a record by a bare or another kind's ID is refused as invalid
-input rather than answered "not found". IDs of no kind stay bare ULIDs:
-idempotency keys, request and event IDs, audit rows, error references,
-resource allocations and the installation's own ID. Past that boundary an
-ID is not checked again; storage keeps no length checks on IDs.
+input rather than answered "not found". Idempotency keys come from callers,
+so Auth and every provider parse them as `IK` and refuse any other key. The
+shared verifier checks the kind of every ID in a signed message or session
+authority: `RQ` request IDs (session proofs included), `EV` event IDs, and the
+authority's `IN`, `U`/`P`, `SE`, `OG`, deployment and instance IDs (see
+[per-message proof digests](../auth/auth-protocol.md#per-message-proof-digests)). Past
+that boundary an ID is not checked again; storage keeps no length checks on
+IDs.
+
+A capability token is not a ULID, which has only 80 random bits after a
+readable timestamp and is guessable when made monotonically. A webhook URL ID
+(`WH`), a transfer ID (`TR`) and the Live session, open and challenge IDs (`LS`,
+`LO`, `LC`) are a prefix then 128 random bits from the operating system, written
+as 26 uppercase Crockford base32 characters so they keep to `[0-9A-Z]`. Their
+parser, `parse_token` with a `TokenKind`, checks the prefix, the length and the
+alphabet, with a first character of at most `7` so the text holds exactly 128
+bits; it never decodes them as ULIDs.
+
+The IDL `ulid` type requires a prefix. An ID a service makes for its own
+records is the separate `bare_ulid` type, a ULID with no prefix, which Trellis
+never makes.
 
 ### Tests assert on error codes and types, never on prose
 

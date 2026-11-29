@@ -10,12 +10,19 @@ and this project adheres to
 
 ### Changed
 
-- An ID of a kind is taken only with its prefix. A bare ULID where a user,
-  deployment, role or other kinded ID belongs is refused as `ValidationError`,
-  like a malformed ID, by `parse_id` and `parseId`, by Auth RPCs that name a
-  record (a lookup no longer answers `not_found` for one), and by imports.
-  rc.57 said bare IDs were still accepted; they no longer are. IDs of no kind,
-  such as idempotency keys, stay bare.
+- Every Trellis ID now carries a type prefix, and no bare ID is accepted
+  anywhere: Auth RPCs, signed requests, events, session proofs, session
+  authority and imports refuse a bare ULID or another kind's ID like a
+  malformed one. Besides rc.57's `U`, `S`/`SI`, `D`/`DI`, `R`, `SE`, `J` and
+  `O`, the prefixes include `RQ` request, `EV` event, `IK` idempotency key, `ER`
+  error reference, `AU` audit entry, `IN` installation, `P` instance principal,
+  `C` service claim, `OG` OAuth grant (one ID for a grant and its delegation),
+  `AF` password-reset or identity-link flow and `AT` attachment; the full list
+  is `IdKind` in Rust and `ID_PREFIXES` in TypeScript. Webhook URL (`WH`),
+  transfer (`TR`) and Live session, open and challenge (`LS`, `LO`, `LC`) IDs
+  are a prefix and 128 random bits, not ULIDs. The IDL `ulid` type requires a
+  prefix; the new `bare_ulid` type is for IDs a service makes for its own
+  records. rc.57 and earlier IDs are not accepted.
 - Exports from release candidates import only into the same release. An
   installation export or service bundle from an earlier release candidate is
   refused, naming the release that made it. From 0.100.0 on, an export imports

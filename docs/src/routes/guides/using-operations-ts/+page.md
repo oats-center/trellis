@@ -32,7 +32,8 @@ retry to another deployment, whose independent record store can accept the same
 invocation ID again. Trellis does not promise cross-deployment deduplication.
 
 If ownership must survive a lost acceptance reply, persist the deployment,
-invocation ULID, and frozen input **before the first request**, then use:
+invocation ID (an operation ID, `newId("operation")`), and frozen input
+**before the first request**, then use:
 
 ```ts
 const operation = await client

@@ -425,7 +425,7 @@ action usable again.
 contract. `Auth.Users.IdentityLink.Providers` lists the active providers, by ID
 and name, that link creation accepts; it is in `identities.manage` and
 `accounts.manage`, so any app that may link sign-ins, its user's own or an
-account's, can offer the choice without provider administration. Identities have persisted ULIDs. Unlinking enforces owner isolation,
+account's, can offer the choice without provider administration. Linked sign-ins have persisted `L` IDs. Unlinking enforces owner isolation,
 last-sign-in-method and protected-administrator checks. Link creation returns a
 five-minute isolated portal URL. The portal requires the exact initiating user to
 be signed in, then starts fresh upstream authentication with server-owned state,
@@ -442,9 +442,9 @@ entitlements. Changing who holds an administrative capability, directly or
 through a role or identity-provider mapping, requires `trellis.auth.v1:platform.manage`.
 Mutation authorization and idempotency replay are checked in the same SQL
 transaction using the current principal, login/credential, exact authority
-revision, and expiry. Every Auth mutation's `idempotencyKey` is a ULID
-(`AuthIdempotencyKey = ulid`), so request validation refuses any other key and
-names the field.
+revision, and expiry. Every Auth mutation's `idempotencyKey` is an idempotency key ID, `IK` and a
+ULID (`AuthIdempotencyKey = ulid`). Callers make it; Auth parses it as that kind
+and refuses any other key, a bare ULID included, naming the field.
 
 ## Events And Post-Commit Work
 

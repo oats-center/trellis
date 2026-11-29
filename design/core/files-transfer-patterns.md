@@ -226,7 +226,9 @@ version negotiation. IDL `upload` and `download` declarations remain unchanged.
 High-level generated helpers consume runtime-issued grants; applications do not
 construct subjects or resolve physical storage.
 
-A grant binds its transfer id, direction, expiry, provider and consumer logical
+A transfer id is `TR` and 128 random bits from the operating system, written as
+26 uppercase Crockford base32 characters; it is a capability, not a ULID, and
+both ends check its prefix and length. A grant binds its transfer id, direction, expiry, provider and consumer logical
 connection/session identities, exact data/control/signal subjects, and
 frame/byte limits. Receive grants additionally bind logical `FileInfo`. The
 subject families use the same canonical identity-token encoding as Live:

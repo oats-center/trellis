@@ -138,7 +138,8 @@ https://<trellis origin>/webhooks/<service name>/<random id>
 
 The service name is the name the administrator gave the service when adding it,
 such as `billing`, so logs show which service a request was for. The random ID
-is 128 random bits, written as 22 characters of base64url. It makes the URL
+is `WH` and 128 random bits written as 26 uppercase Crockford base32
+characters, such as `WH3V9K...`, so it is never a ULID. It makes the URL
 impossible to guess, which keeps scanners away from endpoints. That is not
 authentication, but it matters for endpoints that use `verify none`.
 
@@ -759,7 +760,9 @@ intake stream, request records, and dedupe IDs all survive Trellis upgrades.
 ## Watching and recovering
 
 Trellis keeps a record of every request to a known endpoint. The API and the
-CLI call these records attempts. Each one has an outcome: `accepted`,
+CLI call these records attempts, and each has an attempt ID (`WA` and a ULID);
+the event a request publishes has a delivery ID (`WD` and a ULID). Each record
+has an outcome: `accepted`,
 `ignored`, `duplicate`, `pending`, `rejected`, `limited`, `unavailable`,
 `invalid_decision`, or `expired`. A record also holds the receive time, client
 address, body size and hash, reason, matched key, decide verdict, response

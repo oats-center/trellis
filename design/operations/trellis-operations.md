@@ -21,9 +21,9 @@ committed stores of a current, accepted provider binding; caller capabilities do
 not grant raw access to the workflow repository or staging store.
 
 Acceptance persists one deployment-scoped record before reply. The caller
-creates a stable invocation ID: an operation ID (`O` and a ULID), or a bare
-ULID as earlier releases made them. The clients and every provider, Rust or
-TypeScript, accept exactly these and refuse any other ID. A digest binds Operation identity, canonical
+creates a stable invocation ID: an operation ID, `O` and a ULID. The clients
+and every provider, Rust or TypeScript, accept exactly this and refuse any
+other ID, a bare ULID included. A digest binds Operation identity, canonical
 typed input, and initiating principal/participant. Repeating the same ID/digest
 within that deployment returns the existing operation; different content conflicts.
 Deduplication does not span deployments. An uncertain start must not be
@@ -49,7 +49,7 @@ unfinished state, staging locator, grant, and transfer metadata. Only creation o
 a fenced replacement may allocate another staging identity; accepting a signal
 or cancellation must not reconstruct it.
 
-Each process has an executor ULID. A 30-second lease renewed every 10 seconds
+Each process has an executor ID (`OW` and a ULID). A 30-second lease renewed every 10 seconds
 fences all owner mutations. After expiry a replica may resume nonterminal work
 with persisted progress and unacknowledged signals. Side effects can repeat and
 are not transactionally rolled back; handlers use operation ID/resume context to

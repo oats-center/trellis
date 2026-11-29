@@ -53,7 +53,7 @@ a detached resource at its expected catalog revision. It persists a manual
 the selected KV bucket. A durable CAS execution claim with a bounded recovery lease
 admits one executor; only the same manual request can reclaim an interrupted execution.
 Completion is fenced by that claim, incarnation, and removal revision. Each new
-allocation gets a fresh ULID and a distinct physical bucket, so a delayed broker
+allocation gets a fresh allocation ID (`AL` and a ULID) and a distinct physical bucket, so a delayed broker
 deletion cannot address replacement data. Broker failure is resumed by retrying that same manual
 request; startup and deployment reconciliation never resume deletion. A compatible
 approved re-add uses the retained physical allocation and updates

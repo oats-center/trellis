@@ -248,7 +248,8 @@ caches are rebuildable; there is no durable rollback floor or context cache.
 
 ### Listeners and installation identity (`config/`, `listener.rs`, `oauth/http.rs`)
 
-Fresh initialization generates `auth.instance_id` as a canonical ULID. Retain it
+Fresh initialization generates `auth.instance_id` as an installation ID, `IN`
+and a canonical ULID, and startup refuses any other form. Retain it
 with the installation configuration and database across restarts and all key
 rotations; startup requires it rather than inventing a new identity.
 
@@ -1354,7 +1355,7 @@ affected login families in the same transaction. Authentication failures do not
 identify which credential check failed.
 
 Account reset and identity linking use one-use account actions in the existing
-isolated OAuth portal. A password setup or reset link an administrator makes
+isolated OAuth portal. Each action's flow has an `AF` ID. A password setup or reset link an administrator makes
 lasts 24 hours, long enough to reach the person by email or chat; identity
 linking lasts five minutes. Action creation replay preserves the original
 response under OAuth sealing custody, never a renewed deadline. Reset
@@ -1535,7 +1536,7 @@ roles below). Jobs, Health and Events each connect that provider as their live
 provider. The platform connects only its service runtime, which serves the
 platform's APIs; a second platform connection would have no owner, and its
 session would linger in Auth without ever renewing.
-Replay retains the actual ULID deployment and instance; disabled, expired,
+Replay retains the actual deployment and instance IDs; disabled, expired,
 retired, or mismatched identities are rejected rather than re-enabled.
 Declaration-derived resources are materialized before native admission; an
 empty projection is valid only for an installed participant with no

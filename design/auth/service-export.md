@@ -56,8 +56,8 @@ are pointed at its URL.
   and a public origin, the HTTPS URL that services, apps, and the CLI connect
   to.
 - **Deployment.** One installed service. It records the build it runs, the
-  capabilities it was granted, and the resources it owns. Its ID is a ULID
-  Auth gave it when it was created.
+  capabilities it was granted, and the resources it owns. Its ID (`S` and a ULID)
+  is the one Auth gave it when it was created.
 - **Installed build.** The package evidence for the service: its compiled IDL
   and the source of every API it uses. Auth keeps it as numbered revisions of
   the service's participant.
@@ -254,7 +254,7 @@ Other resources have no stream of their own:
 
 A webhook URL is `https://<origin>/webhooks/<service name>/<url id>`. The
 service name was fixed when the endpoint was first declared, and the URL ID is
-128 random bits. The bundle carries both, for the current URL and for any
+`WH` and 128 random bits. The bundle carries both, for the current URL and for any
 earlier URL not yet retired, along with the endpoint's runtime settings.
 Import keeps them, so only the origin changes. If the new installation takes
 over the old hostname, senders need no change at all. Otherwise the import
@@ -533,8 +533,8 @@ ID>_<allocation ID>`, and a stream configuration with exactly that name,
    NATS control header but `Nats-Msg-Id`, and its header names, header
    values and base64 payload have to decode as they will when the job is
    published again. Instance, principal, enrollment
-   secret, allocation and deployment IDs are ULIDs, a webhook URL ID is 16
-   random bytes, and a webhook endpoint is one the build declares. A bundle
+   secret, allocation and deployment IDs are IDs of their kinds (`SI`, `P`,
+   `E`, `AL`, `S`), a webhook URL ID is `WH` and 128 random bits, and a webhook endpoint is one the build declares. A bundle
    that names a stream of another deployment or of Trellis itself, or any
    other subject, is refused here. So is a Trellis service.
 2. **Check for conflicts.** Import refuses, naming what is in the way, when:

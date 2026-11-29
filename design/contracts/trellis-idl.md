@@ -302,7 +302,7 @@ or arbitrary string formats; a UUID or email is a `string`. `CursorQuery` and `C
 are the only reserved finite generic forms.
 
 Scalars are `string`, `bool`, `int32`, `uint32`, `int64`, `uint64`, `number`,
-`bytes`, `timestamp`, `ulid`, and `json`. `json` is any JSON value (object,
+`bytes`, `timestamp`, `ulid`, `bare_ulid`, and `json`. `json` is any JSON value (object,
 array, string, number, bool, or null) carried unchecked: its schema accepts
 anything, it takes no constraints, and it cannot be an event parameter or job
 key. An optional `json` field distinguishes absent from a present `null`. Constraints are `min_length`, `max_length`,
@@ -318,13 +318,15 @@ use integer `ms`, `s`, `m`, `h`, or `d`; capacities use `B`, `KiB`, `MiB`, or
 
 On JSON wires, 64-bit integers are canonical decimal strings, bytes are padded
 standard base64, timestamps decode RFC3339 (except leap seconds) and emit
-canonical UTC RFC3339, ULIDs are uppercase and may follow a one- or two-letter
-prefix naming the ID's kind (`U01J...` for a user), and models are open to
-unknown fields. A bare ULID is a `ulid` of no kind, such as an idempotency
-key or an ID a service makes for its own records. The type does not check
-the kind, since it carries both; a provider that takes an ID of one kind
-checks it with the shared ID parser, which accepts only that kind's prefix
-followed by a ULID, and refuses a bare ULID as invalid input. Optional absence and nullable `null` are different. Enums retain an
+canonical UTC RFC3339, and models are open to unknown fields. A `ulid` is an
+ID Trellis or its SDKs make: the one- or two-letter prefix naming its kind,
+then an uppercase canonical ULID (`U01J...` for a user, `IK01J...` for an
+idempotency key), matching `^[A-Z]{1,2}[0-7][0-9A-HJKMNP-TV-Z]{25}$`. The type
+requires a prefix but not a particular kind; a provider that takes an ID of one
+kind checks it with the shared ID parser, which accepts only that kind's prefix
+followed by a ULID. A `bare_ulid` is an uppercase canonical ULID with no
+prefix, for an ID a service makes for its own records; Trellis never makes one,
+and neither type takes the other's values. Optional absence and nullable `null` are different. Enums retain an
 unknown-symbol arm.
 
 ## Canonicalization and evidence

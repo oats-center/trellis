@@ -54,10 +54,13 @@ of its own and names `Bytes`, `Int64`, `Timestamp`, `Ulid`, and the other wire
 wrappers through `trellis_rs::protocol`, so they match `trellis-rs` wherever
 Cargo resolved `trellis-protocol` from. Use
 `trellis_rs::protocol::model::<Type>` rather than adding `trellis-protocol`.
-`Ulid` keeps an ID's kind prefix (see IDs in the core guide) and its text as
-given; `IdKind::Job.generate()` makes an ID of a kind, and
+`Ulid` is an ID with its kind's prefix (see IDs in the core guide), kept as
+the text given; `IdKind::Job.generate()` makes an ID of a kind, such as
+`IdKind::IdempotencyKey.generate()` for an Auth mutation, and
 `parse_id(text, &[IdKind::User])` parses one from outside as one of the kinds,
 accepting only their prefixes and refusing a bare ULID or another kind's.
+`BareUlid::generate()` makes the prefix-less IDL `bare_ulid` a service uses for
+its own records.
 The binding comes from the exact source the lock names (a path, a git commit,
 or a registry archive with the locked checksum), never from another
 same-version copy. A locked source missing from the local Cargo cache, or a
@@ -284,7 +287,7 @@ and unmatched messages are not acknowledged as completed work.
 
 Operations expose generated invokers and typed references for start, wait,
 progress/watch, and optional cancellation/transfer. Persist a caller-selected
-ULID before `start_with_invocation_id(id, &input)`; this is the durable
+operation ID (`IdKind::Operation.generate()`) before `start_with_invocation_id(id, &input)`; this is the durable
 operation ID. `OperationRef::reference()` exposes the complete serializable
 owner reference; restore it with the invoker's `control(reference)` without
 starting another execution. To cancel a reserved invocation that may not yet be
@@ -294,7 +297,7 @@ the terminal result. `wait()` returns a `failed` snapshot as success; its
 `error` holds the declared error's `error_type`, `message` and fields.
 
 For explicit pre-acceptance owner selection, persist deployment, invocation
-ULID, and frozen input before sending, then use
+ID, and frozen input before sending, then use
 `start_on_deployment_with_invocation_id(deployment_id, invocation_id, &input)`
 or `start_cancelled_on_deployment_with_invocation_id(deployment_id,
 invocation_id, &input)`.

@@ -83,6 +83,7 @@ const types = [
   "bytes",
   "timestamp",
   "ulid",
+  "bare_ulid",
   "list",
   "map",
   "CursorPage",

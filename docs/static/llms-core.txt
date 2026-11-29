@@ -1463,7 +1463,7 @@ never automatically retry an uncertain canonical start into another deployment;
 no cross-deployment idempotency is promised.
 
 Starts default to canonical routing. An explicit targeted start persists
-deployment, invocation ULID, and frozen input before the first send and never
+deployment, invocation ID, and frozen input before the first send and never
 falls back to another deployment. Choosing a target after losing a canonical
 reply cannot recover its unknown owner. Cancellation-first admission requires
 both Invoke and Cancel authority and the same caller-chosen invocation ID and
@@ -1847,25 +1847,51 @@ Declare these dependencies only when the application uses them:
   `attachmentId` and logical authority by `authorizationSessionId`. An expired
   delivery claim alone does not stop Auth; stale workers cannot acknowledge or
   reschedule the intent, which stays recoverable by its next owner.
-- Auth mutations: each takes an `idempotencyKey`, which is a ULID. Generate a
-  fresh one per intended change and reuse it only to retry that change. A retry
-  with the same key and input returns the stored result, the same key with a
-  different input is a conflict, and a key that is not a ULID is refused with
-  an error naming `idempotencyKey`.
-- IDs: every ID Trellis makes is a ULID after a one- or two-letter prefix
-  naming its kind: `U` user, `S` service deployment, `SI` service instance,
-  `D` device deployment, `DI` device instance, `P` the principal an instance
-  acts as, `R` role, `RA` role assignment, `G` direct grant, `SE` session,
-  `J` job, `O` operation, `E` enrollment or provisioning secret, `C` service
-  claim, `SU` service update, `RV` review, `OP` OIDC provider, `OM` OIDC role
-  mapping, `L` linked sign-in, `X` service export. Store an ID as the text
-  you were given and never add or strip a prefix. An ID is only uppercase
-  letters and digits, so it is one NATS subject token. Trellis takes an ID of
-  a kind only with its prefix: a bare ULID where a user, deployment or other
-  kinded ID belongs is refused as `ValidationError`, as a malformed ID is.
-  IDs of no kind, such as idempotency keys, stay bare ULIDs. The IDL `ulid`
-  type carries both, so parse IDs that come from outside with the SDK's ID
-  parser, which checks the kind.
+- Auth mutations: each takes an `idempotencyKey`, an ID of the `IK` kind.
+  Generate a fresh one per intended change with the SDK (`newId("idempotencyKey")`
+  in TypeScript, `IdKind::IdempotencyKey.generate()` in Rust) and reuse it only
+  to retry that change. A retry with the same key and input returns the stored
+  result, the same key with a different input is a conflict, and any other key,
+  a bare ULID included, is refused with an error naming `idempotencyKey`.
+- IDs: every ID Trellis or its SDKs make is a ULID after a one- or two-letter
+  prefix naming its kind: `U` user, `S` service deployment, `SI` service
+  instance, `D` device deployment, `DI` device instance, `P` the principal an
+  instance acts as, `A` app, `R` role, `RA` role assignment, `G` direct grant,
+  `SE` session, `J` job, `O` operation, `E` enrollment or provisioning secret,
+  `C` service claim, `SU` service update, `RV` review, `OP` OIDC provider, `OM`
+  OIDC role mapping, `L` linked sign-in, `X` service export, `RQ` request, `ER`
+  error reference, `EV` event, `AU` audit entry, `IK` idempotency key, `AL`
+  resource allocation, `IN` installation, `WD` webhook delivery, `WA` webhook
+  attempt, `HB` heartbeat, `OG` OAuth grant (an app's delegation), `PS` Portal
+  session, `OT` OAuth transaction, `WK` enforcement work, `AT` connection
+  attachment, `CN` device connection, `CP` consent presentation, `NT` provider
+  notice, `OW` claim or lease owner, `JS` job submission, `JW` job wait, `PJ`
+  health projection, `PI` a process with no instance ID and `AF` a password
+  reset or identity link waiting to be completed. An OAuth grant and the
+  delegation it records are one record with one `OG` ID. Store an ID as the
+  text you were given and never add or strip a prefix. An ID is only uppercase
+  letters and digits, so it is one NATS subject token. Trellis takes an ID of a
+  kind only with its prefix: a bare ULID, or another kind's ID, is refused as
+  `ValidationError`, as a malformed ID is. The IDL `ulid` type requires a
+  prefix but not a particular kind, so parse IDs that come from outside with
+  the SDK's ID parser, which checks the kind. The error reference a user is
+  shown ("Reference: ER01J...") is the `ER` ID an operator searches logs for.
+- Signed messages and session authority check each ID's kind: a request ID,
+  in an RPC or a session proof, is `RQ`; an event ID is `EV`; an authority's
+  installation is `IN`, its principal `U` or `P`, its sessions `SE` and its
+  OAuth grant `OG`; a bound service or device names its `S`/`D` deployment and
+  `SI`/`DI` instance, or a waiting service its `C` claim. An SDK makes these
+  for you; code that builds them by hand must use the right kind or the
+  message is refused.
+- Random tokens: a webhook URL's last path segment (`WH`) and a transfer ID
+  (`TR`) are capabilities, so they are not ULIDs. Each is its prefix and 128
+  random bits written as 26 uppercase Crockford base32 characters, the alphabet
+  ULIDs use; Live session, open and challenge IDs (`LS`, `LO`, `LC`) have the
+  same form. Treat them as opaque text: they are checked by prefix and length
+  only, and carry no time.
+- A service's own records: an ID a service makes for itself is the IDL
+  `bare_ulid` type, a ULID with no prefix. Trellis never makes one, and a
+  `ulid` field never takes one.
 - Auth mutation errors say why, in a message fit to show a person. An unknown
   target is `AuthError` `not_found` naming its kind and ID ("no user <id>"). A
   target in the wrong state is a validation error saying which state ("session

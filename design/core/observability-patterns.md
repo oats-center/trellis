@@ -261,8 +261,9 @@ failed final metric export, or a shutdown cut off by the 5-second budget.
 
 Every failed request, Operation, job attempt, event delivery and webhook
 request is logged once, in one structured line, by the process that failed.
-The error ID is generated once (a ULID in both SDKs) and put into both the
-caller's error and that line, so the reference a caller shows finds the line.
+The error ID is generated once (`ER` and a ULID in both SDKs) and put into both
+the caller's error and that line, so the reference a caller shows finds the
+line. Console and Portal read a reference only with that prefix.
 
 Both SDKs and `trellis-server` use the same field names, so one query works
 across languages:
@@ -331,8 +332,8 @@ Reference: <error_id>`; the CLI and Rust callers end the error text with
 `Reference: <error_id>`.
 
 HTTP requests to `trellis-server` (OAuth, the Portal, service and device
-enrollment, and the other routes of the Trellis listener) each get a ULID when
-they arrive. A handler that fails the request on the server's side records
+enrollment, and the other routes of the Trellis listener) each get an error
+reference (`ER` and a ULID) when they arrive. A handler that fails the request on the server's side records
 what it could not do and why, and answers with that ID as the reference; once
 the response is ready, one line is logged at `error` with `error_id` and
 `request_id` both set to the ID, `trace_id` from an inbound `traceparent`,
@@ -369,7 +370,8 @@ separate `request-id` NATS header unless they are job lifecycle events.
 
 Rules:
 
-- the client supplies a unique `request-id` for signed RPCs; auth includes it in
+- the client supplies a unique `request-id` (`RQ` and a ULID) for signed RPCs;
+  auth includes it in
   the RPC proof and replay-cache key
 - after auth validation, the server may use the request id as correlation
   context but must still treat logs/traces as observability data, not as a
@@ -379,14 +381,14 @@ Rules:
 
 Propagation:
 
-| Context                        | `request-id` value                           |
-| ------------------------------ | -------------------------------------------- |
-| RPC handler                    | generated on receipt                         |
-| RPC response                   | echoed from handler                          |
-| Domain event                   | not set; use event `header.id` and trace     |
-| Job created from RPC/event/job | inherited when available; otherwise new ULID |
-| Job lifecycle event            | copied from `job.context.requestId`          |
-| Scheduled or cron job/event    | new ULID for jobs; event `header.id` only    |
+| Context                        | `request-id` value                              |
+| ------------------------------ | ----------------------------------------------- |
+| RPC handler                    | generated on receipt                            |
+| RPC response                   | echoed from handler                             |
+| Domain event                   | not set; use event `header.id` and trace        |
+| Job created from RPC/event/job | inherited when available; otherwise new `RQ` ID |
+| Job lifecycle event            | copied from `job.context.requestId`             |
+| Scheduled or cron job/event    | new `RQ` ID for jobs; event `header.id` only    |
 
 Job correlation:
 

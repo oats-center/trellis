@@ -30,7 +30,8 @@ retry to another deployment, whose independent record store can accept the same
 invocation ID again. Trellis does not promise cross-deployment deduplication.
 
 For explicit replay after a lost acceptance, persist the target deployment,
-invocation ULID, and frozen input before the first request. Generated invokers
+invocation ID (an operation ID, `IdKind::Operation.generate()`), and frozen
+input before the first request. Generated invokers
 expose `start_on_deployment_with_invocation_id(deployment_id, invocation_id,
 &input)` and `start_cancelled_on_deployment_with_invocation_id(deployment_id,
 invocation_id, &input)`. The latter requires Invoke and Cancel; a later normal

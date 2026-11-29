@@ -51,20 +51,23 @@ the IDL `json` type to `JsonValue` (exported from
 `@oatscenter/trellis/generated`); encoding a `json` value rejects anything JSON cannot
 represent, such as functions or non-finite numbers.
 
-`timestamp` and `ulid` are branded strings, `Timestamp` and `Ulid`, exported
-from `@oatscenter/trellis`. Build them with `timestamp(date?)` (defaults to now)
-and `newUlid()`, or parse untrusted strings with `parseTimestamp(value)` and
-`parseUlid(value)`, which return `Result<_, ValidationError>`. A `Ulid` may
-carry its kind's prefix (see IDs in the core guide): `newId(kind)` makes an ID
-of a kind, such as `newId("job")`, and `parseId(value, ...kinds)` parses an ID
-from outside as one of those kinds, accepting only their prefixes and
-refusing a bare ULID or another kind's; `ID_PREFIXES` lists the prefixes. Timestamps are
-normalized to canonical UTC RFC 3339, for example `2026-10-26T02:00:00.5Z`:
+`timestamp`, `ulid` and `bare_ulid` are branded strings, `Timestamp`, `Ulid`
+and `BareUlid`, exported from `@oatscenter/trellis`. Build a timestamp with
+`timestamp(date?)` (defaults to now) and parse one with
+`parseTimestamp(value)`. A `Ulid` is an ID with its kind's prefix (see IDs in
+the core guide): `newId(kind)` makes one, such as `newId("job")` or
+`newId("idempotencyKey")`; `parseId(value, ...kinds)` parses an ID from outside
+as one of those kinds, refusing a bare ULID or another kind's; `parseUlid(value)`
+takes an ID of any kind; `ID_PREFIXES` lists the prefixes. `newBareUlid()` and
+`parseBareUlid(value)` are for the IDs a service makes for its own records.
+The parsers return `Result<_, ValidationError>`. Timestamps are normalized to
+canonical UTC RFC 3339, for example `2026-10-26T02:00:00.5Z`:
 
 ```ts
-import { newUlid, timestamp } from "@oatscenter/trellis";
+import { newBareUlid, timestamp } from "@oatscenter/trellis";
 
-await service.publishInvoiceIssued({ id: newUlid(), issuedAt: timestamp() });
+// The contract declares `id: bare_ulid`: the invoice is the service's own.
+await service.publishInvoiceIssued({ id: newBareUlid(), issuedAt: timestamp() });
 ```
 
 ## Connect
@@ -319,9 +322,9 @@ return successfully only after cleanup completes. A stale executor cannot
 finalize cancellation.
 
 Starts default to canonical routing. For explicit pre-acceptance ownership,
-persist deployment, invocation ULID, and frozen input before sending, then use
+persist deployment, invocation ID (`newId("operation")`), and frozen input before sending, then use
 `.start(undefined, { invocationId, targetDeploymentId })`. Cancellation-first
-admission adds `cancellationRequested: true` with a caller-chosen ULID and the
+admission adds `cancellationRequested: true` with a caller-chosen operation ID and the
 same frozen input on every retry. Native cancellation-first admission also
 supports upload operations without opening upload staging, so handler `transfer`
 is optional: handle already-aborted cleanup before accessing it, and require a

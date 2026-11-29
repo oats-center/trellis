@@ -249,6 +249,19 @@ digests are the raw 32 bytes of their canonical unpadded base64url form.
 | Transfer provider proof | `trellis.transfer-server-proof.v1`, context digest, subject, Transfer frame digest                                                                                                                                                                                       |
 | Live provider proof     | `trellis.live-server-proof.v1`, context digest, subject, `H(body)`                                                                                                                                                                                                       |
 
+The verifier checks every ID it signs or verifies by kind, and a bare ULID or
+another kind's ID is refused as `invalid_format`. A request ID is `RQ` (in
+session proofs too), an event ID is `EV`, and a response names its request's
+`RQ` ID. In signed session authority, `trellisInstanceId` is the `IN`
+installation, `principalId` is a `U` user or a `P` instance principal, and
+`authorizationSessionId` and a user's `loginSessionId` are `SE` sessions. A
+user's `oauthGrantId` is `OG`. A bound service or device names its `S` or `D`
+deployment and its `SI` or `DI` instance; a service waiting for approval names
+its `C` claim in both. Provider bindings name `S` or `D` deployments, and an
+admission names its `AT` attachment. Transfer IDs are `TR` tokens and Live
+session, open and challenge IDs are `LS`, `LO` and `LC` tokens, checked by
+prefix, length and alphabet.
+
 A frame descriptor holds `transferId`, `direction`, `sequence` as a decimal
 string, `kind`, and `terminal` for EOF only. A caller's Transfer request proof
 signs the request digest whose payload is the 32-byte frame digest.

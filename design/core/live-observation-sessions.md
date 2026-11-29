@@ -84,6 +84,11 @@ it is permitted to receive. Owner controls are handled only by the replica that
 accepted the session; opening routes keep their queue groups, but owner-control
 subscriptions do not.
 
+A session ID is `LS`, an open ID `LO` and a challenge ID `LC`, each followed by
+128 random bits written as 26 uppercase Crockford base32 characters. They are
+random tokens, not ULIDs, and the shared protocol code checks their prefix and
+length wherever one arrives.
+
 Action names may contain dots. A component that happens to decode as base64url
 does not establish a deployment binding: the exact compiled, authenticated
 catalog route determines whether an opening is canonical or deployment-bound.

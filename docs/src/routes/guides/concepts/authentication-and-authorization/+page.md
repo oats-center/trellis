@@ -107,7 +107,7 @@ has is refused, even when it is someone's username. An account created with `--p
 
 `--id` gives the new account a Trellis user ID you choose instead of a new
 one. Use it when people move from another Trellis installation, so that
-services which stored their user IDs need no change. The ID must be a ULID,
+services which stored their user IDs need no change. The ID must be a user ID, `U` and a ULID,
 and Auth refuses one that any user, service or device in the installation has
 or had, with `already_in_use`.
 
