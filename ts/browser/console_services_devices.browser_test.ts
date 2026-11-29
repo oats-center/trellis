@@ -778,7 +778,7 @@ test("B04 a missing service ID says no such deployment, not a fallback", async (
       const page = await context.newPage();
       await openConsoleAsRuntimeAdmin(page, runtime);
 
-      const missing = ulid();
+      const missing = `S${ulid()}`;
       await page.goto(
         `${runtime.consoleUrl}/console/admin/services/${missing}`,
         {
@@ -953,7 +953,7 @@ test("B07 provisioning deep link selects exactly the requested deployment", asyn
       // A read-only field proves the deep link cannot drift to another target.
       assert.deepEqual((await field.getAttribute("readonly")) !== null, true);
 
-      const missingId = ulid();
+      const missingId = `D${ulid()}`;
       await page.goto(
         `${runtime.consoleUrl}/console/admin/devices/instances/provision?deploymentId=${missingId}`,
         { waitUntil: "domcontentloaded" },
@@ -1149,7 +1149,8 @@ test("B08 provisioning receipt shows the returned identity", async () => {
 test("B09 missing device action targets never default to another row", async () => {
   await withTrellisRuntime(async (runtime) => {
     const seeded = await seedDeviceDeployment(runtime, "b09-device");
-    const missingId = ulid();
+    const missingId = `D${ulid()}`;
+    const missingInstance = `DI${ulid()}`;
     const context = await launchProfile(runtime);
     try {
       const page = await context.newPage();
@@ -1166,7 +1167,7 @@ test("B09 missing device action targets never default to another row", async () 
       });
 
       await page.goto(
-        `${runtime.consoleUrl}/console/admin/devices/instances/disable?instance=${missingId}`,
+        `${runtime.consoleUrl}/console/admin/devices/instances/disable?instance=${missingInstance}`,
         { waitUntil: "domcontentloaded" },
       );
       await waitForConsoleShell(page);

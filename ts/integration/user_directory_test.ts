@@ -89,7 +89,7 @@ test(
           .length,
         0,
       );
-      for (const userId of [disabledId, codecs.ulid.decode(ulid())]) {
+      for (const userId of [disabledId, codecs.ulid.decode(`U${ulid()}`)]) {
         await assert.rejects(
           () => a.usersGet({ userId }).orThrow(),
           (error) => {

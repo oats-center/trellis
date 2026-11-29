@@ -140,7 +140,7 @@ async fn another_services_update_is_answered_exactly_like_a_missing_one() {
     // The other service is told the same about the owner's update as about
     // one that was never submitted, byte for byte but for the ID asked about.
     let hidden = status_reply(&other, &update).await.unwrap_err();
-    let unknown = ulid::Ulid::generate().to_string();
+    let unknown = trellis_protocol::model::IdKind::ServiceUpdate.generate();
     let missing = status_reply(&other, &unknown).await.unwrap_err();
     assert!(missing.contains("not_found"), "{missing}");
     assert_eq!(

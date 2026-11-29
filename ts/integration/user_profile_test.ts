@@ -248,7 +248,7 @@ test(
       assert(
         (
           await alice.usersProfileUpdate({
-            pictureProviderId: codecs.ulid.decode(ulid()),
+            pictureProviderId: codecs.ulid.decode(`OP${ulid()}`),
             expectedRevision: saved.account.profileRevision,
             idempotencyKey: codecs.ulid.decode(ulid()),
           })

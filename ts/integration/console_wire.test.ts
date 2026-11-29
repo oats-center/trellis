@@ -143,7 +143,7 @@ test("generated Auth errors survive the real missing-deployment response", async
     await assert.rejects(
       () =>
         runtime.callAdminRpc("authDeploymentsGet", {
-          deploymentId: codecs.ulid.decode(ulid()),
+          deploymentId: codecs.ulid.decode(`S${ulid()}`),
         }),
       (error: unknown) => {
         assert(error instanceof apis.auth.AuthError);

@@ -41,7 +41,7 @@ test("a service holding accounts.manage finds and deletes a user with access the
       }).orThrow();
       try {
         // No account is linked to this sign-in, at a provider nobody configured.
-        const providerId = codecs.ulid.decode(ulid());
+        const providerId = codecs.ulid.decode(`OP${ulid()}`);
         assert.equal(
           (
             await service
@@ -106,7 +106,7 @@ test("a service holding accounts.manage finds and deletes a user with access the
         assert.equal(
           (
             await service
-              .usersFind({ userId: codecs.ulid.decode(ulid()) })
+              .usersFind({ userId: codecs.ulid.decode(`U${ulid()}`) })
               .orThrow()
           ).found,
           undefined,

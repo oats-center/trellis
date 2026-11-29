@@ -577,7 +577,7 @@ test("a refused Auth call is logged once in trellis-server under the reference i
       request: apps.DirectoryCaller.request,
     }).orThrow();
     try {
-      const missing = codecs.ulid.decode(ulid());
+      const missing = codecs.ulid.decode(`U${ulid()}`);
       const failed = await client.usersGet({ userId: missing });
       assert(failed.isErr());
       const reference = references(failed.error);
