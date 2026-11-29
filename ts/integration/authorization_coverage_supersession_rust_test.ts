@@ -2,10 +2,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { deadline } from "@nats-io/nats-core";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import {
   apis,
   apps,
@@ -49,7 +48,7 @@ test("Rust preserves accepted Live during blocked preparation and publishes gran
       await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
         grantId: first.grantId,
         expectedRevision: first.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const argv = rustFixtureArgv("transport_growth_subject");
       const child = spawnTracked(argv[0], argv.slice(1), {
@@ -122,7 +121,7 @@ test("Rust preserves accepted Live during blocked preparation and publishes gran
           principalId: first.principalId,
           capabilityId: firstCapability,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         const candidate = await deadline(hold.held, 90_000);
         assert(!existing.has(candidate.connectionId));

@@ -23,6 +23,7 @@ import {
   startedServices,
 } from "./browser_test_support.ts";
 import { wireNatsGate } from "./console_test_support.ts";
+import { newId } from "../packages/trellis/values.ts";
 
 const participant = participants.ConfiguredService.participant;
 
@@ -118,7 +119,7 @@ test("an administrator sets a waiting service's settings from the link it printe
           target,
           values: { region: "west" },
           expectedRevision: saved.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         const region = settings.getByLabel("Region", { exact: true });
         await runtime.waitFor(
@@ -430,7 +431,7 @@ test("a service added without its IDL starts with the settings entered when it w
           updateId: pending.updateId,
           decision: "approved",
           expectedRevision: pending.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         },
       );
       const service = await connecting;
@@ -477,13 +478,13 @@ test("a plain value saved under a name the IDL then declares secret is never sho
         identityPublicKey: Buffer.from(
           nacl.sign.keyPair.fromSeed(seed).publicKey,
         ).toString("base64url"),
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       // Before Trellis has the IDL, the key is saved as a plain value.
       await runtime.callAdminRpc("authConfigSet", {
         target: { claimId: claim.claimId },
         values: { endpoint: "https://one.example", apiKey: plain },
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
 
       // The service connects with an IDL that declares apiKey secret.
@@ -511,7 +512,7 @@ test("a plain value saved under a name the IDL then declares secret is never sho
           updateId: pending.updateId,
           decision: "approved",
           expectedRevision: pending.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         },
       );
       const target = { deploymentId: update.deploymentId };
@@ -929,7 +930,7 @@ test("a settings draft over values saved meanwhile shows both and saves only wha
         target,
         values: { endpoint: "https://start.example" },
         secrets: { apiKey: "start-key" },
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const endpoint = async () =>
         (await runtime.callAdminRpc("authConfigGet", { target })).fields.find(
@@ -966,7 +967,7 @@ test("a settings draft over values saved meanwhile shows both and saves only wha
           values: { endpoint: "https://theirs.example" },
           secrets: { apiKey: "their-key" },
           expectedRevision: first.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         // Unless a reread got there first, the save is refused and rereads.
         if (await save.isEnabled()) await save.click();

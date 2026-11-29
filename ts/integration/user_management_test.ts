@@ -2,11 +2,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connectNativeClient } from "@oatscenter/trellis/native";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { adminParticipant } from "../packages/trellis-testkit/src/admin/methods.ts";
 import { loginNativeTestClient } from "../packages/trellis-testkit/src/admin/native_auth.ts";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 test("user updates preserve identity while disabling retires authorization and re-enable permits new login", async () => {
   await withTrellisRuntime(async (runtime) => {
@@ -20,14 +19,14 @@ test("user updates preserve identity while disabling retires authorization and r
       development: true,
       impliedConsent: [],
       expectedRevision: 0n,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const password = "user-management-password-123";
     const create = {
       username: "managed-user",
       displayName: "Before",
       password,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     };
     const created = (await runtime.callAdminRpc("authUsersCreate", create))
       .user;
@@ -47,7 +46,7 @@ test("user updates preserve identity while disabling retires authorization and r
         principalId: userId,
         capabilityId,
         expectedRevision: 0n,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
     const login = await loginNativeTestClient({
       issuer: runtime.trellisUrl,
@@ -76,7 +75,7 @@ test("user updates preserve identity while disabling retires authorization and r
           enabled: true,
           expectedRevision: created.account.principal.revision,
           expectedProfileRevision: created.account.profileRevision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
       ).user;
       assert.equal(
@@ -103,7 +102,7 @@ test("user updates preserve identity while disabling retires authorization and r
           userId,
           enabled: false,
           expectedRevision: renamed.account.principal.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
       ).user;
       await runtime.waitFor(async () =>
@@ -123,7 +122,7 @@ test("user updates preserve identity while disabling retires authorization and r
         userId,
         enabled: true,
         expectedRevision: disabled.account.principal.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const restored = await loginNativeTestClient({
         issuer: runtime.trellisUrl,

@@ -16,6 +16,7 @@ import { discoverNativeOAuth } from "./discovery.ts";
 import { MemoryNativeOAuthCustody } from "./custody.ts";
 import { connectNativeClient } from "./connection.ts";
 import { loginNativeTestClient } from "../../trellis-testkit/src/admin/native_auth.ts";
+import { newId } from "@oatscenter/trellis";
 
 const stdin = createInterface({ input: process.stdin });
 const messages = stdin[Symbol.asyncIterator]();
@@ -108,7 +109,7 @@ const association = await attachment
     reviewId,
     confirmationCode: enrollment.confirmationCode,
     expectedRevision: BigInt(review.revision),
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
   })
   .orThrow();
 await attachment.connection.close();

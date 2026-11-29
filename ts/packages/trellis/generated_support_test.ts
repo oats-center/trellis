@@ -22,16 +22,16 @@ test("generated codecs preserve wire representations and composition", () => {
     ),
   });
   const decoded = model.decode({
-    id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    id: "U01ARZ3NDEKTSV4RRFFQ69G5FAV",
     count: "9223372036854775807",
     future: true,
   });
 
-  assert.deepEqual(decoded.id as string, "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+  assert.deepEqual(decoded.id as string, "U01ARZ3NDEKTSV4RRFFQ69G5FAV");
   assert.deepEqual(decoded.count, 9223372036854775807n);
   assert.deepEqual((decoded as Record<string, unknown>).future, true);
   assert.deepEqual(model.encode(decoded), {
-    id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    id: "U01ARZ3NDEKTSV4RRFFQ69G5FAV",
     count: "9223372036854775807",
     future: true,
   });

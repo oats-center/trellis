@@ -11,11 +11,11 @@ import { test } from "node:test";
 import { codecs } from "@oatscenter/trellis/generated";
 import { TrellisService } from "@oatscenter/trellis/service";
 import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
-import { ulid } from "ulid";
 
 import { participants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { rustFixtureArgv, withTrellisRuntime } from "./_support/runtime.ts";
 import { spawnTracked } from "./_support/process.ts";
+import { newId } from "@oatscenter/trellis";
 
 const contract = participants.ConfiguredGrowthService.participant;
 const capabilityId =
@@ -45,7 +45,7 @@ async function registerGrowable(runtime: TrellisTestRuntime) {
   await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
     grantId: grant.grantId,
     expectedRevision: grant.revision,
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
   });
   const admitted = async () =>
     (
@@ -75,7 +75,7 @@ async function registerGrowable(runtime: TrellisTestRuntime) {
         principalId: grant.principalId,
         capabilityId,
         expectedRevision: 0n,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       // A prompt drain may close the old attachment between two polls. Read
       // its recorded close alongside the replacement's admitted policy.
@@ -111,7 +111,7 @@ async function registerGrowable(runtime: TrellisTestRuntime) {
       runtime.callAdminRpc("authConfigSet", {
         target: { deploymentId: codecs.ulid.decode(key.deploymentId) },
         values: { level },
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       }),
   };
 }

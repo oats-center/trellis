@@ -3,7 +3,6 @@ import { test } from "node:test";
 import { createInterface } from "node:readline";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { ulid } from "ulid";
 import { TrellisService } from "@oatscenter/trellis/service";
 import type { OperationRefData, OperationSnapshot } from "@oatscenter/trellis";
 import {
@@ -17,6 +16,7 @@ import {
   rustFixtureArgv,
   withTrellisRuntime,
 } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 for (const sharedDeployment of [false, true]) {
   test(
@@ -100,7 +100,7 @@ for (const sharedDeployment of [false, true]) {
             const nativeResult = await client
               .work({ value: "node-to-rust" })
               .start(undefined, {
-                invocationId: ulid(),
+                invocationId: newId("operation"),
                 targetDeploymentId: nativeIdentity.deploymentId,
               })
               .orThrow();
@@ -112,7 +112,7 @@ for (const sharedDeployment of [false, true]) {
             const selfRef = await client
               .work({ value: "self-ref" })
               .start(undefined, {
-                invocationId: ulid(),
+                invocationId: newId("operation"),
                 targetDeploymentId: nativeIdentity.deploymentId,
               })
               .orThrow();
@@ -151,7 +151,7 @@ for (const sharedDeployment of [false, true]) {
               let starts = 0;
               const invoke = async () => {
                 starts++;
-                const invocationId = ulid();
+                const invocationId = newId("operation");
                 const operation = await client
                   .work({ value: `group-${starts}` })
                   .start(undefined, { invocationId })
@@ -259,11 +259,11 @@ for (const sharedDeployment of [false, true]) {
               return result;
             };
             assert.equal(
-              (await invokeNative(ulid(), "rust-to-node")).snapshot.output
-                ?.value,
+              (await invokeNative(newId("operation"), "rust-to-node")).snapshot
+                .output?.value,
               "typescript:rust-to-node",
             );
-            const cancelledId = ulid();
+            const cancelledId = newId("operation");
             assert.equal(
               (await invokeNative(cancelledId, "cancelled", true)).snapshot
                 .state,

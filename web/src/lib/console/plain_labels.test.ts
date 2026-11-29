@@ -58,7 +58,7 @@ test("job states are plain words", () => {
 
 test("serialized errors show their cause", () => {
   const raw = JSON.stringify({
-    id: "01M5N1W3RMBDAQ5QV4S5PMPQN6",
+    id: "ER01M5N1W3RMBDAQ5QV4S5PMPQN6",
     type: "UnexpectedError",
     message: "An unexpected error has occurred",
     context: { causeMessage: "Could not reach the invoice store" },
@@ -78,12 +78,12 @@ test("a stored unexpected failure without a cause shows its error ID", () => {
   assert.equal(
     errorText(
       JSON.stringify({
-        id: "01M5N1W3RMBDAQ5QV4S5PMPQN6",
+        id: "ER01M5N1W3RMBDAQ5QV4S5PMPQN6",
         type: "UnexpectedError",
         message: "An unexpected error has occurred",
       }),
     ),
-    "Something went wrong on the server. Reference: 01M5N1W3RMBDAQ5QV4S5PMPQN6",
+    "Something went wrong on the server. Reference: ER01M5N1W3RMBDAQ5QV4S5PMPQN6",
   );
 });
 

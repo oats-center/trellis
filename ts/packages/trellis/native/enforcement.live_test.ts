@@ -8,13 +8,12 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import { loginNativeTestClient } from "../../trellis-testkit/src/admin/native_auth.ts";
 import { trustInstallationCa } from "../../trellis-testkit/src/tls_trust.ts";
 import { apps, types } from "../../trellis-testkit/trellis/index.js";
 import { connectNativeClient } from "../native.ts";
+import { newId } from "@oatscenter/trellis";
 
 const exec = promisify(execFile);
 
@@ -222,7 +221,7 @@ test(
       const kicked = await admin
         .connectionsKick({
           attachmentId: target.attachmentId,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       assert.equal(kicked.enforcement.pendingKicks, 1n);

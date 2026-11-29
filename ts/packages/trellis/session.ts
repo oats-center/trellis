@@ -240,6 +240,7 @@ import {
   recordRuntimeError,
 } from "./session/handler_errors.ts";
 import { Backoff } from "./backoff.ts";
+import { newId } from "./values.ts";
 
 /** What an RPC learned before it failed, for the failure's log line. */
 type RpcObservation = {
@@ -3184,7 +3185,7 @@ export class Trellis<
       }
 
       const header = {
-        id: ulid(),
+        id: newId("event"),
         time: new Date().toISOString(),
       };
       const payload = Object.freeze({ ...data });
@@ -4052,7 +4053,7 @@ export class Trellis<
       const contextDigest = own.digest;
       const payloadBytes = new TextEncoder().encode(payload);
       const iat = this.#currentIat();
-      const requestId = ulid();
+      const requestId = newId("request");
       const apiId = `${permission.apiId}@${permission.apiVersion}`;
       const api = own.authority.apis.find((api) => api.apiId === apiId);
       if (!api) throw new Error("request API is not in verified authority");

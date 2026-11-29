@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ulid } from "ulid";
 import { trellisCrypto } from "./crypto.ts";
 import { createProof, createResponseProof } from "./proof.ts";
 import {
@@ -9,6 +8,7 @@ import {
 } from "./message_digests.ts";
 import { type SessionRequest, type SessionResponse } from "./protocol_wasm.ts";
 import { base64urlDecode, base64urlEncode, toArrayBuffer } from "./utils.ts";
+import { newId } from "../values.ts";
 
 test("TypeScript signatures bind Rust/WASM request bytes and provider error correlation", async () => {
   const backend = await trellisCrypto();
@@ -38,7 +38,7 @@ test("TypeScript signatures bind Rust/WASM request bytes and provider error corr
     action: "Create",
     subject: "rpc.v1.orders.deployment.Create",
     replySubject: "_INBOX.bound.reply",
-    requestId: ulid(),
+    requestId: newId("request"),
     issuedAt: Math.floor(Date.now() / 1000),
   };
   const bytes = new TextEncoder().encode('{"amount":5,"extension":"bound"}');
@@ -72,7 +72,7 @@ test("TypeScript signatures bind Rust/WASM request bytes and provider error corr
   );
 
   const response: SessionResponse = {
-    trellisInstanceId: ulid(),
+    trellisInstanceId: newId("installation"),
     audienceNatsAccount: "trellis",
     providerAuthorityDigest: authorityDigest,
     providerCertificateDigest: authorityDigest,
@@ -101,7 +101,7 @@ test("TypeScript signatures bind Rust/WASM request bytes and provider error corr
     await verify(
       proof,
       await sessionResponseSigningDigest(
-        { ...response, requestId: ulid() },
+        { ...response, requestId: newId("request") },
         errorBytes,
       ),
     ),

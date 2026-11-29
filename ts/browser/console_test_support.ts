@@ -13,6 +13,7 @@ import { participants } from "../../integration/fixtures/runtime/packages/runtim
 import { types } from "../packages/trellis-testkit/trellis/index.js";
 import { openConsole } from "./browser_test_support.ts";
 import { NatsResponseGate } from "./nats_response_gate.ts";
+import { newId } from "@oatscenter/trellis";
 /**
  * Opens the console as the harness-created administrator. Ensures the
  * first-administrator bootstrap through the real harness workflow first, so a
@@ -68,7 +69,7 @@ export async function seedServiceWithoutResources(
     // Console tests seed this beside the resource Provider, which serves the
     // same API.
     acknowledgeSharedApis: true,
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
   });
   return { deploymentId: created.deployment.deploymentId, displayName };
 }
@@ -129,7 +130,7 @@ export async function seedDeviceDeployment(
   });
   const created = await runtime.callAdminRpc("authDeploymentsCreate", {
     title: displayName,
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
     kind: "device",
     participantId: participants.Device.participant.identity,
     packageEvidence: types.AuthPackageEvidenceCodec.decode(

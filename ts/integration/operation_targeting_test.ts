@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ulid } from "ulid";
 import { TrellisService } from "@oatscenter/trellis/service";
 import { TransportError } from "@oatscenter/trellis/errors";
 import {
@@ -9,6 +8,7 @@ import {
   participants,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 test(
   "targeted Operation admission never falls back and recovers a withheld acceptance only on its persisted owner",
@@ -106,9 +106,15 @@ test(
           assert(missingId.error instanceof TransportError);
           assert.equal(missingId.error.code, "trellis.operation.invalid_start");
           for (const options of [
-            { invocationId: ulid(), targetDeploymentId: "" },
-            { invocationId: ulid(), targetDeploymentId: "not-a-deployment" },
-            { invocationId: ulid(), targetDeploymentId: " invalid " },
+            { invocationId: newId("operation"), targetDeploymentId: "" },
+            {
+              invocationId: newId("operation"),
+              targetDeploymentId: "not-a-deployment",
+            },
+            {
+              invocationId: newId("operation"),
+              targetDeploymentId: " invalid ",
+            },
             {
               invocationId: "not-a-ulid",
               targetDeploymentId: identityA.deploymentId,
@@ -135,7 +141,7 @@ test(
             "a:canonical",
           );
 
-          const pendingB = ulid();
+          const pendingB = newId("operation");
           const unavailable = await client
             .work({ value: "b-start" })
             .start(undefined, {
@@ -152,7 +158,7 @@ test(
             await op.complete({ value: `b:${input.value}` }).orThrow();
           });
 
-          const invocationId = ulid();
+          const invocationId = newId("operation");
           const subjectPrefix = "operation.v1.";
           hold = runtime.nativeTransportGate().armResponseHold(subjectPrefix);
           const first = client.work({ value: "accepted" }).start(undefined, {
@@ -236,7 +242,7 @@ test(
             .upload({ value: "targeted-upload" })
             .transfer(bytes)
             .start(undefined, {
-              invocationId: ulid(),
+              invocationId: newId("operation"),
               targetDeploymentId: identityA.deploymentId,
             })
             .orThrow();
@@ -246,7 +252,7 @@ test(
             "targeted-upload",
           );
           assert.equal(uploads, 1);
-          const cancelledId = ulid();
+          const cancelledId = newId("operation");
           const cancelled = await client
             .work({ value: "cancelled" })
             .start(undefined, {
@@ -273,7 +279,7 @@ test(
           assert.equal(cleanups, 1);
           assert.deepEqual(executions, { a: 2, b: 1 });
 
-          const takeoverId = ulid();
+          const takeoverId = newId("operation");
           const pending = await client
             .work({ value: "takeover" })
             .start(undefined, {

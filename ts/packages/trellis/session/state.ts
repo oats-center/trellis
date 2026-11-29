@@ -13,9 +13,9 @@ import {
 import { type LiveSubscribeOpts } from "./types.ts";
 import { type LiveSubscription } from "../live/subscription.ts";
 import { type KvRepresentation, type ResourceMigrations } from "../kv.ts";
-import { ulid } from "ulid";
 import { codecs } from "../generated.ts";
 import { ResourceExhaustedError, UnexpectedError } from "../errors/index.ts";
+import { newId } from "../values.ts";
 
 /** Decoded current State value and its opaque storage revision. */
 export type StateValue<T> = Readonly<{
@@ -203,7 +203,7 @@ export class StateHandle<T> {
   /** Register an app representation with explicit CAS. Initial registration uses `0`; conflicts are never retried automatically. */
   register(
     expectedRevision = "0",
-    idempotencyKey = ulid(),
+    idempotencyKey = newId("idempotencyKey"),
   ): AsyncResult<StateRegisterResponse, BaseError> {
     this.#registrationRequest = undefined;
     return this.#sendRegistration((registration) => ({

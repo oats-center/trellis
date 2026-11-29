@@ -95,7 +95,7 @@ test("health wire schemas accept additive fields", () => {
   assert.deepEqual(
     HealthHeartbeatSampleCodec.decode({
       sample: {
-        id: "01J00000000000000000000000",
+        id: "HB01J00000000000000000000000",
         time: "2026-01-01T00:00:00.000Z",
         source: "activity",
       },

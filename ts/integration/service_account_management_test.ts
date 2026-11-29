@@ -11,6 +11,7 @@ import {
   participants,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 test("a service holding accounts.manage finds and deletes a user with access the service lacks", async () => {
   await withTrellisRuntime(async (runtime) => {
@@ -63,7 +64,7 @@ test("a service holding accounts.manage finds and deletes a user with access the
           .usersDelete({
             userId,
             expectedRevision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         // Deleting the account ends every sign-in it had.
@@ -85,7 +86,7 @@ test("a service holding accounts.manage finds and deletes a user with access the
               .usersDelete({
                 userId,
                 expectedRevision,
-                idempotencyKey: codecs.ulid.decode(ulid()),
+                idempotencyKey: newId("idempotencyKey"),
               })
               .orThrow(),
           (error) => {

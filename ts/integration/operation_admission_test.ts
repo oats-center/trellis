@@ -1,13 +1,13 @@
 import { TrellisService } from "@oatscenter/trellis/service";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ulid } from "ulid";
 
 import {
   apps,
   participants,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 test("concurrent admission preserves cancellation, frozen input and creator", async () => {
   await withTrellisRuntime(async (runtime) => {
@@ -76,7 +76,7 @@ test("concurrent admission preserves cancellation, frozen input and creator", as
     });
     try {
       for (let round = 0; round < 4; round++) {
-        const invocationId = ulid();
+        const invocationId = newId("operation");
         expectedInput = `frozen-${invocationId}`;
         businessExecutions = 0;
         cleanupEntered = Promise.withResolvers<void>();
@@ -124,7 +124,7 @@ test("concurrent admission preserves cancellation, frozen input and creator", as
         }
         assert(businessExecutions <= 1);
       }
-      const contestedId = ulid();
+      const contestedId = newId("operation");
       expectedInput = `contested-${contestedId}`;
       businessExecutions = 0;
       creator = undefined;

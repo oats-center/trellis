@@ -3,10 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { participants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import {
   admittedConnections,
@@ -34,7 +32,7 @@ test("managed Jobs keeps two execution slots and receives new work after generat
       await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
         grantId: grant.grantId,
         expectedRevision: grant.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const service = await TrellisService.connect({
         trellisUrl: runtime.trellisUrl,
@@ -108,7 +106,7 @@ test("managed Jobs keeps two execution slots and receives new work after generat
           principalId: grant.principalId,
           capabilityId,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         await runtime.waitFor(async () => (await service.extend({})).isOk(), {
           timeoutMs: 90_000,

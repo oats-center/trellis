@@ -68,6 +68,7 @@ import type {
   WaitForOptions,
 } from "./types.ts";
 import { waitFor as waitForHelper } from "./wait.ts";
+import { newId } from "@oatscenter/trellis";
 
 type ConnectedClient = { connection: { close(): Promise<void> } };
 type RuntimeTimeouts = {
@@ -738,7 +739,7 @@ export class TrellisTestRuntime implements AsyncDisposable {
             ...(config.values ? { values: config.values } : {}),
             ...(config.secrets ? { secrets: config.secrets } : {}),
             ...(revision === undefined ? {} : { expectedRevision: revision }),
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           });
         }
         return key;
@@ -1133,7 +1134,7 @@ export class TrellisTestRuntime implements AsyncDisposable {
       displayName: args.name,
       ...(args.email !== undefined ? { email: args.email } : {}),
       password,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const user = Object.freeze({
       principalId: created.principalId,
@@ -1191,7 +1192,7 @@ export class TrellisTestRuntime implements AsyncDisposable {
         development: true,
         impliedConsent: [],
         expectedRevision: 0n,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       this.#clientRegistrations.set(clientId, registration);
     }
@@ -1207,7 +1208,7 @@ export class TrellisTestRuntime implements AsyncDisposable {
           clientId,
           packageEvidence: args.contract.packageEvidence as JsonValue,
           requestId: args.contract.id,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         this.#configDeclarations.set(clientId, declared);
       }

@@ -3,9 +3,7 @@ import { test } from "node:test";
 import { join } from "node:path";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { z } from "zod";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
 import {
   apps,
@@ -35,7 +33,7 @@ test("Rust device companion renews admitted authority and resumes after restart 
       const { provisioningSecret } = await runtime.devices.provision({
         deploymentId,
         title: "Rust companion device",
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       assert(provisioningSecret);
       const prepared = await runtime.registerClient({
@@ -136,7 +134,7 @@ test("Rust device companion renews admitted authority and resumes after restart 
                     confirmationCode: activation.confirmationCode,
                     expectedRevision: review.revision,
                     decision: "approved",
-                    idempotencyKey: codecs.ulid.decode(ulid()),
+                    idempotencyKey: newId("idempotencyKey"),
                   },
                 );
                 child.stdin.write(

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ulid } from "ulid";
 
 import { participants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
@@ -13,6 +12,7 @@ import {
   launchProfile,
   startedServices,
 } from "./browser_test_support.ts";
+import { newId } from "../packages/trellis/values.ts";
 
 const participant = participants.ConfiguredService.participant;
 
@@ -123,7 +123,7 @@ test("one save of plain and secret settings is one revision, and an instance tha
           target,
           values: { port: 9090 },
           ...(revision === undefined ? {} : { expectedRevision: revision }),
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         await instances
           .getByText(

@@ -8,7 +8,6 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type Browser, chromium } from "playwright";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { build } from "vite";
 
 import {
@@ -23,6 +22,7 @@ import {
   approveConsentIfRequired,
   browserRuntimeOptions,
 } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 type Module = {
   TrellisClient: typeof import("../packages/trellis/client_connect.ts").TrellisClient;
@@ -169,7 +169,7 @@ test("an app asks for an optional capability once on load, and when used, in pla
             development: true,
             impliedConsent: [],
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           });
           const {
             user: { principalId },
@@ -182,7 +182,7 @@ test("an app asks for an optional capability once on load, and when used, in pla
               principalId,
               capabilityId,
               expectedRevision: 0n,
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             });
           }
 

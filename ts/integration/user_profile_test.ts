@@ -5,6 +5,7 @@ import { connectNativeClient } from "@oatscenter/trellis/native";
 import { ulid } from "ulid";
 import { apps } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 test(
   "administrative profile CAS rolls back lifecycle edits without overwriting owner changes",
@@ -36,7 +37,7 @@ test(
               displayName: "Owner's newer profile",
               email: "owner@example.com",
               expectedRevision: loaded.account.profileRevision,
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             })
             .orThrow()
         ).user;
@@ -48,7 +49,7 @@ test(
             enabled: false,
             expectedRevision: loaded.account.principal.revision,
             expectedProfileRevision: loaded.account.profileRevision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           }),
         );
         const after = (await runtime.callAdminRpc("authUsersGet", { userId }))
@@ -68,14 +69,14 @@ test(
             enabled: true,
             expectedRevision: loaded.account.principal.revision,
             expectedProfileRevision: loaded.account.profileRevision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           }),
         );
         const lifecycleInput = {
           userId,
           enabled: false,
           expectedRevision: loaded.account.principal.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         };
         const lifecycle = (
           await runtime.callAdminRpc("authUsersUpdate", lifecycleInput)
@@ -98,7 +99,7 @@ test(
           email: "fresh-admin@example.com",
           expectedRevision: current.account.principal.revision,
           expectedProfileRevision: current.account.profileRevision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         };
         await runtime.callAdminRpc("authUsersUpdate", freshInput);
         const fresh = (await runtime.callAdminRpc("authUsersGet", { userId }))
@@ -117,7 +118,7 @@ test(
               ...(expectedProfileRevision === undefined
                 ? {}
                 : { expectedProfileRevision }),
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             }),
           );
         }
@@ -173,7 +174,7 @@ test(
         email: "shared@example.com",
         userId: codecs.ulid.decode(other.principalId),
         expectedRevision: original.account.profileRevision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       };
       const saved = (await alice.usersProfileUpdate(input).orThrow()).user;
       assert.equal(saved.principalId, owner.principalId);
@@ -191,7 +192,7 @@ test(
           await alice.usersProfileUpdate({
             ...input,
             displayName: "Stale overwrite",
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
         ).isErr(),
       );
@@ -205,7 +206,7 @@ test(
         .usersProfileUpdate({
           email: "shared@example.com",
           expectedRevision: bobOwn.account.profileRevision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       const found = await alice
@@ -240,7 +241,7 @@ test(
             email: "changed@example.com",
             clearEmail: true,
             expectedRevision: saved.account.profileRevision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
         ).isErr(),
       );
@@ -250,7 +251,7 @@ test(
           await alice.usersProfileUpdate({
             pictureProviderId: codecs.ulid.decode(`OP${ulid()}`),
             expectedRevision: saved.account.profileRevision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
         ).isErr(),
       );
@@ -259,7 +260,7 @@ test(
           .usersProfileUpdate({
             clearEmail: true,
             expectedRevision: saved.account.profileRevision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow()
       ).user;
@@ -275,7 +276,7 @@ test(
           .usersProfileUpdate({
             email: "owner@example.com",
             expectedRevision: cleared.account.profileRevision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow()
       ).user;

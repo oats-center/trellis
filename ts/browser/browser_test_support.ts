@@ -5,7 +5,6 @@ import { mkdir } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { type BrowserContext, chromium, type Page } from "playwright";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
 import { join } from "node:path";
@@ -13,6 +12,7 @@ import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
 import type { TrellisTestRuntimeStartOptions } from "@oatscenter/trellis-testkit";
 
 import { repoTrellisSource } from "../integration/_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 /** Local administrator credentials created through the browser bootstrap page. */
 export const BROWSER_ADMIN = {
@@ -413,7 +413,7 @@ export async function createOrdinaryUserWithPassword(
   user: { username: string; password: string; name?: string },
 ) {
   const created = await runtime.callAdminRpc("authUsersCreate", {
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
     displayName: user.name ?? user.username,
     username: user.username,
     password: user.password,

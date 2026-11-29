@@ -17,7 +17,7 @@
  * directly testable; pages observe it through its `onChange` callback.
  */
 
-import { ulid } from "ulid";
+import { newId } from "@oatscenter/trellis";
 
 /** How a dispatched mutation ended, including the uncertain case. */
 export type MutationOutcome<T> =
@@ -114,8 +114,11 @@ export function isUncertainError(error: unknown): boolean {
   if (record.name === "TransportError") return true;
   const code = errorCode(error);
   if (code !== undefined) {
-    return code === "timeout" || code === "unavailable" ||
-      code === "connection_closed";
+    return (
+      code === "timeout" ||
+      code === "unavailable" ||
+      code === "connection_closed"
+    );
   }
   if (record.name === "TypeError") return true;
   return false;
@@ -163,7 +166,7 @@ function freezeRequestValue(
   if (Array.isArray(value)) {
     active.add(object);
     const copy: unknown[] = value.map((item) =>
-      freezeRequestValue(item, clones, active)
+      freezeRequestValue(item, clones, active),
     );
     active.delete(object);
     const frozen = Object.freeze(copy);
@@ -215,7 +218,7 @@ export function captureIntent<TInput>(
   return Object.freeze({
     operation: args.operation,
     input: freezeRequest(args.input),
-    idempotencyKey: args.idempotencyKey ?? ulid(),
+    idempotencyKey: args.idempotencyKey ?? newId("idempotencyKey"),
     label: args.label,
     targetId: args.targetId,
     ...(args.expectedValue === undefined
@@ -274,9 +277,7 @@ export class MutationController<TInput, TOutput> {
   };
   #onChange?: (state: MutationState<TInput, TOutput>) => void;
 
-  constructor(
-    onChange?: (state: MutationState<TInput, TOutput>) => void,
-  ) {
+  constructor(onChange?: (state: MutationState<TInput, TOutput>) => void) {
     this.#onChange = onChange;
   }
 

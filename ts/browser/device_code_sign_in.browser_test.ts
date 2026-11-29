@@ -11,7 +11,6 @@ import { promisify } from "node:util";
 import { ulid } from "ulid";
 import { chromium, type Page } from "playwright";
 import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
-import { codecs } from "@oatscenter/trellis/generated";
 import {
   discoverNativeOAuth,
   NativeOAuthClient,
@@ -26,6 +25,7 @@ import {
   loginCliAsAdministrator,
 } from "./browser_test_support.ts";
 import { startDex, type TestDex } from "./dex_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 /** Starts `trellis login` in its own configuration and reads its challenge. */
 async function startCliLogin(runtime: TrellisTestRuntime) {
@@ -304,7 +304,7 @@ test("a Device Code sign-in offers sign-up when a Device Code app allows it, and
         development: false,
         impliedConsent: [],
         expectedRevision: 0n,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
 
       // No Device Code app allows sign-up yet, so none is offered.
@@ -463,7 +463,7 @@ test(
           development: false,
           impliedConsent: [],
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
 
         // No Device Code app allows provider sign-up yet, so signing in

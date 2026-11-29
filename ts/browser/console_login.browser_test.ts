@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import type { WebSocketRoute } from "playwright";
 
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
@@ -15,6 +14,7 @@ import {
   waitForConsoleReady,
 } from "./browser_test_support.ts";
 import { openConsoleAsRuntimeAdmin } from "./console_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 test("Console sign-in recovery returns to the protected page it left", async () => {
   await withTrellisRuntime(async (runtime) => {
@@ -222,7 +222,7 @@ test("browser carrier interruption resumes a fresh authenticated RPC without rel
       // a fresh authenticated RPC, not merely redisplaying cached data.
       const username = `resume-${ulid()}`.toLowerCase();
       await runtime.callAdminRpc("authUsersCreate", {
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
         displayName: username,
         username,
       });

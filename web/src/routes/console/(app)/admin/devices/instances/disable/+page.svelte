@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { isErr } from "@oatscenter/result";
   import { type apis } from "$lib/trellis-apis";
   import { page } from "$app/state";
@@ -19,6 +17,7 @@
   import { formatDate } from "$lib/format";
   import { getNotifications } from "$lib/notifications.svelte";
   import { getTrellis } from "$lib/trellis";
+  import { newId } from "@oatscenter/trellis";
 
   type Instance = apis.auth.DevicesListOutput["items"][number];
 
@@ -117,7 +116,7 @@
     const target = selectedInstance;
     if (!target || pending || loading || error) return;
     const requestedAtCapture = requestedInstanceId;
-    const key = codecs.ulid.decode(ulid());
+    const key = newId("idempotencyKey");
     const intent = captureIntent<DisableInput>({
       operation: "devicesDisable",
       targetId: target.instanceId,

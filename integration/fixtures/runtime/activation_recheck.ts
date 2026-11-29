@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
-import { ulid } from "ulid";
 import { codecs } from "../../../ts/packages/trellis/generated.ts";
 import {
   checkDeviceActivation,
@@ -18,6 +17,7 @@ import {
 } from "../../../ts/packages/trellis/native.ts";
 import { deriveDeviceIdentity } from "../../../ts/packages/trellis/auth/device_activation.ts";
 import { participants } from "./packages/runtime-trellis/index.js";
+import { newId } from "../../../ts/packages/trellis/values.ts";
 
 const [issuer, username, password, directory] = process.argv.slice(2);
 const login = await loginNativeTestClient({
@@ -43,14 +43,14 @@ try {
       packageEvidence: types.AuthPackageEvidenceCodec.decode(
         participant.packageEvidence,
       ),
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     })
     .orThrow();
   const provisioned = await admin
     .devicesProvision({
       deploymentId: deployment.deploymentId,
       title: "Rechecked device",
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     })
     .orThrow();
   const args = {
@@ -74,7 +74,7 @@ try {
       confirmationCode: pending.confirmationCode,
       expectedRevision: review.revision,
       decision: "approved",
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     })
     .orThrow();
   await pending.waitForOnlineApproval();
@@ -121,7 +121,7 @@ try {
     .devicesDisable({
       instanceId: instance.instanceId,
       expectedRevision: instance.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     })
     .orThrow();
   await assert.rejects(() => TrellisDevice.connect(connectOptions).orThrow());

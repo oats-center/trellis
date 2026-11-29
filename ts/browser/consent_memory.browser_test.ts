@@ -12,7 +12,6 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type Page } from "playwright";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { build } from "vite";
 
 import {
@@ -31,6 +30,7 @@ import {
   launchProfile,
   openConsole,
 } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 type Module = {
   TrellisClient: typeof import("../packages/trellis/client_connect.ts").TrellisClient;
@@ -153,7 +153,7 @@ async function registerApp(runtime: TrellisTestRuntime): Promise<void> {
     development: true,
     impliedConsent: [],
     expectedRevision: 0n,
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
   });
 }
 
@@ -167,7 +167,7 @@ async function grant(
     principalId,
     capabilityId,
     expectedRevision: 0n,
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
   });
 }
 
@@ -466,7 +466,7 @@ test("a role assigned while the Console is open reaches it at the next renewal, 
               description: "",
               capabilityIds: ["trellis.auth.v1:accounts.manage", extra],
               assignToNewUsers: false,
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             }),
           )
         ).role;
@@ -476,7 +476,7 @@ test("a role assigned while the Console is open reaches it at the next renewal, 
             principalId,
             roleId: role.roleId,
             expectedRevision: "0",
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           }),
         );
         await app.evaluate(() => {

@@ -13,6 +13,7 @@ import {
   enterDeviceCode,
   launchProfile,
 } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 /**
  * Continues as the signed-in account, submits the code page, and returns the
@@ -151,7 +152,7 @@ test("expired, used and unknown Portal links answer a browser with a page, and A
           (await device.json()).error,
           (await consent.json()).error,
         ];
-      }, ulid());
+      }, newId("oauthTransaction"));
       assert.deepEqual(api, [
         used.status,
         "invalid_request",

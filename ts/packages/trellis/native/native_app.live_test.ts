@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isErr } from "@oatscenter/result";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { withTrellisRuntime } from "../../../integration/_support/runtime.ts";
 import { apps } from "../../../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { approveNativeDeviceCode } from "../../trellis-testkit/src/admin/native_auth.ts";
@@ -12,6 +11,7 @@ import {
   discoverNativeOAuth,
   NativeOAuthClient,
 } from "../native.ts";
+import { newId } from "@oatscenter/trellis";
 
 test(
   "a native app request signs in with Device Code on a redirect-free native client; other kinds fail naming both",
@@ -37,7 +37,7 @@ test(
           development: false,
           impliedConsent: [],
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
       const username = `native-app-${ulid()}`;
       const password = `native-password-${ulid()}`;
@@ -45,7 +45,7 @@ test(
         username,
         password,
         displayName: "Native app user",
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
 
       const server = (
@@ -118,7 +118,7 @@ test(
           clientId,
           packageEvidence: configured.packageEvidence as JsonValue,
           requestId: configured.id,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
       await declare(nativeClient);
       await assert.rejects(

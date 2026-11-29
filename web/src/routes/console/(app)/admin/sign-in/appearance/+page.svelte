@@ -2,8 +2,6 @@
   import { onMount, untrack } from "svelte";
   import type { apis } from "$lib/trellis-apis";
   import { isErr } from "@oatscenter/result";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { getTrellis } from "$lib/trellis";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
   import { canPerform } from "$lib/console/operations.ts";
@@ -20,6 +18,7 @@
   import DraftConflicts from "$lib/components/DraftConflicts.svelte";
   import LoadingState from "$lib/components/LoadingState.svelte";
   import Notice from "$lib/components/Notice.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   type Theme = NonNullable<apis.auth.PortalThemesGetOutput["theme"]>;
   type Palette = Theme["colors"];
@@ -295,7 +294,7 @@
           ...(footer.trim() ? { footer: footer.trim() } : {}),
         },
         expectedRevision: revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       })
       .take();
     if (isErr(result)) {
@@ -321,7 +320,7 @@
       .portalThemesDelete({
         ...(target ? { clientId: target } : {}),
         expectedRevision: revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       })
       .take();
     if (isErr(result)) {

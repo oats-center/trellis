@@ -1,5 +1,6 @@
 import { resolve } from "$app/paths";
-import { AuthError } from "@oatscenter/trellis";
+import { isOk } from "@oatscenter/result";
+import { AuthError, parseId } from "@oatscenter/trellis";
 import { APP_CONFIG, buildAppLoginUrl } from "./config.ts";
 import { connectionProblem } from "./connection_problem.ts";
 
@@ -95,7 +96,13 @@ export function signInProblem(error: unknown): SignInProblem {
   const detail = refused.length
     ? `${error.reason} (${refused.join(", ")})`
     : error.reason;
-  const reference = /Reference: (\S+)/.exec(error.message)?.[1];
+  // Only an error reference is shown as one; other text after "Reference:"
+  // is not something the server's log can be searched for.
+  const named = /Reference: (\S+)/.exec(error.message)?.[1];
+  const reference =
+    named !== undefined && isOk(parseId(named, "errorReference"))
+      ? named
+      : undefined;
   const summary = (() => {
     switch (error.reason) {
       case "OAuthAccountChanged":

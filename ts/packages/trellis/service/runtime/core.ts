@@ -19,7 +19,6 @@ import {
   ok,
   type Result,
 } from "@oatscenter/result";
-import { ulid } from "ulid";
 import {
   controlSubject as operationControlSubject,
   type OperationRefData,
@@ -27,7 +26,7 @@ import {
 } from "../../operations.ts";
 import { base64urlEncode, utf8 } from "../../auth/utils.ts";
 import { transferConstants } from "../../auth/protocol_wasm.ts";
-import { parseId } from "../../values.ts";
+import { parseId, newId } from "../../values.ts";
 
 import { encodeSchema, type JsonValue, parseSchema } from "../../codec.ts";
 import {
@@ -604,7 +603,7 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
       lib: "trellis-service-runtime",
     });
     this.#transferSupport = opts?.transferSupport;
-    this.#operationOwnerId = ulid();
+    this.#operationOwnerId = newId("owner");
     this.#operationConnectionId = opts?.operationConnectionId ?? "";
     this.#operationDeploymentId = opts?.operationDeploymentId;
     this.operations = {
@@ -2859,7 +2858,7 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
                   current,
                   ctx,
                   control,
-                  msg.headers?.get("request-id") ?? ulid(),
+                  msg.headers?.get("request-id") ?? newId("request"),
                 ),
               );
               const acceptedValue = accepted.take();

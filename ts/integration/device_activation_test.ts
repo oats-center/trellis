@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import {
   checkDeviceActivation,
   TrellisDevice,
@@ -51,7 +49,7 @@ test("device enrollment and independent companion consent survive restart withou
     const provisioned = await runtime.devices.provision({
       deploymentId,
       title: "Device",
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     assert(provisioned.provisioningSecret);
     const rootSecret = crypto.getRandomValues(new Uint8Array(32));
@@ -105,7 +103,7 @@ test("device enrollment and independent companion consent survive restart withou
         confirmationCode: activation.confirmationCode,
         expectedRevision: review.revision,
         decision: "approved",
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await activation.waitForOnlineApproval();
       await assert.rejects(() =>
@@ -146,7 +144,7 @@ test("device enrollment and independent companion consent survive restart withou
             reviewId,
             confirmationCode: activation.confirmationCode,
             expectedRevision: approved.review.revision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
       } finally {
@@ -210,7 +208,7 @@ test("device enrollment and independent companion consent survive restart withou
       await runtime.callAdminRpc("authDeploymentsDisable", {
         deploymentId: current.deploymentId,
         expectedRevision: current.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await assert.rejects(() =>
         TrellisDevice.connect(connectOptions).orThrow(),

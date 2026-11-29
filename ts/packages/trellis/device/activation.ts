@@ -35,6 +35,7 @@ import {
 } from "../auth/utils.ts";
 import { createAuth } from "../auth/session_auth.ts";
 import { participantEvidence } from "../participant_runtime/participant.ts";
+import { newId } from "../values.ts";
 
 const PendingActivationStateSchema = Type.Object({
   status: Type.Literal("pending"),
@@ -500,7 +501,7 @@ export async function checkDeviceActivation<
           crypto.getRandomValues(new Uint8Array(32)),
         ),
       }),
-      connectionId: ulid(),
+      connectionId: newId("connection"),
       participantId: args.participant.identity,
       ...participantEvidence(args.participant),
       challengeDigest: base64urlEncode(await sha256(utf8(localState.nonce))),

@@ -1,7 +1,5 @@
 <script lang="ts">
   import { apis } from "$lib/trellis-apis";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { page } from "$app/state";
   import { onMount, untrack } from "svelte";
   import { getTrellis } from "$lib/trellis";
@@ -17,6 +15,7 @@
   import Notice from "$lib/components/Notice.svelte";
   import PageToolbar from "$lib/components/PageToolbar.svelte";
   import Panel from "$lib/components/Panel.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   type Delegation = apis.auth.DelegationsListOutput["items"][number];
   const trellis = getTrellis();
@@ -91,7 +90,7 @@
       return;
     const captured = target;
     const token = scope.begin();
-    const key = codecs.ulid.decode(ulid());
+    const key = newId("idempotencyKey");
     const confirmed = await confirmationModal?.confirm({
       title: "Revoke app delegation?",
       message:

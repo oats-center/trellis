@@ -1,7 +1,5 @@
 <script lang="ts">
   import { apis } from "$lib/trellis-apis";
-  import { codecs } from "@oatscenter/trellis/generated";
-  import { ulid } from "ulid";
   import { formatDate } from "$lib/format";
   import { getTrellis } from "$lib/trellis";
   import { usesGeneratedTls } from "$lib/config";
@@ -20,6 +18,7 @@
   import CopyButton from "$lib/components/CopyButton.svelte";
   import Notice from "$lib/components/Notice.svelte";
   import Panel from "$lib/components/Panel.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   type Endpoint = apis.webhooks.EndpointsListOutput["endpoints"][number];
   type Attempt = apis.webhooks.AttemptsQueryOutput["attempts"][number];
@@ -155,7 +154,7 @@
             ...(value === undefined
               ? {}
               : { value: value === null ? null : value.toString() }),
-            idempotencyKey: codecs.ulid.decode(ulid()).toString(),
+            idempotencyKey: newId("idempotencyKey").toString(),
           }),
         )
         .orThrow();

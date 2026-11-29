@@ -1,8 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import type { apis } from "$lib/trellis-apis";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { getTrellis } from "$lib/trellis";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
   import { canPerform } from "$lib/console/operations.ts";
@@ -10,6 +8,7 @@
   import { projectConsoleError } from "$lib/console/display_value.ts";
   import { traverseAll } from "$lib/console/paging.ts";
   import Notice from "$lib/components/Notice.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   type Mapping = apis.auth.OIDCRoleMappingsListOutput["items"][number];
   type Role = apis.auth.RolesListOutput["items"][number];
@@ -85,7 +84,7 @@
           externalRole: group.trim(),
           roleIds: chosen,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       group = "";
@@ -99,7 +98,7 @@
         .oidcRoleMappingsDelete({
           mappingId: mapping.mappingId,
           expectedRevision: mapping.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
     });

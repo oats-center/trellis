@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { Result } from "@oatscenter/result";
 import { deriveDeviceIdentity } from "@oatscenter/trellis/auth";
 import {
@@ -26,6 +25,7 @@ import {
   enterDeviceCode,
   launchProfile,
 } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 test("an enrolled device uses an independently browser-consented native companion", async () => {
   await withTrellisRuntime(async (runtime) => {
@@ -54,7 +54,7 @@ test("an enrolled device uses an independently browser-consented native companio
       const provisioned = await runtime.devices.provision({
         deploymentId,
         title: "Browser-consented device",
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       assert(provisioned.provisioningSecret);
       const rootSecret = crypto.getRandomValues(new Uint8Array(32));
@@ -81,7 +81,7 @@ test("an enrolled device uses an independently browser-consented native companio
         confirmationCode: activation.confirmationCode,
         expectedRevision: review.revision,
         decision: "approved",
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await activation.waitForOnlineApproval();
       const prepared = await runtime.registerClient({
@@ -141,7 +141,7 @@ test("an enrolled device uses an independently browser-consented native companio
               reviewId,
               confirmationCode: activation.confirmationCode,
               expectedRevision: approved.review.revision,
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             })
             .orThrow();
         } finally {

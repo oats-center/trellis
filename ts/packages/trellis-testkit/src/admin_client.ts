@@ -3,7 +3,6 @@ import {
   connectNativeClient,
   type NativeOAuthSession,
 } from "@oatscenter/trellis/native";
-import { ulid } from "ulid";
 import { loginNativeTestClient } from "./admin/native_auth.ts";
 import * as adminDeployment from "./admin/deployment.ts";
 import {
@@ -21,6 +20,7 @@ import type {
   TrellisTestParticipantLike,
   TrellisTestServiceKey,
 } from "./types.ts";
+import { newId } from "@oatscenter/trellis";
 
 export { adminMethods, type TrellisTestAdminRpcMethod };
 
@@ -206,7 +206,7 @@ export class TrellisTestAdminAutomation {
             principalId: principal,
             capabilityId,
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
       }

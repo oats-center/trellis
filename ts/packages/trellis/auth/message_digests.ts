@@ -112,7 +112,10 @@ function validateDataDescriptor(
   descriptor: TransferFrameDescriptor,
   payload: Uint8Array,
 ): void {
-  fixed(descriptor.transferId, 16, "transferId");
+  // `TR`, then 128 random bits as 26 uppercase Crockford base32 characters.
+  if (!/^TR[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(descriptor.transferId)) {
+    throw new Error("transferId must be TR followed by 128 random bits");
+  }
   if (
     descriptor.kind !== "data" ||
     descriptor.terminal !== undefined ||

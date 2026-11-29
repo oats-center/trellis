@@ -1,7 +1,5 @@
 <script lang="ts">
   import { getInitials } from "$lib/control-panel.ts";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { apis } from "$lib/trellis-apis";
   import { page } from "$app/state";
   import { beforeNavigate, goto } from "$app/navigation";
@@ -32,6 +30,7 @@
   import UserAccess from "$lib/components/UserAccess.svelte";
   import UserIdentities from "$lib/components/UserIdentities.svelte";
   import { getTrellis } from "$lib/trellis";
+  import { newId } from "@oatscenter/trellis";
 
   type User = apis.auth.UsersGetOutput["user"];
   type Profile = { displayName: string; enabled: boolean };
@@ -154,7 +153,7 @@
       !canPerform(authority.authority, "usersUpdate")
     )
       return;
-    const key = codecs.ulid.decode(ulid());
+    const key = newId("idempotencyKey");
     const input: apis.auth.UsersUpdateInput = {
       userId: user.principalId,
       ...(displayName.trim() !== user.displayName
@@ -233,7 +232,7 @@
         .usersDelete({
           userId: target.principalId,
           expectedRevision: target.account.principal.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       if (scope.key === key) await goto(resolve("/admin/users"));

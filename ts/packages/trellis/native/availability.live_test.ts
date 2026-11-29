@@ -7,7 +7,6 @@ import { test } from "node:test";
 import { join } from "node:path";
 import { withTrellisRuntime } from "../../../integration/_support/runtime.ts";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { z } from "zod";
 import {
   apps,
@@ -23,6 +22,7 @@ import { connectNativeClient } from "../native.ts";
 import type { TrellisConnection } from "../connection.ts";
 import { createAuth } from "../portable.ts";
 import { TrellisService } from "../service/mod.ts";
+import { newId } from "@oatscenter/trellis";
 
 test(
   "native optional Operation uses approved whole-capability availability and fails after reduction",
@@ -134,7 +134,7 @@ test(
                 packageEvidence: adminTypes.AuthPackageEvidenceCodec.decode(
                   resource.packageEvidence,
                 ),
-                idempotencyKey: codecs.ulid.decode(ulid()),
+                idempotencyKey: newId("idempotencyKey"),
               })
               .orThrow();
             const seed = generateSessionSeed();
@@ -144,7 +144,7 @@ test(
                 deploymentId: deployment.deploymentId,
                 identityPublicKey: identity.sessionKey,
                 title: "KV availability provider",
-                idempotencyKey: codecs.ulid.decode(ulid()),
+                idempotencyKey: newId("idempotencyKey"),
               })
               .orThrow();
             const before = await connections();
@@ -211,7 +211,7 @@ test(
             expectedAcceptedRevision: review.currentAcceptedRevision ?? 0n,
             mappingEdits: [],
             roleEdits: [],
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         const { deployment } = await admin
@@ -220,7 +220,7 @@ test(
             kind: provider.kind,
             participantId: provider.identity,
             packageEvidence: evidence,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         const seed = generateSessionSeed();
@@ -230,7 +230,7 @@ test(
             deploymentId: deployment.deploymentId,
             identityPublicKey: identity.sessionKey,
             title: "optional provider",
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         const service = await TrellisService.connect({
@@ -265,7 +265,7 @@ test(
             impliedConsent: [],
             development: true,
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         const subjectPassword = `subject-${ulid()}`;
@@ -274,7 +274,7 @@ test(
             username: `optional-${ulid()}`,
             password: subjectPassword,
             displayName: "Optional subject",
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         assert(user.account);
@@ -287,7 +287,7 @@ test(
               principalId,
               capabilityId,
               expectedRevision: 0n,
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             })
             .orThrow();
         const request = apps.NativeOptionalExtend.request;
@@ -373,7 +373,7 @@ test(
           .capabilityGrantsRevoke({
             grantId: grant.grantId,
             expectedRevision: grant.revision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         await withdrew;
@@ -385,7 +385,7 @@ test(
             principalId,
             capabilityId: extend,
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         await approved.refreshAuthority();

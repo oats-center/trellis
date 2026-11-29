@@ -5,7 +5,6 @@ import { ulid } from "ulid";
 
 import { participants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
-import { codecs } from "../packages/trellis/generated.ts";
 import { API as authApi } from "../packages/trellis/internal_sdk/generated/apis/auth/mod.js";
 import { TrellisService } from "../packages/trellis/service/mod.ts";
 import {
@@ -18,6 +17,7 @@ import {
   waitForConsoleReady,
 } from "./browser_test_support.ts";
 import { fixtureName, wireNatsGate } from "./console_test_support.ts";
+import { newId } from "../packages/trellis/values.ts";
 
 // The Console checks its own authority again with this request each time the
 // connection's authority changes or the connection comes back.
@@ -130,7 +130,7 @@ test("what an administrator types in the Console survives authority renewal, iss
           description: "",
           capabilityIds: ["trellis.auth.v1:users.read"],
           assignToNewUsers: false,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         }),
       );
 
@@ -260,7 +260,7 @@ test("what an administrator types in the Console survives authority renewal, iss
             ).keyId;
             await runtime.callAdminRpc("authIssuersRotate", {
               expectedCurrentKeyId: signer,
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             });
           }),
         );

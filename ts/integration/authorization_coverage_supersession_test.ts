@@ -2,10 +2,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { deadline } from "@nats-io/nats-core";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import {
   apps,
   participants,
@@ -41,7 +39,7 @@ test("a superseding capability publication does not wait for a stale mirror repl
         await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
           grantId: grant.grantId,
           expectedRevision: grant.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
       const service = await TrellisService.connect({
         trellisUrl: runtime.trellisUrl,
@@ -83,7 +81,7 @@ test("a superseding capability publication does not wait for a stale mirror repl
           principalId: first.principalId,
           capabilityId: firstCapability,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         const candidate = await deadline(hold.held, 90_000);
         assert(!before.has(candidate.connectionId));
@@ -92,7 +90,7 @@ test("a superseding capability publication does not wait for a stale mirror repl
           principalId: second.principalId,
           capabilityId: secondCapability,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         await runtime.waitFor(async () => (await service.extend2({})).isOk(), {
           timeoutMs: 90_000,

@@ -78,10 +78,12 @@ export type {
 } from "./own_authority.ts";
 export type { AppRequestDescriptor } from "./generated_support.ts";
 export {
+  type BareUlid,
   ID_PREFIXES,
   type IdKind,
+  newBareUlid,
   newId,
-  newUlid,
+  parseBareUlid,
   parseId,
   parseTimestamp,
   parseUlid,

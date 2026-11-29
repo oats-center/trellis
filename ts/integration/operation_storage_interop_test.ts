@@ -4,7 +4,6 @@ import assert from "node:assert/strict";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { inspect } from "node:util";
-import { ulid } from "ulid";
 
 import {
   apis,
@@ -13,6 +12,7 @@ import {
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { spawnTracked } from "./_support/process.ts";
 import { rustFixtureArgv, withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 for (const rustFirst of [true, false]) {
   for (const upload of [false, true]) {
@@ -240,7 +240,7 @@ for (const rustFirst of [true, false]) {
                 value: rustFirst ? "handoff-rust" : "handoff-node",
               };
               const options = {
-                invocationId: ulid(),
+                invocationId: newId("operation"),
                 targetDeploymentId: identities[0].deploymentId,
               };
               let accepted: OperationRefData | undefined;
@@ -395,7 +395,7 @@ for (const rustFirst of [true, false]) {
                 );
                 return;
               }
-              const cancellationId = ulid();
+              const cancellationId = newId("operation");
               stage = "same-owner replay and immutable-input conflict";
               const replayed = await client
                 .work(input)

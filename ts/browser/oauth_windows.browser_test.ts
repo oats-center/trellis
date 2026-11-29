@@ -8,7 +8,6 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type Browser, type Page, chromium } from "playwright";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { build } from "vite";
 
 import {
@@ -24,6 +23,7 @@ import {
   browserRuntimeOptions,
   createOrdinaryUserWithPassword,
 } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 type Outcome = {
   connected?: boolean;
@@ -134,7 +134,7 @@ test("windows the app opens sign in on their own, consent's choices hold from th
             development: true,
             impliedConsent: [],
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           });
           // The first part declines the optional capability, and that answer
           // is kept, so the part that approves it signs in as someone else.
@@ -157,7 +157,7 @@ test("windows the app opens sign in on their own, consent's choices hold from th
                 principalId: user,
                 capabilityId,
                 expectedRevision: 0n,
-                idempotencyKey: codecs.ulid.decode(ulid()),
+                idempotencyKey: newId("idempotencyKey"),
               });
             }
           browser = await chromium.launch({

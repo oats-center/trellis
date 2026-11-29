@@ -16,7 +16,6 @@ import { withTrellisRuntime } from "../../../integration/_support/runtime.ts";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import {
   apps,
@@ -31,6 +30,7 @@ import {
 import { connectNativeClient } from "../native.ts";
 import { createAuth } from "../portable.ts";
 import { TrellisService } from "../service/mod.ts";
+import { newId } from "@oatscenter/trellis";
 
 const exec = promisify(execFile);
 
@@ -140,7 +140,7 @@ test(
             packageEvidence: types.AuthPackageEvidenceCodec.decode(
               provider.packageEvidence,
             ),
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         // Creating the deployment accepted the provider's own definition. The
@@ -157,7 +157,7 @@ test(
               initialReview.currentAcceptedRevision ?? 0n,
             mappingEdits: [],
             roleEdits: [],
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         const seed = generateSessionSeed();
@@ -167,7 +167,7 @@ test(
             deploymentId: deployment.deploymentId,
             identityPublicKey: identity.sessionKey,
             title: "Catalog renewal provider",
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         const service = await TrellisService.connect({
@@ -184,7 +184,7 @@ test(
             username: `catalog-${ulid()}`,
             password: userPassword,
             displayName: "Catalog caller",
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         assert(user.account);
@@ -194,7 +194,7 @@ test(
             principalId: user.principalId,
             capabilityId,
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         const clientId = `catalog-${ulid()}`;
@@ -208,7 +208,7 @@ test(
             development: true,
             impliedConsent: [],
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         const request = apps.EchoCaller.request;
@@ -247,7 +247,7 @@ test(
             expectedAcceptedRevision: review.currentAcceptedRevision,
             mappingEdits: [],
             roleEdits: [],
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         assert.equal(accepted.api.generation, initial.api.generation);
@@ -279,7 +279,7 @@ test(
             roleEdits: [],
             acknowledgeBreakage: true,
             acknowledgeConsentImpact: true,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         assert.equal(forced.api.generation, accepted.api.generation + 1n);

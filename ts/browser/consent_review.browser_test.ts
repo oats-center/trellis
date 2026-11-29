@@ -8,7 +8,6 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type Browser, chromium, type Page } from "playwright";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { build } from "vite";
 
 import {
@@ -18,6 +17,7 @@ import {
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
 import { browserRuntimeOptions } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 type Module = {
   BrowserOAuthClient: typeof import("../packages/trellis/auth/browser/oauth.ts").BrowserOAuthClient;
@@ -70,7 +70,7 @@ test("the consent page offers only what the person can have, names them and each
           password,
           displayName: "Asha Rao",
           email: "asha@example.com",
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         const { requiredCapabilities, optionalCapabilities } =
           apps.Reviewer.request;
@@ -84,7 +84,7 @@ test("the consent page offers only what the person can have, names them and each
             principalId: user.principalId,
             capabilityId,
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           });
         for (const capabilityId of [
           ...requiredCapabilities,
@@ -109,7 +109,7 @@ test("the consent page offers only what the person can have, names them and each
             development: true,
             impliedConsent: [],
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           });
           return clientId;
         };

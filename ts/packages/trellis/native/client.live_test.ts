@@ -9,11 +9,11 @@ import {
 } from "@nats-io/nats-core";
 import type { SessionRequest } from "../auth.ts";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { apis, apps } from "../../trellis-testkit/trellis/index.js";
 import { loginNativeTestClient } from "../../trellis-testkit/src/admin/native_auth.ts";
 import { connectNativeClient, connectNativeSession } from "../native.ts";
 import { withTrellisRuntime } from "../../../integration/_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 const sessionsRead = "trellis.auth.v1:sessions.read";
 const manageAccounts = "trellis.auth.v1:accounts.manage";
@@ -56,7 +56,7 @@ test(
             username: subjectUsername,
             password: subjectPassword,
             displayName: "Native gate subject",
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         const approved = [
@@ -73,7 +73,7 @@ test(
                 principalId: subject.user.principalId,
                 capabilityId,
                 expectedRevision: 0n,
-                idempotencyKey: codecs.ulid.decode(ulid()),
+                idempotencyKey: newId("idempotencyKey"),
               })
               .orThrow(),
           ),
@@ -110,7 +110,7 @@ test(
           .usersCreate({
             username: `delegated-${ulid()}`,
             displayName: "Delegated",
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         await ordinary.connection.close();
@@ -173,7 +173,7 @@ test(
                 action: "Sessions.List",
                 subject: descriptor.subject,
                 replySubject: reply,
-                requestId: ulid(),
+                requestId: newId("request"),
                 issuedAt: declinedLogin.session.auth.currentIat(),
               };
               const proof = await declinedLogin.session.auth.createProof(
@@ -342,7 +342,7 @@ test(
                   .capabilityGrantsRevoke({
                     grantId: grant.grantId,
                     expectedRevision: grant.revision,
-                    idempotencyKey: codecs.ulid.decode(ulid()),
+                    idempotencyKey: newId("idempotencyKey"),
                   })
                   .orThrow();
               },

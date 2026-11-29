@@ -9,10 +9,11 @@ import {
   type NativeCredentialScope,
   type RuntimeAuthorizationTrust,
 } from "../native.ts";
+import { newId } from "../values.ts";
 
 const scope: NativeCredentialScope = {
   issuer: "http://127.0.0.1:1234",
-  instanceId: ulid(),
+  instanceId: newId("installation"),
   account: createAccount().getPublicKey(),
   clientId: "native-client",
   credentialHandle: ulid(),
@@ -50,7 +51,7 @@ test("explicit memory custody retains an unsubmitted successor and its signing k
   );
   await first.install({
     principalId: `U${ulid()}`,
-    oauthGrantId: ulid(),
+    oauthGrantId: newId("oauthGrant"),
     loginSessionId: `SE${ulid()}`,
     refreshToken: "predecessor",
   });
@@ -89,7 +90,7 @@ test("an ambiguous refresh remains spent when the process-local family is acquir
   const first = await custody.acquire(scope, trust);
   await first.install({
     principalId: `U${ulid()}`,
-    oauthGrantId: ulid(),
+    oauthGrantId: newId("oauthGrant"),
     loginSessionId: `SE${ulid()}`,
     refreshToken: "one-use",
   });
@@ -149,7 +150,7 @@ test("scope replacement and account-switch reauthorization preserve the existing
   const first = await custody.acquire(scope, trust);
   const grant = {
     principalId: `U${ulid()}`,
-    oauthGrantId: ulid(),
+    oauthGrantId: newId("oauthGrant"),
     loginSessionId: `SE${ulid()}`,
     refreshToken: "original",
   };
@@ -181,7 +182,7 @@ test("a default client cannot implicitly resume another process-local credential
   const original = await custody.acquire(scope, trust);
   await original.install({
     principalId: `U${ulid()}`,
-    oauthGrantId: ulid(),
+    oauthGrantId: newId("oauthGrant"),
     loginSessionId: `SE${ulid()}`,
     refreshToken: "owned",
   });

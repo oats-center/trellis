@@ -8,6 +8,7 @@ import {
   apps,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 test(
   "directory consent exposes active profiles, isolates account administration, and is revoked on reconnect",
@@ -82,7 +83,7 @@ test(
         userId: disabledId,
         enabled: false,
         expectedRevision: admin.account.principal.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       assert.equal(
         (await a.usersList({ search: "Directory Hidden" }).orThrow()).items
@@ -109,7 +110,7 @@ test(
           await a.usersCreate({
             username: `forbidden-${ulid()}`,
             displayName: "Forbidden",
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
         ).isErr(),
       );
@@ -119,7 +120,7 @@ test(
             userId: bobId,
             enabled: false,
             expectedRevision: 1n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
         ).isErr(),
       );
@@ -175,7 +176,7 @@ test(
       await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
         grantId: grants.items[0].grantId,
         expectedRevision: grants.items[0].revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await runtime.waitFor(async () =>
         (await a.usersList({}, { timeout: 1000 })).isErr(),

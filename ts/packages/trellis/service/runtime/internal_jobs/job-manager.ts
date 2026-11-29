@@ -1,5 +1,4 @@
 import { headers as natsHeaders, type MsgHdrs } from "@nats-io/nats-core";
-import { ulid } from "ulid";
 import { newId } from "../../../values.ts";
 import { context, ROOT_CONTEXT, SpanKind, trace } from "@opentelemetry/api";
 
@@ -1056,7 +1055,7 @@ export class JobManager<TPayload = unknown, TResult = unknown> {
     fn: () => Promise<T>,
   ): Promise<T> {
     const edge: JobWaitEdge = {
-      id: ulid(),
+      id: newId("jobWait"),
       target,
       startedAt: this.#meta().nowIso(),
       ...(target.label ? { label: target.label } : {}),
@@ -1442,7 +1441,7 @@ export function createJobContext(): JobContext {
   const tracestate = carrier.get("tracestate");
 
   return {
-    requestId: ulid(),
+    requestId: newId("request"),
     traceId: traceparent.slice(3, 35),
     traceparent,
     ...(tracestate ? { tracestate } : {}),

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { deadline } from "@nats-io/nats-core";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { codecs } from "@oatscenter/trellis/generated";
 import { TrellisService } from "@oatscenter/trellis/service";
 import { ulid } from "ulid";
@@ -45,7 +45,7 @@ test("a failed mirror on a new generation preserves live delivery and real revoc
       await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
         grantId: grant.grantId,
         expectedRevision: grant.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const service = await TrellisService.connect({
         trellisUrl: runtime.trellisUrl,
@@ -113,7 +113,7 @@ test("a failed mirror on a new generation preserves live delivery and real revoc
           principalId: grant.principalId,
           capabilityId,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         const candidate = await deadline(hold.held, 90_000);
         const consumer = candidate.requestSubject.slice(infoPrefix.length);
@@ -140,7 +140,7 @@ test("a failed mirror on a new generation preserves live delivery and real revoc
         assert(loginSessionId);
         await runtime.callAdminRpc("authSessionsRevoke", {
           loginSessionId: codecs.ulid.decode(loginSessionId),
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         await deadline(drain, 20_000);
         await runtime.waitFor(() => cleanups === 1);

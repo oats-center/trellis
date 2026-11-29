@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { err, isErr, ok } from "@oatscenter/result";
   import { apis } from "$lib/trellis-apis";
   import { page } from "$app/state";
@@ -29,6 +27,7 @@
   import { errorMessage } from "$lib/format";
   import { getNotifications } from "$lib/notifications.svelte";
   import { getTrellis } from "$lib/trellis";
+  import { newId } from "@oatscenter/trellis";
 
   type Deployment = apis.auth.DeploymentsListOutput["items"][number];
   const trellis = getTrellis();
@@ -209,7 +208,7 @@
     // separately drifting selection.
     const dispatchTarget = submitTarget;
     if (dispatchTarget === "" || !canSubmit) return;
-    const idempotencyKey = codecs.ulid.decode(ulid());
+    const idempotencyKey = newId("idempotencyKey");
     const actingIdentity = authority.identity;
     const token = scope.begin();
     const intent = captureIntent<apis.auth.DevicesProvisionInput>({

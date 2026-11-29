@@ -2,8 +2,6 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import nacl from "tweetnacl";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
 import {
@@ -14,6 +12,7 @@ import {
   openConsoleAsRuntimeAdmin,
   seedServiceWithoutResources,
 } from "./console_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 test("replicas titled alike stay distinguishable, and one turned off is turned back on from its row", async () => {
   await withTrellisRuntime(async (runtime) => {
@@ -29,7 +28,7 @@ test("replicas titled alike stay distinguishable, and one turned off is turned b
           identityPublicKey: Buffer.from(
             nacl.sign.keyPair.fromSeed(randomBytes(32)).publicKey,
           ).toString("base64url"),
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         },
       );
       provisioned.push(instance);
@@ -39,7 +38,7 @@ test("replicas titled alike stay distinguishable, and one turned off is turned b
     await runtime.callAdminRpc("authServiceInstancesDisable", {
       instanceId: off.instanceId,
       expectedRevision: off.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
 
     const context = await launchProfile(runtime);

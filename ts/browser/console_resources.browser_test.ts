@@ -5,7 +5,6 @@ import { fileURLToPath } from "node:url";
 import { chromium, type Page } from "playwright";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import { participants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { participants as removedParticipants } from "../../integration/fixtures/runtime-removed/packages/runtime-trellis/index.js";
@@ -21,6 +20,7 @@ import { TrellisService } from "../packages/trellis/service/mod.ts";
 
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
 import { browserRuntimeOptions } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 /** Pages through the all-storage table until it shows the exact resource. */
 async function findResource(page: Page, resourceId: string): Promise<void> {
@@ -117,7 +117,7 @@ test(
               packageEvidence: adminTypes.AuthPackageEvidenceCodec.decode(
                 provider.packageEvidence,
               ),
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             })
             .orThrow();
           const seed = generateSessionSeed();
@@ -127,7 +127,7 @@ test(
               deploymentId: deployment.deploymentId,
               identityPublicKey: identity.sessionKey,
               title: `console ${label} resources`,
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             })
             .orThrow();
           const service = await TrellisService.connect({
@@ -155,7 +155,7 @@ test(
                 packageEvidence: adminTypes.AuthPackageEvidenceCodec.decode(
                   omitted.packageEvidence,
                 ),
-                idempotencyKey: codecs.ulid.decode(ulid()),
+                idempotencyKey: newId("idempotencyKey"),
               })
               .orThrow();
           }
@@ -194,7 +194,7 @@ test(
             .resourcesRemove({
               resourceId: raced.resourceId,
               expectedRevision: raced.revision,
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             })
             .orThrow();
         };

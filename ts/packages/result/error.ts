@@ -48,7 +48,7 @@ export abstract class BaseError<
    */
   static traceIdGetter: (() => string | undefined) | undefined;
 
-  /** Unique identifier for this error instance */
+  /** The error's reference: `ER` and a ULID, unless the caller gave one */
   readonly id: string;
 
   /** Error type name (used for discrimination) */
@@ -64,7 +64,8 @@ export abstract class BaseError<
     const { context, id, traceId, ...errorOptions } = options ?? {};
     super(message, errorOptions);
 
-    this.id = id ?? ulid();
+    // An error reference, with its kind's prefix as every Trellis ID has.
+    this.id = id ?? `ER${ulid()}`;
     this.#context = context ?? {};
     this.#traceId = traceId ?? BaseError.traceIdGetter?.();
 

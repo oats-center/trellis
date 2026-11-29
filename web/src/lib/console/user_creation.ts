@@ -17,14 +17,13 @@
  */
 
 import type { apis } from "../trellis-apis.ts";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import {
   captureIntent,
   MutationController,
   type MutationOutcome,
 } from "./mutation.ts";
+import { newId } from "@oatscenter/trellis";
 
 /** Input for the account-creating operation. */
 export type UserCreationCreateInput = apis.auth.UsersCreateInput;
@@ -179,7 +178,7 @@ export class UserCreationController {
       return;
     }
     const generation = this.#generation;
-    const key = codecs.ulid.decode(ulid());
+    const key = newId("idempotencyKey");
     const intent = captureIntent<apis.auth.UsersCreateInput>({
       operation: "usersCreate",
       targetId: username,
@@ -258,7 +257,7 @@ export class UserCreationController {
     }
     const userId = created.userId;
     const generation = this.#generation;
-    const key = codecs.ulid.decode(ulid());
+    const key = newId("idempotencyKey");
     const intent = captureIntent<apis.auth.UsersPasswordResetCreateInput>({
       operation: "usersPasswordResetCreate",
       targetId: userId,

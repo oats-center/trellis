@@ -18,10 +18,11 @@ test(
         encoding: "utf8",
         timeout: 90000,
       });
+      // A timeout kills the child: say so, with what it printed by then.
       assert.equal(
         result.status,
         0,
-        `${command} ${args.join(" ")}\n${result.stderr}\n${result.stdout}`,
+        `${command} ${args.join(" ")}\n${result.error ?? ""} ${result.signal ?? ""}\n${result.stderr}\n${result.stdout}`,
       );
       return result.stdout;
     };
@@ -47,6 +48,13 @@ test(
           "--ignore-scripts",
           "--no-audit",
           "--no-fund",
+          // The workspace install already filled the npm cache with these
+          // dependencies; asking the registry again only adds round trips
+          // that can stall the install for minutes.
+          "--prefer-offline",
+          // Each registry request on stderr, so a stalled install shows what
+          // it was waiting for.
+          "--loglevel=http",
           ...tarballs,
         ],
         directory,

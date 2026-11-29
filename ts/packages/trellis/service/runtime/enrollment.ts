@@ -6,12 +6,12 @@
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
-import { ulid } from "ulid";
 import { createAuth } from "../../auth/session_auth.ts";
 import { decodeTrellisHttpError } from "../../auth/http_error.ts";
 import { base64urlDecode, base64urlEncode, sha256 } from "../../auth/utils.ts";
 import type { LoggerLike } from "../../globals.ts";
 import { Backoff } from "../../backoff.ts";
+import { newId } from "../../values.ts";
 
 /** Environment variable the SDK reads an enrollment secret from when no seed or secret is given. */
 export const ENROLLMENT_SECRET_ENV = "TRELLIS_ENROLLMENT_SECRET";
@@ -82,7 +82,7 @@ async function signedPost(
   fields: Record<string, unknown>,
 ): Promise<unknown> {
   const identity = await createAuth({ sessionKeySeed: seed });
-  const requestId = ulid();
+  const requestId = newId("request");
   const identityKeyId = base64urlEncode(
     await sha256(base64urlDecode(identity.sessionKey)),
   );

@@ -15,13 +15,13 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import nacl from "tweetnacl";
-import { ulid } from "ulid";
 
 import {
   apis,
   participants,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 test("a secret is shown only to a role that manages secrets, and every reveal is recorded without its value", async () => {
   await withTrellisRuntime(async (runtime) => {
@@ -45,12 +45,12 @@ test("a secret is shown only to a role that manages secrets, and every reveal is
       identityPublicKey: Buffer.from(
         nacl.sign.keyPair.fromSeed(randomBytes(32)).publicKey,
       ).toString("base64url"),
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     await runtime.callAdminRpc("authConfigSet", {
       target: { claimId: claim.claimId },
       secrets: { apiKey: "claim-key" },
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
 
     const connect = async (
@@ -92,7 +92,7 @@ test("a secret is shown only to a role that manages secrets, and every reveal is
       await runtime.callAdminRpc("authConfigSet", {
         target: instance,
         secrets: { apiKey: "instance-key" },
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       assert.deepEqual(await reveal(instance), {
         value: "instance-key",

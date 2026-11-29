@@ -1,8 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { apis } from "$lib/trellis-apis";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { getTrellis } from "$lib/trellis";
   import { resolve } from "$lib/console_paths";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
@@ -21,6 +19,7 @@
   import PageToolbar from "$lib/components/PageToolbar.svelte";
   import ParticipantSettings from "$lib/components/ParticipantSettings.svelte";
   import LoadingState from "$lib/components/LoadingState.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   type Client = apis.auth.OAuthClientsGetOutput["client"];
   const trellis = getTrellis();
@@ -138,7 +137,7 @@
       const identity = {
         clientId,
         expectedRevision: selected?.revision ?? 0n,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       };
       if (operation === "put") {
         const input = apis.auth.API.actions[
@@ -167,7 +166,7 @@
               clientId,
               signUp: { password: passwordSignUp, providers: providerSignUp },
               expectedRevision: client.revision,
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             })
             .orThrow());
         if (!scope.isCurrent(token)) return;

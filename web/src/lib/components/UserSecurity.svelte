@@ -1,7 +1,5 @@
 <script lang="ts">
   import { apis } from "$lib/trellis-apis";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { onDestroy, untrack } from "svelte";
   import { getTrellis } from "$lib/trellis";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
@@ -15,6 +13,7 @@
   import LoadingState from "./LoadingState.svelte";
   import Notice from "./Notice.svelte";
   import Panel from "./Panel.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   let {
     userId,
@@ -80,7 +79,7 @@
       await trellis
         .authorizationSessionsRevoke({
           authorizationSessionId: session.authorizationSessionId,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       if (scope.key === key) await load();
@@ -113,7 +112,7 @@
       const result = await trellis
         .usersPasswordResetCreate({
           userId,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       if (scope.key === key) reset = result;

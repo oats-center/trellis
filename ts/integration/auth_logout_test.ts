@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { adminParticipant } from "../packages/trellis-testkit/src/admin/methods.ts";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 test("revoking a closed login is idempotent and preserves a separate login", async () => {
   await withTrellisRuntime(async (runtime) => {
@@ -22,7 +21,7 @@ test("revoking a closed login is idempotent and preserves a separate login", asy
     await client.connection.close();
     const revoke = {
       loginSessionId: session.loginSessionId,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     };
     await runtime.callAdminRpc("authSessionsRevoke", revoke);
     await runtime.callAdminRpc("authSessionsRevoke", revoke);
@@ -54,7 +53,7 @@ test("authorization-session revocation preserves the login and permits fresh adm
     assert(session != null);
     await runtime.callAdminRpc("authAuthorizationSessionsRevoke", {
       authorizationSessionId: before.authorizationSessionId,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const after = await runtime.waitFor(async () => {
       const result = await client.sessionsMe({}, { timeout: 1000 });

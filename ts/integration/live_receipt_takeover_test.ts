@@ -21,8 +21,7 @@ import { TransportError } from "@oatscenter/trellis/errors";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
 
 import {
@@ -96,7 +95,7 @@ test("a retained receipt is answered by the surviving same-route generation", as
     await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
       grantId: grant.grantId,
       expectedRevision: grant.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const subject = await TrellisService.connect({
       trellisUrl: runtime.trellisUrl,
@@ -213,7 +212,7 @@ test("a retained receipt is answered by the surviving same-route generation", as
         principalId: grant.principalId,
         capabilityId: CAPABILITY_B,
         expectedRevision: 0n,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const overlap = await runtime.waitFor(
         async () => {
@@ -270,7 +269,7 @@ test("a retained receipt is answered by the surviving same-route generation", as
       });
       await runtime.callAdminRpc("authConnectionsKick", {
         attachmentId: wider.attachmentId,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await runtime.waitFor(
         async () => {

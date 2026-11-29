@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { apis } from "../packages/trellis-testkit/trellis/index.js";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
@@ -10,6 +9,7 @@ import {
   browserRuntimeOptions,
   loginCliAsAdministrator,
 } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 test(
   "CLI manages roles for new users, sign-in methods, and an app's sign-up",
@@ -87,7 +87,7 @@ test(
                 description: "",
                 capabilityIds: [],
                 assignToNewUsers: false,
-                idempotencyKey: codecs.ulid.decode(ulid()),
+                idempotencyKey: newId("idempotencyKey"),
                 ...input,
               }),
             );
@@ -102,7 +102,7 @@ test(
               principalId: after,
               roleId: role.roleId,
               expectedRevision: "0",
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             }),
           );
           assert.deepEqual((await run("roles", "show", role.roleId)).members, [
@@ -170,7 +170,7 @@ test(
           ).keyId;
           await runtime.callAdminRpc("authIssuersRotate", {
             expectedCurrentKeyId: signer,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           });
           assert.equal((await run("whoami")).loggedIn, true);
           // A rotation announces the new key and Trellis signs with it once the

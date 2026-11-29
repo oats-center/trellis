@@ -72,8 +72,8 @@ test("provider server-message proofs match the pinned language-neutral vectors",
 });
 
 test("live subject derivation, nonces, and counters agree with Rust", () => {
-  const nonce = liveGenerateNonce();
-  assert.deepEqual(nonce.length, 22);
+  const nonce = liveGenerateNonce("session");
+  assert.match(nonce, /^LS[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
   assert.deepEqual(liveParseU64s("0"), 0);
   assert.deepEqual(liveParseU64s("18446744073709551615"), 18446744073709551615);
   for (const invalid of ["", "00", "01", "+1", "-1", "1.0"]) {
@@ -103,7 +103,8 @@ test("live subject derivation, nonces, and counters agree with Rust", () => {
 });
 
 test("live control and frame parsing is strict across the shared bridge", () => {
-  const session = base64urlEncode(new Uint8Array(16));
+  const session = liveGenerateNonce("session");
+  const challenge = liveGenerateNonce("challenge");
   const control = `{"format":"trellis.live.v1","type":"control","sessionId":"${session}","controlSeq":"2","action":"ack","receivedSeq":"4","consumedSeq":"4"}`;
   const parsed = liveParseControl(utf8(control));
   assert.deepEqual(parsed.action, "ack");
@@ -115,7 +116,7 @@ test("live control and frame parsing is strict across the shared bridge", () => 
     liveParseControl(utf8(control.replace('"ack"', '"unknown"'))),
   );
 
-  const frame = `{"format":"trellis.live.v1","type":"challenge","sessionId":"${session}","challengeId":"${session}","lastSentSeq":"0"}`;
+  const frame = `{"format":"trellis.live.v1","type":"challenge","sessionId":"${session}","challengeId":"${challenge}","lastSentSeq":"0"}`;
   const parsedFrame = liveParseFrame(utf8(frame), 1_048_576);
   assert.deepEqual(parsedFrame.type, "challenge");
   assert.throws(() =>

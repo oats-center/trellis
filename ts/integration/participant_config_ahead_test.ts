@@ -18,12 +18,12 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import nacl from "tweetnacl";
-import { ulid } from "ulid";
 
 import { participants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { participants as later } from "../../integration/fixtures/runtime-pinned/packages/runtime-trellis/index.js";
 import { participants as stored } from "../../integration/fixtures/runtime-removed/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 const v1 = participants.ConfiguredService.participant;
 const v2 = later.ConfiguredService.participant;
@@ -39,7 +39,7 @@ test("a service added without its IDL starts with the settings set before it con
       identityPublicKey: Buffer.from(
         nacl.sign.keyPair.fromSeed(seed).publicKey,
       ).toString("base64url"),
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const claimTarget = { claimId: claim.claimId };
 
@@ -50,7 +50,7 @@ test("a service added without its IDL starts with the settings set before it con
       target: claimTarget,
       values: { endpoint: 42, legacyMode: true, signingKey: "plain-text" },
       secrets: { apiKey: "k1", region: "hidden-region" },
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     assert.equal(stored.declared, false);
     assert.deepEqual(stored.fields, []);
@@ -96,7 +96,7 @@ test("a service added without its IDL starts with the settings set before it con
       updateId: pending.updateId,
       decision: "approved",
       expectedRevision: pending.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const deployment = { deploymentId: update.deploymentId };
 
@@ -141,7 +141,7 @@ test("a service added without its IDL starts with the settings set before it con
       target: deployment,
       values: { endpoint: "https://one.example" },
       expectedRevision: 1,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const service = await connecting;
     try {
@@ -190,7 +190,7 @@ test("settings for the next build are set while the current one runs, and its in
         target: deployment,
         values: { workers: 4, region: ["east", "west"] },
         expectedRevision: 1,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       assert.deepEqual(ahead.missing, []);
       assert.deepEqual(
@@ -210,7 +210,7 @@ test("settings for the next build are set while the current one runs, and its in
         target: deployment,
         values: { level: "debug" },
         expectedRevision: 2,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await level;
       assert.deepEqual(heard, [["level"]]);
@@ -254,7 +254,7 @@ test("settings for the next build are set while the current one runs, and its in
         target: deployment,
         values: { level: "info" },
         expectedRevision: 3,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       assert.equal(await back, "info");
       assert.equal(running.config.current.region, "east");
@@ -328,7 +328,7 @@ test("an instance upgraded to a build that needs a new setting never shows its e
         target,
         values: { workers: 2, region: ["east"] },
         expectedRevision: 1,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const next = await connecting;
       try {
@@ -409,7 +409,7 @@ test("an upgrade installed while its instance is stopped shows the instance pend
       updateId: update.updateId,
       decision: "approved",
       expectedRevision: update.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     // The settings didn't change, but v1's result says nothing about the
     // build installed now, which hasn't read them.
@@ -435,14 +435,14 @@ test("an earlier revision a build still reads from can't be deleted until a fitt
       runtime.callAdminRpc("authConfigRevisionsDelete", {
         target,
         revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
     // An endpoint that doesn't fit the build leaves it on revision 1's.
     const misfit = await runtime.callAdminRpc("authConfigSet", {
       target,
       values: { endpoint: 42 },
       expectedRevision: 1,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const endpoint = misfit.fields.find((field) => field.name === "endpoint");
     assert.equal(endpoint?.value, "https://one.example");
@@ -464,7 +464,7 @@ test("an earlier revision a build still reads from can't be deleted until a fitt
       target,
       values: { endpoint: "https://two.example" },
       expectedRevision: 2,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     await remove(1);
     const { items } = await runtime.callAdminRpc("authConfigRevisionsList", {

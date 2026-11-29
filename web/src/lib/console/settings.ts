@@ -51,7 +51,7 @@ export type Draft =
 export type Shape =
   | {
       kind: "text";
-      format: "text" | "ulid" | "bytes";
+      format: "text" | "ulid" | "bareUlid" | "bytes";
       minLength?: number;
       maxLength?: number;
     }
@@ -166,9 +166,11 @@ export function shapeOf(
         format:
           target.contentEncoding === "base64"
             ? "bytes"
-            : target.pattern === "^(?:[A-Z]{1,2})?[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+            : target.pattern === "^[A-Z]{1,2}[0-7][0-9A-HJKMNP-TV-Z]{25}$"
               ? "ulid"
-              : "text",
+              : target.pattern === "^[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+                ? "bareUlid"
+                : "text",
         minLength: numberAt(target, "minLength"),
         maxLength: numberAt(target, "maxLength"),
       };
@@ -322,9 +324,14 @@ export function problemOf(
         return `Use at most ${plural(shape.maxLength, "character")}.`;
       if (
         shape.format === "ulid" &&
-        !/^(?:[A-Z]{1,2})?[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(value)
+        !/^[A-Z]{1,2}[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(value)
       )
         return "Enter an ID as Trellis shows it, in capital letters and digits, such as U01J9Z8X7W6V5T4S3R2Q1P0N9MK.";
+      if (
+        shape.format === "bareUlid" &&
+        !/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(value)
+      )
+        return "Enter a ULID: 26 capital letters and digits, such as 01J9Z8X7W6V5T4S3R2Q1P0N9MK.";
       if (
         shape.format === "bytes" &&
         !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(

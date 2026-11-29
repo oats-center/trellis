@@ -12,6 +12,7 @@ import {
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
 import { loginNativeTestClient } from "../packages/trellis-testkit/src/admin/native_auth.ts";
+import { newId } from "@oatscenter/trellis";
 
 test(
   "one registered app authenticates distinct ordinary users without mixing object ownership, grants, or credential families",
@@ -157,7 +158,7 @@ test(
         await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
           grantId: grant.grantId,
           expectedRevision: grant.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         await runtime.waitFor(async () =>
           (await b1.echo({ value: "read" })).isErr(),
@@ -210,7 +211,7 @@ test(
           userId,
           enabled: false,
           expectedRevision: current.account.principal.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         await assert.rejects(() =>
           runtime.registerClient({

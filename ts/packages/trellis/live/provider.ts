@@ -405,7 +405,7 @@ export class LiveProvider {
         "Live provider authority is unavailable",
       );
     }
-    const sessionId = liveGenerateNonce();
+    const sessionId = liveGenerateNonce("session");
     const callerGuard = await this.#host.retainCallerAuthority(
       caller.contextDigest,
       this.#host.action,
@@ -813,7 +813,7 @@ export class LiveProvider {
           return { code: "stale_control" };
         }
         const challenge: Challenge = {
-          id: liveGenerateNonce(),
+          id: liveGenerateNonce("challenge"),
           lastSentSeq: record.highestSent.toString(),
         };
         record.phase = "activating";
@@ -1097,7 +1097,7 @@ export class LiveProvider {
         break;
       case "challenge_due": {
         const challenge: Challenge = {
-          id: liveGenerateNonce(),
+          id: liveGenerateNonce("challenge"),
           lastSentSeq: record.highestSent.toString(),
         };
         record.challenge = challenge;

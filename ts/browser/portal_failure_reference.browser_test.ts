@@ -4,15 +4,14 @@ import { readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { codecs } from "@oatscenter/trellis/generated";
 import { chromium } from "playwright";
-import { ulid } from "ulid";
 
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
 import { browserRuntimeOptions } from "./browser_test_support.ts";
 import { openConsoleAsRuntimeAdmin } from "./console_test_support.ts";
 import { startDex } from "./dex_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 // An OIDC provider that went away after an administrator saved it: starting a
 // sign-in with it fails on the server. The Portal page must name a reference,
@@ -46,7 +45,7 @@ test(
           roleClaim: "",
           claimFreshnessSeconds: 3600,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         await dex.stop();
         dexStopped = true;
@@ -61,7 +60,9 @@ test(
         await alert.waitFor();
         const text = (await alert.textContent()) ?? "";
         assert(text.includes("didn't finish"), text);
-        const reference = /Reference: ([0-9A-HJKMNP-TV-Z]{26})/.exec(text)?.[1];
+        const reference = /Reference: (ER[0-7][0-9A-HJKMNP-TV-Z]{25})/.exec(
+          text,
+        )?.[1];
         assert(reference, text);
 
         await runtime.waitFor(() =>
@@ -145,7 +146,9 @@ test(
         database.close();
         const text = (await alert.textContent()) ?? "";
         assert(text.includes("still signed in"), text);
-        const reference = /Reference: ([0-9A-HJKMNP-TV-Z]{26})/.exec(text)?.[1];
+        const reference = /Reference: (ER[0-7][0-9A-HJKMNP-TV-Z]{25})/.exec(
+          text,
+        )?.[1];
         assert(reference, text);
 
         await runtime.waitFor(() =>

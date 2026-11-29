@@ -1,7 +1,6 @@
 import type { StaticDecode } from "typebox";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { ulid } from "ulid";
 
 import type { GeneratedParticipant } from "../participant_runtime/participant.ts";
 import { decodeTrellisHttpError } from "./http_error.ts";
@@ -10,6 +9,7 @@ import { publicKeyBase64urlFromSeed } from "./keys.ts";
 import { createAuth } from "./session_auth.ts";
 import { base64urlDecode, base64urlEncode, sha256, utf8 } from "./utils.ts";
 import type { HttpFetch } from "./oauth_core.ts";
+import { newId } from "../values.ts";
 
 const DEVICE_IDENTITY_HKDF_INFO = "trellis/device-identity/v1";
 const DEVICE_ACTIVATION_HKDF_INFO = "trellis/device-activate/v1";
@@ -318,7 +318,7 @@ export async function requestDeviceEnrollment(args: {
     identityPublicKey: args.publicIdentityKey,
     sessionKey: args.sessionIdentity.sessionKey,
     connectionId: args.connectionId,
-    requestId: ulid(),
+    requestId: newId("request"),
     iat: Date.now(),
     participantId: args.participantId,
     challengeDigest: args.challengeDigest,
@@ -420,7 +420,7 @@ export async function waitForDeviceActivation(args: {
     publicIdentityKey: args.publicIdentityKey,
     nonce,
   });
-  const connectionId = args.connectionId ?? ulid();
+  const connectionId = args.connectionId ?? newId("connection");
   let reviewId: string | undefined;
   let reviewDeadline: number | undefined;
   while (true) {

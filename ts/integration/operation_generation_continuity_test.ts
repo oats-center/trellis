@@ -1,9 +1,7 @@
 /** Accepted Operation execution and observation survive ordinary authority growth. */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
 import {
   apps,
@@ -30,7 +28,7 @@ test("accepted and fresh Operations retain control and observation across capabi
       await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
         grantId: grant.grantId,
         expectedRevision: grant.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const service = await TrellisService.connect({
         trellisUrl: runtime.trellisUrl,
@@ -74,7 +72,7 @@ test("accepted and fresh Operations retain control and observation across capabi
           principalId: grant.principalId,
           capabilityId,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         await runtime.waitFor(async () => (await service.extend({})).isOk(), {
           timeoutMs: 90_000,

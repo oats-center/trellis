@@ -1,8 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import type { apis } from "$lib/trellis-apis";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { getTrellis } from "$lib/trellis";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
   import { canPerform } from "$lib/console/operations.ts";
@@ -17,6 +15,7 @@
   import LoadingState from "$lib/components/LoadingState.svelte";
   import Notice from "$lib/components/Notice.svelte";
   import GroupRoles from "./GroupRoles.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   type Settings = apis.auth.SignInSettingsGetOutput["settings"];
   type Provider = apis.auth.OIDCProvidersListOutput["items"][number];
@@ -176,7 +175,7 @@
             localSignUp: localUsers && localSignUp,
             passwordMinLength,
             expectedRevision: settings.revision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
       } catch (cause) {
@@ -194,7 +193,7 @@
       const target = {
         providerId: provider.providerId,
         expectedRevision: provider.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       };
       if (on) await trellis.oidcProvidersEnable(target).orThrow();
       else await trellis.oidcProvidersDisable(target).orThrow();
@@ -247,7 +246,7 @@
             .filter(({ name }) => name),
           claimFreshnessSeconds: selected?.claimFreshnessSeconds ?? 3600,
           expectedRevision: selected?.revision ?? 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       editing = false;
@@ -263,7 +262,7 @@
         .oidcProvidersDelete({
           providerId: provider.providerId,
           expectedRevision: provider.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       if (selected?.providerId === provider.providerId) editing = false;

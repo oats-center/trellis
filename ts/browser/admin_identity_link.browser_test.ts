@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { chromium, type Browser, type Page } from "playwright";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import { apis } from "../packages/trellis-testkit/trellis/index.js";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
@@ -17,6 +16,7 @@ import {
 } from "./browser_test_support.ts";
 import { openConsoleAsRuntimeAdmin } from "./console_test_support.ts";
 import { startDex } from "./dex_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 /** Whether a rejected Auth call failed with `code`. */
 function failedWith(code: string) {
@@ -124,7 +124,7 @@ test(
             externalRole: emails.first,
             roleIds: [staff.roleId],
             expectedRevision: "0",
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           }),
         );
         // With sign-up on, a sign-in that missed its link would make a
@@ -214,7 +214,7 @@ test(
               userId: movedId,
               username: "first-again",
               displayName: "First again",
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             }),
           ),
           failedWith("already_in_use"),
@@ -247,7 +247,7 @@ test(
               userId: administrator,
               identity: { providerId, subject: subject(emails.third) },
               expectedRevision: String(await revision(administrator)),
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             }),
           ),
           failedWith("access_denied"),
@@ -292,7 +292,7 @@ test(
             "link",
             second,
             "--provider",
-            ulid(),
+            newId("oidcProvider"),
             "--subject",
             "anyone",
           ),
@@ -305,7 +305,7 @@ test(
               userId: second,
               identity: { providerId, subject: "stale-revision" },
               expectedRevision: String(Number(settled) - 1),
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             }),
           ),
           failedWith("revision_conflict"),
@@ -334,7 +334,7 @@ test(
               username: "third",
               displayName: "Third",
               identities: subs.map((sub) => ({ providerId, subject: sub })),
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             }),
           );
         await assert.rejects(

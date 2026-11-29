@@ -9,7 +9,7 @@ import { Kvm } from "@nats-io/kv";
 import { credsAuthenticator, deadline } from "@nats-io/nats-core";
 import { connect } from "@nats-io/transport-node";
 import { RetryJobError, TrellisService } from "@oatscenter/trellis/service";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { codecs } from "@oatscenter/trellis/generated";
 import { inspect } from "node:util";
 import {
@@ -54,7 +54,7 @@ test("concurrent keyed admissions retain every accepted job across coordinators"
         queue: { maxQueuedPerKey: 32, whenFull: "reject" },
       });
       const payload = { key: "shared" };
-      const ids = Array.from({ length: 32 }, () => crypto.randomUUID());
+      const ids = Array.from({ length: 32 }, () => newId("job"));
       const outcomes = await Promise.allSettled(
         ids.map((jobId, index) =>
           coordinators[index % coordinators.length].admitCreate({
@@ -666,7 +666,7 @@ for (const ordering of [
             nc: publisher,
             jobs,
             keyCoordinator: createNatsJobKeyCoordinator(nc),
-            meta: { nextJobId: () => crypto.randomUUID(), nowIso: () => now },
+            meta: { nextJobId: () => newId("job"), nowIso: () => now },
           });
           const a = await owner.create("keyedWork", { key: "shared" });
           const aStarted = Promise.withResolvers<void>();
@@ -831,7 +831,7 @@ for (const ordering of [
                   jobs,
                   keyCoordinator: createNatsJobKeyCoordinator(recoveryNc),
                   meta: {
-                    nextJobId: () => crypto.randomUUID(),
+                    nextJobId: () => newId("job"),
                     nowIso: () => now,
                   },
                 }),
@@ -1037,7 +1037,7 @@ test("expired work with a persisted pre-Started slot releases a block-policy key
         nc: publisher,
         jobs,
         keyCoordinator: original,
-        meta: { nextJobId: () => crypto.randomUUID(), nowIso: () => now },
+        meta: { nextJobId: () => newId("job"), nowIso: () => now },
       });
       const abandoned = await manager.create("work", { key: "shared" });
       const acquired = await original.acquireActiveSlot({
@@ -1064,7 +1064,7 @@ test("expired work with a persisted pre-Started slot releases a block-policy key
         nc: publisher,
         jobs,
         keyCoordinator: createNatsJobKeyCoordinator(nc),
-        meta: { nextJobId: () => crypto.randomUUID(), nowIso: () => now },
+        meta: { nextJobId: () => newId("job"), nowIso: () => now },
       });
       await assert.rejects(
         () => fresh.create("work", { key: "shared" }),
@@ -1090,7 +1090,7 @@ test("expired work with a persisted pre-Started slot releases a block-policy key
           nc: publisher,
           jobs,
           keyCoordinator: createNatsJobKeyCoordinator(nc),
-          meta: { nextJobId: () => crypto.randomUUID(), nowIso: () => now },
+          meta: { nextJobId: () => newId("job"), nowIso: () => now },
         });
         return startNatsWorkerHostFromBinding(
           {

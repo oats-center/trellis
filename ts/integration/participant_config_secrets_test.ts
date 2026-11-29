@@ -26,6 +26,7 @@ import {
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { spawnTracked, type TrackedProcess } from "./_support/process.ts";
 import { rustFixtureArgv, withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 const participant = participants.ConfiguredService.participant;
 type Runtime = Parameters<Parameters<typeof withTrellisRuntime>[0]>[0];
@@ -82,7 +83,7 @@ async function exercise(
       target,
       ...change,
       ...(revision === undefined ? {} : { expectedRevision: revision }),
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
   };
   const observer = await runtime.connectClient({
@@ -241,7 +242,7 @@ test("a service whose build declares no secret reports a throw by fixed text", a
       const { revision } = await runtime.callAdminRpc("authConfigSet", {
         target,
         values: { level: "debug" },
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const rejected = await runtime.waitFor(async () => {
         const { instances } = await runtime.callAdminRpc("authConfigGet", {

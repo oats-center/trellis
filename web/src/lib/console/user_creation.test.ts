@@ -62,12 +62,12 @@ function ports(
   return {
     createUser:
       overrides.createUser ??
-      (() => Promise.resolve(createdUser("01ARZ3NDEKTSV4RRFFQ69G5FAV", "A"))),
+      (() => Promise.resolve(createdUser("U01ARZ3NDEKTSV4RRFFQ69G5FAV", "A"))),
     createSetupLink:
       overrides.createSetupLink ??
       (() =>
         Promise.resolve(
-          setupReady("01ARZ3NDEKTSV4RRFFQ69G5FAV", "https://setup/a"),
+          setupReady("U01ARZ3NDEKTSV4RRFFQ69G5FAV", "https://setup/a"),
         )),
     projectError: (error: unknown) => {
       const record = error as { code?: string; message?: string };
@@ -89,7 +89,7 @@ test("V03 disposal before create resolution commits nothing and dispatches no se
       createSetupLink: () => {
         setupDispatches += 1;
         return Promise.resolve(
-          setupReady("01ARZ3NDEKTSV4RRFFQ69G5FAV", "https://setup/a"),
+          setupReady("U01ARZ3NDEKTSV4RRFFQ69G5FAV", "https://setup/a"),
         );
       },
     }),
@@ -98,7 +98,7 @@ test("V03 disposal before create resolution commits nothing and dispatches no se
 
   const pending = controller.createUser({ username: "a", name: null });
   controller.dispose();
-  create.resolve(createdUser("01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+  create.resolve(createdUser("U01ARZ3NDEKTSV4RRFFQ69G5FAV"));
   await pending;
 
   equal(setupDispatches, 0, "a disposed workflow must not start setup");
@@ -126,7 +126,7 @@ test("V04 a late setup success after disposal exposes no receipt", async () => {
   }
   equal(controller.snapshot.stage, "creatingSetupLink");
   controller.dispose();
-  setup.resolve(setupReady("01ARZ3NDEKTSV4RRFFQ69G5FAV", "https://setup/a"));
+  setup.resolve(setupReady("U01ARZ3NDEKTSV4RRFFQ69G5FAV", "https://setup/a"));
   await pending;
 
   equal(
@@ -149,7 +149,7 @@ test("V06 a busy workflow cannot start another account", async () => {
     false,
     "starting another account while a create is pending must be refused",
   );
-  create.resolve(createdUser("01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+  create.resolve(createdUser("U01ARZ3NDEKTSV4RRFFQ69G5FAV"));
   await pending;
 });
 
@@ -180,13 +180,13 @@ test("V05 a denied setup leaves the account committed and retry available", asyn
   const controller = new UserCreationController(
     ports({
       createUser: () =>
-        Promise.resolve(createdUser("01ARZ3NDEKTSV4RRFFQ69G5FAV", "A")),
+        Promise.resolve(createdUser("U01ARZ3NDEKTSV4RRFFQ69G5FAV", "A")),
       createSetupLink: () => {
         setupAttempts += 1;
         return setupAttempts === 1
           ? Promise.reject(denial())
           : Promise.resolve(
-              setupReady("01ARZ3NDEKTSV4RRFFQ69G5FAV", "https://setup/a"),
+              setupReady("U01ARZ3NDEKTSV4RRFFQ69G5FAV", "https://setup/a"),
             );
       },
     }),
@@ -197,7 +197,7 @@ test("V05 a denied setup leaves the account committed and retry available", asyn
   equal(controller.snapshot.setupDenied, true);
   equal(
     controller.snapshot.createdUser?.userId,
-    "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    "U01ARZ3NDEKTSV4RRFFQ69G5FAV",
     "the account stays committed after a denied setup step",
   );
   equal(
@@ -214,7 +214,7 @@ test("V05 a denied setup leaves the account committed and retry available", asyn
   const receipt = controller.snapshot.setupReceipt as {
     userId: string;
   } | null;
-  equal(receipt?.userId, "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+  equal(receipt?.userId, "U01ARZ3NDEKTSV4RRFFQ69G5FAV");
   equal(controller.snapshot.setupDenied, false);
 });
 
@@ -224,7 +224,7 @@ test("V05 a retry never calls Users.Create again", async () => {
     ports({
       createUser: () => {
         createDispatches += 1;
-        return Promise.resolve(createdUser("01ARZ3NDEKTSV4RRFFQ69G5FAV", "A"));
+        return Promise.resolve(createdUser("U01ARZ3NDEKTSV4RRFFQ69G5FAV", "A"));
       },
       createSetupLink: () => Promise.reject(denial()),
     }),
@@ -262,13 +262,13 @@ test("V06 clearReceipt keeps the account and rebases the workflow", async () => 
   const before = controller.snapshot.setupReceipt as {
     userId: string;
   } | null;
-  equal(before?.userId, "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+  equal(before?.userId, "U01ARZ3NDEKTSV4RRFFQ69G5FAV");
   controller.clearReceipt();
   equal(controller.snapshot.setupReceipt, null);
   equal(controller.snapshot.stage, "userCreated");
   equal(
     controller.snapshot.createdUser?.userId,
-    "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    "U01ARZ3NDEKTSV4RRFFQ69G5FAV",
     "the account identity survives clearing a one-time receipt",
   );
 });
@@ -279,7 +279,7 @@ test("a blank username is rejected before any dispatch", async () => {
     ports({
       createUser: () => {
         dispatches += 1;
-        return Promise.resolve(createdUser("01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+        return Promise.resolve(createdUser("U01ARZ3NDEKTSV4RRFFQ69G5FAV"));
       },
     }),
   );

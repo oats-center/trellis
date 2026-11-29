@@ -1,8 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { apis } from "$lib/trellis-apis";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { getTrellis } from "$lib/trellis";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
   import { canPerform } from "$lib/console/operations.ts";
@@ -18,6 +16,7 @@
   import Notice from "$lib/components/Notice.svelte";
   import PageToolbar from "$lib/components/PageToolbar.svelte";
   import LoadingState from "$lib/components/LoadingState.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   type Api = apis.auth.ApisListOutput["items"][number];
   const trellis = getTrellis();
@@ -173,7 +172,7 @@
         ).toString(),
         roleEdits: JSON.parse(roleEdits),
         mappingEdits: JSON.parse(mappingEdits),
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       };
       const response = force
         ? await trellis

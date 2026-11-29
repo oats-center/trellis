@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { isErr } from "@oatscenter/result";
   import { apis } from "$lib/trellis-apis";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
@@ -22,6 +20,7 @@
   import PageToolbar from "$lib/components/PageToolbar.svelte";
   import Panel from "$lib/components/Panel.svelte";
   import { getAuthenticatedUser, getTrellis } from "$lib/trellis";
+  import { newId } from "@oatscenter/trellis";
 
   type IdentityRecord = apis.auth.UserIdentitiesListOutput["items"][number];
   const trellis = getTrellis();
@@ -106,12 +105,12 @@
                 ].input.decode({
                   pictureProviderId: providerId,
                   expectedRevision: user.account.profileRevision,
-                  idempotencyKey: codecs.ulid.decode(ulid()),
+                  idempotencyKey: newId("idempotencyKey"),
                 }).pictureProviderId,
               }
             : { useGravatar: true }),
           expectedRevision: user.account.profileRevision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       user = response.user;
@@ -149,7 +148,7 @@
       await trellis
         .userIdentitiesUnlink({
           identityId: identity.identityId,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       notifications.success(`${title} disconnected`);
@@ -177,7 +176,7 @@
         "rpc:Users.IdentityLink.Create"
       ].input.decode({
         providerId,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const response = await trellis.usersIdentityLinkCreate(input).orThrow();
       window.location.assign(response.authorizationUrl);
@@ -213,7 +212,7 @@
       await trellis
         .usersPasswordChange({
           currentPassword,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
           newPassword,
         })
         .orThrow();
@@ -258,7 +257,7 @@
           email: email && email !== user.email ? email : undefined,
           clearEmail: !email && !!user.email ? true : undefined,
           expectedRevision: user.account.profileRevision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       user = response.user;

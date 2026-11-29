@@ -3,10 +3,8 @@ import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import { TextDecoderStream } from "node:stream/web";
 import { test } from "node:test";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import {
   apps,
   participants,
@@ -34,7 +32,7 @@ test("Rust downloads survive growth and open after the original attachment close
       await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
         grantId: grant.grantId,
         expectedRevision: grant.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const caller = await runtime.connectClient({
         name: "rust-transfer-caller",
@@ -258,7 +256,7 @@ test("Rust downloads survive growth and open after the original attachment close
           principalId: grant.principalId,
           capabilityId,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         child.stdin.write("REFRESH\n");
         await runtime.waitFor(() =>

@@ -1,13 +1,11 @@
 import { PermissionViolationError } from "@nats-io/nats-core";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { connectNativeSession } from "@oatscenter/trellis/native";
 import { TrellisService } from "@oatscenter/trellis/service";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import {
   apps as v1Apps,
@@ -143,7 +141,7 @@ test(
       assert(previousAttachment);
       await runtime.callAdminRpc("authConnectionsKick", {
         attachmentId: previousAttachment.attachmentId,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await runtime.waitFor(
         async () => {

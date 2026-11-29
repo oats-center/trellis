@@ -1374,7 +1374,10 @@ function invokeOperation<
 > {
   return AsyncResult.from(
     (async () => {
+      const badInvocation =
+        invocationId !== undefined && isErr(parseId(invocationId, "operation"));
       if (
+        badInvocation ||
         (targetDeploymentId !== undefined &&
           (typeof targetDeploymentId !== "string" ||
             isErr(
@@ -1384,15 +1387,14 @@ function invokeOperation<
                 "deviceDeployment",
               ),
             ) ||
-            invocationId === undefined)) ||
-        (invocationId !== undefined &&
-          isErr(parseId(invocationId, "operation")))
+            invocationId === undefined))
       ) {
         return err(
           createTransportError({
             code: "trellis.operation.invalid_start",
-            message:
-              "Operation start requires a canonical invocation ULID and a valid explicit deployment.",
+            message: badInvocation
+              ? `The invocation ID ${invocationId} is not an operation ID: O followed by a ULID, as newId("operation") makes.`
+              : "A targeted operation start needs a service or device deployment ID and an operation ID (O followed by a ULID).",
             hint: "Persist the deployment, invocation ID, and identical input before the first targeted request.",
           }),
         );

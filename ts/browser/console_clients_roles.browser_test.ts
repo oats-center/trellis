@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { API as authApi } from "../packages/trellis/internal_sdk/generated/apis/auth/mod.js";
 
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
@@ -11,6 +10,7 @@ import {
   launchProfile,
   openConsole,
 } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 test("Console creates, reloads, disables and deletes an OAuth client and creates a capability role", async () => {
   await withTrellisRuntime(async (runtime) => {
@@ -145,7 +145,7 @@ test("a refused role delete keeps unsaved edits and shows a title changed meanwh
         description: "",
         capabilityIds,
         assignToNewUsers: false,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       }),
     );
     // Another administrator renames the role.
@@ -159,7 +159,7 @@ test("a refused role delete keeps unsaved edits and shows a title changed meanwh
           description: "",
           capabilityIds,
           assignToNewUsers: false,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         }),
       ));
     };

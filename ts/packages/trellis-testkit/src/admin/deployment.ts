@@ -1,6 +1,5 @@
-import { createAuth } from "@oatscenter/trellis";
+import { createAuth, newId } from "@oatscenter/trellis";
 import { codecs } from "@oatscenter/trellis/generated";
-import { ulid } from "ulid";
 import { generateSessionSeed } from "../auth/random.ts";
 import type {
   TrellisTestParticipantApproval,
@@ -95,7 +94,7 @@ export async function installParticipant(
       expectedAcceptedRevision: review.currentAcceptedRevision ?? 0n,
       mappingEdits: [],
       roleEdits: [],
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     context.acceptedApis.set(api.identity, evidence.rootDigest);
   }
@@ -123,7 +122,7 @@ export async function createDeployment(
       args.contract.packageEvidence,
     ),
     ...(args.acknowledgeSharedApis ? { acknowledgeSharedApis: true } : {}),
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
   });
   context.deploymentIds.set(deployment, created.deploymentId);
   context.deploymentParticipants.set(deployment, args.contract.identity);
@@ -164,7 +163,7 @@ export async function applyParticipant(
         args.contract.packageEvidence,
       ),
       ...(args.acknowledgeSharedApis ? { acknowledgeSharedApis: true } : {}),
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     context.deploymentRevisions.set(deploymentId, applied.revision);
     context.deploymentDigests.set(
@@ -226,7 +225,7 @@ export async function provisionServiceInstanceOnly(
     deploymentId,
     identityPublicKey: auth.sessionKey,
     title: "service",
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
   });
   return { seed, sessionKey: auth.sessionKey, instanceId: instance.instanceId };
 }

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ulid } from "ulid";
 
 import { portableBackend } from "./crypto.ts";
 import {
@@ -10,6 +9,7 @@ import {
 } from "./session_proof.ts";
 import { base64urlDecode, base64urlEncode, sha256 } from "./utils.ts";
 import vectors from "../../../../integration/fixtures/protocol/ed25519/vectors.json" with { type: "json" };
+import { newId } from "../values.ts";
 
 function fromHex(hex: string): Uint8Array {
   return new Uint8Array(
@@ -55,13 +55,13 @@ test("portable Ed25519 interoperates with the Rust protocol boundary", async () 
     purpose: "deviceEnrollment",
     origin: "https://trellis.example",
     unsignedRequest: {
-      requestId: ulid(),
+      requestId: newId("request"),
       iat,
       identityKeyId: base64urlEncode(
         await sha256(base64urlDecode(signer.publicKey)),
       ),
       sessionKey: signer.publicKey,
-      connectionId: ulid(),
+      connectionId: newId("connection"),
       participantId: "test.portable",
     },
   };

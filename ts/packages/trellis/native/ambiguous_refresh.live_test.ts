@@ -8,10 +8,9 @@ import { join } from "node:path";
 import { TLSSocket } from "node:tls";
 import { test } from "node:test";
 import { createInterface } from "node:readline";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { withTrellisRuntime } from "../../../integration/_support/runtime.ts";
 import { discoverNativeOAuth } from "../native.ts";
+import { newId } from "../values.ts";
 
 /** A short activation delay, an ordinary setting, keeps the rotation quick. */
 const quickActivation = { authorization: { issuerActivationDelaySeconds: 1 } };
@@ -197,7 +196,7 @@ test(
           await new Promise((resolve) => setTimeout(resolve, 20));
         const rotated = await runtime.callAdminRpc("authIssuersRotate", {
           expectedCurrentKeyId: rotate.slice("rotate ".length),
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         // A rotation announces its key and activates it after the activation
         // delay. Only a successor signed by the new key makes the client

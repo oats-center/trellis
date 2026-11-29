@@ -1195,10 +1195,18 @@ export function liveNegotiateMaxDataBodyBytes(
   return protocolWasm.live_negotiate_max_data_body_bytes(consumer, provider);
 }
 
-/** Generate one canonical nonce from the shared Rust RNG. */
-export function liveGenerateNonce(): string {
+/**
+ * Generate one Live nonce from the shared Rust RNG: the kind's prefix (`LS`,
+ * `LO` or `LC`), then 128 random bits.
+ *
+ * @param kind Whether it names a session, an open, or a challenge.
+ * @returns The nonce.
+ */
+export function liveGenerateNonce(
+  kind: "session" | "open" | "challenge",
+): string {
   initializeProtocolWasmSync();
-  return protocolWasm.live_generate_nonce();
+  return protocolWasm.live_generate_nonce(kind);
 }
 
 /** Derive the exact live delivery subject through the shared protocol. */

@@ -1,12 +1,11 @@
 <script lang="ts">
   import { type apis } from "$lib/trellis-apis";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { onMount } from "svelte";
   import { getTrellis } from "$lib/trellis";
   import { classifyMutationError } from "$lib/console/mutation.ts";
   import { projectConsoleError } from "$lib/console/display_value.ts";
   import PublishedPackagePicker from "$lib/components/PublishedPackagePicker.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   type Deployment = apis.auth.DeploymentsGetOutput["deployment"];
 
@@ -76,7 +75,7 @@
           ...(unauthenticated && unauthenticatedUnderstood
             ? { acknowledgeUnauthenticatedWebhooks: true }
             : {}),
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       if (disposed) return;

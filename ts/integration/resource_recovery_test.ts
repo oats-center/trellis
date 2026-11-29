@@ -4,9 +4,8 @@ import { test } from "node:test";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { credsAuthenticator } from "@nats-io/nats-core";
 import { connect } from "@nats-io/transport-node";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
-import { ulid } from "ulid";
 import { participants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
 
@@ -36,7 +35,7 @@ test("deployment disable and enable preserve KV data and queued work", async () 
       const disabled = await runtime.callAdminRpc("authDeploymentsDisable", {
         deploymentId: codecs.ulid.decode(identity.deploymentId),
         expectedRevision: current.deployment.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await service.stop();
       await exit;
@@ -49,7 +48,7 @@ test("deployment disable and enable preserve KV data and queued work", async () 
       await runtime.callAdminRpc("authDeploymentsEnable", {
         deploymentId: codecs.ulid.decode(identity.deploymentId),
         expectedRevision: disabled.deployment.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       service = await TrellisService.connect({
         trellisUrl: runtime.trellisUrl,

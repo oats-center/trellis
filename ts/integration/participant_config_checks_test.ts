@@ -24,6 +24,7 @@ import {
   participants,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 const participant = participants.ConfiguredService.participant;
 type Runtime = Parameters<Parameters<typeof withTrellisRuntime>[0]>[0];
@@ -50,7 +51,7 @@ async function settingsOf(
         target,
         ...change,
         ...(revision === undefined ? {} : { expectedRevision: revision }),
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
     },
     /** The instance's settings status once `matches` accepts it. */
@@ -153,7 +154,7 @@ test("a check refuses a live change, which leaves the service as it was until a 
         target: settings.target,
         revision: 1,
         expectedRevision: refused.revision!,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await settings.status(
         (status) =>

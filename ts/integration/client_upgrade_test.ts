@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import type { AppRequestDescriptor } from "@oatscenter/trellis/generated";
 import {
   connectNativeClient,
@@ -123,7 +121,7 @@ test("native request expansion and revised capability meaning require fresh expl
         principalId: grant.principalId,
         capabilityId: apps.Caller.request.requiredCapabilities[0],
         expectedRevision: grant.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const current = await login(revised.Caller.request);
       assert.notEqual(current.grantId, expanded.grantId);

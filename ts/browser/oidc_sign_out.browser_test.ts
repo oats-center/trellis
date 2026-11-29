@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { chromium, type Page } from "playwright";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import { apis } from "../packages/trellis-testkit/trellis/index.js";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
@@ -16,6 +15,7 @@ import {
   waitForConsoleConnected,
 } from "./browser_test_support.ts";
 import { startDex } from "./dex_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 // Signing out of the Console ends the Portal login but not the provider's own
 // session. This catches the next OIDC sign-in from that browser going to the
@@ -94,7 +94,7 @@ test(
             username: "person",
             displayName: "Person",
             identities: [{ providerId: provider.providerId, subject }],
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           }),
         );
 

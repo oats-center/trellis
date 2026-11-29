@@ -147,7 +147,7 @@ test(
           const id = () => ulid();
           const cases: [string, string, "accepted" | "refused"][] = [
             ["an operation ID", `O${id()}`, "accepted"],
-            ["a bare ID, as earlier releases made", id(), "accepted"],
+            ["a bare ULID", id(), "refused"],
             ["a user ID", `U${id()}`, "refused"],
             ["a session ID", `SE${id()}`, "refused"],
             ["a prefix no kind has", `ZZ${id()}`, "refused"],

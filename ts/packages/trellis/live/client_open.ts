@@ -106,7 +106,7 @@ function singletonHeader(
 }
 
 function inbox(prefix: string): string {
-  return `${prefix}.${liveGenerateNonce()}`;
+  return `${prefix}.${liveGenerateNonce("open")}`;
 }
 
 function proofHeaders(proof: LiveProof, sessionKey: string) {
@@ -223,7 +223,7 @@ export async function openLive<T>(
   subject: string,
   inputJson: string,
 ): Promise<LiveSubscription<T>> {
-  const openId = liveGenerateNonce();
+  const openId = liveGenerateNonce("open");
   const maxPayload = Number(host.nats.info?.max_payload ?? C.windowBytes);
   const body = JSON.stringify({
     format: LIVE_VERSION,
@@ -249,7 +249,7 @@ export async function openLiveOperationWatch<T>(
   controlSubject: string,
   args: { operationId: string; includeUpdates?: boolean },
 ): Promise<LiveSubscription<T>> {
-  const openId = liveGenerateNonce();
+  const openId = liveGenerateNonce("open");
   const maxPayload = Number(host.nats.info?.max_payload ?? C.windowBytes);
   const body = JSON.stringify({
     action: "watch",

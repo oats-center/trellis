@@ -10,7 +10,6 @@ import { once } from "node:events";
 import { test } from "node:test";
 import { withTrellisRuntime } from "../../../integration/_support/runtime.ts";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import {
   apps,
@@ -34,6 +33,7 @@ import {
 import { connectNativeClient } from "../native.ts";
 import { TransportError, createAuth } from "../portable.ts";
 import { TrellisService } from "../service/mod.ts";
+import { newId } from "@oatscenter/trellis";
 
 const echoCapability = "localhost/runtime-trellis.runtime.v1:echo.call";
 type ReplyFrame = Extract<NatsOp, { kind: "msg" }>;
@@ -225,7 +225,7 @@ test(
             expectedAcceptedRevision: review.currentAcceptedRevision ?? 0n,
             mappingEdits: [],
             roleEdits: [],
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         const { deployment } = await admin
@@ -234,7 +234,7 @@ test(
             kind: provider.kind,
             participantId: provider.identity,
             packageEvidence: evidence,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         const seed = generateSessionSeed();
@@ -244,7 +244,7 @@ test(
             deploymentId: deployment.deploymentId,
             identityPublicKey: providerAuth.sessionKey,
             title: "forged reply provider",
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         const service = await TrellisService.connect({
@@ -263,7 +263,7 @@ test(
             username: `forged-reply-${ulid()}`,
             password: subjectPassword,
             displayName: "Forged reply subject",
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         assert(user.account);
@@ -272,7 +272,7 @@ test(
             principalId: user.principalId,
             capabilityId: echoCapability,
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
 
@@ -292,7 +292,7 @@ test(
                 impliedConsent: [],
                 development: true,
                 expectedRevision: 0n,
-                idempotencyKey: codecs.ulid.decode(ulid()),
+                idempotencyKey: newId("idempotencyKey"),
               })
               .orThrow();
             login = await loginNativeTestClient({
@@ -351,7 +351,7 @@ test(
                   `"requestId":${JSON.stringify(response.requestId)}`,
                 ),
                 replacement: Buffer.from(
-                  `"requestId":${JSON.stringify(ulid())}`,
+                  `"requestId":${JSON.stringify(newId("request"))}`,
                 ),
               };
             },

@@ -27,8 +27,10 @@ type OpenEnum<T extends string> =
   T | (string & { readonly __openEnum?: never });
 /** An IDL `timestamp`: a canonical UTC RFC 3339 string. */
 export type Timestamp = string & { readonly __timestamp: unique symbol };
-/** An IDL `ulid`: a canonical ULID string, optionally after its kind's one- or two-letter prefix. */
+/** An IDL `ulid`: an ID Trellis makes, the one- or two-letter prefix naming its kind, then a canonical ULID. */
 export type Ulid = string & { readonly __ulid: unique symbol };
+/** An IDL `bare_ulid`: a canonical ULID with no prefix, for a service's own records. */
+export type BareUlid = string & { readonly __bareUlid: unique symbol };
 type OptionalCodec<T> = Codec<T | undefined> & Readonly<{ optional: true }>;
 type ModelField = Codec<unknown> | OptionalCodec<unknown>;
 type ModelValue<F extends Readonly<Record<string, ModelField>>> = {
@@ -165,7 +167,8 @@ function timestamp(value: unknown): Timestamp {
   return `${canonical}${digits ? `.${digits}` : ""}Z` as Timestamp;
 }
 
-const ulidPattern = /^(?:[A-Z]{1,2})?[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+const ulidPattern = /^[A-Z]{1,2}[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+const bareUlidPattern = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 
 /** Declared IDL constraints a generated codec enforces. */
 type Limits = Readonly<{
@@ -274,6 +277,11 @@ export const codecs = Object.freeze({
   ulid: codec<Ulid>((value) =>
     typeof value === "string" && ulidPattern.test(value)
       ? (value as Ulid)
+      : fail("ID: its kind's prefix, then a canonical ULID"),
+  ),
+  bareUlid: codec<BareUlid>((value) =>
+    typeof value === "string" && bareUlidPattern.test(value)
+      ? (value as BareUlid)
       : fail("canonical ULID"),
   ),
   json: codec<JsonValue>(jsonValue),

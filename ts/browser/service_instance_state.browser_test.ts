@@ -6,8 +6,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { TrellisService } from "@oatscenter/trellis/service";
 import { participants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { participants as extendedParticipants } from "../../integration/fixtures/runtime-pinned/packages/runtime-trellis/index.js";
@@ -19,6 +17,7 @@ import {
   loginCliAsAdministrator,
 } from "./browser_test_support.ts";
 import { openConsoleAsRuntimeAdmin } from "./console_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 type Listed = {
   instanceId: string;
@@ -128,7 +127,7 @@ test("the Console and the CLI show both instances and their states while one bui
         updateId: pending.updateId,
         decision: "approved",
         expectedRevision: pending.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       fresh = await connecting;
       const freshExit = fresh.wait().catch((error: unknown) => error);

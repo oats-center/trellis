@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { isErr } from "@oatscenter/result";
   import { apis } from "$lib/trellis-apis";
   import { resolve } from "$lib/console_paths";
@@ -18,6 +16,7 @@
   import Panel from "$lib/components/Panel.svelte";
   import { getNotifications } from "$lib/notifications.svelte";
   import { getTrellis } from "$lib/trellis";
+  import { newId } from "@oatscenter/trellis";
 
   type Deployment = apis.auth.DeploymentsListOutput["items"][number];
 
@@ -124,7 +123,7 @@
     const target = selectedDeployment;
     if (!target || pending || loading || error) return;
     const requestedAtCapture = requestedDeploymentId;
-    const key = codecs.ulid.decode(ulid());
+    const key = newId("idempotencyKey");
     const intent = captureIntent<DisableInput>({
       operation: "deploymentsDisable",
       targetId: target.deploymentId,

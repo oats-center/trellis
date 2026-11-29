@@ -27,6 +27,7 @@ import {
   wireNatsGate,
 } from "./console_test_support.ts";
 import { API as authApi } from "../packages/trellis/internal_sdk/generated/apis/auth/mod.js";
+import { newId } from "@oatscenter/trellis";
 
 const fixtureIdl = ["trellis.toml", "contract.trellis"].map((name) =>
   fileURLToPath(
@@ -1236,7 +1237,7 @@ test("a late refusal to remove a waiting service never touches the next service'
           identityPublicKey: Buffer.from(
             nacl.sign.keyPair.fromSeed(randomBytes(32)).publicKey,
           ).toString("base64url"),
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
       ).claim;
     const first = await create(`Alpha ${suffix}`);
@@ -1267,7 +1268,7 @@ test("a late refusal to remove a waiting service never touches the next service'
       await runtime.callAdminRpc("authServiceClaimsRemove", {
         claimId: first.claimId,
         expectedRevision: first.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const held = wired.gate.armNextReply(removeSubject);
       await main.getByRole("button", { name: "Remove", exact: true }).click();

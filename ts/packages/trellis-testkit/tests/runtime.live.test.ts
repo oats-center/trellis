@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { lstat } from "node:fs/promises";
 import { test } from "node:test";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { TrellisTestRuntime } from "../index.ts";
+import { newId } from "@oatscenter/trellis";
 
 test(
   "password-setup link admits a Node administrator and credentials survive restart",
@@ -41,7 +41,7 @@ test(
         username,
         displayName: "Node lifecycle user",
         password: `native-password-${ulid()}`,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       };
       const { user } = await runtime.callAdminRpc("authUsersCreate", input);
       await runtime.restart();

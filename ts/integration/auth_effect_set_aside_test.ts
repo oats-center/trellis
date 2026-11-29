@@ -3,11 +3,10 @@ import { readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { codecs } from "@oatscenter/trellis/generated";
-import { ulid } from "ulid";
 
 import { adminParticipant } from "../packages/trellis-testkit/src/admin/methods.ts";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 // The Auth database refuses, for good, to finish one revocation's publication
 // effect (a trigger another process added aborts its removal). That effect
@@ -50,7 +49,7 @@ test(
         for (const session of [poisonedSession, otherSession]) {
           await runtime.callAdminRpc("authAuthorizationSessionsRevoke", {
             authorizationSessionId: session,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           });
         }
 

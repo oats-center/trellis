@@ -2,9 +2,14 @@ import { err, isErr, ok, type Result } from "@oatscenter/result";
 import { ulid } from "ulid";
 
 import { ValidationError } from "./errors/index.ts";
-import { codecs, type Timestamp, type Ulid } from "./generated_support.ts";
+import {
+  type BareUlid,
+  codecs,
+  type Timestamp,
+  type Ulid,
+} from "./generated_support.ts";
 
-export type { Timestamp, Ulid } from "./generated_support.ts";
+export type { BareUlid, Timestamp, Ulid } from "./generated_support.ts";
 
 function parse<T>(
   decode: (value: unknown) => T,
@@ -44,19 +49,33 @@ export function parseTimestamp(
 }
 
 /**
- * A new IDL `ulid`.
+ * A new IDL `bare_ulid`, for a record of the service's own. Every ID Trellis
+ * makes is a `ulid` with its kind's prefix instead; see {@link newId}.
  *
- * @returns A freshly generated canonical ULID.
+ * @returns A freshly generated canonical ULID with no prefix.
  */
-export function newUlid(): Ulid {
-  return codecs.ulid.decode(ulid());
+export function newBareUlid(): BareUlid {
+  return codecs.bareUlid.decode(ulid());
 }
 
 /**
- * Parse a string into the IDL `ulid` type.
+ * Parse a string into the IDL `bare_ulid` type.
  *
- * @param value A canonical (uppercase Crockford base32) ULID.
+ * @param value A canonical (uppercase Crockford base32) ULID with no prefix.
  * @returns The ULID, or a `ValidationError`.
+ */
+export function parseBareUlid(
+  value: string,
+): Result<BareUlid, ValidationError> {
+  return parse(codecs.bareUlid.decode, value);
+}
+
+/**
+ * Parse a string into the IDL `ulid` type: an ID of any kind, its prefix
+ * followed by a canonical ULID. Use {@link parseId} to require a kind.
+ *
+ * @param value An ID, such as `U01JD4Y9Q8B4N4R4E9B4S7G3T2`.
+ * @returns The ID, or a `ValidationError`.
  */
 export function parseUlid(value: string): Result<Ulid, ValidationError> {
   return parse(codecs.ulid.decode, value);
@@ -85,6 +104,30 @@ export const ID_PREFIXES = Object.freeze({
   oidcRoleMapping: "OM",
   linkedSignIn: "L",
   export: "X",
+  request: "RQ",
+  errorReference: "ER",
+  event: "EV",
+  audit: "AU",
+  idempotencyKey: "IK",
+  allocation: "AL",
+  installation: "IN",
+  webhookDelivery: "WD",
+  webhookAttempt: "WA",
+  heartbeat: "HB",
+  oauthGrant: "OG",
+  portalSession: "PS",
+  oauthTransaction: "OT",
+  enforcementWork: "WK",
+  attachment: "AT",
+  connection: "CN",
+  consentPresentation: "CP",
+  providerNotice: "NT",
+  owner: "OW",
+  jobSubmission: "JS",
+  jobWait: "JW",
+  projection: "PJ",
+  processInstance: "PI",
+  accountFlow: "AF",
 } as const);
 
 /** A kind of ID Trellis makes. */

@@ -5,12 +5,12 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ulid } from "ulid";
 import { codecs } from "@oatscenter/trellis/generated";
 import { TrellisService } from "@oatscenter/trellis/service";
 import { participants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { participants as extendedParticipants } from "../../integration/fixtures/runtime-pinned/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 test("a connected instance lists the update it waits on, then nothing once it serves", async () => {
   await withTrellisRuntime(async (runtime) => {
@@ -60,7 +60,7 @@ test("a connected instance lists the update it waits on, then nothing once it se
       updateId: pending.updateId,
       decision: "approved",
       expectedRevision: pending.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const service = await connecting;
     try {
@@ -106,7 +106,7 @@ test("a connected instance missing required settings names them", async () => {
       target: { deploymentId: codecs.ulid.decode(key.deploymentId) },
       values: { endpoint: "https://one.example" },
       secrets: { apiKey: "k1" },
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const service = await connecting;
     try {

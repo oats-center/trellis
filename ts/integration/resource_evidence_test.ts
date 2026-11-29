@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { codecs } from "@oatscenter/trellis/generated";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { ulid } from "ulid";
 import { API as authApi } from "../packages/trellis-testkit/trellis/apis/auth/mod.js";
 import { types } from "../packages/trellis-testkit/trellis/index.js";
 import { test } from "node:test";
@@ -90,7 +89,7 @@ test("identical deployment apply retains keyed Jobs and durable Events evidence"
         packageEvidence: types.AuthPackageEvidenceCodec.decode(
           contract.packageEvidence,
         ),
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       assert(applied.deployment.revision > current.deployment.revision);
       const queues = await jobs
@@ -163,7 +162,7 @@ test("identical deployment apply retains keyed Jobs and durable Events evidence"
         packageEvidence: types.AuthPackageEvidenceCodec.decode(
           pinnedParticipants.Provider.participant.packageEvidence,
         ),
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await runtime.callAdminRpc("authDeploymentsApply", {
         deploymentId: ownerId,
@@ -171,7 +170,7 @@ test("identical deployment apply retains keyed Jobs and durable Events evidence"
         packageEvidence: types.AuthPackageEvidenceCodec.decode(
           pinnedParticipants.Provider.participant.packageEvidence,
         ),
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const detachedJobs = await jobs
         .resourceBindingsQuery({ kind: "jobQueue", ownerId })
@@ -262,7 +261,7 @@ test("resource evidence is paginated, current, and isolated by Jobs/Events capab
         authApi.actions["rpc:Deployments.Disable"].input.decode({
           deploymentId: key.deploymentId,
           expectedRevision: deployment.revision.toString(),
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         }),
       );
       const disabled = await jobs

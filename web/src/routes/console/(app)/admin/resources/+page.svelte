@@ -1,7 +1,5 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import type { apis } from "$lib/trellis-apis";
   import { getTrellis } from "$lib/trellis";
   import {
@@ -28,6 +26,7 @@
   import Pager from "$lib/components/Pager.svelte";
   import StatusBadge from "$lib/components/StatusBadge.svelte";
   import { humanizeName } from "$lib/format";
+  import { newId } from "@oatscenter/trellis";
 
   type Resource = apis.auth.ResourcesListOutput["items"][number];
   const trellis = getTrellis();
@@ -126,7 +125,7 @@
       input: Object.freeze({
         resourceId: resource.resourceId,
         expectedRevision: resource.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       }) satisfies apis.auth.ResourcesRemoveInput,
       name: resource.localName,
       owner: `${resource.ownerKind} ${resource.ownerId}`,

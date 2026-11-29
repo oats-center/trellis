@@ -9,7 +9,6 @@ import { fileURLToPath } from "node:url";
 import { type Browser, chromium } from "playwright";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { build } from "vite";
 
 import { participants as breakingProviders } from "../../integration/fixtures/client-upgrade-breaking/packages/client-upgrade/index.js";
@@ -22,6 +21,7 @@ import { Result } from "../packages/result/mod.ts";
 import { types } from "../packages/trellis-testkit/trellis/index.js";
 import { TrellisService } from "../packages/trellis/service/mod.ts";
 import { browserRuntimeOptions } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 test("browser consent renewal and incompatible API recovery retain the authenticated Portal login", async () => {
   const directory = await mkdtemp(join(tmpdir(), "trellis-browser-upgrade-"));
@@ -98,7 +98,7 @@ test("browser consent renewal and incompatible API recovery retain the authentic
             development: true,
             impliedConsent: [],
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           });
           const {
             user: { principalId },
@@ -111,7 +111,7 @@ test("browser consent renewal and incompatible API recovery retain the authentic
               principalId,
               capabilityId,
               expectedRevision: 0n,
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             });
           }
           let loginSessionId: string | undefined;
@@ -149,7 +149,7 @@ test("browser consent renewal and incompatible API recovery retain the authentic
                   acknowledgeConsentImpact: true,
                   roleEdits: [],
                   mappingEdits: [],
-                  idempotencyKey: codecs.ulid.decode(ulid()),
+                  idempotencyKey: newId("idempotencyKey"),
                 });
                 await runtime.contracts.apply({ contract });
               } else {
@@ -169,7 +169,7 @@ test("browser consent renewal and incompatible API recovery retain the authentic
                 capabilityId:
                   apps.BrowserCaller.request.requiredCapabilities[0],
                 expectedRevision: grants.items[0].revision,
-                idempotencyKey: codecs.ulid.decode(ulid()),
+                idempotencyKey: newId("idempotencyKey"),
               });
               if (variant === "breaking") {
                 await service.stop();

@@ -15,11 +15,11 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { ulid } from "ulid";
 import { codecs } from "../../packages/trellis/generated.ts";
 import { TrellisTestRuntime } from "../../packages/trellis-testkit/index.ts";
 import { participants as serviceParticipants } from "../../../demos/ts/service/trellis/index.js";
 import { participants as deviceParticipants } from "../../../demos/ts/device/trellis/index.js";
+import { newId } from "../../packages/trellis/values.ts";
 
 const repository = fileURLToPath(new URL("../../../", import.meta.url));
 const isolated = await mkdtemp(join(tmpdir(), "trellis-demos-"));
@@ -115,7 +115,7 @@ try {
     const provisioned = await runtime.devices.provision({
       deploymentId: codecs.ulid.decode(deployment.deploymentId),
       title: "Native demo device",
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     assert(provisioned.provisioningSecret);
     // Spawned demos trust exactly this runtime's installation CA.
@@ -195,7 +195,7 @@ try {
               confirmationCode,
               expectedRevision: review.revision,
               decision: "approved",
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             });
             approved = true;
           }

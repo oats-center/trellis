@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ulid } from "ulid";
 import { trellisCrypto } from "./crypto.ts";
 import {
   parseSessionProof,
@@ -9,6 +8,7 @@ import {
   verifySessionProof,
 } from "./session_proof.ts";
 import { base64urlDecode, base64urlEncode, sha256 } from "./utils.ts";
+import { newId } from "../values.ts";
 
 async function identity() {
   const privateKey = await (
@@ -31,8 +31,8 @@ test("WebCrypto device-enrollment signatures bind the complete request in Rust",
     unsignedRequest: {
       identityKeyId: owner.keyId,
       sessionKey: session.publicKey,
-      connectionId: ulid(),
-      requestId: ulid(),
+      connectionId: newId("connection"),
+      requestId: newId("request"),
       iat,
       participantId: "example.device",
       name: "device one",
@@ -62,8 +62,8 @@ test("WebCrypto device-enrollment signatures bind the complete request in Rust",
   for (const [field, value] of Object.entries({
     identityKeyId: session.keyId,
     sessionKey: owner.publicKey,
-    connectionId: ulid(),
-    requestId: ulid(),
+    connectionId: newId("connection"),
+    requestId: newId("request"),
     iat: iat + 1,
     participantId: "example.other-device",
     name: "changed name",

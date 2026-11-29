@@ -156,7 +156,6 @@ import {
 import { parseSchema } from "../../codec.ts";
 import type { Codec } from "../../generated.ts";
 import { isJsonValue } from "../../participant_runtime/json.ts";
-import { ulid } from "ulid";
 import {
   JobManager as InternalJobManager,
   JobProcessError as InternalJobProcessError,
@@ -1852,7 +1851,7 @@ function createSqlOutboxJobEnqueueFacade<
             }),
           );
         }
-        const submissionId = ulid();
+        const submissionId = newId("jobSubmission");
         const jobId = newId("job");
         const submission = prepareJobSubmission({
           submissionId,
@@ -1909,7 +1908,7 @@ function createSqlOutboxJobEnqueueFacade<
             }),
           );
         }
-        const submissionId = ulid();
+        const submissionId = newId("jobSubmission");
         const jobId = newId("job");
         const submission = prepareJobSubmission({
           submissionId,
@@ -2908,7 +2907,7 @@ function createJobsFacade<
                   () => args.readHistory(queueType, job.id),
                 ),
               nats: args.nc,
-              instanceId: ulid(),
+              instanceId: newId("owner"),
               queueTypes: [queueType],
               queueConcurrency: {
                 [queueType]: registration.concurrency,

@@ -3,13 +3,12 @@ import { readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { codecs } from "@oatscenter/trellis/generated";
 import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
-import { ulid } from "ulid";
 
 import { apps } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { adminParticipant } from "../packages/trellis-testkit/src/admin/methods.ts";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 /** Auth's `enforcement` check in the platform's latest heartbeat, once `matches`. */
 function enforcementCheck(
@@ -90,7 +89,7 @@ test(
         );
         await runtime.callAdminRpc("authAuthorizationSessionsRevoke", {
           authorizationSessionId: session,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         const work = () =>
           database

@@ -15,7 +15,6 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type Browser, chromium } from "playwright";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { build } from "vite";
 
 import {
@@ -27,6 +26,7 @@ import { Result } from "../packages/result/mod.ts";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
 import { TrellisService } from "../packages/trellis/service/mod.ts";
 import { browserRuntimeOptions } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 type BrowserApp = {
   TrellisClient: typeof import("../packages/trellis/client_connect.ts").TrellisClient;
@@ -115,7 +115,7 @@ export { request } from "client-upgrade-fixture/apps/BrowserCaller";
             development: true,
             impliedConsent: [],
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           });
           const {
             user: { principalId },
@@ -126,7 +126,7 @@ export { request } from "client-upgrade-fixture/apps/BrowserCaller";
               principalId,
               capabilityId,
               expectedRevision: 0n,
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             });
           }
           browser = await chromium.launch({

@@ -3,8 +3,6 @@
   import PermissionGroups from "./PermissionGroups.svelte";
   import { capabilityArea } from "$lib/console/capability_areas.ts";
   import { onDestroy, untrack } from "svelte";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { apis } from "$lib/trellis-apis";
   import { getTrellis } from "$lib/trellis";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
@@ -17,6 +15,7 @@
   import Panel from "./Panel.svelte";
   import Notice from "./Notice.svelte";
   import LoadingState from "./LoadingState.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   let { principalId }: { principalId: apis.auth.UsersGetInput["userId"] } =
     $props();
@@ -175,7 +174,7 @@
               principalId: id,
               capabilityId: capability,
               expectedRevision: "0",
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
               ...expiry,
             }),
           )
@@ -237,7 +236,7 @@
       return;
     busy = true;
     actionError = null;
-    const key = codecs.ulid.decode(ulid());
+    const key = newId("idempotencyKey");
     try {
       const expiry =
         !existing && expiresAt
@@ -343,7 +342,7 @@
       const change = {
         principalId,
         expectedRevision: String(existing.revision),
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
         ...(expiresAt ? { expiresAt: new Date(expiresAt).toISOString() } : {}),
       };
       if (assignment)

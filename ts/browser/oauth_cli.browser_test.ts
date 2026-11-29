@@ -4,7 +4,6 @@ import { test } from "node:test";
 import { chromium } from "playwright";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { participants } from "../../integration/fixtures/client-upgrade/packages/client-upgrade/index.js";
 import { participants as runtimeParticipants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
@@ -15,6 +14,7 @@ import {
   startedServices,
 } from "./browser_test_support.ts";
 import { startDex } from "./dex_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 test(
   "CLI explicitly consents to administration, resumes custody, and manages clients, catalog revisions, service identities, Portal themes, and sign-in providers' pinned certificates",
@@ -43,7 +43,7 @@ test(
             development: true,
             redirectUris: ["http://localhost:49761/callback"],
             impliedConsent: [],
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           }),
         );
         const created = await run("clients", "put", requestPath);
@@ -63,7 +63,7 @@ test(
             development: true,
             redirectUris: ["http://localhost:49761/callback"],
             impliedConsent: [],
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           }),
         );
         await assert.rejects(run("clients", "put", requestPath));
@@ -280,7 +280,7 @@ test(
             development: true,
             redirectUris: ["http://127.0.0.1/callback"],
             impliedConsent: [],
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           }),
         );
         const runtimeSource = new URL(
@@ -308,7 +308,7 @@ test(
             development: true,
             redirectUris: ["http://127.0.0.1/replaced"],
             impliedConsent: [],
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           }),
         );
         await mkdir(`${directory}/broken`);

@@ -1,7 +1,5 @@
 <script lang="ts">
   import { apis } from "$lib/trellis-apis";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { onDestroy, untrack } from "svelte";
   import { getTrellis } from "$lib/trellis";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
@@ -14,6 +12,7 @@
   import LoadingState from "./LoadingState.svelte";
   import Notice from "./Notice.svelte";
   import Panel from "./Panel.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   type User = apis.auth.UsersGetOutput["user"];
   type Identity = apis.auth.UsersIdentitiesLinkOutput["identities"][number];
@@ -124,7 +123,7 @@
             userId: user.principalId,
             identity: { providerId: provider.providerId, subject: linked },
             expectedRevision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow(),
     );
@@ -150,7 +149,7 @@
               subject: identity.subject,
             },
             expectedRevision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow(),
     );

@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { checkDeviceActivation } from "@oatscenter/trellis/device";
 import {
   participants,
@@ -13,6 +11,7 @@ import {
   browserRuntimeOptions,
   launchProfile,
 } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 test("an administrator approves a device from its activation link", async () => {
   await withTrellisRuntime(async (runtime) => {
@@ -28,7 +27,7 @@ test("an administrator approves a device from its activation link", async () => 
     const provisioned = await runtime.devices.provision({
       deploymentId,
       title: "Loading dock sensor",
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     assert(provisioned.provisioningSecret);
     const activation = await checkDeviceActivation({

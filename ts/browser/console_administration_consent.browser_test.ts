@@ -4,7 +4,6 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import {
   connectNativeClient,
   discoverNativeOAuth,
@@ -18,6 +17,7 @@ import {
   browserRuntimeOptions,
   enterDeviceCode,
 } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 // Consent for an app that asks, here the CLI signing in with a device code.
 // Administration starts selected like any other optional access. "kept"
@@ -125,7 +125,7 @@ for (const selection of ["kept", "declined"] as const) {
           const created = await cli.usersCreate({
             username: `consented-${ulid().toLowerCase()}`,
             displayName: "Consented",
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           });
           strictEqual(created.isOk(), selection === "kept");
         } finally {

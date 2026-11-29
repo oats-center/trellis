@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ulid } from "ulid";
 import { codecs } from "@oatscenter/trellis/generated";
 
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
@@ -12,6 +11,7 @@ import {
   openConsoleAsRuntimeAdmin,
   seedServiceWithoutResources,
 } from "./console_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 test("an administrator issues an enrollment secret, sees it once, and revokes it", async () => {
   await withTrellisRuntime(async (runtime) => {
@@ -82,7 +82,7 @@ test("an administrator edits and revokes a secret past the first page, and a tit
           runtime.callAdminRpc("authEnrollmentSecretsIssue", {
             deploymentId: seeded.deploymentId,
             title: `Earlier ${batch * 20 + index}`,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           }),
         ),
       );
@@ -97,7 +97,7 @@ test("an administrator edits and revokes a secret past the first page, and a tit
         deploymentId: seeded.deploymentId,
         title: "Last issued",
         expiresAt: codecs.timestamp.decode(expiresAt),
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       },
     );
     const read = async () => {

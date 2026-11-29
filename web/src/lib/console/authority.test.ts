@@ -26,7 +26,7 @@ function ready(principalId: string): AuthorityLoadResult {
     ok: true,
     authority: READY_AUTHORITY,
     profile: {
-      principalId: codecs.ulid.decode("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+      principalId: codecs.ulid.decode("U01ARZ3NDEKTSV4RRFFQ69G5FAV"),
       displayName: principalId,
       emailVerified: false,
       account: {
@@ -34,7 +34,7 @@ function ready(principalId: string): AuthorityLoadResult {
         hasLocalPassword: true,
         profileRevision: 1n,
         principal: {
-          principalId: codecs.ulid.decode("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+          principalId: codecs.ulid.decode("U01ARZ3NDEKTSV4RRFFQ69G5FAV"),
           title: principalId,
           enabled: true,
           kind: "user",
@@ -97,7 +97,7 @@ test("U22 revalidation stops readiness immediately", async () => {
   );
 
   const firstReload = core.reload();
-  first.resolve(ready("01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+  first.resolve(ready("U01ARZ3NDEKTSV4RRFFQ69G5FAV"));
   await firstReload;
   equal(core.snapshot.state, "ready");
 
@@ -112,7 +112,7 @@ test("U22 revalidation stops readiness immediately", async () => {
     READY_AUTHORITY,
     "what the shell shows stays while the same session is checked again",
   );
-  second.resolve(ready("01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+  second.resolve(ready("U01ARZ3NDEKTSV4RRFFQ69G5FAV"));
   await secondReload;
   equal(core.snapshot.state, "ready");
 });
@@ -128,11 +128,11 @@ test("U23 a stale completion cannot restore authority", async () => {
 
   const stale = core.reload();
   const current = core.reload();
-  second.resolve(ready("01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+  second.resolve(ready("U01ARZ3NDEKTSV4RRFFQ69G5FAV"));
   await current;
   equal(core.snapshot.state, "ready");
 
-  first.resolve(ready("01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+  first.resolve(ready("U01ARZ3NDEKTSV4RRFFQ69G5FAV"));
   await stale;
   equal(
     core.snapshot.state,
@@ -147,7 +147,7 @@ test("U23 a stale completion cannot restore authority", async () => {
 
 test("U24 invalidation advances the generation and clears readiness", async () => {
   const core = new ConsoleAuthorityCore(
-    () => Promise.resolve(ready("01ARZ3NDEKTSV4RRFFQ69G5FAV")),
+    () => Promise.resolve(ready("U01ARZ3NDEKTSV4RRFFQ69G5FAV")),
     classify,
   );
   await core.reload();
@@ -156,12 +156,15 @@ test("U24 invalidation advances the generation and clears readiness", async () =
   equal(core.snapshot.state, "checking");
   equal(core.snapshot.authority, READY_AUTHORITY);
   equal(core.snapshot.generation, before + 1);
-  equal(core.snapshot.profile?.account?.username, "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+  equal(
+    core.snapshot.profile?.account?.username,
+    "U01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  );
 });
 
 test("U24b a recoverable failed recheck keeps the session's authority; an ended session clears it", async () => {
   const results = [
-    ready("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+    ready("U01ARZ3NDEKTSV4RRFFQ69G5FAV"),
     failed("internal_error"),
     failed("session_not_found"),
   ];
@@ -173,7 +176,7 @@ test("U24b a recoverable failed recheck keeps the session's authority; an ended 
   await core.reload();
   equal(core.snapshot.state, "error");
   equal(core.snapshot.authority, READY_AUTHORITY);
-  equal(core.snapshot.identity.principalId, "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+  equal(core.snapshot.identity.principalId, "U01ARZ3NDEKTSV4RRFFQ69G5FAV");
   await core.reload();
   equal(core.snapshot.state, "auth-required");
   equal(core.snapshot.authority, null);
@@ -183,7 +186,7 @@ test("U24b a recoverable failed recheck keeps the session's authority; an ended 
 test("U25 a transport failure is an error state with Retry, not forbidden", async () => {
   const core = new ConsoleAuthorityCore(
     () =>
-      Promise.resolve(failed("internal_error", "01ARZ3NDEKTSV4RRFFQ69G5FAV")),
+      Promise.resolve(failed("internal_error", "U01ARZ3NDEKTSV4RRFFQ69G5FAV")),
     classify,
   );
   await core.reload();
@@ -194,7 +197,7 @@ test("U25 a transport failure is an error state with Retry, not forbidden", asyn
 test("U26 an authorization denial is forbidden, and a missing session is auth-required", async () => {
   const forbidden = new ConsoleAuthorityCore(
     () =>
-      Promise.resolve(failed("not_authorized", "01ARZ3NDEKTSV4RRFFQ69G5FAV")),
+      Promise.resolve(failed("not_authorized", "U01ARZ3NDEKTSV4RRFFQ69G5FAV")),
     classify,
   );
   await forbidden.reload();
@@ -213,7 +216,7 @@ test("U27 dispose commits nothing further", async () => {
   const core = new ConsoleAuthorityCore(() => pending.promise, classify);
   const reload = core.reload();
   core.dispose();
-  pending.resolve(ready("01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+  pending.resolve(ready("U01ARZ3NDEKTSV4RRFFQ69G5FAV"));
   await reload;
   equal(core.snapshot.state, "checking");
   equal(core.snapshot.authority, null);

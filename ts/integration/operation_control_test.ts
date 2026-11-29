@@ -7,7 +7,6 @@ import {
 } from "@oatscenter/trellis/errors";
 import { isErr, isOk, Result } from "@oatscenter/result";
 import { inspect } from "node:util";
-import { ulid } from "ulid";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -17,6 +16,7 @@ import {
   participants,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 test("an unexpected failure gives its caller IDs to trace and not its cause", async () => {
   await withTrellisRuntime(async (runtime) => {
@@ -177,7 +177,7 @@ test("serialized references keep controls on their deployment when a canonical s
         async ({ op }) =>
           await op.complete({ value: "first-deployment" }).orThrow(),
       );
-      const invocationId = ulid();
+      const invocationId = newId("operation");
       const original = await client
         .work({ value: "same-invocation" })
         .start(undefined, { invocationId })
@@ -764,7 +764,7 @@ test("cancel-first admission retains failed cleanup and replays terminal cancell
       contract: apps.Caller.request,
     });
     try {
-      const invocationId = ulid();
+      const invocationId = newId("operation");
       const operation = await client
         .work({ value: "cancel-first" })
         .start(undefined, {
@@ -806,7 +806,7 @@ test("cancel-first admission retains failed cleanup and replays terminal cancell
       assert.deepEqual(cleanupAttempts, 4);
       assert.deepEqual(businessAttempts, 0);
 
-      const normalId = ulid();
+      const normalId = newId("operation");
       const normal = await client
         .work({ value: "normal-first" })
         .start(undefined, {

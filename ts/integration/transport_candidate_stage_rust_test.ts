@@ -31,7 +31,7 @@ import assert from "node:assert/strict";
 import { Readable, Writable } from "node:stream";
 import { TextDecoderStream } from "node:stream/web";
 import { describe, test } from "node:test";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { codecs } from "@oatscenter/trellis/generated";
 import { ulid } from "ulid";
 import { TrellisService } from "@oatscenter/trellis/service";
@@ -470,7 +470,7 @@ async function reduceExtend(
   await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
     grantId: grant.grantId,
     expectedRevision: grant.revision,
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
   });
 }
 
@@ -522,7 +522,7 @@ describe(
                       ctx.subjectInstance.instanceId,
                     ),
                     expectedRevision: 1n,
-                    idempotencyKey: codecs.ulid.decode(ulid()),
+                    idempotencyKey: newId("idempotencyKey"),
                   });
                 } else if (outcome === "shutdown") {
                   await leg.send("SHUTDOWN_NATIVE");

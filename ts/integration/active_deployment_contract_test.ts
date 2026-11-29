@@ -8,13 +8,12 @@
  * connection that belongs to the deployment.
  */
 
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
 import { codecs } from "@oatscenter/trellis/generated";
-import { ulid } from "ulid";
 
 import { participants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import {
@@ -259,7 +258,7 @@ test("active contract replacement keeps covered connections and drops uncovered 
         await runtime.callAdminRpc("authDeploymentsDisable", {
           deploymentId: codecs.ulid.decode(instanceA.deploymentId),
           expectedRevision: current.deployment.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         await runtime.waitFor(
           async () =>
@@ -288,7 +287,7 @@ test("active contract replacement keeps covered connections and drops uncovered 
         await runtime.callAdminRpc("authDeploymentsEnable", {
           deploymentId: codecs.ulid.decode(instanceA.deploymentId),
           expectedRevision: disabledRevision.deployment.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         const serviceAEnabled = await TrellisService.connect({
           trellisUrl: runtime.trellisUrl,

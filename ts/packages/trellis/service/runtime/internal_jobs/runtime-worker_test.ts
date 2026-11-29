@@ -5,7 +5,6 @@ import { deadline } from "@nats-io/nats-core";
 import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ulid } from "ulid";
 
 import { startTrellisRuntime } from "../../../../../integration/_support/runtime.ts";
 import { ActiveJobCancellationRegistry } from "./cancellation-registry.ts";
@@ -29,18 +28,19 @@ import {
   toWorkerConsumer,
 } from "./runtime-worker.ts";
 import type { Job, JobEvent } from "./types.ts";
+import { newId } from "../../../values.ts";
 
 test("child submission inherits its running parent's trace and lineage on the real broker", async () => {
   await withBroker(async (f) => {
-    const rootJobId = ulid();
-    const operationId = ulid();
+    const rootJobId = newId("job");
+    const operationId = newId("operation");
     const parent = await f.manager.createPrepared({
       ...prepareJobSubmission({
-        submissionId: ulid(),
+        submissionId: newId("jobSubmission"),
         mode: "create",
         service: "svc",
         queue: "refresh",
-        jobId: ulid(),
+        jobId: newId("job"),
         payload: { role: "parent" },
         createdAt: new Date().toISOString(),
       }),
@@ -122,11 +122,11 @@ test("republishing a completed prepared submission after broker deduplication do
     const { manager, jsm, host, settled, completed, nc, encode } = fixture;
     await jsm.streams.update("ADAPTER_JOBS", { duplicate_window: 100_000_000 });
     const submission = prepareJobSubmission({
-      submissionId: ulid(),
+      submissionId: newId("jobSubmission"),
       mode: "create",
       service: "svc",
       queue: "refresh",
-      jobId: ulid(),
+      jobId: newId("job"),
       payload: { tenant: "duplicate" },
       createdAt: new Date().toISOString(),
     });
@@ -300,11 +300,11 @@ test("a duplicate prepared publication is retired without repeating an active ha
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const submission = prepareJobSubmission({
-      submissionId: ulid(),
+      submissionId: newId("jobSubmission"),
       mode: "create",
       service: "svc",
       queue: "refresh",
-      jobId: ulid(),
+      jobId: newId("job"),
       payload: { tenant: "active-duplicate" },
       createdAt: new Date().toISOString(),
     });

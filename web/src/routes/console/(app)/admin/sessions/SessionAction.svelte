@@ -2,8 +2,6 @@
   import { page } from "$app/state";
   import { onMount } from "svelte";
   import { apis } from "$lib/trellis-apis";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { resolve } from "$lib/console_paths";
   import { getTrellis } from "$lib/trellis";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
@@ -18,6 +16,7 @@
   import PageToolbar from "$lib/components/PageToolbar.svelte";
   import Panel from "$lib/components/Panel.svelte";
   import { formatDate, humanizeName } from "$lib/format";
+  import { newId } from "@oatscenter/trellis";
 
   let { kind }: { kind: "revoke" | "kick" } = $props();
   const trellis = getTrellis();
@@ -120,7 +119,7 @@
     const captured = target;
     const action = kind;
     const capturedKey = scope.key;
-    const key = codecs.ulid.decode(ulid());
+    const key = newId("idempotencyKey");
     const confirmed = await confirmationModal?.confirm({
       title: action === "revoke" ? "Sign out this session?" : "Disconnect?",
       message:

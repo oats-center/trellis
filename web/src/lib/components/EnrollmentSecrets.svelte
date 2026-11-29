@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { ulid } from "ulid";
   import { codecs } from "@oatscenter/trellis/generated";
   import { apis } from "$lib/trellis-apis";
   import { getTrellis } from "$lib/trellis";
@@ -14,6 +13,7 @@
   import Icon from "./Icon.svelte";
   import Notice from "./Notice.svelte";
   import StatusBadge from "./StatusBadge.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   type Secret = apis.auth.EnrollmentSecretsListOutput["items"][number];
   type Policy = apis.auth.InstancePolicyGetOutput;
@@ -191,7 +191,7 @@
             enrollmentsPerHour: form.perHour,
             currentBuildOnly: form.currentBuildOnly,
             ...(expiry() ? { expiresAt: expiry() } : {}),
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           }),
         )
         .orThrow();
@@ -218,7 +218,7 @@
           currentBuildOnly: form.currentBuildOnly,
           ...(expires ? { expiresAt: expires } : {}),
           expectedRevision: secret.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       editing = null;
@@ -232,7 +232,7 @@
           secretId: secret.secretId,
           ...(retireInstances ? { retireInstances: true } : {}),
           expectedRevision: secret.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       revoking = null;
@@ -259,7 +259,7 @@
           apis.auth.API.actions["rpc:InstancePolicy.Set"].input.decode({
             deploymentId,
             ...(Object.keys(own).length ? { deployment: own } : {}),
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           }),
         )
         .orThrow();

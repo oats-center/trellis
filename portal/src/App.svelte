@@ -120,10 +120,21 @@
     choices: Choice[];
   }
 
+  /**
+   * `value` when it is an error reference, `ER` and a ULID, which finds the
+   * failure's line in the Trellis log; otherwise null, so nothing else is
+   * shown as one.
+   */
+  function errorReference(value: string | null | undefined): string | null {
+    return value && /^ER[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(value)
+      ? value
+      : null;
+  }
+
   const query = new URL(window.location.href).searchParams;
   const path = window.location.pathname;
   // A server failure's reference finds its line in the Trellis log.
-  const failureReference = query.get("reference");
+  const failureReference = errorReference(query.get("reference"));
 
   // What the server rendered into the page, so the sign-in and consent pages
   // show whole from their first paint instead of shifting as requests answer.
@@ -214,7 +225,9 @@
   let enrollmentStep = $state<"code" | "login" | "review">("code");
   let enrollmentError = $state("");
   let enrollmentBusy = $state(false);
-  const decisionKey = ulid();
+  // IDs carry their kind's prefix: `IK` an idempotency key, `RQ` a request.
+  const decisionKey = `IK${ulid()}`;
+  const logoutRequest = `RQ${ulid()}`;
 
   function readableName(name: string): string {
     if (!/^[A-Za-z][a-zA-Z0-9]*(\.[A-Za-z][a-zA-Z0-9]*)*$/.test(name))
@@ -251,7 +264,9 @@
         return;
       }
       if (!response.ok) {
-        const reference = response.headers.get("Trellis-Reference");
+        const reference = errorReference(
+          response.headers.get("Trellis-Reference"),
+        );
         enrollmentError = reference
           ? `Something went wrong on the server. Reference: ${reference}`
           : "This request isn't available right now. Try again.";
@@ -549,7 +564,7 @@
       fetch(`/portal/logout`, {
         method: "POST",
         credentials: "same-origin",
-        body: new URLSearchParams({ csrf: token, request_id: decisionKey }),
+        body: new URLSearchParams({ csrf: token, request_id: logoutRequest }),
         signal: deadline,
       });
     try {
@@ -575,7 +590,9 @@
       }
       // access_denied: no Portal login is left to end.
       if (!response.ok && refusal !== "access_denied") {
-        signOutReference = response.headers.get("Trellis-Reference");
+        signOutReference = errorReference(
+          response.headers.get("Trellis-Reference"),
+        );
         throw new Error("logout_failed");
       }
       window.location.replace(returnTo);
@@ -677,7 +694,7 @@
         ? `: ${refusal.description}`
         : "."}
       <span class="refusal-code">({refusal.error})</span>
-      {#if refusal.reference}
+      {#if errorReference(refusal.reference)}
         <span class="refusal-code">Reference: {refusal.reference}</span>
       {/if}
     {:else}

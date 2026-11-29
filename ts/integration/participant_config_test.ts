@@ -18,7 +18,6 @@ import { deadline } from "@nats-io/nats-core";
 import { codecs, type JsonValue } from "@oatscenter/trellis/generated";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ulid } from "ulid";
 
 import {
   apis,
@@ -28,6 +27,7 @@ import {
 import { apps as pinnedApps } from "../../integration/fixtures/runtime-pinned/packages/runtime-trellis/index.js";
 import { apis as adminApis } from "../packages/trellis-testkit/trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 const participant = participants.ConfiguredService.participant;
 
@@ -55,7 +55,7 @@ test("a service waits for its settings, keeps secrets from administrators, and f
       runtime.callAdminRpc("authConfigSet", {
         target,
         ...change,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
 
     const connect = () =>
@@ -195,7 +195,7 @@ test("a service waits for its settings, keeps secrets from administrators, and f
       target: deployment,
       revision: 1,
       expectedRevision: 2,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     assert.equal(rolledBack.revision, 3);
     assert.equal(
@@ -206,14 +206,14 @@ test("a service waits for its settings, keeps secrets from administrators, and f
       runtime.callAdminRpc("authConfigRevisionsDelete", {
         target: deployment,
         revision: 3,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       }),
       /current revision cannot be deleted/,
     );
     await runtime.callAdminRpc("authConfigRevisionsDelete", {
       target: deployment,
       revision: 1,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const remaining = await runtime.callAdminRpc("authConfigRevisionsList", {
       target: deployment,
@@ -329,19 +329,19 @@ test("a device reads its own settings over its type's and follows live changes",
     const provisioned = await runtime.devices.provision({
       deploymentId,
       title: "Greenhouse sensor",
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     assert(provisioned.provisioningSecret);
     // The device type sets a site for every device; this device overrides it.
     await runtime.callAdminRpc("authConfigSet", {
       target: { deploymentId },
       values: { site: "North field" },
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     await runtime.callAdminRpc("authConfigSet", {
       target: { deploymentId, instanceId: provisioned.instance.instanceId },
       values: { site: "Greenhouse 2" },
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
 
     const rootSecret = crypto.getRandomValues(new Uint8Array(32));
@@ -371,7 +371,7 @@ test("a device reads its own settings over its type's and follows live changes",
       ...review,
       expectedRevision: pending.revision,
       decision: "approved",
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     await activation.waitForOnlineApproval();
 
@@ -398,7 +398,7 @@ test("a device reads its own settings over its type's and follows live changes",
         target: { deploymentId },
         values: { interval: 15 },
         expectedRevision: 1,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       assert.equal(await changed, 15);
     } finally {
@@ -424,7 +424,7 @@ test("an app reads its own settings, which an administrator changes live", async
       const misfit = await runtime.callAdminRpc("authConfigSet", {
         target,
         values: { limit: "many" },
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const limit = misfit.fields.find((field) => field.name === "limit");
       assert.match(limit?.invalid ?? "", /limit/);
@@ -436,7 +436,7 @@ test("an app reads its own settings, which an administrator changes live", async
         target,
         values: { greeting: "welcome back" },
         expectedRevision: 1,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       assert.equal(saved.revision, 2);
       // The first change the app hears of is the greeting: the misfit limit
@@ -456,7 +456,7 @@ test("an app reads its own settings, which an administrator changes live", async
         clientId: request.id,
         packageEvidence: later.packageEvidence as JsonValue,
         requestId: later.id,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       assert.equal(await redeclared, 20);
       assert.equal(client.config.current.greeting, "welcome back");
@@ -483,7 +483,7 @@ test("deleting a revision that holds a secret takes the capability that sets sec
       runtime.callAdminRpc("authConfigSet", {
         target,
         ...change,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
     // Revision 1 has no secrets; 2 and 3 hold the API key.
     await set({ values: { endpoint: "https://one.example" } });
@@ -516,7 +516,7 @@ test("deleting a revision that holds a secret takes the capability that sets sec
           .configRevisionsDelete({
             target,
             revision: 2,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow(),
         (error) => {
@@ -535,14 +535,14 @@ test("deleting a revision that holds a secret takes the capability that sets sec
         .configRevisionsDelete({
           target,
           revision: 1,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       await keeper
         .configRevisionsDelete({
           target,
           revision: 2,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       const { items } = await runtime.callAdminRpc("authConfigRevisionsList", {

@@ -17,8 +17,6 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import nacl from "tweetnacl";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import { participants as breakingProviders } from "../../integration/fixtures/client-upgrade-breaking/packages/client-upgrade/index.js";
 import { participants as upgradeProviders } from "../../integration/fixtures/client-upgrade/packages/client-upgrade/index.js";
@@ -29,6 +27,7 @@ import { participants as majorTwo } from "../../integration/fixtures/runtime/v2/
 import { spawnTracked } from "./_support/process.ts";
 import { types } from "../packages/trellis-testkit/trellis/index.js";
 import { rustFixtureArgv, withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 const DEPLOYMENT = "service-updates";
 
@@ -73,7 +72,7 @@ test("a service update waits for approval only when it asks for new access", asy
         updateId: pending.updateId,
         decision: "approved",
         expectedRevision: pending.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       },
     );
     assert.equal(approved.state, "applied");
@@ -114,7 +113,7 @@ test("a service update waits for approval only when it asks for new access", asy
       updateId: reattach.updateId,
       decision: "approved",
       expectedRevision: reattach.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const fixed = await reattaching;
     assert.deepEqual(await fixed.kv.extended.get("kept").orThrow(), {
@@ -170,7 +169,7 @@ test("a build that implements a force-replaced API connects and installs itself"
       acknowledgeConsentImpact: true,
       roleEdits: [],
       mappingEdits: [],
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
 
     // The build that implements the replacement asks for nothing new, so it
@@ -269,7 +268,7 @@ test("a Rust service waits for its update's approval, then connects under it", a
         updateId: pending.updateId,
         decision: "approved",
         expectedRevision: pending.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await runtime.waitFor(() => output.includes("service update stored"));
       assert.match(output, /service update stored approved/);
@@ -336,7 +335,7 @@ test("providing a new API waits for approval; sharing one another service serves
         updateId: shared.updateId,
         decision: "approved",
         expectedRevision: shared.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       }),
       /callers' requests would be split/,
     );
@@ -345,7 +344,7 @@ test("providing a new API waits for approval; sharing one another service serves
       decision: "approved",
       acknowledgeSharedApis: true,
       expectedRevision: shared.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     await (await sharing).stop();
 
@@ -377,7 +376,7 @@ test("providing a new API waits for approval; sharing one another service serves
       updateId: pending.updateId,
       decision: "approved",
       expectedRevision: pending.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const service = await connecting;
     await service.stop();
@@ -412,7 +411,7 @@ test("an update keeps an administrator's revocation and grants what new resource
     await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
       grantId: read.grantId,
       expectedRevision: read.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
 
     // A narrower build keeps users.read and drops bindings.readJobs: it asks
@@ -461,7 +460,7 @@ test("an update keeps an administrator's revocation and grants what new resource
       updateId: pending.updateId,
       decision: "approved",
       expectedRevision: pending.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     await (await connecting).stop();
   });
@@ -483,7 +482,7 @@ test("a service claim takes whatever service connects first, once an administrat
       title: "third-party",
       instanceTitle: "third-party",
       identityPublicKey: claimed.identityPublicKey,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     assert.equal(claim.state, "waiting");
 
@@ -514,7 +513,7 @@ test("a service claim takes whatever service connects first, once an administrat
         updateId: pending.updateId,
         decision: "approved",
         expectedRevision: pending.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       },
     );
     assert.equal(approved.state, "applied");
@@ -543,13 +542,13 @@ test("a service claim takes whatever service connects first, once an administrat
         title: "unwanted",
         instanceTitle: "unwanted",
         identityPublicKey: unwanted.identityPublicKey,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       },
     );
     await runtime.callAdminRpc("authServiceClaimsRemove", {
       claimId: removable.claimId,
       expectedRevision: removable.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     await assert.rejects(
       TrellisService.connect({
@@ -580,7 +579,7 @@ test("a service that uses an API no provider has brought yet is added first, and
         identityPublicKey: Buffer.from(
           nacl.sign.keyPair.fromSeed(seed).publicKey,
         ).toString("base64url"),
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const connecting = TrellisService.connect({
         trellisUrl: runtime.trellisUrl,
@@ -604,7 +603,7 @@ test("a service that uses an API no provider has brought yet is added first, and
             updateId: pending.updateId,
             decision: "approved",
             expectedRevision: pending.revision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           },
         );
         assert.equal(update.state, "applied");
@@ -723,7 +722,7 @@ test("a provider announced while the caller is renewing is reached without waiti
           assert(current);
           await runtime.callAdminRpc("authIssuersRotate", {
             expectedCurrentKeyId: current.keyId,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           });
           await hold.held;
           const announced = gate.waitForDelivery(notice, proxy.id);
@@ -846,7 +845,7 @@ test("a Rust service connecting to a claim waits for approval, then runs as the 
       identityPublicKey: Buffer.from(
         nacl.sign.keyPair.fromSeed(seed).publicKey,
       ).toString("base64url"),
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const argv = rustFixtureArgv("service_update");
     const child = spawnTracked(argv[0], argv.slice(1), {
@@ -880,7 +879,7 @@ test("a Rust service connecting to a claim waits for approval, then runs as the 
         updateId: pending.updateId,
         decision: "approved",
         expectedRevision: pending.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       try {
         await runtime.waitFor(() => output.includes("service update stored"));

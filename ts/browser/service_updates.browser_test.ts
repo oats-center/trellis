@@ -2,8 +2,6 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import nacl from "tweetnacl";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import { participants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { participants as extendedParticipants } from "../../integration/fixtures/runtime-pinned/packages/runtime-trellis/index.js";
@@ -16,6 +14,7 @@ import {
   launchProfile,
   startedServices,
 } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 const DEPLOYMENT = "console-service-update";
 
@@ -139,7 +138,7 @@ test("a service's page shows the build applied after an earlier self-update", as
         updateId: pending.updateId,
         decision: "approved",
         expectedRevision: pending.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await (await updating).stop();
 
@@ -207,7 +206,7 @@ test("an administrator adds a service that introduced itself from its review lin
         identityPublicKey: Buffer.from(
           nacl.sign.keyPair.fromSeed(seed).publicKey,
         ).toString("base64url"),
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const connecting = TrellisService.connect({
         trellisUrl: runtime.trellisUrl,

@@ -16,11 +16,10 @@
   import Notice from "$lib/components/Notice.svelte";
   import PageToolbar from "$lib/components/PageToolbar.svelte";
   import { humanizeName } from "$lib/format";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { canPerform } from "$lib/console/operations.ts";
   import { getNotifications } from "$lib/notifications.svelte";
   import ConfirmationModal from "$lib/components/ConfirmationModal.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   type Delegation = apis.auth.DelegationsListOutput["items"][number];
   type Capability = apis.auth.CapabilitiesListOutput["items"][number];
@@ -170,7 +169,7 @@
         .delegationsRevoke({
           delegationId: delegation.delegationId,
           expectedRevision: delegation.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .take();
       if (isErr(result)) failed += 1;

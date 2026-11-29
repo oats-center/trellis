@@ -8,10 +8,10 @@ import {
   PeriodicExportingMetricReader,
 } from "@opentelemetry/sdk-metrics";
 import { TrellisService } from "@oatscenter/trellis/service";
-import { ulid } from "ulid";
 import { participants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
 import { codecs } from "../packages/trellis/generated_support.ts";
+import { newId } from "../packages/trellis/values.ts";
 
 test("service metrics observe real admission, authoritative disable, and disposal", async () => {
   const exporter = new InMemoryMetricExporter(
@@ -78,7 +78,7 @@ test("service metrics observe real admission, authoritative disable, and disposa
         await runtime.services.disableInstance({
           instanceId: codecs.ulid.decode(identity.instanceId),
           expectedRevision: 1n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
           reason: "connection metrics",
         });
         await runtime.waitFor(async () => {

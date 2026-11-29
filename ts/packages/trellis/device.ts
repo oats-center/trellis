@@ -24,7 +24,6 @@ export type {
   TrellisDeviceNotReadyStatus,
 } from "./device/activation.ts";
 import { AsyncResult, Result, UnexpectedError } from "@oatscenter/result";
-import { ulid } from "ulid";
 import {
   type ProvisionedConnectionOptions,
   connectProvisioned,
@@ -81,6 +80,7 @@ import {
   type ParticipantConfigOf,
 } from "./service/config.ts";
 import { API as AUTH_API } from "./internal_sdk/generated/apis/auth/mod.js";
+import { newId } from "./values.ts";
 
 type DeviceContract = GeneratedParticipant;
 
@@ -414,7 +414,7 @@ function createActivationSession<
               crypto.getRandomValues(new Uint8Array(32)),
             ),
           })),
-        connectionId: args.connectionId ?? ulid(),
+        connectionId: args.connectionId ?? newId("connection"),
         participantId: args.participantId,
         ...participantEvidence(args.participant),
         challengeDigest: base64urlEncode(
@@ -453,7 +453,7 @@ export async function startDeviceActivationWithDeps<
   const sessionIdentity = await createAuth({
     sessionKeySeed: base64urlEncode(crypto.getRandomValues(new Uint8Array(32))),
   });
-  const connectionId = ulid();
+  const connectionId = newId("connection");
   const activation = await requestDeviceEnrollment({
     fetch: installationFetch,
     trellisUrl: args.trellisUrl,

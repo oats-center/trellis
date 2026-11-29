@@ -3,9 +3,8 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
-import { ulid } from "ulid";
 import {
   apis,
   participants,
@@ -50,7 +49,7 @@ test("generated Rust finite success and declared error survive opening expiry wi
         return input.value === "declared"
           ? Result.err(
               new apis.finite.Rejected({
-                id: ulid(),
+                id: newId("errorReference"),
                 type: apis.finite.Rejected.type,
                 message: "declined",
                 value: input.value,

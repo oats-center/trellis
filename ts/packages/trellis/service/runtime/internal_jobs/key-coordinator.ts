@@ -1,9 +1,9 @@
 import { type KV, type KvEntry, Kvm } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/nats-core";
-import { ulid } from "ulid";
 
 import { recordCatalogCounter } from "../../../telemetry/metrics.ts";
 import type { JobContext, JobEvent, JobState } from "./types.ts";
+import { newId } from "../../../values.ts";
 
 const JOBS_KEYS_BUCKET = "JOBS_KEYS";
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
@@ -917,7 +917,7 @@ export function createNatsJobKeyCoordinator(
           payload: request.payload,
           template: request.policy.key,
         });
-        const slotToken = ulid();
+        const slotToken = newId("owner");
         const result = await updateState(
           () => openKv(request.service),
           derived,

@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
 import { setTimeout } from "node:timers/promises";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { Result } from "../../../ts/packages/result/result.ts";
 import { loginNativeTestClient } from "../../../ts/packages/trellis-testkit/src/admin/native_auth.ts";
 import {
@@ -12,6 +10,7 @@ import { connectNativeClient } from "../../../ts/packages/trellis/native.ts";
 import { TrellisService } from "../../../ts/packages/trellis/service/mod.ts";
 import { createAuth } from "../../../ts/packages/trellis/auth/session_auth.ts";
 import { participants } from "./packages/runtime-trellis/index.js";
+import { newId } from "@oatscenter/trellis";
 
 const [issuer, username, password, directory] = process.argv.slice(2);
 const login = await loginNativeTestClient({
@@ -37,7 +36,7 @@ try {
       packageEvidence: types.AuthPackageEvidenceCodec.decode(
         participant.packageEvidence,
       ),
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     })
     .orThrow();
   const seed = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString(
@@ -49,7 +48,7 @@ try {
       deploymentId: deployment.deploymentId,
       title: "History worker",
       identityPublicKey: identity.sessionKey,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     })
     .orThrow();
   const service = await TrellisService.connect({
@@ -82,7 +81,7 @@ try {
     await admin
       .connectionsKick({
         attachmentId: initial.items[0].attachmentId,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       })
       .orThrow();
     for (;;) {

@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { isErr } from "@oatscenter/result";
   import { type apis } from "$lib/trellis-apis";
   import { resolve, consoleUrl } from "$lib/console_paths";
@@ -32,6 +30,7 @@
   import { getNotifications } from "$lib/notifications.svelte";
   import { getTrellis } from "$lib/trellis";
   import { accountFlowUrl } from "$lib/config";
+  import { newId } from "@oatscenter/trellis";
 
   const trellis = getTrellis();
   const notifications = getNotifications();
@@ -192,7 +191,7 @@
 
   async function createPasswordReset(user: UserView) {
     if (resetPendingUserId) return;
-    const key = codecs.ulid.decode(ulid());
+    const key = newId("idempotencyKey");
     const intent = captureIntent<ResetInput>({
       operation: "usersPasswordResetCreate",
       targetId: user.principalId,

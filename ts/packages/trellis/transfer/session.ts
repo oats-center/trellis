@@ -5,7 +5,6 @@ import {
   type Subscription,
 } from "@nats-io/nats-core";
 import { QueuedIteratorImpl } from "@nats-io/nats-core/internal";
-import { ulid } from "ulid";
 import { base64urlEncode } from "../auth/utils.ts";
 import type { TrellisAuth } from "../session.ts";
 import { TransferError } from "../errors/TransferError.ts";
@@ -27,6 +26,7 @@ import {
   transferServerProofDigest,
   transferVerifyServerProof,
 } from "../auth/message_digests.ts";
+import { newId } from "../values.ts";
 
 /**
  * Count one sent or verified received Transfer message at the endpoint that
@@ -253,7 +253,7 @@ export class TransferSession {
             payload,
           );
     const iat = this.auth.currentIat?.() ?? Math.floor(Date.now() / 1000);
-    const requestId = ulid();
+    const requestId = newId("request");
     const api = this.guards[0]?.apis.find(
       (api) => api.apiId === this.grant.origin.apiId,
     );

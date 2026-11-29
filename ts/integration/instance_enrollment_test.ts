@@ -7,8 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ulid } from "ulid";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { codecs } from "@oatscenter/trellis/generated";
 import { TrellisService } from "@oatscenter/trellis/service";
 import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
@@ -38,7 +37,7 @@ async function issue(
     deploymentId,
     title: "test pods",
     ...limits,
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
   });
   assert(issued.text);
   return { secret: issued.secret, text: issued.text };
@@ -125,7 +124,7 @@ test("a key-file host restarts with its stored key after the secret was rotated"
     await runtime.callAdminRpc("authEnrollmentSecretsRevoke", {
       secretId: secret.secretId,
       expectedRevision: secret.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     // The restart needs no secret at all: the stored key connects.
     const restarted = await TrellisService.connect({
@@ -164,7 +163,7 @@ test("a key-file host whose instance an administrator removed stops instead of e
     await runtime.callAdminRpc("authServiceInstancesRemove", {
       instanceId: instance.instanceId,
       expectedRevision: instance.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     // It still holds a valid secret, yet the removal stands.
     const restarted = await TrellisService.connect({

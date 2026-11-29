@@ -4,12 +4,11 @@ import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { codecs } from "@oatscenter/trellis/generated";
 import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
-import { ulid } from "ulid";
 
 import { adminParticipant } from "../packages/trellis-testkit/src/admin/methods.ts";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 /**
  * Lines trellis-server logs each time a pass of Auth `work` fails, in the
@@ -52,7 +51,7 @@ async function revocationEnforced(
   const before = await client.sessionsMe({}).orThrow();
   await runtime.callAdminRpc("authAuthorizationSessionsRevoke", {
     authorizationSessionId: before.authorizationSessionId,
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
   });
   await runtime.waitFor(
     async () => {

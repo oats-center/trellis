@@ -24,7 +24,6 @@ import {
   apps,
   participants,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
-import { ulid } from "ulid";
 import {
   admittedConnections,
   brokerConnectionKey,
@@ -34,6 +33,7 @@ import {
 } from "./_support/broker_inventory.ts";
 import { rustFixtureArgv, withTrellisRuntime } from "./_support/runtime.ts";
 import { spawnTracked, type ProcessExit } from "./_support/process.ts";
+import { newId } from "@oatscenter/trellis";
 
 /** Optional capability id declined at consent and grown later. */
 const CAPABILITY_EXTEND =
@@ -63,7 +63,7 @@ async function prepareOperationProvider(runtime: TrellisTestRuntime) {
   await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
     grantId: grant.grantId,
     expectedRevision: grant.revision,
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
   });
   return {
     ...instance,
@@ -340,7 +340,7 @@ test("Rust operation execution survives transport growth and accepts work after 
           principalId: providerInstance.grantee,
           capabilityId: CAPABILITY_EXTEND,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
 
         // The provider's physical transport actually grows: a new attachment
@@ -502,7 +502,7 @@ test("Rust concurrent held RPC callbacks survive transport cutover", async () =>
           principalId: providerInstance.grantee,
           capabilityId: CAPABILITY_EXTEND,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
 
         await runtime.waitFor(
@@ -585,7 +585,7 @@ test("Rust baseline generation is reclaimed after growth while held and fresh ca
           principalId: providerInstance.grantee,
           capabilityId: CAPABILITY_EXTEND,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
 
         await runtime.waitFor(
@@ -704,7 +704,7 @@ async function revokeProviderExtension(
   await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
     grantId: grant.grantId,
     expectedRevision: grant.revision,
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
   });
 }
 
@@ -749,7 +749,7 @@ test("Rust capability reduction retires the old session and the provider serves 
       principalId: providerInstance.grantee,
       capabilityId: CAPABILITY_EXTEND,
       expectedRevision: 0n,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
 
     await withOperationProviderLeg(
@@ -823,7 +823,7 @@ test("Rust held job completes once across transport growth and a fresh job is ac
           principalId: providerInstance.grantee,
           capabilityId: CAPABILITY_EXTEND,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
 
         await runtime.waitFor(
@@ -1057,7 +1057,7 @@ for (const rawConsumer of [false, true]) {
                   principalId: providerInstance.grantee,
                   capabilityId: CAPABILITY_EXTEND,
                   expectedRevision: 0n,
-                  idempotencyKey: codecs.ulid.decode(ulid()),
+                  idempotencyKey: newId("idempotencyKey"),
                 });
 
                 await runtime.waitFor(
@@ -1208,7 +1208,7 @@ test("Rust durable event intake recovers when its held delivery's attachment is 
           principalId: providerInstance.grantee,
           capabilityId: CAPABILITY_EXTEND,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
 
         await runtime.waitFor(
@@ -1248,7 +1248,7 @@ test("Rust durable event intake recovers when its held delivery's attachment is 
 
         await runtime.callAdminRpc("authConnectionsKick", {
           attachmentId: wideDigest,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         // Prove the receiving socket is gone while the handler is still held.
         await runtime.waitFor(
@@ -1324,7 +1324,7 @@ test("Rust provider keeps retrying while its deployment is disabled and resumes 
         const disabled = await runtime.callAdminRpc("authDeploymentsDisable", {
           deploymentId,
           expectedRevision: current.deployment.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
           reason: null,
         });
         await runtime.waitFor(
@@ -1339,7 +1339,7 @@ test("Rust provider keeps retrying while its deployment is disabled and resumes 
         await runtime.callAdminRpc("authDeploymentsEnable", {
           deploymentId,
           expectedRevision: disabled.deployment.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         const resumed = await runtime.waitFor(
           async () => {

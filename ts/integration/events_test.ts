@@ -8,8 +8,7 @@ import { env, execPath } from "node:process";
 import { Readable } from "node:stream";
 import { TextDecoderStream } from "node:stream/web";
 import { codecs } from "@oatscenter/trellis/generated";
-import { ulid } from "ulid";
-import { AuthError, Result } from "@oatscenter/trellis";
+import { AuthError, Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
 import { apis as webApis } from "../packages/trellis/internal_sdk/generated/index.js";
 import { adminParticipant } from "../packages/trellis-testkit/src/admin/methods.ts";
@@ -145,7 +144,7 @@ test("Auth connection lifecycle events survive the fenced outbox", async () => {
     if (!session) throw new Error("kick session missing");
     const revoke = {
       loginSessionId: session.loginSessionId,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     };
     await runtime.callAdminRpc("authSessionsRevoke", revoke);
     await runtime.callAdminRpc("authSessionsRevoke", revoke);
@@ -493,7 +492,7 @@ test("Rust durable events match registrations and retain unhandled messages", as
         );
         await runtime.callAdminRpc("authSessionsRevoke", {
           loginSessionId: codecs.ulid.decode(revokedSession.loginSessionId),
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         await runtime.waitFor(async () =>
           (
@@ -538,7 +537,7 @@ test("Rust durable events match registrations and retain unhandled messages", as
           (await alpha.observed({}, { timeout: 1000 })).isOk(),
         );
         assert.deepEqual((await alpha.observed({}).orThrow()).values, []);
-        revokedEvent.header.set("Nats-Msg-Id", ulid());
+        revokedEvent.header.set("Nats-Msg-Id", newId("event"));
         const replayed = await jetstream(nats).publish(
           revokedEvent.subject,
           revokedEvent.data,
@@ -596,7 +595,7 @@ test("Rust durable events match registrations and retain unhandled messages", as
         await runtime.services.disableInstance({
           instanceId: codecs.ulid.decode(identity.instanceId),
           expectedRevision: 1n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
           reason: "event stream regression complete",
         });
       } finally {
@@ -762,7 +761,7 @@ for (const sdk of ["rust", "typescript"] as const) {
             resourceId: consumer.resourceId,
             deadLetterId: replayable.deadLetterId,
             expectedRevision: replayable.revision,
-            requestId: crypto.randomUUID(),
+            requestId: newId("request"),
           });
           const activeReplay = await runtime.waitFor(async () => {
             const row = (

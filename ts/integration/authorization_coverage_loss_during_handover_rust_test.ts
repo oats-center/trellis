@@ -5,10 +5,9 @@ import { test } from "node:test";
 import { deadline } from "@nats-io/nats-core";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { AckPolicy, jetstreamManager } from "@nats-io/jetstream";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import {
   apis,
   apps,
@@ -119,7 +118,7 @@ test("Rust keeps accepted Live work when its revocation mirror is lost before th
           await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
             grantId: grant.grantId,
             expectedRevision: grant.revision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           });
           const argv = rustFixtureArgv("transport_growth_subject");
           const child = spawnTracked(argv[0], argv.slice(1), {
@@ -208,7 +207,7 @@ test("Rust keeps accepted Live work when its revocation mirror is lost before th
                   principalId: grant.principalId,
                   capabilityId,
                   expectedRevision: 0n,
-                  idempotencyKey: codecs.ulid.decode(ulid()),
+                  idempotencyKey: newId("idempotencyKey"),
                 });
                 const candidate = await deadline(hold.held, 90_000);
                 assert.notEqual(candidate.connectionId, original.id);

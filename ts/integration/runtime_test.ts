@@ -4,7 +4,7 @@ import {
   headers as natsHeaders,
 } from "@nats-io/nats-core";
 import { connect } from "@nats-io/transport-node";
-import { isErr, Result } from "@oatscenter/trellis";
+import { isErr, Result, newId } from "@oatscenter/trellis";
 import { TransportError } from "@oatscenter/trellis/errors";
 import { RetryJobError, TrellisService } from "@oatscenter/trellis/service";
 import assert from "node:assert/strict";
@@ -12,8 +12,6 @@ import { Readable, Writable } from "node:stream";
 import { TextDecoderStream } from "node:stream/web";
 import { test } from "node:test";
 import { join } from "node:path";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import {
   apps,
@@ -1251,7 +1249,7 @@ test("generated runtime workflows", async (t) => {
               for (const loginSessionId of logins)
                 await runtime.callAdminRpc("authSessionsRevoke", {
                   loginSessionId,
-                  idempotencyKey: codecs.ulid.decode(ulid()),
+                  idempotencyKey: newId("idempotencyKey"),
                 });
               await runtime.waitFor(async () =>
                 (

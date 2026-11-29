@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import {
   connectNativeClient,
   discoverNativeOAuth,
@@ -14,6 +13,7 @@ import {
   enterDeviceCode,
   launchProfile,
 } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 test(
   "accountRead alone requires real consent and discloses only the consenting user's full self-profile",
@@ -28,12 +28,12 @@ test(
         givenName: "Profile",
         familyName: "Reader",
         email: "reader@example.com",
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const { user: other } = await runtime.callAdminRpc("authUsersCreate", {
         username: "other-profile",
         displayName: "Other account",
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const request = apps.AccountCaller.request;
       await runtime.callAdminRpc("authOAuthClientsPut", {
@@ -45,7 +45,7 @@ test(
         development: true,
         impliedConsent: [],
         expectedRevision: 0n,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const server = (await discoverNativeOAuth(runtime.trellisUrl)).orThrow();
       const custody = (

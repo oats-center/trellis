@@ -4,13 +4,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AckPolicy, jetstreamManager } from "@nats-io/jetstream";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import {
   apps,
   participants,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
 import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
 import { API as eventsApi } from "../packages/trellis/internal_sdk/generated/apis/events/mod.js";
@@ -725,7 +724,7 @@ test("Z06 permitted Events data survives denied consumer-management authority", 
         principalId,
         capabilityId,
         expectedRevision: current.items[0]?.revision ?? 0n,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
     }
     const seeded = await seedProvider(runtime, "z06-provider");
@@ -1465,7 +1464,7 @@ test("dismissing a delivery another administrator retried meanwhile is refused a
             resourceId: deadLetter.resourceId,
             deadLetterId: deadLetter.deadLetterId,
             expectedRevision: deadLetter.revision,
-            requestId: crypto.randomUUID(),
+            requestId: newId("request"),
           });
           await runtime.waitFor(
             async () =>

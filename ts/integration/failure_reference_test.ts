@@ -18,6 +18,8 @@ import {
   InMemorySpanExporter,
   SimpleSpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
+import { isOk } from "@oatscenter/result";
+import { parseId } from "@oatscenter/trellis";
 import { codecs } from "@oatscenter/trellis/generated";
 import { connectNativeClient } from "@oatscenter/trellis/native";
 import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
@@ -72,6 +74,10 @@ function references(error: unknown): {
   assert.equal(typeof id, "string", JSON.stringify(data));
   assert.equal(typeof requestId, "string", JSON.stringify(data));
   assert.equal(typeof traceId, "string", JSON.stringify(data));
+  // The reference and the request ID name their kinds, whichever process
+  // made them.
+  assert(isOk(parseId(id as string, "errorReference")), String(id));
+  assert(isOk(parseId(requestId as string, "request")), String(requestId));
   // The trace is the caller's own, not one the server made up.
   assert(
     spans
@@ -297,6 +303,7 @@ test("TypeScript RPC, Operation, job and event failures are each logged once und
       await runtime.waitFor(() => eventOutput().includes('"event_id":"'));
       const eventId = /"event_id":"([^"]+)"/.exec(eventOutput())?.[1];
       assert(eventId, eventOutput());
+      assert(isOk(parseId(eventId, "event")), eventId);
       const deliveries = (
         await linesWith(
           runtime,
@@ -513,6 +520,7 @@ test("Rust RPC, Operation, job and event failures are each logged once under the
         "event_id",
       );
       assert(eventId, eventOutput());
+      assert(isOk(parseId(eventId, "event")), eventId);
       const deliveries = await linesWith(
         runtime,
         eventOutput,

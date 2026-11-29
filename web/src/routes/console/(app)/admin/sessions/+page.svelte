@@ -1,8 +1,6 @@
 <script lang="ts">
   import type { apis } from "$lib/trellis-apis";
   import { onMount } from "svelte";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { SvelteSet } from "svelte/reactivity";
   import { getTrellis } from "$lib/trellis";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
@@ -23,6 +21,7 @@
   import LoadingState from "$lib/components/LoadingState.svelte";
   import Notice from "$lib/components/Notice.svelte";
   import PageToolbar from "$lib/components/PageToolbar.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   type Session = apis.auth.AuthorizationSessionsListOutput["items"][number];
   type Attachment = apis.auth.ConnectionsListOutput["items"][number];
@@ -201,7 +200,7 @@
   ): Promise<void> {
     busy = true;
     const outcome = await runBulk(
-      ids.map((id) => ({ id, key: codecs.ulid.decode(ulid()) })),
+      ids.map((id) => ({ id, key: newId("idempotencyKey") })),
       async (target) => {
         await send(target.id, target.key);
       },
@@ -277,7 +276,7 @@
             )
             .map((item) => ({
               id: item.authorizationSessionId,
-              key: codecs.ulid.decode(ulid()),
+              key: newId("idempotencyKey"),
             }))
         : attachments
             .filter(
@@ -286,7 +285,7 @@
             )
             .map((item) => ({
               id: item.attachmentId,
-              key: codecs.ulid.decode(ulid()),
+              key: newId("idempotencyKey"),
             }));
     if (!targets.length) return;
     const confirmed = await confirmationModal?.confirm({

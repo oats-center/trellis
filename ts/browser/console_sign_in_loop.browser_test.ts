@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import type { Frame, Page } from "playwright";
 
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
@@ -11,6 +9,7 @@ import {
   launchProfile,
   openConsole,
 } from "./browser_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 /**
  * Counts the tab's page navigations and its trips to the authorization
@@ -106,7 +105,7 @@ test("an open Console tab carries on after a restart, an issuer key rotation and
       );
       await runtime.callAdminRpc("authIssuersRotate", {
         expectedCurrentKeyId: signer,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await runtime.restart();
       let watch = watchNavigations(page);
@@ -207,7 +206,7 @@ test("signing in to the Console as someone else after a Portal sign-out opens th
         userId: danaId,
         enabled: false,
         expectedRevision: account.principal.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       watch = watchNavigations(page);
       release();

@@ -11,11 +11,9 @@ import { connectNativeClient } from "@oatscenter/trellis/native";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { TrellisService } from "@oatscenter/trellis/service";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import type { OperationRefData } from "@oatscenter/trellis";
 import { isErr } from "@oatscenter/result";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import {
   apps,
@@ -56,7 +54,7 @@ test("an in-flight upload transfer finishes with exact bytes across automatic gr
       await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
         grantId: providerGrant.grantId,
         expectedRevision: providerGrant.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       let service = await TrellisService.connect({
         trellisUrl: runtime.trellisUrl,
@@ -174,7 +172,7 @@ test("an in-flight upload transfer finishes with exact bytes across automatic gr
           principalId: providerGrant.principalId,
           capabilityId,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         const adopted = await runtime.waitFor(
           async () => {
@@ -270,7 +268,7 @@ test("an in-flight upload transfer finishes with exact bytes across automatic gr
         let interruptedRef: OperationRefData | undefined;
         let positiveProgressRevision = 0;
         let releaseSmall = false;
-        const invocationId = ulid();
+        const invocationId = newId("operation");
         const interruptedSource = (async function* () {
           yield bytes.subarray(0, 2 * 1024 * 1024);
           interruptedHeld = true;
@@ -478,7 +476,7 @@ test("download endAck retires the last caller and provider generation leases", a
       await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
         grantId: providerGrant.grantId,
         expectedRevision: providerGrant.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const provider = await TrellisService.connect({
         trellisUrl: runtime.trellisUrl,
@@ -518,7 +516,7 @@ test("download endAck retires the last caller and provider generation leases", a
           await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
             grantId: callerGrant.grantId,
             expectedRevision: callerGrant.revision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           });
           // Renew the original consented credential after setup reduction, before
           // physical admission: revocation retires an already admitted session.
@@ -582,13 +580,13 @@ test("download endAck retires the last caller and provider generation leases", a
               principalId: callerGrant.principalId,
               capabilityId,
               expectedRevision: 0n,
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             });
             await runtime.callAdminRpc("authCapabilityGrantsGrant", {
               principalId: providerGrant.principalId,
               capabilityId,
               expectedRevision: 0n,
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             });
             // Observe both promotions within this grant's actual validity window.
             // Reserve the final ten seconds for endAck-driven retirement, not expiry.

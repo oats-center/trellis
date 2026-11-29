@@ -7,6 +7,9 @@
  * requests; generated codecs remain responsible for the wire.
  */
 
+import { isErr } from "@oatscenter/result";
+import { parseId } from "@oatscenter/trellis";
+
 /** Marker rendered where an object graph revisits a value on the current path. */
 export const CIRCULAR_MARKER = "[Circular]";
 
@@ -16,31 +19,28 @@ export const UNSERIALIZABLE_MARKER = "[Unserializable]";
 function base64Url(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(
-    /=+$/u,
-    "",
-  );
+  return btoa(binary)
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/u, "");
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function displayValue(
-  value: unknown,
-  path: Set<object>,
-): unknown {
+function displayValue(value: unknown, path: Set<object>): unknown {
   if (value === undefined) return null;
   if (typeof value === "bigint") return value.toString();
   if (value instanceof Uint8Array) {
-    return { "$bytes": base64Url(value), length: value.length };
+    return { $bytes: base64Url(value), length: value.length };
   }
   if (typeof value === "number" && !Number.isFinite(value)) {
     return value === Infinity
       ? "[Infinity]"
       : value === -Infinity
-      ? "[-Infinity]"
-      : "[NaN]";
+        ? "[-Infinity]"
+        : "[NaN]";
   }
   if (!isPlainRecord(value)) return value;
   if (path.has(value)) return CIRCULAR_MARKER;
@@ -79,8 +79,7 @@ export function displayJson(value: unknown, indent = 2): string {
 
 /** Outcome of decoding a field whose semantic payload is known to be JSON. */
 export type KnownJsonBytes =
-  | { ok: true; value: unknown }
-  | { ok: false; error: string };
+  { ok: true; value: unknown } | { ok: false; error: string };
 
 /**
  * Decodes a field whose payload is known to be UTF-8 JSON (provider identity or
@@ -183,11 +182,13 @@ export function formatTimestamp(
     case "invalid":
       return `Invalid timestamp (${normalized.reason})`;
     case "valid":
-      return formatter?.(normalized.date) ??
+      return (
+        formatter?.(normalized.date) ??
         new Intl.DateTimeFormat(undefined, {
           dateStyle: "medium",
           timeStyle: "short",
-        }).format(normalized.date);
+        }).format(normalized.date)
+      );
   }
 }
 
@@ -219,6 +220,7 @@ export function unexpectedFailureCopy(
     (source.type !== "UnexpectedError" &&
       !source.type.endsWith("::UnexpectedError")) ||
     typeof source.id !== "string" ||
+    isErr(parseId(source.id, "errorReference")) ||
     context?.causeMessage !== undefined
   ) {
     return undefined;
@@ -235,15 +237,16 @@ function projectionFromSource(
       : undefined;
   const data = isPlainRecord(source.data) ? source.data : undefined;
   const context = isPlainRecord(source.context) ? source.context : undefined;
-  const code = typeof source.code === "string"
-    ? source.code
-    : typeof data?.code === "string"
-    ? data.code
-    : typeof source.reason === "string"
-    ? source.reason
-    : typeof context?.reason === "string"
-    ? context.reason
-    : undefined;
+  const code =
+    typeof source.code === "string"
+      ? source.code
+      : typeof data?.code === "string"
+        ? data.code
+        : typeof source.reason === "string"
+          ? source.reason
+          : typeof context?.reason === "string"
+            ? context.reason
+            : undefined;
   if (message === undefined && code === undefined) return undefined;
   const unexpected = unexpectedFailureCopy(source);
   if (unexpected !== undefined) {
@@ -260,11 +263,12 @@ function projectionFromSource(
       code: "not_allowed",
     };
   }
-  const consentRequest = "consentRequest" in source
-    ? source.consentRequest
-    : data !== undefined && "consentRequest" in data
-    ? data.consentRequest
-    : undefined;
+  const consentRequest =
+    "consentRequest" in source
+      ? source.consentRequest
+      : data !== undefined && "consentRequest" in data
+        ? data.consentRequest
+        : undefined;
   return {
     message: message ?? `Request failed (${code})`,
     ...(code === undefined ? {} : { code }),
@@ -277,8 +281,8 @@ function projectionFromSource(
     ...(typeof source.id === "string"
       ? { id: source.id }
       : typeof data?.id === "string"
-      ? { id: data.id }
-      : {}),
+        ? { id: data.id }
+        : {}),
     ...(consentRequest === undefined ? {} : { consentRequest }),
   };
 }

@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { withTrellisRuntime } from "../../../integration/_support/runtime.ts";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import { loginNativeTestClient } from "../../trellis-testkit/src/admin/native_auth.ts";
 import { apis, apps } from "../../trellis-testkit/trellis/index.js";
 import { connectNativeClient } from "../native.ts";
+import { newId } from "@oatscenter/trellis";
 
 test(
   "role entitlements and optional consent remain distinct; delegated administration reaches the app once approved",
@@ -48,7 +48,7 @@ test(
             username: `management-${suffix}`,
             password: userPassword,
             displayName: "Limited management caller",
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         assert(user.account);
@@ -67,7 +67,7 @@ test(
             capabilityIds: [...approved, declined],
             assignToNewUsers: false,
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         await admin
@@ -75,7 +75,7 @@ test(
             principalId: user.principalId,
             roleId: role.roleId,
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         const clientId = `management-${suffix}`;
@@ -89,7 +89,7 @@ test(
             development: true,
             impliedConsent: [],
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         const login = await loginNativeTestClient({
@@ -121,7 +121,7 @@ test(
           capabilityIds: [],
           assignToNewUsers: false,
           expectedRevision: role.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         assert.equal(declinedAttempt.isErr(), true);
         assert.equal(
@@ -155,7 +155,7 @@ test(
             capabilityIds: [],
             assignToNewUsers: false,
             expectedRevision: 0n,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         const stored = await admin

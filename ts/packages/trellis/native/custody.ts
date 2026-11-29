@@ -114,9 +114,14 @@ export function validateNativeScope(scope: NativeCredentialScope): void {
     throw invalid(
       `issuer '${scope.issuer}' must be an https origin (http only on loopback) without a trailing slash`,
     );
-  for (const field of ["instanceId", "credentialHandle"] as const) {
+  // The installation ID has its kind's prefix; the credential handle is a
+  // bare ULID the client makes for its own store, as the Rust SDK's is.
+  for (const [field, codec] of [
+    ["instanceId", codecs.ulid],
+    ["credentialHandle", codecs.bareUlid],
+  ] as const) {
     try {
-      codecs.ulid.decode(scope[field]);
+      codec.decode(scope[field]);
     } catch (cause) {
       throw invalid(
         `${field} '${scope[field]}' is not a ULID: ${cause instanceof Error ? cause.message : String(cause)}`,

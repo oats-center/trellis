@@ -5,8 +5,6 @@
   import { page } from "$app/state";
   import { apis } from "$lib/trellis-apis";
   import { onMount, tick } from "svelte";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { getTrellis } from "$lib/trellis";
   import { resolve } from "$lib/console_paths";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
@@ -37,6 +35,7 @@
   import ParticipantSettings from "$lib/components/ParticipantSettings.svelte";
   import WebhookEndpoints from "$lib/components/WebhookEndpoints.svelte";
   import EnrollmentSecrets from "$lib/components/EnrollmentSecrets.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   type Deployment = apis.auth.DeploymentsGetOutput["deployment"];
   type Instance = apis.auth.ServiceInstancesListOutput["items"][number];
@@ -341,7 +340,7 @@
         .serviceClaimsRemove({
           claimId: target.claimId,
           expectedRevision: target.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       if (onRoute()) await goto(resolve("/admin/services"));
@@ -377,7 +376,7 @@
       ].input.decode({
         deploymentId: target.deploymentId,
         title: title.trim(),
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
         ...(identityPublicKey.trim()
           ? { identityPublicKey: identityPublicKey.trim() }
           : {}),
@@ -482,7 +481,7 @@
     const input = {
       instanceId: instance.instanceId,
       expectedRevision: instance.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     };
     await mutate(() =>
       change === "enable"
@@ -536,7 +535,7 @@
     const input = {
       deploymentId: target.deploymentId,
       expectedRevision: target.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     };
     await mutate(async () => {
       if (change === "enable") await trellis.deploymentsEnable(input).orThrow();

@@ -27,7 +27,7 @@ import { spawnTracked } from "./_support/process.ts";
 import { rustFixtureArgv, withTrellisRuntime } from "./_support/runtime.ts";
 
 const REFERENCE =
-  /^An unexpected error has occurred\. Reference: ([0-9A-Z]{26})$/;
+  /^An unexpected error has occurred\. Reference: (ER[0-7][0-9A-HJKMNP-TV-Z]{25})$/;
 
 /** How a Live session ended, once its caller has read it to the end. */
 async function endOf(

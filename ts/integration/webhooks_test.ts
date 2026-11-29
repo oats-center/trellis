@@ -26,6 +26,7 @@ import {
 import { participants as laterParticipants } from "../../integration/fixtures/runtime-pinned/packages/runtime-trellis/index.js";
 import { apis as adminApis } from "../packages/trellis-testkit/trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 const participant = participants.WebhookService.participant;
 type Runtime = Parameters<Parameters<typeof withTrellisRuntime>[0]>[0];
@@ -95,7 +96,7 @@ async function configure(
     target,
     ...change,
     ...(revision === undefined ? {} : { expectedRevision: revision }),
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
   });
 }
 
@@ -114,7 +115,7 @@ async function shortOverlap(
     change: "set",
     setting: "rotationOverlap",
     value: 5_000n,
-    idempotencyKey: codecs.ulid.decode(ulid()),
+    idempotencyKey: newId("idempotencyKey"),
   });
   const report = async (secret: string) => {
     const { endpoints } = await runtime.callAdminRpc("webhooksEndpointsList", {
@@ -155,7 +156,10 @@ test("a signed async endpoint checks the signature before it answers, drops dupl
     // Durable deliveries flow once the service serves.
     void service.wait();
     const endpoint = url("signed");
-    assert.match(endpoint, /\/webhooks\/billing\/[A-Za-z0-9_-]{22}$/u);
+    assert.match(
+      endpoint,
+      /\/webhooks\/billing\/WH[0-7][0-9A-HJKMNP-TV-Z]{25}$/u,
+    );
 
     const post = (body: string, headers: Record<string, string>) =>
       fetch(endpoint, { method: "POST", body, headers });
@@ -247,7 +251,7 @@ test("a signed async endpoint checks the signature before it answers, drops dupl
       target,
       secrets: { signing: "wrong-key" },
       ...(revision === undefined ? {} : { expectedRevision: revision }),
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     // A record is verified again only under the endpoint it belongs to.
     await assert.rejects(
@@ -291,7 +295,7 @@ test("a signed async endpoint checks the signature before it answers, drops dupl
     await runtime.callAdminRpc("authDeploymentsDisable", {
       deploymentId: codecs.ulid.decode(key.deploymentId),
       expectedRevision: deployment.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     await runtime.waitFor(async () => {
       const response = await post(overlapBody, {
@@ -492,7 +496,7 @@ test("an acknowledged async request still reaches the service after an approved 
       updateId: update.updateId,
       decision: "approved",
       expectedRevision: update.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     await runtime.waitFor(async () =>
       (await endpoints()).some(
@@ -526,7 +530,8 @@ test("an acknowledged async request still reaches the service after an approved 
     });
     assert.deepEqual(modes, ["async"]);
     assert.equal(new TextDecoder().decode(received[0]!.body), body);
-    assert.equal(received[0]!.deliveryId, held.attemptId);
+    // The attempt that first publishes a delivery names it by its own ULID.
+    assert.equal(received[0]!.deliveryId, `WD${held.attemptId.slice(2)}`);
     assert.deepEqual(
       received[0]!.checks.map((check) => [check.kind, check.key]),
       [
@@ -663,7 +668,7 @@ test("token and Basic credentials are checked at intake, refused with 401, and n
         change: "set",
         setting,
         value,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
     }
     const limited = await runtime.waitFor(async () => {
@@ -769,7 +774,7 @@ test("a changed secret's overlap accepts only the secret it replaced, for every 
           partnerPassword: `${round}-password`,
         },
         ...(revision === undefined ? {} : { expectedRevision: revision }),
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
     }
     const now = () => Math.floor(Date.now() / 1000);
@@ -878,7 +883,7 @@ test("a changed secret's overlap accepts only the secret it replaced, for every 
     await runtime.callAdminRpc("authConfigRevisionsDelete", {
       target,
       revision: replaced!.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     await runtime.waitFor(async () =>
       (await send.token("second-token")).status === 401 ? true : undefined,
@@ -916,7 +921,7 @@ test("each secret reports when its own current and previous values last matched,
         target,
         secrets: { signing },
         ...(revision === undefined ? {} : { expectedRevision: revision }),
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
     };
     // One request carrying both credentials, and the time window it was
@@ -1187,7 +1192,7 @@ test("each change of a secret is a generation of its own, and deleting revisions
       await runtime.callAdminRpc("authConfigRevisionsDelete", {
         target,
         revision: deleted.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
     }
     await runtime.waitFor(async () => (await token("y-token")) === 401);
@@ -1258,7 +1263,7 @@ test("a stored request verified again keeps its token check under the policy it 
     await runtime.callAdminRpc("authConfigRevisionsDelete", {
       target,
       revision: items[1]!.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     await overlapOver();
     const refused = await again(revoked.attemptId);
@@ -1363,7 +1368,7 @@ test("a stored request whose two checks of one secret matched different values i
     await runtime.callAdminRpc("authConfigRevisionsDelete", {
       target,
       revision: items[1]!.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     await overlapOver();
     const refused = await again(revoked.attemptId);
@@ -1440,7 +1445,7 @@ test("a stored signed request keeps a replaced secret matched during its overlap
     await runtime.callAdminRpc("authConfigRevisionsDelete", {
       target,
       revision: items[1]!.revision,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     await overlapOver();
     assert.deepEqual(await again(revoked.record.attemptId), [

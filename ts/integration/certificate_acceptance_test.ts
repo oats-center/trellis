@@ -8,8 +8,6 @@ import { test } from "node:test";
 import { rootCertificates } from "node:tls";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 
 import {
   apps,
@@ -17,6 +15,7 @@ import {
   types,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 const native = pathToFileURL(
   join(import.meta.dirname, "../packages/trellis/native.ts"),
@@ -314,7 +313,7 @@ for (const websocketOnly of [false, true])
             deploymentId: deployment.deploymentId,
           }).deploymentId,
           title: "Accepting device",
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         const provisioningSecret = provisioned.provisioningSecret;
         assert(provisioningSecret);
@@ -391,7 +390,7 @@ for (const websocketOnly of [false, true])
             confirmationCode: pending.confirmationCode,
             expectedRevision: review.revision,
             decision: "approved",
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           });
           // The device sees the approval over the same accepted certificate.
           const code = await Promise.race([

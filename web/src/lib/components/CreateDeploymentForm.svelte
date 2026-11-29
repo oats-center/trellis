@@ -5,8 +5,6 @@
     base64urlEncode,
     publicKeyBase64urlFromSeed,
   } from "@oatscenter/trellis/auth/browser";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { onMount, tick } from "svelte";
   import { getTrellis } from "$lib/trellis";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
@@ -31,6 +29,7 @@
   import PublishedPackagePicker from "$lib/components/PublishedPackagePicker.svelte";
   import SettingInput from "$lib/components/SettingInput.svelte";
   import { idLabels } from "$lib/console/ids.ts";
+  import { newId } from "@oatscenter/trellis";
 
   let { kind }: { kind: "service" | "device" } = $props();
   const trellis = getTrellis();
@@ -488,7 +487,7 @@
             target,
             values: settings.values,
             secrets: settings.secrets,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
       } catch (cause) {
@@ -512,7 +511,7 @@
             title: name,
             instanceTitle: name,
             identityPublicKey,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         if (disposed) return;
@@ -538,7 +537,7 @@
             ...(unauthenticated && unauthenticatedUnderstood
               ? { acknowledgeUnauthenticatedWebhooks: true }
               : {}),
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
         if (disposed) return;
@@ -560,7 +559,7 @@
                 deploymentId,
                 title: name,
                 identityPublicKey,
-                idempotencyKey: codecs.ulid.decode(ulid()),
+                idempotencyKey: newId("idempotencyKey"),
               })
               .orThrow();
           } catch (cause) {

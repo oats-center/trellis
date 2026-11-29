@@ -3,8 +3,7 @@ import { randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ulid } from "ulid";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import {
   connectNativeClient,
   discoverNativeOAuth,
@@ -76,7 +75,7 @@ test("administrator issuer rotation is idempotent and retained native custody fo
       );
       const input = {
         expectedCurrentKeyId: trust.issuer.keyId,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       };
       const [rotated, replay] = await Promise.all([
         runtime.callAdminRpc("authIssuersRotate", input),
@@ -88,7 +87,7 @@ test("administrator issuer rotation is idempotent and retained native custody fo
       await assert.rejects(
         runtime.callAdminRpc("authIssuersRotate", {
           ...input,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         }),
       );
       assert.deepEqual(
@@ -98,7 +97,7 @@ test("administrator issuer rotation is idempotent and retained native custody fo
       await signingWith(runtime, rotated.keyId);
       const second = await runtime.callAdminRpc("authIssuersRotate", {
         expectedCurrentKeyId: rotated.keyId,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       assert.notEqual(second.keyId, rotated.keyId);
       await signingWith(runtime, second.keyId);
@@ -197,7 +196,7 @@ test("administrator issuer rotation is idempotent and retained native custody fo
           );
           const third = await runtime.callAdminRpc("authIssuersRotate", {
             expectedCurrentKeyId: second.keyId,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           });
           await runtime.waitFor(
             async () =>
@@ -209,7 +208,7 @@ test("administrator issuer rotation is idempotent and retained native custody fo
           // whose reply would not verify, and changes nothing.
           const revoke = {
             keyId: second.keyId,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           };
           let failure: unknown;
           await runtime.waitFor(async () => {
@@ -261,7 +260,7 @@ test("startup refuses replaced OAuth custody and restored custody retains client
       await runtime.callAdminRpc("authUsersCreate", {
         username: "retained-custody",
         displayName: "Retained custody",
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       })
     ).user;
     const key = join(runtime.workdir, "config", "trellis", "secrets.toml");
@@ -305,7 +304,7 @@ test("authenticating the issuer chain accepts links its shared owner already hol
     await credentials.session.close();
     const rotated = await runtime.callAdminRpc("authIssuersRotate", {
       expectedCurrentKeyId: anchor.issuer.keyId,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const link: { nextPublicKey: string } = JSON.parse(
       new TextDecoder().decode(rotated.rotation),
@@ -400,7 +399,7 @@ test("a renewal holding authority from the previous key survives the next rotati
       try {
         const first = await runtime.callAdminRpc("authIssuersRotate", {
           expectedCurrentKeyId: original.keyId,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         await hold.held;
         const mark = gate.connection(proxy.id)?.outboundContexts.length ?? 0;
@@ -416,7 +415,7 @@ test("a renewal holding authority from the previous key survives the next rotati
         // is held.
         await runtime.callAdminRpc("authIssuersRotate", {
           expectedCurrentKeyId: first.keyId,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         await runtime.waitFor(
           () => {

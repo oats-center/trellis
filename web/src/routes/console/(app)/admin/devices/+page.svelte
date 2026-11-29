@@ -1,7 +1,5 @@
 <script lang="ts">
   import type { apis } from "$lib/trellis-apis";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import { page } from "$app/state";
@@ -31,6 +29,7 @@
   import Icon from "$lib/components/Icon.svelte";
   import StatusBadge from "$lib/components/StatusBadge.svelte";
   import { formatDate, humanizeName } from "$lib/format";
+  import { newId } from "@oatscenter/trellis";
 
   type Deployment = apis.auth.DeploymentsListOutput["items"][number];
   type Instance = apis.auth.DevicesListOutput["items"][number];
@@ -127,7 +126,7 @@
           confirmationCode: code.trim().toUpperCase(),
           decision,
           expectedRevision: review.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       code = "";
@@ -198,7 +197,7 @@
     const intents = candidates
       .filter((item) => selectedIds.has(item.instanceId))
       .map((item) => {
-        const key = codecs.ulid.decode(ulid());
+        const key = newId("idempotencyKey");
         return captureIntent<apis.auth.DevicesDisableInput>({
           operation: "devicesDisable",
           targetId: item.instanceId,

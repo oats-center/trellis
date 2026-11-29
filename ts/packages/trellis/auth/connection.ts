@@ -32,6 +32,8 @@ import {
   type OwnAdmission,
 } from "../transport/generations.ts";
 import { Backoff } from "../backoff.ts";
+import { isErr } from "@oatscenter/result";
+import { parseId } from "../values.ts";
 
 /** Provisioned connectivity and trust; never principal, deployment, participant or implementation assertions. */
 export type ProvisionedConnectionOptions = {
@@ -281,8 +283,12 @@ export async function connectAdmitted(options: {
       }>().data?.user;
       if (
         typeof attachmentMarker !== "string" ||
-        !/^trellis\.auth\.v1:[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(
-          attachmentMarker,
+        !attachmentMarker.startsWith("trellis.auth.v1:") ||
+        isErr(
+          parseId(
+            attachmentMarker.slice("trellis.auth.v1:".length),
+            "attachment",
+          ),
         )
       )
         throw new Error("AdmissionAttachmentMismatch");

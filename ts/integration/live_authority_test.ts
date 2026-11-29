@@ -10,7 +10,6 @@ import { TrellisService } from "@oatscenter/trellis/service";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { codecs } from "@oatscenter/trellis/generated";
-import { ulid } from "ulid";
 import { adminParticipant } from "../packages/trellis-testkit/src/admin/methods.ts";
 
 import {
@@ -18,6 +17,7 @@ import {
   participants,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { repoTrellisSource, withTrellisRuntime } from "./_support/runtime.ts";
+import { newId } from "@oatscenter/trellis";
 
 /** Built server binary supplied by the live test harness. */
 
@@ -85,7 +85,7 @@ test("G02/T14 revoking the caller fences a quiet live observation", async () => 
         assert(session?.loginSessionId);
         const revoke = {
           loginSessionId: codecs.ulid.decode(session.loginSessionId),
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         };
         await admin.sessionsRevoke(revoke).orThrow();
 

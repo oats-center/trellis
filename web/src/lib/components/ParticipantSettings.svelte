@@ -2,8 +2,6 @@
   import { apis } from "$lib/trellis-apis";
   import type { JsonValue } from "@oatscenter/trellis/generated";
   import { onMount, untrack } from "svelte";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { formatDate } from "$lib/format";
   import { getTrellis } from "$lib/trellis";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
@@ -31,6 +29,7 @@
   import Notice from "$lib/components/Notice.svelte";
   import SettingInput from "$lib/components/SettingInput.svelte";
   import StatusBadge from "$lib/components/StatusBadge.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   type View = apis.auth.ConfigGetOutput;
   type Field = View["fields"][number];
@@ -460,7 +459,7 @@
             values,
             secrets,
             ...(revision === undefined ? {} : { expectedRevision: revision }),
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow(),
       "Settings saved.",
@@ -493,7 +492,7 @@
                 ? { secrets: nulled }
                 : { values: nulled }),
             ...(revision === undefined ? {} : { expectedRevision: revision }),
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow(),
       done,
@@ -536,7 +535,7 @@
             target: current.target,
             revision: revision.revision,
             expectedRevision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow(),
       "Earlier settings restored.",
@@ -561,7 +560,7 @@
           .configRevisionsDelete({
             target: current.target,
             revision: revision.revision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow(),
       "Earlier version deleted.",

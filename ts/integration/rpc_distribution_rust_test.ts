@@ -2,9 +2,7 @@ import assert from "node:assert/strict";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
 import {
   apis,
@@ -40,7 +38,7 @@ for (const grow of [false, true]) {
             await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
               grantId: grant.grantId,
               expectedRevision: grant.revision,
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             });
           const nativeIdentity = await runtime.registerService({
             name: "distribution-rust",
@@ -116,7 +114,7 @@ for (const grow of [false, true]) {
                 principalId: grant.principalId,
                 capabilityId,
                 expectedRevision: 0n,
-                idempotencyKey: codecs.ulid.decode(ulid()),
+                idempotencyKey: newId("idempotencyKey"),
               });
               await runtime.waitFor(
                 () =>

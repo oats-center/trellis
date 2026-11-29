@@ -5,7 +5,6 @@ import { mkdtemp, readFile, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createConnection } from "node:net";
 import { once } from "node:events";
-import { ulid } from "ulid";
 import { codecs } from "@oatscenter/trellis/generated";
 import {
   processIsGone,
@@ -15,6 +14,7 @@ import {
 } from "../packages/trellis-testkit/src/cleanup.ts";
 import { startTrellisRuntime } from "./_support/runtime.ts";
 import { startTrellisProcess } from "../packages/trellis-testkit/src/trellis_process.ts";
+import { newId } from "@oatscenter/trellis";
 
 test("native startup rejects another host's ready listener without disturbing that host", async () => {
   await using runtime = await startTrellisRuntime();
@@ -50,11 +50,11 @@ test("native startup rejects another host's ready listener without disturbing th
     const { user } = await runtime.callAdminRpc("authUsersCreate", {
       username: "surviving-host",
       displayName: "Surviving host",
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     const reset = await runtime.callAdminRpc("authUsersPasswordResetCreate", {
       userId: user.principalId,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
     assert(reset.token);
   } finally {
@@ -73,14 +73,14 @@ test("native testkit concurrent hosts isolate mutations, persist through restart
         const { user } = await runtime.callAdminRpc("authUsersCreate", {
           username: "same-user",
           displayName: "Same user",
-          idempotencyKey: codecs.ulid.decode("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+          idempotencyKey: codecs.ulid.decode("IK01ARZ3NDEKTSV4RRFFQ69G5FAV"),
         });
         await runtime.restart();
         const reset = await runtime.callAdminRpc(
           "authUsersPasswordResetCreate",
           {
             userId: user.principalId,
-            idempotencyKey: codecs.ulid.decode("01ARZ3NDEKTSV4RRFFQ69G5FAW"),
+            idempotencyKey: codecs.ulid.decode("IK01ARZ3NDEKTSV4RRFFQ69G5FAW"),
           },
         );
         assert(reset.token);
@@ -194,13 +194,13 @@ for (const failure of ["stalled", "crashed"] as const) {
       const { user } = await survivor.callAdminRpc("authUsersCreate", {
         username: "after-neighbor-force-close",
         displayName: "Survivor",
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const reset = await survivor.callAdminRpc(
         "authUsersPasswordResetCreate",
         {
           userId: user.principalId,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         },
       );
       assert(reset.token);

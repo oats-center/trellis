@@ -17,9 +17,9 @@
   import { accountFlowUrl } from "$lib/config";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
   import { canPerform } from "$lib/console/operations.ts";
-  import { codecs } from "@oatscenter/trellis/generated";
-  import { ulid } from "ulid";
   import { onDestroy } from "svelte";
+  import { isErr } from "@oatscenter/result";
+  import { newId, parseId } from "@oatscenter/trellis";
 
   const trellis = getTrellis();
   const notifications = getNotifications();
@@ -60,7 +60,7 @@
             localSignUp: signIn.localSignUp,
             passwordMinLength: signIn.passwordMinLength,
             expectedRevision: signIn.revision,
-            idempotencyKey: codecs.ulid.decode(ulid()),
+            idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow()
       ).settings;
@@ -80,7 +80,11 @@
     return {
       message: projected.message,
       ...(projected.code === undefined ? {} : { code: projected.code }),
-      ...(projected.id === undefined ? {} : { id: projected.id }),
+      // Shown as a reference only when it is one.
+      ...(projected.id === undefined ||
+      isErr(parseId(projected.id, "errorReference"))
+        ? {}
+        : { id: projected.id }),
     };
   }
 

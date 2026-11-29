@@ -14,12 +14,13 @@ import { connect, type NatsConnection } from "@nats-io/transport-node";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { TransportError } from "@oatscenter/trellis";
+import { TransportError, newId } from "@oatscenter/trellis";
 import type { SessionRequest } from "@oatscenter/trellis/auth";
 import { TrellisService } from "@oatscenter/trellis/service";
 import { connectNativeClient } from "@oatscenter/trellis/native";
 import { ulid } from "ulid";
 import { apis as webApis } from "../packages/trellis/internal_sdk/generated/index.js";
+import { liveGenerateNonce } from "../packages/trellis/auth/protocol_wasm.ts";
 import {
   apps,
   participants,
@@ -46,20 +47,12 @@ function foreignReplySubject(): string {
   return `live.v1.data.p07.${ulid()}`;
 }
 
-function nonce(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  return btoa(String.fromCharCode(...bytes))
-    .replaceAll("+", "-")
-    .replaceAll("/", "_")
-    .replace(/=+$/u, "");
-}
-
 function openBody(): Uint8Array {
   return new TextEncoder().encode(
     JSON.stringify({
       format: "trellis.live.v1",
       type: "open",
-      openId: nonce(),
+      openId: liveGenerateNonce("open"),
       receiveMaxPayloadBytes: 1_048_576,
       input: {},
     }),
@@ -102,7 +95,7 @@ async function signedHeaders(
   body: Uint8Array,
 ) {
   const iat = session.auth.currentIat();
-  const requestId = ulid();
+  const requestId = newId("request");
   const api = session.authority.apis.find((api) => api.apiId === HEALTH_API);
   assert(api);
   const request: SessionRequest = {

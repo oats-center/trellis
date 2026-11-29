@@ -2,10 +2,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
-import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import {
   apps,
   participants,
@@ -36,7 +34,7 @@ test("a service drains accepted RPCs across growth and renews in place after rea
       await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
         grantId: grant.grantId,
         expectedRevision: grant.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const service = await TrellisService.connect({
         trellisUrl: runtime.trellisUrl,
@@ -98,7 +96,7 @@ test("a service drains accepted RPCs across growth and renews in place after rea
           principalId: grant.principalId,
           capabilityId,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         const grown = await runtime.waitFor(
           async () => {

@@ -7,7 +7,6 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
 import { chromium } from "playwright";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
 
@@ -23,6 +22,7 @@ import {
   waitForConsoleShell,
 } from "./console_test_support.ts";
 import { startDex } from "./dex_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 const passwordsOff = "Password sign-in is off";
 
@@ -140,7 +140,7 @@ test("adding a user while password sign-in is off says so and turns it on", asyn
         roleClaim: "",
         claimFreshnessSeconds: 3600,
         expectedRevision: 0n,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const { run } = await loginCliAsAdministrator(
         runtime,

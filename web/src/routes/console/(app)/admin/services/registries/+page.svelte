@@ -1,7 +1,5 @@
 <script lang="ts">
   import { type apis } from "$lib/trellis-apis";
-  import { ulid } from "ulid";
-  import { codecs } from "@oatscenter/trellis/generated";
   import { onMount } from "svelte";
   import { getTrellis } from "$lib/trellis";
   import { resolve } from "$lib/console_paths";
@@ -14,6 +12,7 @@
   import LoadingState from "$lib/components/LoadingState.svelte";
   import Notice from "$lib/components/Notice.svelte";
   import PageToolbar from "$lib/components/PageToolbar.svelte";
+  import { newId } from "@oatscenter/trellis";
 
   type Registry = apis.auth.PackageRegistriesListOutput["registries"][number];
 
@@ -64,7 +63,7 @@
           ...(signIn
             ? { credentials: { username: username.trim(), secret } }
             : {}),
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       if (disposed) return;
@@ -98,7 +97,7 @@
       await trellis
         .packageRegistriesRemove({
           name: registry.name,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       if (!disposed) await load();

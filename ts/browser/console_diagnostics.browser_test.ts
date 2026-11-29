@@ -5,7 +5,6 @@ import { test } from "node:test";
 import { chromium } from "playwright";
 import { codecs } from "@oatscenter/trellis/generated";
 import { TrellisService } from "@oatscenter/trellis/service";
-import { ulid } from "ulid";
 
 import { participants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { types } from "../packages/trellis-testkit/trellis/index.js";
@@ -24,6 +23,7 @@ import {
   openConsoleAsRuntimeAdmin,
   waitForConsoleShell,
 } from "./console_test_support.ts";
+import { newId } from "@oatscenter/trellis";
 
 // An administrator opens Diagnostics from the sidebar and sees a healthy
 // Trellis with its version and certificate. A service then connects without
@@ -126,7 +126,7 @@ test("Diagnostics shows the installation's state and names what needs attention"
           participants.EchoProvider.participant.packageEvidence,
         ),
         acknowledgeSharedApis: true,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const echo = await TrellisService.connect({
         trellisUrl: runtime.trellisUrl,
@@ -225,7 +225,7 @@ test("Diagnostics shows the installation's state and names what needs attention"
         target: { deploymentId: codecs.ulid.decode(waiting.deploymentId) },
         values: { endpoint: "https://one.example" },
         secrets: { apiKey: "k1" },
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await (await waiting.connecting).stop();
     }

@@ -9,11 +9,11 @@
  */
 
 import type { JsonValue } from "../../participant.ts";
-import { ulid } from "ulid";
 import {
   type HealthHeartbeatSample,
   HealthHeartbeatSampleCodec,
 } from "../../internal_sdk/generated/types/_internal/p0.js";
+import { newId } from "../../values.ts";
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -173,7 +173,7 @@ export function createHealthHeartbeatSample(args: {
 
   return HealthHeartbeatSampleCodec.decode({
     sample: {
-      id: ulid(),
+      id: newId("heartbeat"),
       time: new Date().toISOString(),
     },
     participant: {
@@ -231,7 +231,7 @@ export class ServiceHealthRuntime implements ServiceHealth {
     this.serviceName = args.serviceName;
     this.#phase = args.phase;
     this.kind = args.kind ?? "service";
-    this.instanceId = args.instanceId ?? ulid();
+    this.instanceId = args.instanceId ?? newId("processInstance");
     this.contractId = args.contractId;
     this.contractDigest = args.contractDigest;
     this.startedAt = new Date().toISOString();

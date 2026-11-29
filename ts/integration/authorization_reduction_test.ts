@@ -2,11 +2,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connect } from "@nats-io/transport-node";
-import { Result } from "@oatscenter/trellis";
+import { Result, newId } from "@oatscenter/trellis";
 import { codecs } from "@oatscenter/trellis/generated";
 import { isErr } from "@oatscenter/result";
 import { TrellisService } from "@oatscenter/trellis/service";
-import { ulid } from "ulid";
 import { participants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { adminParticipant } from "../packages/trellis-testkit/src/admin/methods.ts";
 import { admitRawNativeClient } from "./_support/client_session.ts";
@@ -42,7 +41,7 @@ test("login revocation removes an uncooperative native attachment and denies rep
       assert(loginSessionId);
       await runtime.callAdminRpc("authSessionsRevoke", {
         loginSessionId: codecs.ulid.decode(loginSessionId),
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await runtime.waitFor(
         async () =>
@@ -138,7 +137,7 @@ test("required capability reduction retires native service sockets and fences it
       await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
         grantId: grant.grantId,
         expectedRevision: grant.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       await runtime.waitFor(
         async () =>
@@ -163,7 +162,7 @@ test("required capability reduction retires native service sockets and fences it
         principalId: own.principalId,
         capabilityId,
         expectedRevision: 0n,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const restored = await TrellisService.connect({
         trellisUrl: runtime.trellisUrl,

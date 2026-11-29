@@ -11,11 +11,9 @@ import { test } from "node:test";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/nats-core";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
-import { Result } from "@oatscenter/trellis";
-import { codecs } from "@oatscenter/trellis/generated";
+import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
 import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
-import { ulid } from "ulid";
 import {
   apis,
   apps,
@@ -604,7 +602,7 @@ for (const language of languages) {
         assert(lost);
         await runtime.callAdminRpc("authConnectionsKick", {
           attachmentId: lost.attachmentId,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         await runtime.waitFor(
           async () =>
@@ -756,7 +754,7 @@ for (const adoption of ["after", "during"] as const) {
         await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
           grantId: grant.grantId,
           expectedRevision: grant.revision,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         const serving = await runtime.registerService({
           name: "fenced-serving",
@@ -819,7 +817,7 @@ for (const adoption of ["after", "during"] as const) {
               principalId: grant.principalId,
               capabilityId,
               expectedRevision: 0n,
-              idempotencyKey: codecs.ulid.decode(ulid()),
+              idempotencyKey: newId("idempotencyKey"),
             });
           let stopped: Promise<void>;
           if (adoption === "after") {
@@ -915,7 +913,7 @@ test("a stopping typescript instance ends at once a Live session it accepted on 
       await runtime.callAdminRpc("authCapabilityGrantsRevoke", {
         grantId: grant.grantId,
         expectedRevision: grant.revision,
-        idempotencyKey: codecs.ulid.decode(ulid()),
+        idempotencyKey: newId("idempotencyKey"),
       });
       const service = await TrellisService.connect({
         trellisUrl: runtime.trellisUrl,
@@ -957,7 +955,7 @@ test("a stopping typescript instance ends at once a Live session it accepted on 
           principalId: grant.principalId,
           capabilityId,
           expectedRevision: 0n,
-          idempotencyKey: codecs.ulid.decode(ulid()),
+          idempotencyKey: newId("idempotencyKey"),
         });
         const connection = await runtime.waitFor(() => installing, {
           timeoutMs: 90_000,
