@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.100.0-rc.59] - 2026-12-01
+
 ### Added
 
 - `[nats] replicas` (`1`–`5`, at most `1` for managed NATS) propagates and converges JetStream replication across platform, auth, webhook, operation, job, and service KV/Object Store streams and buckets (`trellis-server nats new --servers 3` emits `replicas = 3`).
@@ -44,6 +46,7 @@ and this project adheres to
 
 - Service export/import and runtime diagnostics enforce live database authorization checks for `trellis.auth.v1:platform.manage`, `config.manageSecrets`, and `diagnostics.read` (checking operator authority before looking up `export_id`), and redact internal errors behind an `error_id` reference.
 - Webhook per-IP failure rate limiting uses a bounded O(1) LRU (`100,000` entries) aggregating IPv6 clients by `/64` prefix, preventing O(N²) CPU spikes and unbounded memory growth under address floods.
+- Updated `curve25519-dalek` to `5.1.0` for `ed25519-dalek` 3, clearing `RUSTSEC-2026-0620` on the active signing stack (`curve25519-dalek` `4.1.3` via `nkeys` `0.4.5` is unaffected on stable Rust builds).
 
 ## [0.100.0-rc.1..rc.58] - 2026-09-23 to 2026-11-29
 
