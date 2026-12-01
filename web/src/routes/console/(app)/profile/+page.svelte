@@ -1,9 +1,15 @@
 <script lang="ts">
   import { isErr } from "@oatscenter/result";
+  import { newId } from "@oatscenter/trellis";
   import { apis } from "$lib/trellis-apis";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
   import { onMount } from "svelte";
   import { catalogPage, traverseAll } from "$lib/console/paging.ts";
+  import {
+    draftConflicts,
+    rebaseDraft,
+    settleConflict,
+  } from "$lib/console/draft.ts";
   import {
     getInitials,
     getRoleLabel,
@@ -14,13 +20,13 @@
   import { getNotifications } from "$lib/notifications.svelte";
   import { getChangeAccess } from "$lib/console/change_access.ts";
   import { signInRows as signInRowsFor } from "$lib/console/sign_in_rows.ts";
+  import DraftConflicts from "$lib/components/DraftConflicts.svelte";
   import LoadingState from "$lib/components/LoadingState.svelte";
   import Notice from "$lib/components/Notice.svelte";
   import ConfirmationModal from "$lib/components/ConfirmationModal.svelte";
   import PageToolbar from "$lib/components/PageToolbar.svelte";
   import Panel from "$lib/components/Panel.svelte";
   import { getAuthenticatedUser, getTrellis } from "$lib/trellis";
-  import { newId } from "@oatscenter/trellis";
 
   type IdentityRecord = apis.auth.UserIdentitiesListOutput["items"][number];
   const trellis = getTrellis();
@@ -49,14 +55,32 @@
   let passwordChangePending = $state(false);
   let passwordChangeError = $state<string | null>(null);
   let passwordChangeUncertain = $state(false);
-  let passwordChangeModalOpen = $state(false);
+  let passwordDialog: HTMLDialogElement | undefined = $state();
   let currentPassword = $state("");
   let newPassword = $state("");
   let confirmNewPassword = $state("");
+  type ProfileDraft = {
+    displayName: string;
+    givenName: string;
+    familyName: string;
+    email: string;
+  };
+  const PROFILE_LABELS: Record<keyof ProfileDraft, string> = {
+    displayName: "Display name",
+    givenName: "Given name",
+    familyName: "Family name",
+    email: "Email",
+  };
   let profileName = $state("");
   let givenName = $state("");
   let familyName = $state("");
   let email = $state("");
+  let profileBase = $state<ProfileDraft>({
+    displayName: "",
+    givenName: "",
+    familyName: "",
+    email: "",
+  });
   let picturePending = $state(false);
   const pictureProviderId = $derived(user?.account?.pictureProviderId);
   const pictureProviderTitle = $derived(
@@ -72,22 +96,65 @@
   const accountRole = $derived(
     getRoleLabel({ capabilities: authority.authority?.capabilities ?? [] }),
   );
+  const profileDraft = $derived<ProfileDraft>({
+    displayName: profileName,
+    givenName,
+    familyName,
+    email,
+  });
+  const savedProfile = $derived<ProfileDraft>(profileValues(user));
+  const profileConflictList = $derived(
+    user
+      ? draftConflicts(
+          { draft: profileDraft, base: profileBase },
+          savedProfile,
+        ).map((field) => ({
+          field,
+          label: PROFILE_LABELS[field],
+          mine: profileDraft[field] || "Empty",
+          saved: savedProfile[field] || "Empty",
+        }))
+      : [],
+  );
 
-  function openPasswordModal(): void {
+  function profileValues(
+    current: apis.auth.UsersResolveOutput["user"] | null,
+  ): ProfileDraft {
+    return {
+      displayName: current?.displayName ?? "",
+      givenName: current?.givenName ?? "",
+      familyName: current?.familyName ?? "",
+      email: current?.email ?? "",
+    };
+  }
+
+  function applyProfileDraft(draft: ProfileDraft, base: ProfileDraft): void {
+    profileName = draft.displayName;
+    givenName = draft.givenName;
+    familyName = draft.familyName;
+    email = draft.email;
+    profileBase = base;
+  }
+
+  function resetPasswordFields(): void {
     passwordChangeError = null;
     currentPassword = "";
     newPassword = "";
     confirmNewPassword = "";
-    passwordChangeModalOpen = true;
+  }
+
+  function openPasswordModal(): void {
+    resetPasswordFields();
+    passwordDialog?.showModal();
   }
 
   function closePasswordModal(): void {
     if (passwordChangePending) return;
-    passwordChangeModalOpen = false;
-    passwordChangeError = null;
-    currentPassword = "";
-    newPassword = "";
-    confirmNewPassword = "";
+    passwordDialog?.close();
+  }
+
+  function handlePasswordCancel(event: Event): void {
+    if (passwordChangePending) event.preventDefault();
   }
 
   /** Show a linked provider's picture, or the Gravatar for the email with `null`. */
@@ -216,10 +283,8 @@
           newPassword,
         })
         .orThrow();
-      currentPassword = "";
-      newPassword = "";
-      confirmNewPassword = "";
-      passwordChangeModalOpen = false;
+      resetPasswordFields();
+      passwordDialog?.close();
       notifications.success(
         "Password changed. Other sessions may need to sign in again.",
         "Password changed",
@@ -238,30 +303,56 @@
     }
   }
 
+  function settleProfileConflict(field: string, choice: "keep" | "take"): void {
+    const settled = settleConflict(
+      { draft: profileDraft, base: profileBase },
+      savedProfile,
+      field as keyof ProfileDraft,
+      choice,
+    );
+    applyProfileDraft(settled.draft, settled.base);
+  }
+
   async function saveProfile(event: SubmitEvent) {
     event.preventDefault();
-    if (!user?.account || profilePending || profileUncertain) return;
+    if (
+      !user?.account ||
+      profilePending ||
+      profileUncertain ||
+      profileConflictList.length > 0
+    )
+      return;
     profilePending = true;
     profileError = null;
+    const trimmedGiven = givenName.trim();
+    const trimmedFamily = familyName.trim();
+    const trimmedEmail = email.trim();
     try {
       const response = await trellis
         .usersProfileUpdate({
           displayName:
             profileName !== user.displayName ? profileName : undefined,
           givenName:
-            givenName && givenName !== user.givenName ? givenName : undefined,
+            trimmedGiven && givenName !== (user.givenName ?? "")
+              ? givenName
+              : undefined,
+          clearGivenName: !trimmedGiven && !!user.givenName ? true : undefined,
           familyName:
-            familyName && familyName !== user.familyName
+            trimmedFamily && familyName !== (user.familyName ?? "")
               ? familyName
               : undefined,
-          email: email && email !== user.email ? email : undefined,
-          clearEmail: !email && !!user.email ? true : undefined,
+          clearFamilyName:
+            !trimmedFamily && !!user.familyName ? true : undefined,
+          email:
+            trimmedEmail && email !== (user.email ?? "") ? email : undefined,
+          clearEmail: !trimmedEmail && !!user.email ? true : undefined,
           expectedRevision: user.account.profileRevision,
           idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       user = response.user;
-      email = response.user.email ?? "";
+      const saved = profileValues(response.user);
+      applyProfileDraft(saved, saved);
       notifications.success("Your profile was saved.", "Profile updated");
       await authority.reload();
     } catch (cause) {
@@ -282,7 +373,13 @@
   // reread leaves the account as shown; the refusal's message stays.
   async function rereadAccount(): Promise<void> {
     const me = await getAuthenticatedUser(trellis).catch(() => null);
-    if (me) user = me.user;
+    if (!me) return;
+    const rebased = rebaseDraft(
+      { draft: profileDraft, base: profileBase },
+      profileValues(me.user),
+    );
+    user = me.user;
+    applyProfileDraft(rebased.draft, rebased.base);
   }
 
   // Reads how the account signs in. The sign-in panel reports its own
@@ -327,10 +424,8 @@
     try {
       const me = await getAuthenticatedUser(trellis);
       user = me.user;
-      profileName = me.user?.displayName ?? "";
-      givenName = me.user?.givenName ?? "";
-      familyName = me.user?.familyName ?? "";
-      email = me.user?.email ?? "";
+      const saved = profileValues(me.user);
+      applyProfileDraft(saved, saved);
       profileError = null;
       profileUncertain = false;
       await signIn;
@@ -467,11 +562,19 @@
             /></label
           >
         </fieldset>
+        <DraftConflicts
+          conflicts={profileConflictList}
+          disabled={profilePending}
+          onsettle={settleProfileConflict}
+        />
         {#if profileError}<Notice variant="error">{profileError}</Notice>{/if}
         <button
           type="submit"
           class="btn btn-primary btn-sm"
-          disabled={profilePending || profileUncertain || !user.account}
+          disabled={profilePending ||
+            profileUncertain ||
+            !user.account ||
+            profileConflictList.length > 0}
           >{profilePending ? "Saving…" : "Save profile"}</button
         >
       </form>
@@ -633,100 +736,100 @@
   </section>
 {/if}
 
-{#if passwordChangeModalOpen}
-  <dialog
-    class="modal modal-open"
-    open
-    aria-labelledby="password-change-title"
-    onclick={(event) => {
-      if (event.target === event.currentTarget) closePasswordModal();
-    }}
-  >
-    <div class="modal-box relative w-full max-w-md border border-base-300 p-0">
-      <div
-        class="flex items-start justify-between gap-3 border-b border-base-300 p-4"
+<dialog
+  bind:this={passwordDialog}
+  class="modal modal-bottom sm:modal-middle"
+  aria-labelledby="password-change-title"
+  oncancel={handlePasswordCancel}
+  onclose={resetPasswordFields}
+>
+  <div class="modal-box relative w-full max-w-md border border-base-300 p-0">
+    <div
+      class="flex items-start justify-between gap-3 border-b border-base-300 p-4"
+    >
+      <div>
+        <h3 id="password-change-title" class="font-semibold">
+          Change password
+        </h3>
+        <p class="mt-1 text-sm text-base-content/60">
+          Use your current password to update this account.
+        </p>
+      </div>
+      <button
+        class="btn btn-ghost btn-sm btn-square"
+        type="button"
+        aria-label="Cancel password change"
+        onclick={closePasswordModal}
+        disabled={passwordChangePending}>✕</button
       >
-        <div>
-          <h3 id="password-change-title" class="font-semibold">
-            Change password
-          </h3>
-          <p class="mt-1 text-sm text-base-content/60">
-            Use your current password to update this account.
-          </p>
-        </div>
+    </div>
+    <form
+      class="grid gap-3 p-4"
+      onsubmit={(event) => {
+        event.preventDefault();
+        void changePassword();
+      }}
+    >
+      <label class="form-control w-full">
+        <span class="label py-1"
+          ><span class="label-text text-xs">Current password</span></span
+        >
+        <input
+          class="input input-bordered input-sm"
+          type="password"
+          bind:value={currentPassword}
+          autocomplete="current-password"
+          required
+        />
+      </label>
+      <label class="form-control w-full">
+        <span class="label py-1"
+          ><span class="label-text text-xs">New password</span></span
+        >
+        <input
+          class="input input-bordered input-sm"
+          type="password"
+          bind:value={newPassword}
+          autocomplete="new-password"
+          required
+        />
+      </label>
+      <label class="form-control w-full">
+        <span class="label py-1"
+          ><span class="label-text text-xs">Confirm new password</span></span
+        >
+        <input
+          class="input input-bordered input-sm"
+          type="password"
+          bind:value={confirmNewPassword}
+          autocomplete="new-password"
+          required
+        />
+      </label>
+      {#if passwordChangeError}<Notice
+          variant={passwordChangeUncertain ? "warning" : "error"}
+          class="text-sm"
+          role="alert">{passwordChangeError}</Notice
+        >{/if}
+      <div class="flex justify-end gap-2 pt-1">
         <button
-          class="btn btn-ghost btn-sm btn-square"
+          class="btn btn-ghost btn-sm"
           type="button"
-          aria-label="Cancel password change"
           onclick={closePasswordModal}
-          disabled={passwordChangePending}>✕</button
+          disabled={passwordChangePending}>Cancel</button
+        >
+        <button
+          class="btn btn-primary btn-sm"
+          type="submit"
+          disabled={passwordChangePending}
+          >{passwordChangePending ? "Changing..." : "Change password"}</button
         >
       </div>
-      <form
-        class="grid gap-3 p-4"
-        onsubmit={(event) => {
-          event.preventDefault();
-          void changePassword();
-        }}
-      >
-        <label class="form-control w-full">
-          <span class="label py-1"
-            ><span class="label-text text-xs">Current password</span></span
-          >
-          <input
-            class="input input-bordered input-sm"
-            type="password"
-            bind:value={currentPassword}
-            autocomplete="current-password"
-            required
-          />
-        </label>
-        <label class="form-control w-full">
-          <span class="label py-1"
-            ><span class="label-text text-xs">New password</span></span
-          >
-          <input
-            class="input input-bordered input-sm"
-            type="password"
-            bind:value={newPassword}
-            autocomplete="new-password"
-            required
-          />
-        </label>
-        <label class="form-control w-full">
-          <span class="label py-1"
-            ><span class="label-text text-xs">Confirm new password</span></span
-          >
-          <input
-            class="input input-bordered input-sm"
-            type="password"
-            bind:value={confirmNewPassword}
-            autocomplete="new-password"
-            required
-          />
-        </label>
-        {#if passwordChangeError}<Notice
-            variant={passwordChangeUncertain ? "warning" : "error"}
-            class="text-sm"
-            role="alert">{passwordChangeError}</Notice
-          >{/if}
-        <div class="flex justify-end gap-2 pt-1">
-          <button
-            class="btn btn-ghost btn-sm"
-            type="button"
-            onclick={closePasswordModal}
-            disabled={passwordChangePending}>Cancel</button
-          >
-          <button
-            class="btn btn-primary btn-sm"
-            type="submit"
-            disabled={passwordChangePending}
-            >{passwordChangePending ? "Changing..." : "Change password"}</button
-          >
-        </div>
-      </form>
-    </div>
-  </dialog>
-{/if}
+    </form>
+  </div>
+  <form method="dialog" class="modal-backdrop">
+    <button disabled={passwordChangePending}>Cancel</button>
+  </form>
+</dialog>
 
 <ConfirmationModal bind:this={confirmationModal} />

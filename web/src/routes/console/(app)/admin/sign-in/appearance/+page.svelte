@@ -47,6 +47,30 @@
     ["lineStrong", "Strong borders"],
     ["soft", "Highlights"],
   ];
+  const LIGHT_DEFAULTS: Record<ColorName, string> = {
+    page: "#f3f0e9",
+    surface: "#fbfaf6",
+    ink: "#2e2924",
+    muted: "#776f65",
+    line: "#e3ddd1",
+    lineStrong: "#cfc7b8",
+    primary: "#8a7550",
+    primaryHover: "#7a6644",
+    onPrimary: "#fffdf8",
+    soft: "#efeadf",
+  };
+  const DARK_DEFAULTS: Record<ColorName, string> = {
+    page: "#11151b",
+    surface: "#1a1f27",
+    ink: "#e8ebf0",
+    muted: "#9ba5b3",
+    line: "#2d3440",
+    lineStrong: "#3e4755",
+    primary: "#cfa66a",
+    primaryHover: "#dcb67f",
+    onPrimary: "#18120a",
+    soft: "#222832",
+  };
   const FORMATS: Record<string, Logo["format"]> = {
     "image/png": "png",
     "image/jpeg": "jpeg",
@@ -350,7 +374,10 @@
   });
 </script>
 
-{#snippet swatches(values: Partial<Record<ColorName, string>>)}
+{#snippet swatches(
+  values: Partial<Record<ColorName, string>>,
+  defaults: Record<ColorName, string>,
+)}
   <div class="grid gap-3 sm:grid-cols-2">
     {#each COLORS as [key, label] (key)}
       <div class="flex items-center gap-3">
@@ -358,7 +385,7 @@
           type="color"
           class="h-9 w-12 cursor-pointer rounded border border-base-300"
           aria-label={label}
-          value={values[key] ?? "#ffffff"}
+          value={values[key] ?? defaults[key]}
           oninput={(event) => (values[key] = event.currentTarget.value)}
         />
         <span class="flex-1 text-sm"
@@ -457,13 +484,13 @@
         >
         <div class="space-y-3">
           <span class="trellis-field-label">Colours</span>
-          {@render swatches(colors)}
+          {@render swatches(colors, LIGHT_DEFAULTS)}
         </div>
         <details class="space-y-3">
           <summary class="cursor-pointer text-sm font-medium"
             >Dark mode colours</summary
           >
-          <div class="pt-3">{@render swatches(darkColors)}</div>
+          <div class="pt-3">{@render swatches(darkColors, DARK_DEFAULTS)}</div>
         </details>
         {#if installation}<details>
             <summary class="cursor-pointer text-sm font-medium"

@@ -886,12 +886,15 @@ pub(super) async fn callback(
         })
         .await
         {
-            Ok(()) => super::account::html(
-                &engine,
-                "OIDC sign-in linked",
-                "<p class=\"muted\">You can now sign in with your OIDC account. You can \
-                close this window.</p>",
-            ),
+            Ok(()) => {
+                super::account::html(
+                    &engine,
+                    "OIDC sign-in linked",
+                    "<p class=\"muted\">You can now sign in with your OIDC account. You can \
+                    close this window.</p>",
+                )
+                .await
+            }
             Err(cause) => error(super::http::denied_or_failed(
                 "could not link the OIDC sign-in",
                 cause,

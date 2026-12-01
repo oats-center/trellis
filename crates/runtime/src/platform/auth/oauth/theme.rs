@@ -23,11 +23,11 @@ pub(super) struct ThemeQuery {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ThemeView {
-    name: Option<String>,
-    logo: Option<String>,
-    colors: BTreeMap<String, String>,
-    dark_colors: BTreeMap<String, String>,
-    copy: BTreeMap<String, String>,
+    pub(super) name: Option<String>,
+    pub(super) logo: Option<String>,
+    pub(super) colors: BTreeMap<String, String>,
+    pub(super) dark_colors: BTreeMap<String, String>,
+    pub(super) copy: BTreeMap<String, String>,
 }
 
 /// The theme for a pending authorization's client, or the installation's.
@@ -119,6 +119,55 @@ pub(super) async fn stylesheet(
         Ok(Err(cause)) => unavailable("could not read the Portal stylesheet", &cause),
         Err(cause) => unavailable("could not read the Portal stylesheet", &cause),
     }
+}
+
+/// Generated CSS custom property overrides for the installation theme's light
+/// and dark palettes, served separately so light overrides never bleed into
+/// dark mode on server-rendered Portal pages.
+pub(super) async fn palette(State(engine): State<std::sync::Arc<super::OAuthEngine>>) -> Response {
+    let Some(theme) = portal_theme(&engine, None).await else {
+        crate::http_failure::reference("unavailable");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let light = palette_declarations(&theme.colors);
+    let dark = palette_declarations(&theme.dark_colors);
+    let mut css = String::new();
+    if !light.is_empty() {
+        css.push_str(&format!(
+            ":root[data-theme=\"light\"]{{{light}}}\
+            @media (prefers-color-scheme: light){{:root:not([data-theme=\"dark\"]){{{light}}}}}"
+        ));
+    }
+    if !dark.is_empty() {
+        css.push_str(&format!(
+            ":root[data-theme=\"dark\"]{{{dark}}}\
+            @media (prefers-color-scheme: dark){{:root:not([data-theme=\"light\"]){{{dark}}}}}"
+        ));
+    }
+    sandboxed("text/css; charset=utf-8", css.into_bytes())
+}
+
+fn palette_declarations(colors: &BTreeMap<String, String>) -> String {
+    let mut declarations = String::new();
+    for (name, value) in colors {
+        if valid_token(name) && valid_hex_color(value) {
+            declarations.push_str(&format!("--{name}:{value};"));
+        }
+    }
+    declarations
+}
+
+fn valid_token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn valid_hex_color(value: &str) -> bool {
+    value.strip_prefix('#').is_some_and(|hex| {
+        matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 /// A server failure, logged once under the reference sent back with it.

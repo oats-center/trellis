@@ -32,7 +32,10 @@
     type WatchAttempt,
   } from "$lib/console/live_refresh.ts";
   import { classifyMutationError } from "$lib/console/mutation.ts";
-  import { decodeKnownJsonBytes } from "$lib/console/display_value.ts";
+  import {
+    decodeKnownJsonBytes,
+    projectConsoleError,
+  } from "$lib/console/display_value.ts";
   import {
     apiLabel,
     deliveryStatus,
@@ -52,8 +55,6 @@
   type EventVerificationStatus =
     | "verified"
     | "missing-proof"
-    | "missing-key"
-    | "untrusted-key"
     | "invalid-signature"
     | "missing-session"
     | "subject-denied"
@@ -134,8 +135,6 @@
   ];
   const verificationIssues: EventVerificationStatus[] = [
     "missing-proof",
-    "missing-key",
-    "untrusted-key",
     "invalid-signature",
     "missing-session",
     "subject-denied",
@@ -563,15 +562,26 @@
   function verificationCount(status: EventVerificationStatus): bigint {
     const counts = metrics?.summary.byVerificationStatus;
     if (!counts) return 0n;
-    if (status === "missing-proof") return counts.missingProof ?? 0n;
-    if (status === "invalid-signature") return counts.invalidSignature ?? 0n;
-    if (status === "missing-session") return counts.missingSession ?? 0n;
-    if (status === "subject-denied") return counts.subjectDenied ?? 0n;
-    if (status === "outside-session-window")
-      return counts.outsideSessionWindow ?? 0n;
-    if (status === "auth-unavailable") return counts.authUnavailable ?? 0n;
-    if (status === "verified") return counts.verified ?? 0n;
-    return 0n;
+    switch (status) {
+      case "verified":
+        return counts.verified ?? 0n;
+      case "missing-proof":
+        return counts.missingProof ?? 0n;
+      case "invalid-signature":
+        return counts.invalidSignature ?? 0n;
+      case "missing-session":
+        return counts.missingSession ?? 0n;
+      case "subject-denied":
+        return counts.subjectDenied ?? 0n;
+      case "outside-session-window":
+        return counts.outsideSessionWindow ?? 0n;
+      case "auth-unavailable":
+        return counts.authUnavailable ?? 0n;
+      default: {
+        const exhaustive: never = status;
+        return exhaustive;
+      }
+    }
   }
 
   /** The service a delivery goes to, by name wherever Trellis knows it. */
@@ -706,10 +716,6 @@
         return "Signed by a known sender allowed to publish it";
       case "missing-proof":
         return "Carried no signature";
-      case "missing-key":
-        return "Signed by a key Trellis doesn't know";
-      case "untrusted-key":
-        return "Signed by a key Trellis doesn't trust";
       case "invalid-signature":
         return "The signature doesn't match the event";
       case "missing-session":
@@ -847,17 +853,25 @@
   }
 
   function unavailableText(loadError: unknown): string | null {
+    const projected = projectConsoleError(loadError);
+    const code = projected.code;
     const message = errorMessage(loadError);
     const normalized = message.toLowerCase();
     if (
+      code === "trellis.request.denied" ||
+      code === "not_authorized" ||
+      code === "not_allowed" ||
+      normalized.includes("permissions violation")
+    ) {
+      return "You haven't allowed the Console to see events. Use Change access on your account to allow it.";
+    }
+    if (
+      code === "trellis.request.unavailable" ||
       normalized.includes("no responders") ||
       normalized.includes("not currently reachable") ||
       normalized.includes("inactive contract")
     ) {
       return "The events service isn't running, so event history and failed deliveries can't be shown.";
-    }
-    if (normalized.includes("permissions violation")) {
-      return "You haven't allowed the Console to see events. Use Change access on your account to allow it.";
     }
     return null;
   }

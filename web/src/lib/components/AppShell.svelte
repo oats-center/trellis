@@ -60,7 +60,7 @@
   let drawerOpen = $state(false);
   let paletteOpen = $state(false);
 
-  const commandIndex = $derived(buildCommandIndex(navSections));
+  const commandIndex = $derived(buildCommandIndex(navSections, authority));
   const paletteShortcut = $derived(
     typeof navigator !== "undefined" &&
       /Mac|iPhone|iPad/.test(navigator.platform ?? navigator.userAgent)

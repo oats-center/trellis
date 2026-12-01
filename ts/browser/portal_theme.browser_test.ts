@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
+import { ulid } from "ulid";
 
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
@@ -34,6 +35,8 @@ test("themes saved in the Console brand the Portal at once, per installation and
       });
       await form.getByAltText("Current logo").waitFor();
       await form.getByLabel("Buttons and links").first().fill("#0050b3");
+      await form.getByText("Dark mode colours").click();
+      await form.getByLabel("Page background").nth(1).fill("#102030");
       await form.getByLabel("Sign-in heading").fill("Sign in to Acme");
       await form.getByLabel("Footer").fill("Acme support: help@acme.test");
       await form.getByText("Custom stylesheet").click();
@@ -108,6 +111,80 @@ test("themes saved in the Console brand the Portal at once, per installation and
         await brand.evaluate((node) => getComputedStyle(node).letterSpacing),
         "3px",
       );
+      // Unset dark colours fall back to dark defaults instead of bleeding light
+      // colours, while configured dark colours take effect.
+      await page.emulateMedia({ colorScheme: "dark" });
+      await runtime.waitFor(
+        async () =>
+          (await page.evaluate(() =>
+            getComputedStyle(document.documentElement)
+              .getPropertyValue("--primary")
+              .trim(),
+          )) === "#cfa66a" || undefined,
+      );
+      assert.equal(
+        await page.evaluate(() =>
+          getComputedStyle(document.documentElement)
+            .getPropertyValue("--page")
+            .trim(),
+        ),
+        "#102030",
+      );
+      await page.emulateMedia({ colorScheme: "light" });
+
+      // Server-rendered Portal pages carry installation branding, stylesheets,
+      // and dark-mode-safe palette overrides.
+      const failurePage = await context.newPage();
+      await failurePage.goto(
+        `${runtime.trellisUrl}/login?transaction=${ulid()}`,
+        {
+          waitUntil: "load",
+        },
+      );
+      await failurePage
+        .locator("header.brand span")
+        .filter({ hasText: "Acme Cloud" })
+        .waitFor();
+      assert.match(
+        (await failurePage.locator("img.brand-logo").getAttribute("src")) ?? "",
+        /\/portal-theme\/logo$/,
+      );
+      assert.equal(
+        (await failurePage.locator(".portal-footer").textContent())?.trim(),
+        "Acme support: help@acme.test",
+      );
+      assert.equal(
+        await failurePage
+          .locator("header.brand span")
+          .evaluate((node) => getComputedStyle(node).letterSpacing),
+        "3px",
+      );
+      assert.equal(
+        await failurePage.evaluate(() =>
+          getComputedStyle(document.documentElement)
+            .getPropertyValue("--primary")
+            .trim(),
+        ),
+        "#0050b3",
+      );
+      await failurePage.emulateMedia({ colorScheme: "dark" });
+      assert.equal(
+        await failurePage.evaluate(() =>
+          getComputedStyle(document.documentElement)
+            .getPropertyValue("--primary")
+            .trim(),
+        ),
+        "#cfa66a",
+      );
+      assert.equal(
+        await failurePage.evaluate(() =>
+          getComputedStyle(document.documentElement)
+            .getPropertyValue("--page")
+            .trim(),
+        ),
+        "#102030",
+      );
+      await failurePage.close();
 
       // The server resolves the client from its own record of the
       // transaction; a client named in the request changes nothing.

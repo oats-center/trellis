@@ -1385,6 +1385,8 @@ pub(super) fn create_user(
                     display_name: Some(input.display_name.clone()),
                     given_name: input.given_name.clone(),
                     family_name: input.family_name.clone(),
+                    clear_given_name: None,
+                    clear_family_name: None,
                     email: input.email.clone(),
                     clear_email: None,
                     picture_provider_id: None,
@@ -1437,6 +1439,8 @@ pub(super) fn update_user(
         if input.display_name.is_some()
             || input.given_name.is_some()
             || input.family_name.is_some()
+            || input.clear_given_name.is_some()
+            || input.clear_family_name.is_some()
             || input.email.is_some()
             || input.clear_email.is_some()
         {
@@ -1444,6 +1448,8 @@ pub(super) fn update_user(
                 display_name: input.display_name.clone(),
                 given_name: input.given_name.clone(),
                 family_name: input.family_name.clone(),
+                clear_given_name: input.clear_given_name,
+                clear_family_name: input.clear_family_name,
                 email: input.email.clone(),
                 clear_email: input.clear_email,
                 picture_provider_id: None,

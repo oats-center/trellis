@@ -467,3 +467,75 @@ fn the_picture_comes_from_the_creating_provider_or_the_owners_choice_else_gravat
         Some("https://company.example/c.png")
     );
 }
+
+#[test]
+fn profile_updates_can_clear_given_and_family_names_or_reject_contradictions() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = open(&directory, SigningKey::from_bytes(&[43; 32]));
+    store.initialize_issuer(NOW).unwrap();
+    let admin = store
+        .initialize_administrator(
+            "admin",
+            Some("profile administrator password"),
+            None,
+            None,
+            NOW,
+        )
+        .unwrap()
+        .principal_id;
+    let create: AuthUserCreateRequest = serde_json::from_value(json!({
+        "username": "pat",
+        "displayName": "Pat Example",
+        "givenName": "Pat",
+        "familyName": "Example",
+        "password": "pat initial password",
+        "idempotencyKey": IdKind::IdempotencyKey.generate(),
+    }))
+    .unwrap();
+    let created = rpc_users::create_user(&store, &mutation(&admin, &create), &create, NOW + 1)
+        .unwrap()
+        .user;
+    let pat = created.principal_id.to_string();
+    let revision = created
+        .account
+        .as_ref()
+        .unwrap()
+        .profile_revision
+        .0
+         .0
+        .to_string();
+
+    for invalid in [
+        json!({
+            "givenName": "Patricia",
+            "clearGivenName": true,
+            "expectedRevision": revision,
+            "idempotencyKey": IdKind::IdempotencyKey.generate(),
+        }),
+        json!({
+            "familyName": "Smith",
+            "clearFamilyName": true,
+            "expectedRevision": revision,
+            "idempotencyKey": IdKind::IdempotencyKey.generate(),
+        }),
+    ] {
+        let patch: AuthUserProfileUpdateRequest = serde_json::from_value(invalid).unwrap();
+        assert!(matches!(
+            rpc_users::update_profile(&store, &mutation(&pat, &patch), &patch, NOW + 2),
+            Err(AuthError::Invalid(_))
+        ));
+    }
+
+    let clear: AuthUserProfileUpdateRequest = serde_json::from_value(json!({
+        "clearGivenName": true,
+        "clearFamilyName": true,
+        "expectedRevision": revision,
+        "idempotencyKey": IdKind::IdempotencyKey.generate(),
+    }))
+    .unwrap();
+    let cleared = rpc_users::update_profile(&store, &mutation(&pat, &clear), &clear, NOW + 3)
+        .unwrap()
+        .user;
+    assert_eq!(cleared.given_name, None);
+    assert_eq!(cleared.family_name, None);
+}

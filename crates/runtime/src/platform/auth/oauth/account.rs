@@ -891,12 +891,12 @@ pub(super) async fn page(
             None => (
                 "Sign in",
                 format!(
-                    r#"<p class="muted">Sign in to the account you want to link.</p><form method="post" action="/portal/account/login"><input type="hidden" name="token" value="{token}"><input type="hidden" name="csrf" value="{csrf}"><label class="field" for="username">Username</label><input id="username" name="username" autocomplete="username" required><label class="field" for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required><button class="primary block">Sign in</button></form>"#
+                    r#"<p class="muted">Sign in to the account you want to link.</p><form method="post" action="/portal/account/login"><input type="hidden" name="token" value="{token}"><input type="hidden" name="csrf" value="{csrf}"><label class="field" for="username">Username</label><input id="username" name="username" type="text" autocomplete="username" required><label class="field" for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required><button class="primary block">Sign in</button></form>"#
                 ),
             ),
         }
     };
-    let response = html(&engine, title, &body);
+    let response = html(&engine, title, &body).await;
     match guest {
         Some(guest) => cookie_response(&guest.cookie, Some(&guest.csrf), 300, response),
         None => response,
@@ -978,7 +978,8 @@ pub(super) async fn submit(
                     &format!(
                         r#"<p class="muted">Sign in with your OIDC account to finish linking it.</p><a class="button primary block" href="/account/continue?token={token}" rel="noreferrer">Continue</a>"#
                     ),
-                );
+                )
+                .await;
                 response.headers_mut().insert(
                     axum::http::header::REFERRER_POLICY,
                     axum::http::HeaderValue::from_static("no-referrer"),
@@ -1044,17 +1045,21 @@ pub(super) async fn submit(
         })
         .await;
         return match result {
-            Ok(Some((minimum, problem))) => html(
-                &engine,
-                "Set a new password",
-                &reset_form(&form_token, &form_csrf, minimum, Some(&problem)),
-            ),
+            Ok(Some((minimum, problem))) => {
+                html(
+                    &engine,
+                    "Set a new password",
+                    &reset_form(&form_token, &form_csrf, minimum, Some(&problem)),
+                )
+                .await
+            }
             Ok(None) => html(
                 &engine,
                 "Password changed",
                 "<p class=\"muted\">Your new password is set and you were signed out everywhere \
-                else. You can close this window.</p>",
-            ),
+                    else. You can close this window.</p>",
+            )
+            .await,
             Err(cause) => error(super::http::denied_or_failed(
                 "could not set the new password",
                 cause,
@@ -1141,7 +1146,35 @@ const MARK: &str = "<svg width=\"22\" height=\"28\" viewBox=\"0 0 330 420\" aria
 <path fill=\"#c2a86e\" d=\"M325 142v28c0 55-40 97-93 97h-50v-35c0-52 38-90 93-90z\"/>\
 <path fill=\"#ccc7b0\" d=\"M3 268h72c30 0 53 24 53 54v48H78c-42 0-75-33-75-70z\"/></svg>";
 
-pub(super) fn html(engine: &OAuthEngine, title: &str, body: &str) -> Response {
+pub(super) async fn html(engine: &OAuthEngine, title: &str, body: &str) -> Response {
+    let theme = super::theme::portal_theme(engine, None).await;
+    let brand_name = super::http::escape(
+        theme
+            .as_ref()
+            .and_then(|theme| theme.name.as_deref())
+            .unwrap_or("Trellis"),
+    );
+    let brand_logo = theme
+        .as_ref()
+        .and_then(|theme| theme.logo.as_deref())
+        .map(|src| {
+            format!(
+                r#"<img class="brand-logo" src="{}" alt="">"#,
+                super::http::escape(src)
+            )
+        })
+        .unwrap_or_else(|| MARK.to_owned());
+    let footer = theme
+        .as_ref()
+        .and_then(|theme| theme.copy.get("footer"))
+        .filter(|footer| !footer.is_empty())
+        .map(|footer| {
+            format!(
+                r#"<footer class="portal-footer">{}</footer>"#,
+                super::http::escape(footer)
+            )
+        })
+        .unwrap_or_default();
     let notice = if engine.generated_tls() {
         "<p class=\"tls-notice\" role=\"status\">This Trellis is using \
 self-generated certificates and may not be suitable for production.</p>"
@@ -1154,7 +1187,11 @@ self-generated certificates and may not be suitable for production.</p>"
     let mut response = Html(format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta \
 name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title} · \
-Trellis</title><script src=\"/portal-assets/theme-mode.js\"></script>{stylesheet}</head><body>{notice}<header class=\"brand\">{MARK}<span>Trellis</span></header><main class=\"card narrow\"><h1>{title}</h1>{body}</main></body></html>"
+{brand_name}</title><script src=\"/portal-assets/theme-mode.js\"></script>{stylesheet}<link \
+rel=\"stylesheet\" href=\"/portal-theme/palette.css\"><link rel=\"stylesheet\" \
+href=\"/portal-theme/stylesheet.css\"></head><body>{notice}<header class=\"brand\">{brand_logo}\
+<span>{brand_name}</span></header><main class=\"card narrow\"><h1>{title}</h1>{body}</main>\
+{footer}</body></html>"
     ))
     .into_response();
     use axum::http::{header, HeaderValue};
@@ -1168,8 +1205,8 @@ Trellis</title><script src=\"/portal-assets/theme-mode.js\"></script>{stylesheet
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; \
-            form-action 'self'; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; \
+            base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
         ),
     );
     response.headers_mut().insert(

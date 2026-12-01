@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  MapDraft,
   fromLocalInput,
   hasProblem,
   problemOf,
@@ -72,4 +73,41 @@ test("a list of models is saved only once each model's required fields are set",
   const draft = [{ url: "https://up.example", team: undefined }];
   assert.equal(hasProblem(schema, defs, draft), false);
   assert.deepEqual(toJson(draft), [{ url: "https://up.example" }]);
+});
+
+test("MapDraft rejects duplicate or empty keys, surfaces nested value problems, and preserves row order for numeric keys", () => {
+  const schema = {
+    type: "object",
+    additionalProperties: { type: "integer", minimum: 1 },
+  };
+  const duplicate = new MapDraft([
+    { id: 1, key: "z", value: 10 },
+    { id: 2, key: "z", value: 20 },
+  ]);
+  assert.equal(
+    problemOf(schema, {}, duplicate),
+    "Each entry needs a different name.",
+  );
+  assert.equal(hasProblem(schema, {}, duplicate), true);
+  assert.throws(() => toJson(duplicate));
+
+  const empty = new MapDraft([{ id: 1, key: "", value: 1 }]);
+  assert.equal(problemOf(schema, {}, empty), "Each entry needs a name.");
+  assert.throws(() => toJson(empty));
+
+  const nestedProblem = new MapDraft([{ id: 1, key: "ok", value: 0 }]);
+  assert.equal(problemOf(schema, {}, nestedProblem), null);
+  assert.equal(hasProblem(schema, {}, nestedProblem), true);
+
+  const numericAfterAlpha = new MapDraft([
+    { id: 1, key: "z", value: 1 },
+    { id: 2, key: "0", value: 2 },
+    { id: 3, key: "1", value: 3 },
+  ]);
+  assert.equal(hasProblem(schema, {}, numericAfterAlpha), false);
+  assert.deepEqual(
+    numericAfterAlpha.entries.map((entry) => entry.key),
+    ["z", "0", "1"],
+  );
+  assert.deepEqual(toJson(numericAfterAlpha), { z: 1, "0": 2, "1": 3 });
 });

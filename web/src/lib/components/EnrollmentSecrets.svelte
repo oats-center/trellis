@@ -1,5 +1,6 @@
 <script lang="ts">
   import { codecs } from "@oatscenter/trellis/generated";
+  import { newId } from "@oatscenter/trellis";
   import { apis } from "$lib/trellis-apis";
   import { getTrellis } from "$lib/trellis";
   import { formatDate } from "$lib/format";
@@ -7,16 +8,54 @@
   import { canPerform } from "$lib/console/operations.ts";
   import { classifyMutationError } from "$lib/console/mutation.ts";
   import { projectConsoleError } from "$lib/console/display_value.ts";
+  import {
+    draftConflicts,
+    rebaseDraft,
+    settleConflict,
+  } from "$lib/console/draft.ts";
+  import {
+    formatLocalDateInput,
+    formatRetirementDuration,
+    hoursFromRetirementSeconds,
+    localDateToExpiry,
+    secondsFromRetirementHours,
+  } from "$lib/console/enrollment.ts";
   import ActionMenu from "./ActionMenu.svelte";
+  import ConfirmationModal from "./ConfirmationModal.svelte";
   import CopyButton from "./CopyButton.svelte";
   import DataTable from "./DataTable.svelte";
+  import DraftConflicts from "./DraftConflicts.svelte";
   import Icon from "./Icon.svelte";
   import Notice from "./Notice.svelte";
   import StatusBadge from "./StatusBadge.svelte";
-  import { newId } from "@oatscenter/trellis";
 
   type Secret = apis.auth.EnrollmentSecretsListOutput["items"][number];
   type Policy = apis.auth.InstancePolicyGetOutput;
+  type SecretFormDraft = {
+    title: string;
+    maxInstances: number;
+    perHour: number;
+    expires: string;
+    currentBuildOnly: boolean;
+  };
+  type PolicyDraft = {
+    retirement: "default" | "off" | "after";
+    retirementHours: number;
+    provisioned: "default" | "on" | "off";
+  };
+
+  const SECRET_LABELS: Record<keyof SecretFormDraft, string> = {
+    title: "Title",
+    maxInstances: "Instances at once",
+    perHour: "New instances an hour",
+    expires: "Stops working on",
+    currentBuildOnly: "Only the installed build",
+  };
+  const POLICY_LABELS: Record<keyof PolicyDraft, string> = {
+    retirement: "Retire offline instances",
+    retirementHours: "Hours offline",
+    provisioned: "Added by hand too",
+  };
 
   let {
     deploymentId,
@@ -50,26 +89,171 @@
   let error = $state<string | null>(null);
   let busy = $state(false);
   let issuing = $state(false);
-  let editing = $state<Secret | null>(null);
-  let revoking = $state<Secret | null>(null);
-  let retireInstances = $state(false);
+  let editingId = $state<string | null>(null);
+  let editingTitle = $state("");
+  let confirmationModal: ConfirmationModal | undefined = $state();
   let shown = $state<string | null>(null);
-  let form = $state({
+  let form = $state<SecretFormDraft>({
     title: "",
     maxInstances: 20,
     perHour: 100,
     expires: "",
     currentBuildOnly: false,
   });
+  let editBase = $state.raw<SecretFormDraft>({
+    title: "",
+    maxInstances: 20,
+    perHour: 100,
+    expires: "",
+    currentBuildOnly: false,
+  });
+  let policyLoaded = $state(false);
   let retirement = $state<"default" | "off" | "after">("default");
   let retirementHours = $state(24);
+  let savedRetirementSeconds = $state(86400);
   let provisioned = $state<"default" | "on" | "off">("default");
+  let policyBase = $state.raw<PolicyDraft>({
+    retirement: "default",
+    retirementHours: 24,
+    provisioned: "default",
+  });
+  let savedPolicy = $state.raw<PolicyDraft>({
+    retirement: "default",
+    retirementHours: 24,
+    provisioned: "default",
+  });
 
   const live = $derived(secrets.filter((secret) => !secret.revokedAt));
   const alerted = $derived(secrets.filter((secret) => secret.alerts.length));
   const canIssue = $derived(
     canPerform(authority.authority, "enrollmentSecretsIssue"),
   );
+  const editing = $derived(
+    secrets.find(
+      (secret) => secret.secretId === editingId && !secret.revokedAt,
+    ) ?? null,
+  );
+  const minRetirementHours = $derived.by(() => {
+    const hours = hoursFromRetirementSeconds(savedRetirementSeconds);
+    return hours > 0 && hours < 1 ? hours : 1;
+  });
+
+  function secretDraftOf(secret: Secret): SecretFormDraft {
+    return {
+      title: secret.title,
+      maxInstances: secret.maxInstances,
+      perHour: secret.enrollmentsPerHour,
+      expires: formatLocalDateInput(secret.expiresAt),
+      currentBuildOnly: secret.currentBuildOnly,
+    };
+  }
+
+  function policyDraftOf(read: Policy): {
+    draft: PolicyDraft;
+    seconds: number;
+  } {
+    const own = read.deployment;
+    const seconds =
+      own?.retireOfflineAfterSeconds ??
+      read.installation.retireOfflineAfterSeconds;
+    return {
+      seconds,
+      draft: {
+        retirement:
+          own?.retireOffline === false
+            ? "off"
+            : own?.retireOfflineAfterSeconds !== undefined
+              ? "after"
+              : "default",
+        retirementHours: hoursFromRetirementSeconds(seconds),
+        provisioned:
+          own?.retireProvisioned === undefined
+            ? "default"
+            : own.retireProvisioned
+              ? "on"
+              : "off",
+      },
+    };
+  }
+
+  function currentPolicy(): PolicyDraft {
+    return { retirement, retirementHours, provisioned };
+  }
+
+  function applyPolicyDraft(next: PolicyDraft): void {
+    retirement = next.retirement;
+    retirementHours = next.retirementHours;
+    provisioned = next.provisioned;
+  }
+
+  function describeSecretField(
+    field: keyof SecretFormDraft,
+    draft: SecretFormDraft,
+  ): string {
+    const value = draft[field];
+    if (typeof value === "boolean") return value ? "Yes" : "No";
+    if (typeof value === "number") return String(value);
+    return value || "(none)";
+  }
+
+  function describePolicyField(
+    field: keyof PolicyDraft,
+    draft: PolicyDraft,
+  ): string {
+    const value = draft[field];
+    if (field === "retirement") {
+      return value === "default"
+        ? "Like other services"
+        : value === "after"
+          ? "After a set time"
+          : "Never";
+    }
+    if (field === "provisioned") {
+      return value === "default"
+        ? "Like other services"
+        : value === "on"
+          ? "Yes"
+          : "No";
+    }
+    return `${value} h`;
+  }
+
+  const editConflicts = $derived(
+    editing
+      ? draftConflicts({ draft: form, base: editBase }, secretDraftOf(editing))
+      : [],
+  );
+  const policyConflicts = $derived(
+    policyLoaded
+      ? draftConflicts(
+          { draft: currentPolicy(), base: policyBase },
+          savedPolicy,
+        )
+      : [],
+  );
+
+  function settleEditConflict(field: string, choice: "keep" | "take"): void {
+    if (!editing) return;
+    const settled = settleConflict(
+      { draft: form, base: editBase },
+      secretDraftOf(editing),
+      field as keyof SecretFormDraft,
+      choice,
+    );
+    form = settled.draft;
+    editBase = settled.base;
+  }
+
+  function settlePolicyConflict(field: string, choice: "keep" | "take"): void {
+    const settled = settleConflict(
+      { draft: currentPolicy(), base: policyBase },
+      savedPolicy,
+      field as keyof PolicyDraft,
+      choice,
+    );
+    applyPolicyDraft(settled.draft);
+    policyBase = settled.base;
+  }
 
   function isExpired(secret: Secret): boolean {
     return !!secret.expiresAt && Date.parse(secret.expiresAt) <= Date.now();
@@ -100,23 +284,38 @@
       ]);
       secrets = listed;
       policy = read;
-      const own = read.deployment;
-      retirement =
-        own?.retireOffline === false
-          ? "off"
-          : own?.retireOfflineAfterSeconds !== undefined
-            ? "after"
-            : "default";
-      retirementHours = Math.round(
-        (own?.retireOfflineAfterSeconds ??
-          read.installation.retireOfflineAfterSeconds) / 3600,
-      );
-      provisioned =
-        own?.retireProvisioned === undefined
-          ? "default"
-          : own.retireProvisioned
-            ? "on"
-            : "off";
+      if (editingId !== null) {
+        const activeSecret = listed.find(
+          (item) => item.secretId === editingId && !item.revokedAt,
+        );
+        if (!activeSecret) {
+          editingId = null;
+          error = `${editingTitle || "That secret"} was revoked or removed.`;
+        } else {
+          const merged = rebaseDraft(
+            { draft: form, base: editBase },
+            secretDraftOf(activeSecret),
+          );
+          form = merged.draft;
+          editBase = merged.base;
+          editingTitle = activeSecret.title;
+        }
+      }
+      const nextPolicy = policyDraftOf(read);
+      savedRetirementSeconds = nextPolicy.seconds;
+      savedPolicy = nextPolicy.draft;
+      if (!policyLoaded) {
+        applyPolicyDraft(nextPolicy.draft);
+        policyBase = nextPolicy.draft;
+        policyLoaded = true;
+      } else {
+        const merged = rebaseDraft(
+          { draft: currentPolicy(), base: policyBase },
+          nextPolicy.draft,
+        );
+        applyPolicyDraft(merged.draft);
+        policyBase = merged.base;
+      }
       error = null;
     } catch (cause) {
       error = projectConsoleError(cause).message;
@@ -125,11 +324,15 @@
 
   $effect(() => {
     void deploymentId;
+    editingId = null;
+    editingTitle = "";
+    policyLoaded = false;
     void load();
   });
 
   function startIssue(): void {
-    editing = null;
+    editingId = null;
+    editingTitle = "";
     shown = null;
     form = {
       title: serviceTitle,
@@ -144,20 +347,15 @@
   function startEdit(secret: Secret): void {
     issuing = false;
     shown = null;
-    form = {
-      title: secret.title,
-      maxInstances: secret.maxInstances,
-      perHour: secret.enrollmentsPerHour,
-      expires: secret.expiresAt?.slice(0, 10) ?? "",
-      currentBuildOnly: secret.currentBuildOnly,
-    };
-    editing = secret;
+    const next = secretDraftOf(secret);
+    form = { ...next };
+    editBase = { ...next };
+    editingTitle = secret.title;
+    editingId = secret.secretId;
   }
 
   function expiry(): string | undefined {
-    return form.expires
-      ? new Date(`${form.expires}T00:00:00Z`).toISOString()
-      : undefined;
+    return localDateToExpiry(form.expires);
   }
 
   async function run(change: () => Promise<void>, unknown: string) {
@@ -201,12 +399,13 @@
   }
 
   function save(secret: Secret): Promise<void> {
+    if (editConflicts.length > 0) return Promise.resolve();
     return run(async () => {
       // The date field shows only the day, so an untouched field keeps the
-      // exact expiry instead of moving it to that day's midnight.
+      // exact expiry instead of moving it to that day's end.
       const edited = expiry();
       const expires =
-        form.expires === (secret.expiresAt?.slice(0, 10) ?? "")
+        form.expires === formatLocalDateInput(secret.expiresAt)
           ? secret.expiresAt
           : edited && codecs.timestamp.decode(edited);
       await trellis
@@ -221,33 +420,53 @@
           idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
-      editing = null;
+      editingId = null;
+      editingTitle = "";
     }, "It's unknown whether the change was saved. Reload to check.");
   }
 
-  function revoke(secret: Secret): Promise<void> {
-    return run(async () => {
+  async function confirmRevoke(
+    secret: Secret,
+    retireInstances: boolean,
+  ): Promise<void> {
+    if (busy) return;
+    const intentDeployment = deploymentId;
+    const targetSecretId = secret.secretId;
+    const targetRevision = secret.revision;
+    const confirmed = await confirmationModal?.confirm({
+      title: retireInstances
+        ? `Revoke ${secret.title} and retire its instances?`
+        : `Revoke ${secret.title}?`,
+      message: retireInstances
+        ? `It creates no more instances, and its ${secret.instances} ${secret.instances === 1n ? "instance is" : "instances are"} retired and disconnected.`
+        : "It creates no more instances. Existing instances keep running.",
+      confirmLabel: retireInstances ? "Revoke and retire" : "Revoke secret",
+    });
+    if (!confirmed || deploymentId !== intentDeployment) return;
+    await run(async () => {
       await trellis
         .enrollmentSecretsRevoke({
-          secretId: secret.secretId,
+          secretId: targetSecretId,
           ...(retireInstances ? { retireInstances: true } : {}),
-          expectedRevision: secret.revision,
+          expectedRevision: targetRevision,
           idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
-      revoking = null;
-      retireInstances = false;
     }, "It's unknown whether the secret was revoked. Reload to check.");
   }
 
   function saveRetirement(): Promise<void> {
+    if (policyConflicts.length > 0) return Promise.resolve();
     return run(async () => {
       const own = {
         ...(retirement === "off" ? { retireOffline: false } : {}),
         ...(retirement === "after"
           ? {
               retireOffline: true,
-              retireOfflineAfterSeconds: Math.max(1, retirementHours) * 3600,
+              retireOfflineAfterSeconds: secondsFromRetirementHours(
+                retirementHours,
+                savedRetirementSeconds,
+              ),
             }
           : {}),
         ...(provisioned === "default"
@@ -263,11 +482,16 @@
           }),
         )
         .orThrow();
+      policyLoaded = false;
     }, "It's unknown whether the change was saved. Reload to check.");
   }
 </script>
 
-{#snippet limitsForm(submitLabel: string, submit: () => Promise<void>)}
+{#snippet limitsForm(
+  submitLabel: string,
+  submit: () => Promise<void>,
+  blocked = false,
+)}
   <form
     class="space-y-3 px-5 pb-4"
     aria-label={submitLabel}
@@ -321,18 +545,32 @@
         ></span
       ></label
     >
+    {#if editing && editConflicts.length > 0}
+      {@const saved = secretDraftOf(editing)}
+      <DraftConflicts
+        conflicts={editConflicts.map((field) => ({
+          field,
+          label: SECRET_LABELS[field],
+          mine: describeSecretField(field, form),
+          saved: describeSecretField(field, saved),
+        }))}
+        disabled={busy}
+        onsettle={settleEditConflict}
+      />
+    {/if}
     <div class="flex gap-2">
       <button
         class="btn btn-primary btn-sm"
         type="submit"
-        disabled={busy || !form.title.trim()}>{submitLabel}</button
+        disabled={busy || blocked || !form.title.trim()}>{submitLabel}</button
       >
       <button
         class="btn btn-ghost btn-sm"
         type="button"
         onclick={() => {
           issuing = false;
-          editing = null;
+          editingId = null;
+          editingTitle = "";
         }}>Cancel</button
       >
     </div>
@@ -451,12 +689,24 @@
                           authority.authority,
                           "enrollmentSecretsRevoke",
                         )}
-                      onclick={() => {
-                        revoking = secret;
-                        retireInstances = false;
-                      }}>Revoke</button
+                      onclick={() => void confirmRevoke(secret, false)}
+                      >Revoke</button
                     >
                   </li>
+                  {#if secret.instances > 0n}
+                    <li>
+                      <button
+                        class="text-error"
+                        disabled={busy ||
+                          !canPerform(
+                            authority.authority,
+                            "enrollmentSecretsRevoke",
+                          )}
+                        onclick={() => void confirmRevoke(secret, true)}
+                        >Revoke and retire instances</button
+                      >
+                    </li>
+                  {/if}
                 </ActionMenu>
               {/if}
             </td>
@@ -464,49 +714,12 @@
           {#if editing?.secretId === secret.secretId}
             <tr
               ><td colspan="5"
-                >{@render limitsForm("Save", () => save(secret))}</td
+                >{@render limitsForm(
+                  "Save",
+                  () => save(secret),
+                  editConflicts.length > 0,
+                )}</td
               ></tr
-            >
-          {/if}
-          {#if revoking?.secretId === secret.secretId}
-            <tr
-              ><td colspan="5">
-                <form
-                  class="space-y-3"
-                  aria-label="Revoke secret"
-                  onsubmit={(event) => {
-                    event.preventDefault();
-                    void revoke(secret);
-                  }}
-                >
-                  <p class="text-sm">
-                    Revoke {secret.title}? It creates no more instances.
-                  </p>
-                  {#if secret.instances > 0}<label
-                      class="flex items-center gap-2 text-sm"
-                      ><input
-                        type="checkbox"
-                        class="checkbox checkbox-sm"
-                        bind:checked={retireInstances}
-                      />Also retire and disconnect its {secret.instances}
-                      {secret.instances === 1n
-                        ? "instance"
-                        : "instances"}</label
-                    >{/if}
-                  <div class="flex gap-2">
-                    <button
-                      class="btn btn-error btn-sm"
-                      type="submit"
-                      disabled={busy}>Revoke secret</button
-                    >
-                    <button
-                      class="btn btn-ghost btn-sm"
-                      type="button"
-                      onclick={() => (revoking = null)}>Cancel</button
-                    >
-                  </div>
-                </form>
-              </td></tr
             >
           {/if}
         {/each}
@@ -521,48 +734,66 @@
   {/if}
   {#if policy && canPerform(authority.authority, "instancePolicySet")}
     <form
-      class="flex flex-wrap items-end gap-3 border-t border-base-300 px-5 py-4"
+      class="space-y-4 border-t border-base-300 px-5 py-4"
       aria-label="Retirement"
       onsubmit={(event) => {
         event.preventDefault();
         void saveRetirement();
       }}
     >
-      <label class="block"
-        ><span class="trellis-field-label">Retire offline instances</span
-        ><select class="select select-sm" bind:value={retirement}
-          ><option value="default"
-            >Like other services ({policy.installation.retireOffline
-              ? `after ${Math.round(policy.installation.retireOfflineAfterSeconds / 3600)} hours`
-              : "never"})</option
-          ><option value="after">After a set time</option><option value="off"
-            >Never</option
-          ></select
-        ></label
-      >
-      {#if retirement === "after"}<label class="block"
-          ><span class="trellis-field-label">Hours offline</span><input
-            class="input input-sm w-24"
-            type="number"
-            min="1"
-            bind:value={retirementHours}
-          /></label
-        >{/if}
-      <label class="block"
-        ><span class="trellis-field-label">Added by hand too</span><select
-          class="select select-sm"
-          bind:value={provisioned}
-          ><option value="default"
-            >Like other services ({policy.installation.retireProvisioned
-              ? "yes"
-              : "no"})</option
-          ><option value="on">Yes</option><option value="off">No</option
-          ></select
-        ></label
-      >
-      <button class="btn btn-outline btn-sm" type="submit" disabled={busy}
-        >Save</button
-      >
+      <div class="flex flex-wrap items-end gap-3">
+        <label class="block"
+          ><span class="trellis-field-label">Retire offline instances</span
+          ><select class="select select-sm" bind:value={retirement}
+            ><option value="default"
+              >Like other services ({policy.installation.retireOffline
+                ? `after ${formatRetirementDuration(policy.installation.retireOfflineAfterSeconds)}`
+                : "never"})</option
+            ><option value="after">After a set time</option><option value="off"
+              >Never</option
+            ></select
+          ></label
+        >
+        {#if retirement === "after"}<label class="block"
+            ><span class="trellis-field-label">Hours offline</span><input
+              class="input input-sm w-24"
+              type="number"
+              min={minRetirementHours}
+              step="any"
+              bind:value={retirementHours}
+            /></label
+          >{/if}
+        <label class="block"
+          ><span class="trellis-field-label">Added by hand too</span><select
+            class="select select-sm"
+            bind:value={provisioned}
+            ><option value="default"
+              >Like other services ({policy.installation.retireProvisioned
+                ? "yes"
+                : "no"})</option
+            ><option value="on">Yes</option><option value="off">No</option
+            ></select
+          ></label
+        >
+        <button
+          class="btn btn-outline btn-sm"
+          type="submit"
+          disabled={busy || policyConflicts.length > 0}>Save</button
+        >
+      </div>
+      {#if policyConflicts.length > 0}
+        <DraftConflicts
+          conflicts={policyConflicts.map((field) => ({
+            field,
+            label: POLICY_LABELS[field],
+            mine: describePolicyField(field, currentPolicy()),
+            saved: describePolicyField(field, savedPolicy),
+          }))}
+          disabled={busy}
+          onsettle={settlePolicyConflict}
+        />
+      {/if}
     </form>
   {/if}
 </section>
+<ConfirmationModal bind:this={confirmationModal} />

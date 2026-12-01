@@ -202,6 +202,8 @@ test("a Device Code sign-in takes the account, then the code, then the device's 
       assert.equal(await second.principal(), averyId);
 
       // Unknown and used codes get one identical page.
+      const normalize = (html: string) =>
+        html.replace(/transaction=[0-9A-Za-z]+/g, "transaction=<tx>");
       const invalid = async (code: string) => {
         await page.goto(`${runtime.trellisUrl}/device`);
         await page.getByRole("link", { name: "Continue", exact: true }).click();
@@ -209,9 +211,10 @@ test("a Device Code sign-in takes the account, then the code, then the device's 
         await page.getByRole("heading", { name: "Check the code" }).waitFor();
         return await page.locator("main").innerHTML();
       };
-      const used = await invalid(second.userCode);
+      const used = normalize(await invalid(second.userCode));
       assert.match(used, /This code isn't valid\./);
-      assert.equal(await invalid("ZZZZ-ZZZZ"), used);
+      assert.match(used, /\/device\?transaction=<tx>/);
+      assert.equal(normalize(await invalid("ZZZZ-ZZZZ")), used);
 
       // Cancelling at the device's details gives the CLI nothing.
       const cancelled = await startCliLogin(runtime);

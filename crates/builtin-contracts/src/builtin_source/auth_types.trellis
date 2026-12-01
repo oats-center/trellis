@@ -799,7 +799,9 @@ model AuthUserUpdateRequest {
   displayName?: AuthName;
   enabled: bool;
   givenName?: AuthName;
+  clearGivenName?: bool;
   familyName?: AuthName;
+  clearFamilyName?: bool;
   email?: string;
   clearEmail?: bool;
   expectedRevision: AuthRevision;
@@ -814,7 +816,9 @@ model AuthUserDeleteRequest {
 model AuthUserProfileUpdateRequest {
   displayName?: AuthName;
   givenName?: AuthName;
+  clearGivenName?: bool;
   familyName?: AuthName;
+  clearFamilyName?: bool;
   email?: string;
   clearEmail?: bool;
   /// Show the picture from this linked OIDC sign-in.

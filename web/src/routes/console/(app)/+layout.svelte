@@ -15,6 +15,7 @@
     allowAutomaticSignIn,
     buildConsoleLoginUrl,
     consoleReturnKey,
+    resolveConsolePath,
     SIGN_IN_STOPPED,
   } from "$lib/auth";
   import {
@@ -33,9 +34,7 @@
   signInHandoff.client = undefined;
   let initialized = $state(false);
   let adminAccountToken = $state<string | null>(null);
-  let showConnectingModal = $state(false);
   let signInStopped = $state(false);
-  let connectingTimer: ReturnType<typeof setTimeout> | null = null;
 
   function currentPath(): string {
     return window.location.pathname + window.location.search;
@@ -57,14 +56,6 @@
 
     setSelectedTrellisUrl(APP_CONFIG.authUrl);
     initialized = true;
-
-    connectingTimer = setTimeout(() => {
-      showConnectingModal = true;
-    }, 4500);
-
-    return () => {
-      if (connectingTimer) clearTimeout(connectingTimer);
-    };
   });
 
   function redirectToLogin(loginUrl: string): void {
@@ -99,6 +90,10 @@
 
   function recoverAuth(): void {
     if (recovering) return;
+    if (!allowAutomaticSignIn()) {
+      signInStopped = true;
+      return;
+    }
     recovering = true;
     window.location.href = buildConsoleLoginUrl({
       redirectTo: currentPath(),
@@ -107,19 +102,7 @@
   }
 
   function goToConsole(): void {
-    window.location.href = "/console";
-  }
-
-  function dismissConnecting(): void {
-    if (connectingTimer) {
-      clearTimeout(connectingTimer);
-      connectingTimer = null;
-    }
-    showConnectingModal = false;
-  }
-
-  function connectingAction(): void {
-    dismissConnecting();
+    window.location.href = resolveConsolePath("/console", window.location);
   }
 </script>
 
@@ -138,7 +121,6 @@
 
     {#snippet error(connectError)}
       <div
-        {@attach connectingAction}
         class="flex min-h-screen items-center justify-center bg-base-200 px-4 py-10"
       >
         <div class="flex flex-col items-center text-center">
@@ -173,36 +155,13 @@
     {/snippet}
 
     {#if adminAccountToken}
-      <div {@attach connectingAction}>
-        <AdminAccountRedirect token={adminAccountToken} />
-      </div>
+      <AdminAccountRedirect token={adminAccountToken} />
     {:else}
       <AuthenticatedApp>
-        <div {@attach connectingAction}>
-          {@render children()}
-        </div>
+        {@render children()}
       </AuthenticatedApp>
     {/if}
   </TrellisProvider>
-
-  {#if showConnectingModal}
-    <dialog class="modal modal-open">
-      <div class="modal-box">
-        <div class="flex flex-col items-center gap-4 py-4">
-          <span class="loading loading-spinner loading-lg"></span>
-          <div class="text-center">
-            <p class="text-sm font-medium">Connecting to Trellis</p>
-            <p class="mt-1 text-xs text-base-content/60">
-              This is taking longer than usual...
-            </p>
-          </div>
-        </div>
-      </div>
-      <form method="dialog" class="modal-backdrop">
-        <button>close</button>
-      </form>
-    </dialog>
-  {/if}
 {:else}
   <LoadingScreen />
 {/if}

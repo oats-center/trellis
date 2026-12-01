@@ -99,6 +99,7 @@
     class={[buttonBaseClass, buttonClass]}
     popovertarget={id}
     aria-haspopup="menu"
+    aria-controls={id}
     aria-expanded={open}
     aria-label={ariaLabel ?? (label ? undefined : "Actions")}
     data-action-menu={dataActionMenu ? "" : undefined}
@@ -111,11 +112,12 @@
       <Icon name="more" size={18} />
     {/if}
   </button>
-  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions (delegated from the links and buttons inside) -->
+  <!-- svelte-ignore a11y_click_events_have_key_events (delegated from the links and buttons inside) -->
   <ul
     bind:this={menu}
     {id}
     popover="auto"
+    role="menu"
     onbeforetoggle={onBeforeToggle}
     ontoggle={onToggle}
     onclick={onMenuClick}

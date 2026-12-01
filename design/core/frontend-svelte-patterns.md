@@ -146,9 +146,9 @@ import {
   createTrellisApp,
   type TrellisClientFor,
 } from "@oatscenter/trellis-svelte";
-import contract from "$lib/contract";
+import request from "$lib/request";
 
-type MyAppClient = TrellisClientFor<typeof contract>;
+type MyAppClient = TrellisClientFor<typeof request>;
 
 function publicTrellisUrl(): string {
   return new URL(env.PUBLIC_TRELLIS_URL ?? "http://localhost:3000")
@@ -158,7 +158,7 @@ function publicTrellisUrl(): string {
 
 export const trellisUrl = publicTrellisUrl();
 
-export const trellisApp = createTrellisApp({ contract, trellisUrl });
+export const trellisApp = createTrellisApp({ request, trellisUrl });
 
 export function getTrellis(): MyAppClient {
   return trellisApp.getTrellis();
@@ -173,12 +173,12 @@ Rules:
 
 - the app-local module owns static app metadata and typed helpers
 - browser apps should let `createTrellisApp` derive the connected client type
-  from the app contract, using `TrellisClientFor<typeof contract>` for local
-  helper annotations when an explicit name is useful
+  from the app participant request, using `TrellisClientFor<typeof request>` for
+  local helper annotations when an explicit name is useful
 - in the common fixed-instance case, the app-local module should resolve the
   fixed `trellisUrl` once and pass it to `createTrellisApp`
 - `TrellisProvider` should receive an app-owned `trellisApp` created with
-  `createTrellisApp({ contract, trellisUrl })`
+  `createTrellisApp({ request, trellisUrl })`
 - `trellis-svelte` should keep the connected Trellis client and reactive
   connection adapter scoped to that app context rather than exposing a synthetic
   runtime bag
@@ -190,12 +190,13 @@ Rules:
   callbacks
 - Svelte context is the runtime transport for the live Trellis instance and
   related browser state; the app-local module is the static typing boundary that
-  keeps contract knowledge out of arbitrary page files
-- generated client facades do not exist; the app contract is the typing source
-  for `createTrellisApp` and `TrellisProvider`
-- do not generate or import an app SDK just to type `getTrellis()`; the app
-  contract passed to `createTrellisApp` infers its flat caller surface, while
-  generated service SDK imports provide the descriptors selected by that app
+  keeps generated request details out of arbitrary page files
+- generated client facades do not exist; the generated participant `request` is
+  the typing source for `createTrellisApp` and `TrellisProvider`
+- do not generate or import an app SDK just to type `getTrellis()`; the
+  generated participant `request` passed to `createTrellisApp` infers its flat
+  caller surface, while generated service SDK imports provide the descriptors
+  selected by that app
 - SvelteKit apps should usually source that fixed instance URL from public env
   such as `PUBLIC_TRELLIS_URL`; use `$env/dynamic/public` when local demos need
   a safe default and `$env/static/public` when the value must be fixed at build

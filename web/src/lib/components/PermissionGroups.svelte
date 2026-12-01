@@ -98,7 +98,19 @@
             ) || byTitle(a, b),
         ),
       }))
-      .sort((a, b) => a.title.localeCompare(b.title));
+      .sort(
+        (a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id),
+      );
+  });
+
+  const sharedTitles = $derived.by(() => {
+    const seen = new Set<string>();
+    const shared = new Set<string>();
+    for (const section of sections) {
+      if (seen.has(section.title)) shared.add(section.title);
+      else seen.add(section.title);
+    }
+    return shared;
   });
 
   function toggle(item: Capability, on: boolean): void {
@@ -151,10 +163,22 @@
       selected.includes(item.identity.capabilityId),
     ).length}
     {@const open = expanded.includes(section.id)}
-    <li role="group" aria-label={section.title}>
-      <div class="flex items-center justify-between px-4 pt-3 pb-1">
-        <span class="font-semibold">{section.title}</span>
-        <span class="text-sm text-base-content/60 tabular-nums"
+    <li
+      role="group"
+      aria-label={sharedTitles.has(section.title)
+        ? `${section.title} (${section.id})`
+        : section.title}
+    >
+      <div class="flex items-center justify-between gap-2 px-4 pt-3 pb-1">
+        <div class="min-w-0">
+          <span class="font-semibold">{section.title}</span>
+          {#if sharedTitles.has(section.title)}
+            <span class="block truncate font-mono text-xs text-base-content/60"
+              >{section.id}</span
+            >
+          {/if}
+        </div>
+        <span class="shrink-0 text-sm text-base-content/60 tabular-nums"
           >{count} selected</span
         >
       </div>

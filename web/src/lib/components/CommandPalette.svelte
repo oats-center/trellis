@@ -18,8 +18,9 @@
 
   const results = $derived(filterCommands(commands, query));
   const groups = $derived(
-    results.reduce<{ title: string; rows: { entry: CommandEntry; index: number }[] }[]>((acc, entry) => {
-      const index = results.indexOf(entry);
+    results.reduce<
+      { title: string; rows: { entry: CommandEntry; index: number }[] }[]
+    >((acc, entry, index) => {
       const last = acc[acc.length - 1];
       if (last && last.title === entry.group) last.rows.push({ entry, index });
       else acc.push({ title: entry.group, rows: [{ entry, index }] });
@@ -40,7 +41,8 @@
   });
 
   $effect(() => {
-    activeIndex = results.length > 0 ? Math.min(activeIndex, results.length - 1) : 0;
+    activeIndex =
+      results.length > 0 ? Math.min(activeIndex, results.length - 1) : 0;
   });
 
   function navigate(entry: CommandEntry | undefined) {
@@ -48,13 +50,20 @@
     open = false;
     // Command hrefs are authored against the route registry; base keeps the
     // app mount point correct without fighting the typed-route overloads.
-    void goto(new URL(`${base}${entry.href}${entry.query ? `?${entry.query}` : ""}`, document.baseURI));
+    void goto(
+      new URL(
+        `${base}${entry.href}${entry.query ? `?${entry.query}` : ""}`,
+        document.baseURI,
+      ),
+    );
   }
 
   function moveActive(delta: number) {
     if (results.length === 0) return;
     activeIndex = (activeIndex + delta + results.length) % results.length;
-    document.getElementById(`palette-row-${activeIndex}`)?.scrollIntoView({ block: "nearest" });
+    document
+      .getElementById(`palette-row-${activeIndex}`)
+      ?.scrollIntoView({ block: "nearest" });
   }
 
   function handleKeydown(event: KeyboardEvent) {
@@ -90,13 +99,21 @@
     role="combobox"
     aria-expanded="true"
     aria-controls="palette-results"
+    aria-activedescendant={results.length > 0
+      ? `palette-row-${activeIndex}`
+      : undefined}
     aria-label="Search pages and views"
     placeholder="Type a page or view name..."
     autocomplete="off"
     spellcheck="false"
     onkeydown={handleKeydown}
   />
-  <ul id="palette-results" class="trellis-palette-list" role="listbox" aria-label="Commands">
+  <ul
+    id="palette-results"
+    class="trellis-palette-list"
+    role="listbox"
+    aria-label="Commands"
+  >
     {#if results.length === 0}
       <li class="trellis-palette-empty" role="status">
         No commands match “{query}”. Try a page name like jobs or sessions.

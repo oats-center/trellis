@@ -2263,6 +2263,8 @@ async fn users_edit_command(format: OutputFormat, args: &UserEditArgs) -> miette
         .users_update(&auth_types::AuthUserUpdateRequest {
             given_name: None,
             family_name: None,
+            clear_given_name: None,
+            clear_family_name: None,
             email: None,
             clear_email: None,
             display_name: trimmed_optional(&args.name).map(wire).transpose()?,

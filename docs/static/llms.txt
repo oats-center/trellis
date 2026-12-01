@@ -28,12 +28,32 @@ tools.
 
 ## Human Documentation
 
-- Service walkthrough: `/guides/write-a-service`.
-- IDL authoring: `/guides/authoring-contracts`.
-- Testing: `/guides/testing-trellis-services`.
-- Installing and running Trellis: `/guides/install-trellis`,
+- Overview & concepts: `/guides/overview`, `/guides/concepts`,
+  `/guides/concepts/architecture`, `/guides/concepts/contracts`,
+  `/guides/concepts/deployment-authority`, `/guides/concepts/communication`,
+  `/guides/concepts/authentication-and-authorization`,
+  `/guides/concepts/resources`, `/guides/concepts/files-and-transfers`,
+  `/guides/concepts/type-system-and-errors`,
+  `/guides/concepts/devices-and-activation`, `/guides/concepts/jobs`.
+- Libraries & testing: `/guides/libraries`, `/guides/libraries/typescript`,
+  `/guides/libraries/rust`, `/guides/testing-trellis-services`.
+- Installing & running Trellis: `/guides/install-trellis`,
   `/guides/running-trellis/development`,
-  `/guides/running-trellis/binaries`, `/guides/running-trellis/podman`.
+  `/guides/running-trellis/binaries`, `/guides/running-trellis/podman`,
+  `/guides/running-trellis/upkeep`, `/guides/running-trellis/branding`,
+  `/guides/running-trellis/apps-and-apis`.
+- Authoring & building: `/guides/authoring-contracts`,
+  `/guides/write-a-service`, `/guides/writing-sveltekit-apps`.
+- Features & guides: `/guides/settings-and-secrets`,
+  `/guides/receiving-webhooks`, `/guides/using-jobs-ts`,
+  `/guides/using-jobs-rust`, `/guides/using-operations-ts`,
+  `/guides/using-operations-rust`, `/guides/using-store-resources-ts`,
+  `/guides/using-state-ts`, `/guides/devices`,
+  `/guides/ai/developing-trellis-services`.
+- Administration: `/guides/install-service-from-image`,
+  `/guides/install-service-from-source`, `/guides/upgrade-without-downtime`,
+  `/guides/enroll-service-instances`, `/guides/move-a-service`,
+  `/guides/administering-jobs`.
 - Public API reference: `/api`. Generated participant source defines the exact
   names available for a project's declared actions.
 

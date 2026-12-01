@@ -1,4 +1,5 @@
-import type { NavSection } from "./control-panel.ts";
+import { canPerform, type ConsoleOperationName } from "./console/operations.ts";
+import type { Authority, NavSection } from "./control-panel.ts";
 
 /** A single ⌘K navigation target: a page or a preset filtered view. */
 export type CommandEntry = {
@@ -11,12 +12,18 @@ export type CommandEntry = {
   breadcrumb: string;
 };
 
-const presetViews: CommandEntry[] = [
+type PresetView = CommandEntry & {
+  parentHref: string;
+  operation?: ConsoleOperationName;
+};
+
+const presetViews: PresetView[] = [
   {
     id: "view:jobs:action",
     label: "Jobs: action needed",
     group: "Views",
     href: "/admin/jobs",
+    parentHref: "/admin/jobs",
     query: "focus=action",
     keywords: "jobs failed dead retry dlq dead-letter problems",
     breadcrumb: "Jobs",
@@ -26,6 +33,7 @@ const presetViews: CommandEntry[] = [
     label: "Jobs: running",
     group: "Views",
     href: "/admin/jobs",
+    parentHref: "/admin/jobs",
     query: "focus=running",
     keywords: "jobs active in progress workers",
     breadcrumb: "Jobs",
@@ -35,6 +43,7 @@ const presetViews: CommandEntry[] = [
     label: "Jobs: backlog",
     group: "Views",
     href: "/admin/jobs",
+    parentHref: "/admin/jobs",
     query: "focus=backlog",
     keywords: "jobs pending queued retrying backlog",
     breadcrumb: "Jobs",
@@ -44,6 +53,7 @@ const presetViews: CommandEntry[] = [
     label: "Jobs: dead-lettered",
     group: "Views",
     href: "/admin/jobs",
+    parentHref: "/admin/jobs",
     query: "focus=dead",
     keywords: "jobs dlq dead-letter dead queue",
     breadcrumb: "Jobs",
@@ -53,6 +63,7 @@ const presetViews: CommandEntry[] = [
     label: "Events: integrity exceptions",
     group: "Views",
     href: "/admin/events",
+    parentHref: "/admin/events",
     query: "focus=exceptions",
     keywords: "events verification unproven auth-failure tampered integrity",
     breadcrumb: "Events",
@@ -62,6 +73,7 @@ const presetViews: CommandEntry[] = [
     label: "Events: unresolved owners",
     group: "Views",
     href: "/admin/events",
+    parentHref: "/admin/events",
     query: "focus=unresolved",
     keywords: "events unresolved owner attribution",
     breadcrumb: "Events",
@@ -71,6 +83,8 @@ const presetViews: CommandEntry[] = [
     label: "Sign-in: appearance",
     group: "Views",
     href: "/admin/sign-in/appearance",
+    parentHref: "/admin/sign-in",
+    operation: "portalThemesGet",
     keywords: "sign-in page branding theme logo colours colors portal look",
     breadcrumb: "Sign-in",
   },
@@ -79,6 +93,7 @@ const presetViews: CommandEntry[] = [
     label: "Sessions: connections",
     group: "Views",
     href: "/admin/sessions",
+    parentHref: "/admin/sessions",
     query: "tab=connections",
     keywords: "sessions connections live nats clients",
     breadcrumb: "Sessions",
@@ -87,9 +102,16 @@ const presetViews: CommandEntry[] = [
 
 /**
  * Builds the navigate-only command index from the visible nav sections plus
- * preset operator views. Palette is navigation only; it never mutates state.
+ * permitted preset operator views. Palette is navigation only; it never
+ * mutates state.
  */
-export function buildCommandIndex(navSections: NavSection[]): CommandEntry[] {
+export function buildCommandIndex(
+  navSections: NavSection[],
+  authority: Authority | null = null,
+): CommandEntry[] {
+  const visibleHrefs = new Set<string>(
+    navSections.flatMap((section) => section.items.map((item) => item.href)),
+  );
   const pages: CommandEntry[] = navSections.flatMap((section) =>
     section.items.map((item) => ({
       id: `page:${item.href}`,
@@ -100,8 +122,17 @@ export function buildCommandIndex(navSections: NavSection[]): CommandEntry[] {
       breadcrumb: section.title,
     })),
   );
+  const allowedPresets: CommandEntry[] = presetViews
+    .filter(
+      (view) =>
+        visibleHrefs.has(view.parentHref) &&
+        (view.operation === undefined || canPerform(authority, view.operation)),
+    )
+    .map(
+      ({ parentHref: _parentHref, operation: _operation, ...entry }) => entry,
+    );
   const byHref = new Map<string, CommandEntry>();
-  for (const entry of [...pages, ...presetViews]) {
+  for (const entry of [...pages, ...allowedPresets]) {
     const dedupeKey = `${entry.href}?${entry.query ?? ""}`;
     if (!byHref.has(dedupeKey)) byHref.set(dedupeKey, entry);
   }

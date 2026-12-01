@@ -4,12 +4,12 @@
 
 <svelte:head><title>Authentication complete | Trellis</title></svelte:head>
 
-<main class="portal-shell flex min-h-screen justify-center p-6">
-  <div class="portal-page w-full max-w-lg">
-    <header class="portal-header">
+<main class="flex min-h-screen justify-center bg-base-200 p-6">
+  <div class="flex w-full max-w-lg flex-col gap-7">
+    <header class="border-b border-base-300 pb-6">
       <TrellisLogo />
     </header>
-    <div class="portal-body">
+    <div class="flex flex-col gap-6">
       <div>
         <p class="text-sm font-semibold uppercase tracking-wide text-success">
           Account ready

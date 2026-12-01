@@ -78,6 +78,8 @@ a {
 html,
 body {
   background: var(--color-base-200);
+  min-height: 100%;
+  margin: 0;
   font-family:
     Inter,
     ui-sans-serif,
@@ -862,7 +864,6 @@ select {
 }
 
 .trellis-term {
-  anchor-name: --trellis-term;
   background: transparent;
   border: 0;
   color: inherit;
@@ -888,7 +889,6 @@ select {
   margin: 0.35rem auto auto;
   max-width: 32ch;
   padding: 0.6rem 0.75rem;
-  position-anchor: --trellis-term;
   position-area: block-end span-inline-end;
   width: max-content;
 }

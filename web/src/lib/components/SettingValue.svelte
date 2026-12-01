@@ -4,6 +4,7 @@
   import type { Schema } from "$lib/console/schema.ts";
   import {
     JsonText,
+    MapDraft,
     emptyValue,
     fieldLabel,
     fromLocalInput,
@@ -11,6 +12,7 @@
     shapeOf,
     toLocalInput,
     type Draft,
+    type MapEntryDraft,
     type Shape,
   } from "$lib/console/settings.ts";
 
@@ -69,8 +71,38 @@
     typeof current === "object" &&
     current !== null &&
     !Array.isArray(current) &&
-    !(current instanceof JsonText);
-  const record = $derived(isRecord(value) ? value : {});
+    !(current instanceof JsonText) &&
+    !(current instanceof MapDraft);
+  let nextRowId = 1;
+  const plainRowIds = new Map<string, number>();
+  function idForPlainKey(entryKey: string): number {
+    const existing = plainRowIds.get(entryKey);
+    if (existing !== undefined) return existing;
+    const assigned = nextRowId++;
+    plainRowIds.set(entryKey, assigned);
+    return assigned;
+  }
+  const mapRows = $derived.by((): readonly MapEntryDraft[] => {
+    if (value instanceof MapDraft) return value.entries;
+    if (isRecord(value)) {
+      return Object.entries(value).map(([entryKey, item]) => ({
+        id: idForPlainKey(entryKey),
+        key: entryKey,
+        value: item,
+      }));
+    }
+    return [];
+  });
+  const duplicateMapKeys = $derived.by((): ReadonlySet<string> => {
+    const seen = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const row of mapRows) {
+      if (row.key === "") continue;
+      if (seen.has(row.key)) duplicates.add(row.key);
+      else seen.add(row.key);
+    }
+    return duplicates;
+  });
   // A model not entered yet starts with its required lists, models, and
   // switches in place, so they can be filled in.
   const fields = $derived.by(() => {
@@ -117,21 +149,35 @@
     return next;
   }
 
-  // Renaming an entry keeps its place; a name already in use is refused.
-  let clash = $state<Record<number, boolean>>({});
-  function renamed(index: number, name: string): void {
-    const entries = Object.entries(record);
-    if (entries.some(([key], other) => key === name && other !== index)) {
-      clash = { ...clash, [index]: true };
-      return;
-    }
-    clash = { ...clash, [index]: false };
+  function renameMapRow(rowId: number, name: string): void {
     onchange(
-      Object.fromEntries(
-        entries.map(([key, item], other) =>
-          other === index ? [name, item] : [key, item],
+      new MapDraft(
+        mapRows.map((row) => (row.id === rowId ? { ...row, key: name } : row)),
+      ),
+    );
+  }
+  function updateMapRow(rowId: number, next: Draft): void {
+    onchange(
+      new MapDraft(
+        mapRows.map((row) =>
+          row.id === rowId ? { ...row, value: next } : row,
         ),
       ),
+    );
+  }
+  function removeMapRow(rowId: number): void {
+    onchange(new MapDraft(mapRows.filter((row) => row.id !== rowId)));
+  }
+  function addMapRow(valueSchema: Schema): void {
+    onchange(
+      new MapDraft([
+        ...mapRows,
+        {
+          id: nextRowId++,
+          key: "",
+          value: emptyValue(valueSchema, defs, depth + 1),
+        },
+      ]),
     );
   }
 </script>
@@ -415,13 +461,13 @@
   </div>
 {:else if inner.kind === "map"}
   {@const kind = inner}
-  {@const entries = Object.entries(record)}
   <div class="grid gap-2" role="group" aria-label={label}>
-    {#if entries.length === 0}<p class="text-sm text-base-content/60">
+    {#if mapRows.length === 0}<p class="text-sm text-base-content/60">
         No entries yet.
       </p>{/if}
-    {#each entries as [key, item], index (index)}
-      {@const name = `${label} ${key || index + 1}`}
+    {#each mapRows as row, index (row.id)}
+      {@const name = `${label} ${row.key || index + 1}`}
+      {@const isDuplicate = row.key !== "" && duplicateMapKeys.has(row.key)}
       <div
         class="grid items-start gap-2 sm:grid-cols-[minmax(0,12rem)_minmax(0,1fr)_auto]"
       >
@@ -433,19 +479,19 @@
             autocomplete="off"
             spellcheck="false"
             {disabled}
-            value={key}
-            oninput={(event) => renamed(index, event.currentTarget.value)}
+            value={row.key}
+            oninput={(event) => renameMapRow(row.id, event.currentTarget.value)}
           />
-          {#if clash[index]}<span class="text-xs text-error"
+          {#if isDuplicate}<span class="text-xs text-error"
               >Another entry has this name.</span
             >{/if}
         </div>
         <SettingValue
           schema={kind.value}
           {defs}
-          value={item}
-          onchange={(next) => onchange({ ...record, [key]: next })}
-          id={`${id}-${index}`}
+          value={row.value}
+          onchange={(next) => updateMapRow(row.id, next)}
+          id={`${id}-${row.id}`}
           label={name}
           {disabled}
           {checked}
@@ -456,10 +502,8 @@
           class="btn btn-ghost btn-sm btn-square"
           aria-label={`Remove ${name}`}
           {disabled}
-          onclick={() =>
-            onchange(
-              Object.fromEntries(entries.filter((_, other) => other !== index)),
-            )}><Icon name="close" size={16} /></button
+          onclick={() => removeMapRow(row.id)}
+          ><Icon name="close" size={16} /></button
         >
       </div>
     {/each}
@@ -468,9 +512,8 @@
         type="button"
         class="btn btn-outline btn-sm"
         aria-label={`Add entry to ${label}`}
-        disabled={disabled || "" in record}
-        onclick={() =>
-          onchange({ ...record, "": emptyValue(kind.value, defs, depth + 1) })}
+        disabled={disabled || mapRows.some((row) => row.key === "")}
+        onclick={() => addMapRow(kind.value)}
         ><Icon name="plus" size={14} />Add entry</button
       >
     </div>

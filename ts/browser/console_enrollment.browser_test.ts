@@ -56,9 +56,9 @@ test("an administrator issues an enrollment secret, sees it once, and revokes it
         .getByRole("button", { name: "Actions for Production pods" })
         .click();
       await page.getByRole("button", { name: "Revoke", exact: true }).click();
-      await section
-        .getByRole("form", { name: "Revoke secret" })
-        .getByRole("button", { name: "Revoke secret" })
+      await page
+        .getByRole("dialog", { name: /Revoke/ })
+        .getByRole("button", { name: "Revoke secret", exact: true })
         .click();
       await row.getByText("Revoked", { exact: true }).waitFor();
       const after = await runtime.callAdminRpc("authEnrollmentSecretsList", {
@@ -140,9 +140,9 @@ test("an administrator edits and revokes a secret past the first page, and a tit
 
       await row.getByRole("button", { name: "Actions for Renamed" }).click();
       await page.getByRole("button", { name: "Revoke", exact: true }).click();
-      await section
-        .getByRole("form", { name: "Revoke secret" })
-        .getByRole("button", { name: "Revoke secret" })
+      await page
+        .getByRole("dialog", { name: /Revoke/ })
+        .getByRole("button", { name: "Revoke secret", exact: true })
         .click();
       await row.getByText("Revoked", { exact: true }).waitFor();
       assert((await read()).revokedAt);

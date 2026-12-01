@@ -163,6 +163,16 @@
       revision: view?.revision,
     };
   }
+  function draftEqualsSaved(
+    draft: Draft,
+    saved: JsonValue | undefined,
+  ): boolean {
+    try {
+      return sameValue(toJson(draft), saved);
+    } catch {
+      return false;
+    }
+  }
   // Drafts typed over a value someone saved since. A plain draft that
   // already equals the saved value is no conflict.
   const conflicts = $derived(
@@ -173,7 +183,7 @@
             field.name in drafts &&
             base !== undefined &&
             savedSince(field, base) &&
-            (field.secret || !sameValue(drafts[field.name], field.value))
+            (field.secret || !draftEqualsSaved(drafts[field.name], field.value))
           );
         })
       : [],
@@ -273,7 +283,7 @@
           const moves =
             field !== undefined &&
             (!savedSince(field, base) ||
-              (!field.secret && sameValue(drafts[name], field.value)));
+              (!field.secret && draftEqualsSaved(drafts[name], field.value)));
           return [name, moves ? baseOf(field) : base];
         }),
       );
@@ -729,7 +739,7 @@
                     >Changed, not saved</span
                   >{/if}{/snippet}
               {#snippet actions()}
-                {#if editable && field.name in drafts && !field.secret}<button
+                {#if editable && field.name in drafts}<button
                     type="button"
                     class="btn btn-ghost btn-sm font-normal"
                     disabled={busy}
@@ -740,6 +750,12 @@
                           ([name]) => name !== field.name,
                         ),
                       );
+                      bases = Object.fromEntries(
+                        Object.entries(bases).filter(
+                          ([name]) => name !== field.name,
+                        ),
+                      );
+                      if (field.secret) hide([field.name]);
                     }}>Undo</button
                   >{/if}
                 {#if editable && allowsNull(field) && (field.secret ? field.isSet : field.value !== null)}<button

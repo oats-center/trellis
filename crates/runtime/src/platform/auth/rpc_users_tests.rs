@@ -120,6 +120,8 @@ fn created_account_authenticates_and_profile_cas_preserves_protected_admin() {
     let update = AuthUserUpdateRequest {
         given_name: None,
         family_name: None,
+        clear_given_name: None,
+        clear_family_name: None,
         email: None,
         clear_email: None,
         user_id: created.user.principal_id,
@@ -164,6 +166,8 @@ fn created_account_authenticates_and_profile_cas_preserves_protected_admin() {
     let protected = AuthUserUpdateRequest {
         given_name: None,
         family_name: None,
+        clear_given_name: None,
+        clear_family_name: None,
         email: None,
         clear_email: None,
         user_id: admin.parse().unwrap(),
@@ -1745,6 +1749,8 @@ fn account_managers_find_reset_disable_and_delete_any_account_but_the_default_ad
     let disable = |target: &AuthUser| AuthUserUpdateRequest {
         given_name: None,
         family_name: None,
+        clear_given_name: None,
+        clear_family_name: None,
         email: None,
         clear_email: None,
         user_id: target.principal_id,
@@ -2091,6 +2097,8 @@ fn a_creation_recorded_before_linked_sign_ins_replays_its_result() {
                     display_name: Some(input.display_name.clone()),
                     given_name: None,
                     family_name: None,
+                    clear_given_name: None,
+                    clear_family_name: None,
                     email: None,
                     clear_email: None,
                     picture_provider_id: None,

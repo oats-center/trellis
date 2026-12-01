@@ -488,12 +488,13 @@ never carry the code in a link: show the plain verification URL and the code,
 which the person types. The portal takes a Device Code sign-in in a fixed
 order: the account (continue as whoever is signed in, use a different account,
 or sign in), then the code, then the device's details to confirm (the app's
-name and kind, when the device asked and from which address; "Cancel" refuses
-the device, which gets `access_denied`), then the ordinary consent page. A
-device's request carries no other detail, such as a device name. The portal answers
-browsers with pages, never raw JSON, when a sign-in, device code or account link
-has expired or was used; unknown, expired and used device codes all get the
-same answer. API callers still get OAuth JSON errors.
+name and kind, any self-reported `trellis_device_name` (shown unverified after
+cleaning/bounding when supplied by the device), when the device asked, and from
+which address; "Cancel" refuses the device, which gets `access_denied`), then
+the ordinary consent page. The portal answers browsers with pages, never raw
+JSON, when a sign-in, device code or account link has expired or was used;
+unknown, expired and used device codes all get the same answer. API callers
+still get OAuth JSON errors.
 
 Installation identity and the independently provisioned OAuth storage key
 survive restarts and issuer rotation. `Issuers.Rotate` requires
@@ -676,14 +677,6 @@ as the claim's update. Approving it (`trellis svc <claim-id> approve`, or the Co
 link) creates the deployment, accepts the APIs it provides and the unaccepted
 ones it uses, and provisions an
 instance holding that identity; the service then connects as that instance.
-
-For `trellis identity grants set`, the input file contains only
-`installedRevision`, `grants`, and `expiresAt`; all three are required.
-`installedRevision` accepts a JSON integer or decimal string in
-`1..=9007199254740991`; `expiresAt` accepts `null`, or a JSON integer or decimal
-string in `0..=9007199254740991`. Omitting `--expected-revision` uses the current
-binding revision, or zero for creation; a stale revision is rejected without
-changing the binding.
 
 ### Local state
 

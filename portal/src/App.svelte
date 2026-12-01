@@ -187,6 +187,7 @@
   // The server validated this return address before serving the page.
   const signingOut = path === "/logout";
   const returnTo = query.get("post_logout_redirect_uri") ?? "";
+  let signedOut = $state(false);
   let signOutFailed = $state(false);
   /** When Trellis failed to end the login: the reference its log line has. */
   let signOutReference = $state<string | null>(null);
@@ -218,9 +219,18 @@
     );
   }
 
+  function normalizeEnrollmentCode(value: string): string {
+    return value
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, "")
+      .slice(0, 8);
+  }
+
   // The code survives the sign-in round trip so people type it once.
   const codeKey = `trellis.device-review.${reviewId}`;
-  let enrollmentCode = $state(sessionStorage.getItem(codeKey) ?? "");
+  let enrollmentCode = $state(
+    normalizeEnrollmentCode(sessionStorage.getItem(codeKey) ?? ""),
+  );
   let enrollmentReview = $state.raw<EnrollmentReview | null>(null);
   let enrollmentStep = $state<"code" | "login" | "review">("code");
   let enrollmentError = $state("");
@@ -240,20 +250,41 @@
 
   async function inspectEnrollment(): Promise<void> {
     if (enrollmentBusy) return;
+    enrollmentCode = normalizeEnrollmentCode(enrollmentCode);
     enrollmentBusy = true;
     enrollmentError = "";
     sessionStorage.setItem(codeKey, enrollmentCode);
-    try {
-      const response = await fetch(`/portal/device-review/inspect`, {
+    const postInspect = (token: string) =>
+      fetch(`/portal/device-review/inspect`, {
         method: "POST",
         credentials: "same-origin",
         cache: "no-store",
         body: new URLSearchParams({
-          csrf,
+          csrf: token,
           review_id: reviewId,
           code: enrollmentCode,
         }),
       });
+    try {
+      let response = await postInspect(csrf);
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        const shouldRenewCsrf =
+          response.status === 401 ||
+          (response.status === 400 && body?.error === "invalid_request") ||
+          (response.status === 403 && body?.error !== "code_mismatch");
+        if (shouldRenewCsrf) {
+          const renewed = await fetch(`/portal/csrf`, {
+            method: "POST",
+            credentials: "same-origin",
+            cache: "no-store",
+          });
+          if (renewed.ok) {
+            csrf = readCsrf();
+            response = await postInspect(csrf);
+          }
+        }
+      }
       if (response.status === 401) {
         enrollmentStep = "login";
         return;
@@ -290,7 +321,7 @@
         ?.slice("__Host-trellis-portal-csrf=".length) ?? ""
     );
   }
-  const csrf = readCsrf();
+  let csrf = $state(readCsrf());
   let view = $state.raw<Consent | null>(served.consent ?? null);
   let selected = $state<string[]>(
     served.consent?.capabilities
@@ -343,7 +374,7 @@
       // theme-mode.js sets data-theme only for a saved light or dark choice.
       const saved = document.documentElement.getAttribute("data-theme");
       const palette = (saved ? saved === "dark" : dark.matches)
-        ? { ...theme.colors, ...theme.darkColors }
+        ? theme.darkColors
         : theme.colors;
       for (const name of new Set([
         ...Object.keys(theme.colors),
@@ -579,7 +610,8 @@
           signal: deadline,
         });
         if (renewed.ok) {
-          response = await logout(readCsrf());
+          csrf = readCsrf();
+          response = await logout(csrf);
           refusal = response.ok
             ? null
             : (await response.json().catch(() => null))?.error;
@@ -595,7 +627,8 @@
         );
         throw new Error("logout_failed");
       }
-      window.location.replace(returnTo);
+      if (returnTo) window.location.replace(returnTo);
+      else signedOut = true;
     } catch {
       signOutFailed = true;
     }
@@ -745,6 +778,9 @@
       <button class="button block" type="button" onclick={endPortalLogin}
         >Try again</button
       >
+    {:else if signedOut}
+      <h1>You're signed out</h1>
+      <p class="muted">You can close this window.</p>
     {:else}
       <h1>Signing you out…</h1>
     {/if}
@@ -896,8 +932,11 @@
           id="enrollment-code"
           class="code-input"
           type="text"
-          bind:value={enrollmentCode}
-          maxlength="8"
+          bind:value={
+            () => enrollmentCode,
+            (value) => (enrollmentCode = normalizeEnrollmentCode(value))
+          }
+          maxlength="16"
           autocomplete="off"
           autocapitalize="characters"
           spellcheck="false"
@@ -909,7 +948,7 @@
         <button
           class="primary block"
           type="submit"
-          disabled={enrollmentBusy || enrollmentCode.trim().length !== 8}
+          disabled={enrollmentBusy || enrollmentCode.length !== 8}
           >Continue</button
         >
       </form>

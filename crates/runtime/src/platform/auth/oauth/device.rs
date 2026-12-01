@@ -297,7 +297,7 @@ async fn step(
         } => {
             let Ok(intent) = engine.consent_intent(&flow.request).await else {
                 // The code expired or was used since it was entered.
-                return super::http::device_code_invalid(engine);
+                return super::http::device_code_invalid(engine, None).await;
             };
             let client = engine.server.store().get_client(&intent.client_id).await;
             let store = engine.server.store().clone();
@@ -423,6 +423,19 @@ pub(super) async fn begin(
         engine.device_entries.check(Attempt::DeviceUserCodeEntry),
         RateLimitDecision::Allow
     ) {
+        if super::http::accepts_html(&headers) {
+            return super::http::failure_page(
+                &engine,
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "Too many tries",
+                "Too many codes were entered. Wait a minute, then try again.",
+                Some((
+                    "Enter the code again",
+                    &format!("/device?transaction={transaction}"),
+                )),
+            )
+            .await;
+        }
         return super::http::error(ErrorCode::SlowDown);
     }
     let grant = match engine
@@ -432,11 +445,19 @@ pub(super) async fn begin(
         .await
     {
         Ok(Some(grant)) => grant,
-        _ => return super::http::error(ErrorCode::InvalidRequest),
+        _ => {
+            if super::http::accepts_html(&headers) {
+                return super::http::device_code_invalid(&engine, Some(transaction)).await;
+            }
+            return super::http::error(ErrorCode::InvalidRequest);
+        }
     };
     if grant.expires_at <= SystemTime::now()
         || grant.state != oauth_as::device::DeviceGrantState::Pending
     {
+        if super::http::accepts_html(&headers) {
+            return super::http::device_code_invalid(&engine, Some(transaction)).await;
+        }
         return super::http::error(ErrorCode::InvalidRequest);
     }
     // Sign-up was offered before the app was known, for any Device Code app
@@ -476,7 +497,8 @@ pub(super) async fn begin(
                     super::http::escape(&app)
                 ),
                 None,
-            );
+            )
+            .await;
         }
     }
     let store = engine.server.store().clone();

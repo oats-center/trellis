@@ -36,25 +36,27 @@
   }
 </script>
 
-<main class="portal-shell flex min-h-screen justify-center px-4 py-10 sm:px-6">
+<main class="flex min-h-screen justify-center bg-base-200 px-4 py-10 sm:px-6">
   <section class="w-full max-w-xl space-y-6">
     <TrellisLogo />
     <div role="alert" class="space-y-2">
       <p class="font-semibold">Sign-in could not be completed.</p>
-      <p class="portal-copy">{problem.summary}</p>
+      <p class="leading-relaxed text-base-content/70">{problem.summary}</p>
       {#if problem.reference}
-        <p class="portal-copy text-sm">
-          Reference: <span class="mono">{problem.reference}</span>
+        <p class="text-sm leading-relaxed text-base-content/70">
+          Reference: <span class="font-mono">{problem.reference}</span>
         </p>
       {/if}
     </div>
     {#if problem.detail}
-      <details class="portal-copy text-sm">
+      <details class="text-sm leading-relaxed text-base-content/70">
         <summary class="cursor-pointer">Details</summary>
-        <p class="mono mt-2">{problem.detail}</p>
+        <p class="font-mono mt-2">{problem.detail}</p>
       </details>
     {/if}
-    {#if restartProblem}<p class="portal-copy text-sm">{restartProblem}</p>{/if}
+    {#if restartProblem}<p class="text-sm leading-relaxed text-base-content/70">
+        {restartProblem}
+      </p>{/if}
     <button class="btn btn-primary" disabled={restarting} onclick={restart}
       >Sign in again</button
     >

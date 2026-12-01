@@ -98,6 +98,8 @@ test("expired, used and unknown Portal links answer a browser with a page, and A
       assert.equal((await exited)[0], 0);
 
       // The used CLI link and a code that never existed get the same page.
+      const normalize = (html: string) =>
+        html.replace(/transaction=[0-9A-Za-z]+/g, "transaction=<tx>");
       const used = await enterCode(page, loginUrl, userCode);
       assert.match(used.type ?? "", /^text\/html/);
       assert.match(
@@ -109,9 +111,13 @@ test("expired, used and unknown Portal links answer a browser with a page, and A
         `${runtime.trellisUrl}/device`,
         "ZZZZ-ZZZZ",
       );
-      assert.deepEqual(unknown, used);
+      assert.match(unknown.main, /\/device\?transaction=[0-9A-Za-z]+/);
+      assert.deepEqual(
+        { ...unknown, main: normalize(unknown.main) },
+        { ...used, main: normalize(used.main) },
+      );
       await page.getByRole("link", { name: "Enter a code" }).click();
-      await page.getByRole("heading", { name: "Device activation" }).waitFor();
+      await page.getByRole("heading", { name: "Connect a device" }).waitFor();
 
       // A sign-in link whose transaction is gone explains itself in a page.
       const gone = await page.goto(

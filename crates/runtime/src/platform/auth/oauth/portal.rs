@@ -564,6 +564,8 @@ impl SqliteAuthorizationStore {
                     )),
                     given_name: None,
                     family_name: None,
+                    clear_given_name: None,
+                    clear_family_name: None,
                     email: (!email.is_empty()).then(|| email.to_owned()),
                     clear_email: None,
                     picture_provider_id: None,

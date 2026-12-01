@@ -31,11 +31,30 @@ export class JsonText {
   }
 }
 
+/** One entry in a map setting while it is being edited. */
+export type MapEntryDraft = {
+  readonly id: number;
+  readonly key: string;
+  readonly value: Draft;
+};
+
+/**
+ * A map edited with stable row identity and order, even while keys are
+ * numeric-looking or collide before saving.
+ */
+export class MapDraft {
+  readonly entries: readonly MapEntryDraft[];
+  constructor(entries: readonly MapEntryDraft[]) {
+    this.entries = entries;
+  }
+}
+
 /**
  * A value being edited: JSON, with `undefined` where nothing is entered yet
- * (an empty number, an unchosen option, an absent optional field) and
- * {@link JsonText} where typed JSON doesn't parse. Validation reports both,
- * so a draft with either is never saved.
+ * (an empty number, an unchosen option, an absent optional field), {@link JsonText}
+ * where typed JSON doesn't parse, and {@link MapDraft} while a map's rows are
+ * renamed or re-keyed. Validation reports problems in all of them, so an
+ * incomplete or conflicting draft is never saved.
  */
 export type Draft =
   | null
@@ -43,6 +62,7 @@ export type Draft =
   | number
   | string
   | JsonText
+  | MapDraft
   | undefined
   | Draft[]
   | { [key: string]: Draft };
@@ -233,7 +253,8 @@ function isRecord(value: Draft): value is { [key: string]: Draft } {
     typeof value === "object" &&
     value !== null &&
     !Array.isArray(value) &&
-    !(value instanceof JsonText)
+    !(value instanceof JsonText) &&
+    !(value instanceof MapDraft)
   );
 }
 
@@ -348,9 +369,23 @@ export function problemOf(
       if (shape.maxItems !== undefined && value.length > shape.maxItems)
         return `Use at most ${plural(shape.maxItems, "item")}.`;
       return null;
-    case "map":
+    case "map": {
+      if (value instanceof MapDraft) {
+        if (value.entries.some((entry) => entry.key === "")) {
+          return "Each entry needs a name.";
+        }
+        const seen = new Set<string>();
+        for (const entry of value.entries) {
+          if (seen.has(entry.key)) {
+            return "Each entry needs a different name.";
+          }
+          seen.add(entry.key);
+        }
+        return null;
+      }
       if (!isRecord(value)) return "Enter names and values.";
       return "" in value ? "Each entry needs a name." : null;
+    }
     case "model":
       return isRecord(value) ? null : "Enter the fields below.";
   }
@@ -374,6 +409,11 @@ export function hasProblem(
         value.some((item) => hasProblem(shape.item, defs, item, depth + 1))
       );
     case "map":
+      if (value instanceof MapDraft) {
+        return value.entries.some((entry) =>
+          hasProblem(shape.value, defs, entry.value, depth + 1),
+        );
+      }
       return (
         isRecord(value) &&
         Object.values(value).some((item) =>
@@ -402,6 +442,16 @@ export function toJson(value: Draft): JsonValue {
   if (value === undefined || value instanceof JsonText)
     throw new Error("The value isn't complete.");
   if (Array.isArray(value)) return value.map(toJson);
+  if (value instanceof MapDraft) {
+    const result: { [key: string]: JsonValue } = {};
+    for (const entry of value.entries) {
+      if (entry.key === "" || Object.hasOwn(result, entry.key)) {
+        throw new Error("The value isn't complete.");
+      }
+      if (entry.value !== undefined) result[entry.key] = toJson(entry.value);
+    }
+    return result;
+  }
   if (isRecord(value)) {
     const result: { [key: string]: JsonValue } = {};
     for (const [key, item] of Object.entries(value))

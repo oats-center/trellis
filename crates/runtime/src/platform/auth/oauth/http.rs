@@ -191,6 +191,7 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
         )
         .route("/portal/theme", get(super::theme::view))
         .route("/portal-theme/logo", get(super::theme::logo))
+        .route("/portal-theme/palette.css", get(super::theme::palette))
         .route(
             "/portal-theme/stylesheet.css",
             get(super::theme::stylesheet),
@@ -359,13 +360,7 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
             let engine = page_engine.clone();
             async move {
                 let path = request.uri().path().to_owned();
-                let browser = request
-                    .headers()
-                    .get_all(header::ACCEPT)
-                    .iter()
-                    .filter_map(|value| value.to_str().ok())
-                    .flat_map(|value| value.split(','))
-                    .any(|part| part.split(';').next().map(str::trim) == Some("text/html"))
+                let browser = accepts_html(request.headers())
                     || (request.method() == axum::http::Method::GET
                         && (["/authorize", "/device", "/login", "/consent", "/logout"]
                             .contains(&path.as_str())
@@ -388,21 +383,37 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
         .with_state(engine)
 }
 
+pub(super) fn accepts_html(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|part| part.split(';').next().map(str::trim) == Some("text/html"))
+}
+
 /// One answer for every device code that can't be used, unknown, expired or
 /// already used alike, so the page never tells valid codes from invalid ones.
-pub(super) fn device_code_invalid(engine: &OAuthEngine) -> Response {
+pub(super) async fn device_code_invalid(
+    engine: &OAuthEngine,
+    transaction: Option<&str>,
+) -> Response {
+    let href = transaction
+        .map(|transaction| format!("/device?transaction={transaction}"))
+        .unwrap_or_else(|| "/device".to_owned());
     failure_page(
         engine,
         StatusCode::BAD_REQUEST,
         "Check the code",
         "This code isn't valid. Check the code on your device, or start again on the device.",
-        Some(("Enter a code", "/device")),
+        Some(("Enter a code", &href)),
     )
+    .await
 }
 
 /// A Portal page that tells a browser in plain words what went wrong and, when
 /// there is one, offers the step that gets them going again.
-pub(super) fn failure_page(
+pub(super) async fn failure_page(
     engine: &OAuthEngine,
     status: StatusCode,
     title: &str,
@@ -421,7 +432,8 @@ pub(super) fn failure_page(
         engine,
         title,
         &format!(r#"<p class="muted" role="alert">{message}</p>{action}"#),
-    );
+    )
+    .await;
     *response.status_mut() = status;
     response
 }
@@ -460,7 +472,8 @@ async fn browser_failure(engine: &OAuthEngine, path: &str, response: Response) -
             "Something went wrong",
             &format!("Something went wrong on the server. Try again.{reference}"),
             None,
-        );
+        )
+        .await;
     }
     if status == StatusCode::TOO_MANY_REQUESTS {
         return failure_page(
@@ -469,7 +482,8 @@ async fn browser_failure(engine: &OAuthEngine, path: &str, response: Response) -
             "Too many requests",
             "Too many requests came from your network. Wait a minute, then try again.",
             None,
-        );
+        )
+        .await;
     }
     let (title, message) = match path {
         "/portal/device" => match code {
@@ -481,7 +495,7 @@ async fn browser_failure(engine: &OAuthEngine, path: &str, response: Response) -
                 "This page expired",
                 "This page was open too long. Enter the code again.",
             ),
-            _ => return device_code_invalid(engine),
+            _ => return device_code_invalid(engine, None).await,
         },
         "/account/reset" | "/portal/account/reset" => (
             "This link has expired",
@@ -507,7 +521,7 @@ async fn browser_failure(engine: &OAuthEngine, path: &str, response: Response) -
         ),
     };
     let action = (path == "/portal/device").then_some(("Enter the code again", "/device"));
-    failure_page(engine, status, title, message, action)
+    failure_page(engine, status, title, message, action).await
 }
 
 async fn avatar(State(engine): State<Arc<OAuthEngine>>, Path(token): Path<String>) -> Response {
@@ -964,8 +978,11 @@ pub(super) async fn lapsed(engine: &OAuthEngine, transaction: &str, code: ErrorC
                 "This sign-in link has expired or was opened in another browser.",
                 Some(("Start again", &format!("/authorize?{restart}"))),
             )
+            .await
         }
-        Ok(Some(super::portal::ConsentRequest::Device { .. })) => device_code_invalid(engine),
+        Ok(Some(super::portal::ConsentRequest::Device { .. })) => {
+            device_code_invalid(engine, None).await
+        }
         _ => error(code),
     }
 }

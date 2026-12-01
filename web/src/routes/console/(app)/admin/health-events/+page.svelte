@@ -56,9 +56,33 @@
     },
   });
   let selectedKey = $state<string | null>(null);
+  let selectedInstanceId = $state<string | null>(null);
   let cursor = $state<string | undefined>();
   let cursorBackStack = $state<string[]>([]);
   let nextCursor = $state<string | undefined>();
+
+  const HEALTH_STATUSES = [
+    "healthy",
+    "degraded",
+    "unhealthy",
+    "offline",
+  ] as const;
+  let globalCounts = $state.raw<Record<string, number> | null>(null);
+
+  function instanceHealthRank(status: string): number {
+    switch (status) {
+      case "unhealthy":
+        return 0;
+      case "degraded":
+        return 1;
+      case "offline":
+        return 2;
+      case "healthy":
+        return 3;
+      default:
+        return 4;
+    }
+  }
 
   const participants = $derived(snapshot?.items ?? []);
   const selectedParticipant = $derived(
@@ -69,15 +93,34 @@
       null,
   );
   const instances = $derived(inspection?.instances ?? []);
-  const selectedInstance = $derived(instances[0] ?? null);
+  const sortedInstances = $derived(
+    [...instances].sort(
+      (left, right) =>
+        instanceHealthRank(left.effectiveStatus) -
+          instanceHealthRank(right.effectiveStatus) ||
+        left.instanceId.localeCompare(right.instanceId),
+    ),
+  );
+  const selectedInstance = $derived(
+    sortedInstances.find(
+      (instance) => instance.instanceId === selectedInstanceId,
+    ) ??
+      sortedInstances[0] ??
+      null,
+  );
   let statusFilter = $state<"all" | "attention">("all");
-  // Counts describe the loaded page, so they are labelled with its scope.
+  const singlePage = $derived(cursorBackStack.length === 0 && !nextCursor);
   const statusCounts = $derived(
-    ["healthy", "degraded", "unhealthy", "offline"].map((status) => ({
+    HEALTH_STATUSES.map((status) => ({
       status,
-      count: participants.filter(
-        (participant) => participant.effectiveStatus === status,
-      ).length,
+      count:
+        globalCounts !== null
+          ? (globalCounts[status] ?? 0)
+          : singlePage
+            ? participants.filter(
+                (participant) => participant.effectiveStatus === status,
+              ).length
+            : null,
     })),
   );
   const visibleParticipants = $derived(
@@ -203,8 +246,15 @@
 
   async function loadParticipants(): Promise<void> {
     const sequence = ++loadSequence;
-    // Query is primary; Summary is an independent panel.
-    const [result, summaryResult, storageResult] = await Promise.allSettled([
+    // Query is primary; Summary and Storage are independent panels.
+    const [
+      result,
+      healthySummary,
+      degradedSummary,
+      unhealthySummary,
+      offlineSummary,
+      storageResult,
+    ] = await Promise.allSettled([
       trellis
         .healthQuery(
           {
@@ -216,7 +266,18 @@
           { timeout: RPC_TIMEOUT_MS },
         )
         .take(),
-      trellis.healthSummary({}, { timeout: RPC_TIMEOUT_MS }).take(),
+      trellis
+        .healthSummary({ statuses: ["healthy"] }, { timeout: RPC_TIMEOUT_MS })
+        .take(),
+      trellis
+        .healthSummary({ statuses: ["degraded"] }, { timeout: RPC_TIMEOUT_MS })
+        .take(),
+      trellis
+        .healthSummary({ statuses: ["unhealthy"] }, { timeout: RPC_TIMEOUT_MS })
+        .take(),
+      trellis
+        .healthSummary({ statuses: ["offline"] }, { timeout: RPC_TIMEOUT_MS })
+        .take(),
       trellis.storage({}, { timeout: RPC_TIMEOUT_MS }).take(),
     ]);
     if (sequence !== loadSequence || disposed) return;
@@ -227,16 +288,31 @@
     if (!selectedKey && result.value.items[0]) {
       selectedKey = participantKey(result.value.items[0]);
     }
-    if (
-      summaryResult.status === "fulfilled" &&
-      summaryResult.value !== null &&
-      !isErr(summaryResult.value)
-    ) {
-      summary = summaryResult.value;
-    } else {
-      // The summary only dates the page; the list stands without it.
-      summary = null;
-    }
+    const summaryEntries: Array<
+      readonly [(typeof HEALTH_STATUSES)[number], typeof healthySummary]
+    > = [
+      ["healthy", healthySummary],
+      ["degraded", degradedSummary],
+      ["unhealthy", unhealthySummary],
+      ["offline", offlineSummary],
+    ];
+    const fulfilledSummaries = summaryEntries.flatMap(([status, entry]) =>
+      entry.status === "fulfilled" &&
+      entry.value !== null &&
+      !isErr(entry.value)
+        ? [[status, entry.value] as const]
+        : [],
+    );
+    summary = fulfilledSummaries[0]?.[1] ?? null;
+    globalCounts =
+      fulfilledSummaries.length === HEALTH_STATUSES.length
+        ? Object.fromEntries(
+            fulfilledSummaries.map(([status, value]) => [
+              status,
+              boundedNumber(value.count),
+            ]),
+          )
+        : null;
     storage =
       storageResult.status === "fulfilled" &&
       storageResult.value !== null &&
@@ -249,6 +325,7 @@
     const previous = { cursor, back: cursorBackStack };
     ({ cursor, back: cursorBackStack } = previousCursorPage(previous));
     selectedKey = null;
+    selectedInstanceId = null;
     void refresh().then(() => {
       // A failed page retains the last valid cursor and page data.
       if (error !== null) {
@@ -263,6 +340,7 @@
     const previous = { cursor, back: cursorBackStack };
     ({ cursor, back: cursorBackStack } = nextCursorPage(previous, nextCursor));
     selectedKey = null;
+    selectedInstanceId = null;
     void refresh().then(() => {
       if (error !== null) {
         cursor = previous.cursor;
@@ -357,6 +435,7 @@
 
   async function selectParticipant(participant: Participant): Promise<void> {
     selectedKey = participantKey(participant);
+    selectedInstanceId = null;
     error = null;
     try {
       await loadDetail(participant);
@@ -424,6 +503,10 @@
     };
   });
 
+  function handleVisibilityChange(): void {
+    if (document.visibilityState === "visible") refreshScheduler.resume();
+  }
+
   onDestroy(() => {
     disposed = true;
     ++loadSequence;
@@ -432,6 +515,8 @@
     refreshScheduler.dispose();
   });
 </script>
+
+<svelte:document onvisibilitychange={handleVisibilityChange} />
 
 <section class="space-y-5">
   <PageToolbar
@@ -467,7 +552,7 @@
             <HealthStatus status={item.status} />
           </div>
           <div class="mt-1 text-2xl font-semibold tabular-nums">
-            {item.count}
+            {item.count ?? "—"}
           </div>
         </div>
       {/each}
@@ -614,6 +699,37 @@
               Uptime isn't available: {metricsError}
             </p>{/if}
 
+          {#if sortedInstances.length > 1 && selectedInstance}
+            <label class="mt-4 block space-y-1.5">
+              <span
+                class="flex items-center justify-between gap-2 text-xs font-medium text-base-content/70"
+              >
+                <span>Instance ({sortedInstances.length})</span>
+                <HealthStatus
+                  compact
+                  status={selectedInstance.effectiveStatus}
+                />
+              </span>
+              <select
+                class="select select-sm w-full"
+                aria-label="Instance"
+                value={selectedInstance.instanceId}
+                onchange={(event) => {
+                  selectedInstanceId = event.currentTarget.value;
+                }}
+              >
+                {#each sortedInstances as instance (instance.instanceId)}
+                  <option value={instance.instanceId}
+                    >{instance.instanceId} ({instance.effectiveStatus}{instance
+                      .latestSample.participant.version
+                      ? ` · ${instance.latestSample.participant.version}`
+                      : ""})</option
+                  >
+                {/each}
+              </select>
+            </label>
+          {/if}
+
           {#if selectedInstance}
             <h3 class="mt-5 text-sm font-semibold">Checks</h3>
             {#if selectedInstance.latestSample.checks.length === 0}
@@ -652,7 +768,11 @@
                       >
                       <StatusBadge
                         label={check.status === "ok" ? "OK" : check.status}
-                        status={check.status === "ok" ? "healthy" : "unhealthy"}
+                        status={check.status === "ok"
+                          ? "healthy"
+                          : check.status === "degraded"
+                            ? "degraded"
+                            : "unhealthy"}
                       />
                     </span>
                   </li>

@@ -2,7 +2,12 @@
   import { page } from "$app/state";
   import type { Snippet } from "svelte";
   import { onDestroy } from "svelte";
-  import { buildConsoleLoginUrl, resetAutomaticSignIn } from "../auth";
+  import {
+    allowAutomaticSignIn,
+    buildConsoleLoginUrl,
+    resetAutomaticSignIn,
+    SIGN_IN_STOPPED,
+  } from "../auth";
   import {
     completeNavigation,
     currentNavigationToken,
@@ -21,6 +26,7 @@
   import { canPerform } from "../console/operations.ts";
   import AppShell, { type RuntimeVersion } from "./AppShell.svelte";
   import LoadingScreen from "./LoadingScreen.svelte";
+  import SignInFailed from "./SignInFailed.svelte";
 
   type Props = {
     children: Snippet;
@@ -46,10 +52,15 @@
   const navSections = $derived<NavSection[]>(
     getVisibleNavSections(snapshot.authority),
   );
+  let signInStopped = $state(false);
 
   // A login redirect preserves the full current URL, including its query, so a
   // deep link such as a target action page survives sign-in.
-  function redirectToLogin(): void {
+  function redirectToLogin(automatic = false): void {
+    if (automatic && !allowAutomaticSignIn()) {
+      signInStopped = true;
+      return;
+    }
     window.location.href = buildConsoleLoginUrl({
       redirectTo: `${page.url.pathname}${page.url.search}`,
       location: window.location,
@@ -72,7 +83,7 @@
     // The person asked to sign in again, so earlier automatic sign-ins in
     // this tab don't count against it.
     resetAutomaticSignIn();
-    redirectToLogin();
+    redirectToLogin(false);
   });
 
   // Signing out ends the Portal login too, so the next sign-in asks who is
@@ -123,7 +134,7 @@
         );
     void authority.reload().then((result) => {
       revealed = true;
-      if (result.state === "auth-required") redirectToLogin();
+      if (result.state === "auth-required") redirectToLogin(true);
       completeNavigation(token, result.state === "ready" ? "ok" : "error");
     });
   }
@@ -151,26 +162,30 @@
   });
 </script>
 
-<AppShell
-  profile={snapshot.profile}
-  authority={snapshot.authority}
-  {navSections}
-  {connectionStatus}
-  {runtimeVersion}
-  authFailure={snapshot.state === "error" &&
-  snapshot.failure?.code !== "not_allowed"
-    ? (snapshot.failure?.message ?? "Could not verify your session.")
-    : null}
-  accountNotAllowed={snapshot.state === "error" &&
-    snapshot.failure?.code === "not_allowed"}
-  onSignOut={signOut}
-  onRetryAuthority={loadAuthority}
->
-  <div data-testid="console-ready" class="contents">
-    {@render children()}
-  </div>
-</AppShell>
+{#if signInStopped}
+  <SignInFailed problem={SIGN_IN_STOPPED} />
+{:else}
+  <AppShell
+    profile={snapshot.profile}
+    authority={snapshot.authority}
+    {navSections}
+    {connectionStatus}
+    {runtimeVersion}
+    authFailure={snapshot.state === "error" &&
+    snapshot.failure?.code !== "not_allowed"
+      ? (snapshot.failure?.message ?? "Could not verify your session.")
+      : null}
+    accountNotAllowed={snapshot.state === "forbidden" ||
+      (snapshot.state === "error" && snapshot.failure?.code === "not_allowed")}
+    onSignOut={signOut}
+    onRetryAuthority={loadAuthority}
+  >
+    <div data-testid="console-ready" class="contents">
+      {@render children()}
+    </div>
+  </AppShell>
 
-{#if !revealed && connectionStatus === "connected"}
-  <LoadingScreen />
+  {#if !revealed && connectionStatus === "connected"}
+    <LoadingScreen />
+  {/if}
 {/if}

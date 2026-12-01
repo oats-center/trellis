@@ -211,6 +211,8 @@ pub(super) fn write(
             ));
         }
         if (patch.email.is_some() && patch.clear_email == Some(true))
+            || (patch.given_name.is_some() && patch.clear_given_name == Some(true))
+            || (patch.family_name.is_some() && patch.clear_family_name == Some(true))
             || (patch.picture_provider_id.is_some() && patch.use_gravatar == Some(true))
         {
             return Err(AuthError::Invalid("contradictory profile changes".into()));
@@ -223,14 +225,16 @@ pub(super) fn write(
             current.display_name = value.to_owned();
             current.display_source = "manual".into();
         }
-        for (value, target, source) in [
+        for (value, clear, target, source) in [
             (
                 patch.given_name.as_ref(),
+                patch.clear_given_name,
                 &mut current.given_name,
                 &mut current.given_source,
             ),
             (
                 patch.family_name.as_ref(),
+                patch.clear_family_name,
                 &mut current.family_name,
                 &mut current.family_source,
             ),
@@ -242,6 +246,9 @@ pub(super) fn write(
                 }
                 *target = Some(value.to_owned());
                 *source = "manual".into();
+            } else if clear == Some(true) {
+                *target = None;
+                *source = "unset".into();
             }
         }
         if let Some(value) = &patch.email {
