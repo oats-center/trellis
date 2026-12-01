@@ -508,7 +508,7 @@ pub(crate) const SNAPSHOT_STALL_LIMIT: Duration = Duration::from_secs(10);
 
 /// Subsystem-scoped collection of open runtime stores.
 #[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct RuntimeStores {
     platform: Option<SqliteStore>,
     webhooks: Option<SqliteStore>,

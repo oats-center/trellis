@@ -86,17 +86,27 @@ impl From<ProjectionCommit> for Invalidation {
     }
 }
 
+/// Run synchronous Health storage work on Tokio's blocking pool.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, store::HealthStoreError> + Send + 'static,
+) -> Result<T, store::HealthStoreError> {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return work();
+    }
+    crate::blocking::spawn(work)
+        .await
+        .unwrap_or_else(|_| Err(store::HealthStoreError::Poisoned))
+}
+
 pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, RuntimeError> {
     // Another process can hold the database's lock while the server starts,
     // such as a backup or an operator's query; startup waits for it.
-    let database = context.stores.health()?;
+    let database = context.stores.health()?.clone();
     let (store, projection_id) =
-        crate::supervisor::until_stored(context.stopping(), "Health startup", || {
-            std::future::ready((|| {
-                let store = HealthStore::new(database.open()?)?;
-                let projection_id = store.projection_id()?;
-                Ok::<_, store::HealthStoreError>((store, projection_id))
-            })())
+        crate::supervisor::until_stored_blocking(context.stopping(), "Health startup", move || {
+            let store = HealthStore::new(database.open()?)?;
+            let projection_id = store.projection_id()?;
+            Ok::<_, store::HealthStoreError>((store, projection_id))
         })
         .await?;
     let jetstream = jetstream::new(context.trellis_nats.clone());
@@ -292,19 +302,27 @@ fn build_router(
     let query_store = store.clone();
     router.register_rpc::<HealthQueryRpc, _, _>(move |_context, input| {
         let store = query_store.clone();
-        async move { store.query(&input, now_ns()).map_err(map_store_error) }
+        async move {
+            blocking(move || store.query(&input, now_ns()))
+                .await
+                .map_err(map_store_error)
+        }
     });
     let summary_store = store.clone();
     router.register_rpc::<HealthSummaryRpc, _, _>(move |_context, input| {
         let store = summary_store.clone();
-        async move { store.summary(&input, now_ns()).map_err(map_store_error) }
+        async move {
+            blocking(move || store.summary(&input, now_ns()))
+                .await
+                .map_err(map_store_error)
+        }
     });
     let inspect_store = store.clone();
     router.register_rpc::<HealthInspectRpc, _, _>(move |_context, input| {
         let store = inspect_store.clone();
         async move {
-            store
-                .inspect(&input, now_ns())
+            blocking(move || store.inspect(&input, now_ns()))
+                .await
                 .map_err(map_store_error)?
                 .ok_or_else(|| {
                     ServerError::DeclaredRpc(DeclaredRpcError::new(
@@ -318,17 +336,24 @@ fn build_router(
     let metrics_store = store.clone();
     router.register_rpc::<HealthMetricsRpc, _, _>(move |_context, input| {
         let store = metrics_store.clone();
-        async move { store.metrics(&input, now_ns()).map_err(map_store_error) }
+        async move {
+            blocking(move || store.metrics(&input, now_ns()))
+                .await
+                .map_err(map_store_error)
+        }
     });
     let live_store = store.clone();
     router.register_live::<HealthWatchLiveDescriptor, _, _>(move |_context, input| {
         let store = live_store.clone();
+        let initial_store = live_store.clone();
         let receiver = invalidations.subscribe();
-        let ready = health_watch_frame(json!({
-            "type": "ready",
-            "projectionRevision": current_revision(&store).unwrap_or_default(),
-        }));
-        futures_stream::once(async move { ready }).chain(futures_stream::unfold(
+        let ready = futures_stream::once(async move {
+            health_watch_frame(json!({
+                "type": "ready",
+                "projectionRevision": current_revision(&initial_store).await.unwrap_or_default(),
+            }))
+        });
+        ready.chain(futures_stream::unfold(
             (receiver, input, store),
             |(mut receiver, input, store)| async move {
                 loop {
@@ -353,7 +378,7 @@ fn build_router(
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             return Some((
                                 health_invalidated_event(
-                                    current_revision(&store).unwrap_or_default(),
+                                    current_revision(&store).await.unwrap_or_default(),
                                     None,
                                 ),
                                 (receiver, input, store),
@@ -462,12 +487,15 @@ async fn run_owner(
                 )
                 .await?;
             }
-            _ = deadlines.tick() => match store.expire_due(now_ns()) {
-                Ok(Some(commit)) => {
-                    publish_invalidation(&nats, &config.invalidation_subject, commit).await?;
+            _ = deadlines.tick() => {
+                let expire_store = store.clone();
+                match blocking(move || expire_store.expire_due(now_ns())).await {
+                    Ok(Some(commit)) => {
+                        publish_invalidation(&nats, &config.invalidation_subject, commit).await?;
+                    }
+                    Ok(None) => {}
+                    Err(error) => retained(error, "Health deadlines", &mut failures)?,
                 }
-                Ok(None) => {}
-                Err(error) => retained(error, "Health deadlines", &mut failures)?,
             },
             _ = outbox.tick() => publish_outbox(
                 &store,
@@ -479,7 +507,8 @@ async fn run_owner(
                 let cutoff = now_ns().saturating_sub(
                     config.history_days.saturating_mul(24 * 60 * 60 * 1_000_000_000),
                 );
-                match store.cleanup(cutoff) {
+                let cleanup_store = store.clone();
+                match blocking(move || cleanup_store.cleanup(cutoff)).await {
                     Ok(Some(commit)) => {
                         publish_invalidation(&nats, &config.invalidation_subject, commit).await?;
                     }
@@ -586,12 +615,18 @@ async fn project_message(
     let (identity, sample) = match result {
         Ok(value) => value,
         Err(reason) => {
-            if let Err(error) = store.record_rejection(
-                stream_sequence,
-                message.subject.as_str(),
-                observed_at_ns,
-                &reason,
-            ) {
+            let reject_store = store.clone();
+            let reject_subject = message.subject.to_string();
+            if let Err(error) = blocking(move || {
+                reject_store.record_rejection(
+                    stream_sequence,
+                    &reject_subject,
+                    observed_at_ns,
+                    &reason,
+                )
+            })
+            .await
+            {
                 return redeliver(message, stream_sequence, error).await;
             }
             message
@@ -601,13 +636,18 @@ async fn project_message(
             return Ok(());
         }
     };
-    let commit = match store.project_sample(
-        &identity,
-        &sample,
-        observed_at_ns,
-        now_ns(),
-        stream_sequence,
-    ) {
+    let project_store = store.clone();
+    let commit = match blocking(move || {
+        project_store.project_sample(
+            &identity,
+            &sample,
+            observed_at_ns,
+            now_ns(),
+            stream_sequence,
+        )
+    })
+    .await
+    {
         Ok(commit) => commit,
         Err(error) => return redeliver(message, stream_sequence, error).await,
     };
@@ -732,7 +772,8 @@ async fn publish_outbox(
     failures: &mut trellis_rs::__internal::LogLimit,
 ) -> Result<(), RuntimeError> {
     const WORK: &str = "Health status events";
-    let transitions = match store.pending_transitions(100) {
+    let read_store = store.clone();
+    let transitions = match blocking(move || read_store.pending_transitions(100)).await {
         Ok(transitions) => transitions,
         Err(error) => return retained(error, WORK, failures),
     };
@@ -755,20 +796,28 @@ async fn publish_outbox(
             });
         let settled = match event {
             Ok(event) => match owner.publish_prepared(&event).await {
-                Ok(()) => store.mark_transition_published(&transition.event_id, now_ns()),
+                Ok(()) => {
+                    let settle_store = store.clone();
+                    let event_id = transition.event_id.clone();
+                    blocking(move || settle_store.mark_transition_published(&event_id, now_ns()))
+                        .await
+                }
                 Err(error) => {
-                    store.mark_transition_failed(&transition.event_id, &error.to_string())
+                    let fail_store = store.clone();
+                    let event_id = transition.event_id.clone();
+                    let reason = error.to_string();
+                    blocking(move || fail_store.mark_transition_failed(&event_id, &reason)).await
                 }
             },
             Err(reason) => {
-                set_aside(store, &transition.event_id, &reason, failures)?;
+                set_aside(store, &transition.event_id, &reason, failures).await?;
                 continue;
             }
         };
         match settled {
             Ok(()) => {}
             Err(error) if error.storage_failure() == crate::storage::Failure::Permanent => {
-                set_aside(store, &transition.event_id, &error.to_string(), failures)?;
+                set_aside(store, &transition.event_id, &error.to_string(), failures).await?;
             }
             Err(error) => return retained(error, WORK, failures),
         }
@@ -778,7 +827,7 @@ async fn publish_outbox(
 
 /// Sets aside the status event `event_id`, which trying again cannot publish,
 /// and logs it once at error.
-fn set_aside(
+async fn set_aside(
     store: &HealthStore,
     event_id: &str,
     reason: &str,
@@ -789,7 +838,10 @@ fn set_aside(
         error = reason,
         "Health status event set aside: trying it again cannot publish it"
     );
-    match store.set_aside_transition(event_id, reason, now_ns()) {
+    let aside_store = store.clone();
+    let event_id = event_id.to_owned();
+    let reason = reason.to_owned();
+    match blocking(move || aside_store.set_aside_transition(&event_id, &reason, now_ns())).await {
         Ok(()) => Ok(()),
         Err(error) => retained(error, "Health status events", failures),
     }
@@ -840,9 +892,10 @@ fn health_watch_frame(value: Value) -> Result<HealthWatchFrame, ServerError> {
     Ok(HealthWatchFrame(WireBytes(serde_json::to_vec(&value)?)))
 }
 
-fn current_revision(store: &HealthStore) -> Result<i64, RuntimeError> {
-    let response = store
-        .summary(
+async fn current_revision(store: &HealthStore) -> Result<i64, RuntimeError> {
+    let store = store.clone();
+    let response = blocking(move || {
+        store.summary(
             &HealthSummaryRequest {
                 contract_ids: None,
                 deployment_ids: None,
@@ -853,7 +906,9 @@ fn current_revision(store: &HealthStore) -> Result<i64, RuntimeError> {
             },
             now_ns(),
         )
-        .map_err(map_runtime_store_error)?;
+    })
+    .await
+    .map_err(map_runtime_store_error)?;
     Ok(response.projection.revision.0 as i64)
 }
 

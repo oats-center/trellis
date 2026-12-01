@@ -800,9 +800,9 @@ export class TrellisTestRuntime implements AsyncDisposable {
     let nativeGate: NativeTransportGate | undefined;
     try {
       const timeouts = {
-        startupMs: options.timeouts?.startupMs ?? 30_000,
+        startupMs: options.timeouts?.startupMs ?? 60_000,
         waitForMs: options.timeouts?.waitForMs ?? 5_000,
-        shutdownMs: options.timeouts?.shutdownMs ?? 5_000,
+        shutdownMs: options.timeouts?.shutdownMs ?? 15_000,
       };
       const policy = options.trellis?.environment;
       const environment: Record<string, string> = {};

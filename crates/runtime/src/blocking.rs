@@ -78,6 +78,63 @@ pub(crate) fn spawn<T: Send + 'static>(
     })
 }
 
+/// Drop a value whose destructor performs blocking I/O (such as closing a SQLite
+/// WAL connection) on Tokio's blocking pool when called from a multi-threaded
+/// Tokio async worker.
+#[cfg(feature = "sqlite-storage")]
+pub(crate) fn drop_off_async_worker<T: Send + 'static>(value: T) {
+    if !STORE_WORK.get() {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                drop(handle.spawn_blocking(move || {
+                    let _work = StoreWork::enter();
+                    drop(value);
+                }));
+                return;
+            }
+        }
+    }
+    drop(value);
+}
+
+/// Owned `rusqlite::Connection` whose drop is offloaded off multi-threaded
+/// Tokio async workers so WAL checkpoints cannot stall broker or lease tasks.
+#[cfg(feature = "sqlite-storage")]
+#[derive(Debug)]
+pub(crate) struct OffloadConnection(Option<rusqlite::Connection>);
+
+#[cfg(feature = "sqlite-storage")]
+impl OffloadConnection {
+    pub(crate) fn new(connection: rusqlite::Connection) -> Self {
+        Self(Some(connection))
+    }
+}
+
+#[cfg(feature = "sqlite-storage")]
+impl std::ops::Deref for OffloadConnection {
+    type Target = rusqlite::Connection;
+
+    fn deref(&self) -> &rusqlite::Connection {
+        self.0.as_ref().expect("SQLite connection already dropped")
+    }
+}
+
+#[cfg(feature = "sqlite-storage")]
+impl std::ops::DerefMut for OffloadConnection {
+    fn deref_mut(&mut self) -> &mut rusqlite::Connection {
+        self.0.as_mut().expect("SQLite connection already dropped")
+    }
+}
+
+#[cfg(feature = "sqlite-storage")]
+impl Drop for OffloadConnection {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() {
+            drop_off_async_worker(connection);
+        }
+    }
+}
+
 /// In debug builds, panic when a store is used on an async worker of a
 /// multi-threaded runtime instead of through [`spawn`]. Threads outside any
 /// runtime, and the single-threaded runtimes of unit tests, have no workers to

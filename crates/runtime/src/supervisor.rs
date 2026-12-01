@@ -409,6 +409,57 @@ pub(crate) async fn connect_nats(
 /// or work that fails the same way every time, such as a migration whose
 /// checksum differs, ends startup with a message naming the work. So does `stopping`, which ends
 /// the wait at once.
+enum BlockingStepError<E> {
+    Inner(E),
+    Join(String),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for BlockingStepError<E> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inner(error) => error.fmt(formatter),
+            Self::Join(error) => formatter.write_str(error),
+        }
+    }
+}
+
+impl<E: crate::storage::ClassifiedFailure> crate::storage::ClassifiedFailure
+    for BlockingStepError<E>
+{
+    fn storage_failure(&self) -> crate::storage::Failure {
+        match self {
+            Self::Inner(error) => error.storage_failure(),
+            Self::Join(_) => crate::storage::Failure::Permanent,
+        }
+    }
+}
+
+/// Retries synchronous storage work on Tokio's blocking pool while the
+/// database is transiently locked or unavailable.
+pub(crate) async fn until_stored_blocking<T, E, F>(
+    stopping: &StopHandle,
+    work: &str,
+    step: F,
+) -> Result<T, RuntimeError>
+where
+    T: Send + 'static,
+    E: crate::storage::ClassifiedFailure + Send + 'static,
+    F: Fn() -> Result<T, E> + Send + Sync + 'static,
+{
+    let step = Arc::new(step);
+    until_stored(stopping, work, move || {
+        let step = Arc::clone(&step);
+        async move {
+            match crate::blocking::spawn(move || step()).await {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(error)) => Err(BlockingStepError::Inner(error)),
+                Err(error) => Err(BlockingStepError::Join(error.to_string())),
+            }
+        }
+    })
+    .await
+}
+
 pub(crate) async fn until_stored<T, E, F>(
     stopping: &StopHandle,
     work: &str,
@@ -924,8 +975,9 @@ pub async fn run_with_stop(
     let startup_stop = stop.clone().unwrap_or_default();
     // Another process can hold a database's lock while the server starts,
     // such as a backup or an operator's query; startup waits for it.
-    until_stored(&startup_stop, "Startup schema check", || {
-        std::future::ready(stores.check_compatibility())
+    let check_stores = stores.clone();
+    until_stored_blocking(&startup_stop, "Startup schema check", move || {
+        check_stores.check_compatibility()
     })
     .await?;
     crate::platform::preflight_builtin_upgrades(&config, options.mode, &stores, &startup_stop)
@@ -1306,8 +1358,9 @@ async fn run_owned_group(
                     stop,
                 )
                 .await?;
-                until_stored(stop, "Platform migrations", || {
-                    std::future::ready(context.stores.migrate_group(OwnerGroup::Platform))
+                let platform_stores = context.stores.clone();
+                until_stored_blocking(stop, "Platform migrations", move || {
+                    platform_stores.migrate_group(OwnerGroup::Platform)
                 })
                 .await?;
                 crate::platform::bind_broker(
@@ -1317,8 +1370,9 @@ async fn run_owned_group(
                 )
                 .await?;
             } else {
-                until_stored(stop, "Subsystem migrations", || {
-                    std::future::ready(context.stores.migrate_group(group))
+                let group_stores = context.stores.clone();
+                until_stored_blocking(stop, "Subsystem migrations", move || {
+                    group_stores.migrate_group(group)
                 })
                 .await?;
             }

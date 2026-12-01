@@ -167,22 +167,38 @@ fn a_generated_input_change_refuses_the_next_build() {
     assert!(rebuilt.status.success(), "{}", report(&rebuilt));
 }
 
-fn find_build_file(target_dir: &Path, name: &str) -> PathBuf {
+fn find_build_file(target_dir: &Path, candidates: &[&str]) -> PathBuf {
     let build_root = target_dir.join("debug/build");
     for entry in fs::read_dir(&build_root).unwrap() {
         let path = entry.unwrap().path();
-        if !path.file_name().is_some_and(|dir| {
-            dir.to_string_lossy()
-                .starts_with("embedded-freshness-fixture-")
-        }) {
+        let Some(dir) = path.file_name().map(|dir| dir.to_string_lossy()) else {
             continue;
-        }
-        let candidate = path.join(name);
-        if candidate.is_file() {
-            return candidate;
+        };
+        if dir == "embedded-freshness-fixture" {
+            // Cargo 1.100+ stores each fingerprint under `<pkg>/<hash>/`.
+            for hash_entry in fs::read_dir(&path).unwrap() {
+                let hash_dir = hash_entry.unwrap().path();
+                for name in candidates {
+                    let candidate = hash_dir.join(name);
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+            }
+        } else if dir.starts_with("embedded-freshness-fixture-") {
+            for name in candidates {
+                let candidate = path.join(name);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
         }
     }
-    panic!("missing build file {name} under {}", build_root.display());
+    panic!(
+        "missing build file {} under {}",
+        candidates.join(" or "),
+        build_root.display()
+    );
 }
 
 #[test]
@@ -212,8 +228,11 @@ fn gitignored_non_input_output_does_not_rerun_build_script() {
     let built = build(root.path());
     assert!(built.status.success(), "{}", report(&built));
 
-    let web_assets = find_build_file(&root.path().join("target"), "out/web_assets.rs");
-    let stamp = find_build_file(&root.path().join("target"), "output");
+    let web_assets = find_build_file(&root.path().join("target"), &["out/web_assets.rs"]);
+    let stamp = find_build_file(
+        &root.path().join("target"),
+        &["run/stdout", "run/invoked.timestamp", "output"],
+    );
     let assets_mtime = fs::metadata(&web_assets).unwrap().modified().unwrap();
     let stamp_mtime = fs::metadata(&stamp).unwrap().modified().unwrap();
 

@@ -586,7 +586,8 @@ pub(super) async fn materialize(
     let Some(plan) = plan else {
         return Ok(None);
     };
-    let jetstream = async_nats::jetstream::new(operational.clone());
+    let mut jetstream = async_nats::jetstream::new(operational.clone());
+    jetstream.set_timeout(Duration::from_secs(15));
     let replicas = store.settings.jetstream_replicas;
     // Empty projections are valid only after inspecting the installed declaration set.
     let mut bindings = ServiceResourceBindings::default();

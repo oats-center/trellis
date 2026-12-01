@@ -994,6 +994,10 @@ export class TransportGenerationManager implements TrellisTransportProvider {
         new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
       ]);
     }
+    // Drain any forced retirements started while the adoption task unwound.
+    while (this.#retirements.size > 0) {
+      await Promise.allSettled([...this.#retirements]);
+    }
     this.#closeDeferred.resolve(
       result.kind === "failure" ? result.error : undefined,
     );
@@ -1514,6 +1518,10 @@ export class TransportGenerationManager implements TrellisTransportProvider {
     reason: TransportGenerationReason,
   ): Promise<void> {
     if (generation.state === "closed") return;
+    if (this.#closed) {
+      this.#closeGeneration(generation, "logical_close");
+      return;
+    }
     // Classify against the newest installed desired policy, re-reading it after
     // each await so a concurrent promotion or withdrawal is never acted on via
     // a stale verdict.
@@ -1534,6 +1542,10 @@ export class TransportGenerationManager implements TrellisTransportProvider {
       // reference did not change across the await.
       if (this.#options.desiredPolicy() === policy) break;
       newest = this.#options.desiredPolicy();
+    }
+    if (this.#closed) {
+      this.#closeGeneration(generation, "logical_close");
+      return;
     }
     // A policy that is absent after classification (or throughout) is UNKNOWN:
     // never force-close a healthy carrier merely because usable authority is

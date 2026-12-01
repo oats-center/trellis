@@ -77,7 +77,7 @@ impl Default for Retention {
 
 #[derive(Clone)]
 pub(crate) struct Records {
-    connection: Arc<Mutex<rusqlite::Connection>>,
+    connection: Arc<Mutex<crate::blocking::OffloadConnection>>,
 }
 
 type Result<T> = std::result::Result<T, rusqlite::Error>;
@@ -112,7 +112,9 @@ impl Records {
             .pragma_update(None, "synchronous", "normal")
             .map_err(|error| error.to_string())?;
         Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
+            connection: Arc::new(Mutex::new(crate::blocking::OffloadConnection::new(
+                connection,
+            ))),
         })
     }
 

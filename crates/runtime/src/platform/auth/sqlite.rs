@@ -175,10 +175,10 @@ impl AuthSettings {
 /// Auth's existing platform database owns all policy and effect transactions.
 pub(crate) struct SqliteAuthorizationStore {
     /// Reached only through `writer`, which enforces the blocking-pool rule.
-    connection: Mutex<rusqlite::Connection>,
+    connection: Mutex<crate::blocking::OffloadConnection>,
     /// A read-only connection to the same WAL database, so reads neither wait
     /// for nor delay the writer. Without WAL, reads share the writer.
-    reader: Option<Mutex<rusqlite::Connection>>,
+    reader: Option<Mutex<crate::blocking::OffloadConnection>>,
     pub(super) signer: SigningKey,
     pub(crate) custody_directory: PathBuf,
     current_key: Mutex<Option<(String, SigningKey)>>,
@@ -318,8 +318,25 @@ where
     })
 }
 
+/// A locked write connection.
+pub(crate) struct Writer<'a>(std::sync::MutexGuard<'a, crate::blocking::OffloadConnection>);
+
+impl std::ops::Deref for Writer<'_> {
+    type Target = rusqlite::Connection;
+
+    fn deref(&self) -> &rusqlite::Connection {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Writer<'_> {
+    fn deref_mut(&mut self) -> &mut rusqlite::Connection {
+        &mut self.0
+    }
+}
+
 /// A locked read connection.
-pub(crate) struct Reader<'a>(std::sync::MutexGuard<'a, rusqlite::Connection>);
+pub(crate) struct Reader<'a>(std::sync::MutexGuard<'a, crate::blocking::OffloadConnection>);
 
 impl std::ops::Deref for Reader<'_> {
     type Target = Connection;
@@ -646,9 +663,11 @@ impl SqliteAuthorizationStore {
             },
         ))?;
         let client_origins = client_origins_in(Connection::new(&connection))?;
-        let reader = open_reader(&connection)?.map(Mutex::new);
+        let reader = open_reader(&connection)?
+            .map(crate::blocking::OffloadConnection::new)
+            .map(Mutex::new);
         Ok(Self {
-            connection: Mutex::new(connection),
+            connection: Mutex::new(crate::blocking::OffloadConnection::new(connection)),
             reader,
             signer,
             custody_directory,
@@ -822,11 +841,12 @@ impl SqliteAuthorizationStore {
     }
 
     /// The writer connection. Every write and every transaction locks it here.
-    pub(super) fn writer(
-        &self,
-    ) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, AuthError> {
+    pub(super) fn writer(&self) -> Result<Writer<'_>, AuthError> {
         crate::blocking::assert_off_async_workers();
-        self.connection.lock().map_err(|_| AuthError::Unavailable)
+        self.connection
+            .lock()
+            .map(Writer)
+            .map_err(|_| AuthError::Unavailable)
     }
 
     /// The connection for a single read-only statement outside a transaction.

@@ -418,36 +418,41 @@ async fn run_owned_lease(
         let first_attempt = Instant::now();
         loop {
             let attempt = Instant::now();
-            let failure =
-                match tokio::time::timeout_at(give_up, manager.renew(&mut lease.guard)).await {
-                    Ok(Ok(renewal)) => {
-                        confirmed = match renewal {
-                            Renewal::Written => attempt,
-                            Renewal::Adopted => first_attempt,
-                        };
-                        if failure_log.recovered() {
-                            tracing::info!(
-                                subsystem = %lease.group.subsystem(),
-                                "runtime owner lease renewed again"
-                            );
-                        }
-                        break;
+            let renew = tokio::time::timeout_at(give_up, manager.renew(&mut lease.guard));
+            let outcome = tokio::select! {
+                biased;
+                () = stop.stopped() => break 'rounds Ok(()),
+                outcome = renew => outcome,
+            };
+            let failure = match outcome {
+                Ok(Ok(renewal)) => {
+                    confirmed = match renewal {
+                        Renewal::Written => attempt,
+                        Renewal::Adopted => first_attempt,
+                    };
+                    if failure_log.recovered() {
+                        tracing::info!(
+                            subsystem = %lease.group.subsystem(),
+                            "runtime owner lease renewed again"
+                        );
                     }
-                    Ok(Err(source @ LeaseError::Backend { .. })) => source,
-                    Ok(Err(source)) => {
-                        break 'rounds Err(map_renewal_error(
-                            lease.group,
-                            lease.guard.key().clone(),
-                            &owner_id,
-                            source,
-                        ));
-                    }
-                    Err(_) => {
-                        break 'rounds Err(RuntimeError::OwnerRenewalRoundTimeout {
-                            owner_id: owner_id.clone(),
-                        });
-                    }
-                };
+                    break;
+                }
+                Ok(Err(source @ LeaseError::Backend { .. })) => source,
+                Ok(Err(source)) => {
+                    break 'rounds Err(map_renewal_error(
+                        lease.group,
+                        lease.guard.key().clone(),
+                        &owner_id,
+                        source,
+                    ));
+                }
+                Err(_) => {
+                    break 'rounds Err(RuntimeError::OwnerRenewalRoundTimeout {
+                        owner_id: owner_id.clone(),
+                    });
+                }
+            };
             let retry = Instant::now() + RENEWAL_RETRY_DELAY;
             if retry >= give_up {
                 break 'rounds Err(map_renewal_error(
@@ -494,15 +499,18 @@ async fn release_one(
 ) -> Result<(), RuntimeError> {
     let group = lease.group;
     let key = lease.guard.key().clone();
-    let release = tokio::time::timeout(OWNERSHIP_SHUTDOWN_TIMEOUT, manager.release(lease.guard))
-        .await
-        .unwrap_or_else(|_| {
-            Err(LeaseError::Backend {
-                key: Some(key.clone()),
-                operation: "release",
-                message: crate::leases::LEASE_BUCKET_SILENT.to_owned(),
-            })
-        });
+    let release = tokio::time::timeout(
+        OWNERSHIP_SHUTDOWN_TIMEOUT.saturating_sub(Duration::from_millis(500)),
+        manager.release(lease.guard),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(LeaseError::Backend {
+            key: Some(key.clone()),
+            operation: "release",
+            message: crate::leases::LEASE_BUCKET_SILENT.to_owned(),
+        })
+    });
     record_runtime_lease_event(
         group,
         "release",

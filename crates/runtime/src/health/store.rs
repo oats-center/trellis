@@ -45,7 +45,7 @@ pub(crate) struct PendingTransition {
 
 #[derive(Clone, Debug)]
 pub(crate) struct HealthStore {
-    pub(super) connection: Arc<Mutex<Connection>>,
+    pub(super) connection: Arc<Mutex<crate::blocking::OffloadConnection>>,
 }
 
 #[derive(Debug, Error)]
@@ -117,7 +117,9 @@ struct TransitionRow<'a> {
 impl HealthStore {
     pub(crate) fn new(connection: Connection) -> Result<Self, HealthStoreError> {
         let store = Self {
-            connection: Arc::new(Mutex::new(connection)),
+            connection: Arc::new(Mutex::new(crate::blocking::OffloadConnection::new(
+                connection,
+            ))),
         };
         store.ensure_projection_meta()?;
         Ok(store)
@@ -127,7 +129,9 @@ impl HealthStore {
     /// from another subsystem; it neither initializes nor writes anything.
     pub(crate) fn reader(connection: Connection) -> Self {
         Self {
-            connection: Arc::new(Mutex::new(connection)),
+            connection: Arc::new(Mutex::new(crate::blocking::OffloadConnection::new(
+                connection,
+            ))),
         }
     }
 

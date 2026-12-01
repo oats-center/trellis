@@ -21,10 +21,48 @@ pub mod sqlite_migrations {
     embed_migrations!("src/storage/sqlite");
 }
 
+#[derive(Debug)]
+struct OffloadConnection(Option<Connection>);
+
+impl OffloadConnection {
+    fn new(connection: Connection) -> Self {
+        Self(Some(connection))
+    }
+}
+
+impl std::ops::Deref for OffloadConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.0.as_ref().expect("SQLite connection already dropped")
+    }
+}
+
+impl std::ops::DerefMut for OffloadConnection {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.0.as_mut().expect("SQLite connection already dropped")
+    }
+}
+
+impl Drop for OffloadConnection {
+    fn drop(&mut self) {
+        let Some(connection) = self.0.take() else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                drop(handle.spawn_blocking(move || drop(connection)));
+                return;
+            }
+        }
+        drop(connection);
+    }
+}
+
 /// SQLite-backed Jobs projection store.
 #[derive(Debug, Clone)]
 pub struct SqliteJobsStore {
-    connection: Arc<Mutex<Connection>>,
+    connection: Arc<Mutex<OffloadConnection>>,
 }
 
 /// Filter used when listing projected jobs.
@@ -425,7 +463,7 @@ impl SqliteJobsStore {
         }
         connection.pragma_update(None, "synchronous", "normal")?;
         let store = Self {
-            connection: Arc::new(Mutex::new(connection)),
+            connection: Arc::new(Mutex::new(OffloadConnection::new(connection))),
         };
         store.initialize_schema()?;
         Ok(store)
@@ -436,7 +474,7 @@ impl SqliteJobsStore {
         let connection = Connection::open_in_memory()?;
         connection.pragma_update(None, "foreign_keys", true)?;
         let store = Self {
-            connection: Arc::new(Mutex::new(connection)),
+            connection: Arc::new(Mutex::new(OffloadConnection::new(connection))),
         };
         store.initialize_schema()?;
         Ok(store)

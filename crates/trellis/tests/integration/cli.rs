@@ -406,6 +406,40 @@ async fn cli_server_managed_nats() {
         "the Trellis listener",
     )
     .await;
+    // Wait until every owned subsystem (Jobs, Health, Events included) has
+    // finished its lease-ordered migrations and reports ready.
+    let ready_client = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("build readiness HTTP client");
+    let ready_url = format!("http://127.0.0.1:{oauth_port}/readyz");
+    let ready_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Ok(response) = ready_client.get(&ready_url).send().await {
+            if response.status() == reqwest::StatusCode::OK {
+                break;
+            }
+        }
+        if child
+            .child_mut()
+            .try_wait()
+            .expect("poll child exit")
+            .is_some()
+        {
+            panic!(
+                "trellis-server exited before /readyz returned 200\nstderr tail:\n{}",
+                log_tail(&run_stderr)
+            );
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "timed out waiting for /readyz at {ready_url}\nstderr tail:\n{}",
+            log_tail(&run_stderr)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     child.signal_term();
     let exit = child.wait_for_exit(SHUTDOWN_TIMEOUT);
     assert!(

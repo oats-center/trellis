@@ -130,10 +130,13 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         .map_err(RuntimeError::Config)?;
     // Another process can hold the database's lock while the server starts,
     // such as a backup or an operator's query; startup waits for it.
-    let store = crate::supervisor::until_stored(context.stopping(), "Events startup", || {
-        std::future::ready(EventsStore::open(&storage.path, storage.busy_timeout()))
-    })
-    .await?;
+    let events_path = storage.path.clone();
+    let events_busy_timeout = storage.busy_timeout();
+    let store =
+        crate::supervisor::until_stored_blocking(context.stopping(), "Events startup", move || {
+            EventsStore::open(&events_path, events_busy_timeout)
+        })
+        .await?;
     let events_runtime =
         trellis_rs::service::EventsRuntime::from_nats(context.trellis_nats.clone());
     let evidence = crate::resource_evidence::ResourceEvidenceReader::new(

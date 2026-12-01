@@ -237,6 +237,28 @@ impl LeaseManager {
             .await
         {
             Ok(()) => Ok(()),
+            Err(error) if error.kind() == kv::UpdateErrorKind::WrongLastRevision => {
+                // An in-flight renewal cancelled at shutdown can still land on NATS;
+                // accept only a newer revision written by this owner.
+                if let Ok(Some(entry)) = store.entry(key.value.clone()).await {
+                    if entry.operation == kv::Operation::Put
+                        && entry.value.as_ref() == self.owner_id.as_bytes()
+                        && entry.revision > guard.current_revision
+                    {
+                        return match store
+                            .delete_expect_revision(key.value.clone(), Some(entry.revision))
+                            .await
+                        {
+                            Ok(()) => Ok(()),
+                            Err(retry_error) => {
+                                Err(classify_revision_error(store, key, "release", retry_error)
+                                    .await)
+                            }
+                        };
+                    }
+                }
+                Err(classify_revision_error(store, key, "release", error).await)
+            }
             Err(error) => Err(classify_revision_error(store, key, "release", error).await),
         }
     }

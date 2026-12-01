@@ -101,7 +101,8 @@ pub(super) async fn delete_operations(
     {
         return Err(AuthError::Unavailable);
     }
-    let jetstream = async_nats::jetstream::new(operational.clone());
+    let mut jetstream = async_nats::jetstream::new(operational.clone());
+    jetstream.set_timeout(std::time::Duration::from_secs(15));
     let buckets = OperationStorage::of(deployment);
     for (bucket, object_store) in [(&buckets.repository, false), (&buckets.staging, true)] {
         let stream_name = format!("{}_{bucket}", if object_store { "OBJ" } else { "KV" });
@@ -209,7 +210,8 @@ pub(super) async fn materialize_operations(
         return Ok(());
     };
     let bindings = OperationStorage::of(deployment);
-    let jetstream = async_nats::jetstream::new(operational.clone());
+    let mut jetstream = async_nats::jetstream::new(operational.clone());
+    jetstream.set_timeout(std::time::Duration::from_secs(15));
     let replicas = store.settings.jetstream_replicas;
     for (bucket, object_store) in [(&bindings.repository, false), (&bindings.staging, true)] {
         let marker = marker(deployment, object_store);
