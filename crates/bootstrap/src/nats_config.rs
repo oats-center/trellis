@@ -90,9 +90,9 @@ listen: {bind}:{nats_port}
 http: {bind}:{monitor_port}
 
 {native_tls}authorization {{
-  # Also bounds an auth callout. Must exceed SQLite's 10s busy_timeout so disk
-  # stalls resolve or yield a SQLite busy result instead of aborting NATS auth.
-  timeout: "15s"
+  # Also bounds an auth callout. Right after a restart, a client can reach the
+  # broker before the runtime answers callouts; it fails within this and retries.
+  timeout: "5s"
 }}
 
 websocket {{
@@ -491,9 +491,9 @@ listen: {native_bind}:{nats_port}
 http: 127.0.0.1:{monitor_port}
 
 {native_tls}authorization {{
-  # Also bounds an auth callout. Must exceed SQLite's 10s busy_timeout so disk
-  # stalls resolve or yield a SQLite busy result instead of aborting NATS auth.
-  timeout: "15s"
+  # Also bounds an auth callout. Right after a restart, a client can reach the
+  # broker before the runtime answers callouts; it fails within this and retries.
+  timeout: "5s"
 }}
 
 websocket {{

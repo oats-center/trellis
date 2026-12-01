@@ -146,16 +146,9 @@ if [[ $# -eq 0 ]]; then
   set -- ts/integration/*_test.ts ts/integration/*.test.ts ts/packages/trellis/native/*.live_test.ts
 fi
 
-# Each file mostly waits on its own server and broker, so limit CI disk
-# runners to avoid saturating JetStream/SQLite writes while keeping local fast.
-cores="$(nproc)"
-if [[ -n "${CI:-}" ]]; then
-  default_concurrency=4
-else
-  default_concurrency=$(( cores > 4 ? cores : 4 ))
-fi
-concurrency="${TRELLIS_INTEGRATION_CONCURRENCY:-${TRELLIS_TEST_CONCURRENCY:-$default_concurrency}}"
-echo "Running up to $concurrency test files at once on $cores cores"
+# Each file mostly waits on its own server and broker, so one file per core.
+concurrency="${TRELLIS_INTEGRATION_CONCURRENCY:-${TRELLIS_TEST_CONCURRENCY:-$(( $(nproc) > 4 ? $(nproc) : 4 ))}}"
+echo "Running up to $concurrency test files at once on $(nproc) cores"
 # A timed-out test keeps running, so without a forced exit its file never ends.
 exec node --test \
   --test-force-exit \
