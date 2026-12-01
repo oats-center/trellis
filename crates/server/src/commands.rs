@@ -354,12 +354,14 @@ fn nats_new(args: &NatsNewArgs) -> miette::Result<()> {
         })
         .collect::<Vec<_>>()
         .join(",");
+    let replicas: u16 = if args.servers >= 3 { 3 } else { 1 };
     if args.format == OutputFormat::Json {
         print_json(&json!({
             "configs": configs.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
             "systemCredentials": creds.display().to_string(),
             "operatorSigningKey": signing.display().to_string(),
             "servers": servers,
+            "replicas": replicas,
         }));
         return Ok(());
     }
@@ -373,6 +375,9 @@ fn nats_new(args: &NatsNewArgs) -> miette::Result<()> {
     println!();
     println!("[nats]");
     println!("servers = \"{servers}\"");
+    if replicas > 1 {
+        println!("replicas = {replicas}");
+    }
     println!("system_credentials = \"{}\"", creds.display());
     println!("operator_signing_key = \"{}\"", signing.display());
     Ok(())

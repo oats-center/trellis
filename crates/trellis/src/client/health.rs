@@ -100,7 +100,10 @@ pub struct ServiceHealth {
 
 impl std::fmt::Debug for ServiceHealth {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let state = self.state.lock().expect("health state");
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         formatter
             .debug_struct("ServiceHealth")
             .field("checks", &state.checks.keys().collect::<Vec<_>>())
@@ -120,7 +123,11 @@ pub struct HealthCheckRegistration {
 impl HealthCheckRegistration {
     /// Stop running this check. A later check added under the same name stays.
     pub fn remove(self) {
-        let mut state = self.health.state.lock().expect("health state");
+        let mut state = self
+            .health
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state
             .checks
             .get(&self.name)
@@ -143,7 +150,10 @@ impl ServiceHealth {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Option<ServiceHealthInfo>> + Send + 'static,
     {
-        self.state.lock().expect("health state").info = Some(Arc::new(move || info().boxed()));
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .info = Some(Arc::new(move || info().boxed()));
     }
 
     /// Run `check` with every heartbeat under `name`, replacing any check of
@@ -154,7 +164,10 @@ impl ServiceHealth {
         Fut: Future<Output = ServiceHealthCheck> + Send + 'static,
     {
         let name = name.into();
-        let mut state = self.state.lock().expect("health state");
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.next_registration += 1;
         let id = state.next_registration;
         state
@@ -169,7 +182,10 @@ impl ServiceHealth {
 
     /// Report `phase` from now on and publish a heartbeat at once.
     pub(crate) fn set_phase(&self, phase: crate::__types::trellis::HealthHeartbeatSamplePhase) {
-        self.state.lock().expect("health state").phase = Some(phase);
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .phase = Some(phase);
         self.publish_now.notify_one();
     }
 
@@ -185,7 +201,10 @@ impl ServiceHealth {
 
     pub(crate) async fn snapshot(&self) -> HealthSnapshot {
         let (info, checks, phase) = {
-            let state = self.state.lock().expect("health state");
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (
                 state.info.clone(),
                 state
@@ -225,4 +244,45 @@ pub(crate) struct HealthSnapshot {
     pub(crate) info: Option<ServiceHealthInfo>,
     /// Name, result and latency in milliseconds of each check.
     pub(crate) checks: Vec<(String, ServiceHealthCheck, f64)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn poisoned_health_state_mutex_recovers() {
+        let health = ServiceHealth::default();
+        let poisoned = health.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.state.lock().unwrap();
+            panic!("poison health state");
+        })
+        .join();
+
+        assert!(health.state.is_poisoned());
+        health.set_info(ServiceHealthInfo {
+            version: Some("1.0.0".into()),
+            info: None,
+        });
+        let registration = health.add("ready", || async { ServiceHealthCheck::ok() });
+        health.set_phase(crate::__types::trellis::HealthHeartbeatSamplePhase::Serving);
+        assert!(format!("{health:?}").contains("ready"));
+
+        let snapshot = health.snapshot().await;
+        assert_eq!(
+            snapshot
+                .info
+                .as_ref()
+                .and_then(|info| info.version.as_deref()),
+            Some("1.0.0")
+        );
+        assert_eq!(snapshot.checks.len(), 1);
+        assert_eq!(snapshot.checks[0].0, "ready");
+        assert_eq!(snapshot.checks[0].1.status, HealthCheckStatus::Ok);
+
+        registration.remove();
+        let after_remove = health.snapshot().await;
+        assert!(after_remove.checks.is_empty());
+    }
 }

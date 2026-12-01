@@ -1520,3 +1520,96 @@ async fn removal_acts_only_on_the_deployment_it_reports() {
     assert_eq!(kept["deployment"]["state"], serde_json::json!("enabled"));
     runtime.shutdown().await.unwrap();
 }
+
+/// An instance ID names only the active instance with that ID. An ID no
+/// active instance has is refused even when it is another instance's title, and
+/// matching titles require passing the instance ID when ambiguous.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_instance_id_names_only_the_instance_with_that_id() {
+    use runtime_trellis::participants::runtime_trellis_provider::Participant;
+
+    let mut runtime = TrellisTestRuntime::builder().start().await.unwrap();
+    let identity = runtime
+        .register_service::<Participant>("instance-config-target")
+        .await
+        .unwrap();
+    let cli = Cli::login(&mut runtime, None).await;
+    let deployment = identity.deployment_id();
+    let issued = cli
+        .json(&[
+            "svc",
+            deployment,
+            "enrollment",
+            "issue",
+            "--title",
+            "config-pods",
+        ])
+        .await;
+    let secret = issued["text"].as_str().unwrap().to_owned();
+
+    let missing_id = trellis_protocol::model::IdKind::ServiceInstance.generate();
+    let titles = [
+        missing_id.as_str(),
+        "unique-title",
+        "ambiguous-title",
+        "ambiguous-title",
+    ];
+    let mut services = Vec::new();
+    for (idx, title) in titles.iter().enumerate() {
+        let opts = identity
+            .enrolling_options(&secret)
+            .with_instance_title(*title)
+            .with_key_file(runtime.workdir().join(format!("instance-{idx}.seed")));
+        let service = Participant::connect(opts).await.unwrap();
+        let lifecycle = service.lifecycle();
+        let run = tokio::spawn(service.run());
+        assert!(lifecycle.ready().await);
+        services.push((lifecycle, run));
+    }
+
+    let config_view = cli.json(&["svc", deployment, "config"]).await;
+    let list = config_view["instances"].as_array().unwrap();
+    let ulid_titled = list
+        .iter()
+        .find(|entry| entry["title"] == missing_id.as_str())
+        .expect("enrolled instance with instance-ID title");
+    let real_instance_id = ulid_titled["instanceId"].as_str().unwrap().to_owned();
+
+    // Missing instance ID must not fall back to the instance whose title equals missing_id.
+    let refused = cli
+        .script(&["svc", deployment, "config", "--instance", &missing_id])
+        .await;
+    assert!(
+        refused_with(&refused, &format!("has no active instance {missing_id}")),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
+    // Exact canonical instance ID resolves definitively to that instance.
+    let by_id = cli
+        .json(&["svc", deployment, "config", "--instance", &real_instance_id])
+        .await;
+    assert_eq!(by_id["target"]["instanceId"], real_instance_id);
+
+    // Unique non-ULID title resolves to its instance.
+    let by_title = cli
+        .json(&["svc", deployment, "config", "--instance", "unique-title"])
+        .await;
+    assert!(by_title["target"]["instanceId"].is_string());
+
+    // Ambiguous non-ULID title is refused cleanly rather than picking arbitrarily.
+    let ambiguous = cli
+        .script(&["svc", deployment, "config", "--instance", "ambiguous-title"])
+        .await;
+    assert!(
+        refused_with(&ambiguous, "active instances named ambiguous-title"),
+        "{}",
+        String::from_utf8_lossy(&ambiguous.stderr)
+    );
+
+    for (lifecycle, run) in services {
+        lifecycle.stop();
+        run.await.unwrap().unwrap();
+    }
+    runtime.shutdown().await.unwrap();
+}

@@ -362,9 +362,9 @@ services run in, with its streams and buckets. The credentials exist on disk
 only while `nats` runs. `--print` writes them to standard output instead, for
 a saved `nats context`.
 
-Trellis creates its streams with one copy each, NATS's default, so on a
-cluster each stream lives on one server. `[leases] replicas` sets the copies of
-the lease bucket.
+`[nats] replicas` sets how many copies JetStream keeps of every Trellis stream, KV
+bucket, and object store (`1` by default; `3` for a three-node NATS cluster).
+`[leases] replicas` overrides the replica count of the lease bucket alone.
 
 The parts of Trellis that must run once (Auth, jobs, health and events) each
 hold a lease in that bucket while they run. A server that loses a lease, for

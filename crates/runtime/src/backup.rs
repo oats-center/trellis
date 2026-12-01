@@ -1267,7 +1267,7 @@ pub async fn apply_staged_restore(
     for entry in &manifest.entries {
         let EntryKind::Stream {
             name,
-            config,
+            config: stream_config,
             state,
         } = &entry.kind
         else {
@@ -1308,7 +1308,14 @@ pub async fn apply_staged_restore(
                 "the staged snapshot of stream {name} does not match its checksum"
             )));
         }
-        restore_stream(&client, name, config, state, &file).await?;
+        let mut restore_config = stream_config.clone();
+        if let Some(object) = restore_config.as_object_mut() {
+            object.insert(
+                "num_replicas".to_owned(),
+                serde_json::json!(config.jetstream_replicas()),
+            );
+        }
+        restore_stream(&client, name, &restore_config, state, &file).await?;
         fs::remove_file(&file).map_err(file_error("remove", &file))?;
         tracing::info!(stream = %name, "restored stream");
     }

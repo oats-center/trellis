@@ -281,7 +281,9 @@ with the key, and sends them to the servers on every start, so the servers
 need a `full` resolver. `trellis-server nats new [--servers 3] [--hosts
 a,b,c] [--listen <ip>] --out <dir>` makes an operator and every server's config
 for a new cluster (a cluster needs three or more servers; `--servers 1` makes
-a single server) and prints the `[nats]` section. With `nsc`, `nsc edit
+a single server) and prints the `[nats]` section (setting `replicas = 3` when
+`--servers` is 3 or more so JetStream replicates streams, KV buckets, and
+object stores across nodes). With `nsc`, `nsc edit
 operator --sk generate` makes the signing key and `nsc generate creds
 --account SYS` the system user. `[nats] servers` must be `tls://` unless it is
 loopback or `private_network = true` (a container network only the

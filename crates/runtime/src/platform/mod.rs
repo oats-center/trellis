@@ -109,33 +109,48 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         native.into_iter().chain(websocket).collect(),
     );
     let jetstream = async_nats::jetstream::new(context.trellis_nats.clone());
+    let replicas = context.config.jetstream_replicas();
     let mut buckets = Vec::new();
     for name in [auth::MATERIAL_BUCKET, auth::REVOCATION_BUCKET] {
-        let bucket = match Box::pin(
-            jetstream.create_key_value(async_nats::jetstream::kv::Config {
-                bucket: name.into(),
-                storage: async_nats::jetstream::stream::StorageType::File,
-                history: 1,
-                ..Default::default()
-            }),
-        )
-        .await
-        {
+        let bucket = match jetstream.get_key_value(name).await {
             Ok(bucket) => bucket,
-            Err(_) => jetstream.get_key_value(name).await.map_err(|error| {
-                RuntimeError::Platform(format!("open Auth registry {name}: {error}"))
-            })?,
+            Err(_) => {
+                match Box::pin(
+                    jetstream.create_key_value(async_nats::jetstream::kv::Config {
+                        bucket: name.into(),
+                        storage: async_nats::jetstream::stream::StorageType::File,
+                        history: 1,
+                        num_replicas: replicas,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                {
+                    Ok(bucket) => bucket,
+                    Err(create_error) => jetstream.get_key_value(name).await.map_err(|_| {
+                        RuntimeError::Platform(format!("open Auth registry {name}: {create_error}"))
+                    })?,
+                }
+            }
         };
         let status = bucket
             .status()
             .await
             .map_err(|error| RuntimeError::Platform(error.to_string()))?;
         // Cutoffs must publish before kicks and remain until the last issued
-        // authority expires. Enable their per-entry TTL without replacing any
-        // retained stream or evidence, including on existing installations.
-        if name == auth::REVOCATION_BUCKET && !status.info.config.allow_message_ttl {
+        // authority expires. Enable their per-entry TTL and configured cluster
+        // replication without replacing any retained stream or evidence.
+        let need_message_ttl =
+            name == auth::REVOCATION_BUCKET && !status.info.config.allow_message_ttl;
+        let need_replicas = status.info.config.num_replicas != replicas;
+        if need_message_ttl || need_replicas {
             let mut config = status.info.config.clone();
-            config.allow_message_ttl = true;
+            if need_message_ttl {
+                config.allow_message_ttl = true;
+            }
+            if need_replicas {
+                config.num_replicas = replicas;
+            }
             jetstream
                 .update_stream(config)
                 .await
@@ -1327,6 +1342,18 @@ pub(crate) async fn bind_broker(
         }
         _ => {}
     }
+    let replicas = config.jetstream_replicas();
+    if let Some(existing) = &marker {
+        let status = existing.status().await.map_err(|error| failed(&error))?;
+        if status.info.config.num_replicas != replicas {
+            let mut stream_config = status.info.config.clone();
+            stream_config.num_replicas = replicas;
+            jetstream
+                .update_stream(stream_config)
+                .await
+                .map_err(|error| failed(&error))?;
+        }
+    }
     if bound && bound_installation.is_some() && store.is_some() {
         return Ok(());
     }
@@ -1336,6 +1363,7 @@ pub(crate) async fn bind_broker(
             .create_key_value(kv::Config {
                 bucket: IDENTITY_BUCKET.into(),
                 storage: async_nats::jetstream::stream::StorageType::File,
+                num_replicas: replicas,
                 ..Default::default()
             })
             .await

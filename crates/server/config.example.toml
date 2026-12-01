@@ -46,6 +46,8 @@ private_key = "tls/trellis.key"
 # Where Trellis connects to NATS. tls:// for a server elsewhere; nats:// is
 # allowed only on this machine's loopback.
 servers = "tls://nats.example.com:4222"
+# JetStream copies kept across a NATS cluster. Set 3 for a three-node cluster.
+# replicas = 3
 # The CA that issued the NATS servers' certificate, when it's private.
 # ca_certificate = "nats/ca.crt"
 # From your NATS operator: the system account user's credentials, and an

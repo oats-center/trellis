@@ -822,35 +822,33 @@ fn apply_sqlite_pragmas(
     connection: &Connection,
     config: &SqliteStorageConfig,
 ) -> Result<(), StoreError> {
+    let configure_error = |source| StoreError::ConfigureSqlite {
+        path: config.path.clone(),
+        source,
+    };
     connection
         .pragma_update(None, "foreign_keys", true)
-        .map_err(|source| StoreError::ConfigureSqlite {
-            path: config.path.clone(),
-            source,
-        })?;
+        .map_err(configure_error)?;
     connection
         .busy_timeout(config.busy_timeout())
-        .map_err(|source| StoreError::ConfigureSqlite {
-            path: config.path.clone(),
-            source,
-        })?;
-    if let Some(journal_mode) = &config.journal_mode {
-        connection
-            .pragma_update(None, "journal_mode", journal_mode)
-            .map_err(|source| StoreError::ConfigureSqlite {
-                path: config.path.clone(),
-                source,
-            })?;
-        // WAL + synchronous=NORMAL stays durable across process crashes and drops
-        // the per-commit fsync, which is a multi-second stall on the CI HDD.
-        if journal_mode.eq_ignore_ascii_case("wal") {
+        .map_err(configure_error)?;
+    let effective_journal_mode = match &config.journal_mode {
+        Some(journal_mode) => {
             connection
-                .pragma_update(None, "synchronous", "normal")
-                .map_err(|source| StoreError::ConfigureSqlite {
-                    path: config.path.clone(),
-                    source,
-                })?;
+                .pragma_update(None, "journal_mode", journal_mode)
+                .map_err(configure_error)?;
+            journal_mode.clone()
         }
+        None => connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+            .map_err(configure_error)?,
+    };
+    // WAL + synchronous=NORMAL stays durable across process crashes and drops
+    // the per-commit fsync, which is a multi-second stall on the CI HDD.
+    if effective_journal_mode.eq_ignore_ascii_case("wal") {
+        connection
+            .pragma_update(None, "synchronous", "normal")
+            .map_err(configure_error)?;
     }
     Ok(())
 }

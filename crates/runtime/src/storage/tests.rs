@@ -61,6 +61,7 @@ fn runtime_config() -> RuntimeConfig {
             ca_certificate: None,
             system_credentials: None,
             operator_signing_key: None,
+            replicas: None,
         }),
         client: None,
         leases: Some(crate::LeasesConfig {
@@ -735,6 +736,54 @@ fn downgrade_refusal_on_newer_migration_leaves_all_databases_untouched(
         assert!(
             !path(unmigrated).exists(),
             "refused downgrade touched {unmigrated}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sqlite_connections_enforce_wal_normal_sync_and_foreign_keys(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("platform.sqlite");
+    let store = SqliteStore::new(SubsystemName::Platform, sqlite_config(path.clone()));
+    store.migrate()?;
+
+    // Opening with explicit WAL and reopening with journal_mode: None must both establish
+    // WAL, synchronous = NORMAL (1), and foreign_keys = 1 on every opened connection.
+    let reopened = SqliteStore::new(
+        SubsystemName::Platform,
+        SqliteStorageConfig {
+            path,
+            journal_mode: None,
+            busy_timeout_ms: None,
+            single_writer: None,
+        },
+    );
+    for connection in [store.open()?, reopened.open()?] {
+        let journal_mode: String =
+            connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        let synchronous: i64 = connection.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+        let foreign_keys: i64 =
+            connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        assert!(journal_mode.eq_ignore_ascii_case("wal"), "{journal_mode}");
+        assert_eq!(synchronous, 1, "expected PRAGMA synchronous = NORMAL (1)");
+        assert_eq!(foreign_keys, 1, "expected PRAGMA foreign_keys = ON (1)");
+
+        let fk_err = connection
+            .execute(
+                "INSERT INTO auth_enrollment_secrets \
+                 (secret_id, deployment_id, title, secret_hash, expires_at, max_instances, \
+                  enrollments_per_hour, current_build_only, created_at, created_by, updated_at, revision) \
+                 VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV', '01ARZ3NDEKTSV4RRFFQ69G5FAX', 't', \
+                         'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', NULL, 1, 1, 0, 1, 'admin', 1, 1)",
+                [],
+            )
+            .unwrap_err();
+        assert_eq!(
+            fk_err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation),
+            "expected foreign_keys constraint violation, got {fk_err}"
         );
     }
     Ok(())

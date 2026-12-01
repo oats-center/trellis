@@ -319,6 +319,14 @@ pub(super) fn package_evidence(name: &str, source: &str) -> PackageEvidence {
 }
 
 pub(super) fn open(directory: &tempfile::TempDir, key: SigningKey) -> SqliteAuthorizationStore {
+    open_with_replicas(directory, key, 1)
+}
+
+pub(super) fn open_with_replicas(
+    directory: &tempfile::TempDir,
+    key: SigningKey,
+    jetstream_replicas: usize,
+) -> SqliteAuthorizationStore {
     let mut connection = rusqlite::Connection::open(directory.path().join("platform.db")).unwrap();
     // Production runs the platform database in WAL mode, with a separate reader.
     connection
@@ -350,6 +358,7 @@ pub(super) fn open(directory: &tempfile::TempDir, key: SigningKey) -> SqliteAuth
             issuer_activation_delay_seconds: 0,
             login_lifetime_seconds: 86400,
             enforcement_page_size: 2,
+            jetstream_replicas,
         },
         directory.path().join("issuer.keys"),
     )

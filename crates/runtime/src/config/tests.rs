@@ -206,36 +206,36 @@ kind = "sqlite"
         config.platform_storage_backend().expect("platform"),
         StorageBackend::Sqlite(SqliteStorageConfig {
             path: paths.data.join("platform.sqlite"),
-            journal_mode: None,
-            busy_timeout_ms: None,
-            single_writer: None,
+            journal_mode: Some("wal".to_owned()),
+            busy_timeout_ms: Some(5_000),
+            single_writer: Some(true),
         })
     );
     assert_eq!(
         config.jobs_storage_backend().expect("jobs"),
         StorageBackend::Sqlite(SqliteStorageConfig {
             path: absolute_jobs,
-            journal_mode: None,
-            busy_timeout_ms: None,
-            single_writer: None,
+            journal_mode: Some("wal".to_owned()),
+            busy_timeout_ms: Some(5_000),
+            single_writer: Some(true),
         })
     );
     assert_eq!(
         config.health_storage_backend().expect("health"),
         StorageBackend::Sqlite(SqliteStorageConfig {
             path: directory.path().join("individual-health.sqlite"),
-            journal_mode: None,
-            busy_timeout_ms: None,
-            single_writer: None,
+            journal_mode: Some("wal".to_owned()),
+            busy_timeout_ms: Some(5_000),
+            single_writer: Some(true),
         })
     );
     assert_eq!(
         config.events_storage_backend().expect("events"),
         StorageBackend::Sqlite(SqliteStorageConfig {
             path: paths.data.join("events.sqlite"),
-            journal_mode: None,
-            busy_timeout_ms: None,
-            single_writer: None,
+            journal_mode: Some("wal".to_owned()),
+            busy_timeout_ms: Some(5_000),
+            single_writer: Some(true),
         })
     );
 }
@@ -475,9 +475,9 @@ kind = "sqlite"
         config.platform_storage_backend().expect("storage"),
         StorageBackend::Sqlite(SqliteStorageConfig {
             path: directory.join("data/platform.sqlite"),
-            journal_mode: None,
-            busy_timeout_ms: None,
-            single_writer: None,
+            journal_mode: Some("wal".to_owned()),
+            busy_timeout_ms: Some(5_000),
+            single_writer: Some(true),
         })
     );
     assert_eq!(
@@ -924,4 +924,128 @@ fn config_rejects_unknown_fields_and_preserves_removed_local_identity_guidance()
         removed.contains("[auth.local_identity] is no longer read"),
         "unexpected removed section error: {removed}"
     );
+}
+
+#[test]
+fn nats_replicas_propagates_to_jetstream_and_leases_and_rejects_invalid_values() {
+    let directory = tempdir().expect("create temp directory");
+    let config_path = directory.path().join("config.toml");
+    fs::write(
+        &config_path,
+        r#"
+[nats]
+servers = "nats://127.0.0.1:4222,nats://127.0.0.1:4223,nats://127.0.0.1:4224"
+replicas = 3
+"#,
+    )
+    .expect("write config");
+
+    let (config, _) =
+        RuntimeConfig::load_from_path_with_defaults(&config_path, path_defaults(directory.path()))
+            .expect("load config");
+    assert_eq!(config.jetstream_replicas(), 3);
+    assert_eq!(
+        config.resolve_leases().expect("leases").replicas,
+        3,
+        "[leases] replicas should default from [nats] replicas when omitted"
+    );
+
+    let fallback = from_toml(
+        r#"
+[nats]
+servers = "nats://127.0.0.1:4222"
+
+[leases]
+replicas = 2
+"#,
+    )
+    .expect("parse fallback config");
+    assert_eq!(fallback.jetstream_replicas(), 2);
+
+    for (source, expected_reason) in [
+        (
+            "[nats]\nservers = \"nats://127.0.0.1:4222\"\nreplicas = 0\n",
+            "must be between 1 and 5",
+        ),
+        (
+            "[nats]\nservers = \"nats://127.0.0.1:4222\"\nreplicas = 6\n",
+            "must be between 1 and 5",
+        ),
+        (
+            "[nats]\nmanaged = true\nservers = \"nats://127.0.0.1:4222\"\nreplicas = 3\n",
+            "managed NATS runs a single server and supports only replicas = 1",
+        ),
+    ] {
+        let config = from_toml(source).expect("parse config");
+        let error = config
+            .resolve_nats_runtime()
+            .expect_err("invalid replicas must fail resolution");
+        assert!(
+            matches!(
+                error,
+                ConfigError::InvalidNatsConfig {
+                    section: "nats",
+                    field: "replicas",
+                    reason,
+                } if reason == expected_reason
+            ),
+            "unexpected error for:\n{source}\ngot: {error}"
+        );
+    }
+}
+
+#[test]
+fn partial_sqlite_storage_defaults_to_wal_while_explicit_journal_mode_is_preserved() {
+    let directory = tempdir().expect("create temp directory");
+    let config_path = directory.path().join("config.toml");
+    fs::write(
+        &config_path,
+        r#"
+[platform.storage]
+kind = "sqlite"
+path = "./custom-platform.sqlite"
+
+[jobs.storage]
+kind = "sqlite"
+journal_mode = "delete"
+busy_timeout_ms = 2000
+single_writer = false
+
+[health.storage]
+kind = "sqlite"
+
+[events.storage]
+kind = "sqlite"
+"#,
+    )
+    .expect("write config");
+
+    let (loaded, _) =
+        RuntimeConfig::load_from_path_with_defaults(&config_path, path_defaults(directory.path()))
+            .expect("load config");
+    for backend in [
+        loaded.platform_storage_backend().expect("platform"),
+        loaded.health_storage_backend().expect("health"),
+        loaded.events_storage_backend().expect("events"),
+    ] {
+        let StorageBackend::Sqlite(sqlite) = backend;
+        assert_eq!(sqlite.journal_mode.as_deref(), Some("wal"));
+        assert_eq!(sqlite.busy_timeout_ms, Some(5_000));
+        assert_eq!(sqlite.single_writer, Some(true));
+    }
+    let StorageBackend::Sqlite(jobs) = loaded.jobs_storage_backend().expect("jobs");
+    assert_eq!(jobs.journal_mode.as_deref(), Some("delete"));
+    assert_eq!(jobs.busy_timeout_ms, Some(2_000));
+    assert_eq!(jobs.single_writer, Some(false));
+
+    let raw = from_toml(
+        r#"
+[platform.storage]
+kind = "sqlite"
+path = "./platform.sqlite"
+"#,
+    )
+    .expect("parse raw config");
+    let StorageBackend::Sqlite(raw_platform) = raw.platform_storage_backend().expect("platform");
+    assert_eq!(raw_platform.journal_mode.as_deref(), Some("wal"));
 }

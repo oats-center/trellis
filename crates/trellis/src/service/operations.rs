@@ -263,9 +263,17 @@ pub(crate) trait ServiceOperationProvider<D>: Send + Sync + 'static
 where
     D: OperationDescriptor,
 {
-    /// Reclaim and resume expired non-terminal invocations during service startup.
-    fn recover(&self) -> BoxFuture<'static, Result<(), ServerError>> {
-        Box::pin(async { Ok(()) })
+    /// Validate compiled schemas before the runtime reports serving.
+    fn validate_schemas(&self) -> Result<(), ServerError> {
+        Ok(())
+    }
+
+    /// Dispatch one recovery sweep over persisted non-terminal invocations.
+    fn recover_records(
+        &self,
+        _support: SupportTransport,
+        _records: Arc<[RevisionedOperationRecord]>,
+    ) {
     }
     /// Start a new operation instance from the decoded input.
     fn start(&self, context: RequestContext, input: D::Input) -> AcceptedOperationFuture<D>;
@@ -364,7 +372,7 @@ impl OperationTransport {
     }
 
     /// A current-generation support connection for framework recovery.
-    async fn current(&self) -> Result<SupportTransport, ServerError> {
+    pub(crate) async fn current(&self) -> Result<SupportTransport, ServerError> {
         let lease = self
             .manager
             .acquire_for(
@@ -383,7 +391,7 @@ impl OperationTransport {
 
 /// One resolved support connection and the lease that pins it, when managed.
 #[derive(Clone)]
-struct SupportTransport {
+pub(crate) struct SupportTransport {
     nats: async_nats::Client,
     lease: Option<crate::client::TransportLease>,
 }
@@ -403,6 +411,120 @@ impl SupportTransport {
             None => Err(ServerError::Internal(
                 "operation request is missing its accepting transport generation".to_owned(),
             )),
+        }
+    }
+}
+
+/// One registered operation handler's slice of a deployment recovery sweep.
+pub(crate) type OperationRecoveryCallback =
+    Arc<dyn Fn(SupportTransport, Arc<[RevisionedOperationRecord]>) + Send + Sync>;
+
+/// Poll non-terminal operations once per interval across all registered
+/// operation handlers until the runtime stops or its logical transport closes.
+pub(crate) async fn run_operation_recovery(
+    repository: KvOperationRepository,
+    transport: OperationTransport,
+    manager: crate::client::TransportGenerationManager,
+    handlers: Vec<OperationRecoveryCallback>,
+    initial_records: Vec<RevisionedOperationRecord>,
+    mut stop: watch::Receiver<bool>,
+) {
+    const RECOVERY_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+    let mut records = Some(initial_records);
+    let mut backoff = crate::retry::Backoff::default();
+    let mut log_limit = crate::retry::LogLimit::default();
+
+    loop {
+        if *stop.borrow() || manager.terminal().is_some() {
+            return;
+        }
+        let support = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => return,
+            _ = manager.wait_terminal() => return,
+            result = transport.current() => result,
+        };
+        let support = match support {
+            Ok(support) => support,
+            Err(error) => {
+                let delay = backoff.failed();
+                if let Some(suppressed) = log_limit.admit() {
+                    tracing::warn!(
+                        %error,
+                        suppressed,
+                        retry_ms = delay.as_millis() as u64,
+                        "operation recovery transport unavailable",
+                    );
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|stopped| *stopped) => return,
+                    cause = manager.pace_or_terminal(delay) => {
+                        if cause.is_some() {
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+
+        let batch = if let Some(initial) = records.take() {
+            initial
+        } else {
+            let listed = tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopped| *stopped) => return,
+                _ = manager.wait_terminal() => return,
+                result = repository.list_nonterminal() => result,
+            };
+            match listed {
+                Ok(batch) => batch,
+                Err(error) => {
+                    drop(support);
+                    let delay = backoff.failed();
+                    if let Some(suppressed) = log_limit.admit() {
+                        tracing::warn!(
+                            %error,
+                            suppressed,
+                            retry_ms = delay.as_millis() as u64,
+                            "operation survivor discovery failed",
+                        );
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = stop.wait_for(|stopped| *stopped) => return,
+                        cause = manager.pace_or_terminal(delay) => {
+                            if cause.is_some() {
+                                return;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        };
+
+        backoff.succeeded();
+        if log_limit.recovered() {
+            tracing::info!("operation recovery resumed");
+        }
+        if !batch.is_empty() {
+            let shared: Arc<[RevisionedOperationRecord]> = batch.into();
+            for recover in &handlers {
+                recover(support.clone(), Arc::clone(&shared));
+            }
+        }
+        drop(support);
+
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => return,
+            cause = manager.pace_or_terminal(RECOVERY_SCAN_INTERVAL) => {
+                if cause.is_some() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -1022,201 +1144,173 @@ where
     Fut: Future<Output = Result<(), ServerError>> + Send + 'static,
     V: RequestValidator + Clone + 'static,
 {
-    fn recover(&self) -> BoxFuture<'static, Result<(), ServerError>> {
-        let service = self.service.clone();
-        let deployment_id = self.deployment_id.clone();
-        let executor_id = self.executor_id.clone();
-        let connection_id = self.connection_id.clone();
-        let repository = self.repository.clone();
-        let transport = self.transport.clone();
-        let mutation_gate = Arc::clone(&self.mutation_gate);
-        let active = Arc::clone(&self.active);
-        let handler = Arc::clone(&self.handler);
-        let staging = self.staging.clone();
-        let publisher = self.publisher.clone();
-        let next_update_sequence = Arc::clone(&self.next_update_sequence);
-        let schemas = Arc::clone(&self.schemas);
-        Box::pin(async move {
-            schemas.get()?;
-            let mut records = repository.list_nonterminal().await?;
+    fn validate_schemas(&self) -> Result<(), ServerError> {
+        self.schemas.get().map(|_| ())
+    }
+
+    fn recover_records(
+        &self,
+        support: SupportTransport,
+        records: Arc<[RevisionedOperationRecord]>,
+    ) {
+        for record in records.iter() {
+            if record.record.deployment_id != self.deployment_id
+                || record.record.api_id != D::API_ID
+                || record.record.operation != D::KEY
+                || record.record.creator_principal_id.is_empty()
+                || record.record.caller.as_ref().is_none_or(|caller| {
+                    caller.principal_id != record.record.creator_principal_id
+                        || caller.binding != record.record.creator_binding
+                })
+                || record
+                    .record
+                    .lease_expires_at_ms
+                    .is_some_and(|expiry| expiry > now_ms())
+            {
+                continue;
+            }
+            if D::UPLOAD && !record.record.cancellation_requested {
+                let Some(upload) = record.record.transfer.as_ref().and_then(|value| {
+                    serde_json::from_value::<DurableOperationUpload>(value.clone()).ok()
+                }) else {
+                    continue;
+                };
+                if upload.state == "invalid" {
+                    continue;
+                }
+            }
+            let operation_id = record.record.invocation_id.clone();
+            let repository = self.repository.clone();
+            let deployment_id_for_resume = self.deployment_id.clone();
+            let executor_id = self.executor_id.clone();
+            let connection_id = self.connection_id.clone();
+            let service = self.service.clone();
+            let mutation_gate = Arc::clone(&self.mutation_gate);
+            let active = Arc::clone(&self.active);
+            let handler = Arc::clone(&self.handler);
+            let support = support.clone();
+            let publisher = self.publisher.clone();
+            let update_subject = operation_update_subject::<D>(&self.deployment_id, &operation_id);
+            let next_update_sequence = Arc::clone(&self.next_update_sequence);
+            let schemas = Arc::clone(&self.schemas);
+            let staging = self.staging.clone();
             tokio::spawn(async move {
-                loop {
-                    // Recovery follows the current generation; the reclaimed
-                    // execution then pins the generation it resumes on.
-                    let support = match transport.current().await {
-                        Ok(support) => support,
-                        Err(error) => {
-                            tracing::warn!(%error, "operation recovery transport unavailable");
-                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                            continue;
-                        }
-                    };
-                    for record in records {
-                        if record.record.deployment_id != deployment_id
-                            || record.record.api_id != D::API_ID
-                            || record.record.operation != D::KEY
-                            || record.record.creator_principal_id.is_empty()
-                            || record.record.caller.as_ref().is_none_or(|caller| {
-                                caller.principal_id != record.record.creator_principal_id
-                                    || caller.binding != record.record.creator_binding
-                            })
-                            || record
-                                .record
-                                .lease_expires_at_ms
-                                .is_some_and(|expiry| expiry > now_ms())
-                        {
-                            continue;
-                        }
-                        if D::UPLOAD && !record.record.cancellation_requested {
-                            let Some(upload) = record.record.transfer.as_ref().and_then(|value| {
-                                serde_json::from_value::<DurableOperationUpload>(value.clone()).ok()
-                            }) else {
-                                continue;
-                            };
-                            if upload.state == "invalid" {
-                                continue;
-                            }
-                        }
-                        let operation_id = record.record.invocation_id;
-                        let repository = repository.clone();
-                        let deployment_id_for_resume = deployment_id.clone();
-                        let executor_id = executor_id.clone();
-                        let connection_id = connection_id.clone();
-                        let service = service.clone();
-                        let mutation_gate = Arc::clone(&mutation_gate);
-                        let active = Arc::clone(&active);
-                        let handler = Arc::clone(&handler);
-                        let support = support.clone();
-                        let publisher = publisher.clone();
-                        let update_subject =
-                            operation_update_subject::<D>(&deployment_id, &operation_id);
-                        let next_update_sequence = Arc::clone(&next_update_sequence);
-                        let schemas = Arc::clone(&schemas);
-                        let staging = staging.clone();
-                        tokio::spawn(async move {
-                            let repository = match repository.pinned(support.lease.as_ref()).await {
-                                Ok(repository) => repository,
-                                Err(error) => {
-                                    tracing::warn!(%error, %operation_id, "operation recovery repository unavailable");
-                                    return;
-                                }
-                            };
-                            let now = now_ms();
-                            let claim = repository
-                                .claim_for_connection(
-                                    &operation_id,
-                                    &executor_id,
-                                    &connection_id,
-                                    now,
-                                    now + 30_000,
-                                )
-                                .await;
-                            record_ownership_event("claim", claim.is_ok());
-                            if let Ok(claimed) = claim {
-                                let reconciled = async {
-                                    if D::STREAM && !claimed.record.cancellation_requested {
-                                        // Its bytes went to the lost execution.
-                                        let fence = OwnerFence::from(&claimed.record)?;
-                                        fail_interrupted_stream::<D>(
-                                            &repository, &fence, &mutation_gate, &operation_id,
-                                        )
-                                        .await?;
-                                        return Ok(None);
-                                    }
-                                    if !D::UPLOAD || claimed.record.transfer.is_none() {
-                                        return Ok(Some(claimed));
-                                    }
-                                    let upload: DurableOperationUpload =
-                                        serde_json::from_value(
-                                            claimed.record.transfer.clone().ok_or_else(|| {
-                                                ServerError::Internal(
-                                                    "operation upload staging state is missing"
-                                                        .to_owned(),
-                                                )
-                                            })?,
-                                        )?;
-                                    if upload.state == "committed" {
-                                        let objects = staging.list_objects().await?;
-                                        let committed = objects.into_iter().any(|object| {
-                                            object.key == upload.staging_key
-                                                && Some(object.size) == upload.size
-                                                && object
-                                                    .digest
-                                                    .as_deref()
-                                                    .zip(upload.digest.as_deref())
-                                                    .is_some_and(|(digest, expected)| {
-                                                        super::transfer::transfer_digests_match(
-                                                            digest, expected,
-                                                        )
-                                                    })
-                                        });
-                                        if committed {
-                                            return Ok(Some(claimed));
-                                        }
-                                        return Err(ServerError::Internal(
-                                            "committed operation upload metadata does not match staging"
-                                                .to_owned(),
-                                        ));
-                                    }
-                                    let fence = OwnerFence::from(&claimed.record)?;
-                                    settle_operation_upload(
-                                        &repository, &fence, &mutation_gate, &operation_id,
-                                        &staging, &upload.staging_key,
-                                    ).await
-                                }
-                                .await;
-                                let claimed = match reconciled {
-                                    Ok(Some(claimed)) => claimed,
-                                    Ok(None) => return,
-                                    Err(error) => {
-                                        tracing::error!(%error, %operation_id, "operation upload recovery failed");
-                                        return;
-                                    }
-                                };
-                                let fence = match OwnerFence::from(&claimed.record) {
-                                    Ok(fence) => fence,
-                                    Err(error) => {
-                                        tracing::error!(%error, %operation_id, "operation upload recovery fence is invalid");
-                                        return;
-                                    }
-                                };
-                                if let Err(error) = Self::resume(
-                                    service,
-                                    deployment_id_for_resume,
-                                    fence,
-                                    repository,
-                                    mutation_gate,
-                                    Arc::clone(&active),
-                                    handler,
-                                    support,
-                                    staging,
-                                    publisher,
-                                    update_subject,
-                                    next_update_sequence,
-                                    schemas,
-                                    claimed,
-                                    None,
-                                )
-                                .await
-                                {
-                                    tracing::error!(%error, %operation_id, "operation recovery failed");
-                                }
-                            }
-                        });
+                let repository = match repository.pinned(support.lease.as_ref()).await {
+                    Ok(repository) => repository,
+                    Err(error) => {
+                        tracing::warn!(%error, %operation_id, "operation recovery repository unavailable");
+                        return;
                     }
-                    drop(support);
-                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                    records = match repository.list_nonterminal().await {
-                        Ok(records) => records,
+                };
+                let now = now_ms();
+                let claim = repository
+                    .claim_for_connection(
+                        &operation_id,
+                        &executor_id,
+                        &connection_id,
+                        now,
+                        now + 30_000,
+                    )
+                    .await;
+                record_ownership_event("claim", claim.is_ok());
+                if let Ok(claimed) = claim {
+                    let reconciled = async {
+                        if D::STREAM && !claimed.record.cancellation_requested {
+                            // Its bytes went to the lost execution.
+                            let fence = OwnerFence::from(&claimed.record)?;
+                            fail_interrupted_stream::<D>(
+                                &repository,
+                                &fence,
+                                &mutation_gate,
+                                &operation_id,
+                            )
+                            .await?;
+                            return Ok(None);
+                        }
+                        if !D::UPLOAD || claimed.record.transfer.is_none() {
+                            return Ok(Some(claimed));
+                        }
+                        let upload: DurableOperationUpload = serde_json::from_value(
+                            claimed.record.transfer.clone().ok_or_else(|| {
+                                ServerError::Internal(
+                                    "operation upload staging state is missing".to_owned(),
+                                )
+                            })?,
+                        )?;
+                        if upload.state == "committed" {
+                            let objects = staging.list_objects().await?;
+                            let committed = objects.into_iter().any(|object| {
+                                object.key == upload.staging_key
+                                    && Some(object.size) == upload.size
+                                    && object
+                                        .digest
+                                        .as_deref()
+                                        .zip(upload.digest.as_deref())
+                                        .is_some_and(|(digest, expected)| {
+                                            super::transfer::transfer_digests_match(
+                                                digest, expected,
+                                            )
+                                        })
+                            });
+                            if committed {
+                                return Ok(Some(claimed));
+                            }
+                            return Err(ServerError::Internal(
+                                "committed operation upload metadata does not match staging"
+                                    .to_owned(),
+                            ));
+                        }
+                        let fence = OwnerFence::from(&claimed.record)?;
+                        settle_operation_upload(
+                            &repository,
+                            &fence,
+                            &mutation_gate,
+                            &operation_id,
+                            &staging,
+                            &upload.staging_key,
+                        )
+                        .await
+                    }
+                    .await;
+                    let claimed = match reconciled {
+                        Ok(Some(claimed)) => claimed,
+                        Ok(None) => return,
                         Err(error) => {
-                            tracing::warn!(%error, "operation survivor discovery failed");
-                            Vec::new()
+                            tracing::error!(%error, %operation_id, "operation upload recovery failed");
+                            return;
                         }
                     };
+                    let fence = match OwnerFence::from(&claimed.record) {
+                        Ok(fence) => fence,
+                        Err(error) => {
+                            tracing::error!(%error, %operation_id, "operation upload recovery fence is invalid");
+                            return;
+                        }
+                    };
+                    if let Err(error) = Self::resume(
+                        service,
+                        deployment_id_for_resume,
+                        fence,
+                        repository,
+                        mutation_gate,
+                        Arc::clone(&active),
+                        handler,
+                        support,
+                        staging,
+                        publisher,
+                        update_subject,
+                        next_update_sequence,
+                        schemas,
+                        claimed,
+                        None,
+                    )
+                    .await
+                    {
+                        tracing::error!(%error, %operation_id, "operation recovery failed");
+                    }
                 }
             });
-            Ok(())
-        })
+        }
     }
 
     fn start(&self, context: RequestContext, input: D::Input) -> AcceptedOperationFuture<D> {

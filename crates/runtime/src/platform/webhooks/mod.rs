@@ -393,6 +393,8 @@ struct Inner {
     /// The largest body that fits one event in a NATS message.
     ceiling: u64,
     limits: limits::Limits,
+    /// JetStream replica count for webhook buckets and intake streams.
+    replicas: usize,
     /// JetStream refusals, reported with the numbers in logs and health.
     shortages: Arc<crate::capacity::Shortages>,
     /// What is wrong with a deployment's intake stream, while it is.
@@ -480,14 +482,27 @@ impl Webhooks {
                 .map_err(|error| platform(&error))?
                 .map_err(|error| platform(&error))?;
         let jetstream = async_nats::jetstream::new(nats.clone());
+        let replicas = config.jetstream_replicas();
         let dedupe = match jetstream.get_key_value(DEDUPE_BUCKET).await {
-            Ok(bucket) => bucket,
+            Ok(bucket) => {
+                let status = bucket.status().await.map_err(|error| platform(&error))?;
+                if status.info.config.num_replicas != replicas {
+                    let mut stream_config = status.info.config.clone();
+                    stream_config.num_replicas = replicas;
+                    jetstream
+                        .update_stream(stream_config)
+                        .await
+                        .map_err(|error| platform(&error))?;
+                }
+                bucket
+            }
             Err(_) => jetstream
                 .create_key_value(async_nats::jetstream::kv::Config {
                     bucket: DEDUPE_BUCKET.into(),
                     history: 1,
                     max_age: DEDUPE_BUCKET_AGE,
                     storage: async_nats::jetstream::stream::StorageType::File,
+                    num_replicas: replicas,
                     ..Default::default()
                 })
                 .await
@@ -511,6 +526,7 @@ impl Webhooks {
                 // headers and envelope.
                 ceiling: max_payload.saturating_sub(64 << 10) / 4 * 3,
                 limits: limits::Limits::default(),
+                replicas,
                 shortages,
                 intake: std::sync::Mutex::default(),
             }),
@@ -636,6 +652,7 @@ impl Webhooks {
             max_age: Duration::from_millis(settings.intake_retention_ms),
             max_bytes: i64::try_from(settings.intake_max_bytes).unwrap_or(i64::MAX),
             storage: stream::StorageType::File,
+            num_replicas: self.inner.replicas,
             duplicate_window: Duration::from_secs(120),
             ..Default::default()
         };
@@ -647,6 +664,7 @@ impl Webhooks {
                     .map_err(|error| (true, error.to_string()))?;
                 if info.config.max_age != config.max_age
                     || info.config.max_bytes != config.max_bytes
+                    || info.config.num_replicas != config.num_replicas
                 {
                     self.inner
                         .jetstream

@@ -3973,7 +3973,13 @@ where
             .spools
             .get(entry)
             .ok_or_else(|| damaged(format!("it has no {entry}")))?;
-        Box::pin(create_resource_stream(&jetstream, resource, &stream)).await?;
+        Box::pin(create_resource_stream(
+            &jetstream,
+            resource,
+            &stream,
+            store.settings.jetstream_replicas,
+        ))
+        .await?;
         if resource.kind == "kv" {
             Box::pin(import_kv_stream(
                 &jetstream,
@@ -4149,6 +4155,7 @@ async fn create_resource_stream(
     jetstream: &async_nats::jetstream::Context,
     resource: &BundledResource,
     stream_name: &str,
+    replicas: usize,
 ) -> Result<(), AuthError> {
     let bucket = bucket(resource);
     let marker = format!(
@@ -4170,7 +4177,7 @@ async fn create_resource_stream(
             deny_delete: true,
             deny_purge: false,
             allow_direct: true,
-            num_replicas: 1,
+            num_replicas: replicas,
             discard: stream::DiscardPolicy::New,
             metadata: HashMap::new(),
             ..Default::default()
@@ -4182,7 +4189,7 @@ async fn create_resource_stream(
             subjects: vec![format!("$O.{bucket}.C.>"), format!("$O.{bucket}.M.>")],
             max_age,
             storage: stream::StorageType::File,
-            num_replicas: 1,
+            num_replicas: replicas,
             discard: stream::DiscardPolicy::New,
             allow_rollup: true,
             allow_direct: true,

@@ -77,18 +77,54 @@ pub(super) async fn run(
         format!("{prefix}/{id}")
     };
     if let Some(instance) = &args.instance {
-        let found = output::list(&current, "instances")
-            .iter()
-            .find(|entry| {
-                entry["instanceId"].as_str() == Some(instance.as_str())
-                    || entry["title"].as_str() == Some(instance.as_str())
-            })
-            .ok_or_else(|| {
-                miette::miette!(
-                    help = format!("List them with `trellis {prefix} {id} config`."),
-                    "{label} has no active instance named {instance}"
-                )
-            })?;
+        let typed = instance.trim();
+        let instances = output::list(&current, "instances");
+        // An instance ID is definitive: an ID no active instance has is
+        // refused rather than matched against instance titles.
+        let found = if trellis_protocol::model::parse_id(
+            typed,
+            &[
+                trellis_protocol::model::IdKind::ServiceInstance,
+                trellis_protocol::model::IdKind::DeviceInstance,
+            ],
+        )
+        .is_ok()
+        {
+            instances
+                .iter()
+                .find(|entry| entry["instanceId"].as_str() == Some(typed))
+                .ok_or_else(|| {
+                    miette::miette!(
+                        help = format!("List them with `trellis {prefix} {id} config`."),
+                        "{label} has no active instance {typed}"
+                    )
+                })?
+        } else {
+            let mut matches = instances
+                .iter()
+                .filter(|entry| entry["title"].as_str() == Some(typed))
+                .collect::<Vec<_>>();
+            match matches.len() {
+                0 => {
+                    return Err(miette::miette!(
+                        help = format!("List them with `trellis {prefix} {id} config`."),
+                        "{label} has no active instance named {typed}"
+                    ));
+                }
+                1 => matches.remove(0),
+                count => {
+                    let ids = matches
+                        .into_iter()
+                        .filter_map(|entry| entry["instanceId"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(miette::miette!(
+                        help = "Name the instance by its ID instead.",
+                        "{label} has {count} active instances named {typed}: {ids}",
+                    ));
+                }
+            }
+        };
         target["instanceId"] = found["instanceId"].clone();
         label = format!("{label} instance {}", output::field(found, "title"));
         current = to_value(

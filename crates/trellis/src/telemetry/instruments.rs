@@ -481,7 +481,9 @@ impl ObservationRegistration {
     /// registration is exported through the same single callback.
     pub fn unregister(&self) {
         if let Some(registry) = OBSERVABLE_SOURCES.get() {
-            let mut sources = registry.lock().expect("observable registry");
+            let mut sources = registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((_, family_sources)) = sources
                 .iter_mut()
                 .find(|(_, registered)| registered.sources.iter().any(|(id, _)| *id == self.id))
@@ -523,7 +525,9 @@ fn live_sources(family: &'static str) -> Vec<ObservationSource> {
     let Some(registry) = OBSERVABLE_SOURCES.get() else {
         return Vec::new();
     };
-    let sources = registry.lock().expect("observable registry");
+    let sources = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     sources
         .iter()
         .find(|(name, _)| *name == family)
@@ -565,9 +569,9 @@ pub fn note_meter_provider_changed() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let generation = meter_generation();
     let families: Vec<(&'static str, &'static str)> = {
-        let Ok(sources) = registry.lock() else {
-            return;
-        };
+        let sources = registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         sources
             .iter()
             .filter(|(_, family_sources)| family_sources.generation != generation)
@@ -586,10 +590,11 @@ pub fn note_meter_provider_changed() {
                 }
             })
             .build();
-        if let Ok(mut sources) = registry.lock() {
-            if let Some((_, family_sources)) = sources.iter_mut().find(|(n, _)| *n == name) {
-                family_sources.generation = generation;
-            }
+        let mut sources = registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, family_sources)) = sources.iter_mut().find(|(n, _)| *n == name) {
+            family_sources.generation = generation;
         }
     }
 }
@@ -638,7 +643,9 @@ fn histogram_for(family: DurationFamily) -> &'static Histogram<f64> {
     static HANDLES: OnceLock<HandleRegistry<(u64, &'static Histogram<f64>)>> = OnceLock::new();
     let handles = HANDLES.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
     let generation = meter_generation();
-    let mut registry = handles.lock().expect("histogram registry");
+    let mut registry = handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((registered_generation, handle)) = registry.get(family.name()) {
         if *registered_generation == generation {
             return handle;
@@ -660,7 +667,9 @@ fn counter_for(family: CounterFamily) -> &'static Counter<u64> {
     static HANDLES: OnceLock<HandleRegistry<(u64, &'static Counter<u64>)>> = OnceLock::new();
     let handles = HANDLES.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
     let generation = meter_generation();
-    let mut registry = handles.lock().expect("counter registry");
+    let mut registry = handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((registered_generation, handle)) = registry.get(family.name()) {
         if *registered_generation == generation {
             return handle;
@@ -681,7 +690,9 @@ fn updown_for(family: UpDownFamily) -> &'static UpDownCounter<i64> {
     static HANDLES: OnceLock<HandleRegistry<(u64, &'static UpDownCounter<i64>)>> = OnceLock::new();
     let handles = HANDLES.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
     let generation = meter_generation();
-    let mut registry = handles.lock().expect("updown registry");
+    let mut registry = handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((registered_generation, handle)) = registry.get(family.name()) {
         if *registered_generation == generation {
             return handle;
@@ -716,7 +727,7 @@ pub fn register_observable(
     // re-registration never creates a second callback for the same family.
     let current_generation = registry
         .lock()
-        .expect("observable registry")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|(name, _)| *name == family.name())
         .map(|(_, family_sources)| family_sources.generation);
@@ -738,7 +749,9 @@ pub fn register_observable(
             .build();
     }
     {
-        let mut sources = registry.lock().expect("observable registry");
+        let mut sources = registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if current_generation != Some(generation) {
             match sources.iter_mut().find(|(name, _)| *name == family.name()) {
                 Some((_, family_sources)) => family_sources.generation = generation,
@@ -818,7 +831,9 @@ pub fn record_cache_request(kind: CacheKind, result: CacheResult) {
     });
     let generation = meter_generation();
     let counter = {
-        let mut cache = cache.lock().expect("cache request counter");
+        let mut cache = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cache.0 != generation {
             *cache = (
                 generation,
@@ -881,7 +896,10 @@ impl RouteCatalog {
     /// Registers or resolves one route token.
     fn token(&self, family: RouteFamily, raw: &str) -> &'static str {
         let is_valid = !raw.is_empty() && raw.len() <= ROUTE_TOKEN_MAX_BYTES;
-        let mut tokens = self.tokens.lock().expect("route catalog");
+        let mut tokens = self
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entries = tokens.entry(family.as_str()).or_default();
         if let Some(token) = entries.iter().find(|token| **token == raw) {
             return token;
@@ -945,6 +963,25 @@ mod tests {
     fn overlong_route_tokens_map_to_other() {
         let long = "x".repeat(ROUTE_TOKEN_MAX_BYTES + 1);
         assert_eq!(route_token(RouteFamily::Rpc, &long), "_other");
+    }
+
+    #[test]
+    fn poisoned_route_catalog_mutex_recovers() {
+        let catalog = Arc::new(RouteCatalog {
+            tokens: Mutex::new(std::collections::BTreeMap::new()),
+        });
+        let poisoned = Arc::clone(&catalog);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.tokens.lock().unwrap();
+            panic!("poison route catalog");
+        })
+        .join();
+
+        assert!(catalog.tokens.is_poisoned());
+        assert_eq!(
+            catalog.token(RouteFamily::Rpc, "trellis.auth@v1:Sessions.Me"),
+            "trellis.auth@v1:Sessions.Me"
+        );
     }
 }
 

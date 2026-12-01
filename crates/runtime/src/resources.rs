@@ -56,8 +56,10 @@ impl ExpectedRuntimeResources {
         if subsystems.contains(&SubsystemName::Health) {
             streams.push(health_stream_config(config));
         }
+        let replicas = config.jetstream_replicas();
         for stream in &mut streams {
             stream.storage = storage;
+            stream.num_replicas = replicas;
         }
         Self { streams }
     }
@@ -189,6 +191,12 @@ fn stream_update(
         } else {
             return Err("direct access cannot be disabled");
         }
+    }
+
+    let expected_replicas = expected.num_replicas.max(1);
+    if actual.num_replicas != expected_replicas {
+        update.num_replicas = expected_replicas;
+        changed = true;
     }
 
     Ok(changed.then_some(update))

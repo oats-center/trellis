@@ -513,3 +513,323 @@ async fn trellis_reaches_nats_through_the_proxy() {
     drop(nats.running);
     proxy_task.abort();
 }
+
+/// Reserves four non-overlapping triples of consecutive `127.0.0.1` ports
+/// for `trellis-server nats new --servers 3`.
+fn reserve_cluster_port_triples() -> ([u16; 4], Vec<(std::net::UdpSocket, std::net::TcpListener)>) {
+    let mut held = Vec::with_capacity(12);
+    let mut bases = [0u16; 4];
+    let mut used = std::collections::BTreeSet::new();
+    let mut seed = std::process::id().wrapping_mul(29) % 10_000;
+    let mut next_candidate = || {
+        seed = (seed + 7) % 14_000;
+        15_000 + seed as u16
+    };
+    'bases: for slot in &mut bases {
+        for _ in 0..512 {
+            let base = next_candidate();
+            if (0..3).any(|offset| used.contains(&(base + offset))) {
+                continue;
+            }
+            let mut triple = Vec::with_capacity(3);
+            let mut ok = true;
+            for offset in 0..3 {
+                let port = base + offset;
+                match (
+                    std::net::UdpSocket::bind(("127.0.0.1", port)),
+                    std::net::TcpListener::bind(("127.0.0.1", port)),
+                ) {
+                    (Ok(udp), Ok(tcp)) => triple.push((udp, tcp)),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                for offset in 0..3 {
+                    used.insert(base + offset);
+                }
+                held.extend(triple);
+                *slot = base;
+                continue 'bases;
+            }
+        }
+        panic!("could not reserve consecutive loopback port triple for 3-node NATS test");
+    }
+    (bases, held)
+}
+
+async fn http_get_json(port: u16, path: &str) -> Result<serde_json::Value, String> {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|error| error.to_string())?;
+    let request = format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .map_err(|error| error.to_string())?;
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| "missing HTTP header terminator".to_owned())?;
+    serde_json::from_slice(&response[split + 4..]).map_err(|error| error.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_node_cluster_replicates_all_streams_and_survives_node_loss() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let directory = tempfile::tempdir().unwrap();
+    let nats_dir = directory.path().join("nats");
+    let json_dir = directory.path().join("nats-json");
+    let certificates = directory.path().join("certificates");
+    std::fs::create_dir(&certificates).unwrap();
+    issue_certificates(&certificates, &["localhost"], &["unused.example.test"]);
+
+    let ([client_port, cluster_port, websocket_port, monitor_port], held) =
+        reserve_cluster_port_triples();
+    let json_out = tokio::process::Command::new(SERVER)
+        .args(["nats", "new", "--servers", "3", "--format", "json", "--out"])
+        .arg(&json_dir)
+        .args(["--client-port", &client_port.to_string()])
+        .args(["--cluster-port", &cluster_port.to_string()])
+        .args(["--websocket-port", &websocket_port.to_string()])
+        .args(["--monitor-port", &monitor_port.to_string()])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "nats new --format json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let json_report: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(json_report["replicas"], 3);
+
+    let text_out = tokio::process::Command::new(SERVER)
+        .args(["nats", "new", "--servers", "3", "--out"])
+        .arg(&nats_dir)
+        .args(["--client-port", &client_port.to_string()])
+        .args(["--cluster-port", &cluster_port.to_string()])
+        .args(["--websocket-port", &websocket_port.to_string()])
+        .args(["--monitor-port", &monitor_port.to_string()])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        text_out.status.success(),
+        "nats new failed: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        stdout.contains("replicas = 3"),
+        "expected `replicas = 3` in text output:\n{stdout}"
+    );
+
+    let trellis_port = trellis_local_nats::ReservedPort::reserve().unwrap();
+    let http_port = trellis_port.port();
+    drop(held);
+
+    let nats_bin = std::env::var_os("TRELLIS_TEST_NATS_BIN")
+        .expect("TRELLIS_TEST_NATS_BIN must point to the pinned nats-server");
+    let mut nats_nodes = Vec::with_capacity(3);
+    for index in 1..=3 {
+        let child = tokio::process::Command::new(&nats_bin)
+            .arg("-c")
+            .arg(nats_dir.join(format!("nats-{index}.conf")))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        nats_nodes.push(child);
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(jsz) = http_get_json(monitor_port, "/jsz").await {
+            let size = jsz["meta_cluster"]["cluster_size"].as_u64().unwrap_or(0);
+            let leader = jsz["meta_cluster"]["leader"].as_str().unwrap_or("");
+            if size == 3 && !leader.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "3-node NATS cluster never became ready"
+        );
+        for child in &mut nats_nodes {
+            assert!(child.try_wait().unwrap().is_none(), "NATS node exited");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let folder = directory.path().join("trellis");
+    std::fs::create_dir(&folder).unwrap();
+    let servers = (0..3)
+        .map(|offset| format!("nats://127.0.0.1:{}", client_port + offset))
+        .collect::<Vec<_>>()
+        .join(",");
+    std::fs::write(
+        folder.join("config.toml"),
+        format!(
+            "[http]\npublic_origin = \"https://localhost:{http_port}\"\nport = {http_port}\n\n\
+            [http.transport]\nmode = \"tls\"\ncertificate_chain = {chain}\nprivate_key = {key}\n\n\
+            [nats]\nservers = \"{servers}\"\nreplicas = 3\nsystem_credentials = {creds}\n\
+            operator_signing_key = {signing}\n",
+            chain = quoted(&certificates.join("trellis.crt")),
+            key = quoted(&certificates.join("trellis.key")),
+            creds = quoted(&nats_dir.join("system.creds")),
+            signing = quoted(&nats_dir.join("trellis-operator.nk")),
+        ),
+    )
+    .unwrap();
+
+    drop(trellis_port);
+    let stderr_log = directory.path().join("trellis.stderr");
+    let stderr_file = std::fs::File::create(&stderr_log).unwrap();
+    let mut running = tokio::process::Command::new(SERVER)
+        .arg("--config")
+        .arg(&folder)
+        .arg("--isolated-process-group")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let ca = certificates.join("ca.crt");
+    let ready_request =
+        format!("GET /readyz HTTP/1.1\r\nHost: localhost:{http_port}\r\nConnection: close\r\n\r\n");
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    while !tls_exchange(http_port, ca.clone(), ready_request.clone())
+        .await
+        .starts_with(b"HTTP/1.1 200")
+    {
+        if tokio::time::Instant::now() >= ready_deadline || running.try_wait().unwrap().is_some() {
+            let log = std::fs::read_to_string(&stderr_log).unwrap_or_default();
+            panic!("trellis-server exited or timed out before becoming ready; stderr:\n{log}");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    let jsz = http_get_json(monitor_port, "/jsz?accounts=true&streams=true&config=true")
+        .await
+        .unwrap();
+    let trellis_account = jsz["account_details"]
+        .as_array()
+        .expect("account_details array")
+        .iter()
+        .find(|account| {
+            account["name"].as_str() == Some("TRELLIS")
+                || account["stream_detail"]
+                    .as_array()
+                    .is_some_and(|streams| streams.iter().any(|s| s["name"] == "JOBS"))
+        })
+        .expect("TRELLIS account present in /jsz");
+    let stream_details = trellis_account["stream_detail"]
+        .as_array()
+        .expect("stream_detail array");
+    let by_name: std::collections::BTreeMap<&str, &serde_json::Value> = stream_details
+        .iter()
+        .filter_map(|stream| stream["name"].as_str().map(|name| (name, stream)))
+        .collect();
+
+    for expected in [
+        "trellis",
+        "trellis_consumer_dlq",
+        "trellis_consumer_replays",
+        "JOBS",
+        "JOBS_WORK",
+        "JOBS_ADVISORIES",
+        "TRELLIS_HEALTH",
+        "KV_trellis_runtime_leases",
+        "KV_TRELLIS_PLATFORM_IDENTITY",
+        "KV_TRELLIS_AUTH_MATERIAL",
+        "KV_TRELLIS_AUTH_REVOCATIONS",
+        "KV_trellis_state",
+        "KV_trellis_webhook_dedupe",
+    ] {
+        assert!(
+            by_name.contains_key(expected),
+            "missing expected stream/bucket {expected}; present: {:?}",
+            by_name.keys().collect::<Vec<_>>()
+        );
+    }
+    for (name, stream) in &by_name {
+        assert_eq!(
+            stream["config"]["num_replicas"].as_u64(),
+            Some(3),
+            "stream {name} must be configured with R=3: {stream}"
+        );
+        let peer_replicas = stream["cluster"]["replicas"].as_array().map_or(0, Vec::len);
+        assert_eq!(
+            peer_replicas, 2,
+            "stream {name} must have 2 JetStream replica peers beside its leader: {stream}"
+        );
+    }
+
+    // Kill one NATS node and confirm /readyz and stream leaders stay healthy on quorum.
+    let mut node3 = nats_nodes.pop().unwrap();
+    node3.kill().await.unwrap();
+    let _ = node3.wait().await;
+
+    let failover_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let ready = tls_exchange(
+            http_port,
+            ca.clone(),
+            format!(
+                "GET /readyz HTTP/1.1\r\nHost: localhost:{http_port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        let ready_ok = ready.starts_with(b"HTTP/1.1 200");
+        let leaders_ok = match http_get_json(monitor_port, "/jsz?accounts=true&streams=true").await
+        {
+            Ok(degraded_jsz) => degraded_jsz["account_details"]
+                .as_array()
+                .and_then(|accounts| {
+                    accounts.iter().find(|account| {
+                        account["name"].as_str() == Some("TRELLIS")
+                            || account["stream_detail"]
+                                .as_array()
+                                .is_some_and(|streams| streams.iter().any(|s| s["name"] == "JOBS"))
+                    })
+                })
+                .and_then(|account| account["stream_detail"].as_array())
+                .is_some_and(|streams| {
+                    streams.len() == by_name.len()
+                        && streams.iter().all(|stream| {
+                            !stream["cluster"]["leader"]
+                                .as_str()
+                                .unwrap_or("")
+                                .is_empty()
+                        })
+                }),
+            Err(_) => false,
+        };
+        if ready_ok && leaders_ok {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < failover_deadline,
+            "surviving quorum did not stabilize within 15s (ready_ok={ready_ok}, leaders_ok={leaders_ok})"
+        );
+        assert!(
+            running.try_wait().unwrap().is_none(),
+            "trellis-server exited after losing 1 of 3 NATS nodes"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    stop(running).await;
+    for mut node in nats_nodes {
+        let _ = node.kill().await;
+    }
+}

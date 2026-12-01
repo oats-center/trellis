@@ -439,7 +439,7 @@ async fn person_with_state(config: &crate::RuntimeConfig) -> (String, Vec<u8>) {
     })
     .await;
     let value = br#"{"value":"kept","representationVersion":1}"#.to_vec();
-    crate::platform::state::open_store(&jetstream_of(config).await)
+    crate::platform::state::open_store(&jetstream_of(config).await, config.jetstream_replicas())
         .await
         .unwrap()
         .put(&key, value.clone().into())

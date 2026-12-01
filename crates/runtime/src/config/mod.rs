@@ -520,6 +520,23 @@ impl RuntimeConfig {
             .nats
             .as_ref()
             .ok_or(ConfigError::MissingSection { section: "nats" })?;
+        if nats
+            .replicas
+            .is_some_and(|replicas| replicas == 0 || replicas > 5)
+        {
+            return Err(ConfigError::InvalidNatsConfig {
+                section: "nats",
+                field: "replicas",
+                reason: "must be between 1 and 5",
+            });
+        }
+        if nats.managed && nats.replicas.is_some_and(|replicas| replicas > 1) {
+            return Err(ConfigError::InvalidNatsConfig {
+                section: "nats",
+                field: "replicas",
+                reason: "managed NATS runs a single server and supports only replicas = 1",
+            });
+        }
         let users = &self.secrets.nats.users;
         Ok(ResolvedRuntimeNatsConfig {
             servers: require_string("nats", "servers", nats.servers.as_deref())?,
@@ -591,6 +608,20 @@ impl RuntimeConfig {
             .as_ref()
             .ok_or(ConfigError::MissingSection { section: "leases" })?;
         leases.resolve()
+    }
+
+    /// JetStream replica count for Trellis-managed streams, KV buckets, and object stores.
+    ///
+    /// Prefers `[nats] replicas`, falls back to `[leases] replicas` when
+    /// configured, and defaults to `1`.
+    pub fn jetstream_replicas(&self) -> usize {
+        let configured = self
+            .nats
+            .as_ref()
+            .and_then(|nats| nats.replicas)
+            .or_else(|| self.leases.as_ref().and_then(|leases| leases.replicas))
+            .unwrap_or(1);
+        usize::from(configured.max(1))
     }
 
     /// Resolves and validates authorization trust/context configuration.
@@ -847,14 +878,29 @@ impl RuntimeConfig {
         ] {
             let (history, hours, bytes, days) = retention;
             let filled = section.get_or_insert_with(|| subsystem(history, hours, bytes, days));
-            filled.storage.get_or_insert_with(sqlite);
+            let storage = filled.storage.get_or_insert_with(sqlite);
+            if storage.kind.trim() == "sqlite" {
+                storage
+                    .journal_mode
+                    .get_or_insert_with(|| "wal".to_string());
+                storage.busy_timeout_ms.get_or_insert(5_000);
+                storage.single_writer.get_or_insert(true);
+            }
         }
-        self.leases.get_or_insert_with(|| LeasesConfig {
+        let default_replicas = self
+            .nats
+            .as_ref()
+            .and_then(|nats| nats.replicas)
+            .unwrap_or(1);
+        let leases = self.leases.get_or_insert_with(|| LeasesConfig {
             bucket: Some("trellis_runtime_leases".to_string()),
-            replicas: Some(1),
+            replicas: Some(default_replicas),
             ttl_ms: Some(30_000),
             renew_ms: Some(5_000),
         });
+        if leases.replicas.is_none() {
+            leases.replicas = Some(default_replicas);
+        }
         let auth = self.auth.get_or_insert_with(|| AuthConfig {
             avatar: None,
             instance_id: None,
@@ -1158,6 +1204,11 @@ pub struct NatsConfig {
     /// Trellis; it signs the accounts Trellis creates.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operator_signing_key: Option<PathBuf>,
+    /// JetStream replica count for Trellis-managed streams, KV buckets, and object stores.
+    ///
+    /// Defaults to `1` for a single NATS server; set `3` for a three-node cluster.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<u16>,
 }
 
 /// Resolved runtime NATS credential configuration.
@@ -1634,7 +1685,11 @@ impl StorageConfig {
                 }
                 Ok(StorageBackend::Sqlite(SqliteStorageConfig {
                     path: path.clone(),
-                    journal_mode: self.journal_mode.clone(),
+                    journal_mode: Some(
+                        self.journal_mode
+                            .clone()
+                            .unwrap_or_else(|| "wal".to_string()),
+                    ),
                     busy_timeout_ms: self.busy_timeout_ms,
                     single_writer: self.single_writer,
                 }))

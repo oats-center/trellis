@@ -330,8 +330,10 @@ behind a load balancer that terminates TLS, that's expected.
 
 `nats new --servers 3` writes three servers instead of one, on 4222 to 4224
 (WebSockets on 8080 to 8082, routes on 6222 to 6224). Run each as its own
-service and list all three in `[nats] servers`, comma-separated. JetStream
-keeps copies on different servers, so a cluster needs three; NATS 2.15 won't
+service, list all three in `[nats] servers` (comma-separated), and set
+`replicas = 3` under `[nats]` so JetStream replicates every stream, KV bucket,
+and object store across all three nodes. JetStream keeps copies on different
+servers, so a cluster needs three; NATS 2.15 won't
 run a cluster of one. `--hosts` names each server's machine, and
 `--listen 0.0.0.0` lets the others reach it. Give servers on other machines a
 certificate with `--tls-certificate` and `--tls-private-key`: Trellis connects

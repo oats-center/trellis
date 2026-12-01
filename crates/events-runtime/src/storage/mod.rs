@@ -209,6 +209,13 @@ impl EventsStore {
     ) -> Result<Self, EventsStoreError> {
         let connection = Connection::open(path)?;
         connection.busy_timeout(busy_timeout)?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        let journal_mode: String =
+            connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            connection.pragma_update(None, "journal_mode", "wal")?;
+        }
+        connection.pragma_update(None, "synchronous", "normal")?;
         let store = Self {
             connection: Arc::new(Mutex::new(connection)),
         };
@@ -218,8 +225,10 @@ impl EventsStore {
 
     /// Open an in-memory store and initialize the schema. Intended for tests.
     pub fn open_in_memory() -> Result<Self, EventsStoreError> {
+        let connection = Connection::open_in_memory()?;
+        connection.pragma_update(None, "foreign_keys", true)?;
         let store = Self {
-            connection: Arc::new(Mutex::new(Connection::open_in_memory()?)),
+            connection: Arc::new(Mutex::new(connection)),
         };
         store.initialize_schema()?;
         Ok(store)
@@ -2670,5 +2679,25 @@ mod tests {
             .inspect_dead_letter(&open.id)
             .expect("inspect open")
             .is_some());
+    }
+
+    #[test]
+    fn opened_file_store_configures_wal_normal_synchronous_and_foreign_keys() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("events.sqlite");
+        let store = EventsStore::open(&path, std::time::Duration::from_secs(5)).expect("open");
+        let connection = store.connection.lock().expect("lock");
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal_mode");
+        let synchronous: i64 = connection
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .expect("synchronous");
+        let foreign_keys: i64 = connection
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("foreign_keys");
+        assert!(journal_mode.eq_ignore_ascii_case("wal"), "{journal_mode}");
+        assert_eq!(synchronous, 1, "expected PRAGMA synchronous = NORMAL (1)");
+        assert_eq!(foreign_keys, 1, "expected PRAGMA foreign_keys = ON (1)");
     }
 }

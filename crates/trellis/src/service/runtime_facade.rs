@@ -706,6 +706,14 @@ impl EventDrain {
         *self.draining.borrow()
     }
 
+    async fn draining(&self) {
+        if self.is_draining() {
+            return;
+        }
+        let mut draining = self.draining.subscribe();
+        let _ = draining.wait_for(|draining| *draining).await;
+    }
+
     async fn hand_back_requested(&self) {
         let mut hand_back = self.hand_back.subscribe();
         // The sender lives as long as this drain, so this only ends on a request.
@@ -1399,7 +1407,8 @@ impl crate::client::OutboxDispatcher for ServiceOutboxDispatcher {
         let keyed = binding.jobs.queues[&queue_type].key_concurrency.is_some();
         let created = keyed
             && crate::jobs::history::read(self.handle.client(), &queue_type, &job_id)
-                .await?
+                .await
+                .map_err(|error| error.to_string())?
                 .iter()
                 .any(|(_, event)| event.event_type == crate::jobs::types::JobEventType::Created);
         let (manager, _, _lease) = self
@@ -2185,18 +2194,53 @@ impl<C> ConnectedServiceRuntime<C> {
         // A service that cannot start has stopped: whoever waits for it to
         // serve learns that it never will.
         let started = async {
-            self.router.recover_operations().await?;
+            self.router.validate_operation_schemas()?;
             // A live-capable router must be given its connection's provider
             // owner before it serves any traffic; fail before readiness, not at
             // the first caller.
-            self.router
-                .require_live_owner()
-                .map_err(ServiceRuntimeError::from)
+            self.router.require_live_owner()?;
+            let handlers = self.router.operation_recovery_handlers();
+            if handlers.is_empty() {
+                Ok::<_, ServiceRuntimeError>(None)
+            } else {
+                use super::operation_repository::OperationRepository as _;
+                let repository = self
+                    .operation_repository
+                    .clone()
+                    .expect("connected service operation repository");
+                let initial_records = repository.list_nonterminal().await?;
+                Ok(Some((repository, handlers, initial_records)))
+            }
         };
-        if let Err(error) = started.await {
-            self.lifecycle.set(super::lifecycle::ServicePhase::Stopped);
-            return Err(error);
-        }
+        let operation_recovery = match started.await {
+            Ok(recovery) => recovery,
+            Err(error) => {
+                self.lifecycle.set(super::lifecycle::ServicePhase::Stopping);
+                self.event_drain.begin();
+                self.event_drain.hand_back();
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    let _ = futures_util::future::join_all(
+                        self.job_hosts.into_iter().map(WorkerHostHandle::stop),
+                    )
+                    .await;
+                    self.event_drain.idle().await;
+                })
+                .await;
+                self.transfer_tasks.shutdown().await;
+                if !matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        self.client.shutdown_native_runtime()
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    self.client.abort_native_runtime();
+                }
+                self.lifecycle.set(super::lifecycle::ServicePhase::Stopped);
+                return Err(error);
+            }
+        };
         let lifecycle = self.lifecycle.clone();
         lifecycle.attach_health(self.client.health().clone());
         let client = Arc::clone(&self.client);
@@ -2224,6 +2268,21 @@ impl<C> ConnectedServiceRuntime<C> {
         let peer_routes: std::sync::Arc<[_]> = self.peer_routes.into();
         // Latching it stops request intake on every generation at once.
         let intake_stop = Arc::new(tokio::sync::watch::channel(false).0);
+        let mut recovery_task =
+            operation_recovery.map(|(repository, handlers, initial_records)| {
+                let transport = super::operations::OperationTransport::managed(
+                    manager.clone(),
+                    client.timeout_ms(),
+                );
+                tokio::spawn(super::operations::run_operation_recovery(
+                    repository,
+                    transport,
+                    manager.clone(),
+                    handlers,
+                    initial_records,
+                    intake_stop.subscribe(),
+                ))
+            });
         let (provider_attached, provider_ready) = tokio::sync::oneshot::channel();
         let (peer_attached, peer_ready) = tokio::sync::oneshot::channel();
         let serve = {
@@ -2329,15 +2388,16 @@ impl<C> ConnectedServiceRuntime<C> {
             attached,
             stop_requested
         );
-        let mut serve_result: Option<Result<(), ServiceRuntimeError>> = None;
-        let mut workers_result: Option<Result<(), ServiceRuntimeError>> = None;
+        let mut serve_done = false;
+        let mut workers_done = false;
         let mut follower: Option<tokio::task::JoinHandle<()>> = None;
         let mut serving = false;
         // Serve until the connection ends, something fails, or a stop arrives.
         let ended = loop {
             tokio::select! {
-                result = &mut serve, if serve_result.is_none() => {
-                    if result.is_err() || workers_result.is_some() {
+                result = &mut serve, if !serve_done => {
+                    serve_done = true;
+                    if result.is_err() || workers_done {
                         break Some(result);
                     }
                     // Intake that ends before it attached means the connection
@@ -2348,13 +2408,12 @@ impl<C> ConnectedServiceRuntime<C> {
                         )
                         .into()));
                     }
-                    serve_result = Some(result);
                 }
-                result = &mut workers, if workers_result.is_none() => {
-                    if result.is_err() || serve_result.is_some() {
+                result = &mut workers, if !workers_done => {
+                    workers_done = true;
+                    if result.is_err() || serve_done {
                         break Some(result);
                     }
-                    workers_result = Some(result);
                 }
                 () = &mut attached, if !serving => {
                     serving = true;
@@ -2383,7 +2442,45 @@ impl<C> ConnectedServiceRuntime<C> {
         }
         lifecycle.set(super::lifecycle::ServicePhase::Stopping);
         if let Some(result) = ended {
+            intake_stop.send_replace(true);
+            for drain in &job_drains {
+                drain.drain();
+                drain.hand_back();
+            }
+            event_drain.begin();
+            event_drain.hand_back();
+            let recovery_abort = recovery_task
+                .as_ref()
+                .map(tokio::task::JoinHandle::abort_handle);
+            let drained_on_error = tokio::time::timeout(Duration::from_secs(5), async {
+                if let Some(live) = client.live_manager() {
+                    live.end_provider_sessions().await;
+                }
+                if let Some(recovery) = recovery_task.take() {
+                    let _ = recovery.await;
+                }
+                if !serve_done {
+                    let _ = (&mut serve).await;
+                }
+                if !workers_done {
+                    let _ = (&mut workers).await;
+                }
+                event_drain.idle().await;
+            })
+            .await;
+            if drained_on_error.is_err() {
+                if let Some(abort) = recovery_abort {
+                    abort.abort();
+                }
+            }
             self.transfer_tasks.shutdown().await;
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(5), client.shutdown_native_runtime())
+                    .await,
+                Ok(Ok(()))
+            ) {
+                client.abort_native_runtime();
+            }
             lifecycle.set(super::lifecycle::ServicePhase::Stopped);
             return result;
         }
@@ -2408,11 +2505,13 @@ impl<C> ConnectedServiceRuntime<C> {
         };
         tokio::pin!(drained, deadline);
         let mut drained_done = false;
-        while !(drained_done && serve_result.is_some()) {
+        while !(drained_done && serve_done) {
             tokio::select! {
-                result = &mut serve, if serve_result.is_none() => serve_result = Some(result),
-                result = &mut workers, if workers_result.is_none() => {
-                    workers_result = Some(result);
+                _result = &mut serve, if !serve_done => {
+                    serve_done = true;
+                }
+                _result = &mut workers, if !workers_done => {
+                    workers_done = true;
                 }
                 () = &mut drained, if !drained_done => drained_done = true,
                 () = &mut deadline => {
@@ -2430,13 +2529,24 @@ impl<C> ConnectedServiceRuntime<C> {
             drain.hand_back();
         }
         event_drain.hand_back();
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
-            if workers_result.is_none() {
+        let recovery_abort = recovery_task
+            .as_ref()
+            .map(tokio::task::JoinHandle::abort_handle);
+        let drained_graceful = tokio::time::timeout(Duration::from_secs(5), async {
+            if let Some(recovery) = recovery_task.take() {
+                let _ = recovery.await;
+            }
+            if !workers_done {
                 let _ = (&mut workers).await;
             }
             event_drain.idle().await;
         })
         .await;
+        if drained_graceful.is_err() {
+            if let Some(abort) = recovery_abort {
+                abort.abort();
+            }
+        }
         self.transfer_tasks.shutdown().await;
         if retire_on_stop {
             // The key ends with this process, so its instance could never
@@ -3006,108 +3116,111 @@ where
         let event_auth = auth.clone();
         let publish_action = publish_action.clone();
         let task = tokio::spawn(async move {
-            let result = async {
-                while let Some(message) = events.next().await {
-                    let observation = crate::telemetry::lifecycle::Observation::start(
-                        crate::telemetry::instruments::DurationFamily::EventProcess,
-                        vec![crate::telemetry::KeyValue::new("trellis.route", route)],
-                        "cancelled",
-                    );
-                    let publisher = match event_auth
-                        .verify_event(
-                            message.subject.as_ref(),
-                            &message.payload,
-                            message.headers.as_ref(),
-                            &event_api_id,
-                            &publish_action,
-                            None,
-                        )
-                        .await
-                    {
-                        Ok(publisher) => publisher,
-                        Err(error) => {
-                            observation.finish(match &error {
-                                super::EventVerificationFailure::Retryable(_) => "unavailable",
-                                super::EventVerificationFailure::Rejected(_) => "invalid",
-                            });
-                            tracing::warn!(
-                                subject = %message.subject,
-                                error = %error.message(),
-                                "Event auth validation failed"
-                            );
-                            continue;
-                        }
-                    };
-                    let context = service_event_context_from_headers(
-                        ServiceEventListenerMode::Ephemeral,
-                        None,
+            while let Some(message) = events.next().await {
+                let observation = crate::telemetry::lifecycle::Observation::start(
+                    crate::telemetry::instruments::DurationFamily::EventProcess,
+                    vec![crate::telemetry::KeyValue::new("trellis.route", route)],
+                    "cancelled",
+                );
+                let publisher = match event_auth
+                    .verify_event(
+                        message.subject.as_ref(),
+                        &message.payload,
                         message.headers.as_ref(),
-                        Some(publisher),
-                    );
-                    let event = serde_json::from_slice::<D::Event>(&message.payload)
-                        .map_err(TrellisClientError::from);
-                    let event = match event {
-                        Ok(event) => event,
-                        Err(error) => {
-                            observation.finish("invalid");
-                            return Err(error.into());
-                        }
-                    };
-                    let attempt_span = tracing::info_span!(parent: None, "trellis.event.attempt.start", "trellis.route" = route);
-                    if let Some(headers) = message.headers.as_ref() {
-                        let pairs: Vec<_> = headers
-                            .iter()
-                            .flat_map(|(name, values)| {
-                                values
-                                    .iter()
-                                    .map(move |value| (name.to_string(), value.as_str().to_owned()))
-                            })
-                            .collect();
-                        let carrier = crate::telemetry::propagation::extract_context(&pairs);
-                        let linked = carrier.span().span_context().clone();
-                        if linked.is_valid() {
-                            attempt_span.add_link(linked);
-                        }
-                    }
-                    let attempt_context = opentelemetry::Context::new().with_remote_span_context(
-                        attempt_span.context().span().span_context().clone(),
-                    );
-                    drop(attempt_span);
-                    // A panic is this event's failure, as an error is.
-                    let handled = super::request_loop::catch_handler_panic(
-                        async { handler(event, context.clone()).await }
-                            .with_context(attempt_context),
+                        &event_api_id,
+                        &publish_action,
+                        None,
                     )
                     .await
-                    .unwrap_or_else(|panic| {
-                        Err(ServerError::Internal(format!("event handler panicked: {panic}")))
-                    });
-                    if let Err(error) = handled {
-                        // An ephemeral delivery is never redelivered: its
-                        // failure is logged once and the listener goes on
-                        // with the next event, as in TypeScript.
-                        observation.finish("error");
+                {
+                    Ok(publisher) => publisher,
+                    Err(error) => {
+                        observation.finish(match &error {
+                            super::EventVerificationFailure::Retryable(_) => "unavailable",
+                            super::EventVerificationFailure::Rejected(_) => "invalid",
+                        });
+                        tracing::warn!(
+                            subject = %message.subject,
+                            error = %error.message(),
+                            "Event auth validation failed"
+                        );
+                        continue;
+                    }
+                };
+                let context = service_event_context_from_headers(
+                    ServiceEventListenerMode::Ephemeral,
+                    None,
+                    message.headers.as_ref(),
+                    Some(publisher),
+                );
+                let event = match serde_json::from_slice::<D::Event>(&message.payload) {
+                    Ok(event) => event,
+                    Err(error) => {
+                        observation.finish("invalid");
                         let trace_id = context
                             .traceparent
                             .as_deref()
                             .and_then(super::request_loop::trace_id_from_traceparent);
-                        tracing::warn!(
+                        tracing::error!(
                             event_id = context.id.as_deref(),
                             event = %event_name,
                             subject = %message.subject,
                             trace_id,
                             %error,
-                            "event handler failed",
+                            "dropping undecodable ephemeral event",
                         );
                         continue;
                     }
-                    observation.finish("ok");
+                };
+                let attempt_span = tracing::info_span!(parent: None, "trellis.event.attempt.start", "trellis.route" = route);
+                if let Some(headers) = message.headers.as_ref() {
+                    let pairs: Vec<_> = headers
+                        .iter()
+                        .flat_map(|(name, values)| {
+                            values
+                                .iter()
+                                .map(move |value| (name.to_string(), value.as_str().to_owned()))
+                        })
+                        .collect();
+                    let carrier = crate::telemetry::propagation::extract_context(&pairs);
+                    let linked = carrier.span().span_context().clone();
+                    if linked.is_valid() {
+                        attempt_span.add_link(linked);
+                    }
                 }
-                Ok::<(), ServiceRuntimeError>(())
-            }
-            .await;
-            if let Err(error) = result {
-                let _ = failures.send(error);
+                let attempt_context = opentelemetry::Context::new()
+                    .with_remote_span_context(attempt_span.context().span().span_context().clone());
+                drop(attempt_span);
+                // A panic is this event's failure, as an error is.
+                let handled = super::request_loop::catch_handler_panic(
+                    async { handler(event, context.clone()).await }.with_context(attempt_context),
+                )
+                .await
+                .unwrap_or_else(|panic| {
+                    Err(ServerError::Internal(format!(
+                        "event handler panicked: {panic}"
+                    )))
+                });
+                if let Err(error) = handled {
+                    // An ephemeral delivery is never redelivered: its
+                    // failure is logged once and the listener goes on
+                    // with the next event, as in TypeScript.
+                    observation.finish("error");
+                    let trace_id = context
+                        .traceparent
+                        .as_deref()
+                        .and_then(super::request_loop::trace_id_from_traceparent);
+                    tracing::warn!(
+                        event_id = context.id.as_deref(),
+                        event = %event_name,
+                        subject = %message.subject,
+                        trace_id,
+                        %error,
+                        "event handler failed",
+                    );
+                    continue;
+                }
+                observation.finish("ok");
             }
         });
         return Ok(ServiceEventListenerHandle::new(
@@ -3332,6 +3445,41 @@ fn remove_service_event_listeners(event_listeners: &SharedDurableEventListeners)
     }
 }
 
+enum DurableRetryOutcome {
+    Continue,
+    Stop,
+}
+
+async fn wait_durable_retry(
+    drain: &EventDrain,
+    manager: &crate::client::TransportGenerationManager,
+    backoff: &mut crate::retry::Backoff,
+    log_limit: &mut crate::retry::LogLimit,
+    consumer: &str,
+    error: &TrellisClientError,
+    phase: &str,
+) -> Result<DurableRetryOutcome, ServiceRuntimeError> {
+    let delay = backoff.failed();
+    if let Some(suppressed) = log_limit.admit() {
+        tracing::warn!(
+            %consumer,
+            %phase,
+            %error,
+            suppressed,
+            retry_ms = delay.as_millis() as u64,
+            "durable event consumer unavailable; retrying",
+        );
+    }
+    tokio::select! {
+        biased;
+        () = drain.draining() => Ok(DurableRetryOutcome::Stop),
+        cause = manager.pace_or_terminal(delay) => match cause {
+            Some(cause) => Err(cause.client_error().into()),
+            None => Ok(DurableRetryOutcome::Continue),
+        }
+    }
+}
+
 async fn run_durable_event_pull_loop(
     client: Arc<TrellisClient>,
     auth: LocalAuthVerifier,
@@ -3344,6 +3492,12 @@ async fn run_durable_event_pull_loop(
     // are settled.
     let _running = drain.enter();
     let manager = client.transport_generations();
+    // Initial 100 ms backoff matches consumer provisioning cadence and caps at 30 s.
+    let mut attach_backoff = crate::retry::Backoff::new(
+        Duration::from_millis(DURABLE_EVENT_CONSUMER_RETRY_MS),
+        Duration::from_secs(30),
+    );
+    let mut attach_log_limit = crate::retry::LogLimit::default();
     // The service serves only once the broker has this loop's consumers, the
     // original and the replay one; until then a delivery has nowhere to go.
     let consumers = [&config.subscribe_options, &config.replay_subscribe_options];
@@ -3371,17 +3525,36 @@ async fn run_durable_event_pull_loop(
         }
         .await;
         match found {
-            Ok(()) => break,
-            Err(error) if is_missing_durable_event_consumer_error(&error) => {
-                tokio::time::sleep(Duration::from_millis(DURABLE_EVENT_CONSUMER_RETRY_MS)).await;
+            Ok(()) => {
+                if attach_log_limit.recovered() {
+                    tracing::info!(
+                        consumer = %config.key.durable_name,
+                        "durable event consumer attached",
+                    );
+                }
+                break;
             }
-            Err(error) if durable_event_transport_error_is_retryable(&error) => {
-                if let Some(cause) = manager
-                    .pace_or_terminal(Duration::from_millis(DURABLE_EVENT_CONSUMER_RETRY_MS))
-                    .await
+            Err(error)
+                if is_missing_durable_event_consumer_error(&error)
+                    || durable_event_transport_error_is_retryable(&error) =>
+            {
+                match wait_durable_retry(
+                    &drain,
+                    &manager,
+                    &mut attach_backoff,
+                    &mut attach_log_limit,
+                    &config.key.durable_name,
+                    &error,
+                    "attach",
+                )
+                .await
                 {
-                    attaching.failed();
-                    return Err(cause.client_error().into());
+                    Ok(DurableRetryOutcome::Stop) => return Ok(()),
+                    Ok(DurableRetryOutcome::Continue) => {}
+                    Err(terminal) => {
+                        attaching.failed();
+                        return Err(terminal);
+                    }
                 }
             }
             Err(error) => {
@@ -3398,12 +3571,18 @@ async fn run_durable_event_pull_loop(
     }
     let mut replay = false;
     let mut original_consumer_opened = false;
+    // Initial 100 ms backoff preserves fast transient recovery and caps at 30 s.
+    let mut retry_backoff = crate::retry::Backoff::new(
+        Duration::from_millis(DURABLE_EVENT_CONSUMER_RETRY_MS),
+        Duration::from_secs(30),
+    );
+    let mut retry_log_limit = crate::retry::LogLimit::default();
     // Transient transport recovery is paced by the logical connection, not an
     // arbitrary per-loop window: the durable intake keeps consuming while a
     // usable generation returns, and stops only on an authoritative logical
     // terminal cause. Application errors and a missing durable consumer keep
     // their own fail-fast paths below.
-    let mut settle_failure = false;
+    let mut settle_failure: Option<TrellisClientError> = None;
     // A message-settle transport failure (ack/nak/term/progress) enters the same
     // paced recovery instead of tearing down the service runtime; a permanent
     // protocol failure still propagates. Application handler failures are handled
@@ -3414,7 +3593,7 @@ async fn run_durable_event_pull_loop(
                 Ok(value) => value,
                 Err(error) => {
                     if durable_event_transport_error_is_retryable(&error) {
-                        settle_failure = true;
+                        settle_failure = Some(error);
                         break $label;
                     }
                     return Err(error.into());
@@ -3460,23 +3639,22 @@ async fn run_durable_event_pull_loop(
                     &error,
                     is_replay,
                     original_consumer_opened,
-                ) =>
+                ) || durable_event_transport_error_is_retryable(&error) =>
             {
-                tokio::time::sleep(Duration::from_millis(DURABLE_EVENT_CONSUMER_RETRY_MS)).await;
-                continue;
-            }
-            // A revoked or refreshing authorization context and a recovering
-            // transport generation are transient for a durable intake loop: it
-            // must keep consuming rather than tear down the whole service runtime,
-            // and stops only on an authoritative logical terminal cause.
-            Err(error) if durable_event_transport_error_is_retryable(&error) => {
-                if let Some(cause) = manager
-                    .pace_or_terminal(Duration::from_millis(DURABLE_EVENT_CONSUMER_RETRY_MS))
-                    .await
+                match wait_durable_retry(
+                    &drain,
+                    &manager,
+                    &mut retry_backoff,
+                    &mut retry_log_limit,
+                    &config.key.durable_name,
+                    &error,
+                    "open",
+                )
+                .await?
                 {
-                    return Err(cause.client_error().into());
+                    DurableRetryOutcome::Stop => return Ok(()),
+                    DurableRetryOutcome::Continue => continue,
                 }
-                continue;
             }
             Err(error) => return Err(error.into()),
         };
@@ -3489,29 +3667,47 @@ async fn run_durable_event_pull_loop(
             // The bounded pull owns its subscription until the broker completes
             // delivery or expiry; a local timer must not abandon an issued pull.
             let Some(result) = messages.next().await else {
+                retry_backoff.succeeded();
+                if retry_log_limit.recovered() {
+                    tracing::info!(
+                        consumer = %config.key.durable_name,
+                        "durable event consumer recovered",
+                    );
+                }
                 break;
             };
             let message = match result {
-                Ok(message) => message,
+                Ok(message) => {
+                    retry_backoff.succeeded();
+                    if retry_log_limit.recovered() {
+                        tracing::info!(
+                            consumer = %config.key.durable_name,
+                            "durable event consumer recovered",
+                        );
+                    }
+                    message
+                }
                 Err(error)
                     if missing_durable_event_consumer_is_retryable(
                         &error,
                         is_replay,
                         original_consumer_opened,
-                    ) =>
+                    ) || durable_event_transport_error_is_retryable(&error) =>
                 {
-                    tokio::time::sleep(Duration::from_millis(DURABLE_EVENT_CONSUMER_RETRY_MS))
-                        .await;
-                    break;
-                }
-                Err(error) if durable_event_transport_error_is_retryable(&error) => {
-                    if let Some(cause) = manager
-                        .pace_or_terminal(Duration::from_millis(DURABLE_EVENT_CONSUMER_RETRY_MS))
-                        .await
+                    match wait_durable_retry(
+                        &drain,
+                        &manager,
+                        &mut retry_backoff,
+                        &mut retry_log_limit,
+                        &config.key.durable_name,
+                        &error,
+                        "receive",
+                    )
+                    .await?
                     {
-                        return Err(cause.client_error().into());
+                        DurableRetryOutcome::Stop => return Ok(()),
+                        DurableRetryOutcome::Continue => break,
                     }
-                    break;
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -3522,11 +3718,20 @@ async fn run_durable_event_pull_loop(
                 return Ok(());
             }
             let mut replay_envelope = if is_replay {
-                Some(
-                    serde_json::from_slice::<ConsumerReplayEnvelope>(message.payload()).map_err(
-                        |error| TrellisClientError::EventSubscriptionProtocol(error.to_string()),
-                    )?,
-                )
+                match serde_json::from_slice::<ConsumerReplayEnvelope>(message.payload()) {
+                    Ok(envelope) => Some(envelope),
+                    Err(error) => {
+                        tracing::error!(
+                            consumer = %config.key.durable_name,
+                            subject = %message.subject(),
+                            stream_sequence = message.stream_sequence().ok(),
+                            %error,
+                            "terminating malformed durable replay envelope",
+                        );
+                        settle!('batch, message.term().await);
+                        continue;
+                    }
+                }
             } else {
                 None
             };
@@ -3868,7 +4073,7 @@ async fn run_durable_event_pull_loop(
                             // finish before the batch is re-opened.
                             if let Err(error) = message.ack_progress().await {
                                 if durable_event_transport_error_is_retryable(&error) {
-                                    settle_failure = true;
+                                    settle_failure = Some(error);
                                 } else {
                                     return Err(error.into());
                                 }
@@ -3982,13 +4187,19 @@ async fn run_durable_event_pull_loop(
         // re-open the durable consumer on the current generation and let the
         // broker redeliver the unacknowledged message. A permanent error already
         // returned; only an authoritative logical terminal ends the loop.
-        if settle_failure {
-            settle_failure = false;
-            if let Some(cause) = manager
-                .pace_or_terminal(Duration::from_millis(DURABLE_EVENT_CONSUMER_RETRY_MS))
-                .await
+        if let Some(error) = settle_failure.take() {
+            if let DurableRetryOutcome::Stop = wait_durable_retry(
+                &drain,
+                &manager,
+                &mut retry_backoff,
+                &mut retry_log_limit,
+                &config.key.durable_name,
+                &error,
+                "settle",
+            )
+            .await?
             {
-                return Err(cause.client_error().into());
+                return Ok(());
             }
         }
     }

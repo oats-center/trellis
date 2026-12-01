@@ -12,7 +12,7 @@ import {
 } from "./cleanup.ts";
 import type { ReservedPort } from "./ports.ts";
 
-const DEFAULT_OUTPUT_TAIL_CHARS = 8_192;
+const DEFAULT_OUTPUT_TAIL_CHARS = 65_536;
 const READINESS_POLL_INTERVAL_MS = 25;
 const READINESS_FETCH_TIMEOUT_MS = 250;
 const GROUP_EXIT_TIMEOUT_MS = 10_000;

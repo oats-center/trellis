@@ -2223,9 +2223,12 @@ pub(crate) async fn import(
         match (carries_state, check) {
             (false, _) => Ok(None),
             (true, true) => crate::platform::state::existing_store(&jetstream).await,
-            (true, false) => crate::platform::state::open_store(&jetstream)
-                .await
-                .map(Some),
+            (true, false) => crate::platform::state::open_store(
+                &jetstream,
+                storage.authority.settings.jetstream_replicas,
+            )
+            .await
+            .map(Some),
         }
         .map_err(|error| AuthError::Broker(error.to_string()))?
     };

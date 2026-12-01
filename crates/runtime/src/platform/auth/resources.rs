@@ -587,6 +587,7 @@ pub(super) async fn materialize(
         return Ok(None);
     };
     let jetstream = async_nats::jetstream::new(operational.clone());
+    let replicas = store.settings.jetstream_replicas;
     // Empty projections are valid only after inspecting the installed declaration set.
     let mut bindings = ServiceResourceBindings::default();
     // Each broker call below builds its own large configuration; on the heap
@@ -688,6 +689,14 @@ pub(super) async fn materialize(
                         {
                             return Err(foreign(&format!("bucket {key_bucket}")));
                         }
+                        if config.num_replicas != replicas {
+                            let mut updated = config.clone();
+                            updated.num_replicas = replicas;
+                            jetstream
+                                .update_stream(updated)
+                                .await
+                                .map_err(|error| AuthError::Broker(error.to_string()))?;
+                        }
                     }
                     Err(error)
                         if matches!(
@@ -707,6 +716,7 @@ pub(super) async fn materialize(
                                 description: key_marker,
                                 history: 1,
                                 storage: async_nats::jetstream::stream::StorageType::File,
+                                num_replicas: replicas,
                                 ..Default::default()
                             })
                             .await
@@ -828,6 +838,7 @@ pub(super) async fn materialize(
                             description: Some(marker.clone()),
                             max_age: Duration::from_millis(allocation.ttl_ms as u64),
                             storage: async_nats::jetstream::stream::StorageType::File,
+                            num_replicas: replicas,
                             ..Default::default()
                         })
                         .await
@@ -858,8 +869,9 @@ pub(super) async fn materialize(
             if ttl != Duration::ZERO && (config.max_age == Duration::ZERO || ttl < config.max_age) {
                 return Err(AuthError::Invalid("potential_data_loss".into()));
             }
-            if ttl != config.max_age {
+            if ttl != config.max_age || config.num_replicas != replicas {
                 config.max_age = ttl;
+                config.num_replicas = replicas;
                 jetstream
                     .update_stream(config)
                     .await
@@ -910,6 +922,7 @@ pub(super) async fn materialize(
                         history: allocation.history,
                         max_age: Duration::from_millis(allocation.ttl_ms as u64),
                         storage: async_nats::jetstream::stream::StorageType::File,
+                        num_replicas: replicas,
                         ..Default::default()
                     })
                     .await
@@ -934,10 +947,14 @@ pub(super) async fn materialize(
         {
             return Err(AuthError::Invalid("potential_data_loss".into()));
         }
-        if allocation.history != status.history() || desired_ttl != status.max_age() {
+        if allocation.history != status.history()
+            || desired_ttl != status.max_age()
+            || status.info.config.num_replicas != replicas
+        {
             let mut config = status.info.config.clone();
             config.max_messages_per_subject = allocation.history;
             config.max_age = desired_ttl;
+            config.num_replicas = replicas;
             jetstream
                 .update_stream(config)
                 .await

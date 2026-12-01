@@ -382,7 +382,8 @@ pub struct Router {
     handlers: HashMap<String, Arc<Route>>,
     provider_deployment_id: Option<String>,
     provider_instance_id: Option<String>,
-    operation_recoveries: Vec<OperationRecovery>,
+    operation_schema_validators: Vec<OperationSchemaValidator>,
+    operation_recoveries: Vec<super::operations::OperationRecoveryCallback>,
     /// Live owner for Live/Operation observation routes on this connection.
     ///
     /// Shared so a route registered before its owner is installed still
@@ -393,7 +394,7 @@ pub struct Router {
 /// Future produced by one route handler invocation.
 type HandlerFuture = BoxFuture<'static, Result<HandlerResponse, ServerError>>;
 
-type OperationRecovery = Box<dyn Fn() -> BoxFuture<'static, Result<(), ServerError>> + Send + Sync>;
+type OperationSchemaValidator = Box<dyn Fn() -> Result<(), ServerError> + Send + Sync>;
 
 impl Router {
     fn route(&self, subject: &str) -> Option<&Route> {
@@ -887,14 +888,16 @@ impl Router {
         let schemas = Arc::new(PreparedOperationSchemas::new::<D>());
         let start_schemas = Arc::clone(&schemas);
         let control_schemas = Arc::clone(&schemas);
-        self.operation_recoveries.push(Box::new(move || {
-            let provider = Arc::clone(&provider);
-            let schemas = Arc::clone(&schemas);
-            Box::pin(async move {
-                schemas.get()?;
-                provider.recover().await
-            })
+        let schema_provider = Arc::clone(&provider);
+        let validator_schemas = Arc::clone(&schemas);
+        self.operation_schema_validators.push(Box::new(move || {
+            validator_schemas.get()?;
+            schema_provider.validate_schemas()
         }));
+        self.operation_recoveries
+            .push(Arc::new(move |support, records| {
+                provider.recover_records(support, records);
+            }));
         let subject = D::SUBJECT.to_owned();
         let live_owner = Arc::clone(&self.live_owner);
         let caller_capabilities = self.descriptor_capabilities(D::CALLER_CAPABILITIES);
@@ -1122,12 +1125,17 @@ impl Router {
         self.register_operation_routes::<D, P>(Arc::new(provider));
     }
 
-    #[doc(hidden)]
-    pub async fn recover_operations(&self) -> Result<(), ServerError> {
-        for recover in &self.operation_recoveries {
-            recover().await?;
+    pub(crate) fn validate_operation_schemas(&self) -> Result<(), ServerError> {
+        for validate in &self.operation_schema_validators {
+            validate()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn operation_recovery_handlers(
+        &self,
+    ) -> Vec<super::operations::OperationRecoveryCallback> {
+        self.operation_recoveries.clone()
     }
 
     /// Dispatch one request to the registered handler for its subject.

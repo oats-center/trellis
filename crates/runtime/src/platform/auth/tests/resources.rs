@@ -728,3 +728,299 @@ fn typed_status_reports_committed_retirement_and_keeps_issued_authority() {
         issued.authority
     );
 }
+
+#[tokio::test]
+async fn three_node_cluster_replicates_provisioned_service_and_operation_stores_and_converges_r1() {
+    use futures_util::StreamExt;
+    use trellis_runtime_apis::types::{AuthDeploymentCreateRequest, AuthInstanceProvisionRequest};
+
+    let cluster_dir = tempfile::tempdir().unwrap();
+    let mut reservations = Vec::with_capacity(9);
+    for _ in 0..9 {
+        reservations.push(trellis_local_nats::ReservedPort::reserve().unwrap());
+    }
+    let client_ports = [
+        reservations[0].port(),
+        reservations[1].port(),
+        reservations[2].port(),
+    ];
+    let route_ports = [
+        reservations[3].port(),
+        reservations[4].port(),
+        reservations[5].port(),
+    ];
+    let monitor_ports = [
+        reservations[6].port(),
+        reservations[7].port(),
+        reservations[8].port(),
+    ];
+    let binary =
+        std::env::var_os("TRELLIS_NATS_SERVER_BIN").unwrap_or_else(|| "nats-server".into());
+    for i in 0..3 {
+        let store_dir = cluster_dir.path().join(format!("data-{i}"));
+        let routes = (0..3)
+            .filter(|other| *other != i)
+            .map(|other| format!("nats-route://127.0.0.1:{}", route_ports[other]))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let conf = format!(
+            "server_name: nats-{}\nlisten: 127.0.0.1:{}\nhttp: 127.0.0.1:{}\n\
+            jetstream {{\n  store_dir: {}\n}}\n\
+            cluster {{\n  name: trellis-auth-test\n  listen: 127.0.0.1:{}\n  routes: [{routes}]\n}}\n",
+            i + 1,
+            client_ports[i],
+            monitor_ports[i],
+            serde_json::to_string(&store_dir.display().to_string()).unwrap(),
+            route_ports[i],
+        );
+        std::fs::write(
+            cluster_dir.path().join(format!("nats-{}.conf", i + 1)),
+            conf,
+        )
+        .unwrap();
+    }
+    drop(reservations);
+
+    let mut servers = Vec::with_capacity(3);
+    for i in 0..3 {
+        let server = tokio::process::Command::new(&binary)
+            .arg("-c")
+            .arg(cluster_dir.path().join(format!("nats-{}.conf", i + 1)))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("producer-resolved NATS executable");
+        servers.push(server);
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if let Ok(mut sock) = tokio::net::TcpStream::connect(("127.0.0.1", monitor_ports[0])).await
+        {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let req = format!(
+                "GET /jsz HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                monitor_ports[0]
+            );
+            if sock.write_all(req.as_bytes()).await.is_ok() {
+                let mut raw = Vec::new();
+                if sock.read_to_end(&mut raw).await.is_ok() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if let Ok(json) =
+                            serde_json::from_slice::<serde_json::Value>(&raw[pos + 4..])
+                        {
+                            let size = json["meta_cluster"]["cluster_size"].as_u64().unwrap_or(0);
+                            let leader = json["meta_cluster"]["leader"].as_str().unwrap_or("");
+                            if size == 3 && !leader.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "3-node NATS cluster never elected JetStream leader"
+        );
+        for server in &mut servers {
+            assert!(server.try_wait().unwrap().is_none(), "NATS exited early");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    let nats = async_nats::connect(format!("nats://127.0.0.1:{}", client_ports[0]))
+        .await
+        .unwrap();
+    let jetstream = async_nats::jetstream::new(nats.clone());
+
+    let f = fixture();
+    // Converge JOBS_WORK at R=3 so job consumer materialization works against the cluster.
+    let jobs_config = crate::RuntimeConfig::from_toml_str(&format!(
+        "[nats]\nservers = \"nats://127.0.0.1:{}\"\nreplicas = 3\n",
+        client_ports[0]
+    ))
+    .unwrap();
+    crate::resources::ExpectedRuntimeResources::for_mode(
+        crate::RuntimeMode::All,
+        &jobs_config,
+        async_nats::jetstream::stream::StorageType::File,
+    )
+    .converge_streams(nats.clone(), &crate::capacity::Shortages::default())
+    .await
+    .unwrap();
+
+    let source = r#"
+        model Payload { value: string; }
+        model OpInput { value: string; }
+        model OpOutput { value: string; }
+        model OpUpdate { step: string; }
+        api svc@v1 {
+          title "Replicated"; description "Replicated resources";
+          operation Run { input OpInput; output OpOutput; progress OpUpdate; }
+          capabilities { capability ops.run { title "Use"; description "Use"; grants "Use"; allows { operation Run; } } }
+        }
+        service ClusterSvc {
+          kv cache { title "Cache"; description "Replicated KV"; schema Payload; history 2; ttl 0; desired_max_value 16KiB; }
+          store blobs { title "Blobs"; description "Replicated store"; ttl 0; desired_max_object 1KiB; }
+          job work { title "Work"; description "Keyed work"; payload Payload; key_concurrency { path value; policy queue; } }
+          implements svc;
+        }
+    "#;
+    let graph = compile_project(
+        &PackageManifest {
+            package: PackageMetadata {
+                name: "acme".into(),
+                workspace: None,
+                version: "1.0.0".parse().unwrap(),
+            },
+            sources: BTreeMap::from([("main".into(), "main.trellis".into())]),
+            dependencies: BTreeMap::new(),
+            generate: GenerateConfig::default(),
+        },
+        vec![SourceUnit {
+            alias: "main".into(),
+            path: PathBuf::from("main.trellis"),
+            source: source.into(),
+        }],
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let package = PackageEvidence {
+        root_package: graph.root().to_string(),
+        root_digest: graph.root_digest().into(),
+        packages: vec![PackageSourceEvidence {
+            name: graph.root().to_string(),
+            version: graph.root_package().version().clone(),
+            digest: graph.root_digest().into(),
+            source: canonical_package(&graph, graph.root(), CanonicalMode::Presentation).unwrap(),
+        }],
+    };
+    let svc_part = graph
+        .root_package()
+        .participants()
+        .values()
+        .find(|p| p.name() == "ClusterSvc")
+        .unwrap();
+    let create: AuthDeploymentCreateRequest = serde_json::from_value(serde_json::json!({
+        "packageEvidence": package,
+        "participantId": svc_part.identity().as_str(),
+        "kind": "service",
+        "title": "ClusterSvc",
+        "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
+    }))
+    .unwrap();
+
+    // Step A: materialize first under R=1 (simulating a pre-fix / 1-node deployment),
+    // then reopen with R=3 and verify in-place convergence.
+    let store_r1 = f.store;
+    let deployed = super::super::rpc_deployments::create_deployment(
+        &store_r1,
+        &mutation(&f.admin, &create),
+        &create,
+        NOW,
+    )
+    .unwrap();
+    let deployment = deployed.deployment.deployment_id.to_string();
+    let provision: AuthInstanceProvisionRequest = serde_json::from_value(serde_json::json!({
+        "deploymentId": deployment,
+        "identityPublicKey": URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&[91; 32]).verifying_key().as_bytes()),
+        "title": "Cluster instance",
+        "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
+    }))
+    .unwrap();
+    super::super::rpc_deployments::provision_service_instance(
+        &store_r1,
+        &nats,
+        &mutation(&f.admin, &provision),
+        &provision,
+        NOW,
+    )
+    .await
+    .unwrap();
+    let bindings_r1 =
+        super::super::resources::materialize_native_kv(&store_r1, &nats, &deployment, NOW + 1)
+            .await
+            .unwrap();
+    let kv_stream = format!("KV_{}", bindings_r1.kv["cache"].bucket);
+    let obj_stream = format!("OBJ_{}", bindings_r1.store["blobs"].name);
+    let jobs_ns = &bindings_r1.jobs.as_ref().unwrap().namespace;
+    let jobs_keys_stream = format!("KV_JOBS_KEYS_{jobs_ns}");
+    let op_kv_stream = format!("KV_trellis_operations_{deployment}");
+    let op_obj_stream = format!("OBJ_trellis_operation_staging_{deployment}");
+
+    for stream_name in [
+        &kv_stream,
+        &obj_stream,
+        &jobs_keys_stream,
+        &op_kv_stream,
+        &op_obj_stream,
+    ] {
+        let replicas = jetstream
+            .get_stream(stream_name)
+            .await
+            .unwrap()
+            .info()
+            .await
+            .unwrap()
+            .config
+            .num_replicas;
+        assert_eq!(replicas, 1, "{stream_name} should initially be R=1");
+    }
+
+    drop(store_r1);
+    let store_r3 = Arc::new(crate::platform::auth::tests::open_with_replicas(
+        &f.directory,
+        SigningKey::from_bytes(&[42; 32]),
+        3,
+    ));
+    let bindings_r3 =
+        super::super::resources::materialize_native_kv(&store_r3, &nats, &deployment, NOW + 2)
+            .await
+            .unwrap();
+    assert_eq!(
+        bindings_r3.kv["cache"].bucket,
+        bindings_r1.kv["cache"].bucket
+    );
+
+    // Verify all 5 stores converged to R=3 and work across cluster nodes.
+    for stream_name in [
+        &kv_stream,
+        &obj_stream,
+        &jobs_keys_stream,
+        &op_kv_stream,
+        &op_obj_stream,
+    ] {
+        let mut stream = jetstream.get_stream(stream_name).await.unwrap();
+        let info = stream.info().await.unwrap();
+        assert_eq!(
+            info.config.num_replicas, 3,
+            "{stream_name} must converge to R=3"
+        );
+    }
+    // Write on node1 and read on node2 to verify cluster replication works end-to-end.
+    jetstream
+        .get_key_value(&bindings_r3.kv["cache"].bucket)
+        .await
+        .unwrap()
+        .put("k", b"v".as_slice().into())
+        .await
+        .unwrap();
+    let node2 = async_nats::connect(format!("nats://127.0.0.1:{}", client_ports[1]))
+        .await
+        .unwrap();
+    let val = async_nats::jetstream::new(node2)
+        .get_key_value(&bindings_r3.kv["cache"].bucket)
+        .await
+        .unwrap()
+        .get("k")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(val.as_ref(), b"v");
+    let _ = futures_util::stream::iter(servers.iter_mut()).count().await;
+    for mut server in servers {
+        let _ = server.kill().await;
+    }
+}

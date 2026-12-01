@@ -96,7 +96,7 @@ impl NatsJobWaiter {
     pub async fn get(&self, seed: Job) -> Result<Job, JobsError> {
         let events = super::history::read(&self.client, &self.queue.queue_type, &seed.id)
             .await
-            .map_err(jobs_message)?;
+            .map_err(|error| jobs_message(error.to_string()))?;
         Ok(events.into_iter().fold(seed, |current, (_, event)| {
             apply_lifecycle_event(&current, &event)
         }))
@@ -159,7 +159,7 @@ impl NatsJobWaiter {
             })?;
         let latest = super::history::read(&self.client, &self.queue.queue_type, &job_id)
             .await
-            .map_err(jobs_message)?
+            .map_err(|error| jobs_message(error.to_string()))?
             .pop()
             .map(|(_, event)| event);
         let mut attempt = 0;

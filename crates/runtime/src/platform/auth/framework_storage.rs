@@ -210,6 +210,7 @@ pub(super) async fn materialize_operations(
     };
     let bindings = OperationStorage::of(deployment);
     let jetstream = async_nats::jetstream::new(operational.clone());
+    let replicas = store.settings.jetstream_replicas;
     for (bucket, object_store) in [(&bindings.repository, false), (&bindings.staging, true)] {
         let marker = marker(deployment, object_store);
         let stream_name = format!("{}_{bucket}", if object_store { "OBJ" } else { "KV" });
@@ -233,6 +234,7 @@ pub(super) async fn materialize_operations(
                             bucket: bucket.clone(),
                             description: Some(marker.clone()),
                             storage: async_nats::jetstream::stream::StorageType::File,
+                            num_replicas: replicas,
                             ..Default::default()
                         })
                         .await
@@ -244,6 +246,7 @@ pub(super) async fn materialize_operations(
                             description: marker.clone(),
                             history: 1,
                             storage: async_nats::jetstream::stream::StorageType::File,
+                            num_replicas: replicas,
                             ..Default::default()
                         })
                         .await
@@ -282,6 +285,14 @@ pub(super) async fn materialize_operations(
                 in place",
                 config.name
             )));
+        }
+        if config.num_replicas != replicas {
+            let mut updated = config.clone();
+            updated.num_replicas = replicas;
+            jetstream
+                .update_stream(updated)
+                .await
+                .map_err(|error| AuthError::Broker(error.to_string()))?;
         }
     }
     let selected = deployment.to_owned();

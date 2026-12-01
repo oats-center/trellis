@@ -692,11 +692,6 @@ where
     result
 }
 
-fn parse_work_payload_job(payload: &[u8]) -> Option<Job> {
-    let event = serde_json::from_slice::<JobEvent>(payload).ok()?;
-    job_from_work_event(&event)
-}
-
 struct WorkerLoopResources<P, M>
 where
     P: JobEventPublisher,
@@ -815,7 +810,8 @@ where
             }
         };
         let payload = message.payload.clone();
-        let parsed_job = parse_work_payload_job(&payload);
+        let work_event = serde_json::from_slice::<JobEvent>(&payload);
+        let parsed_job = work_event.as_ref().ok().and_then(job_from_work_event);
         let source_sequence = message
             .headers
             .as_ref()
@@ -872,9 +868,47 @@ where
                 continue;
             }
         };
-        let Some(mut parsed_job) = parsed_job else {
-            message.ack().await.map_err(map_ack_error)?;
-            continue;
+        let work_event = match work_event {
+            Ok(event) => event,
+            Err(error) => {
+                tracing::error!(
+                    stream = JOBS_STREAM,
+                    subject = %message.subject,
+                    queue = %queue.queue_type,
+                    %error,
+                    "terminating undecodable job work payload",
+                );
+                message
+                    .ack_with(AckKind::Term)
+                    .await
+                    .map_err(map_ack_error)?;
+                continue;
+            }
+        };
+        let mut parsed_job = match parsed_job {
+            Some(job) => job,
+            None if matches!(
+                work_event.event_type,
+                JobEventType::Created | JobEventType::Retried
+            ) =>
+            {
+                tracing::error!(
+                    stream = JOBS_STREAM,
+                    subject = %message.subject,
+                    job_id = %work_event.job_id,
+                    queue = %queue.queue_type,
+                    "terminating invalid job work event",
+                );
+                message
+                    .ack_with(AckKind::Term)
+                    .await
+                    .map_err(map_ack_error)?;
+                continue;
+            }
+            None => {
+                message.ack().await.map_err(map_ack_error)?;
+                continue;
+            }
         };
         let job_cancellation = JobCancellationToken::new();
         if cancellation.is_host_shutdown() {
@@ -916,14 +950,7 @@ where
         };
         let job_key = job_key(&parsed_job.service, &parsed_job.job_type, &parsed_job.id);
         let work_sequence = source_sequence.unwrap_or(stream_sequence);
-        let work_event = serde_json::from_slice::<JobEvent>(&payload).map_err(|error| {
-            RuntimeWorkerError::LifecycleDecode {
-                stream: JOBS_STREAM.to_owned(),
-                subject: message.subject.to_string(),
-                details: error.to_string(),
-            }
-        })?;
-        let decision = stream_work_decision(
+        let decision = match stream_work_decision(
             &lifecycle_stream,
             &queue.publish_prefix,
             &mut parsed_job,
@@ -931,7 +958,31 @@ where
             work_event.event_type,
             history_client.as_deref(),
         )
-        .await?;
+        .await
+        {
+            Ok(decision) => decision,
+            Err(RuntimeWorkerError::LifecycleDecode {
+                stream,
+                subject,
+                details,
+            }) => {
+                tracing::error!(
+                    stream = %stream,
+                    subject = %subject,
+                    job_id = %parsed_job.id,
+                    queue = %queue.queue_type,
+                    error = %details,
+                    "terminating job with corrupt lifecycle event",
+                );
+                cancellation_registry.clear_pending(&job_key);
+                message
+                    .ack_with(AckKind::Term)
+                    .await
+                    .map_err(map_ack_error)?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if decision == ProjectedWorkDecision::OldRunAck {
             // The newer run shares this job ID. Retire only this old delivery,
             // never its successor's keyed reservation or cancellation state.
@@ -986,7 +1037,7 @@ where
         if let (Some(coordinator), Some(active_key)) =
             (key_coordinator.as_ref(), active_key.as_ref())
         {
-            let settled = stream_work_decision(
+            let settled = match stream_work_decision(
                 &lifecycle_stream,
                 &queue.publish_prefix,
                 &mut parsed_job,
@@ -994,7 +1045,32 @@ where
                 work_event.event_type,
                 history_client.as_deref(),
             )
-            .await?;
+            .await
+            {
+                Ok(settled) => settled,
+                Err(RuntimeWorkerError::LifecycleDecode {
+                    stream,
+                    subject,
+                    details,
+                }) => {
+                    tracing::error!(
+                        stream = %stream,
+                        subject = %subject,
+                        job_id = %parsed_job.id,
+                        queue = %queue.queue_type,
+                        error = %details,
+                        "terminating job with corrupt lifecycle event",
+                    );
+                    release_key_lease(coordinator, active_key, &manager.now_iso()).await?;
+                    cancellation_registry.clear_pending(&job_key);
+                    message
+                        .ack_with(AckKind::Term)
+                        .await
+                        .map_err(map_ack_error)?;
+                    continue 'work;
+                }
+                Err(error) => return Err(error),
+            };
             if settled != ProjectedWorkDecision::Process {
                 release_key_lease(coordinator, active_key, &manager.now_iso()).await?;
                 cancellation_registry.clear_pending(&job_key);
@@ -1748,10 +1824,21 @@ async fn stream_work_decision(
     let mut transitions = if let Some(client) = history_client {
         super::history::read(client, &work.job_type, &work.id)
             .await
-            .map_err(|details| RuntimeWorkerError::LifecycleRead {
-                stream: JOBS_STREAM.into(),
-                subject: format!("{publish_prefix}.{}.*", work.id),
-                details,
+            .map_err(|error| match error {
+                super::history::HistoryReadError::Read(details) => {
+                    RuntimeWorkerError::LifecycleRead {
+                        stream: JOBS_STREAM.into(),
+                        subject: format!("{publish_prefix}.{}.*", work.id),
+                        details,
+                    }
+                }
+                super::history::HistoryReadError::Decode { sequence, details } => {
+                    RuntimeWorkerError::LifecycleDecode {
+                        stream: JOBS_STREAM.into(),
+                        subject: format!("{publish_prefix}.{}.* (seq {sequence})", work.id),
+                        details,
+                    }
+                }
             })?
     } else {
         let canonical = job_event_subject(
@@ -2239,6 +2326,7 @@ where
                     let mut availability = owner.manager.watch_own_availability();
                     let mut backoff =
                         crate::retry::Backoff::new(WORKER_RETRY_MIN, WORKER_RETRY_MAX);
+                    let mut log_limit = crate::retry::LogLimit::default();
                     loop {
                         let changed = owner.sources_changed.notified();
                         if owner.cancellation.is_cancelled() {
@@ -2339,6 +2427,13 @@ where
                         drop(reservation);
                         let Err(error) = result else {
                             backoff.succeeded();
+                            if log_limit.recovered() {
+                                tracing::info!(
+                                    queue = %queue_type,
+                                    slot = worker_index,
+                                    "job worker receive recovered",
+                                );
+                            }
                             continue;
                         };
                         // Physical loss belongs to the receiving work. It may
@@ -2358,13 +2453,16 @@ where
                                 | RuntimeWorkerError::KeyCoordinator(_)
                         ) {
                             let retry_delay = backoff.failed();
-                            tracing::warn!(
-                                queue = %queue_type,
-                                slot = worker_index,
-                                %error,
-                                retry_ms = retry_delay.as_millis() as u64,
-                                "job worker receive failed; retrying"
-                            );
+                            if let Some(suppressed) = log_limit.admit() {
+                                tracing::warn!(
+                                    queue = %queue_type,
+                                    slot = worker_index,
+                                    %error,
+                                    suppressed,
+                                    retry_ms = retry_delay.as_millis() as u64,
+                                    "job worker receive failed; retrying",
+                                );
+                            }
                             tokio::select! {
                                 _ = owner.cancellation.cancelled() => break,
                                 _ = tokio::time::sleep(retry_delay) => {}
@@ -4044,5 +4142,178 @@ mod tests {
 
         assert!(token.is_host_shutdown());
         assert!(!token.is_job_cancelled());
+    }
+
+    #[tokio::test]
+    async fn worker_terminates_poison_work_and_lifecycle_messages_without_stopping() {
+        use crate::jobs::bindings::JobsBinding;
+        use crate::jobs::{TrellisJobEventPublisher, TrellisJobMetaSource};
+        use async_nats::jetstream::{consumer, stream};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let source = tempfile::tempdir().unwrap();
+        trellis_bootstrap::generate_nats_bootstrap(&trellis_bootstrap::NatsBootstrapOptions::new(
+            source.path(),
+        ))
+        .unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut nats = trellis_local_nats::LocalNats::builder()
+            .binary(trellis_local_nats::NatsBinarySource::DownloadPinned)
+            .cache_dir(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/trellis-test-cache"),
+            )
+            .source(source.path())
+            .temporary_state()
+            .ephemeral_ports()
+            .output(trellis_local_nats::NatsOutput::Log {
+                path: state.path().join("nats.log"),
+                mirror: false,
+            })
+            .start()
+            .unwrap();
+        let client = async_nats::ConnectOptions::new()
+            .credentials_file(source.path().join("creds/trellis-auth.creds"))
+            .await
+            .unwrap()
+            .connect(nats.nats_url())
+            .await
+            .unwrap();
+        let js = async_nats::jetstream::new(client.clone());
+        js.create_stream(stream::Config {
+            name: "JOBS".into(),
+            subjects: vec!["jobs.>".into()],
+            allow_direct: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let lifecycle = js.get_stream_no_info("JOBS").await.unwrap();
+        let queue = JobsQueueBinding {
+            queue_type: "work".into(),
+            publish_prefix: "jobs.work".into(),
+            updates_prefix: None,
+            work_subject: "jobs.work.*.created".into(),
+            consumer_name: "poison-isolation".into(),
+            max_deliver: 5,
+            backoff_ms: vec![100],
+            ack_wait_ms: 1_000,
+            default_deadline_ms: None,
+            update: None,
+            key_concurrency: None,
+            queue: None,
+        };
+        let manager = crate::jobs::manager::JobManager::new(
+            TrellisJobEventPublisher::new(client.clone()),
+            JobsBinding {
+                service_name: "documents".into(),
+                namespace: "documents".into(),
+                queues: [("work".into(), queue.clone())].into(),
+            },
+            TrellisJobMetaSource,
+        );
+        // 1) Poison work payload directly on the work consumer subject.
+        js.publish("jobs.work.poison1.created", b"{not json".to_vec().into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        // 2) Valid Created work payload paired with corrupt JSON in its lifecycle history.
+        let poison2_job = manager
+            .create("work", serde_json::json!({"key":"bad"}))
+            .await
+            .unwrap();
+        js.publish(
+            format!("jobs.work.{}.started", poison2_job.id),
+            b"{corrupt lifecycle".to_vec().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+        // 3) Ordinary valid job queued right behind both poison messages.
+        let valid_job = manager
+            .create("work", serde_json::json!({"key":"ok"}))
+            .await
+            .unwrap();
+
+        let mut consumer = lifecycle
+            .create_consumer(consumer::pull::Config {
+                durable_name: Some("poison-isolation".into()),
+                filter_subject: queue.work_subject.clone(),
+                ack_policy: consumer::AckPolicy::Explicit,
+                ack_wait: Duration::from_secs(1),
+                max_deliver: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let cancellation = JobCancellationToken::new();
+        let worker_task = tokio::spawn(super::run_prepared_queue_worker_loop(
+            super::WorkerLoopResources {
+                history_client: None,
+                consumer: consumer.clone(),
+                lifecycle_stream: js.get_stream_no_info("JOBS").await.unwrap(),
+                queue,
+                manager,
+                cancellation: cancellation.clone(),
+                cancellation_registry: Default::default(),
+                key_coordinator: None,
+                _lease: None,
+                retire: None,
+                stopping: None,
+                single_receive: false,
+            },
+            {
+                let runs = Arc::clone(&runs);
+                move |_active| {
+                    let runs = Arc::clone(&runs);
+                    async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, crate::jobs::manager::JobProcessError<String>>(
+                            serde_json::json!({"ok":true}),
+                        )
+                    }
+                }
+            },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let info = consumer.info().await.unwrap();
+                let completed = super::latest_lifecycle_message(
+                    &lifecycle,
+                    &format!("jobs.work.{}.completed", valid_job.id),
+                )
+                .await
+                .unwrap();
+                if info.delivered.consumer_sequence >= 3
+                    && info.num_ack_pending == 0
+                    && completed.is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("worker terminates poison items and completes valid job");
+
+        assert!(
+            !worker_task.is_finished(),
+            "worker loop must remain alive after isolating poison messages"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let final_info = consumer.info().await.unwrap();
+        assert_eq!(final_info.num_ack_pending, 0);
+        assert_eq!(final_info.num_redelivered, 0);
+
+        cancellation.cancel_for_shutdown();
+        let _ = worker_task.await;
+        nats.stop().unwrap();
     }
 }

@@ -562,3 +562,123 @@ async fn cancelled_operation_recovers_cleanup_after_its_provider_process_is_kill
     successor.kill().await.unwrap();
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operation_recovery_stops_on_shutdown_and_error_teardown_closes_runtime() {
+    use trellis_rs::service::ServicePhase;
+    use trellis_test_fixture::participants::trellis_test_fixture_provider::{
+        Participant as OpParticipant, Provider as OpProvider,
+    };
+
+    let mut runtime = TrellisTestRuntime::builder().start().await.unwrap();
+    let admin = administrator(&runtime).await;
+
+    // Case A: Graceful stop of an Operation-backed service stops its single
+    // deployment recovery task and closes every broker connection it opened.
+    let before_graceful = super::broker_connections(&runtime).await;
+    let id_a = runtime
+        .register_service::<OpParticipant>("recovery-graceful-stop")
+        .await
+        .unwrap();
+    let mut service_a = OpParticipant::connect(id_a.connect_options())
+        .await
+        .unwrap();
+    OpProvider::new(&mut service_a)
+        .trellis_test_fixture_echo_v1()
+        .register_work(|_, input, op| async move {
+            op.complete(input).await?;
+            Ok(())
+        });
+    let lifecycle_a = service_a.lifecycle();
+    let run_a = tokio::spawn(service_a.run());
+    assert!(lifecycle_a.ready().await);
+
+    let during_graceful = super::broker_connections(&runtime).await;
+    let service_cids_a: Vec<u64> = during_graceful
+        .into_iter()
+        .filter(|cid| !before_graceful.contains(cid))
+        .collect();
+    assert!(!service_cids_a.is_empty());
+
+    lifecycle_a.stop();
+    run_a.await.unwrap().unwrap();
+    assert_eq!(lifecycle_a.phase(), ServicePhase::Stopped);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let current = super::broker_connections(&runtime).await;
+            if service_cids_a.iter().all(|cid| !current.contains(cid)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("graceful stop closed all service and recovery connections");
+
+    // Case B: Authoritative runtime error teardown (`ended = Some(Err(...))`)
+    // closes native transport, stops recovery, and marks lifecycle Stopped.
+    let before_error = super::broker_connections(&runtime).await;
+    let id_b = runtime
+        .register_service_sharing_apis::<OpParticipant>("recovery-error-teardown")
+        .await
+        .unwrap();
+    let issued: trellis_runtime_apis::types::AuthEnrollmentSecretIssueResponse = admin
+        .enrollment_secrets_issue(&wire(json!({
+            "deploymentId": id_b.deployment_id(),
+            "title": "error-teardown",
+            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
+        })))
+        .await
+        .unwrap();
+    let secret_text = issued.text.expect("issued enrollment secret text");
+    let mut service_b = OpParticipant::connect(id_b.enrolling_options(&secret_text))
+        .await
+        .unwrap();
+    OpProvider::new(&mut service_b)
+        .trellis_test_fixture_echo_v1()
+        .register_work(|_, input, op| async move {
+            op.complete(input).await?;
+            Ok(())
+        });
+    let lifecycle_b = service_b.lifecycle();
+    let run_b = tokio::spawn(service_b.run());
+    assert!(lifecycle_b.ready().await);
+
+    let during_error = super::broker_connections(&runtime).await;
+    let service_cids_b: Vec<u64> = during_error
+        .into_iter()
+        .filter(|cid| !before_error.contains(cid))
+        .collect();
+    assert!(!service_cids_b.is_empty());
+
+    admin
+        .enrollment_secrets_revoke(&wire(json!({
+            "secretId": issued.secret.secret_id,
+            "retireInstances": true,
+            "expectedRevision": issued.secret.revision,
+            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
+        })))
+        .await
+        .unwrap();
+
+    let result_b = tokio::time::timeout(Duration::from_secs(30), run_b)
+        .await
+        .expect("error exit completed")
+        .unwrap();
+    assert!(result_b.is_err());
+    assert_eq!(lifecycle_b.phase(), ServicePhase::Stopped);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let current = super::broker_connections(&runtime).await;
+            if service_cids_b.iter().all(|cid| !current.contains(cid)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("error teardown closed all service and recovery connections");
+
+    drop(admin);
+    runtime.shutdown().await.unwrap();
+}

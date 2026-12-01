@@ -147,6 +147,7 @@ pub(crate) struct AuthSettings {
     pub(crate) issuer_activation_delay_seconds: u32,
     pub(crate) login_lifetime_seconds: u32,
     pub(crate) enforcement_page_size: usize,
+    pub(crate) jetstream_replicas: usize,
 }
 
 impl AuthSettings {
@@ -561,6 +562,7 @@ impl SqliteAuthorizationStore {
                 })?,
             login_lifetime_seconds: 86_400,
             enforcement_page_size: 128,
+            jetstream_replicas: config.jetstream_replicas(),
         };
         // Successor custody follows the writable, persistent Auth database, not
         // the provisioned seed that may live on a read-only configuration mount.

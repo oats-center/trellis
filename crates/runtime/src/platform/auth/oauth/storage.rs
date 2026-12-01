@@ -1752,6 +1752,7 @@ mod tests {
                     issuer_activation_delay_seconds: 60,
                     login_lifetime_seconds: 86400,
                     enforcement_page_size: 128,
+                    jetstream_replicas: 1,
                 },
                 directory.path().join("issuer.keys"),
             )

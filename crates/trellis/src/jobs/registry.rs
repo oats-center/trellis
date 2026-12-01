@@ -97,7 +97,7 @@ impl Drop for ActiveJobReceipt {
             .registry
             .inner
             .lock()
-            .expect("lock cancellation registry");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.receipts.remove(&self.receipt);
     }
 }
@@ -122,7 +122,10 @@ impl ActiveJobCancellationRegistry {
         token: JobCancellationToken,
     ) -> ActiveJobCancellationGuard {
         let key = key.into();
-        let mut inner = self.inner.lock().expect("lock cancellation registry");
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner
             .tokens
             .entry(key.clone())
@@ -141,7 +144,10 @@ impl ActiveJobCancellationRegistry {
     #[doc = concat!("Trellis API operation `", stringify!(cancel), "`.")]
     pub fn cancel(&self, key: &str) -> bool {
         let mut found = false;
-        let mut inner = self.inner.lock().expect("lock cancellation registry");
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(tokens) = inner.tokens.get(key) {
             for token in tokens {
                 token.cancel();
@@ -157,7 +163,10 @@ impl ActiveJobCancellationRegistry {
     /// Claim one work message for an attempt in this host. Returns `None` while
     /// another attempt here still holds the message.
     pub(crate) fn claim_receipt(&self, receipt: String) -> Option<ActiveJobReceipt> {
-        let mut inner = self.inner.lock().expect("lock cancellation registry");
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner
             .receipts
             .insert(receipt.clone())
@@ -169,12 +178,18 @@ impl ActiveJobCancellationRegistry {
 
     /// Forget a pending cancel for work that will never register a live token.
     pub fn clear_pending(&self, key: &str) {
-        let mut inner = self.inner.lock().expect("lock cancellation registry");
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.pending.remove(key);
     }
 
     fn unregister(&self, key: &str, token: &JobCancellationToken) {
-        let mut inner = self.inner.lock().expect("lock cancellation registry");
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(tokens) = inner.tokens.get_mut(key) {
             tokens.retain(|existing| !existing.is_same_token(token));
             if tokens.is_empty() {
@@ -342,4 +357,46 @@ fn now_timestamp_string() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_cancellation_registry_mutex_recovers() {
+        let registry = ActiveJobCancellationRegistry::new();
+        let poisoned = registry.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.inner.lock().unwrap();
+            panic!("poison cancellation registry");
+        })
+        .join();
+
+        assert!(registry.inner.is_poisoned());
+        let token = JobCancellationToken::new();
+        let guard = registry.register("job:1", token.clone());
+        assert!(registry.cancel("job:1"));
+        assert!(token.is_cancelled());
+        drop(guard);
+
+        assert!(!registry.cancel("job:pending"));
+        registry.clear_pending("job:pending");
+        let fresh = JobCancellationToken::new();
+        let _fresh_guard = registry.register("job:pending", fresh.clone());
+        assert!(!fresh.is_cancelled());
+
+        let claimed = registry
+            .claim_receipt("job:1@1".to_owned())
+            .expect("claim receipt after poison recovery");
+        assert!(
+            registry.claim_receipt("job:1@1".to_owned()).is_none(),
+            "duplicate receipt must be rejected while held"
+        );
+        drop(claimed);
+        assert!(
+            registry.claim_receipt("job:1@1".to_owned()).is_some(),
+            "receipt should be reclaimable after drop"
+        );
+    }
 }

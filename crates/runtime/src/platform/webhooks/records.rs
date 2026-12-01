@@ -95,10 +95,21 @@ impl Records {
     ) -> std::result::Result<Self, String> {
         let connection = rusqlite::Connection::open(path).map_err(|error| error.to_string())?;
         connection
-            .pragma_update(None, "journal_mode", "WAL")
+            .busy_timeout(busy_timeout)
             .map_err(|error| error.to_string())?;
         connection
-            .busy_timeout(busy_timeout)
+            .pragma_update(None, "foreign_keys", true)
+            .map_err(|error| error.to_string())?;
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            connection
+                .pragma_update(None, "journal_mode", "wal")
+                .map_err(|error| error.to_string())?;
+        }
+        connection
+            .pragma_update(None, "synchronous", "normal")
             .map_err(|error| error.to_string())?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
@@ -601,5 +612,36 @@ mod tests {
             outcome(&records, "WA01JA0000000000000000000005").await,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn opened_records_store_configures_wal_normal_synchronous_and_foreign_keys() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let database =
+            crate::storage::SqliteStore::webhooks_beside(&crate::storage::SqliteStore::new(
+                crate::SubsystemName::Platform,
+                crate::SqliteStorageConfig {
+                    path: directory.path().join("platform.sqlite"),
+                    journal_mode: None,
+                    busy_timeout_ms: None,
+                    single_writer: None,
+                },
+            ));
+        database.migrate().expect("migrated");
+        let records =
+            Records::open(database.path(), std::time::Duration::from_secs(5)).expect("opened");
+        let (journal_mode, synchronous, foreign_keys): (String, i64, i64) = records
+            .with(|connection| {
+                Ok((
+                    connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?,
+                    connection.query_row("PRAGMA synchronous", [], |row| row.get(0))?,
+                    connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?,
+                ))
+            })
+            .await
+            .expect("query pragmas");
+        assert!(journal_mode.eq_ignore_ascii_case("wal"), "{journal_mode}");
+        assert_eq!(synchronous, 1, "expected PRAGMA synchronous = NORMAL (1)");
+        assert_eq!(foreign_keys, 1, "expected PRAGMA foreign_keys = ON (1)");
     }
 }

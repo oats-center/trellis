@@ -95,30 +95,53 @@ pub(crate) async fn existing_store(
     Ok(Some(store))
 }
 
-/// Open the bucket every State value is kept in, creating it the first time.
+/// Open the bucket every State value is kept in, creating it the first time
+/// with `replicas` copies and converging an existing bucket's replica count.
 ///
 /// # Errors
 ///
-/// Fails as [`existing_store`] does, or when the bucket can't be created.
-pub(crate) async fn open_store(jetstream: &jetstream::Context) -> Result<kv::Store, RuntimeError> {
-    if let Some(store) = existing_store(jetstream).await? {
-        return Ok(store);
-    }
-    let config = kv::Config {
-        bucket: BUCKET.to_owned(),
-        description: OWNERSHIP_MARKER.to_owned(),
-        history: 1,
-        max_age: Duration::ZERO,
-        storage: jetstream::stream::StorageType::File,
-        ..Default::default()
+/// Fails as [`existing_store`] does, or when the bucket can't be created or
+/// updated to `replicas`.
+pub(crate) async fn open_store(
+    jetstream: &jetstream::Context,
+    replicas: usize,
+) -> Result<kv::Store, RuntimeError> {
+    let replicas = replicas.max(1);
+    let store = if let Some(store) = existing_store(jetstream).await? {
+        store
+    } else {
+        let config = kv::Config {
+            bucket: BUCKET.to_owned(),
+            description: OWNERSHIP_MARKER.to_owned(),
+            history: 1,
+            max_age: Duration::ZERO,
+            storage: jetstream::stream::StorageType::File,
+            num_replicas: replicas,
+            ..Default::default()
+        };
+        match jetstream.create_key_value(config).await {
+            Ok(store) => return Ok(store),
+            // Another runtime may have created it meanwhile.
+            Err(create_error) => existing_store(jetstream).await?.ok_or_else(|| {
+                RuntimeError::Platform(format!("failed to create {BUCKET}: {create_error}"))
+            })?,
+        }
     };
-    match jetstream.create_key_value(config).await {
-        Ok(store) => Ok(store),
-        // Another runtime may have created it meanwhile.
-        Err(create_error) => existing_store(jetstream).await?.ok_or_else(|| {
-            RuntimeError::Platform(format!("failed to create {BUCKET}: {create_error}"))
-        }),
+    let status = store
+        .status()
+        .await
+        .map_err(|error| RuntimeError::Platform(format!("failed to inspect {BUCKET}: {error}")))?;
+    if status.info.config.num_replicas != replicas {
+        let mut stream_config = status.info.config.clone();
+        stream_config.num_replicas = replicas;
+        jetstream
+            .update_stream(stream_config)
+            .await
+            .map_err(|error| {
+                RuntimeError::Platform(format!("failed to converge replicas on {BUCKET}: {error}"))
+            })?;
     }
+    Ok(store)
 }
 
 impl StateRuntime {
@@ -127,7 +150,7 @@ impl StateRuntime {
         repository: Arc<SqliteAuthorizationStore>,
     ) -> Result<Self, RuntimeError> {
         let jetstream = jetstream::new(nats);
-        let store = open_store(&jetstream).await?;
+        let store = open_store(&jetstream, repository.settings.jetstream_replicas).await?;
         Ok(Self {
             repository,
             store,

@@ -27,14 +27,39 @@ async function psProbe(args: string[]): Promise<string> {
 /** @internal Returns true only when the pid no longer names a live process. */
 export async function processIsGone(pid: number): Promise<boolean> {
   if (await canCheckProcesses()) {
+    let tasks: string[];
     try {
-      await stat(`/proc/${pid}`);
-      return false;
+      tasks = await readdir(`/proc/${pid}/task`);
     } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT")
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        (error.code === "ENOENT" || error.code === "ESRCH")
+      ) {
         return true;
+      }
       return false;
     }
+    for (const task of tasks) {
+      let statText: string;
+      try {
+        statText = await readFile(`/proc/${pid}/task/${task}/stat`, "utf8");
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          "code" in error &&
+          (error.code === "ENOENT" || error.code === "ESRCH")
+        ) {
+          continue;
+        }
+        return false;
+      }
+      const state = statText.slice(statText.lastIndexOf(")") + 2).split(" ")[0];
+      // Orphans in a PID namespace without a reaping init remain zombies (`Z`)
+      // in `/proc`; only non-zombie, non-dead tasks still name a live process.
+      if (state !== undefined && state !== "Z" && state !== "X") return false;
+    }
+    return true;
   }
   // No /proc (macOS): probe with ps so stale cleanup also runs there.
   try {
