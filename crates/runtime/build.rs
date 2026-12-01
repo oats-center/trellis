@@ -9,11 +9,22 @@ use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
-fn collect_files(directory: &Path, files: &mut Vec<PathBuf>) {
+fn collect_files(directory: &Path, skip_hidden: bool, files: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(directory).expect("read embedded portal directory") {
-        let path = entry.expect("read embedded portal entry").path();
+        let entry = entry.expect("read embedded portal entry");
+        // Ignore hidden build stamps/caches inside generated directories so
+        // fingerprints stay stable across CI artifact transfers.
+        if skip_hidden
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with('.'))
+        {
+            continue;
+        }
+        let path = entry.path();
         if path.is_dir() {
-            collect_files(&path, files);
+            collect_files(&path, skip_hidden, files);
         } else {
             files.push(path);
         }
@@ -24,7 +35,7 @@ fn generate_index(root: &Path, output_name: &str) {
     println!("cargo:rerun-if-changed={}", root.display());
     let mut files = Vec::new();
     if root.is_dir() {
-        collect_files(root, &mut files);
+        collect_files(root, false, &mut files);
     }
     assert!(
         !files.is_empty(),
@@ -169,7 +180,7 @@ fn check_fresh(repository: &Path, generated: &Path, app: &str) {
         let target = repository.join(generated_path);
         if target.is_dir() {
             let mut files = Vec::new();
-            collect_files(&target, &mut files);
+            collect_files(&target, true, &mut files);
             for file in files {
                 if let Ok(rel) = file.strip_prefix(repository) {
                     paths.push(rel.to_string_lossy().replace('\\', "/"));
@@ -258,7 +269,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", portal.display());
     let mut portal_files = Vec::new();
     if portal.is_dir() {
-        collect_files(&portal, &mut portal_files);
+        collect_files(&portal, false, &mut portal_files);
     }
     assert!(
         !portal_files.is_empty(),

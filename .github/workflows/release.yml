@@ -257,6 +257,7 @@ jobs:
         with:
           name: check-protocol-wasm
           path: ts/packages/trellis/auth/protocol_wasm
+          include-hidden-files: true
           retention-days: 1
 
       - name: Install Node workspace dependencies
@@ -302,6 +303,7 @@ jobs:
         uses: ./.github/actions/check-inputs
         with:
           generated: true
+          protocol-wasm: true
           portal: true
 
       - name: Expose installed Cargo binaries
@@ -357,6 +359,7 @@ jobs:
         uses: ./.github/actions/check-inputs
         with:
           generated: true
+          protocol-wasm: true
           portal: true
 
       - name: Expose installed Cargo binaries

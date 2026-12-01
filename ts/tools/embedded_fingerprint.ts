@@ -21,6 +21,9 @@ function collectGeneratedFiles(root: string, entries: string[]): string[] {
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (stat?.isDirectory()) {
       for (const name of readdirSync(path).sort()) {
+        // Hidden build stamps (such as .input-sha256) are local incremental
+        // caches that may not survive CI artifact transfers.
+        if (name.startsWith(".")) continue;
         visit(join(path, name));
       }
     } else if (

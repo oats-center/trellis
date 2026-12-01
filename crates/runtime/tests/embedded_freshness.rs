@@ -145,7 +145,9 @@ fn a_generated_input_change_refuses_the_next_build() {
         "export const v = 1;",
     )
     .unwrap();
+    fs::write(root.path().join("web/trellis/.input-sha256"), "stamp\n").unwrap();
     fingerprint_with_generated(root.path(), &["web/trellis"]);
+    fs::remove_file(root.path().join("web/trellis/.input-sha256")).unwrap();
     let built = build(root.path());
     assert!(built.status.success(), "{}", report(&built));
 
