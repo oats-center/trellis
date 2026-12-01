@@ -17,11 +17,12 @@ const files = process.argv.slice(2).flatMap((directory) =>
 );
 if (files.length === 0) throw new Error("No unit tests discovered");
 const concurrency = process.env.TRELLIS_TEST_CONCURRENCY;
-// A caller's non-empty TMPDIR is kept; the CI scripts set one for the job
-// (scripts/lib/tmpdir.sh). Otherwise an ignored directory in the checkout,
-// never the system /tmp.
+// A caller's non-empty TMPDIR is kept; otherwise CI runners use RUNNER_TEMP
+// and local runs use an ignored directory in the checkout, never /tmp.
 const temp =
-  process.env.TMPDIR || resolve(import.meta.dirname, "../../target/tmp");
+  process.env.TMPDIR ||
+  process.env.RUNNER_TEMP ||
+  resolve(import.meta.dirname, "../../target/tmp");
 mkdirSync(temp, { recursive: true });
 const result = spawnSync(
   process.execPath,
