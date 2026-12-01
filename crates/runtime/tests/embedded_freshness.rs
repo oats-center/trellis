@@ -19,6 +19,7 @@ fn fixture(git: bool) -> tempfile::TempDir {
     let root = tempfile::tempdir().expect("fixture directory");
     let package = root.path().join("crates/runtime");
     fs::create_dir_all(package.join("src")).unwrap();
+    fs::create_dir_all(package.join("generated/portal")).unwrap();
     fs::create_dir_all(package.join("generated/web")).unwrap();
     fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"),
@@ -35,6 +36,7 @@ fn fixture(git: bool) -> tempfile::TempDir {
     )
     .unwrap();
     fs::write(package.join("src/lib.rs"), "").unwrap();
+    fs::write(package.join("generated/portal/index.html"), "portal").unwrap();
     fs::write(package.join("generated/web/index.html"), "console").unwrap();
     for app in ["portal", "web"] {
         fs::create_dir_all(root.path().join(app).join("src")).unwrap();
@@ -52,15 +54,24 @@ fn fixture(git: bool) -> tempfile::TempDir {
 }
 
 /// Records the current sources as the ones the embedded apps were built from.
-fn fingerprint(root: &Path) {
+fn fingerprint_with_generated(root: &Path, web_generated: &[&str]) {
     let producer = workspace().join("ts/tools/embedded_fingerprint.ts");
+    let generated_json = format!(
+        "[{}]",
+        web_generated
+            .iter()
+            .map(|entry| format!("{entry:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     let script = format!(
         "import {{ sourceFingerprint, writeFingerprint }} from {producer:?};\n\
         const root = {root:?};\n\
-        for (const [app, input] of [[\"portal\", \"portal/src\"], [\"web\", \"web/src\"]]) {{\n\
-          writeFingerprint(sourceFingerprint(root, [input]), [input], \
-          `${{root}}/crates/runtime/generated/${{app}}.fingerprint`);\n\
-        }}\n",
+        const webGenerated = {generated_json};\n\
+        writeFingerprint(sourceFingerprint(root, [\"portal/src\"]), [\"portal/src\"], \
+        `${{root}}/crates/runtime/generated/portal.fingerprint`);\n\
+        writeFingerprint(sourceFingerprint(root, [\"web/src\"], webGenerated), [\"web/src\"], \
+        `${{root}}/crates/runtime/generated/web.fingerprint`, webGenerated);\n",
         producer = producer.canonicalize().unwrap().display().to_string(),
         root = root.display().to_string(),
     );
@@ -69,6 +80,10 @@ fn fingerprint(root: &Path) {
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", report(&output));
+}
+
+fn fingerprint(root: &Path) {
+    fingerprint_with_generated(root, &[]);
 }
 
 fn build(root: &Path) -> Output {
@@ -118,4 +133,101 @@ fn assets_built_from_a_source_tree_without_git_are_embedded() {
     fingerprint(root.path());
     let built = build(root.path());
     assert!(built.status.success(), "{}", report(&built));
+}
+
+#[test]
+fn a_generated_input_change_refuses_the_next_build() {
+    let root = fixture(true);
+    fs::write(root.path().join(".gitignore"), "web/trellis/\n").unwrap();
+    fs::create_dir_all(root.path().join("web/trellis")).unwrap();
+    fs::write(
+        root.path().join("web/trellis/api.ts"),
+        "export const v = 1;",
+    )
+    .unwrap();
+    fingerprint_with_generated(root.path(), &["web/trellis"]);
+    let built = build(root.path());
+    assert!(built.status.success(), "{}", report(&built));
+
+    fs::write(
+        root.path().join("web/trellis/api.ts"),
+        "export const v = 2;",
+    )
+    .unwrap();
+    let stale = build(root.path());
+    assert!(
+        !stale.status.success(),
+        "a build with modified generated Console inputs and the old assets succeeded"
+    );
+
+    fingerprint_with_generated(root.path(), &["web/trellis"]);
+    let rebuilt = build(root.path());
+    assert!(rebuilt.status.success(), "{}", report(&rebuilt));
+}
+
+fn find_build_file(target_dir: &Path, name: &str) -> PathBuf {
+    let build_root = target_dir.join("debug/build");
+    for entry in fs::read_dir(&build_root).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.file_name().is_some_and(|dir| {
+            dir.to_string_lossy()
+                .starts_with("embedded-freshness-fixture-")
+        }) {
+            continue;
+        }
+        let candidate = path.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("missing build file {name} under {}", build_root.display());
+}
+
+#[test]
+fn gitignored_non_input_output_does_not_rerun_build_script() {
+    let root = fixture(true);
+    fs::write(root.path().join(".gitignore"), "web/npm/\n").unwrap();
+    fs::create_dir_all(root.path().join("web/npm")).unwrap();
+    fs::write(root.path().join("web/npm/bundle.js"), "console.log(1);").unwrap();
+
+    let producer = workspace().join("ts/tools/embedded_fingerprint.ts");
+    let script = format!(
+        "import {{ sourceFingerprint, writeFingerprint }} from {producer:?};\n\
+        const root = {root:?};\n\
+        writeFingerprint(sourceFingerprint(root, [\"portal/src\"]), [\"portal/src\"], \
+        `${{root}}/crates/runtime/generated/portal.fingerprint`);\n\
+        writeFingerprint(sourceFingerprint(root, [\"web\"]), [\"web\"], \
+        `${{root}}/crates/runtime/generated/web.fingerprint`);\n",
+        producer = producer.canonicalize().unwrap().display().to_string(),
+        root = root.path().display().to_string(),
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "--eval", &script])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+
+    let built = build(root.path());
+    assert!(built.status.success(), "{}", report(&built));
+
+    let web_assets = find_build_file(&root.path().join("target"), "out/web_assets.rs");
+    let stamp = find_build_file(&root.path().join("target"), "output");
+    let assets_mtime = fs::metadata(&web_assets).unwrap().modified().unwrap();
+    let stamp_mtime = fs::metadata(&stamp).unwrap().modified().unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::write(root.path().join("web/npm/bundle.js"), "console.log(2);").unwrap();
+
+    let rebuilt = build(root.path());
+    assert!(rebuilt.status.success(), "{}", report(&rebuilt));
+    assert_eq!(
+        fs::metadata(&web_assets).unwrap().modified().unwrap(),
+        assets_mtime,
+        "gitignored output rewrote OUT_DIR/web_assets.rs"
+    );
+    assert_eq!(
+        fs::metadata(&stamp).unwrap().modified().unwrap(),
+        stamp_mtime,
+        "gitignored output triggered build script rerun"
+    );
 }

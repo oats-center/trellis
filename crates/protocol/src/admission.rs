@@ -1,5 +1,5 @@
-//! Short-lived OAuth-to-NATS credentials. These authenticate a runtime key;
-//! current application authority is compiled by Auth at connection admission.
+//! Short-lived transport admission credentials. These authenticate a runtime
+//! key; current application authority is compiled by Auth at connection admission.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
@@ -12,8 +12,98 @@ use crate::{AuthorityIssuerKey, AuthorityIssuerState, AuthorizationErrorCode, Pr
 /// Signature domain for the OAuth token-response admission extension.
 pub const OAUTH_ADMISSION_FORMAT_V1: &str = "trellis.oauth-admission.v1";
 
-/// Provisioned identities authenticate CONNECT independently of OAuth and HTTP.
+/// Provisioned identities authenticate transport admission independently of OAuth and HTTP.
 pub const PROVISIONED_ADMISSION_FORMAT_V1: &str = "trellis.provisioned-admission.v1";
+
+/// Scheme-tagged transport public key bound to a short-lived admission credential.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "scheme",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[non_exhaustive]
+pub enum TransportPublicKey {
+    /// Ephemeral NATS User NKey (Ed25519 in NKey base32 encoding).
+    NkeyEd25519 {
+        /// Canonical `U...` public NKey string.
+        public_key: String,
+    },
+    /// Raw Ed25519 public key (canonical 32-byte unpadded base64url).
+    Ed25519 {
+        /// Canonical unpadded base64url Ed25519 public key.
+        public_key: String,
+    },
+    /// X.509 mTLS certificate SHA-256 thumbprint (canonical 32-byte unpadded base64url).
+    Mtls {
+        /// Canonical unpadded base64url SHA-256 certificate thumbprint.
+        thumbprint_sha256: String,
+    },
+}
+
+impl TransportPublicKey {
+    /// Construct an `nkey-ed25519` transport public key.
+    pub fn nkey_ed25519(public_key: impl Into<String>) -> Self {
+        Self::NkeyEd25519 {
+            public_key: public_key.into(),
+        }
+    }
+
+    /// Construct an `ed25519` transport public key.
+    pub fn ed25519(public_key: impl Into<String>) -> Self {
+        Self::Ed25519 {
+            public_key: public_key.into(),
+        }
+    }
+
+    /// Construct an `mtls` SHA-256 certificate thumbprint transport public key.
+    pub fn mtls(thumbprint_sha256: impl Into<String>) -> Self {
+        Self::Mtls {
+            thumbprint_sha256: thumbprint_sha256.into(),
+        }
+    }
+
+    /// Return the `U...` public key when this transport key uses `nkey-ed25519`.
+    pub fn as_nkey_ed25519(&self) -> Option<&str> {
+        match self {
+            Self::NkeyEd25519 { public_key } => Some(public_key),
+            Self::Ed25519 { .. } | Self::Mtls { .. } => None,
+        }
+    }
+
+    /// Validate canonical encoding and cryptographic well-formedness for this scheme.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        match self {
+            Self::NkeyEd25519 { public_key } => {
+                let key = nkeys::KeyPair::from_public_key(public_key).map_err(|_| invalid())?;
+                if key.key_pair_type() != nkeys::KeyPairType::User
+                    || key.public_key() != *public_key
+                {
+                    return Err(invalid());
+                }
+                let (_, raw) = nkeys::from_public_key(public_key).map_err(|_| invalid())?;
+                let verifying = VerifyingKey::from_bytes(&raw).map_err(|_| invalid())?;
+                if verifying.is_weak() {
+                    return Err(invalid());
+                }
+                Ok(())
+            }
+            Self::Ed25519 { public_key } => {
+                let raw = canonical::<32>(public_key)?;
+                let verifying = VerifyingKey::from_bytes(&raw).map_err(|_| invalid())?;
+                if verifying.is_weak() {
+                    return Err(invalid());
+                }
+                Ok(())
+            }
+            Self::Mtls { thumbprint_sha256 } => {
+                canonical::<32>(thumbprint_sha256)?;
+                Ok(())
+            }
+        }
+    }
+}
 
 /// Direct service/device admission, signed by the installed identity key.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -23,14 +113,14 @@ pub struct ProvisionedAdmission {
     pub format: String,
     /// Selected Trellis installation.
     pub trellis_instance_id: String,
-    /// Selected application NATS account.
-    pub audience_nats_account: String,
+    /// Selected application transport audience.
+    pub transport_audience: String,
     /// Installed identity-key identifier, never asserted public-key bytes.
     pub credential_id: String,
     /// Fresh process runtime nonce.
     pub runtime_id: String,
-    /// Fresh ephemeral user NKey that signs the broker's CONNECT nonce.
-    pub ephemeral_nkey: String,
+    /// Fresh ephemeral transport public key bound to this session.
+    pub transport_public_key: TransportPublicKey,
     /// Unix issuance time.
     pub issued_at: i64,
     /// Short Unix expiry, at most sixty seconds after issuance.
@@ -50,8 +140,13 @@ pub struct SignedProvisionedAdmission {
 impl ProvisionedAdmission {
     fn digest(&self) -> Result<[u8; 32], ProtocolError> {
         if self.format != PROVISIONED_ADMISSION_FORMAT_V1
-            || self.audience_nats_account.is_empty()
-            || self.audience_nats_account.len() > 256
+            || self.transport_audience.is_empty()
+            || self.transport_audience.len() > 256
+            || self.transport_audience.trim() != self.transport_audience
+            || self
+                .transport_audience
+                .chars()
+                .any(|character| character.is_ascii_control())
             || self.issued_at < 0
             || self.expires_at <= self.issued_at
             || self.expires_at.saturating_sub(self.issued_at) > 60
@@ -65,12 +160,7 @@ impl ProvisionedAdmission {
         .map_err(|_| invalid())?;
         canonical::<32>(&self.credential_id)?;
         canonical::<16>(&self.runtime_id)?;
-        let key = nkeys::KeyPair::from_public_key(&self.ephemeral_nkey).map_err(|_| invalid())?;
-        if key.key_pair_type() != nkeys::KeyPairType::User
-            || key.public_key() != self.ephemeral_nkey
-        {
-            return Err(invalid());
-        }
+        self.transport_public_key.validate()?;
         signed_json_digest(PROVISIONED_ADMISSION_FORMAT_V1, self)
     }
 }
@@ -92,8 +182,8 @@ pub fn verify_provisioned_admission(
     bytes: &[u8],
     identity_public_key: &str,
     instance: &str,
-    account: &str,
-    ephemeral_nkey: &str,
+    transport_audience: &str,
+    transport_public_key: &TransportPublicKey,
     now: i64,
 ) -> Result<SignedProvisionedAdmission, ProtocolError> {
     if bytes.is_empty() || bytes.len() > 64 * 1024 {
@@ -103,8 +193,8 @@ pub fn verify_provisioned_admission(
     let body = &signed.credential;
     let digest = body.digest()?;
     if body.trellis_instance_id != instance
-        || body.audience_nats_account != account
-        || body.ephemeral_nkey != ephemeral_nkey
+        || body.transport_audience != transport_audience
+        || body.transport_public_key != *transport_public_key
         || body.issued_at > now.saturating_add(5)
         || body.expires_at <= now
     {
@@ -179,7 +269,7 @@ mod attachment_proof_tests {
             format: crate::ADMISSION_GET_DOMAIN_V1.into(),
             issuer_key_id: URL_SAFE_NO_PAD.encode(Sha256::digest(key.verifying_key().as_bytes())),
             trellis_instance_id: "IN01JY0000000000000000000001".into(),
-            audience_nats_account: "A".into(),
+            transport_audience: "A".into(),
             runtime_id: URL_SAFE_NO_PAD.encode([8; 16]),
             request_nonce: URL_SAFE_NO_PAD.encode([7; 16]),
             request_subject: admission_get_subject(&public).unwrap(),
@@ -248,8 +338,8 @@ pub struct AdmissionContext {
     pub issuer_key_id: String,
     /// Selected installation.
     pub trellis_instance_id: String,
-    /// Selected public broker account.
-    pub audience_nats_account: String,
+    /// Selected transport audience.
+    pub transport_audience: String,
     /// Ephemeral runtime owning the admitted attachment.
     pub runtime_id: String,
     /// Authenticated request nonce.
@@ -384,7 +474,13 @@ fn validate_admission_context(response: &AdmissionContext) -> Result<(), Protoco
     if response.format != crate::ADMISSION_GET_DOMAIN_V1
         || response.issuer_key_id.is_empty()
         || response.trellis_instance_id.is_empty()
-        || response.audience_nats_account.is_empty()
+        || response.transport_audience.is_empty()
+        || response.transport_audience.len() > 1024
+        || response.transport_audience.trim() != response.transport_audience
+        || response
+            .transport_audience
+            .chars()
+            .any(|character| character.is_ascii_control())
         || response.issued_at < 0
         || response.expires_at <= response.issued_at
         || response.expires_at - response.issued_at > 30
@@ -430,7 +526,7 @@ pub fn verify_admission_context(
     request: &AdmissionGet,
     subject: &str,
     reply: &str,
-    account: &str,
+    transport_audience: &str,
     now: i64,
 ) -> Result<SignedAdmissionContext, ProtocolError> {
     if bytes.is_empty() || bytes.len() > MAX_ADMISSION_RESPONSE_BYTES {
@@ -442,7 +538,7 @@ pub fn verify_admission_context(
     if issuer.state != AuthorityIssuerState::Active
         || response.issuer_key_id != issuer.key_id
         || response.trellis_instance_id != request.trellis_instance_id
-        || response.audience_nats_account != account
+        || response.transport_audience != transport_audience
         || response.runtime_id != request.runtime_id
         || response.request_nonce != request.request_nonce
         || response
@@ -472,7 +568,7 @@ pub fn verify_admission_context(
     if context.unsigned.runtime_id != request.runtime_id
         || context.unsigned.session_public_key != request.session_public_key
         || context.unsigned.trellis_instance_id != request.trellis_instance_id
-        || context.unsigned.audience_nats_account != account
+        || context.unsigned.transport_audience != transport_audience
         || response.expires_at > context.unsigned.expires_at
     {
         return Err(invalid());
@@ -508,8 +604,8 @@ pub struct OAuthAdmission {
     pub issuer_key_id: String,
     /// Selected installation.
     pub trellis_instance_id: String,
-    /// Selected broker account.
-    pub audience_nats_account: String,
+    /// Selected transport audience.
+    pub transport_audience: String,
     /// Authoritative OAuth authorization.
     pub oauth_grant_id: String,
     /// Engine-owned rotating refresh family.
@@ -526,8 +622,8 @@ pub struct OAuthAdmission {
     pub persistent_dpop_jkt: String,
     /// Canonical 128-bit runtime nonce.
     pub runtime_id: String,
-    /// Canonical ephemeral User NKey, separately proven against the NATS nonce.
-    pub ephemeral_nkey: String,
+    /// Scheme-tagged ephemeral transport public key bound to this admission.
+    pub transport_public_key: TransportPublicKey,
     /// Unix issuance seconds.
     pub issued_at: i64,
     /// Inclusive Unix validity start.
@@ -573,7 +669,13 @@ impl OAuthAdmission {
             || self.client_id.len() > 2048
             || self.refresh_family_id.is_empty()
             || self.refresh_family_id.len() > 256
-            || self.audience_nats_account.is_empty()
+            || self.transport_audience.is_empty()
+            || self.transport_audience.len() > 1024
+            || self.transport_audience.trim() != self.transport_audience
+            || self
+                .transport_audience
+                .chars()
+                .any(|character| character.is_ascii_control())
             || self.issued_at < 0
             || self.not_before < self.issued_at
             || self.expires_at <= self.not_before
@@ -591,12 +693,7 @@ impl OAuthAdmission {
         canonical::<32>(&self.issuer_key_id)?;
         canonical::<32>(&self.persistent_dpop_jkt)?;
         canonical::<16>(&self.runtime_id)?;
-        let key = nkeys::KeyPair::from_public_key(&self.ephemeral_nkey).map_err(|_| invalid())?;
-        if key.key_pair_type() != nkeys::KeyPairType::User
-            || key.public_key() != self.ephemeral_nkey
-        {
-            return Err(invalid());
-        }
+        self.transport_public_key.validate()?;
         match &self.binding {
             OAuthAdmissionBinding::Native { native_dpop_jkt }
                 if native_dpop_jkt == &self.persistent_dpop_jkt => {}
@@ -643,8 +740,8 @@ pub fn verify_oauth_admission(
     bytes: &[u8],
     issuer: &AuthorityIssuerKey,
     instance: &str,
-    account: &str,
-    ephemeral_nkey: &str,
+    transport_audience: &str,
+    transport_public_key: &TransportPublicKey,
     now: i64,
     maximum_lifetime_seconds: u32,
 ) -> Result<SignedOAuthAdmission, ProtocolError> {
@@ -657,8 +754,8 @@ pub fn verify_oauth_admission(
     if issuer.state != AuthorityIssuerState::Active
         || body.issuer_key_id != issuer.key_id
         || body.trellis_instance_id != instance
-        || body.audience_nats_account != account
-        || body.ephemeral_nkey != ephemeral_nkey
+        || body.transport_audience != transport_audience
+        || body.transport_public_key != *transport_public_key
         || now < body.not_before
         || now >= body.expires_at
         || body.expires_at - body.not_before > i64::from(maximum_lifetime_seconds)

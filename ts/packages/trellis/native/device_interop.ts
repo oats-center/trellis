@@ -63,7 +63,7 @@ const options = {
   participant,
   servers: [...server.natsServers],
   trellisInstanceId: server.trust.instanceId,
-  audienceNatsAccount: server.trust.account,
+  transportAudience: server.trust.account,
   issuers: [server.trust.issuer],
   natsSentinel: server.natsSentinel,
   seed: identity.identitySeedBase64url,

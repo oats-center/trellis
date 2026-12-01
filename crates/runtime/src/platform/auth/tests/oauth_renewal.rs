@@ -20,7 +20,7 @@ fn caller(f: &Fixture, issued: &IssuedAuthority) -> AuthenticatedCaller {
         verify_session_authority(SessionAuthorityVerificationInput {
             issuer: &issuer,
             trellis_instance_id: &f.store.settings.instance_id,
-            audience_nats_account: &f.store.settings.account,
+            transport_audience: &f.store.settings.account,
             authority: &issued.authority,
             policy: &policy,
             purpose: SessionAuthorityPurpose::Live,
@@ -133,7 +133,10 @@ fn signed_live_renewal_keeps_exact_family_key_and_session_and_callout_accepts_it
         signed_new.credential.runtime_id,
         signed.credential.runtime_id
     );
-    assert_eq!(signed_new.credential.ephemeral_nkey, nkey);
+    assert_eq!(
+        signed_new.credential.transport_public_key,
+        trellis_protocol::TransportPublicKey::nkey_ed25519(&nkey)
+    );
     assert_eq!(signed_new.credential.expires_at, NOW + 20);
     assert!(signed_new.credential.issued_at > signed.credential.issued_at);
     let (reconnected, _) = f

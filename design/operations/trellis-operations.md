@@ -173,7 +173,10 @@ staging locator remains private and is used only to open the staged object.
 
 Operation upload uses Transfer v1's bounded one-way raw-byte stream,
 independently of Live-based Operation Watch. Both SDKs issue upload grants from
-one shared protocol policy: a grant lasts 15 minutes and admits at most 512 MiB.
+shared protocol constants: staged uploads (`upload;`) grant 15 minutes and
+admit at most 512 MiB in staging storage, whereas direct stream uploads
+(`stream;`, which do not stage objects in JetStream) grant 60 minutes and omit
+the staging byte cap.
 Grant expiry ends an unfinished upload, so the lifetime bounds the whole
 transfer, not only activation. Network credit follows
 complete-frame consumption by staging storage, never durable Operation progress

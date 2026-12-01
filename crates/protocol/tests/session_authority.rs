@@ -35,7 +35,7 @@ fn issued() -> (
             format: SESSION_AUTHORITY_FORMAT_V1.into(),
             issuer_key_id: key_id,
             trellis_instance_id: "IN01JY0000000000000000000001".into(),
-            audience_nats_account: "application-account".into(),
+            transport_audience: "application-account".into(),
             principal_id: "U01JY0000000000000000000002".into(),
             principal_kind: PrincipalKind::User,
             binding: SessionBinding::Browser {
@@ -97,7 +97,7 @@ fn authority_budget_bounds_issuance_and_permissive_readers() {
         authority: &parsed,
         issuer: &pinned,
         trellis_instance_id: &parsed.unsigned.trellis_instance_id,
-        audience_nats_account: &parsed.unsigned.audience_nats_account,
+        transport_audience: &parsed.unsigned.transport_audience,
         purpose: SessionAuthorityPurpose::Live,
         revocation_cutoff: None,
         policy: &policy,
@@ -140,7 +140,7 @@ fn provider_publication_requires_exact_signed_implementation_and_never_grants_ca
         format: CATALOG_SNAPSHOT_FORMAT_V1.into(),
         issuer_key_id: pinned.key_id.clone(),
         trellis_instance_id: initial.unsigned.trellis_instance_id.clone(),
-        audience_nats_account: initial.unsigned.audience_nats_account.clone(),
+        transport_audience: initial.unsigned.transport_audience.clone(),
         api_id: "documents@v1".into(),
         generation: U64s::new(1),
         accepted_revision: U64s::new(3),
@@ -164,14 +164,14 @@ fn provider_publication_requires_exact_signed_implementation_and_never_grants_ca
         .verify(
             &pinned,
             &initial.unsigned.trellis_instance_id,
-            &initial.unsigned.audience_nats_account,
+            &initial.unsigned.transport_audience,
         )
         .unwrap();
     let certificate = SignedProviderCertificate {
         format: PROVIDER_CERTIFICATE_FORMAT_V1.into(),
         issuer_key_id: pinned.key_id.clone(),
         trellis_instance_id: initial.unsigned.trellis_instance_id.clone(),
-        audience_nats_account: initial.unsigned.audience_nats_account.clone(),
+        transport_audience: initial.unsigned.transport_audience.clone(),
         principal_id: initial.unsigned.principal_id.clone(),
         deployment_id: "S01JY0000000000000000000006".into(),
         instance_id: "SI01JY0000000000000000000007".into(),
@@ -212,7 +212,7 @@ fn provider_publication_requires_exact_signed_implementation_and_never_grants_ca
         authority: &authority,
         issuer: &pinned,
         trellis_instance_id: &body.trellis_instance_id,
-        audience_nats_account: &body.audience_nats_account,
+        transport_audience: &body.transport_audience,
         policy: &policy,
         purpose: SessionAuthorityPurpose::Live,
         revocation_cutoff: None,
@@ -300,17 +300,13 @@ fn provider_publication_requires_exact_signed_implementation_and_never_grants_ca
     // A retained event is checked at original publication time, not at replay's
     // current clock; evidence outside the certificate's lifetime still fails.
     certificate
-        .verify_authenticity(
-            &pinned,
-            &body.trellis_instance_id,
-            &body.audience_nats_account,
-        )
+        .verify_authenticity(&pinned, &body.trellis_instance_id, &body.transport_audience)
         .unwrap();
     assert!(certificate
         .verify(
             &pinned,
             &body.trellis_instance_id,
-            &body.audience_nats_account,
+            &body.transport_audience,
             1_300
         )
         .is_err());
@@ -322,7 +318,7 @@ fn provider_publication_requires_exact_signed_implementation_and_never_grants_ca
         .verify_authenticity(
             &retired,
             &body.trellis_instance_id,
-            &body.audience_nats_account,
+            &body.transport_audience,
         )
         .unwrap();
     let revoked = AuthorityIssuerKey {
@@ -333,7 +329,7 @@ fn provider_publication_requires_exact_signed_implementation_and_never_grants_ca
         .verify_authenticity(
             &revoked,
             &body.trellis_instance_id,
-            &body.audience_nats_account
+            &body.transport_audience
         )
         .is_err());
     assert!(certificate
@@ -342,11 +338,7 @@ fn provider_publication_requires_exact_signed_implementation_and_never_grants_ca
     let mut forged = certificate.clone();
     forged.expires_at += 1;
     assert!(forged
-        .verify_authenticity(
-            &pinned,
-            &body.trellis_instance_id,
-            &body.audience_nats_account
-        )
+        .verify_authenticity(&pinned, &body.trellis_instance_id, &body.transport_audience)
         .is_err());
     let invalid = SignedProviderCertificate {
         expires_at: certificate.issued_at,
@@ -355,11 +347,7 @@ fn provider_publication_requires_exact_signed_implementation_and_never_grants_ca
     .sign(&issuer)
     .unwrap();
     assert!(invalid
-        .verify_authenticity(
-            &pinned,
-            &body.trellis_instance_id,
-            &body.audience_nats_account
-        )
+        .verify_authenticity(&pinned, &body.trellis_instance_id, &body.transport_audience)
         .is_err());
     assert!(certificate
         .authorizes_event_publication(&pinned, &authority, &catalog, &publish, 1_299)
@@ -392,7 +380,7 @@ fn certified_responses_bind_opening_bytes_action_destination_and_result_kind() {
         format: PROVIDER_CERTIFICATE_FORMAT_V1.into(),
         issuer_key_id: pinned.key_id.clone(),
         trellis_instance_id: caller.unsigned.trellis_instance_id.clone(),
-        audience_nats_account: caller.unsigned.audience_nats_account.clone(),
+        transport_audience: caller.unsigned.transport_audience.clone(),
         principal_id: "U01JY0000000000000000000006".into(),
         deployment_id: "S01JY0000000000000000000007".into(),
         instance_id: "SI01JY0000000000000000000008".into(),
@@ -435,7 +423,7 @@ fn certified_responses_bind_opening_bytes_action_destination_and_result_kind() {
         authority: &signed_provider,
         issuer: &pinned,
         trellis_instance_id: &caller.unsigned.trellis_instance_id,
-        audience_nats_account: &caller.unsigned.audience_nats_account,
+        transport_audience: &caller.unsigned.transport_audience,
         policy: &policy,
         purpose: SessionAuthorityPurpose::Live,
         revocation_cutoff: None,
@@ -455,7 +443,7 @@ fn certified_responses_bind_opening_bytes_action_destination_and_result_kind() {
     let pending_digest = session_request_signing_digest(&request, b"original opening").unwrap();
     let response = SessionResponse {
         trellis_instance_id: caller.unsigned.trellis_instance_id.clone(),
-        audience_nats_account: caller.unsigned.audience_nats_account.clone(),
+        transport_audience: caller.unsigned.transport_audience.clone(),
         provider_authority_digest: provider.digest().into(),
         provider_certificate_digest: certificate.digest().unwrap(),
         api_id: request.api_id.clone(),
@@ -476,7 +464,7 @@ fn certified_responses_bind_opening_bytes_action_destination_and_result_kind() {
             certificate.clone(),
             &pinned,
             &provider.authority().trellis_instance_id,
-            &provider.authority().audience_nats_account,
+            &provider.authority().transport_audience,
         )
         .unwrap();
     // Even an authentic provider cannot claim another deployment as the owner
@@ -610,7 +598,7 @@ fn certified_responses_bind_opening_bytes_action_destination_and_result_kind() {
             "authorityVerification": {
                 "issuer": pinned,
                 "trellisInstanceId": caller.unsigned.trellis_instance_id,
-                "audienceNatsAccount": caller.unsigned.audience_nats_account,
+                "transportAudience": caller.unsigned.transport_audience,
                 "policy": policy,
                 "purpose": "live",
                 "revocationCutoff": null
@@ -704,7 +692,7 @@ fn historical_event_is_judged_at_its_signing_time_and_original_publication() {
         let verified = verify_session_authority(SessionAuthorityVerificationInput {
             issuer: &issuer,
             trellis_instance_id: &authority.unsigned.trellis_instance_id,
-            audience_nats_account: &authority.unsigned.audience_nats_account,
+            transport_audience: &authority.unsigned.transport_audience,
             authority: &authority,
             policy: &policy,
             purpose: SessionAuthorityPurpose::HistoricalEvent,
@@ -786,7 +774,7 @@ fn event_proof_binds_descriptor_subject_payload_and_api_stamp() {
     let verified = verify_session_authority(SessionAuthorityVerificationInput {
         issuer: &issuer,
         trellis_instance_id: &authority.unsigned.trellis_instance_id,
-        audience_nats_account: &authority.unsigned.audience_nats_account,
+        transport_audience: &authority.unsigned.transport_audience,
         authority: &authority,
         policy: &policy,
         purpose: SessionAuthorityPurpose::Live,
@@ -857,7 +845,7 @@ fn a_verified_user_request_carries_the_signed_profile_and_a_service_never_does()
         let authority = verify_session_authority(SessionAuthorityVerificationInput {
             issuer: &pinned,
             trellis_instance_id: &parsed.unsigned.trellis_instance_id,
-            audience_nats_account: "application-account",
+            transport_audience: "application-account",
             authority: &parsed,
             policy: &policy,
             purpose: SessionAuthorityPurpose::Live,
@@ -923,7 +911,7 @@ fn signed_authority_and_exact_request_survive_serialization_but_reject_transplan
     let authority = verify_session_authority(SessionAuthorityVerificationInput {
         issuer: &pinned,
         trellis_instance_id: &signed.unsigned.trellis_instance_id,
-        audience_nats_account: "application-account",
+        transport_audience: "application-account",
         authority: &parsed,
         policy: &policy,
         purpose: SessionAuthorityPurpose::Live,
@@ -1014,7 +1002,7 @@ fn signed_authority_and_exact_request_survive_serialization_but_reject_transplan
     assert!(verify_session_authority(SessionAuthorityVerificationInput {
         issuer: &pinned,
         trellis_instance_id: &signed.unsigned.trellis_instance_id,
-        audience_nats_account: "application-account",
+        transport_audience: "application-account",
         authority: &changed,
         policy: &policy,
         purpose: SessionAuthorityPurpose::Live,
@@ -1031,7 +1019,7 @@ fn authority_scope_expiry_and_logical_revocation_fail_closed() {
             verify_session_authority(SessionAuthorityVerificationInput {
                 issuer: &pinned,
                 trellis_instance_id: instance,
-                audience_nats_account: account,
+                transport_audience: account,
                 authority: &signed,
                 policy,
                 purpose: SessionAuthorityPurpose::Live,
@@ -1094,7 +1082,7 @@ fn current_issuer_metadata_authenticates_only_the_requested_historical_key() {
     };
     let request = IssuerMetadataRequest {
         trellis_instance_id: authority.unsigned.trellis_instance_id.clone(),
-        audience_nats_account: authority.unsigned.audience_nats_account.clone(),
+        transport_audience: authority.unsigned.transport_audience.clone(),
         request_nonce: URL_SAFE_NO_PAD.encode([8; 16]),
         query: IssuerMetadataQuery::IssuerKey {
             key_id: historical.key_id.clone(),
@@ -1141,7 +1129,7 @@ fn current_issuer_metadata_authenticates_only_the_requested_historical_key() {
     let input = SessionAuthorityVerificationInput {
         issuer: &resolved,
         trellis_instance_id: &request.trellis_instance_id,
-        audience_nats_account: &request.audience_nats_account,
+        transport_audience: &request.transport_audience,
         authority: &authority,
         policy: &policy,
         purpose: SessionAuthorityPurpose::HistoricalEvent,
@@ -1211,7 +1199,7 @@ fn current_issuer_metadata_authenticates_only_the_requested_historical_key() {
             ..request.clone()
         },
         IssuerMetadataRequest {
-            audience_nats_account: "another-account".into(),
+            transport_audience: "another-account".into(),
             ..request.clone()
         },
         IssuerMetadataRequest {
@@ -1306,7 +1294,7 @@ fn issuer_metadata_authenticates_public_material_and_absence_for_one_exchange() 
     let signer = SigningKey::from_bytes(&[2; 32]);
     let request = IssuerMetadataRequest {
         trellis_instance_id: authority.unsigned.trellis_instance_id.clone(),
-        audience_nats_account: authority.unsigned.audience_nats_account.clone(),
+        transport_audience: authority.unsigned.transport_audience.clone(),
         request_nonce: URL_SAFE_NO_PAD.encode([8; 16]),
         query: IssuerMetadataQuery::AuthorityResolve {
             context_digest: authority.digest().unwrap(),
@@ -1367,7 +1355,7 @@ fn issuer_metadata_authenticates_public_material_and_absence_for_one_exchange() 
     };
     assert!(verify(&bytes, &other, reply).is_err());
     other = request.clone();
-    other.audience_nats_account = "another-account".into();
+    other.transport_audience = "another-account".into();
     assert!(verify(&bytes, &other, reply).is_err());
     assert!(verify(&bytes, &request, "_INBOX.another.exchange").is_err());
     assert!(verify_issuer_metadata(
@@ -1458,7 +1446,7 @@ fn native_signed_request_verifies_in_packaged_wasm() {
     let verified_authority = verify_session_authority(SessionAuthorityVerificationInput {
         issuer: &issuer,
         trellis_instance_id: &authority.unsigned.trellis_instance_id,
-        audience_nats_account: &authority.unsigned.audience_nats_account,
+        transport_audience: &authority.unsigned.transport_audience,
         authority: &authority,
         policy: &policy,
         purpose: SessionAuthorityPurpose::Live,
@@ -1492,7 +1480,7 @@ fn native_signed_request_verifies_in_packaged_wasm() {
     let historical_authority = verify_session_authority(SessionAuthorityVerificationInput {
         issuer: &issuer,
         trellis_instance_id: &authority.unsigned.trellis_instance_id,
-        audience_nats_account: &authority.unsigned.audience_nats_account,
+        transport_audience: &authority.unsigned.transport_audience,
         authority: &authority,
         policy: &historical_policy,
         purpose: SessionAuthorityPurpose::HistoricalEvent,
@@ -1532,7 +1520,7 @@ fn native_signed_request_verifies_in_packaged_wasm() {
         "verification": {
             "issuer": issuer,
             "trellisInstanceId": authority.unsigned.trellis_instance_id,
-            "audienceNatsAccount": authority.unsigned.audience_nats_account,
+            "transportAudience": authority.unsigned.transport_audience,
             "policy": policy,
             "purpose": "live",
             "revocationCutoff": null,
@@ -1546,7 +1534,7 @@ fn native_signed_request_verifies_in_packaged_wasm() {
         "eventVerification": {
             "issuer": issuer,
             "trellisInstanceId": authority.unsigned.trellis_instance_id,
-            "audienceNatsAccount": authority.unsigned.audience_nats_account,
+            "transportAudience": authority.unsigned.transport_audience,
             "policy": historical_policy,
             "purpose": "historicalEvent",
             "revocationCutoff": 1_200,
@@ -1578,6 +1566,34 @@ fn native_signed_request_verifies_in_packaged_wasm() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+
+    // Non-NATS scheme-shaped transport audiences are accepted, while legacy keys fail.
+    let mut gateway_body = issued().2.unsigned;
+    gateway_body.transport_audience = "https://gateway.example".into();
+    let gateway_issuer = SigningKey::from_bytes(&[2; 32]);
+    let gateway_signed = sign_session_authority(gateway_body, &gateway_issuer).unwrap();
+    let gateway_bytes = serde_json::to_vec(&gateway_signed).unwrap();
+    let gateway_parsed =
+        parse_session_authority(&gateway_bytes, policy.maximum_authority_bytes).unwrap();
+    verify_session_authority(SessionAuthorityVerificationInput {
+        issuer: &issuer,
+        trellis_instance_id: &gateway_parsed.unsigned.trellis_instance_id,
+        transport_audience: "https://gateway.example",
+        authority: &gateway_parsed,
+        policy: &policy,
+        purpose: SessionAuthorityPurpose::Live,
+        revocation_cutoff: None,
+    })
+    .unwrap();
+    let mut legacy_json: serde_json::Value = serde_json::to_value(&gateway_signed).unwrap();
+    let legacy_map = legacy_json.as_object_mut().unwrap();
+    let audience = legacy_map.remove("transportAudience").unwrap();
+    legacy_map.insert("audienceNatsAccount".into(), audience);
+    assert!(parse_session_authority(
+        &serde_json::to_vec(&legacy_json).unwrap(),
+        policy.maximum_authority_bytes,
+    )
+    .is_err());
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {

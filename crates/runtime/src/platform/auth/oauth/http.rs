@@ -80,7 +80,7 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
                             "trellis".into(),
                             serde_json::json!({
                                 "trellisInstanceId": trust.instance_id,
-                                "audienceNatsAccount": trust.account,
+                                "transportAudience": trust.account,
                                 "natsEndpoints": endpoints,
                                 "natsSentinel": trust.nats_sentinel,
                                 "authorityFormat": trellis_protocol::SESSION_AUTHORITY_FORMAT_V1,

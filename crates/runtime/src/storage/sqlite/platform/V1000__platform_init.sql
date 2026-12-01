@@ -1189,7 +1189,7 @@ CREATE TABLE auth_issuer_rotations (
     previous_key_id TEXT NOT NULL REFERENCES auth_authorization_issuers(key_id),
     next_key_id TEXT NOT NULL UNIQUE REFERENCES auth_authorization_issuers(key_id),
     trellis_instance_id TEXT NOT NULL,
-    audience_nats_account TEXT NOT NULL,
+    transport_audience TEXT NOT NULL,
     signed_bytes BLOB NOT NULL,
     activated_at INTEGER NOT NULL
 );

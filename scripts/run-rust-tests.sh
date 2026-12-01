@@ -68,6 +68,8 @@ fi
 
 # Generated-consumer tests run nested Cargo builds alongside live servers.
 # Share the runner among those builds after workspace precompilation.
+had_cargo_build_jobs="${CARGO_BUILD_JOBS+set}"
+orig_cargo_build_jobs="${CARGO_BUILD_JOBS:-}"
 if [[ -n "${CI:-}" ]]; then
   cores="$(nproc)"
   export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(( (cores + 3) / 4 ))}"
@@ -80,6 +82,11 @@ if cargo nextest --version >/dev/null 2>&1; then
   cargo nextest run --workspace --features "$features" --no-fail-fast "$@" || status=$?
 else
   cargo test --workspace --features "$features" --no-fail-fast "$@" || status=$?
+fi
+if [[ -n "$had_cargo_build_jobs" ]]; then
+  export CARGO_BUILD_JOBS="$orig_cargo_build_jobs"
+else
+  unset CARGO_BUILD_JOBS
 fi
 cargo test --workspace --features "$features" --doc || status=$?
 exit "$status"

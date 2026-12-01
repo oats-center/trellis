@@ -170,3 +170,45 @@ test("KV keys exposes the broker error if its bucket disappears", async () => {
     await nats?.stop();
   }
 });
+
+test("TypedKV exposes opaque string revisions for create, replace, history order, and checked delete", async () => {
+  let nats: TrellisTestRuntime | undefined;
+  try {
+    nats = await startTrellisRuntime();
+    const nc = await nats.connectNats();
+    const kv = await TypedKV.open(
+      fixedTransportProvider(nc),
+      "cas_revisions",
+      current,
+      { history: 5 },
+    ).orThrow();
+
+    const created = await kv.create("entry", { count: 1 }).orThrow();
+    assert.equal(typeof created.revision, "string");
+    assert(created.revision.length > 0);
+
+    const replaced = await kv
+      .replace("entry", created.revision, { count: 2 })
+      .orThrow();
+    assert.equal(typeof replaced.revision, "string");
+    assert.notEqual(replaced.revision, created.revision);
+
+    const stale = await kv.replace("entry", created.revision, { count: 99 });
+    assert(stale.isErr());
+    assert(stale.error instanceof KVError);
+
+    const history = await kv.history("entry").orThrow();
+    assert.deepEqual(
+      history.map((entry) => entry.value?.count),
+      [1, 2],
+    );
+
+    const staleDelete = await kv.delete("entry", created.revision);
+    assert(staleDelete.isErr());
+
+    await kv.delete("entry", replaced.revision).orThrow();
+    assert.equal(await kv.get("entry").orThrow(), undefined);
+  } finally {
+    await nats?.stop();
+  }
+});

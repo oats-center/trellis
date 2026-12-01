@@ -392,32 +392,6 @@ fn rejects_shared_sqlite_inode_and_dangling_symlink_aliases() {
 }
 
 #[test]
-fn accepts_unknown_runtime_config_fields() {
-    let directory = tempdir().expect("create temp directory");
-    let config = directory.path().join("config.toml");
-    fs::write(
-        &config,
-        r#"
-future_root_option = true
-
-[http]
-port = 39123
-future_http_option = "ignored"
-
-[leases]
-replicas = 1
-future_lease_option = { enabled = true }
-"#,
-    )
-    .expect("write config with unknown keys");
-    let (parsed, _) =
-        RuntimeConfig::load_from_path_with_defaults(&config, path_defaults(directory.path()))
-            .expect("unknown keys are tolerated");
-    assert_eq!(parsed.http.as_ref().and_then(|h| h.port), Some(39123));
-    assert_eq!(parsed.leases.as_ref().and_then(|l| l.replicas), Some(1));
-}
-
-#[test]
 fn console_serves_on_the_trellis_origin_or_a_distinct_one_of_the_same_scheme() {
     let config = from_toml(COMPLETE_CONFIG).unwrap();
     assert_eq!(
@@ -914,4 +888,40 @@ fn a_malformed_secrets_file_is_reported_without_its_keys() {
             "no location: {error}"
         );
     }
+}
+
+#[test]
+fn config_rejects_unknown_fields_and_preserves_removed_local_identity_guidance() {
+    let directory = tempdir().expect("create temp directory");
+    let config = directory.path().join("config.toml");
+    for source in [
+        "bogus_top_level = true\n",
+        "[http]\npublic_orgin = \"https://trellis.example\"\n",
+        "[leases]\nreplicas = 1\nfuture_lease_option = { enabled = true }\n",
+        "[auth]\noauth_storage_key_file = \"./auth/oauth.key\"\n",
+        "[nats]\nunknown_option = 1\n",
+        "[platform.storage]\nkind = \"sqlite\"\npath = \"./platform.sqlite\"\nbogus = 1\n",
+    ] {
+        let error = RuntimeConfig::from_toml_str(source).unwrap_err();
+        assert!(
+            matches!(error, ConfigError::Parse(_)),
+            "expected ConfigError::Parse for:\n{source}\ngot: {error}"
+        );
+        fs::write(&config, source).expect("write invalid config");
+        let load_error =
+            RuntimeConfig::load_from_path_with_defaults(&config, path_defaults(directory.path()))
+                .unwrap_err();
+        assert!(
+            matches!(load_error, ConfigError::Parse(_)),
+            "expected ConfigError::Parse on load for:\n{source}\ngot: {load_error}"
+        );
+    }
+
+    let removed = RuntimeConfig::from_toml_str("[auth.local_identity]\npassword_min_length = 12\n")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        removed.contains("[auth.local_identity] is no longer read"),
+        "unexpected removed section error: {removed}"
+    );
 }

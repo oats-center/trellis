@@ -73,7 +73,7 @@ test("TypeScript signatures bind Rust/WASM request bytes and provider error corr
 
   const response: SessionResponse = {
     trellisInstanceId: newId("installation"),
-    audienceNatsAccount: "trellis",
+    transportAudience: "trellis",
     providerAuthorityDigest: authorityDigest,
     providerCertificateDigest: authorityDigest,
     apiId: request.apiId,

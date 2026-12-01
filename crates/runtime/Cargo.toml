@@ -78,6 +78,7 @@ trellis-rs = { path = "../trellis", version = "0.100.0-rc.58" }
 trellis-self-update = { path = "../self-update" }
 ulid.workspace = true
 url.workspace = true
+zeroize = "1"
 
 [build-dependencies]
 sha2.workspace = true

@@ -11,7 +11,10 @@ import {
 } from "../service/config.ts";
 import { logger as noopLogger } from "../globals.ts";
 import { connectAdmitted } from "../auth/connection.ts";
-import { verifyOAuthAdmissionWasm } from "../auth/protocol_wasm.ts";
+import {
+  nkeyTransportPublicKey,
+  verifyOAuthAdmissionWasm,
+} from "../auth/protocol_wasm.ts";
 import { utf8 } from "../auth/utils.ts";
 import { loadDefaultRuntimeTransport } from "../runtime_transport.ts";
 import type { AppRequestDescriptor } from "../generated_support.ts";
@@ -77,7 +80,7 @@ export function connectNativeSession(
         connected = await connectAdmitted({
           servers: [...options.servers],
           trellisInstanceId: trust.instanceId,
-          audienceNatsAccount: trust.account,
+          transportAudience: trust.account,
           issuers: [trust.issuer],
           rotationSequence: trust.rotationSequence,
           natsSentinel,
@@ -93,8 +96,10 @@ export function connectNativeSession(
             const verified = await verifyOAuthAdmissionWasm(utf8(admission), {
               issuer: (connected?.owner.trustSnapshot ?? trust).issuer,
               trellisInstanceId: trust.instanceId,
-              audienceNatsAccount: trust.account,
-              ephemeralNkey: session.auth.sessionNkey,
+              transportAudience: trust.account,
+              transportPublicKey: nkeyTransportPublicKey(
+                session.auth.sessionNkey,
+              ),
               nowUnixSeconds: session.auth.currentIat(),
               maximumLifetimeSeconds: 300,
             });

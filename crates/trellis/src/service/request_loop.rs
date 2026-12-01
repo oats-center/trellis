@@ -1195,7 +1195,7 @@ pub async fn sign_verified_reply(
             }
             let response = trellis_protocol::SessionResponse {
                 trellis_instance_id: provider.authority().trellis_instance_id.clone(),
-                audience_nats_account: provider.authority().audience_nats_account.clone(),
+                transport_audience: provider.authority().transport_audience.clone(),
                 provider_authority_digest: provider.digest().to_owned(),
                 provider_certificate_digest: binding.provider_certificate_digest.clone(),
                 api_id: opening.api_id.clone(),

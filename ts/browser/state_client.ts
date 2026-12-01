@@ -1,6 +1,7 @@
 import {
   TrellisClient,
   type ConnectedTrellisClient,
+  type ResourceRevision,
   StateConflictError,
 } from "../packages/trellis/index.ts";
 import { apps } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
@@ -52,7 +53,7 @@ export async function create(value: string) {
   return (await client.state.savedResource.create({ value })).orThrow();
 }
 /** Replace at the caller's revision, retaining typed conflict values. */
-export async function replace(revision: string, value: string) {
+export async function replace(revision: ResourceRevision, value: string) {
   const result = await client.state.savedResource.replace(revision, { value });
   if (result.isErr()) {
     if (!(result.error instanceof StateConflictError)) throw result.error;
@@ -71,7 +72,7 @@ export async function next() {
   return item.value ?? null;
 }
 /** Delete the stored value with explicit CAS. */
-export async function remove(revision: string) {
+export async function remove(revision: ResourceRevision) {
   (await client.state.savedResource.delete(revision)).orThrow();
 }
 /** Release the certified observation. */

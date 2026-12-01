@@ -177,7 +177,7 @@ impl SqliteAuthorizationStore {
                 format: OAUTH_ADMISSION_FORMAT_V1.into(),
                 issuer_key_id: self.current_issuer(connection)?.key_id,
                 trellis_instance_id: self.settings.instance_id.clone(),
-                audience_nats_account: self.settings.account.clone(),
+                transport_audience: self.settings.account.clone(),
                 oauth_grant_id: grant.clone(),
                 refresh_family_id: family.clone(),
                 login_session_id: login,
@@ -186,7 +186,9 @@ impl SqliteAuthorizationStore {
                 binding,
                 persistent_dpop_jkt: jkt,
                 runtime_id: identity.runtime_id.clone(),
-                ephemeral_nkey: ephemeral_nkey.into(),
+                transport_public_key: trellis_protocol::TransportPublicKey::nkey_ed25519(
+                    ephemeral_nkey,
+                ),
                 issued_at: now,
                 not_before: now,
                 expires_at: expires,
@@ -224,12 +226,13 @@ impl SqliteAuthorizationStore {
             )
             .optional()?
             .ok_or(AuthError::Denied)?;
+        let expected_key = trellis_protocol::TransportPublicKey::nkey_ed25519(ephemeral_nkey);
         let body = trellis_protocol::verify_provisioned_admission(
             credential,
             &public_key,
             &self.settings.instance_id,
             &self.settings.account,
-            ephemeral_nkey,
+            &expected_key,
             now,
         )
         .map_err(|_| AuthError::Denied)?;
@@ -260,12 +263,13 @@ impl SqliteAuthorizationStore {
         let unverified: trellis_protocol::SignedOAuthAdmission =
             serde_json::from_slice(credential).map_err(|_| AuthError::Denied)?;
         let issuer = Self::resolve_issuer_in(connection, &unverified.credential.issuer_key_id)?;
+        let expected_key = trellis_protocol::TransportPublicKey::nkey_ed25519(ephemeral_nkey);
         let admission = verify_oauth_admission(
             credential,
             &issuer,
             &self.settings.instance_id,
             &self.settings.account,
-            ephemeral_nkey,
+            &expected_key,
             now,
             300,
         )?;

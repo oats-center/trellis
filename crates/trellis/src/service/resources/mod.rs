@@ -65,7 +65,7 @@ pub trait KvResourceClient: Clone + fmt::Debug + Send + Sync + 'static {
         &self,
         key: &str,
         value: Bytes,
-        revision: u64,
+        revision: &crate::client::ResourceRevision,
     ) -> impl Future<Output = Result<RawKvResourceEntry, ServerError>> + Send;
 
     /// Delete `key` from this bucket.
@@ -75,7 +75,7 @@ pub trait KvResourceClient: Clone + fmt::Debug + Send + Sync + 'static {
     fn delete_revision(
         &self,
         key: &str,
-        revision: u64,
+        revision: &crate::client::ResourceRevision,
     ) -> impl Future<Output = Result<(), ServerError>> + Send;
 
     /// Return retained revisions for `key` in storage order, including tombstones.
@@ -105,8 +105,8 @@ pub struct RawKvResourceEntry {
     pub key: String,
     /// Raw value bytes for this revision.
     pub value: Option<Bytes>,
-    /// Monotonic bucket revision for this entry.
-    pub revision: u64,
+    /// Opaque backend revision for this entry.
+    pub revision: crate::client::ResourceRevision,
     /// Timestamp assigned by the KV backend.
     pub timestamp: OffsetDateTime,
     /// Operation that produced this entry.
@@ -282,7 +282,7 @@ where
     pub async fn replace(
         &self,
         key: &str,
-        revision: crate::client::ResourceRevision,
+        revision: &crate::client::ResourceRevision,
         value: &T,
     ) -> Result<KvResourceEntry<T>, KvResourceWriteError<T>> {
         self.write(key, value, Some(Some(revision))).await
@@ -292,15 +292,11 @@ where
     pub async fn delete(
         &self,
         key: &str,
-        revision: Option<crate::client::ResourceRevision>,
+        revision: Option<&crate::client::ResourceRevision>,
     ) -> Result<(), KvResourceWriteError<T>> {
         self.ensure_write()?;
         let result = match revision {
-            Some(revision) => {
-                self.client
-                    .delete_revision(key, revision.into_backend())
-                    .await
-            }
+            Some(revision) => self.client.delete_revision(key, revision).await,
             None => self.client.delete(key).await,
         };
         match result {
@@ -372,18 +368,14 @@ where
         &self,
         key: &str,
         value: &T,
-        mode: Option<Option<crate::client::ResourceRevision>>,
+        mode: Option<Option<&crate::client::ResourceRevision>>,
     ) -> Result<KvResourceEntry<T>, KvResourceWriteError<T>> {
         self.ensure_write()?;
         let value = self.codec.encode(value)?;
         let result = match mode {
             None => self.client.create(key, value).await,
             Some(None) => self.client.put(key, value).await,
-            Some(Some(revision)) => {
-                self.client
-                    .replace(key, value, revision.into_backend())
-                    .await
-            }
+            Some(Some(revision)) => self.client.replace(key, value, revision).await,
         };
         match result {
             Ok(entry) => self
@@ -433,7 +425,7 @@ where
         Ok(KvResourceEntry {
             key: entry.key,
             value,
-            revision: crate::client::ResourceRevision::from_backend(entry.revision),
+            revision: entry.revision,
             timestamp: entry.timestamp,
             operation: entry.operation,
         })

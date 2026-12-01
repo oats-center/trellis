@@ -426,6 +426,31 @@ mod bundle {
         let (_, bytes) = entries.iter_mut().find(|(entry, _)| entry == name).unwrap();
         *bytes = serde_json::to_vec(value).unwrap();
     }
+
+    /// Encodes one `[u32 BE header_len][JSON header][raw payload]` logical record.
+    pub fn record(header: &Value, payload: &[u8]) -> Vec<u8> {
+        let encoded = serde_json::to_vec(header).unwrap();
+        let mut out = (encoded.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(&encoded);
+        out.extend_from_slice(payload);
+        out
+    }
+}
+
+fn resource_bucket(resource: &Value) -> String {
+    format!(
+        "TRELLIS_RESOURCE_{}_{}",
+        resource["resourceId"].as_str().unwrap(),
+        resource["allocationId"].as_str().unwrap(),
+    )
+}
+
+fn kv_stream_name(resource: &Value) -> String {
+    format!("KV_{}", resource_bucket(resource))
+}
+
+fn store_stream_name(resource: &Value) -> String {
+    format!("OBJ_{}", resource_bucket(resource))
 }
 
 /// Seal `entries` as a bundle file at `out`.
@@ -488,8 +513,10 @@ async fn an_exported_service_runs_in_another_installation_with_everything_trelli
     }
 
     // In the old installation: a service with settings and a secret, a
-    // record written twice, a stored file, a job no worker has taken yet,
-    // an enrollment secret, and access people hold to its API.
+    // record written twice, a deleted record (tombstone), an overwritten record
+    // trimmed to history=4, stored files (multi-chunk, empty, and UTF-8 key),
+    // a job no worker has taken yet, an enrollment secret, and access people
+    // hold to its API.
     let identity = old.register_service::<Participant>("moving").await.unwrap();
     let deployment = identity.deployment_id().to_owned();
     old.set_config(
@@ -517,9 +544,41 @@ async fn an_exported_service_runs_in_another_installation_with_everything_trelli
             .unwrap();
     }
     let record = records.get_entry("order.1").await.unwrap().unwrap();
+    records
+        .put(
+            "order.deleted",
+            &ResourceValue {
+                value: "gone".into(),
+                extra: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    records.delete("order.deleted", None).await.unwrap();
+    for n in 0..6 {
+        records
+            .put(
+                "order.trimmed",
+                &ResourceValue {
+                    value: format!("v{n}"),
+                    extra: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+    }
     let object: Vec<u8> = (0..200_000u32).map(|index| (index % 253) as u8).collect();
+    let empty: Vec<u8> = Vec::new();
+    let utf8_object: Vec<u8> = (0..1024u32)
+        .map(|index| (index.wrapping_mul(31) % 251) as u8)
+        .collect();
     let files = provider.client().files().await.unwrap();
     files.write("doc/1", object.clone()).await.unwrap();
+    files.write("empty/file", empty.clone()).await.unwrap();
+    files
+        .write("docs/café.bin", utf8_object.clone())
+        .await
+        .unwrap();
     let job = provider
         .jobs_client()
         .create_work(payload("waiting work"))
@@ -601,6 +660,51 @@ async fn an_exported_service_runs_in_another_installation_with_everything_trelli
             .any(|window| window == b"hook-key-0123456789"),
         "the secret is not in the file in the clear"
     );
+    let exported_entries = read_bundle(&bundle, &passphrase);
+    let exported_resources = bundle::document(&exported_entries, "resources.json");
+    let resources_list = exported_resources.as_array().unwrap();
+    for resource in resources_list {
+        let obj = resource.as_object().unwrap();
+        assert!(!obj.contains_key("stream"), "{resource}");
+        assert!(!obj.contains_key("state"), "{resource}");
+        let id = obj["resourceId"].as_str().unwrap();
+        match obj["kind"].as_str().unwrap() {
+            "kv" => {
+                assert_eq!(obj["encoding"], "logical-kv-v1");
+                assert_eq!(obj["entry"], format!("resources/{id}.kv"));
+                assert_eq!(obj["config"]["history"], 4);
+                assert_eq!(obj["config"]["ttlMs"], 0);
+            }
+            "store" => {
+                assert_eq!(obj["encoding"], "logical-store-v1");
+                assert_eq!(obj["entry"], format!("resources/{id}.store"));
+                assert_eq!(obj["config"]["ttlMs"], 0);
+            }
+            "job" => {
+                assert_eq!(obj["encoding"], "logical-jobs-v1");
+                assert_eq!(obj["entry"], "jobs.jsonl");
+            }
+            other => panic!("unexpected exported resource kind {other}"),
+        }
+    }
+    let (_, exported_jobs) = exported_entries
+        .iter()
+        .find(|(name, _)| name == "jobs.jsonl")
+        .unwrap();
+    let job_lines: Vec<Value> = exported_jobs
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    assert!(!job_lines.is_empty());
+    for line in &job_lines {
+        let obj = line.as_object().unwrap();
+        assert!(!obj.contains_key("subject"), "{line}");
+        assert_eq!(obj["queue"], "work");
+        assert_eq!(obj["jobId"], job_id);
+        assert!(obj["event"].is_string());
+        assert!(obj["payload"].is_object());
+    }
 
     // The old installation is unchanged: the same deployment, settings and
     // instances, and its process still connects and reads its record.
@@ -851,29 +955,67 @@ async fn an_exported_service_runs_in_another_installation_with_everything_trelli
     let settings = provider.config().current().unwrap();
     assert_eq!(settings.label, "moved label");
     assert_eq!(settings.api_key, "hook-key-0123456789");
-    let moved = provider
-        .client()
-        .records()
-        .await
-        .unwrap()
-        .get_entry("order.1")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(moved.revision, record.revision);
+    let records = provider.client().records().await.unwrap();
+    let moved = records.get_entry("order.1").await.unwrap().unwrap();
     assert_eq!(moved.value.unwrap().value, "second");
-    let stored = provider
-        .client()
-        .files()
+    let order_history: Vec<String> = records
+        .history("order.1")
         .await
         .unwrap()
-        .read("doc/1")
+        .into_iter()
+        .map(|entry| entry.value.unwrap().value)
+        .collect();
+    assert_eq!(order_history, ["first", "second"]);
+    let deleted = records.get_entry("order.deleted").await.unwrap().unwrap();
+    assert!(deleted.value.is_none());
+    assert_eq!(
+        deleted.operation,
+        trellis_rs::service::KvResourceOperation::Delete
+    );
+    let trimmed = records.history("order.trimmed").await.unwrap();
+    let trimmed_values: Vec<String> = trimmed
+        .iter()
+        .map(|entry| entry.value.as_ref().unwrap().value.clone())
+        .collect();
+    assert_eq!(trimmed_values, ["v2", "v3", "v4", "v5"]);
+    assert!(matches!(
+        records
+            .replace(
+                "order.trimmed",
+                &trimmed[0].revision,
+                &ResourceValue {
+                    value: "stale".into(),
+                    extra: Default::default(),
+                },
+            )
+            .await,
+        Err(trellis_rs::service::KvResourceWriteError::Conflict { .. })
+    ));
+    let replaced = records
+        .replace(
+            "order.trimmed",
+            &trimmed.last().unwrap().revision,
+            &ResourceValue {
+                value: "v6".into(),
+                extra: Default::default(),
+            },
+        )
         .await
-        .unwrap()
-        .expect("the stored file");
+        .unwrap();
+    assert_eq!(replaced.value.unwrap().value, "v6");
+    let files = provider.client().files().await.unwrap();
+    let stored = files.read("doc/1").await.unwrap().expect("the stored file");
     assert!(
         stored.as_ref() == object.as_slice(),
         "the stored file changed"
+    );
+    assert_eq!(
+        files.read("empty/file").await.unwrap().unwrap().as_ref(),
+        empty.as_slice()
+    );
+    assert_eq!(
+        files.read("docs/café.bin").await.unwrap().unwrap().as_ref(),
+        utf8_object.as_slice()
     );
     let (ran, mut runs) = tokio::sync::mpsc::unbounded_channel();
     provider
@@ -1409,6 +1551,17 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
         )
         .await
         .unwrap();
+    let resume_object: Vec<u8> = (0..200_000u32)
+        .map(|index| ((index.wrapping_mul(17)) % 251) as u8)
+        .collect();
+    provider
+        .client()
+        .files()
+        .await
+        .unwrap()
+        .write("resume/1", resume_object.clone())
+        .await
+        .unwrap();
     drop(
         provider
             .jobs_client()
@@ -1421,20 +1574,21 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
     export(&old_cli, keeping.deployment_id(), &keeper_file, &passphrase).await;
     let moving_file = work.join("moving.trellis-service");
     export(&old_cli, &moving_id, &moving_file, &passphrase).await;
-    let kv_stream = |entries: &[(String, Vec<u8>)]| {
+    let kv_resource = |entries: &[(String, Vec<u8>)]| {
         bundle::document(entries, "resources.json")
             .as_array()
             .unwrap()
             .iter()
             .find(|resource| resource["kind"] == "kv")
-            .unwrap()["stream"]
-            .as_str()
             .unwrap()
-            .to_owned()
+            .clone()
     };
-    let kept_stream = kv_stream(&read_bundle(&keeper_file, &passphrase));
+    let keeper_entries = read_bundle(&keeper_file, &passphrase);
+    let keeper_kv = kv_resource(&keeper_entries);
+    let kept_stream = kv_stream_name(&keeper_kv);
     let moving_entries = read_bundle(&moving_file, &passphrase);
-    let moving_stream = kv_stream(&moving_entries);
+    let moving_kv = kv_resource(&moving_entries);
+    let moving_stream = kv_stream_name(&moving_kv);
     // `moving`'s bundle with its KV resource changed by `change`.
     let crafted = |name: &str, change: &dyn Fn(&mut Value)| {
         let mut entries = moving_entries.clone();
@@ -1478,12 +1632,32 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
         rusqlite::Connection::open(found.expect("the runtime's platform database")).unwrap()
     };
     records.busy_timeout(Duration::from_secs(10)).unwrap();
-    // Named before `keeper` is imported, its stream does not exist yet, so
-    // nothing in the way shows; the bundle is refused all the same.
-    let early = kept_stream.clone();
-    let claims_keeper = crafted("claims-keeper.trellis-service", &move |kv| {
-        kv["stream"] = json!(early);
-    });
+    // Claiming `keeper`'s resource and allocation ID fails both before `keeper`
+    // exists and after `keeper` is imported, leaving `keeper`'s stream intact.
+    let claims_keeper = {
+        let mut entries = moving_entries.clone();
+        let mut resources = bundle::document(&entries, "resources.json");
+        let kv = resources
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|resource| resource["kind"] == "kv")
+            .unwrap();
+        let old_entry = kv["entry"].as_str().unwrap().to_owned();
+        let new_entry = keeper_kv["entry"].as_str().unwrap().to_owned();
+        kv["resourceId"] = keeper_kv["resourceId"].clone();
+        kv["allocationId"] = keeper_kv["allocationId"].clone();
+        kv["entry"] = json!(new_entry);
+        let (name, _) = entries
+            .iter_mut()
+            .find(|(name, _)| *name == old_entry)
+            .unwrap();
+        *name = new_entry;
+        bundle::set_document(&mut entries, "resources.json", &resources);
+        let file = work.join("claims-keeper.trellis-service");
+        write_bundle(entries, &passphrase, &file);
+        file
+    };
     let before = streams().await;
     assert!(!import(&new_cli, &claims_keeper, &passphrase)
         .await
@@ -1526,43 +1700,141 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
         .messages;
     assert_eq!(still, kept_messages);
 
-    // A platform stream, a stream that copies `keeper`'s, and a waiting job
-    // sent to a JetStream API subject that would delete `keeper`'s stream.
-    let platform = crafted("platform.trellis-service", &|kv| {
-        kv["stream"] = json!("KV_trellis_state");
-    });
-    let sourced_from = kept_stream.clone();
-    let copies = crafted("copies-keeper.trellis-service", &move |kv| {
-        kv["config"]["sources"] = json!([{ "name": sourced_from }]);
-    });
-    let deletes = {
+    // Bundles with legacy JetStream fields, bad encodings/bounds, corrupt
+    // logical KV/store records, invalid job events, or traversal entries are
+    // refused by both `--check` and `import` with nothing written.
+    let crafted_job = |name: &str, change: &dyn Fn(&mut Value)| {
         let mut entries = moving_entries.clone();
         let (_, jobs) = entries
             .iter_mut()
-            .find(|(name, _)| name == "jobs.jsonl")
+            .find(|(entry, _)| entry == "jobs.jsonl")
             .unwrap();
         let mut message: Value =
             serde_json::from_slice(jobs.split(|byte| *byte == b'\n').next().unwrap()).unwrap();
-        message["subject"] = json!(format!("$JS.API.STREAM.DELETE.{kept_stream}"));
+        change(&mut message);
         *jobs = serde_json::to_vec(&message).unwrap();
         jobs.push(b'\n');
-        let file = work.join("deletes-keeper.trellis-service");
+        let file = work.join(name);
         write_bundle(entries, &passphrase, &file);
         file
     };
-    // A waiting job whose payload replay could not decode.
-    let undecodable = {
+    let legacy_stream = crafted("legacy-stream.trellis-service", &|kv| {
+        kv["stream"] = json!("KV_trellis_state");
+    });
+    let sourced_from = kept_stream.clone();
+    let legacy_sources = crafted("copies-keeper.trellis-service", &move |kv| {
+        kv["config"]["sources"] = json!([{ "name": sourced_from }]);
+    });
+    let legacy_snapshot = {
         let mut entries = moving_entries.clone();
-        let (_, jobs) = entries
+        let snapshot_name = format!(
+            "resources/{}.snapshot",
+            moving_kv["resourceId"].as_str().unwrap()
+        );
+        entries.insert(0, (snapshot_name, b"legacy snapshot".to_vec()));
+        let file = work.join("legacy-snapshot.trellis-service");
+        write_bundle(entries, &passphrase, &file);
+        file
+    };
+    let bad_encoding = crafted("bad-encoding.trellis-service", &|kv| {
+        kv["encoding"] = json!("jetstream-snapshot-v1");
+    });
+    let bad_history = crafted("bad-history.trellis-service", &|kv| {
+        kv["config"]["history"] = json!(5);
+    });
+    let bad_store_digest = {
+        let mut entries = moving_entries.clone();
+        let (_, store_bytes) = entries
             .iter_mut()
-            .find(|(name, _)| name == "jobs.jsonl")
+            .find(|(name, _)| name.ends_with(".store"))
             .unwrap();
-        let mut message: Value =
-            serde_json::from_slice(jobs.split(|byte| *byte == b'\n').next().unwrap()).unwrap();
-        message["payload"] = json!("not base64!");
-        *jobs = serde_json::to_vec(&message).unwrap();
-        jobs.push(b'\n');
-        let file = work.join("undecodable-job.trellis-service");
+        *store_bytes.last_mut().unwrap() ^= 0xff;
+        let file = work.join("bad-store-digest.trellis-service");
+        write_bundle(entries, &passphrase, &file);
+        file
+    };
+    let bad_kv_key = {
+        let mut entries = moving_entries.clone();
+        let mut resources = bundle::document(&entries, "resources.json");
+        let kv = resources
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|resource| resource["kind"] == "kv")
+            .unwrap();
+        let kv_entry = kv["entry"].as_str().unwrap().to_owned();
+        let record = bundle::record(
+            &json!({
+                "key": "order.*",
+                "operation": "put",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "size": 2
+            }),
+            b"{}",
+        );
+        kv["messages"] = json!(1);
+        kv["bytes"] = json!(2);
+        *entries
+            .iter_mut()
+            .find(|(name, _)| *name == kv_entry)
+            .map(|(_, bytes)| bytes)
+            .unwrap() = record;
+        bundle::set_document(&mut entries, "resources.json", &resources);
+        let file = work.join("bad-kv-key.trellis-service");
+        write_bundle(entries, &passphrase, &file);
+        file
+    };
+    let bad_kv_tombstone = {
+        let mut entries = moving_entries.clone();
+        let mut resources = bundle::document(&entries, "resources.json");
+        let kv = resources
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|resource| resource["kind"] == "kv")
+            .unwrap();
+        let kv_entry = kv["entry"].as_str().unwrap().to_owned();
+        let record = bundle::record(
+            &json!({
+                "key": "order.1",
+                "operation": "delete",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "size": 3
+            }),
+            b"abc",
+        );
+        kv["messages"] = json!(1);
+        kv["bytes"] = json!(3);
+        *entries
+            .iter_mut()
+            .find(|(name, _)| *name == kv_entry)
+            .map(|(_, bytes)| bytes)
+            .unwrap() = record;
+        bundle::set_document(&mut entries, "resources.json", &resources);
+        let file = work.join("bad-kv-tombstone.trellis-service");
+        write_bundle(entries, &passphrase, &file);
+        file
+    };
+    let unknown_queue = crafted_job("unknown-queue.trellis-service", &|job| {
+        job["queue"] = json!("other");
+    });
+    let bad_job_id = crafted_job("bad-job-id.trellis-service", &|job| {
+        job["jobId"] = json!("bad.job");
+    });
+    let delete_target = kept_stream.clone();
+    let legacy_job_subject = crafted_job("legacy-job-subject.trellis-service", &move |job| {
+        job["subject"] = json!(format!("$JS.API.STREAM.DELETE.{delete_target}"));
+    });
+    let forbidden_job_header = crafted_job("forbidden-job-header.trellis-service", &|job| {
+        job["headers"] = json!([["Nats-Expected-Stream", "JOBS"]]);
+    });
+    let non_object_job_payload = crafted_job("non-object-job-payload.trellis-service", &|job| {
+        job["payload"] = json!("not an object");
+    });
+    let unknown = {
+        let mut entries = moving_entries.clone();
+        entries.insert(0, ("resources/../escape".into(), b"elsewhere".to_vec()));
+        let file = work.join("unknown-entry.trellis-service");
         write_bundle(entries, &passphrase, &file);
         file
     };
@@ -1714,10 +1986,20 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
     }
     let before = streams().await;
     for file in [
-        platform,
-        copies,
-        deletes,
-        undecodable,
+        legacy_stream,
+        legacy_sources,
+        legacy_snapshot,
+        bad_encoding,
+        bad_history,
+        bad_store_digest,
+        bad_kv_key,
+        bad_kv_tombstone,
+        unknown_queue,
+        bad_job_id,
+        legacy_job_subject,
+        forbidden_job_header,
+        non_object_job_payload,
+        unknown,
         later_format,
         newer,
         candidate,
@@ -1766,24 +2048,37 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
         .find(|resource| resource["kind"] == "store")
         .unwrap()
         .clone();
-    let store_stream = store["stream"].as_str().unwrap().to_owned();
-    // The queue the waiting job is on, from its messages' subjects, and how
-    // many messages it has.
+    let store_bucket = resource_bucket(&store);
+    let store_stream = store_stream_name(&store);
+    // The queue the waiting job is on, derived from the deployment and
+    // allocation IDs, and how many waiting job event lines exist.
     let (queue, waiting) = {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let job_res = bundle::document(&moving_entries, "resources.json")
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|resource| resource["kind"] == "job")
+            .unwrap()
+            .clone();
+        let jobs_digest = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            sha2::Sha256::digest(serde_json::to_vec(&("jobs", &moving_id)).unwrap()),
+        );
+        let queue = format!(
+            "trellis.jobs.{jobs_digest}.{}_{}.>",
+            job_res["name"].as_str().unwrap(),
+            job_res["allocationId"].as_str().unwrap(),
+        );
         let (_, jobs) = moving_entries
             .iter()
             .find(|(name, _)| name == "jobs.jsonl")
             .unwrap();
-        let lines: Vec<&[u8]> = jobs
+        let lines = jobs
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())
-            .collect();
-        let message: Value = serde_json::from_slice(lines[0]).unwrap();
-        let subject = message["subject"].as_str().unwrap();
-        (
-            format!("{}.>", subject.rsplitn(3, '.').nth(2).unwrap()),
-            lines.len(),
-        )
+            .count();
+        (queue, lines)
     };
     records
         .execute_batch(&format!(
@@ -1898,10 +2193,513 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
     assert_eq!(finished["import"]["resumed"], true);
     let (restored, messages) = created(store_stream.clone()).await;
     assert_ne!(restored, stopped.0, "the store's stream was restored again");
-    assert_eq!(messages, store["messages"].as_u64().unwrap());
+    assert_eq!(store["messages"].as_u64().unwrap(), 1);
+    assert!(
+        messages >= 2,
+        "expected chunk + metadata messages in {store_stream}, got {messages}"
+    );
+    let store_handle = jetstream.get_object_store(&store_bucket).await.unwrap();
+    let mut obj = store_handle.get("resume/1").await.unwrap();
+    let mut recovered = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut obj, &mut recovered)
+        .await
+        .unwrap();
+    assert_eq!(recovered, resume_object);
     assert_eq!(created(moving_stream.clone()).await.1, 1);
     assert_eq!(queued().await, waiting);
     assert_eq!(kept_now().await, keeper_before);
+    new.shutdown().await.unwrap();
+    old.shutdown().await.unwrap();
+}
+
+async fn connect_cli_client_as(
+    runtime: &mut TrellisTestRuntime,
+    user: &trellis_testkit::TestUserIdentity,
+) -> trellis_runtime_apis::apps::trellis_cli::trellis_auth_v1::Client {
+    use trellis_rs::generated::AppRequestDescriptor as _;
+    let trust_roots = runtime.trust_roots();
+    let server = discover_native_oauth(runtime.trellis_url(), &trust_roots)
+        .await
+        .unwrap();
+    let directory = runtime
+        .workdir()
+        .join(format!("native-cli-{}", ulid::Ulid::generate()));
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+    }
+    let client = trellis_rs::auth::NativeOAuthClient::open(
+        directory,
+        trellis_rs::auth::NativeCredentialScope {
+            issuer: server.issuer,
+            instance_id: server.trust.instance_id.clone(),
+            account: server.trust.account.clone(),
+            client_id: "trellis.cli".to_owned(),
+            credential_handle: ulid::Ulid::generate(),
+        },
+        trellis_rs::client::RuntimeAuthorizationTrust {
+            instance_id: server.trust.instance_id,
+            account: server.trust.account,
+            issuer: server.trust.issuer,
+            rotation_sequence: server.trust.rotation_sequence,
+            root_certificates: trust_roots,
+            nats_server_name: None,
+            nats_sentinel: server.trust.nats_sentinel,
+        },
+    )
+    .await
+    .unwrap();
+    type Request = trellis_runtime_apis::apps::trellis_cli::Request;
+    let challenge = client
+        .start_device(&json!([{
+            "type": "trellis_capabilities",
+            "required": Request::REQUIRED_CAPABILITIES,
+            "optional": Request::OPTIONAL_CAPABILITIES,
+        }]))
+        .await
+        .unwrap();
+    runtime
+        .approve_device_login_as("trellis.cli", challenge.user_code(), user)
+        .await
+        .unwrap();
+    let session = challenge.complete().await.unwrap();
+    let connected = trellis_rs::generated::Client::connect_user(
+        trellis_rs::client::UserConnectOptions::new(server.nats_servers, 30_000, session),
+    )
+    .await
+    .unwrap();
+    trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected).trellis_auth_v1()
+}
+
+fn check_download_denied<T: std::fmt::Debug>(
+    result: Result<
+        T,
+        trellis_rs::client::CallError<
+            trellis_runtime_apis::apis::trellis_auth_v1::rpc::DeploymentsExportsDownloadError,
+        >,
+    >,
+    allow_session_revoked: bool,
+) {
+    use trellis_rs::client::CallError;
+    use trellis_runtime_apis::apis::trellis_auth_v1::rpc::DeploymentsExportsDownloadError;
+    match result {
+        Err(CallError::Declared(err)) => match err.as_ref() {
+            DeploymentsExportsDownloadError::AuthError(err) => {
+                assert_eq!(
+                    err.error.extra.get("code").and_then(Value::as_str),
+                    Some("access_denied"),
+                    "unexpected auth error: {err:?}"
+                );
+            }
+            other => panic!("expected declared AuthError, got {other:?}"),
+        },
+        Err(CallError::Protocol(err)) if allow_session_revoked => {
+            let rendered = format!("{err:?}");
+            assert!(
+                rendered.contains("SessionRevoked"),
+                "expected SessionRevoked protocol error, got {rendered}"
+            );
+        }
+        other => panic!("expected denied download error, got {other:?}"),
+    }
+}
+
+fn assert_download_access_denied<T: std::fmt::Debug>(
+    result: Result<
+        T,
+        trellis_rs::client::CallError<
+            trellis_runtime_apis::apis::trellis_auth_v1::rpc::DeploymentsExportsDownloadError,
+        >,
+    >,
+) {
+    check_download_denied(result, false);
+}
+
+fn assert_download_revoked<T: std::fmt::Debug>(
+    result: Result<
+        T,
+        trellis_rs::client::CallError<
+            trellis_runtime_apis::apis::trellis_auth_v1::rpc::DeploymentsExportsDownloadError,
+        >,
+    >,
+) {
+    check_download_denied(result, true);
+}
+
+async fn start_and_wait_export(
+    auth: &trellis_runtime_apis::apps::trellis_cli::trellis_auth_v1::Client,
+    deployment_id: &str,
+) -> Result<String, Option<String>> {
+    let input = serde_json::from_value(json!({ "deploymentId": deployment_id })).unwrap();
+    let op = auth.deployments_export().start(&input).await.unwrap();
+    let snapshot = op.wait().await.unwrap();
+    if let Some(output) = snapshot.output {
+        let value = serde_json::to_value(output).unwrap();
+        Ok(value["exportId"].as_str().unwrap().to_owned())
+    } else {
+        let code = snapshot
+            .error
+            .as_ref()
+            .and_then(|err| {
+                err.fields
+                    .get("code")
+                    .or_else(|| err.fields.get("error").and_then(|e| e.get("code")))
+            })
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Err(code)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn export_and_download_enforce_live_capabilities_and_platform_manage() {
+    use runtime_trellis::participants::runtime_trellis_admin_service::Participant as AdminParticipant;
+
+    let mut runtime = TrellisTestRuntime::builder().start().await.unwrap();
+    let admin_cli = Cli::login(&mut runtime).await;
+
+    let moving = runtime
+        .register_service::<Participant>("moving")
+        .await
+        .unwrap();
+    let moving_id = moving.deployment_id().to_owned();
+    let admin_svc = runtime
+        .register_service::<AdminParticipant>("admin")
+        .await
+        .unwrap();
+    let admin_svc_id = admin_svc.deployment_id().to_owned();
+
+    let bundle_ops_role = admin_cli
+        .json(&[
+            "roles",
+            "create",
+            "--title",
+            "BundleOps",
+            "--capability",
+            "trellis.auth.v1:users.manage",
+            "--capability",
+            "trellis.auth.v1:config.manageSecrets",
+            "--no-new-users",
+        ])
+        .await["role"]["roleId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let users_only_role = admin_cli
+        .json(&[
+            "roles",
+            "create",
+            "--title",
+            "UsersOnly",
+            "--capability",
+            "trellis.auth.v1:users.manage",
+            "--no-new-users",
+        ])
+        .await["role"]["roleId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let platform_role = admin_cli
+        .json(&[
+            "roles",
+            "create",
+            "--title",
+            "PlatformAdmin",
+            "--capability",
+            "trellis.auth.v1:platform.manage",
+            "--no-new-users",
+        ])
+        .await["role"]["roleId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let users_only_user = runtime.create_user("users-only").await.unwrap();
+    admin_cli
+        .json(&[
+            "roles",
+            "assign",
+            &users_only_role,
+            "--user",
+            users_only_user.principal_id(),
+        ])
+        .await;
+    let users_only_client = connect_cli_client_as(&mut runtime, &users_only_user).await;
+    let fake_download = serde_json::from_value(json!({
+        "exportId": trellis_protocol::model::IdKind::Export.generate(),
+    }))
+    .unwrap();
+    assert_download_access_denied(
+        users_only_client
+            .deployments_exports_download(&fake_download)
+            .await,
+    );
+
+    let operator_user = runtime.create_user("bundle-operator").await.unwrap();
+    admin_cli
+        .json(&[
+            "roles",
+            "assign",
+            &bundle_ops_role,
+            "--user",
+            operator_user.principal_id(),
+        ])
+        .await;
+    let ops_client = connect_cli_client_as(&mut runtime, &operator_user).await;
+    let moving_export = start_and_wait_export(&ops_client, &moving_id)
+        .await
+        .expect("operator without platform.manage can export a regular service");
+    let moving_dl = serde_json::from_value(json!({ "exportId": moving_export })).unwrap();
+    assert!(
+        ops_client
+            .deployments_exports_download(&moving_dl)
+            .await
+            .is_ok(),
+        "operator without platform.manage can download regular service export"
+    );
+    assert_eq!(
+        start_and_wait_export(&ops_client, &admin_svc_id).await,
+        Err(Some("access_denied".to_owned())),
+        "exporting AdminService without platform.manage must be denied"
+    );
+
+    admin_cli
+        .json(&[
+            "roles",
+            "assign",
+            &platform_role,
+            "--user",
+            operator_user.principal_id(),
+        ])
+        .await;
+    let full_client = connect_cli_client_as(&mut runtime, &operator_user).await;
+    let admin_export = start_and_wait_export(&full_client, &admin_svc_id)
+        .await
+        .expect("operator with platform.manage can export AdminService");
+    let admin_dl = serde_json::from_value(json!({ "exportId": admin_export })).unwrap();
+
+    // Same operator actor on an earlier un-revoked session lacking platform.manage
+    // is denied downloading the administrative export.
+    assert_download_access_denied(ops_client.deployments_exports_download(&admin_dl).await);
+
+    // Revoking platform.manage invalidates download of the AdminService export on
+    // the already-authenticated session immediately (via SessionRevoked or access_denied).
+    admin_cli
+        .json(&[
+            "roles",
+            "revoke",
+            &platform_role,
+            "--user",
+            operator_user.principal_id(),
+        ])
+        .await;
+    assert_download_revoked(full_client.deployments_exports_download(&admin_dl).await);
+
+    // Revoking bundle-ops invalidates download of MovingService exports on ops_client.
+    admin_cli
+        .json(&[
+            "roles",
+            "revoke",
+            &bundle_ops_role,
+            "--user",
+            operator_user.principal_id(),
+        ])
+        .await;
+    assert_download_revoked(ops_client.deployments_exports_download(&moving_dl).await);
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_import_resumes_waiting_jobs_without_duplicates() {
+    use std::collections::BTreeSet;
+
+    let mut old = TrellisTestRuntime::builder().start().await.unwrap();
+    let mut new = TrellisTestRuntime::builder().start().await.unwrap();
+    let (old_cli, new_cli) = (Cli::login(&mut old).await, Cli::login(&mut new).await);
+
+    let identity = old
+        .register_service::<Participant>("waiting-jobs")
+        .await
+        .unwrap();
+    let deployment = identity.deployment_id().to_owned();
+    old.set_config(
+        &identity,
+        json!({ "label": "waiting label" }),
+        json!({ "apiKey": "hook-key-0123456789" }),
+    )
+    .await
+    .unwrap();
+    let mut service = Participant::connect(identity.connect_options())
+        .await
+        .unwrap();
+    let jobs = Provider::new(&mut service).jobs_client();
+    let job_1 = jobs.create_work(payload("job one")).await.unwrap();
+    let job_2 = jobs.create_work(payload("job two")).await.unwrap();
+    let expected_ids: BTreeSet<String> = [job_1.identity().id.clone(), job_2.identity().id.clone()]
+        .into_iter()
+        .collect();
+    drop((job_1, job_2, jobs, service));
+
+    let work = old.workdir().join("move-jobs");
+    std::fs::create_dir_all(&work).unwrap();
+    let passphrase = work.join("passphrase");
+    std::fs::write(&passphrase, "a long enough passphrase\n").unwrap();
+    let exported = work.join("waiting.trellis-service");
+    export(&old_cli, &deployment, &exported, &passphrase).await;
+
+    let auth_db = {
+        let mut pending = vec![new.workdir().to_path_buf()];
+        let mut found = None;
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(&directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path
+                    .file_name()
+                    .is_some_and(|name| name == "platform.sqlite")
+                {
+                    found = Some(path);
+                }
+            }
+        }
+        rusqlite::Connection::open(found.expect("the runtime's platform database")).unwrap()
+    };
+    auth_db.busy_timeout(Duration::from_secs(10)).unwrap();
+    auth_db
+        .execute_batch(&format!(
+            "CREATE TRIGGER stop_before_import_ends BEFORE UPDATE OF importing \
+            ON auth_deployments WHEN OLD.deployment_id='{deployment}' AND NEW.importing=0 \
+            BEGIN SELECT RAISE(ABORT, 'stopped'); END"
+        ))
+        .unwrap();
+
+    let stopped = import(&new_cli, &exported, &passphrase).await;
+    assert!(
+        !stopped.status.success(),
+        "import must fail when stop_before_import_ends trigger aborts"
+    );
+
+    assert!(matches!(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            Participant::connect(options(&new, identity.seed()).await),
+        )
+        .await,
+        Err(_) | Ok(Err(_))
+    ));
+
+    let needs_approval = new_cli
+        .refusal(&[
+            "svc",
+            "import",
+            path(&exported),
+            "--passphrase-file",
+            path(&passphrase),
+        ])
+        .await;
+    assert!(
+        needs_approval.contains("--replace-existing") && needs_approval.contains("JOBS"),
+        "{needs_approval}"
+    );
+
+    auth_db
+        .execute_batch("DROP TRIGGER stop_before_import_ends")
+        .unwrap();
+    let resumed_json = new_cli
+        .json(&[
+            "svc",
+            "import",
+            path(&exported),
+            "--passphrase-file",
+            path(&passphrase),
+            "--replace-existing",
+        ])
+        .await;
+    assert_eq!(resumed_json["import"]["applied"], true);
+    assert_eq!(resumed_json["import"]["resumed"], true);
+
+    // Inspect the target runtime's JOBS stream directly: resuming must replace
+    // the interrupted attempt's queued events cleanly with zero duplicates.
+    let js = jetstream(&new).await;
+    let stream = js.get_stream("JOBS").await.unwrap();
+    let consumer = stream
+        .create_consumer(async_nats::jetstream::consumer::pull::Config {
+            deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::All,
+            ack_policy: async_nats::jetstream::consumer::AckPolicy::None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut batch = consumer
+        .fetch()
+        .max_messages(64)
+        .expires(Duration::from_secs(2))
+        .messages()
+        .await
+        .unwrap();
+    let mut created_subjects = Vec::new();
+    while let Some(item) = batch.next().await {
+        let message = item.unwrap();
+        if message.subject.ends_with(".created") {
+            created_subjects.push(message.subject.to_string());
+        }
+    }
+    assert_eq!(
+        created_subjects.len(),
+        2,
+        "expected exactly 2 waiting jobs in JOBS stream without duplicates: {created_subjects:?}"
+    );
+
+    let mut target = tokio::time::timeout(
+        Duration::from_secs(60),
+        Participant::connect(options(&new, identity.seed()).await),
+    )
+    .await
+    .expect("the imported instance connects once the import finishes")
+    .unwrap();
+    let mut provider = Provider::new(&mut target);
+    let (ran, mut runs) = tokio::sync::mpsc::unbounded_channel();
+    provider
+        .register_work(move |job| {
+            let ran = ran.clone();
+            async move {
+                let _ = ran.send(job.id().to_owned());
+                Ok::<_, JobProcessError<String>>(job.payload().clone())
+            }
+        })
+        .await
+        .unwrap();
+    provider
+        .runtime_trellis_moving_v1()
+        .register_ping(|_, input| async move { Ok(input) });
+    let lifecycle = target.lifecycle();
+    let running = tokio::spawn(target.run());
+    assert!(lifecycle.ready().await, "the imported service serves");
+
+    let mut executed = BTreeSet::new();
+    for _ in 0..2 {
+        let ran_id = tokio::time::timeout(Duration::from_secs(30), runs.recv())
+            .await
+            .expect("each waiting job executes once")
+            .unwrap();
+        assert!(executed.insert(ran_id), "job ran more than once");
+    }
+    assert_eq!(executed, expected_ids);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), runs.recv())
+            .await
+            .is_err(),
+        "no duplicate job execution expected"
+    );
+
+    lifecycle.stop();
+    running.await.unwrap().unwrap();
     new.shutdown().await.unwrap();
     old.shutdown().await.unwrap();
 }

@@ -267,6 +267,33 @@ impl SqliteAuthorizationStore {
         self.initialize_builtin(C::ID, evidence, seed, now)
     }
 
+    /// Read-only fast-path check whether any built-in participant already
+    /// installed on `connection` differs from this binary's build.
+    pub(crate) fn builtins_need_upgrade(
+        connection: &rusqlite::Connection,
+        builtins: &[(String, PackageEvidence, String)],
+        now: i64,
+    ) -> Result<bool, AuthError> {
+        let connection = super::sqlite::Connection::new(connection);
+        let initialized: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM auth_bootstrap_administrator WHERE singleton=1)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !initialized {
+            return Ok(false);
+        }
+        for (participant, evidence, seed) in builtins {
+            let source = BuiltinProviderSource::new(participant, evidence.clone(), seed)?;
+            match source.lookup(connection, now) {
+                Ok(_) | Err(AuthError::NotFound(_)) => {}
+                Err(AuthError::Conflict(_)) => return Ok(true),
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(false)
+    }
+
     /// Builds for each built-in this server starts, as
     /// `(participant, evidence, identity seed)`, in the order it starts them.
     pub(crate) fn check_builtin_upgrades(

@@ -401,15 +401,11 @@ fn validation(field: &'static str, details: impl Into<String>) -> ServerError {
     ))
 }
 
-fn not_found(id: &str) -> ServerError {
+fn not_found(_id: &str) -> ServerError {
     ServerError::DeclaredRpc(DeclaredRpcError::new(
         "NotFoundError",
         "Dead letter not found",
-        [
-            ("type", json!("NotFoundError")),
-            ("id", json!(id)),
-            ("message", json!("Dead letter not found")),
-        ],
+        std::iter::empty::<(&'static str, serde_json::Value)>(),
     ))
 }
 
@@ -443,14 +439,10 @@ fn store_error(error: EventsStoreError) -> ServerError {
 
 fn delivery_error(error: DeliveryReportError) -> ServerError {
     match error {
-        DeliveryReportError::NotFound(id) => ServerError::DeclaredRpc(DeclaredRpcError::new(
+        DeliveryReportError::NotFound(_id) => ServerError::DeclaredRpc(DeclaredRpcError::new(
             "NotFoundError",
             "Delivery evidence not found",
-            [
-                ("type", json!("NotFoundError")),
-                ("id", json!(id)),
-                ("message", json!("Delivery evidence not found")),
-            ],
+            std::iter::empty::<(&'static str, serde_json::Value)>(),
         )),
         DeliveryReportError::Validation(details) => validation("request", details),
         DeliveryReportError::Conflict(details) => ServerError::DeclaredRpc(DeclaredRpcError::new(

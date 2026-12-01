@@ -34,6 +34,10 @@ where
     C: StoreResourceClient,
 {
     let grant = &plan.grant;
+    let transport = grant
+        .transport
+        .as_nats_stream()
+        .ok_or_else(|| error("unsupported transfer transport"))?;
     let observation = super::telemetry::observation(TransferDirection::Receive, "provider");
     let origin = super::transfer_origin(&plan.admission)?;
     if origin != grant.origin {
@@ -83,8 +87,8 @@ where
     let mut backend_result = None;
     let mut reader: Option<super::telemetry::Pipe> = None;
     let mut activated = false;
-    let mut max_frame_bytes = grant.max_frame_bytes;
-    let mut effective = (grant.window_frames, grant.window_bytes);
+    let mut max_frame_bytes = transport.max_frame_bytes;
+    let mut effective = (transport.window_frames, transport.window_bytes);
     let mut window = SenderWindow::new(FlowLimits {
         max_frame_bytes,
         window_frames: effective.0,
@@ -130,7 +134,7 @@ where
                         lease.nats(),
                         client.auth(),
                         &local.guard,
-                        &grant.data_subject,
+                        &transport.data_subject,
                         &TransferFrameDescriptor {
                             transfer_id: grant.transfer_id.clone(),
                             direction: TransferDirection::Receive,
@@ -185,7 +189,7 @@ where
                                 &message,
                                 &descriptor,
                                 &grant.provider.connection_id,
-                                &grant.signal_subject,
+                                &transport.signal_subject,
                             )
                             .await
                             .is_err()
@@ -234,8 +238,8 @@ where
                                 activate_body = Some(message.payload.clone());
                                 max_frame_bytes = max_frame_bytes.min(receive_max_frame_bytes);
                                 effective = (
-                                    grant.window_frames.min(declared_frames),
-                                    grant.window_bytes.min(declared_bytes),
+                                    transport.window_frames.min(declared_frames),
+                                    transport.window_bytes.min(declared_bytes),
                                 );
                                 max_frame_bytes = max_frame_bytes.min(effective.1);
                                 window = SenderWindow::new(FlowLimits {
@@ -248,7 +252,7 @@ where
                                 lease.nats(),
                                 &client,
                                 &local.guard,
-                                &grant.signal_subject,
+                                &transport.signal_subject,
                                 TransferDirection::Receive,
                                 TransferSignal::Activated {
                                     format: TransferFormat::V1,
@@ -317,7 +321,7 @@ where
                                 lease.nats(),
                                 &client,
                                 &local.guard,
-                                &grant.signal_subject,
+                                &transport.signal_subject,
                                 TransferDirection::Receive,
                                 TransferSignal::Cancelled {
                                     format: TransferFormat::V1,
@@ -412,7 +416,7 @@ where
                         lease.nats(),
                         client.auth(),
                         &local.guard,
-                        &grant.data_subject,
+                        &transport.data_subject,
                         &TransferFrameDescriptor {
                             transfer_id: grant.transfer_id.clone(),
                             direction: TransferDirection::Receive,
@@ -443,7 +447,7 @@ where
             lease.nats(),
             &client,
             &local.guard,
-            &grant.signal_subject,
+            &transport.signal_subject,
             TransferDirection::Receive,
             TransferSignal::Error {
                 format: TransferFormat::V1,

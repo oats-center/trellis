@@ -7,9 +7,11 @@ description: "Export a service with its build, instances, settings, secrets and 
 
 `trellis svc <ID> export` writes one service into a bundle file, and `trellis
 svc import` adds it to another installation. The deployment keeps its ID, its
-instances keep their identity keys, and its data keeps its KV revisions, so
-the service's processes carry on in the new installation with the seeds they
-already have. You change their Trellis URL and restart them.
+instances keep their identity keys, and its resource data moves in logical
+backend-neutral form (preserving KV keys, retained history, tombstones, store
+objects, and unfinished jobs, while the destination allocates fresh physical KV
+revisions), so the service's processes carry on in the new installation with the
+seeds they already have. You change their Trellis URL and restart them.
 
 A bundle holds:
 
@@ -111,11 +113,10 @@ already exists in the new installation, when the same service is already
 deployed there, or when one of its instance keys, enrollment secrets or
 webhook URLs is already in use. An import never replaces a deployment.
 
-It also refuses a bundle that names anything outside the deployment it
-creates: a stream, bucket or job subject that belongs to another deployment
-or to Trellis itself, or a stream that would copy another one. Every name the
-import uses comes from the deployment's ID and its build, and the bundle has
-to agree with them.
+It also refuses a bundle whose resource streams, checksums, or job records do
+not match the deployment it creates, or whose resource configuration exceeds the
+compiled build. Every resource and job target the import uses comes from the
+deployment's ID and its build.
 
 It ends with a report:
 
@@ -136,12 +137,12 @@ role with `trellis roles assign`.
 
 If the import stops while it loads the data, run the same command again. It
 keeps the deployment it recorded and loads all of the data again from the
-bundle. Whatever the stopped attempt already restored or queued is in the
-way, so the import first lists it: the streams named after the deployment's
-own resources, and the waiting jobs it queued. It changes nothing until you
-approve. On a terminal it asks you to type the deployment's ID; a script
-passes `--replace-existing`, and without it the import refuses and changes
-nothing. `--check` shows the same list. Until the data is loaded, the
+bundle. Whatever the stopped attempt already created, populated, or queued is
+in the way, so the import first lists it: the streams named after the
+deployment's own resources, and the waiting jobs it queued. It changes nothing
+until you approve. On a terminal it asks you to type the deployment's ID; a
+script passes `--replace-existing`, and without it the import refuses and
+changes nothing. `--check` shows the same list. Until the data is loaded, the
 service's processes cannot connect.
 
 ```sh

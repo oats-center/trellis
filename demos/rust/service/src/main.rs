@@ -483,7 +483,7 @@ async fn refresh_site(
         .ok_or_else(|| JobProcessError::failed(format!("site '{site_id}' was deleted")))?;
     value.last_report_at = "2026-05-02T00:00:00.000Z".to_owned().into();
     sites
-        .replace(site_id, site.revision, &value)
+        .replace(site_id, &site.revision, &value)
         .await
         .map_err(|error| JobProcessError::retryable(error.to_string()))?;
     Ok(value)

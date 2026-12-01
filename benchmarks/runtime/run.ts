@@ -17,7 +17,6 @@ import { z } from "zod";
 import {
   type TrellisTestClientParticipant,
   type TrellisTestParticipantLike,
-  trustedInstallationCas,
 } from "@oatscenter/trellis-testkit";
 import {
   spawnTracked,
@@ -363,8 +362,9 @@ try {
       lane === "lifecycle" ? { contextLifetimeSeconds: 120 } : undefined,
   });
   await runtime.ensureAdmin();
-  // Native Rust workers trust the same installation CA, through the environment.
-  process.env["TRELLIS_CA_CERTIFICATE"] ??= trustedInstallationCas()[0];
+  // Spawned Rust and Node workers trust the same installation CA through the environment.
+  process.env["TRELLIS_CA_CERTIFICATE"] ??= runtime.caCertificatePath;
+  process.env["NODE_EXTRA_CA_CERTS"] ??= runtime.caCertificatePath;
   if (args.diagnostics)
     stopObserver = await observeTransfer(await runtime.connectNats());
   const metadata = z

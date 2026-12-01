@@ -169,6 +169,7 @@ pub(crate) fn compile(
         package.apis.insert(api.identity.clone(), api);
     }
     validate_cursor_usage(&package, &packages)?;
+    validate_error_payloads(&package, &packages)?;
 
     let scope = Scope {
         package: &package_id,
@@ -2551,6 +2552,36 @@ fn validate_cursor_usage(
                 != (false, false)
             {
                 return Err(miette!("pagination built-in used in an error payload"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_error_payloads(
+    package: &SemanticPackage,
+    dependencies: &BTreeMap<PackageId, SemanticPackage>,
+) -> miette::Result<()> {
+    for api in package.apis.values() {
+        for (error_name, payload) in &api.errors {
+            let Some(error) = payload else {
+                continue;
+            };
+            let TypeDefinition::Model(fields) = terminal_definition(error, package, dependencies)?
+            else {
+                return Err(miette!(
+                    "error '{}.{error_name}' payload must be a model",
+                    api.identity
+                ));
+            };
+            for reserved in ["id", "type", "message", "context", "traceId"] {
+                if fields.contains_key(reserved) {
+                    return Err(miette!(
+                        "error '{}.{error_name}' payload field '{reserved}' is reserved by the \
+                        Trellis error envelope",
+                        api.identity
+                    ));
+                }
             }
         }
     }

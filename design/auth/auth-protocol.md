@@ -43,10 +43,10 @@ not the newest pin. The notice carries no trust:
 participants act only on signed material.
 
 Admitted clients may query independent signed verification metadata through
-`trellis.auth.metadata.get`. Bind responses to the exact installation/account,
-request subject, reply subject, nonce, and freshness window. Unavailability never
-means authorization and cannot erase known revocations. Administrative authority
-status remains a separate protected API.
+`trellis.auth.metadata.get`. Bind responses to the exact installation, transport
+audience (`transportAudience`), request subject, reply subject, nonce, and
+freshness window. Unavailability never means authorization and cannot erase
+known revocations. Administrative authority status remains a separate protected API.
 
 ## User OAuth and custody
 
@@ -83,12 +83,15 @@ grant, proof key, and selected installation. Refresh credentials are one-use:
 transport retry must not replay a spent credential. Reuse a verified, unexpired
 admission when valid rather than rotating custody to open another carrier.
 
-## Provisioned CONNECT and device enrollment
+## Provisioned admission and device enrollment
 
-Services and devices prove their provisioned identity credential, fresh runtime
-session key/NKey, target installation/account, and validity window. Auth resolves
-deployment, instance, participant, and accepted implementation from its records,
-not client assertions. NATS authenticates the same proved runtime NKey.
+Services and devices prove their provisioned identity credential, scheme-tagged
+runtime transport public key (`transportPublicKey`: `nkey-ed25519` | `ed25519` |
+`mtls`), target installation, transport audience (`transportAudience`), and
+validity window. Auth resolves deployment, instance, participant, and accepted
+implementation from its records, not client assertions. NATS authenticates the
+matching `nkey-ed25519` runtime key (`trellis_session_nkey` on HTTP OAuth
+token exchanges, or `CONNECT` nonce proof on NATS).
 
 Device enrollment is a separate identity-signed HTTP exchange at
 `/auth/device/enroll`. Its `trellis.session-proof.v1` envelope binds the selected
@@ -102,8 +105,11 @@ assignment determine eligibility.
 
 Private signed admission binds the exact runtime key and broker attachment.
 Replies use key-bound inboxes and bind the request nonce and subjects. Verify
-installation/account, issuer trust, identity, lifetime, catalog/resource evidence,
-and transport policy before promotion.
+installation, `transportAudience`, issuer trust, identity, lifetime,
+catalog/resource evidence, and transport policy before promotion. Signed session
+authorities carry logical capabilities, API stamps, provider bindings, and
+resource digest separately from NATS subject patterns
+(`TransportAuthorizationV1` in `AdmissionContext.registry`).
 
 One logical owner retains verified authority and an ordered revocation mirror
 across physical generations. The mirror only informs verification of other
@@ -240,14 +246,14 @@ unsigned integers, times are 8-byte big-endian signed Unix seconds, and
 digests are the raw 32 bytes of their canonical unpadded base64url form.
 `H(x)` is SHA-256 of the exact received or sent bytes.
 
-| Message                 | Components, in order                                                                                                                                                                                                                                                     |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Request                 | `trellis.message.request.v1`, authority digest, API id, API generation, accepted revision, action, subject, reply subject (empty when none), request id, issued-at, `H(payload)`                                                                                         |
-| Event                   | `trellis.message.event.v1`, authority digest, API id, API generation, accepted revision, action, subject, event id, event time, issued-at, `H(payload)`                                                                                                                  |
-| Response                | `trellis.message.response.v1`, installation id, NATS account, provider authority digest, provider certificate digest, API id, API generation, action, request authority digest, request id, request proof digest, subject, `success` or `error`, `H(payload)`, issued-at |
-| Transfer frame          | `trellis.transfer-frame.v1`, canonical JSON of the frame descriptor, `H(payload)`                                                                                                                                                                                        |
-| Transfer provider proof | `trellis.transfer-server-proof.v1`, context digest, subject, Transfer frame digest                                                                                                                                                                                       |
-| Live provider proof     | `trellis.live-server-proof.v1`, context digest, subject, `H(body)`                                                                                                                                                                                                       |
+| Message                 | Components, in order                                                                                                                                                                                                                                                           |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Request                 | `trellis.message.request.v1`, authority digest, API id, API generation, accepted revision, action, subject, reply subject (empty when none), request id, issued-at, `H(payload)`                                                                                               |
+| Event                   | `trellis.message.event.v1`, authority digest, API id, API generation, accepted revision, action, subject, event id, event time, issued-at, `H(payload)`                                                                                                                        |
+| Response                | `trellis.message.response.v1`, installation id, transport audience, provider authority digest, provider certificate digest, API id, API generation, action, request authority digest, request id, request proof digest, subject, `success` or `error`, `H(payload)`, issued-at |
+| Transfer frame          | `trellis.transfer-frame.v1`, canonical JSON of the frame descriptor, `H(payload)`                                                                                                                                                                                              |
+| Transfer provider proof | `trellis.transfer-server-proof.v1`, context digest, subject, Transfer frame digest                                                                                                                                                                                             |
+| Live provider proof     | `trellis.live-server-proof.v1`, context digest, subject, `H(body)`                                                                                                                                                                                                             |
 
 The verifier checks every ID it signs or verifies by kind, and a bare ULID or
 another kind's ID is refused as `invalid_format`. A request ID is `RQ` (in

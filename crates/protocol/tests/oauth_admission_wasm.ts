@@ -13,9 +13,18 @@ const accepted = await verify();
 assert.equal(accepted.ok, true);
 if (!accepted.ok) throw new Error("OAuth admission rejected");
 assert.deepEqual(accepted.admission, fixture.signed);
+assert.equal(
+  Object.isFrozen(accepted.admission.credential.transportPublicKey),
+  true,
+);
 // Consumers cannot mutate verified identity after the trust decision.
 assert.throws(() =>
   Object.assign(accepted.admission.credential, { principalId: "other" }),
+);
+assert.throws(() =>
+  Object.assign(accepted.admission.credential.transportPublicKey, {
+    publicKey: "other",
+  }),
 );
 assert.throws(() =>
   Object.assign(accepted.admission.credential.binding, {
@@ -23,10 +32,29 @@ assert.throws(() =>
   }),
 );
 
+for (const schemeCase of [fixture.ed25519, fixture.mtls]) {
+  const okScheme = await verify(schemeCase.signed, schemeCase.verification);
+  assert.equal(okScheme.ok, true);
+  if (!okScheme.ok) throw new Error("Scheme OAuth admission rejected");
+  assert.deepEqual(okScheme.admission, schemeCase.signed);
+  assert.equal(
+    Object.isFrozen(okScheme.admission.credential.transportPublicKey),
+    true,
+  );
+}
+
 for (const patch of [
   { trellisInstanceId: "IN01JY0000000000000000000009" },
-  { audienceNatsAccount: "other-account" },
-  { ephemeralNkey: "other-key" },
+  { transportAudience: "other-account" },
+  {
+    transportPublicKey: { scheme: "nkey-ed25519", publicKey: "other-key" },
+  },
+  {
+    transportPublicKey: {
+      scheme: "ed25519",
+      publicKey: Buffer.alloc(32, 1).toString("base64url"),
+    },
+  },
   { nowUnixSeconds: 999 },
   { nowUnixSeconds: 1_060 },
   { maximumLifetimeSeconds: 59 },
@@ -59,3 +87,20 @@ assert.equal(
   (await verify(fixture.signed, { ...fixture.verification, extra: true })).ok,
   false,
 );
+const unknownScheme = structuredClone(fixture.signed);
+unknownScheme.credential.transportPublicKey = {
+  scheme: "unknown-scheme",
+  publicKey: "abc",
+};
+assert.equal((await verify(unknownScheme)).ok, false);
+const extraSchemeField = structuredClone(fixture.signed);
+extraSchemeField.credential.transportPublicKey.extra = true;
+assert.equal((await verify(extraSchemeField)).ok, false);
+const legacyFlat = structuredClone(fixture.signed);
+legacyFlat.credential.audienceNatsAccount =
+  legacyFlat.credential.transportAudience;
+legacyFlat.credential.ephemeralNkey =
+  legacyFlat.credential.transportPublicKey.publicKey;
+delete legacyFlat.credential.transportAudience;
+delete legacyFlat.credential.transportPublicKey;
+assert.equal((await verify(legacyFlat)).ok, false);

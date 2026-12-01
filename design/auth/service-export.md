@@ -101,25 +101,25 @@ See the [migration procedure](#migration-procedure).
 
 ## What a bundle contains
 
-| Part                        | Moves? | How                                                                                |
-| --------------------------- | ------ | ---------------------------------------------------------------------------------- |
-| Deployment record           | Yes    | ID, title, expiry, and its own instance retirement policy                          |
-| Installed build             | Yes    | The package evidence of the installed revision; the new installation compiles it   |
-| Instances                   | Yes    | Instance and principal IDs, title, state, and public identity key; never a seed    |
-| Enrollment secrets          | Yes    | Their IDs, hashes, limits, expiry, and revoked state                               |
-| Settings                    | Yes    | The current revision of the deployment's settings and of each instance's overrides |
-| Secrets                     | Yes    | Opened with the old storage key, carried in the bundle, sealed with the new one    |
-| KV and store data           | Yes    | A JetStream snapshot of each resource's stream                                     |
-| Waiting jobs                | Yes    | The lifecycle messages of every job whose last run has not settled                 |
-| Webhook endpoints           | Yes    | Endpoint names, service names, URL IDs, and runtime settings                       |
-| Settings history            | No     | Only the current revision moves                                                    |
-| Job history, finished jobs  | No     | Stay in the old installation                                                       |
-| Events not yet consumed     | No     | Counted in the report                                                              |
-| Requests waiting for intake | No     | Counted in the report                                                              |
-| Operations                  | No     | Named in the report                                                                |
-| Roles and grants            | Yes    | Those of the service's APIs, recreated for the users the new installation has      |
-| Users, remembered consent   | No     | Users are found in the new installation by user ID, or by OIDC issuer and subject  |
-| Audit records               | No     | Stay in the old installation; both sides audit their step                          |
+| Part                        | Moves? | How                                                                                          |
+| --------------------------- | ------ | -------------------------------------------------------------------------------------------- |
+| Deployment record           | Yes    | ID, title, expiry, and its own instance retirement policy                                    |
+| Installed build             | Yes    | The package evidence of the installed revision; the new installation compiles it             |
+| Instances                   | Yes    | Instance and principal IDs, title, state, and public identity key; never a seed              |
+| Enrollment secrets          | Yes    | Their IDs, hashes, limits, expiry, and revoked state                                         |
+| Settings                    | Yes    | The current revision of the deployment's settings and of each instance's overrides           |
+| Secrets                     | Yes    | Opened with the old storage key, carried in the bundle, sealed with the new one              |
+| KV and store data           | Yes    | Logical KV history records (`logical-kv-v1`) and store objects (`logical-store-v1`)          |
+| Waiting jobs                | Yes    | Logical `JobEventRecord` entries (`logical-jobs-v1`) for jobs whose last run has not settled |
+| Webhook endpoints           | Yes    | Endpoint names, service names, URL IDs, and runtime settings                                 |
+| Settings history            | No     | Only the current revision moves                                                              |
+| Job history, finished jobs  | No     | Stay in the old installation                                                                 |
+| Events not yet consumed     | No     | Counted in the report                                                                        |
+| Requests waiting for intake | No     | Counted in the report                                                                        |
+| Operations                  | No     | Named in the report                                                                          |
+| Roles and grants            | Yes    | Those of the service's APIs, recreated for the users the new installation has                |
+| Users, remembered consent   | No     | Users are found in the new installation by user ID, or by OIDC issuer and subject            |
+| Audit records               | No     | Stay in the old installation; both sides audit their step                                    |
 
 The report is part of the bundle and is printed by both commands. Its
 `leftBehind` list says, in plain words, what stayed in the old installation.
@@ -214,34 +214,52 @@ both commands are audited.
 
 ### Resource data
 
-Each KV bucket and store is a JetStream stream of its own. The bundle holds a
-snapshot of each one, taken through the same JetStream snapshot API that
-`trellis-server backup` uses. A snapshot of one stream is consistent: every
-entry, revision, and timestamp as of one moment.
+Each KV bucket and store is backed in JetStream today by a physical stream of its
+own, whose name is built from the resource ID (a digest of the deployment ID,
+participant ID, kind, and name) and the allocation ID, which the bundle carries.
+Neither depends on the installation. Services cannot declare `state` resources,
+so service bundles carry only `kv`, `store`, and `job` resources.
 
-Import restores each stream under the same physical name. The name is built
-from the resource ID, a digest of the deployment ID, participant ID, kind and
-name, and from the allocation ID, which the bundle carries. Neither depends
-on the installation. Because the stream comes back whole, KV revisions stay
-the same, so a revision a service kept for compare-and-set is still valid,
-and TTLs continue from the original timestamps. The ownership marker in the
-stream's description comes back too, so the new Auth's normal ownership check
-accepts the stream as the one it made.
+Rather than copying broker-specific JetStream snapshots, Export writes
+backend-neutral logical streams so bundles stay portable across installations
+and future storage/broker backends:
 
-Other resources have no stream of their own:
+- **KV buckets (`logical-kv-v1`).** Export streams every retained revision per
+  key (puts, `DEL` tombstones, and `PURGE` markers) in sequence order into
+  `resources/<resourceId>.kv` as length-prefixed `[u32 BE header_len][JSON
+KvEntryHeader][raw value bytes]` records. `resources.json` carries `config`
+  with `history` and `ttlMs` (computed from the live bucket).
+- **Object stores (`logical-store-v1`).** Export scans `$O.<bucket>.M.>`
+  metadata for live non-deleted objects and streams them in deterministic key
+  order into `resources/<resourceId>.store` as length-prefixed `[u32 BE
+header_len][JSON StoreObjectHeader][raw object bytes]` records, verifying each
+  object's chunk count, size, and SHA-256 digest. `resources.json` carries
+  `config` with `ttlMs`.
 
-- **Job queues.** A job's lifecycle lives in the installation's shared `JOBS`
-  stream under the queue's subjects, and its work message in `JOBS_WORK`,
-  sourced from the `created` and `retried` events. Export copies the
-  lifecycle messages of each job whose last run has not settled. It reads
-  the queue twice: first headers only, keeping the IDs of unfinished jobs,
-  then the messages of those jobs, which go straight into the bundle. Memory
-  therefore follows the unfinished work, not the finished history the queue
-  retains. Import publishes them again on the same subjects, which are
-  derived from the deployment ID, the queue's name, and its allocation ID,
-  and `JOBS_WORK` sources the work from them. A job that was running at
-  export time runs again, which jobs already allow. Finished jobs and their
-  history stay behind.
+Import creates the empty target bucket/store under its derived physical name
+(with the compiled ownership marker in `description`), skips entries whose TTL
+has already elapsed relative to export timestamps, verifies store SHA-256
+digests on load, and writes the logical entries in order. Destination KV
+revisions are allocated fresh by the destination backend (they are opaque to
+services and not required to equal source stream sequences).
+
+Other resources have no bucket or store stream of their own:
+
+- **Job queues (`logical-jobs-v1`).** A job's lifecycle lives in the
+  installation's shared `JOBS` stream under the queue's subjects, and its work
+  message in `JOBS_WORK`, sourced from the `created` and `retried` events. Export
+  reads the queue twice: first headers only, keeping the IDs of unfinished jobs,
+  then writing each unfinished job's lifecycle events into `jobs.jsonl` as
+  backend-neutral `JobEventRecord` JSON lines (`{ queue, jobId, event,
+messageId?, headers, payload }`, carrying only `Nats-Msg-Id` via `messageId`
+  and non-`nats-*` headers, without raw physical subjects). Memory therefore
+  follows the unfinished work, not the finished history the queue retains.
+  Import validates every `queue`, `jobId`, `event`, headers, and JSON object
+  `payload`, derives the destination subject `<prefix>.<jobId>.<event>` from the
+  deployment ID, queue name, and allocation ID, and publishes them into `JOBS`
+  so `JOBS_WORK` sources the work from them. A job that was running at export
+  time runs again, which jobs already allow. Finished jobs and their history
+  stay behind.
 - **Event and webhook consumers.** A consumer is a position in the
   installation's event stream. Import creates each consumer fresh, so it
   starts with events published in the new installation. The report counts the
@@ -329,20 +347,21 @@ The bundle's **content** is a sequence of named entries. It starts with the
 16 bytes `TRELLIS-SERVICE\n` and a 4-byte container format number, currently
 2 (see [between releases](#between-releases)). Each
 entry is a 2-byte name length, the name, and the entry's bytes as chunks of a
-4-byte length and that many bytes, ended by a zero length. Chunks let a
-stream snapshot of unknown size be written as JetStream sends it.
+4-byte length and that many bytes, ended by a zero length. Chunks let logical
+KV and store streams of unknown size be written cleanly as they are exported.
 
 ```text
 deployment.json         the deployment, whether it is enabled, its instance policy, webhook endpoints and settings
 evidence.json           package evidence of the installed build
 instances.json          instances and their public keys, enrollment secrets
 settings.json           current settings and secrets of the deployment and instance overrides
-resources/<id>.snapshot one JetStream snapshot per KV bucket or store
-jobs.jsonl              lifecycle messages of waiting jobs, one JSON object per line
-resources.json          each resource's kind, name, resource and allocation IDs, stream config and state
+resources/<id>.kv       logical KV records (length-prefixed KvEntryHeader + value bytes)
+resources/<id>.store    logical store objects (length-prefixed StoreObjectHeader + bytes + SHA-256)
+jobs.jsonl              logical waiting job events (JobEventRecord), one JSON object per line
+resources.json          each resource's kind, name, IDs, encoding, entry name, and logical config
 access.json             roles, members, direct grants and app consent of the service's APIs, and their users
 report.json             what moved and what stayed behind
-manifest.json           format, Trellis version, source installation, and every entry's size and SHA-256
+manifest.json           format, Trellis version, export ID, source installation, and every entry's size and SHA-256
 ```
 
 `manifest.json` comes last and lists every other entry. Import reads the
@@ -351,12 +370,15 @@ size and SHA-256 the manifest gives, and nothing else is. The SHA-256 of the
 whole content, the **content digest**, is recorded in both installations'
 audit entries and printed in the report.
 
-Import reads the entries above, each once, with a snapshot named after a
-resource ID, and at most 1024 entries in all. An entry with another name, or
-a document field the release does not write, is damage: the import refuses
-the bundle and names it, once the manifest has named the release that made
-the bundle. Import holds a JSON document of up to 16 MiB in memory and spools the snapshots and jobs to disk; a content
-chunk is at most 1 MiB and a line of `jobs.jsonl` at most 8 MiB.
+Import reads the entries above, each once, with `.kv` and `.store` entries
+named after a resource ID, and at most 1024 entries in all. An entry with
+another name, or a document field the release does not write, is damage: the
+import refuses the bundle and names it, once the manifest has named the
+release that made the bundle. Import holds a JSON document of up to 16 MiB in
+memory and spools the logical streams and jobs to disk; a content chunk is at
+most 1 MiB, a logical record header at most 64 KiB, and a line of `jobs.jsonl`
+at most 8 MiB. All bundle JSON documents use strict schema parsing
+(`deny_unknown_fields`).
 
 **Encryption.** The CLI encrypts the content with the operator's passphrase
 as it arrives from Auth, and decrypts it as it sends it to Auth. The bundle
@@ -462,10 +484,11 @@ move's cleanup without asking forever after. `-f` skips the question.
 
 `import --check` sends the bundle, and Auth verifies it and runs the whole
 import in a transaction it rolls back, then reports what the import would do.
-Everything Auth itself later decodes from the bundle, each waiting job's
-headers and payload included, is decoded during that verification, for
-`--check` and for a real import alike, before anything is written. Only the
-stream snapshots are read by the broker, when it loads them.
+Everything Auth later decodes or loads from the bundle — every document, every
+logical `.kv` entry, every logical `.store` object and its SHA-256 checksum, and
+every `JobEventRecord` line in `jobs.jsonl` — is streamed, parsed, and verified
+during that verification, for `--check` and for a real import alike, before
+anything is written.
 
 Both commands start an Auth Operation and wait for it:
 
@@ -476,28 +499,41 @@ Both commands start an Auth Operation and wait for it:
   same administrator as a download transfer, for an hour. A restart of Auth
   loses the key, and the temporary files are deleted at the next start.
 - `Deployments.Import` is a `stream` Operation: the content is its byte
-  stream. Auth writes it to temporary files encrypted the same way while it
+  stream (without the 512 MiB staging cap, with a 60-minute direct-stream
+  lifetime). Auth writes it to temporary files encrypted the same way while it
   checks it, then imports.
 
 Neither Operation carries the passphrase. Operation inputs are kept in the
 Operation's record, and a passphrase there would outlive the move; the CLI
 does all passphrase work locally instead. An Operation that Auth restarted
-in the middle fails, and is run again.
+in the middle fails, and is run again. Spool encryption, hashing, and disk I/O
+run on the blocking pool so bundle transfers do not stall Auth's async workers.
+Auth permits at most two concurrent exports and two concurrent imports per
+instance (returning `rate_limited` when saturated), sweeps expired finished
+exports every 60 seconds, and checks that spool storage has sufficient free
+disk space (at least 128 MiB plus estimated bundle headroom) before and during
+spooling, failing with `resource_limit` if disk space is exhausted. Unexpected
+internal failures log an `error_id` server-side and return only generic public
+messages over the wire.
 
 The Console does not offer export or import yet.
 
 ### Who may export and import
 
-| Action                                                                   | Requires                                                  |
-| ------------------------------------------------------------------------ | --------------------------------------------------------- |
-| Export, download                                                         | `trellis.auth.v1:users.manage` and `config.manageSecrets` |
-| Import                                                                   | `users.manage` and `config.manageSecrets`                 |
-| Export or import of a deployment that holds an administrative capability | `platform.manage` as well                                 |
-| Import of a service whose provided or used APIs are not yet accepted     | what `Deployments.Create` requires to accept them         |
+| Action                                                                              | Requires                                                  |
+| ----------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| Export, download                                                                    | `trellis.auth.v1:users.manage` and `config.manageSecrets` |
+| Import                                                                              | `users.manage` and `config.manageSecrets`                 |
+| Export, download, or import of a deployment that holds an administrative capability | `platform.manage` as well                                 |
+| Import of a service whose provided or used APIs are not yet accepted                | what `Deployments.Create` requires to accept them         |
 
-Both capabilities are checked in the session that started the Operation and
-in current policy. The download is served only to the principal that ran the
-export.
+Both `users.manage` and `config.manageSecrets` (and `platform.manage` for
+administrative deployments, including import `--check` and resumed imports) are
+checked in both the caller's session and current database policy before acting.
+`Deployments.Exports.Download` rechecks live database policy before looking up
+`exportId` so revoked principals cannot probe active export IDs, grants the
+download transfer the full 1-hour export lifetime, and serves the download only
+to the principal that ran the export.
 
 ### Audit
 
@@ -520,23 +556,26 @@ Import works through these steps and changes nothing until step 4.
 
 1. **Receive and verify.** Auth reads the content, checks the format, and
    checks every entry against the manifest. It then checks that the bundle
-   names nothing outside the deployment it creates. Auth compiles the build
-   and derives from the deployment ID and the build's declarations every
-   stream, bucket, allocation and job subject the import will create or
-   load; the bundle's own copy of each has to match. A KV or store resource
-   has to be one the build declares, with the resource ID its kind and name
-   give, its stream `KV_` or `OBJ_` followed by `TRELLIS_RESOURCE_<resource
-ID>_<allocation ID>`, and a stream configuration with exactly that name,
-   its own subjects and ownership marker, and no mirror, sources, republish
-   or subject transform. A waiting job's message has to be on
-   `<queue prefix>.<job ID>.<event>` for one of the bundle's queues, with no
-   NATS control header but `Nats-Msg-Id`, and its header names, header
-   values and base64 payload have to decode as they will when the job is
-   published again. Instance, principal, enrollment
-   secret, allocation and deployment IDs are IDs of their kinds (`SI`, `P`,
-   `E`, `AL`, `S`), a webhook URL ID is `WH` and 128 random bits, and a webhook endpoint is one the build declares. A bundle
-   that names a stream of another deployment or of Trellis itself, or any
-   other subject, is refused here. So is a Trellis service.
+   names nothing outside the deployment it creates and validates every logical
+   resource stream. Auth compiles the build and derives from the deployment ID
+   and the build's declarations every resource ID, physical bucket/stream name,
+   allocation, webhook URL ID, and job prefix the import will create or load.
+   Every KV or store resource must declare its matching encoding
+   (`logical-kv-v1` or `logical-store-v1`), entry path
+   (`resources/<resourceId>.kv` or `.store`), non-negative bounds matching the
+   compiled build (`1 <= history <= 64` within the declaration for KV, valid
+   `ttlMs` within the declaration), and must pass full streaming validation
+   (record framing, key rules, timestamps, SHA-256 checksums, and message/byte
+   totals). Every waiting job line in `jobs.jsonl` must decode as
+   `JobEventRecord` naming one of the bundle's queues, a valid `jobId` and
+   `event` token, no `nats-*` headers other than `messageId`, and a JSON object
+   `payload`. Instance, principal, enrollment secret, allocation and deployment
+   IDs are IDs of their kinds (`SI`, `P`, `E`, `AL`, `S`), a webhook URL ID is
+   `WH` and 128 random bits, and a webhook endpoint is one the build declares.
+   Legacy fields such as `stream`, `state`, `sources`, or `subject` are rejected
+   by strict parsing. A bundle that names a stream of another deployment or of
+   Trellis itself, or any other subject, is refused here. So is a Trellis
+   service.
 2. **Check for conflicts.** Import refuses, naming what is in the way, when:
    - a deployment with the same ID exists, whatever its state;
    - another deployment of the same participant exists and is not removed;
@@ -575,15 +614,17 @@ ID>_<allocation ID>`, and a stream configuration with exactly that name,
    from this installation: a deployment with no active instance stops here,
    with its data and waiting jobs still in the bundle, and the report says
    so. Otherwise Auth deletes what step 2 listed, which it does only with
-   approval, and restores each KV and store snapshot with the stream
-   configuration from the bundle. The broker refuses to restore over an
-   existing stream, so the stream that exists afterwards is the one the
-   import made. Auth checks it against the same rules as step 1, and deletes
-   it and stops if it differs. It then publishes the waiting jobs, after
-   purging the queues' earlier messages and the work the Jobs stream gave
-   them, and prepares the resources as it does for a new instance, which
-   finds the restored streams and makes them `ready`. The transaction that
-   commits the resources ends the import.
+   approval, creates each KV or store stream empty from its derived physical
+   name, ownership marker, and compiled/bundled bounds, and streams records
+   from the spooled `.kv` or `.store` entry (filtering out records whose TTL
+   already expired and re-verifying each store object's SHA-256 digest before
+   publishing its `ObjectInfo` commit with `Nats-Rollup: sub`). It then
+   publishes the waiting jobs from `jobs.jsonl` (assigning deterministic
+   `Nats-Msg-Id` values after purging the queues' earlier messages and
+   `JOBS_WORK` work when `--replace-existing` is approved), and prepares the
+   resources as it does for a new instance, which finds the populated streams
+   and makes them `ready`. The transaction that commits the resources ends
+   the import (`importing = 0`).
 6. **Report.** Import returns the report with the webhook URLs at the new
    origin.
 

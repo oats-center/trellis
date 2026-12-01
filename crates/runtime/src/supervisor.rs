@@ -917,17 +917,19 @@ pub async fn run_with_stop(
         stop.as_ref().is_some_and(StopHandle::is_stopped)
     })
     .await?;
-    // Nothing is created or changed on the broker, leases and streams
-    // included, until it is known to be this installation's.
+    // Nothing is created or changed on disk or on the broker (migrations,
+    // leases, streams) until schema and built-in compatibility are verified
+    // and the broker is confirmed to belong to this installation.
     let stores = RuntimeStores::from_config(&config, options.mode)?;
+    let startup_stop = stop.clone().unwrap_or_default();
     // Another process can hold a database's lock while the server starts,
     // such as a backup or an operator's query; startup waits for it.
-    until_stored(
-        &stop.clone().unwrap_or_default(),
-        "Startup migrations",
-        || std::future::ready(stores.migrate_all()),
-    )
+    until_stored(&startup_stop, "Startup schema check", || {
+        std::future::ready(stores.check_compatibility())
+    })
     .await?;
+    crate::platform::preflight_builtin_upgrades(&config, options.mode, &stores, &startup_stop)
+        .await?;
     if !crate::platform::confirm_broker(&config, &stores, &trellis_nats, || {
         stop.as_ref().is_some_and(StopHandle::is_stopped)
     })
@@ -1289,18 +1291,44 @@ async fn run_owned_group(
     if let Ok(mut owners) = context.owners.lock() {
         owners.extend(ownership.contexts());
     }
-    // Each subsystem's startup is a large state machine. Built on the heap in
-    // this closure's own frame, it adds nothing to the debug stack frame of
-    // this body, which all of the group's startup work runs on top of.
+    // Each subsystem's migrations, broker binding, and startup run only while
+    // this runtime owns its group's lease. Built on the heap in this closure's
+    // own frame so it adds nothing to this body's debug stack frame.
     type Starting<'a> =
         Pin<Box<dyn Future<Output = Result<SubsystemHandle, RuntimeError>> + Send + 'a>>;
     let start = || -> Starting<'_> {
-        match subsystem {
-            SubsystemName::Platform => Box::pin(platform::start(context)),
-            SubsystemName::Jobs => Box::pin(jobs::start(context)),
-            SubsystemName::Health => Box::pin(health::start(context)),
-            SubsystemName::Events => Box::pin(events::start(context)),
-        }
+        Box::pin(async move {
+            if group == OwnerGroup::Platform {
+                crate::platform::preflight_builtin_upgrades(
+                    &context.config,
+                    context.mode,
+                    &context.stores,
+                    stop,
+                )
+                .await?;
+                until_stored(stop, "Platform migrations", || {
+                    std::future::ready(context.stores.migrate_group(OwnerGroup::Platform))
+                })
+                .await?;
+                crate::platform::bind_broker(
+                    &context.config,
+                    &context.stores,
+                    &context.trellis_nats,
+                )
+                .await?;
+            } else {
+                until_stored(stop, "Subsystem migrations", || {
+                    std::future::ready(context.stores.migrate_group(group))
+                })
+                .await?;
+            }
+            match subsystem {
+                SubsystemName::Platform => platform::start(context).await,
+                SubsystemName::Jobs => jobs::start(context).await,
+                SubsystemName::Health => health::start(context).await,
+                SubsystemName::Events => events::start(context).await,
+            }
+        })
     };
     let started = start().await;
     let mut handle = match started {

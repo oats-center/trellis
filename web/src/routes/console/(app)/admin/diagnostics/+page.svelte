@@ -13,7 +13,7 @@
   import { boundedNumber, formatDate } from "$lib/format";
 
   type Report = apis.auth.RuntimeDiagnosticsOutput;
-  type Usage = NonNullable<Report["jetstream"]["storage"]>;
+  type Usage = NonNullable<NonNullable<Report["jetstream"]>["storage"]>;
   type Section = { status: string; findings: Report["server"]["findings"] };
 
   const trellis = getTrellis();
@@ -253,28 +253,32 @@
       </dl>
     </div>
 
-    <div class="trellis-section" data-testid="diagnostics-jetstream">
-      {@render heading("Message storage", report.jetstream)}
-      {@render fields([
-        ["Storage", usage(report.jetstream.storage)],
-        ["Server storage", usage(report.jetstream.serverStorage)],
-        ["Memory", usage(report.jetstream.memory)],
-        ["Server memory", usage(report.jetstream.serverMemory)],
-      ])}
-    </div>
+    {#if report.jetstream}
+      <div class="trellis-section" data-testid="diagnostics-jetstream">
+        {@render heading("Message storage", report.jetstream)}
+        {@render fields([
+          ["Storage", usage(report.jetstream.storage)],
+          ["Server storage", usage(report.jetstream.serverStorage)],
+          ["Memory", usage(report.jetstream.memory)],
+          ["Server memory", usage(report.jetstream.serverMemory)],
+        ])}
+      </div>
+    {/if}
 
-    <div class="trellis-section" data-testid="diagnostics-disk">
-      {@render heading("Disk", report.disk)}
-      {@render fields([
-        ["Folder", report.disk.path],
-        [
-          "Free",
-          report.disk.free === undefined || report.disk.total === undefined
-            ? undefined
-            : `${bytes(report.disk.free)} of ${bytes(report.disk.total)}`,
-        ],
-      ])}
-    </div>
+    {#if report.disk}
+      <div class="trellis-section" data-testid="diagnostics-disk">
+        {@render heading("Disk", report.disk)}
+        {@render fields([
+          ["Folder", report.disk.path],
+          [
+            "Free",
+            report.disk.free === undefined || report.disk.total === undefined
+              ? undefined
+              : `${bytes(report.disk.free)} of ${bytes(report.disk.total)}`,
+          ],
+        ])}
+      </div>
+    {/if}
 
     <div class="trellis-section" data-testid="diagnostics-certificates">
       {@render heading("Certificates", report.certificates)}

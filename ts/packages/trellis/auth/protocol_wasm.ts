@@ -86,6 +86,17 @@ export type AuthorityIssuerKey = {
 /** Exact Rust-owned OAuth admission signature domain. */
 export const OAUTH_ADMISSION_FORMAT_V1 = "trellis.oauth-admission.v1";
 
+/** Scheme-tagged transport public key bound to a short-lived admission credential. */
+export type TransportPublicKey =
+  | Readonly<{ scheme: "nkey-ed25519"; publicKey: string }>
+  | Readonly<{ scheme: "ed25519"; publicKey: string }>
+  | Readonly<{ scheme: "mtls"; thumbprintSha256: string }>;
+
+/** Construct an `nkey-ed25519` tagged {@link TransportPublicKey}. */
+export function nkeyTransportPublicKey(publicKey: string): TransportPublicKey {
+  return { scheme: "nkey-ed25519", publicKey };
+}
+
 /** Auth-certified OAuth client binding, not caller-asserted permissions. */
 export type OAuthAdmissionBinding =
   | Readonly<{ bindingKind: "browser"; browserOrigin: string }>
@@ -96,7 +107,7 @@ export type OAuthAdmission = Readonly<{
   format: typeof OAUTH_ADMISSION_FORMAT_V1;
   issuerKeyId: string;
   trellisInstanceId: string;
-  audienceNatsAccount: string;
+  transportAudience: string;
   oauthGrantId: string;
   refreshFamilyId: string;
   loginSessionId: string;
@@ -105,7 +116,7 @@ export type OAuthAdmission = Readonly<{
   binding: OAuthAdmissionBinding;
   persistentDpopJkt: string;
   runtimeId: string;
-  ephemeralNkey: string;
+  transportPublicKey: TransportPublicKey;
   issuedAt: number;
   notBefore: number;
   expiresAt: number;
@@ -121,8 +132,8 @@ export type SignedOAuthAdmission = Readonly<{
 export type OAuthAdmissionVerificationInput = Readonly<{
   issuer: Readonly<AuthorityIssuerKey>;
   trellisInstanceId: string;
-  audienceNatsAccount: string;
-  ephemeralNkey: string;
+  transportAudience: string;
+  transportPublicKey: TransportPublicKey;
   nowUnixSeconds: number;
   maximumLifetimeSeconds: number;
 }>;
@@ -147,6 +158,7 @@ export async function verifyOAuthAdmissionWasm(
   ) as VerifyOAuthAdmissionResult;
   if (result.ok) {
     Object.freeze(result.admission.credential.binding);
+    Object.freeze(result.admission.credential.transportPublicKey);
     Object.freeze(result.admission.credential);
     Object.freeze(result.admission);
   } else {
@@ -159,7 +171,7 @@ export async function verifyOAuthAdmissionWasm(
 export type SessionAuthorityVerificationInput = {
   issuer: AuthorityIssuerKey;
   trellisInstanceId: string;
-  audienceNatsAccount: string;
+  transportAudience: string;
   policy: SessionAuthorityVerificationPolicy;
   purpose: "live" | "historicalEvent";
   revocationCutoff: number | null;
@@ -315,7 +327,7 @@ export type VerifySessionRequestArgs = {
 /** Rust-owned provider response transcript fields, before verification. */
 export type SessionResponse = {
   trellisInstanceId: string;
-  audienceNatsAccount: string;
+  transportAudience: string;
   providerAuthorityDigest: string;
   providerCertificateDigest: string;
   apiId: string;
@@ -394,7 +406,7 @@ export type SessionAuthority = Omit<AuthenticatedCaller, "authorityDigest"> & {
   format: string;
   issuerKeyId: string;
   trellisInstanceId: string;
-  audienceNatsAccount: string;
+  transportAudience: string;
   providerBindings: {
     apiId: string;
     generation: string;
@@ -426,7 +438,7 @@ export type AdmissionContext = {
   format: string;
   issuerKeyId: string;
   trellisInstanceId: string;
-  audienceNatsAccount: string;
+  transportAudience: string;
   runtimeId: string;
   requestNonce: string;
   requestSubject: string;
@@ -458,10 +470,10 @@ export async function signProvisionedAdmissionWasm(
   credential: {
     format: "trellis.provisioned-admission.v1";
     trellisInstanceId: string;
-    audienceNatsAccount: string;
+    transportAudience: string;
     credentialId: string;
     runtimeId: string;
-    ephemeralNkey: string;
+    transportPublicKey: TransportPublicKey;
     issuedAt: number;
     expiresAt: number;
   },
@@ -481,7 +493,7 @@ export async function verifyAdmissionContextWasm(
   request: AdmissionGet,
   subject: string,
   reply: string,
-  account: string,
+  transportAudience: string,
   now: number,
 ): Promise<AdmissionContext> {
   await initializeProtocolWasm();
@@ -493,7 +505,7 @@ export async function verifyAdmissionContextWasm(
         request,
         subject,
         reply,
-        account,
+        transportAudience,
         nowUnixSeconds: now,
       }),
     ),
@@ -548,7 +560,7 @@ export type IssuerMetadataQuery =
 /** Retained scope and nonce for a signed issuer metadata exchange. */
 export type IssuerMetadataRequest = {
   trellisInstanceId: string;
-  audienceNatsAccount: string;
+  transportAudience: string;
   requestNonce: string;
   query: IssuerMetadataQuery;
 };
@@ -624,11 +636,11 @@ export async function verifyIssuerMetadataWasm(
   ).response;
 }
 
-/** Trusted installation/account and signer supplied to metadata verification. */
+/** Trusted installation/transport-audience and signer supplied to metadata verification. */
 export type MetadataVerification = {
   issuer: AuthorityIssuerKey;
   trellisInstanceId: string;
-  audienceNatsAccount: string;
+  transportAudience: string;
   nowUnixSeconds: number;
   installedSequence?: string;
 };
@@ -676,7 +688,7 @@ export type ProviderEventPublication = {
   catalogIssuer: AuthorityIssuerKey;
   certificateIssuer: AuthorityIssuerKey;
   trellisInstanceId: string;
-  audienceNatsAccount: string;
+  transportAudience: string;
   at: number;
   publishedAt?: number;
 };
@@ -1368,6 +1380,20 @@ export type TransferGrantIdentityWire = {
   sessionKey: string;
 };
 
+/** NATS framed-stream transport coordinates for a Transfer v1 session. */
+export type TransferNatsStreamTransportWire = {
+  kind: "nats-stream";
+  dataSubject: string;
+  controlSubject: string;
+  signalSubject: string;
+  maxFrameBytes: number;
+  windowFrames: number;
+  windowBytes: number;
+};
+
+/** Tagged transport mechanism carrying bytes and session coordination. */
+export type TransferTransportWire = TransferNatsStreamTransportWire;
+
 /** Shared public grant coordinates, with no physical backend identifiers. */
 type TransferGrantBaseWire = {
   format: "trellis.transfer.v1";
@@ -1378,12 +1404,7 @@ type TransferGrantBaseWire = {
   expiresAt: string;
   provider: TransferGrantIdentityWire;
   consumer: TransferGrantIdentityWire;
-  dataSubject: string;
-  controlSubject: string;
-  signalSubject: string;
-  maxFrameBytes: number;
-  windowFrames: number;
-  windowBytes: number;
+  transport: TransferTransportWire;
 };
 
 /** Prepared caller-to-provider session, matching the public send grant shape. */
@@ -1469,6 +1490,7 @@ export type TransferConstants = {
   creditMaxDelayMs: number;
   headerReserve: number;
   operationUploadLifetimeSeconds: number;
+  operationStreamLifetimeSeconds: number;
   operationUploadMaxBytes: number;
   maxControlBytes: number;
   sequenceHeader: string;

@@ -385,10 +385,12 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
         trellis_protocol::ProvisionedAdmission {
             format: trellis_protocol::PROVISIONED_ADMISSION_FORMAT_V1.into(),
             trellis_instance_id: store.settings.instance_id.clone(),
-            audience_nats_account: store.settings.account.clone(),
+            transport_audience: store.settings.account.clone(),
             credential_id: provisioned.identity_key_id,
             runtime_id: runtime_id.clone(),
-            ephemeral_nkey: ephemeral.public_key(),
+            transport_public_key: trellis_protocol::TransportPublicKey::nkey_ed25519(
+                ephemeral.public_key(),
+            ),
             issued_at: now,
             expires_at: now + 60,
         },
@@ -457,7 +459,7 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
     let responder = tokio::spawn(service.run(shutdown.clone().cancelled_owned()));
     let request = trellis_protocol::IssuerMetadataRequest {
         trellis_instance_id: store.settings.instance_id.clone(),
-        audience_nats_account: store.settings.account.clone(),
+        transport_audience: store.settings.account.clone(),
         request_nonce: URL_SAFE_NO_PAD.encode([27; 16]),
         query: trellis_protocol::IssuerMetadataQuery::IssuerKey {
             key_id: original.key_id.clone(),

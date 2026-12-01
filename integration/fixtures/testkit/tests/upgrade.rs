@@ -538,8 +538,10 @@ async fn the_build_upgrades_the_previous_release_or_refuses_it_only_between_rele
         .unwrap();
     let previous = semver::Version::parse(runtime.server_version()).unwrap();
     assert!(previous <= release, "{previous} is newer than {release}");
-    let candidates = !release.pre.is_empty() || !previous.pre.is_empty();
     let installation = populate(&mut runtime).await;
+    // Only pre-release candidates may refuse an earlier candidate; a stable
+    // release (including 0.100.0 after its final RC) must upgrade cleanly.
+    let candidates = !release.pre.is_empty();
     eprintln!(
         "upgrading {previous} to {release} ({})",
         if candidates {

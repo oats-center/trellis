@@ -310,13 +310,7 @@ fn build_router(
                     ServerError::DeclaredRpc(DeclaredRpcError::new(
                         "NotFoundError",
                         "Health participant was not found.",
-                        [
-                            ("resource", json!("health-participant")),
-                            (
-                                "id",
-                                json!(format!("{}:{}", input.participant_kind, input.contract_id)),
-                            ),
-                        ],
+                        [("resource", json!("health-participant"))],
                     ))
                 })
         }

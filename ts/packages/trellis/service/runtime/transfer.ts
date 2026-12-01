@@ -26,6 +26,7 @@ import type {
   ReceiveTransferGrant,
   SendTransferGrant,
   TransferGrant,
+  TransferNatsStreamTransport,
 } from "../../transfer.ts";
 import {
   transferConstants,
@@ -204,6 +205,15 @@ type SignalBody<S = TransferSignal> = S extends TransferSignal
   ? Omit<S, "format" | "transferId" | "signalSeq">
   : never;
 
+function requireNatsStreamTransport(
+  grant: TransferGrant,
+): TransferNatsStreamTransport {
+  if (grant.transport.kind !== "nats-stream") {
+    throw new Error("unsupported transfer transport");
+  }
+  return grant.transport;
+}
+
 /** Storage-neutral, authenticated one-way transfer provider. */
 export class ServiceTransfer {
   readonly #sessions = new Map<string, ProviderSession>();
@@ -261,16 +271,17 @@ export class ServiceTransfer {
     }
     let wire: TransferSession | undefined;
     try {
+      const transport = requireNatsStreamTransport(grant);
       const lease = await this.opts.transport.acquireFor(
         {
           subscribe:
             grant.direction === "send"
-              ? [grant.controlSubject, grant.dataSubject]
-              : [grant.controlSubject],
+              ? [transport.controlSubject, transport.dataSubject]
+              : [transport.controlSubject],
           publish:
             grant.direction === "send"
-              ? [grant.signalSubject]
-              : [grant.signalSubject, grant.dataSubject],
+              ? [transport.signalSubject]
+              : [transport.signalSubject, transport.dataSubject],
         },
         { deadlineMs: Date.parse(grant.expiresAt) },
       );
@@ -278,7 +289,7 @@ export class ServiceTransfer {
       if (grant.direction === "send") {
         // Admit the granted receive window before any frame can arrive; the
         // session's end releases it on every path.
-        const release = processReceiveBudget().reserve(grant.windowBytes);
+        const release = processReceiveBudget().reserve(transport.windowBytes);
         if (!release) throw new Error("transfer receive capacity exhausted");
         wire.abort.signal.addEventListener("abort", release, { once: true });
       }
@@ -298,7 +309,7 @@ export class ServiceTransfer {
         controlSeq: 0n,
         lastControl: "",
         active: false,
-        maxFrameBytes: grant.maxFrameBytes,
+        maxFrameBytes: transport.maxFrameBytes,
         received: 0n,
         consumed: 0n,
         consumedBytes: 0,
@@ -332,14 +343,14 @@ export class ServiceTransfer {
       let controlLane = Promise.resolve();
       let pendingControls = 0;
       wire.subscriptions.push(
-        lease.nc.subscribe(grant.controlSubject, {
+        lease.nc.subscribe(transport.controlSubject, {
           callback: (error, msg) => {
             if (error) {
               wire!.fail(error);
               return;
             }
             if (
-              ++pendingControls > grant.windowFrames ||
+              ++pendingControls > transport.windowFrames ||
               msg.data.length > transferConstants().maxControlBytes
             ) {
               wire!.fail(new Error("transfer control flood"));
@@ -357,7 +368,7 @@ export class ServiceTransfer {
         let pendingFrames = 0;
         let pendingBytes = 0;
         wire.subscriptions.push(
-          lease.nc.subscribe(grant.dataSubject, {
+          lease.nc.subscribe(transport.dataSubject, {
             callback: (error, msg) => {
               if (error) {
                 wire!.fail(error);
@@ -365,13 +376,13 @@ export class ServiceTransfer {
               }
               if (
                 ++pendingFrames + (session.ingress?.bufferedFrames ?? 0) >
-                  grant.windowFrames +
+                  transport.windowFrames +
                     (msg.headers?.get("trellis-transfer-control") === "complete"
                       ? 1
                       : 0) ||
                 (pendingBytes += msg.data.length) +
                   (session.ingress?.bufferedBytes ?? 0) >
-                  grant.windowBytes +
+                  transport.windowBytes +
                     (msg.headers?.get("trellis-transfer-control") === "complete"
                       ? transferConstants().headerReserve
                       : 0)
@@ -485,11 +496,14 @@ export class ServiceTransfer {
         connectionId: args.connectionId,
         sessionKey: args.sessionKey,
       },
-      ...subjects,
+      transport: {
+        kind: "nats-stream",
+        ...subjects,
+        maxFrameBytes,
+        windowFrames: window[0],
+        windowBytes: window[1],
+      },
       expiresAt: new Date(Date.now() + args.expiresInMs).toISOString(),
-      maxFrameBytes,
-      windowFrames: window[0],
-      windowBytes: window[1],
     };
   }
 
@@ -955,8 +969,9 @@ export class ServiceTransfer {
     proofPayload?: Uint8Array,
   ): Promise<void> {
     const wire = session.wire;
+    const transport = requireNatsStreamTransport(wire.grant);
     wire.throwIfAborted();
-    if (msg.reply !== wire.grant.signalSubject) {
+    if (msg.reply !== transport.signalSubject) {
       throw new Error("transfer signal reply mismatch");
     }
     for (const name of [
@@ -1037,7 +1052,9 @@ export class ServiceTransfer {
         transferId: session.wire.grant.transferId,
       };
       const payload = new TextEncoder().encode(JSON.stringify(signal));
-      const subject = session.wire.grant.signalSubject;
+      const subject = requireNatsStreamTransport(
+        session.wire.grant,
+      ).signalSubject;
       const headers = await session.wire.serverHeaders(
         subject,
         payload,
@@ -1144,6 +1161,7 @@ export class ServiceTransfer {
       // An upload's grant is the provider's receive window; a download
       // sends within the smaller of the grant and the consumer's declared one.
       const grant = session.wire.grant;
+      const grantTransport = requireNatsStreamTransport(grant);
       const declared =
         control.receiveWindowFrames !== undefined &&
         control.receiveWindowBytes !== undefined
@@ -1157,12 +1175,12 @@ export class ServiceTransfer {
         );
       }
       const windowFrames = Math.min(
-        grant.windowFrames,
-        declared?.[0] ?? grant.windowFrames,
+        grantTransport.windowFrames,
+        declared?.[0] ?? grantTransport.windowFrames,
       );
       const windowBytes = Math.min(
-        grant.windowBytes,
-        declared?.[1] ?? grant.windowBytes,
+        grantTransport.windowBytes,
+        declared?.[1] ?? grantTransport.windowBytes,
       );
       session.maxFrameBytes = Math.min(session.maxFrameBytes, windowBytes);
       session.active = true;
@@ -1283,10 +1301,11 @@ export class ServiceTransfer {
       });
       session.wire.run(session.progressTask);
     };
+    const grantTransport = requireNatsStreamTransport(session.wire.grant);
     session.ingress = new TransferIngress(
       session.maxFrameBytes,
-      session.wire.grant.windowFrames,
-      session.wire.grant.windowBytes,
+      grantTransport.windowFrames,
+      grantTransport.windowBytes,
       (seq, bytes) => {
         const previousBytes = session.consumedBytes;
         session.consumed = seq;
@@ -1584,15 +1603,19 @@ export class ServiceTransfer {
           throw new Error("download frame accounting failed");
         }
         const headers = await session.wire.serverHeaders(
-          grant.dataSubject,
+          requireNatsStreamTransport(grant).dataSubject,
           frame,
           seq.toString(),
           "data",
         );
         session.wire.throwIfAborted();
-        session.wire.lease.nc.publish(grant.dataSubject, frame, {
-          headers,
-        });
+        session.wire.lease.nc.publish(
+          requireNatsStreamTransport(grant).dataSubject,
+          frame,
+          {
+            headers,
+          },
+        );
         recordTransferMessage(
           "receive",
           "provider",
@@ -1616,8 +1639,9 @@ export class ServiceTransfer {
       )
         throw new Error("download source digest mismatch");
       const payload = new Uint8Array();
+      const dataSubject = requireNatsStreamTransport(grant).dataSubject;
       const headers = await session.wire.serverHeaders(
-        grant.dataSubject,
+        dataSubject,
         payload,
         window.highestSent.toString(),
         "eof",
@@ -1629,7 +1653,7 @@ export class ServiceTransfer {
       );
       session.completing = true;
       session.wire.throwIfAborted();
-      session.wire.lease.nc.publish(grant.dataSubject, payload, { headers });
+      session.wire.lease.nc.publish(dataSubject, payload, { headers });
       recordTransferMessage("receive", "provider", "eof", headers, 0);
     } finally {
       // The source's cancel is application code. Give it a moment to finish

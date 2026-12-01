@@ -222,7 +222,7 @@ mod tests {
             getrandom::fill(&mut nonce).unwrap();
             let request = IssuerMetadataRequest {
                 trellis_instance_id: trust.instance_id.clone(),
-                audience_nats_account: trust.account.clone(),
+                transport_audience: trust.account.clone(),
                 request_nonce: URL_SAFE_NO_PAD.encode(nonce),
                 query,
             };

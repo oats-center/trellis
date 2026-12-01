@@ -4493,10 +4493,18 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
                   permission: ctx.permissions.invoke,
                   requiredCapabilities: ctx.callerCapabilities ?? [],
                   operationId,
-                  // Both SDKs share one Operation upload policy.
+                  // Direct stream Operations are not staged in JetStream and
+                  // omit the 512 MiB staging cap.
                   expiresInMs:
-                    transferConstants().operationUploadLifetimeSeconds * 1000,
-                  maxBytes: transferConstants().operationUploadMaxBytes,
+                    (ctx.transfer.stream
+                      ? transferConstants().operationStreamLifetimeSeconds
+                      : transferConstants().operationUploadLifetimeSeconds) *
+                    1000,
+                  ...(ctx.transfer.stream
+                    ? {}
+                    : {
+                        maxBytes: transferConstants().operationUploadMaxBytes,
+                      }),
                   ...(ctx.transfer.stream ? { stream: true } : {}),
                   ...this.#operationUploadPersistence(
                     () => runtime,

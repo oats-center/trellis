@@ -380,7 +380,7 @@ test("a device reads its own settings over its type's and follows live changes",
     const device = await TrellisDevice.connect({
       servers: [...server.natsServers],
       trellisInstanceId: server.trust.instanceId,
-      audienceNatsAccount: server.trust.account,
+      transportAudience: server.trust.account,
       issuers: [server.trust.issuer],
       natsSentinel: server.natsSentinel,
       seed: identity.identitySeedBase64url,

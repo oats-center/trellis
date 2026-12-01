@@ -208,7 +208,7 @@ fn issues_verifiable_authority_and_retains_it_after_restart_and_expiry() {
     let verified = verify_session_authority(SessionAuthorityVerificationInput {
         issuer: &issuer,
         trellis_instance_id: "IN01ARZ3NDEKTSV4RRFFQ69G5FAV",
-        audience_nats_account: account_key(),
+        transport_audience: account_key(),
         authority: &issued.authority,
         policy: &policy,
         purpose: SessionAuthorityPurpose::Live,
@@ -470,7 +470,7 @@ fn sdk_dispatch_checks_signed_bytes_new_membership_and_session_retirement() {
             verify_session_authority(SessionAuthorityVerificationInput {
                 issuer: &issuer,
                 trellis_instance_id: "IN01ARZ3NDEKTSV4RRFFQ69G5FAV",
-                audience_nats_account: account_key(),
+                transport_audience: account_key(),
                 authority: &candidate.authority,
                 policy: &policy,
                 purpose: SessionAuthorityPurpose::Live,

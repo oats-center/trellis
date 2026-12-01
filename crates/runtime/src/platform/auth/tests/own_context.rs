@@ -70,10 +70,12 @@ api a{index:06}@v1 {{
         trellis_protocol::ProvisionedAdmission {
             format: trellis_protocol::PROVISIONED_ADMISSION_FORMAT_V1.into(),
             trellis_instance_id: f.store.settings.instance_id.clone(),
-            audience_nats_account: f.store.settings.account.clone(),
+            transport_audience: f.store.settings.account.clone(),
             credential_id: provisioned.identity_key_id,
             runtime_id: URL_SAFE_NO_PAD.encode([17; 16]),
-            ephemeral_nkey: ephemeral.public_key(),
+            transport_public_key: trellis_protocol::TransportPublicKey::nkey_ed25519(
+                ephemeral.public_key(),
+            ),
             issued_at: NOW,
             expires_at: NOW + 60,
         },

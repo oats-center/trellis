@@ -63,10 +63,11 @@ impl UploadTransferSession {
     /// Prepare storage ingress; no backend work begins until authenticated activation.
     pub fn new(plan: UploadTransferGrantPlan, updated_at: impl Into<String>) -> Self {
         let (_, consumed) = watch::channel(Consumed::default());
+        let transport = plan.grant.transport.as_nats_stream();
         let received = SenderWindow::new(FlowLimits {
-            max_frame_bytes: plan.grant.max_frame_bytes,
-            window_frames: plan.grant.window_frames,
-            window_bytes: plan.grant.window_bytes,
+            max_frame_bytes: transport.map_or(0, |transport| transport.max_frame_bytes),
+            window_frames: transport.map_or(0, |transport| transport.window_frames),
+            window_bytes: transport.map_or(0, |transport| transport.window_bytes),
         });
         Self {
             plan,
@@ -82,6 +83,10 @@ impl UploadTransferSession {
         }
     }
 
+    fn nats_transport(&self) -> Option<&super::NatsStreamTransferTransport> {
+        self.plan.grant.transport.as_nats_stream()
+    }
+
     /// Route this session's bytes to the returned handler-owned reader.
     ///
     /// Frames still arrive only after authenticated activation; the reader
@@ -90,7 +95,10 @@ impl UploadTransferSession {
         &mut self,
         reservation: std::sync::Arc<crate::data_plane::budget::ReceiveReservation>,
     ) -> OperationUploadStream {
-        let (sender, receiver) = mpsc::channel(self.plan.grant.window_frames as usize + 1);
+        let window_frames = self
+            .nats_transport()
+            .map_or(0, |transport| transport.window_frames);
+        let (sender, receiver) = mpsc::channel(window_frames as usize + 1);
         let (consumed, progress) = watch::channel(Consumed::default());
         self.consumed = progress;
         self.sender = Some(sender);
@@ -108,7 +116,8 @@ impl UploadTransferSession {
 
     /// Exact one-way DATA subject.
     pub fn subject(&self) -> &str {
-        &self.plan.grant.data_subject
+        self.nats_transport()
+            .map_or("", |transport| transport.data_subject.as_str())
     }
 
     /// Session public key pinned by the grant.
@@ -117,7 +126,11 @@ impl UploadTransferSession {
     }
 
     pub(super) fn start<C: StoreResourceClient>(&mut self, store: C) -> Result<(), ServerError> {
-        let (sender, receiver) = mpsc::channel(self.plan.grant.window_frames as usize + 1);
+        let window_frames = self
+            .nats_transport()
+            .ok_or_else(|| ServerError::Internal("unsupported transfer transport".into()))?
+            .window_frames;
+        let (sender, receiver) = mpsc::channel(window_frames as usize + 1);
         let (consumed, progress) = watch::channel(Consumed::default());
         let mut reader = FrameReader::new(receiver, consumed);
         let key = self.plan.key.clone();
@@ -146,13 +159,17 @@ impl UploadTransferSession {
         if bytes.is_empty() || self.complete {
             return Err(ServerError::Internal("invalid upload DATA state".into()));
         }
+        let max_frame_bytes = self
+            .nats_transport()
+            .ok_or_else(|| ServerError::Internal("unsupported transfer transport".into()))?
+            .max_frame_bytes;
         let consumed = self.consumption();
         let received = self.received.highest_sent.load(Ordering::Acquire);
         self.received
             .apply_credit(received, consumed.seq, Some(consumed.bytes))
             .map_err(|e| ServerError::Internal(format!("upload credit: {e:?}")))?;
         self.received
-            .validate_frame_slot(bytes.len() as u64, self.plan.grant.max_frame_bytes)
+            .validate_frame_slot(bytes.len() as u64, max_frame_bytes)
             .map_err(|e| ServerError::Internal(format!("upload window violation: {e:?}")))?;
         if seq
             != self
@@ -390,12 +407,15 @@ mod tests {
                 "expiresAt": "2099-01-01T00:00:00Z",
                 "provider": { "connectionId": "provider", "sessionKey": "provider-key" },
                 "consumer": { "connectionId": "consumer", "sessionKey": "consumer-key" },
-                "dataSubject": "data",
-                "controlSubject": "control",
-                "signalSubject": "signal",
-                "maxFrameBytes": window_bytes,
-                "windowFrames": 1,
-                "windowBytes": window_bytes,
+                "transport": {
+                    "kind": "nats-stream",
+                    "dataSubject": "data",
+                    "controlSubject": "control",
+                    "signalSubject": "signal",
+                    "maxFrameBytes": window_bytes,
+                    "windowFrames": 1,
+                    "windowBytes": window_bytes
+                },
                 "maxBytes": null,
                 "contentType": null,
                 "metadata": {}

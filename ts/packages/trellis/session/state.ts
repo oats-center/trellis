@@ -12,7 +12,12 @@ import {
 } from "../internal_sdk/generated/apis/state/mod.js";
 import { type LiveSubscribeOpts } from "./types.ts";
 import { type LiveSubscription } from "../live/subscription.ts";
-import { type KvRepresentation, type ResourceMigrations } from "../kv.ts";
+import {
+  type KvRepresentation,
+  type ResourceMigrations,
+  type ResourceRevision,
+  resourceRevisionFromBackend,
+} from "../kv.ts";
 import { codecs } from "../generated.ts";
 import { ResourceExhaustedError, UnexpectedError } from "../errors/index.ts";
 import { newId } from "../values.ts";
@@ -20,7 +25,7 @@ import { newId } from "../values.ts";
 /** Decoded current State value and its opaque storage revision. */
 export type StateValue<T> = Readonly<{
   value: T;
-  revision: string;
+  revision: ResourceRevision;
   createdAt: string;
   updatedAt: string;
 }>;
@@ -352,7 +357,7 @@ export class StateHandle<T> {
     }
     return {
       value,
-      revision: entry.revision,
+      revision: resourceRevisionFromBackend(entry.revision),
       createdAt: entry.createdAt,
       updatedAt: entry.updatedAt,
     };
@@ -382,7 +387,7 @@ export class StateHandle<T> {
   #write(
     value: T,
     mode: "create" | "set" | "replace",
-    expectedRevision?: string,
+    expectedRevision?: ResourceRevision,
   ): AsyncResult<StateValue<T>, BaseError> {
     return AsyncResult.from(
       (async () => {
@@ -468,12 +473,15 @@ export class StateHandle<T> {
   }
 
   /** Replace the value only while `revision` remains current. */
-  replace(revision: string, value: T): AsyncResult<StateValue<T>, BaseError> {
+  replace(
+    revision: ResourceRevision,
+    value: T,
+  ): AsyncResult<StateValue<T>, BaseError> {
     return this.#write(value, "replace", revision);
   }
 
   /** Delete unconditionally or only while `revision` remains current. */
-  delete(revision?: string): AsyncResult<boolean, BaseError> {
+  delete(revision?: ResourceRevision): AsyncResult<boolean, BaseError> {
     return AsyncResult.from(
       (async () => {
         try {

@@ -127,7 +127,7 @@ mod tests {
             format: trellis_protocol::CATALOG_SNAPSHOT_FORMAT_V1.into(),
             issuer_key_id: issuer.key_id.clone(),
             trellis_instance_id: "IN01JY0000000000000000000001".into(),
-            audience_nats_account: "application-account".into(),
+            transport_audience: "application-account".into(),
             api_id: "documents@v1".into(),
             generation: U64s::new(1),
             accepted_revision: U64s::new(1),
@@ -148,7 +148,7 @@ mod tests {
             format: trellis_protocol::PROVIDER_CERTIFICATE_FORMAT_V1.into(),
             issuer_key_id: issuer.key_id.clone(),
             trellis_instance_id: catalog.trellis_instance_id.clone(),
-            audience_nats_account: catalog.audience_nats_account.clone(),
+            transport_audience: catalog.transport_audience.clone(),
             principal_id: "P01JY0000000000000000000002".into(),
             deployment_id: "S01JY0000000000000000000003".into(),
             instance_id: "SI01JY0000000000000000000004".into(),
@@ -171,7 +171,7 @@ mod tests {
                 format: trellis_protocol::SESSION_AUTHORITY_FORMAT_V1.into(),
                 issuer_key_id: issuer.key_id.clone(),
                 trellis_instance_id: catalog.trellis_instance_id.clone(),
-                audience_nats_account: catalog.audience_nats_account.clone(),
+                transport_audience: catalog.transport_audience.clone(),
                 principal_id: certificate.principal_id.clone(),
                 principal_kind: PrincipalKind::Service,
                 binding: SessionBinding::Service {
@@ -272,7 +272,7 @@ mod tests {
         let owner = AuthorizationOwner::new(
             RuntimeAuthorizationTrust {
                 instance_id: catalog.trellis_instance_id.clone(),
-                account: catalog.audience_nats_account.clone(),
+                account: catalog.transport_audience.clone(),
                 issuer: issuer.clone(),
                 rotation_sequence: 0,
                 root_certificates: Vec::new(),
@@ -289,7 +289,7 @@ mod tests {
                 trellis_protocol::SignedIssuerRotation {
                     format: trellis_protocol::ISSUER_ROTATION_FORMAT_V1.into(),
                     trellis_instance_id: catalog.trellis_instance_id.clone(),
-                    audience_nats_account: catalog.audience_nats_account.clone(),
+                    transport_audience: catalog.transport_audience.clone(),
                     sequence: U64s::new(1),
                     previous_key_id: issuer.key_id.clone(),
                     next_key_id: URL_SAFE_NO_PAD
@@ -345,7 +345,7 @@ mod tests {
             .verify(
                 &issuer,
                 &catalog.trellis_instance_id,
-                &catalog.audience_nats_account,
+                &catalog.transport_audience,
                 policy.now_unix_seconds
             )
             .is_err());
@@ -439,7 +439,7 @@ mod tests {
                     format: trellis_protocol::SESSION_REVOCATION_FORMAT_V1.into(),
                     issuer_key_id: issuer.key_id.clone(),
                     trellis_instance_id: catalog.trellis_instance_id.clone(),
-                    audience_nats_account: catalog.audience_nats_account.clone(),
+                    transport_audience: catalog.transport_audience.clone(),
                     authorization_session_id: authority.unsigned.authorization_session_id.clone(),
                     effective_cutoff: now,
                     reason: "closed".into(),
@@ -515,7 +515,7 @@ mod tests {
             format: trellis_protocol::SESSION_AUTHORITY_FORMAT_V1.into(),
             issuer_key_id: issuer.key_id.clone(),
             trellis_instance_id: "IN01JY0000000000000000000001".into(),
-            audience_nats_account: "application-account".into(),
+            transport_audience: "application-account".into(),
             principal_id: "U01JY0000000000000000000002".into(),
             principal_kind: PrincipalKind::User,
             binding: SessionBinding::Browser {
@@ -546,7 +546,7 @@ mod tests {
         let owner = AuthorizationOwner::new(
             RuntimeAuthorizationTrust {
                 instance_id: body.trellis_instance_id.clone(),
-                account: body.audience_nats_account.clone(),
+                account: body.transport_audience.clone(),
                 issuer: issuer.clone(),
                 rotation_sequence: 0,
                 root_certificates: Vec::new(),
@@ -659,7 +659,7 @@ mod tests {
             format: trellis_protocol::SESSION_REVOCATION_FORMAT_V1.into(),
             issuer_key_id: issuer.key_id.clone(),
             trellis_instance_id: signed.unsigned.trellis_instance_id.clone(),
-            audience_nats_account: signed.unsigned.audience_nats_account.clone(),
+            transport_audience: signed.unsigned.transport_audience.clone(),
             authorization_session_id: signed.unsigned.authorization_session_id.clone(),
             effective_cutoff: now,
             reason: "closed".into(),
@@ -717,7 +717,7 @@ mod tests {
         let rotation = trellis_protocol::SignedIssuerRotation {
             format: trellis_protocol::ISSUER_ROTATION_FORMAT_V1.into(),
             trellis_instance_id: signed.unsigned.trellis_instance_id.clone(),
-            audience_nats_account: signed.unsigned.audience_nats_account.clone(),
+            transport_audience: signed.unsigned.transport_audience.clone(),
             sequence: U64s::new(1),
             previous_key_id: issuer.key_id.clone(),
             next_key_id: URL_SAFE_NO_PAD
@@ -1229,7 +1229,7 @@ impl AuthorizationOwner {
         let policy = self.policy();
         if state.closed
             || authority.authority().trellis_instance_id != self.trust.instance_id
-            || authority.authority().audience_nats_account != self.trust.account
+            || authority.authority().transport_audience != self.trust.account
             || (authority.authority().runtime_id == self.runtime_id
                 && authority.authority().session_public_key == self.session_public_key
                 && state.own.as_ref().map(|own| own.digest()) != Some(authority.digest()))
@@ -1268,7 +1268,7 @@ impl AuthorizationOwner {
         let policy = self.policy();
         if state.closed
             || body.trellis_instance_id != self.trust.instance_id
-            || body.audience_nats_account != self.trust.account
+            || body.transport_audience != self.trust.account
             || body.runtime_id != self.runtime_id
             || body.session_public_key != self.session_public_key
             || !state.own.as_ref().is_some_and(|own| {
@@ -1558,7 +1558,7 @@ impl AuthorizationOwner {
         if candidate.authority().runtime_id != self.runtime_id
             || candidate.authority().session_public_key != self.session_public_key
             || candidate.authority().trellis_instance_id != self.trust.instance_id
-            || candidate.authority().audience_nats_account != self.trust.account
+            || candidate.authority().transport_audience != self.trust.account
             || state.revocation_overflow_until > self.policy().now_unix_seconds
         {
             return Err(TrellisClientError::AuthorizationUnavailable(
@@ -1891,7 +1891,7 @@ impl AuthorizationOwner {
         }
         let signed: SignedIssuerMetadata = serde_json::from_slice(bytes)?;
         if request.trellis_instance_id != self.trust.instance_id
-            || request.audience_nats_account != self.trust.account
+            || request.transport_audience != self.trust.account
             || signed.response.request != *request
             || signed.response.request_subject != actual_subject
             || signed.response.reply_subject != actual_reply
@@ -2001,7 +2001,7 @@ impl AuthorizationOwner {
             };
             let request = IssuerMetadataRequest {
                 trellis_instance_id: self.trust.instance_id.clone(),
-                audience_nats_account: self.trust.account.clone(),
+                transport_audience: self.trust.account.clone(),
                 request_nonce: URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>()),
                 query: IssuerMetadataQuery::AuthorityStatus {
                     authorization_session_id: authority.unsigned.authorization_session_id.clone(),
@@ -2072,7 +2072,7 @@ impl AuthorizationOwner {
         };
         let status = input.status.response();
         if status.request.trellis_instance_id != self.trust.instance_id
-            || status.request.audience_nats_account != self.trust.account
+            || status.request.transport_audience != self.trust.account
             || !matches!(
                 &status.request.query,
                 IssuerMetadataQuery::AuthorityStatus { authorization_session_id }
@@ -2205,7 +2205,7 @@ impl AuthorizationOwner {
                         )
                     })?,
                 trellis_instance_id: &self.trust.instance_id,
-                audience_nats_account: &self.trust.account,
+                transport_audience: &self.trust.account,
                 authority: signed,
                 policy: &policy,
                 purpose: SessionAuthorityPurpose::HistoricalEvent,
@@ -2359,7 +2359,7 @@ impl AuthorizationOwner {
                         )
                     })?,
                 trellis_instance_id: &self.trust.instance_id,
-                audience_nats_account: &self.trust.account,
+                transport_audience: &self.trust.account,
                 authority: signed,
                 policy: &policy,
                 purpose,
@@ -2603,7 +2603,7 @@ impl AuthorizationOwner {
         tokio::time::timeout(RESOLUTION_TIMEOUT, async {
             let request = IssuerMetadataRequest {
                 trellis_instance_id: self.trust.instance_id.clone(),
-                audience_nats_account: self.trust.account.clone(),
+                transport_audience: self.trust.account.clone(),
                 request_nonce: URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>()),
                 query: IssuerMetadataQuery::IssuerKey {
                     key_id: key_id.into(),

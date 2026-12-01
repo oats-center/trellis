@@ -7,7 +7,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 
 /**
  * The fingerprint recorded when the sources cannot be listed. It matches no
@@ -15,13 +15,35 @@ import { dirname, join } from "node:path";
  */
 export const UNCHECKED = "unchecked";
 
+function collectGeneratedFiles(root: string, entries: string[]): string[] {
+  const files: string[] = [];
+  function visit(path: string): void {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (stat?.isDirectory()) {
+      for (const name of readdirSync(path).sort()) {
+        visit(join(path, name));
+      }
+    } else if (
+      stat?.isFile() ||
+      (stat?.isSymbolicLink() &&
+        statSync(path, { throwIfNoEntry: false })?.isFile())
+    ) {
+      files.push(relative(root, path).replaceAll("\\", "/"));
+    }
+  }
+  for (const entry of entries) {
+    visit(join(root, entry));
+  }
+  return files;
+}
+
 /**
  * Digests the files an embedded browser app build reads.
  *
  * The files are the ones Git lists under `pathspecs` (tracked, plus untracked
- * files that are not ignored), so generated and installed outputs never count.
- * crates/runtime/build.rs computes the same digest to detect a stale embedded
- * app; a change to this algorithm must change it there too.
+ * files that are not ignored), together with any generated directories listed in
+ * `generated`. `crates/runtime/build.rs` computes the same digest to detect a
+ * stale embedded app; a change to this algorithm must change it there too.
  *
  * Outside a Git checkout, such as an unpacked source archive, nothing is
  * listed: like the build script, this warns and skips the check, returning
@@ -29,34 +51,50 @@ export const UNCHECKED = "unchecked";
  *
  * @param root The repository root the pathspecs are relative to.
  * @param pathspecs The source files and directories the build reads.
+ * @param generated Generated paths (often gitignored) the build reads.
  * @returns The hex SHA-256 digest of every listed path and its contents, or
  *   {@link UNCHECKED} when Git cannot list them.
  */
-export function sourceFingerprint(root: string, pathspecs: string[]): string {
+export function sourceFingerprint(
+  root: string,
+  pathspecs: string[],
+  generated: string[] = [],
+): string {
   let listed: Buffer;
   try {
-    listed = execFileSync(
-      "git",
-      [
-        "-C",
-        root,
-        "ls-files",
-        "-z",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-        "--",
-        ...pathspecs,
-      ],
-      { maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] },
-    );
+    listed =
+      pathspecs.length === 0
+        ? Buffer.alloc(0)
+        : execFileSync(
+            "git",
+            [
+              "-C",
+              root,
+              "ls-files",
+              "-z",
+              "--cached",
+              "--others",
+              "--exclude-standard",
+              "--",
+              ...pathspecs,
+            ],
+            {
+              maxBuffer: 64 * 1024 * 1024,
+              stdio: ["ignore", "pipe", "ignore"],
+            },
+          );
   } catch {
     console.warn(
       `cannot list the sources under ${root} with git; skipping the stale-asset fingerprint`,
     );
     return UNCHECKED;
   }
-  const paths = [...new Set(listed.toString("utf8").split("\0"))]
+  const paths = [
+    ...new Set([
+      ...listed.toString("utf8").split("\0"),
+      ...collectGeneratedFiles(root, generated),
+    ]),
+  ]
     .filter((path) => path !== "")
     .sort((left, right) =>
       Buffer.compare(Buffer.from(left), Buffer.from(right)),
@@ -74,23 +112,42 @@ export function sourceFingerprint(root: string, pathspecs: string[]): string {
   return digest.digest("hex");
 }
 
+function formatFingerprint(
+  fingerprint: string,
+  pathspecs: string[],
+  generated: string[] = [],
+): string {
+  return [
+    fingerprint,
+    ...pathspecs,
+    ...generated.map((entry) => `generated:${entry}`),
+    "",
+  ].join("\n");
+}
+
 /**
  * Records the source fingerprint of an embedded app build at `destination`.
  *
  * The first line is the digest; the remaining lines are the pathspecs it
- * covers, which the runtime build script reads back to recompute it.
+ * covers (and any `generated:` entries), which the runtime build script reads
+ * back to recompute it.
  *
  * @param fingerprint The digest {@link sourceFingerprint} returned before the
  *   build started, so edits made during the build count as changes.
  * @param pathspecs The pathspecs the digest covers.
  * @param destination The fingerprint file to write.
+ * @param generated Generated paths (relative to the repository root) the build reads.
  */
 export function writeFingerprint(
   fingerprint: string,
   pathspecs: string[],
   destination: string,
+  generated: string[] = [],
 ): void {
-  writeFileSync(destination, `${fingerprint}\n${pathspecs.join("\n")}\n`);
+  writeFileSync(
+    destination,
+    formatFingerprint(fingerprint, pathspecs, generated),
+  );
 }
 
 /** Hashes a build tree including file names and contents. Missing paths and
@@ -127,8 +184,13 @@ export function embeddedBuild(
   generated: string[],
   destination: string,
 ) {
-  const sources = sourceFingerprint(dirname(app), inputs);
-  const sourceRecord = [sources, ...inputs, ""].join("\n");
+  const repoRoot = dirname(app);
+  const generatedAbs = generated.map((entry) => resolve(repoRoot, entry));
+  const generatedRel = generatedAbs.map((entry) =>
+    relative(repoRoot, entry).replaceAll("\\", "/"),
+  );
+  const sources = sourceFingerprint(repoRoot, inputs, generatedRel);
+  const sourceRecord = formatFingerprint(sources, inputs, generatedRel);
   const env = Object.entries(process.env)
     .filter(
       ([key]) =>
@@ -149,7 +211,7 @@ export function embeddedBuild(
         sources,
         process.version,
         env,
-        ...[...files, ...generated].map(treeDigest),
+        ...[...files, ...generatedAbs].map(treeDigest),
       ]),
     )
     .digest("hex");
@@ -173,7 +235,7 @@ export function embeddedBuild(
       const key = inputKey + treeDigest(staged);
       return () => {
         writeFileSync(cachePath, key);
-        writeFingerprint(sources, inputs, fingerprintPath);
+        writeFingerprint(sources, inputs, fingerprintPath, generatedRel);
       };
     },
   };

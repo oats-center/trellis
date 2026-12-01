@@ -5,6 +5,7 @@ use tokio::{sync::oneshot, task::JoinHandle};
 use trellis_protocol::{transfer::TransferOrigin, CatalogActionIdentity};
 
 pub use crate::client::FileInfo as FileTransferInfo;
+pub use trellis_protocol::transfer::{NatsStreamTransferTransport, TransferTransport};
 
 /// Identity pinned for an entire transfer, independent of physical attachments.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,18 +40,8 @@ pub struct UploadTransferGrant {
     pub provider: TransferIdentity,
     /// Consumer identity.
     pub consumer: TransferIdentity,
-    /// Exact raw DATA subject.
-    pub data_subject: String,
-    /// Exact owner-control subject.
-    pub control_subject: String,
-    /// Exact provider-signal subject.
-    pub signal_subject: String,
-    /// Negotiated maximum DATA payload size.
-    pub max_frame_bytes: u64,
-    /// Maximum outstanding frames.
-    pub window_frames: u64,
-    /// Maximum outstanding bytes.
-    pub window_bytes: u64,
+    /// Tagged session transport mechanism and negotiated coordinates.
+    pub transport: TransferTransport,
     /// Complete-object limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
@@ -85,18 +76,8 @@ pub struct DownloadTransferGrant {
     pub provider: TransferIdentity,
     /// Consumer identity.
     pub consumer: TransferIdentity,
-    /// Exact raw DATA subject.
-    pub data_subject: String,
-    /// Exact owner-control subject.
-    pub control_subject: String,
-    /// Exact provider-signal subject.
-    pub signal_subject: String,
-    /// Negotiated maximum DATA payload size.
-    pub max_frame_bytes: u64,
-    /// Maximum outstanding frames.
-    pub window_frames: u64,
-    /// Maximum outstanding bytes.
-    pub window_bytes: u64,
+    /// Tagged session transport mechanism and negotiated coordinates.
+    pub transport: TransferTransport,
     /// Independently verified logical file metadata.
     pub info: FileTransferInfo,
 }

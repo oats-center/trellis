@@ -53,21 +53,6 @@ CREATE INDEX IF NOT EXISTS idx_events_verification ON events (verification_statu
 CREATE INDEX IF NOT EXISTS idx_events_authorization_context ON events (authorization_context_digest);
 CREATE INDEX IF NOT EXISTS idx_events_publisher_connection ON events (publisher_connection_id);
 
-CREATE TABLE IF NOT EXISTS events_consumer_samples (
-    sampled_at TEXT NOT NULL,
-    consumer_name TEXT NOT NULL,
-    deployment_id TEXT,
-    contract_id TEXT,
-    group_name TEXT,
-    status TEXT NOT NULL,
-    pending INTEGER NOT NULL,
-    ack_pending INTEGER NOT NULL,
-    waiting_pulls INTEGER NOT NULL,
-    redelivered INTEGER,
-    oldest_pending_at TEXT,
-    PRIMARY KEY (sampled_at, consumer_name)
-);
-
 CREATE TABLE IF NOT EXISTS consumer_dead_letters (
     id TEXT PRIMARY KEY,
     resource_id TEXT NOT NULL,

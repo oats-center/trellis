@@ -11,6 +11,7 @@ import {
   postWithDpop,
   verifyAdmission,
 } from "../auth/oauth_core.ts";
+import { nkeyTransportPublicKey } from "../auth/protocol_wasm.ts";
 import { base64urlEncode } from "../auth/utils.ts";
 import type { AppRequestDescriptor } from "../generated_support.ts";
 import { AuthError } from "../errors/AuthError.ts";
@@ -438,7 +439,7 @@ export class NativeOAuthClient {
     // verify, it is retained without promoting unverified admission authority.
     const verified = await verifyAdmission({
       admission: response.trellis_admission,
-      ephemeralNkey: this.auth.sessionNkey,
+      transportPublicKey: nkeyTransportPublicKey(this.auth.sessionNkey),
       nowUnixSeconds: () => Math.floor(Date.now() / 1000),
       trust: () => this.trust,
       refreshTrust: async () => await this.#prepareTrust(signal),

@@ -84,12 +84,13 @@ for (const exchange of ["activation", "cancellation"] as const) {
               .orThrow();
             const grant = response.transfer;
             assert(grant);
+            assert.equal(grant.transport.kind, "nats-stream");
             reader = (
               await caller.transfer(grant).stream().orThrow()
             ).getReader();
             assert(!(await reader.read()).done);
             hold = gate.armResponseHold(
-              grant.controlSubject,
+              grant.transport.controlSubject,
               undefined,
               (body) =>
                 JSON.parse(new TextDecoder().decode(body)).type === "cancelled",

@@ -84,7 +84,7 @@ struct WireAdmissionVerification {
     request: trellis_protocol::AdmissionGet,
     subject: String,
     reply: String,
-    account: String,
+    transport_audience: String,
     now_unix_seconds: i64,
 }
 
@@ -99,7 +99,7 @@ pub fn verify_admission_context(bytes: &[u8], verification_json: &str) -> Result
         &input.request,
         &input.subject,
         &input.reply,
-        &input.account,
+        &input.transport_audience,
         input.now_unix_seconds,
     )
     .map_err(|error| JsError::new(&error.to_string()))?;
@@ -111,8 +111,8 @@ pub fn verify_admission_context(bytes: &[u8], verification_json: &str) -> Result
 struct WireOAuthAdmissionVerification {
     issuer: AuthorityIssuerKey,
     trellis_instance_id: String,
-    audience_nats_account: String,
-    ephemeral_nkey: String,
+    transport_audience: String,
+    transport_public_key: trellis_protocol::TransportPublicKey,
     now_unix_seconds: i64,
     maximum_lifetime_seconds: u32,
 }
@@ -134,8 +134,8 @@ pub fn verify_oauth_admission(bytes: &[u8], verification_json: &str) -> String {
         bytes,
         &input.issuer,
         &input.trellis_instance_id,
-        &input.audience_nats_account,
-        &input.ephemeral_nkey,
+        &input.transport_audience,
+        &input.transport_public_key,
         input.now_unix_seconds,
         input.maximum_lifetime_seconds,
     ) {
@@ -149,7 +149,7 @@ pub fn verify_oauth_admission(bytes: &[u8], verification_json: &str) -> String {
 struct WireAuthorityMetadataVerification {
     issuer: AuthorityIssuerKey,
     trellis_instance_id: String,
-    audience_nats_account: String,
+    transport_audience: String,
     now_unix_seconds: i64,
     installed_sequence: Option<trellis_protocol::U64s>,
 }
@@ -160,7 +160,7 @@ struct WireProviderPublication {
     catalog_issuer: AuthorityIssuerKey,
     certificate_issuer: AuthorityIssuerKey,
     trellis_instance_id: String,
-    audience_nats_account: String,
+    transport_audience: String,
     at: i64,
     published_at: Option<i64>,
 }
@@ -214,7 +214,7 @@ pub fn create_catalog_handle(
         record,
         &input.issuer,
         &input.trellis_instance_id,
-        &input.audience_nats_account,
+        &input.transport_audience,
     )
     .map_err(|error| JsError::new(&error.to_string()))?;
     Ok(AuthenticatedCatalogHandle { inner })
@@ -236,13 +236,13 @@ pub fn create_provider_certificate_handle(
         record,
         &input.issuer,
         &input.trellis_instance_id,
-        &input.audience_nats_account,
+        &input.transport_audience,
     )
     .and_then(|inner| {
         inner.check_at(
             &input.issuer,
             &input.trellis_instance_id,
-            &input.audience_nats_account,
+            &input.transport_audience,
             input.now_unix_seconds,
         )?;
         Ok(inner)
@@ -267,7 +267,7 @@ pub fn verify_authority_metadata(
     let result = (|| -> Result<Value, JsError> {
         let issuer = &input.issuer;
         let instance = &input.trellis_instance_id;
-        let account = &input.audience_nats_account;
+        let account = &input.transport_audience;
         match kind {
             "revocation" => {
                 let record: trellis_protocol::SignedSessionRevocation =
@@ -319,7 +319,7 @@ pub fn authorize_catalog_action(
         .check(
             &input.issuer,
             &input.trellis_instance_id,
-            &input.audience_nats_account,
+            &input.transport_audience,
         )
         .map_err(|error| JsError::new(&error.to_string()))?;
     let authorized = catalog
@@ -349,7 +349,7 @@ pub fn authorize_provider_event_publication(
         catalog.inner.check(
             &input.catalog_issuer,
             &input.trellis_instance_id,
-            &input.audience_nats_account,
+            &input.transport_audience,
         )?;
         let signed = authority.authority.signed();
         let mut authorized = certificate.inner.authorizes_event_publication(
@@ -490,6 +490,7 @@ pub fn transfer_constants() -> String {
         "creditMaxDelayMs": TRANSFER_CREDIT_MAX_DELAY_MS,
         "headerReserve": TRANSFER_HEADER_RESERVE,
         "operationUploadLifetimeSeconds": TRANSFER_OPERATION_UPLOAD_LIFETIME_SECONDS,
+        "operationStreamLifetimeSeconds": TRANSFER_OPERATION_STREAM_LIFETIME_SECONDS,
         "operationUploadMaxBytes": TRANSFER_OPERATION_UPLOAD_MAX_BYTES,
         "maxControlBytes": MAX_TRANSFER_CONTROL_BYTES,
         "sequenceHeader": TRANSFER_SEQUENCE_HEADER,
@@ -756,7 +757,7 @@ pub fn verify_session_proof(
 struct WireSessionAuthorityVerification {
     issuer: AuthorityIssuerKey,
     trellis_instance_id: String,
-    audience_nats_account: String,
+    transport_audience: String,
     policy: SessionAuthorityVerificationPolicy,
     purpose: SessionAuthorityPurpose,
     revocation_cutoff: Option<i64>,
@@ -920,7 +921,7 @@ pub fn create_session_authority_handle(
     let authority = verify_session_authority_protocol(SessionAuthorityVerificationInput {
         issuer: &input.issuer,
         trellis_instance_id: &input.trellis_instance_id,
-        audience_nats_account: &input.audience_nats_account,
+        transport_audience: &input.transport_audience,
         authority: &signed,
         policy: &input.policy,
         purpose: input.purpose,

@@ -1710,3 +1710,108 @@ fn webhook_compile_rules_refuse_unsafe_declarations() {
     // `verify none` alone is a valid, explicit choice.
     compile_webhook_service(&endpoint("verify none;")).unwrap();
 }
+
+#[test]
+fn projected_timestamp_schema_accepts_rfc3339_offsets_and_rejects_invalid_offsets() {
+    let graph = compile_project(
+        &manifest(&[("types", "types.trellis")]),
+        vec![source(
+            "types",
+            "types.trellis",
+            "model Stamp { at: timestamp; }",
+        )],
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let stamp = graph
+        .root_package()
+        .types()
+        .keys()
+        .find(|id| id.as_str() == "Stamp")
+        .unwrap()
+        .clone();
+    let schema = json_schema(
+        &graph,
+        &trellis_idl::TypeRef {
+            package: graph.root().clone(),
+            id: stamp,
+        },
+    )
+    .unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    for valid in [
+        "2026-04-01T12:30:45+05:30",
+        "2026-04-01t12:30:45.123456789-04:00",
+        "2026-04-01T12:30:45z",
+        "2026-04-01T12:30:45Z",
+    ] {
+        assert!(
+            validator.is_valid(&serde_json::json!({ "at": valid })),
+            "expected timestamp schema to accept {valid}"
+        );
+    }
+    for invalid in [
+        "2026-04-01T12:30:45+24:00",
+        "2026-04-01T12:30:45+01:60",
+        "2026-04-01T12:30:45",
+        "2026-04-01T12:30:45.1234567890Z",
+    ] {
+        assert!(
+            !validator.is_valid(&serde_json::json!({ "at": invalid })),
+            "expected timestamp schema to reject {invalid}"
+        );
+    }
+}
+
+#[test]
+fn error_payloads_require_models_and_reserve_envelope_fields() {
+    for reserved in ["id", "type", "message", "context", "traceId"] {
+        let source_text = format!(
+            r#"
+            model BadPayload {{ {reserved}: string; }}
+            api orders@v1 {{
+              title "Orders";
+              description "Orders.";
+              error Bad(BadPayload);
+              capabilities {{ public {{}} }}
+            }}
+            "#
+        );
+        let error = compile_project(
+            &manifest(&[("api", "api.trellis")]),
+            vec![source("api", "api.trellis", &source_text)],
+            BTreeMap::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains(reserved) && error.contains("reserved"),
+            "expected reserved-field error for '{reserved}', got: {error}"
+        );
+    }
+
+    for non_model in ["type Alias = string;", "enum Alias { bad; }"] {
+        let source_text = format!(
+            r#"
+            {non_model}
+            api orders@v1 {{
+              title "Orders";
+              description "Orders.";
+              error Bad(Alias);
+              capabilities {{ public {{}} }}
+            }}
+            "#
+        );
+        let error = compile_project(
+            &manifest(&[("api", "api.trellis")]),
+            vec![source("api", "api.trellis", &source_text)],
+            BTreeMap::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("must be a model"),
+            "expected model-only error, got: {error}"
+        );
+    }
+}

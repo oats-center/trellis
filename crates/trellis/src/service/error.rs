@@ -183,8 +183,8 @@ pub enum ServerError {
     #[doc(hidden)]
     KvRevisionMismatch {
         key: String,
-        expected: u64,
-        actual: Option<u64>,
+        expected: String,
+        actual: Option<String>,
     },
 
     #[error("missing handler for subject '{0}'")]

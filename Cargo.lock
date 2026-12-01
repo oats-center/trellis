@@ -6485,6 +6485,7 @@ dependencies = [
  "trellis-self-update",
  "ulid",
  "url",
+ "zeroize",
 ]
 
 [[package]]

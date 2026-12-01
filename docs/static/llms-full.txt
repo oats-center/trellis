@@ -359,8 +359,9 @@ server runs a role: a standby needs the same NATS and, for Auth, the same databa
 one service to another installation: it writes the installed build, the
 deployment, active and disabled instances' public keys (no seeds),
 enrollment secret hashes, current settings with their secrets, webhook
-endpoints with their URL IDs, KV and store snapshots, and the lifecycle of
-jobs not yet settled, encrypted by the CLI with the operator's passphrase
+endpoints with their URL IDs, logical KV records (`logical-kv-v1`), store objects
+(`logical-store-v1`), and logical `JobEventRecord` entries for jobs not yet
+settled (`logical-jobs-v1`), encrypted by the CLI with the operator's passphrase
 (Argon2id and ChaCha20-Poly1305; the passphrase never reaches Auth); it
 never replaces an existing file. Export
 changes nothing in the old installation; stop the service's processes first,
@@ -372,16 +373,19 @@ the last day, and every `remove`, ask for confirmation naming the
 installation (`-f` skips it). `trellis svc import <file>
 [--check]` refuses a changed file, a wrong passphrase, a
 deployment ID or participant already deployed, or an instance key,
-enrollment secret or webhook URL already in use; it keeps the deployment,
-instance and resource IDs, so KV revisions, job subjects and webhook paths
-are unchanged, and a run that stopped while loading data, or for want of an
-active instance, finishes when run again, loading all of the data again. It
+enrollment secret or webhook URL already in use, and streams/checksum-verifies
+every `.kv`, `.store`, and `jobs.jsonl` entry even under `--check`; it keeps the
+deployment, instance and resource IDs, so job subjects and webhook paths
+are unchanged (destination KV revisions are allocated fresh), and a run that
+stopped while loading data, or for want of an active instance, finishes when run
+again, loading all of the data again. It
 first lists in `replaces` what that would replace in NATS (the deployment's
 own streams, and its queues' waiting-job messages), shown by `--check` too,
 and changes nothing until approved: a terminal asks for the deployment ID,
 and a script passes `--replace-existing`. The service cannot connect until
-the data has loaded. It refuses a bundle naming any
-stream, bucket, job subject or entry outside the deployment it creates. It
+the data has loaded. It refuses a bundle with unknown fields, out-of-bounds
+resource config, corrupt checksums, or job records outside the deployment it
+creates. It
 recreates the roles (same role ID), role members, direct grants and app
 implied consent that give the service's API capabilities, for users it
 finds as the same person: the same Trellis user ID with agreeing sign-ins,
@@ -1801,8 +1805,9 @@ their prefix. Reusing an unchanged authority context never skips per-frame
 proofs, expiry, revocation, coverage, scope, or provider checks. Transfers
 authenticate cancellation and completion and independently verify size and
 SHA-256. Frames are bounded by negotiated peer payload limits, up to 1 MiB.
-Operation upload grants last 15 minutes and admit at most 512 MiB; grant expiry
-ends an unfinished upload.
+Staged `upload;` Operation grants last 15 minutes and admit at most 512 MiB;
+direct `stream;` Operation grants last 60 minutes with no staging byte cap; grant
+expiry ends an unfinished upload.
 
 Credit follows downstream consumption, not durability. Upload success requires
 completed backend staging and durable Operation transfer commit before the

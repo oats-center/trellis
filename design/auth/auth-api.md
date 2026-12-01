@@ -352,10 +352,12 @@ response's `status` is the worst section's:
   open, or a deployment's or the devices' records can't be read) is a problem
   finding, and the instances it was for are `unknown` with status `problem`:
   a failed read never passes for an empty one.
-- `jetstream`: the capacity read `Health.Storage` makes; a limit 85% committed
-  is a warning and a refusal for lack of room a problem.
-- `disk`: the file system holding the Auth database; below 10% free is a
-  warning, below 5% a problem.
+- `jetstream` (optional): the capacity read `Health.Storage` makes, present when
+  the installation uses JetStream; a limit 85% committed is a warning and a
+  refusal for lack of room a problem.
+- `disk` (optional): the file system holding the Auth database, present when
+  local file-system storage is used; below 10% free is a warning, below 5% a
+  problem.
 - `certificates`: the served leaf and, for generated TLS, the issuing CA, with
   subject, issuer, expiry and fingerprint; expiry within 30 days is a warning,
   an expired or unreadable certificate a problem.

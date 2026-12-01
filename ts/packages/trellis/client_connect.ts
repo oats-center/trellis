@@ -11,6 +11,7 @@ import {
 import { connectAdmitted } from "./auth/connection.ts";
 import {
   initializeProtocolWasm,
+  nkeyTransportPublicKey,
   verifyOAuthAdmissionWasm,
 } from "./auth/protocol_wasm.ts";
 import { utf8 } from "./auth/utils.ts";
@@ -181,7 +182,7 @@ export function connectClientWithDeps<T extends AppRequestDescriptor>(
           const value = await connectAdmitted({
             servers,
             trellisInstanceId: admission.trust.instanceId,
-            audienceNatsAccount: admission.trust.account,
+            transportAudience: admission.trust.account,
             issuers: [admission.trust.issuer],
             rotationSequence: admission.trust.rotationSequence,
             natsSentinel: admission.metadata.trellis.natsSentinel,
@@ -198,8 +199,10 @@ export function connectClientWithDeps<T extends AppRequestDescriptor>(
                   issuer: (connected?.owner.trustSnapshot ?? admission.trust)
                     .issuer,
                   trellisInstanceId: admission.trust.instanceId,
-                  audienceNatsAccount: admission.trust.account,
-                  ephemeralNkey: admission.auth.sessionNkey,
+                  transportAudience: admission.trust.account,
+                  transportPublicKey: nkeyTransportPublicKey(
+                    admission.auth.sessionNkey,
+                  ),
                   nowUnixSeconds: admission.auth.currentIat(),
                   maximumLifetimeSeconds: 300,
                 },

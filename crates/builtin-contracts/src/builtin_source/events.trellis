@@ -46,9 +46,6 @@ import {
   EventsRowVerificationStatus,
   EventsWatchFrame,
   EventsWatchRequest,
-  EventsNotFoundErrorData,
-  EventsNotFoundErrorDataType,
-  EventsNotFoundErrorDataContext,
   HealthHeartbeatSample,
   HealthHeartbeatSamplePhase,
   HealthHeartbeatSampleReportedStatus,
@@ -95,8 +92,6 @@ import {
   HealthMetricsResponseSeriesItemBucketsItemChecksItem,
   HealthMetricsResponseSummary,
   HealthNotFoundErrorData,
-  HealthNotFoundErrorDataType,
-  HealthNotFoundErrorDataContext,
   HealthProjectionDiagnostics,
   HealthQueryRequest,
   HealthQueryRequestParticipantKinds,
@@ -298,8 +293,6 @@ import {
   JobsMetricsSummaryGroupQueueWait,
   JobsMetricsSummaryGroupRuntime,
   JobsNotFoundErrorData,
-  JobsNotFoundErrorDataType,
-  JobsNotFoundErrorDataContext,
   JobsQueryRequest,
   JobsQueryRequestGroupBy,
   JobsQueryRequestRuntimeBand,
@@ -415,7 +408,7 @@ api events@v1 {
   title "Trellis Events";
   description "Event observability, managed Consumer diagnostics, and dead-letter lifecycle.";
   version "1.0.0";
-  error NotFoundError(EventsNotFoundErrorData);
+  error NotFoundError;
   error Conflict(EventsErrorData);
   error Forbidden(EventsErrorData);
   error Unavailable(EventsErrorData);

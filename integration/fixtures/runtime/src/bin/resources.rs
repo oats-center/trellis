@@ -38,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(kv.get("record").await?.expect("KV value").value, "one");
     kv.replace(
         "record",
-        created.revision,
+        &created.revision,
         &ResourceValue {
             value: "two".into(),
             extra: Default::default(),
@@ -48,7 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(kv
         .replace(
             "record",
-            created.revision,
+            &created.revision,
             &ResourceValue {
                 value: "stale".into(),
                 extra: Default::default(),
@@ -66,7 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
     let current = kv.get_entry("record").await?.expect("KV entry");
     assert_eq!(current.value.expect("active value").value, "three");
-    kv.delete("record", Some(current.revision)).await?;
+    kv.delete("record", Some(&current.revision)).await?;
     assert!(kv.get("record").await?.is_none());
     assert!(kv
         .history("record")
@@ -223,7 +223,7 @@ async fn state_acceptance() -> Result<(), Box<dyn std::error::Error>> {
     assert!(matches!(
         state
             .replace(
-                created.revision,
+                &created.revision,
                 &ResourceValue {
                     value: "stale".into(),
                     extra: Default::default(),
@@ -234,7 +234,7 @@ async fn state_acceptance() -> Result<(), Box<dyn std::error::Error>> {
     ));
     let replaced = state
         .replace(
-            set.revision,
+            &set.revision,
             &ResourceValue {
                 value: "three".into(),
                 extra: Default::default(),
@@ -242,10 +242,10 @@ async fn state_acceptance() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
     assert!(matches!(
-        state.delete(Some(set.revision)).await,
+        state.delete(Some(&set.revision)).await,
         Err(StateWriteError::Conflict { .. })
     ));
-    state.delete(Some(replaced.revision)).await?;
+    state.delete(Some(&replaced.revision)).await?;
     assert!(state.get().await?.is_none());
 
     println!("rust state complete");

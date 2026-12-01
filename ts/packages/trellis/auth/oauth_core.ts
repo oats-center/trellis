@@ -3,6 +3,7 @@ import type { RuntimeAuthorizationTrust } from "./authority.ts";
 import {
   verifyOAuthAdmissionWasm,
   type SignedOAuthAdmission,
+  type TransportPublicKey,
 } from "./protocol_wasm.ts";
 import { base64urlEncode, sha256, toArrayBuffer, utf8 } from "./utils.ts";
 
@@ -184,7 +185,7 @@ export async function postWithDpop(options: {
  */
 export async function verifyAdmission(options: {
   admission: string;
-  ephemeralNkey: string;
+  transportPublicKey: TransportPublicKey;
   nowUnixSeconds: () => number;
   trust: () => RuntimeAuthorizationTrust;
   refreshTrust: () => Promise<void>;
@@ -200,8 +201,8 @@ export async function verifyAdmission(options: {
     await verifyOAuthAdmissionWasm(utf8(options.admission), {
       issuer: trust.issuer,
       trellisInstanceId: trust.instanceId,
-      audienceNatsAccount: trust.account,
-      ephemeralNkey: options.ephemeralNkey,
+      transportAudience: trust.account,
+      transportPublicKey: options.transportPublicKey,
       nowUnixSeconds: options.nowUnixSeconds(),
       maximumLifetimeSeconds: 300,
     });

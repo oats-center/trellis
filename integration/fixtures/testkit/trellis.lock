@@ -4,13 +4,13 @@ root = "localhost/trellis-test-fixture"
 [[packages]]
 id = "localhost/trellis-test-fixture"
 version = "0.100.0-rc.58"
-digest = "kNomakyKivwCewf35UnlZt7nj-Q0a1zxEgX6bOkaSwo"
-distribution-digest = "sha256:d48bb9d683ed91f6f5156906ee43e84f542a218adeb27d6868ec7a763ccfe161"
+digest = "thjpL4hW5toRf59ZiIXgLN5Qg-Q-qcjvEV_5dKrSE3g"
+distribution-digest = "sha256:8c67e74e725ea13c92f28d3c9c9025f92ecb675ecfc23e23f96f3ce77525e8a7"
 
 [[packages.dependencies]]
 id = "trellis"
 version = "0.100.0-rc.58"
-digest = "16Vi_nV9BKgUnUt97vZTVj0UUCEKsS8a4lRe1tVdJiI"
+digest = "yWf3cTh4hCmTVPy8SvNkEN3E9V6K6YyxOgccWrS43os"
 
 [packages.source]
 kind = "path"
@@ -19,8 +19,8 @@ path = "."
 [[packages]]
 id = "trellis"
 version = "0.100.0-rc.58"
-digest = "16Vi_nV9BKgUnUt97vZTVj0UUCEKsS8a4lRe1tVdJiI"
-distribution-digest = "sha256:99115d52edb52f3e992e490bbd7caa2b331d04899c0a4532045decff9d810cdf"
+digest = "yWf3cTh4hCmTVPy8SvNkEN3E9V6K6YyxOgccWrS43os"
+distribution-digest = "sha256:e8f2eff6d94de1ac982be4199f8c0b4ccc9daf7ec2bae6b99257cd4ccd5de5fd"
 dependencies = []
 
 [packages.source]

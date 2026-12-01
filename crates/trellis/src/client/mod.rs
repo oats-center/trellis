@@ -99,8 +99,8 @@ pub use resources::{
 pub(crate) use subject::resolve_subject;
 pub use subject::SubjectError;
 pub use transfer::{
-    download_transfer_grant_from_value, DownloadTransferGrant, FileInfo, TransferCancellation,
-    UploadTransferGrant,
+    download_transfer_grant_from_value, DownloadTransferGrant, FileInfo,
+    NatsStreamTransferTransport, TransferCancellation, TransferTransport, UploadTransferGrant,
 };
 pub(crate) use transport_generations::{
     GenerationIntake, GenerationIntakeHandle, GenerationIntakeRetireReason, TransportGeneration,

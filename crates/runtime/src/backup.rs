@@ -454,7 +454,7 @@ impl std::fmt::Display for SnapshotError {
 /// Streams a consistent snapshot of `stream` into `output`, with its durable
 /// consumers when `consumers` is set. Returns the stream's configuration and
 /// state, which [`restore_stream_from`] needs to load it again.
-pub(crate) async fn snapshot_stream_into(
+async fn snapshot_stream_into(
     client: &async_nats::Client,
     stream: &str,
     consumers: bool,
@@ -527,7 +527,7 @@ async fn restore_stream(
 
 /// Loads a snapshot read from `input`, taken by [`snapshot_stream_into`],
 /// into the broker as `stream`, which must not exist yet.
-pub(crate) async fn restore_stream_from(
+async fn restore_stream_from(
     client: &async_nats::Client,
     stream: &str,
     config: &serde_json::Value,

@@ -397,8 +397,8 @@ pub struct UnsignedSessionAuthority {
     pub issuer_key_id: String,
     /// Prevents substitution from another installation.
     pub trellis_instance_id: String,
-    /// Prevents substitution across broker accounts.
-    pub audience_nats_account: String,
+    /// Prevents substitution across transport audiences.
+    pub transport_audience: String,
     /// Stable user/service/device identity.
     pub principal_id: String,
     /// Stable principal class.
@@ -533,8 +533,8 @@ pub struct SessionAuthorityVerificationInput<'a> {
     pub issuer: &'a AuthorityIssuerKey,
     /// Expected installed Trellis identity.
     pub trellis_instance_id: &'a str,
-    /// Expected NATS account.
-    pub audience_nats_account: &'a str,
+    /// Expected transport audience.
+    pub transport_audience: &'a str,
     /// Signed material being checked.
     pub authority: &'a SignedSessionAuthority,
     /// Bounded acceptance policy.
@@ -633,7 +633,7 @@ fn validate_authority(body: &UnsignedSessionAuthority) -> Result<(), ProtocolErr
         "authorizationSessionId",
         &[crate::model::IdKind::Session],
     )?;
-    validate_text(&body.audience_nats_account, &["audienceNatsAccount"])?;
+    validate_text(&body.transport_audience, &["transportAudience"])?;
     decode_base64url::<32>(&body.issuer_key_id)?;
     decode_base64url::<16>(&body.runtime_id)?;
     verifying_key(&body.session_public_key)?;
@@ -976,12 +976,12 @@ pub fn verify_session_authority(
         ));
     }
     if body.trellis_instance_id != input.trellis_instance_id
-        || body.audience_nats_account != input.audience_nats_account
+        || body.transport_audience != input.transport_audience
     {
         return Err(authorization_error(
             AuthorizationErrorCode::ScopeMismatch,
             [],
-            "authority installation/account mismatch",
+            "authority installation/transport-audience mismatch",
         ));
     }
     let key = input.issuer.verifying_key()?;

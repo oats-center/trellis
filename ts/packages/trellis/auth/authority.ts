@@ -1207,7 +1207,7 @@ export class SessionAuthorityOwner {
             catalogIssuer: issuer,
             certificateIssuer: providerIssuer,
             trellisInstanceId: this.instanceId,
-            audienceNatsAccount: this.account,
+            transportAudience: this.account,
             at,
             ...(publication?.publishedAt !== undefined
               ? { publishedAt: publication.publishedAt }
@@ -1415,7 +1415,7 @@ export class SessionAuthorityOwner {
     return {
       issuer,
       trellisInstanceId: this.instanceId,
-      audienceNatsAccount: this.account,
+      transportAudience: this.account,
       nowUnixSeconds: this.#now(),
       installedSequence: this.#rotationSequence.toString(),
     };
@@ -1613,7 +1613,7 @@ export class SessionAuthorityOwner {
       verification: {
         issuer,
         trellisInstanceId: this.instanceId,
-        audienceNatsAccount: this.account,
+        transportAudience: this.account,
         policy: this.policy(),
         purpose,
         revocationCutoff:

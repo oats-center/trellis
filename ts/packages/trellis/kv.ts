@@ -28,12 +28,29 @@ const DEFAULT_RESOURCE_ACQUIRE_TIMEOUT_MS = 30_000;
 declare const resourceRevisionBrand: unique symbol;
 
 /** Opaque storage revision returned by State and KV resources. */
-export type ResourceRevision = number & {
+export type ResourceRevision = string & {
   readonly [resourceRevisionBrand]: "ResourceRevision";
 };
 
-function revisionFromBackend(revision: number): ResourceRevision {
-  return revision as ResourceRevision;
+/**
+ * Convert a backend storage revision into an opaque {@link ResourceRevision}.
+ * @internal
+ */
+export function resourceRevisionFromBackend(
+  revision: string | number,
+): ResourceRevision {
+  return String(revision) as ResourceRevision;
+}
+
+function revisionToNatsSequence(revision: ResourceRevision): number {
+  if (!/^[1-9][0-9]*$/.test(revision)) {
+    throw new Error("Invalid JetStream KV revision token");
+  }
+  const parsed = Number(revision);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new Error("Invalid JetStream KV revision token");
+  }
+  return parsed;
 }
 
 /** A direct historical-to-current representation migration. */
@@ -201,7 +218,7 @@ function validationError(
     cause,
     context: {
       key: decodeSubject(entry.key),
-      revision: entry.revision,
+      revision: resourceRevisionFromBackend(entry.revision),
     },
   });
 }
@@ -278,7 +295,7 @@ async function decodeEntry<T>(
 ): Promise<Result<TypedKvEntry<T>, ValidationError>> {
   const base = {
     key: decodeSubject(entry.key),
-    revision: revisionFromBackend(entry.revision),
+    revision: resourceRevisionFromBackend(entry.revision),
     timestamp: entry.created,
   };
   if (entry.operation === "DEL" || entry.operation === "PURGE") {
@@ -510,7 +527,7 @@ export class TypedKV<T> {
               return Result.ok({
                 key,
                 value,
-                revision: revisionFromBackend(revision),
+                revision: resourceRevisionFromBackend(revision),
                 timestamp: new Date(),
                 operation: "put",
               });
@@ -546,7 +563,7 @@ export class TypedKV<T> {
               return Result.ok({
                 key,
                 value,
-                revision: revisionFromBackend(revision),
+                revision: resourceRevisionFromBackend(revision),
                 timestamp: new Date(),
                 operation: "put",
               });
@@ -582,12 +599,12 @@ export class TypedKV<T> {
               const nextRevision = await acquired.kv.update(
                 escapeKvKey(key),
                 encodeResourceValue(this.representation, value),
-                revision,
+                revisionToNatsSequence(revision),
               );
               return Result.ok({
                 key,
                 value,
-                revision: revisionFromBackend(nextRevision),
+                revision: resourceRevisionFromBackend(nextRevision),
                 timestamp: new Date(),
                 operation: "put",
               });
@@ -621,7 +638,9 @@ export class TypedKV<T> {
             try {
               await acquired.kv.delete(
                 escapeKvKey(key),
-                revision === undefined ? {} : { previousSeq: revision },
+                revision === undefined
+                  ? {}
+                  : { previousSeq: revisionToNatsSequence(revision) },
               );
               return Result.ok(undefined);
             } finally {
@@ -652,7 +671,8 @@ export class TypedKV<T> {
               const history = await acquired.kv.history({
                 key: escapeKvKey(key),
               });
-              const entries: TypedKvEntry<T>[] = [];
+              const entries: Array<{ seq: number; entry: TypedKvEntry<T> }> =
+                [];
               for await (const entry of history) {
                 this.#assertCurrent();
                 const decoded = await decodeEntry(
@@ -661,14 +681,15 @@ export class TypedKV<T> {
                   entry,
                 );
                 if (decoded.isErr()) return decoded;
-                entries.push(
-                  decoded.unwrapOrElse(() => {
+                entries.push({
+                  seq: entry.revision,
+                  entry: decoded.unwrapOrElse(() => {
                     throw new Error("KV history decode unexpectedly failed");
                   }),
-                );
+                });
               }
-              entries.sort((left, right) => left.revision - right.revision);
-              return Result.ok(entries);
+              entries.sort((left, right) => left.seq - right.seq);
+              return Result.ok(entries.map((item) => item.entry));
             } finally {
               acquired.release();
             }

@@ -71,7 +71,7 @@ async function main(): Promise<void> {
     seed: identity.identitySeedBase64url,
     servers: [...server.natsServers],
     trellisInstanceId: server.trust.instanceId,
-    audienceNatsAccount: server.trust.account,
+    transportAudience: server.trust.account,
     issuers: [server.trust.issuer],
     natsSentinel: server.natsSentinel,
   }).orThrow();

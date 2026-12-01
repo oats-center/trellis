@@ -3014,7 +3014,7 @@ export class Trellis<
             );
           const response: SessionResponse = {
             trellisInstanceId: owner.instanceId,
-            audienceNatsAccount: owner.account,
+            transportAudience: owner.account,
             providerAuthorityDigest: own.digest,
             providerCertificateDigest: binding.providerCertificateDigest,
             apiId: opening.request.apiId,

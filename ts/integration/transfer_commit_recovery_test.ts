@@ -146,18 +146,20 @@ for (const cancelDuringCommit of [false, true]) {
             );
             if (cancelDuringCommit) {
               assert(grant.direction === "send");
+              assert.equal(grant.transport.kind, "nats-stream");
+              const transport = grant.transport;
               const handle = caller.transfer(grant);
               const lease = await handle.transport.acquireFor(
                 {
-                  publish: [grant.controlSubject],
-                  subscribe: [grant.signalSubject],
+                  publish: [transport.controlSubject],
+                  subscribe: [transport.signalSubject],
                 },
                 { deadlineMs: Date.now() + 5000 },
               );
               wire = new TransferSession(grant, lease, handle.auth, false);
               await wire.retainLocal();
               wire.subscriptions.push(
-                lease.nc.subscribe(grant.signalSubject, {
+                lease.nc.subscribe(transport.signalSubject, {
                   callback: (error, message) => {
                     assert(!error);
                     signals.push(
@@ -178,14 +180,14 @@ for (const cancelDuringCommit of [false, true]) {
                   consumedBytes: "0",
                 }),
               );
-              lease.nc.publish(grant.controlSubject, payload, {
+              lease.nc.publish(transport.controlSubject, payload, {
                 headers: await wire.requestHeaders(
-                  grant.controlSubject,
+                  transport.controlSubject,
                   payload,
                   2n,
                   "control",
                 ),
-                reply: grant.signalSubject,
+                reply: transport.signalSubject,
               });
               await lease.nc.flush();
             }

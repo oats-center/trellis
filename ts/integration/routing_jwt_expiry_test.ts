@@ -6,7 +6,10 @@ import {
   apps,
   participants,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
-import { verifyOAuthAdmissionWasm } from "../packages/trellis/auth/protocol_wasm.ts";
+import {
+  nkeyTransportPublicKey,
+  verifyOAuthAdmissionWasm,
+} from "../packages/trellis/auth/protocol_wasm.ts";
 import { withTrellisRuntime } from "./_support/runtime.ts";
 
 test("expired OAuth admission cannot open a fresh NATS attachment", async () => {
@@ -28,8 +31,8 @@ test("expired OAuth admission cannot open a fresh NATS attachment", async () => 
         {
           issuer: session.trust.issuer,
           trellisInstanceId: session.trust.instanceId,
-          audienceNatsAccount: session.trust.account,
-          ephemeralNkey: session.auth.sessionNkey,
+          transportAudience: session.trust.account,
+          transportPublicKey: nkeyTransportPublicKey(session.auth.sessionNkey),
           nowUnixSeconds: session.auth.currentIat(),
           maximumLifetimeSeconds: 300,
         },

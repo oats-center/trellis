@@ -7,6 +7,11 @@ on:
         description: Successful Pipeline push or manual run with native artifacts on the commit to measure
         required: true
         type: string
+      allow_dev_profile:
+        description: Allow measuring dev-profile runtime binaries (release binaries are required by default)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,6 +30,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       sha: ${{ steps.checked.outputs.sha }}
+      runtime_profile: ${{ steps.stage-runtime.outputs.runtime_profile }}
     steps:
       - name: Resolve verified commit
         id: checked
@@ -64,9 +70,22 @@ jobs:
           github-token: ${{ github.token }}
           path: dist/checked-runtime
       - name: Stage producer-built runtime executables
+        id: stage-runtime
         run: |
+          set -euo pipefail
           mkdir -p dist/performance
           tar -xzf dist/checked-runtime/runtime-binaries.tar.gz -C dist/performance ./trellis ./trellis-server
+          if tar -tzf dist/checked-runtime/runtime-binaries.tar.gz ./runtime-profile >/dev/null 2>&1; then
+            tar -xzf dist/checked-runtime/runtime-binaries.tar.gz -C dist/performance ./runtime-profile
+            profile="$(tr -d '[:space:]' < dist/performance/runtime-profile)"
+          else
+            profile="unknown"
+          fi
+          echo "runtime_profile=$profile" >> "$GITHUB_OUTPUT"
+          if [[ "$profile" != "release" && "${{ inputs.allow_dev_profile }}" != "true" ]]; then
+            echo "Refusing to benchmark non-release runtime binaries (profile: $profile). Run Pipeline via workflow_dispatch with runtime_profile=release or a release/v* push, or set allow_dev_profile=true." >&2
+            exit 1
+          fi
           chmod +x dist/performance/trellis dist/performance/trellis-server
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
@@ -129,6 +148,7 @@ jobs:
       - name: Publish Markdown job summary
         if: always()
         run: |
+          printf '**Runtime binary profile:** `%s`\n\n' "${{ needs.prepare.outputs.runtime_profile }}" >> "$GITHUB_STEP_SUMMARY"
           if test -f benchmarks/runtime/results/ci/report.md; then
             cat benchmarks/runtime/results/ci/report.md >> "$GITHUB_STEP_SUMMARY"
           fi

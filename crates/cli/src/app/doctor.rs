@@ -141,6 +141,10 @@ async fn standing_by(format: OutputFormat, failure: miette::Report) -> miette::R
 
 fn print(report: &Value) {
     let mut stdout = anstream::stdout().lock();
+    write_report(&mut stdout, report);
+}
+
+fn write_report(stdout: &mut impl std::io::Write, report: &Value) {
     let mut heading = |title: &str, section: &Value, fields: &[(&str, String)]| {
         let _ = writeln!(
             stdout,
@@ -209,51 +213,55 @@ fn print(report: &Value) {
     heading("Health", health, &deployments);
 
     let jetstream = &report["jetstream"];
-    let count = |count: &str, max: &str| match (&jetstream[count], &jetstream[max]) {
-        (Value::Null, _) => String::new(),
-        (_, Value::Null) => output::field(jetstream, count),
-        _ => format!(
-            "{} of {}",
-            output::field(jetstream, count),
-            output::field(jetstream, max)
-        ),
-    };
-    let measured = |key: &str| {
-        if jetstream[key].is_null() {
-            String::new()
-        } else {
-            usage(&jetstream[key])
-        }
-    };
-    heading(
-        "JetStream",
-        jetstream,
-        &[
-            ("Storage", measured("storage")),
-            ("Server storage", measured("serverStorage")),
-            ("Memory", measured("memory")),
-            ("Server memory", measured("serverMemory")),
-            ("Streams", count("streams", "maxStreams")),
-            ("Consumers", count("consumers", "maxConsumers")),
-        ],
-    );
+    if !jetstream.is_null() {
+        let count = |count: &str, max: &str| match (&jetstream[count], &jetstream[max]) {
+            (Value::Null, _) => String::new(),
+            (_, Value::Null) => output::field(jetstream, count),
+            _ => format!(
+                "{} of {}",
+                output::field(jetstream, count),
+                output::field(jetstream, max)
+            ),
+        };
+        let measured = |key: &str| {
+            if jetstream[key].is_null() {
+                String::new()
+            } else {
+                usage(&jetstream[key])
+            }
+        };
+        heading(
+            "JetStream",
+            jetstream,
+            &[
+                ("Storage", measured("storage")),
+                ("Server storage", measured("serverStorage")),
+                ("Memory", measured("memory")),
+                ("Server memory", measured("serverMemory")),
+                ("Streams", count("streams", "maxStreams")),
+                ("Consumers", count("consumers", "maxConsumers")),
+            ],
+        );
+    }
 
     let disk = &report["disk"];
-    heading(
-        "Disk",
-        disk,
-        &[
-            ("Path", output::field(disk, "path")),
-            (
-                "Free",
-                if disk["free"].is_null() {
-                    String::new()
-                } else {
-                    format!("{} of {}", bytes(&disk["free"]), bytes(&disk["total"]))
-                },
-            ),
-        ],
-    );
+    if !disk.is_null() {
+        heading(
+            "Disk",
+            disk,
+            &[
+                ("Path", output::field(disk, "path")),
+                (
+                    "Free",
+                    if disk["free"].is_null() {
+                        String::new()
+                    } else {
+                        format!("{} of {}", bytes(&disk["free"]), bytes(&disk["total"]))
+                    },
+                ),
+            ],
+        );
+    }
 
     let certificates = &report["certificates"];
     let mut fields = vec![("Transport", output::field(certificates, "transport"))];
@@ -315,4 +323,78 @@ fn print(report: &Value) {
             ),
         ],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_report;
+    use serde_json::json;
+    use trellis_runtime_apis::types::AuthRuntimeDiagnosticsResponse;
+
+    #[test]
+    fn report_without_jetstream_or_disk_decodes_and_renders() {
+        let raw = json!({
+            "asOf": "2026-01-01T00:00:00Z",
+            "status": "ok",
+            "server": {
+                "status": "ok",
+                "findings": [],
+                "version": "0.100.0",
+                "installationId": "inst-1",
+                "mode": "all",
+                "startedAt": "2026-01-01T00:00:00Z",
+                "uptimeSeconds": "10"
+            },
+            "health": {
+                "status": "ok",
+                "findings": [],
+                "deployments": []
+            },
+            "certificates": {
+                "status": "ok",
+                "findings": [],
+                "transport": "tls",
+                "certificates": []
+            },
+            "failures": {
+                "status": "ok",
+                "findings": [],
+                "failures": []
+            },
+            "work": {
+                "status": "ok",
+                "findings": [],
+                "stuckEnforcement": [],
+                "setAside": []
+            }
+        });
+        let decoded: AuthRuntimeDiagnosticsResponse = serde_json::from_value(raw)
+            .expect("diagnostics response decodes without optional sections");
+        let serialized = serde_json::to_value(&decoded).expect("diagnostics response re-encodes");
+
+        let mut rendered = Vec::new();
+        write_report(&mut rendered, &serialized);
+        let text = String::from_utf8(rendered).expect("utf8 output");
+        assert!(text.contains("Server"));
+        assert!(!text.contains("JetStream"));
+        assert!(!text.contains("Disk"));
+
+        let mut with_optional = serialized;
+        with_optional["jetstream"] = json!({
+            "status": "ok",
+            "findings": [],
+            "streams": "2",
+            "maxStreams": "10"
+        });
+        with_optional["disk"] = json!({
+            "status": "ok",
+            "findings": [],
+            "path": "/var/lib/trellis"
+        });
+        let mut rendered_with_optional = Vec::new();
+        write_report(&mut rendered_with_optional, &with_optional);
+        let text_with_optional = String::from_utf8(rendered_with_optional).expect("utf8 output");
+        assert!(text_with_optional.contains("JetStream"));
+        assert!(text_with_optional.contains("Disk"));
+    }
 }

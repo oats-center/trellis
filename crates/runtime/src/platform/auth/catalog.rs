@@ -545,7 +545,7 @@ impl SqliteAuthorizationStore {
                 format: CATALOG_SNAPSHOT_FORMAT_V1.into(),
                 issuer_key_id: self.current_issuer(connection)?.key_id,
                 trellis_instance_id: self.settings.instance_id.clone(),
-                audience_nats_account: self.settings.account.clone(),
+                transport_audience: self.settings.account.clone(),
                 api_id: review.api_id.clone(),
                 generation: U64s::new(generation),
                 accepted_revision: U64s::new(revision),

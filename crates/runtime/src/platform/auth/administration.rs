@@ -100,6 +100,20 @@ impl SqliteAuthorizationStore {
         Ok(())
     }
 
+    /// Recheck inside the caller's transaction that `actor` still holds
+    /// `capability` through an active principal and live entitlement path.
+    pub(super) fn require_capability(
+        connection: &Connection,
+        actor: &str,
+        capability: &str,
+    ) -> Result<(), AuthError> {
+        if holds(connection, actor, capability)? {
+            Ok(())
+        } else {
+            Err(AuthError::Denied)
+        }
+    }
+
     /// Changing who holds an administrative capability is itself the power to
     /// manage the platform.
     pub(super) fn require_platform_for<'a>(

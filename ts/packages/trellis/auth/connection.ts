@@ -8,6 +8,7 @@ import { createAuth, type TrellisAuth } from "./session_auth.ts";
 import { base64urlDecode, base64urlEncode, sha256, utf8 } from "./utils.ts";
 import {
   initializeProtocolWasm,
+  nkeyTransportPublicKey,
   signProvisionedAdmissionWasm,
   verifyOAuthAdmissionWasm,
   createSessionAuthorityHandleWasm,
@@ -39,7 +40,7 @@ import { parseId } from "../values.ts";
 export type ProvisionedConnectionOptions = {
   servers: string[];
   trellisInstanceId: string;
-  audienceNatsAccount: string;
+  transportAudience: string;
   issuers: readonly AuthorityIssuerKey[];
   /** Sentinel user JWT from the installation's metadata. */
   natsSentinel: string;
@@ -115,10 +116,10 @@ export async function connectProvisioned(
         {
           format: "trellis.provisioned-admission.v1",
           trellisInstanceId: options.trellisInstanceId,
-          audienceNatsAccount: options.audienceNatsAccount,
+          transportAudience: options.transportAudience,
           credentialId,
           runtimeId,
-          ephemeralNkey: auth.sessionNkey,
+          transportPublicKey: nkeyTransportPublicKey(auth.sessionNkey),
           issuedAt,
           expiresAt: issuedAt + 60,
         },
@@ -171,7 +172,7 @@ function settleFlushOnClose(nc: NatsConnection): NatsConnection {
 export async function connectAdmitted(options: {
   servers: string[];
   trellisInstanceId: string;
-  audienceNatsAccount: string;
+  transportAudience: string;
   issuers: readonly AuthorityIssuerKey[];
   rotationSequence?: string;
   /** Sentinel user JWT from the installation's metadata. */
@@ -195,7 +196,7 @@ export async function connectAdmitted(options: {
   await initializeProtocolWasm();
   const owner = new SessionAuthorityOwner({
     instanceId: options.trellisInstanceId,
-    account: options.audienceNatsAccount,
+    account: options.transportAudience,
     issuers: options.issuers,
     rotationSequence: options.rotationSequence,
   });
@@ -261,8 +262,8 @@ export async function connectAdmitted(options: {
         const verified = await verifyOAuthAdmissionWasm(utf8(credential), {
           issuer: owner.trustSnapshot.issuer,
           trellisInstanceId: options.trellisInstanceId,
-          audienceNatsAccount: options.audienceNatsAccount,
-          ephemeralNkey: options.auth.sessionNkey,
+          transportAudience: options.transportAudience,
+          transportPublicKey: nkeyTransportPublicKey(options.auth.sessionNkey),
           nowUnixSeconds: options.auth.currentIat(),
           maximumLifetimeSeconds: 300,
         });
@@ -312,10 +313,9 @@ export async function connectAdmitted(options: {
       if (
         registry.attachmentId !== attachmentId ||
         broker.data?.user !== `trellis.auth.v1:${registry.attachmentId}` ||
-        registry.transportAuthorization.account !==
-          options.audienceNatsAccount ||
+        registry.transportAuthorization.account !== options.transportAudience ||
         registry.admittedTransportAuthorization.account !==
-          options.audienceNatsAccount
+          options.transportAudience
       )
         throw new Error("AdmissionAttachmentMismatch");
       // Verify against the key that signed this answer. A rotation during the
@@ -328,7 +328,7 @@ export async function connectAdmitted(options: {
         verification: {
           issuer,
           trellisInstanceId: options.trellisInstanceId,
-          audienceNatsAccount: options.audienceNatsAccount,
+          transportAudience: options.transportAudience,
           policy: owner.policy(),
           purpose: "live",
           revocationCutoff: null,

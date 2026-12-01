@@ -1009,17 +1009,145 @@ pub(crate) async fn read_broker_identity(
     Ok((Some(marker), installation, store))
 }
 
-/// Confirms that `client`'s JetStream belongs to this installation before the
-/// runtime creates or changes anything there: no lease, stream or bucket is
-/// touched on a broker that fails this.
+/// Read-only pre-flight check of built-in participant upgrade compatibility
+/// before any live subsystem database is migrated or modified.
+///
+/// Uses a fast read-only query when no SQL migrations are pending and all
+/// installed built-ins match this binary. Only when migrations are pending or
+/// a built-in changed does it snapshot and rehearse in a temporary directory.
+pub(crate) async fn preflight_builtin_upgrades(
+    config: &RuntimeConfig,
+    mode: crate::RuntimeMode,
+    stores: &crate::storage::RuntimeStores,
+    stopping: &StopHandle,
+) -> Result<(), RuntimeError> {
+    if !mode.subsystems().contains(&SubsystemName::Platform) {
+        return Ok(());
+    }
+    let Ok(platform) = stores.platform().cloned() else {
+        return Ok(());
+    };
+    if !platform.exists() {
+        return Ok(());
+    }
+    let keys = callout_keys(config)?;
+    let account = keys.target_account().to_owned();
+    let mut builtins = Vec::new();
+    for role in LiveProviderRole::roles_for_mode(mode) {
+        let (participant, evidence) = builtin_live_provider::builtin_build(role)?;
+        let seed = live_provider::load_live_provider_seed(config, role)?;
+        builtins.push((participant, evidence, seed));
+    }
+
+    enum PreflightError {
+        Store(crate::storage::StoreError),
+        Auth(auth::AuthError),
+        Runtime(RuntimeError),
+    }
+
+    impl std::fmt::Display for PreflightError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Store(error) => error.fmt(formatter),
+                Self::Auth(error) => error.fmt(formatter),
+                Self::Runtime(error) => error.fmt(formatter),
+            }
+        }
+    }
+
+    impl crate::storage::ClassifiedFailure for PreflightError {
+        fn storage_failure(&self) -> trellis_rs::__internal::Failure {
+            match self {
+                Self::Store(error) => error.storage_failure(),
+                Self::Auth(error) => error.storage_failure(),
+                Self::Runtime(_) => trellis_rs::__internal::Failure::Permanent,
+            }
+        }
+    }
+
+    let installed = stores.installed_release();
+    until_stored(stopping, "Startup compatibility check", || {
+        let (platform, config, account, builtins, installed) = (
+            platform.clone(),
+            config.clone(),
+            account.clone(),
+            builtins.clone(),
+            installed.clone(),
+        );
+        async move {
+            crate::blocking::spawn(move || -> Result<(), PreflightError> {
+                if let Some((migration, reason)) = platform
+                    .incompatible_migration()
+                    .map_err(PreflightError::Store)?
+                {
+                    return Err(PreflightError::Store(
+                        crate::storage::StoreError::IncompatibleSchema {
+                            subsystem: "platform",
+                            migration,
+                            reason,
+                            release: env!("CARGO_PKG_VERSION"),
+                            installed,
+                        },
+                    ));
+                }
+                let pending = platform
+                    .has_pending_migrations()
+                    .map_err(PreflightError::Store)?;
+                let now = crate::clock::unix_now();
+                if !pending {
+                    let read_only = platform.open_read_only().map_err(PreflightError::Store)?;
+                    if !SqliteAuthorizationStore::builtins_need_upgrade(&read_only, &builtins, now)
+                        .map_err(PreflightError::Auth)?
+                    {
+                        return Ok(());
+                    }
+                }
+                let (_directory, copy) = platform
+                    .snapshot_and_migrate(installed)
+                    .map_err(PreflightError::Store)?;
+                let initialized: bool = copy
+                    .open()
+                    .map_err(PreflightError::Store)?
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM auth_bootstrap_administrator WHERE singleton=1)",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| PreflightError::Auth(error.into()))?;
+                if !initialized {
+                    return Ok(());
+                }
+                let store = SqliteAuthorizationStore::open_copy(
+                    &copy,
+                    &platform,
+                    &config,
+                    &account,
+                )
+                .map_err(PreflightError::Runtime)?;
+                store
+                    .check_builtin_upgrades(builtins, now)
+                    .map_err(PreflightError::Auth)?;
+                Ok(())
+            })
+            .await
+            .map_err(|error| PreflightError::Runtime(RuntimeError::Platform(error.to_string())))?
+        }
+    })
+    .await
+}
+
+/// Confirms read-only that `client`'s JetStream belongs to this installation
+/// before the runtime creates or changes anything there: no lease, stream or
+/// bucket is touched on a broker that fails this.
 ///
 /// The broker records the installation's instance ID and the JetStream
 /// identity of the platform database bound to it. A role running the platform
-/// compares both, and on a broker nothing has claimed binds them to itself. A
-/// role apart from the platform has no platform database, so it reads the
-/// record without writing and compares the instance ID; it waits while the
-/// broker has none, until a platform of its installation binds it. Returns
-/// false when `stopping` ends that wait.
+/// compares both without mutating the database or broker; binding happens once
+/// `OwnerGroup::Platform` holds its lease in [`bind_broker`]. A role apart
+/// from the platform has no platform database, so it reads the record without
+/// writing and compares the instance ID; it waits while the broker has none,
+/// until a platform of its installation binds it. Returns `false` when
+/// `stopping` ends that wait.
 ///
 /// Resource evidence in the platform database must never be reused against
 /// another JetStream, nor this installation's work run on another's broker.
@@ -1029,11 +1157,7 @@ pub(crate) async fn confirm_broker(
     client: &async_nats::Client,
     stopping: impl Fn() -> bool,
 ) -> Result<bool, RuntimeError> {
-    use async_nats::jetstream::kv;
     let refuse = RuntimeError::BrokerIdentity;
-    let failed = |error: &dyn std::fmt::Display| {
-        RuntimeError::BrokerIdentity(format!("cannot read its identity record: {error}"))
-    };
     let installation = config
         .auth
         .as_ref()
@@ -1070,6 +1194,105 @@ pub(crate) async fn confirm_broker(
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     };
+    let (_marker, bound_installation, store) = read().await?;
+    if let Some(other) = &bound_installation {
+        if *other != installation {
+            return Err(other_installation(other));
+        }
+    }
+    let marker_row = if platform.exists() {
+        let marked = platform.clone();
+        crate::blocking::spawn(move || -> Result<Option<(String, bool)>, RuntimeError> {
+            use rusqlite::OptionalExtension as _;
+            let connection = marked.open_read_only().map_err(|error| {
+                RuntimeError::Platform(format!("open the platform database: {error}"))
+            })?;
+            let has_marker: bool = connection
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+                    WHERE type = 'table' AND name = 'trellis_platform_store_marker')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| {
+                    RuntimeError::Platform(format!("read the platform store marker: {error}"))
+                })?;
+            if !has_marker {
+                return Ok(None);
+            }
+            connection
+                .query_row(
+                    "SELECT jetstream_id,jetstream_bound FROM trellis_platform_store_marker \
+                    WHERE id=1",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+                )
+                .optional()
+                .map_err(|error| {
+                    RuntimeError::Platform(format!("read the platform store marker: {error}"))
+                })
+        })
+        .await
+        .map_err(|error| RuntimeError::Platform(error.to_string()))??
+    } else {
+        None
+    };
+    match (marker_row, &store) {
+        (Some((identity, _)), Some(store)) if *store != identity => {
+            return Err(refuse(
+                "its JetStream is bound to a different platform database; restore the \
+                matching database or JetStream store"
+                    .into(),
+            ));
+        }
+        (Some((_, true)), None) => {
+            return Err(refuse(
+                "the platform database was bound to a JetStream this broker has no record of; \
+                restore the matching JetStream store"
+                    .into(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(refuse(
+                "its JetStream is bound to a different platform database; restore the \
+                matching database or JetStream store"
+                    .into(),
+            ));
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+/// Binds an unclaimed JetStream broker to the migrated platform database while
+/// holding the platform owner lease.
+pub(crate) async fn bind_broker(
+    config: &RuntimeConfig,
+    stores: &crate::storage::RuntimeStores,
+    client: &async_nats::Client,
+) -> Result<(), RuntimeError> {
+    use async_nats::jetstream::kv;
+    let Ok(platform) = stores.platform().cloned() else {
+        return Ok(());
+    };
+    let refuse = RuntimeError::BrokerIdentity;
+    let failed = |error: &dyn std::fmt::Display| {
+        RuntimeError::BrokerIdentity(format!("cannot read its identity record: {error}"))
+    };
+    let installation = config
+        .auth
+        .as_ref()
+        .and_then(|auth| auth.instance_id.clone())
+        .ok_or_else(|| {
+            refuse("auth.instance_id is needed to confirm the broker is this installation's".into())
+        })?;
+    let jetstream = async_nats::jetstream::new(client.clone());
+    let other_installation = |bound: &str| {
+        refuse(format!(
+            "its JetStream belongs to installation {bound}, not this installation \
+            {installation}; check [nats] servers and the Trellis NATS user"
+        ))
+    };
     let marked = platform.clone();
     let (identity, bound) = crate::blocking::spawn(move || {
         marked
@@ -1085,7 +1308,7 @@ pub(crate) async fn confirm_broker(
     })
     .await
     .map_err(|error| RuntimeError::Platform(error.to_string()))??;
-    let (marker, bound_installation, store) = read().await?;
+    let (marker, bound_installation, store) = read_broker_identity(&jetstream).await?;
     match (&bound_installation, &store) {
         (Some(other), _) if *other != installation => return Err(other_installation(other)),
         (_, Some(store)) if *store != identity => {
@@ -1104,7 +1327,9 @@ pub(crate) async fn confirm_broker(
         }
         _ => {}
     }
-    // The broker is this installation's, or nothing has claimed it yet.
+    if bound && bound_installation.is_some() && store.is_some() {
+        return Ok(());
+    }
     let marker = match marker {
         Some(marker) => marker,
         None => jetstream
@@ -1160,5 +1385,5 @@ pub(crate) async fn confirm_broker(
         .await
         .map_err(|error| RuntimeError::Platform(error.to_string()))??;
     }
-    Ok(true)
+    Ok(())
 }

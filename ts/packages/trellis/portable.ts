@@ -127,6 +127,8 @@ export type {
   SendTransferHandle,
   TransferBody,
   TransferGrant,
+  TransferNatsStreamTransport,
+  TransferTransport,
 } from "./transfer.ts";
 export type {
   AcceptedOperationEvent,

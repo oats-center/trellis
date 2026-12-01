@@ -56,8 +56,8 @@ pub enum IssuerMetadataQuery {
 pub struct IssuerMetadataRequest {
     /// Configured installation, not responder-selected scope.
     pub trellis_instance_id: String,
-    /// Configured target broker account.
-    pub audience_nats_account: String,
+    /// Configured target transport audience.
+    pub transport_audience: String,
     /// Fresh canonical random 128-bit correlation nonce.
     pub request_nonce: String,
     /// Exact public objects requested.
@@ -258,8 +258,14 @@ impl IssuerMetadata {
             }
         }
         if self.format != ISSUER_METADATA_DOMAIN_V1
-            || self.request.audience_nats_account.is_empty()
-            || self.request.audience_nats_account.len() > 1024
+            || self.request.transport_audience.is_empty()
+            || self.request.transport_audience.len() > 1024
+            || self.request.transport_audience.trim() != self.request.transport_audience
+            || self
+                .request
+                .transport_audience
+                .chars()
+                .any(|character| character.is_ascii_control())
             || self.issued_at < 0
             || self.expires_at <= self.issued_at
             || self.expires_at > self.issued_at.saturating_add(30)

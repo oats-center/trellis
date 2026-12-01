@@ -3096,8 +3096,9 @@ fn operation_upload_grant<D: OperationDescriptor>(
 ) -> Result<UploadTransferGrant, ServerError> {
     use trellis_protocol::transfer::{
         derive_transfer_subject, generate_transfer_id, negotiate_transfer_max_frame_bytes,
-        TransferSubjectKind, TRANSFER_OPERATION_UPLOAD_LIFETIME_SECONDS,
-        TRANSFER_OPERATION_UPLOAD_MAX_BYTES, TRANSFER_VERSION,
+        TransferSubjectKind, TRANSFER_OPERATION_STREAM_LIFETIME_SECONDS,
+        TRANSFER_OPERATION_UPLOAD_LIFETIME_SECONDS, TRANSFER_OPERATION_UPLOAD_MAX_BYTES,
+        TRANSFER_VERSION,
     };
     let transfer_id =
         generate_transfer_id().map_err(|error| ServerError::Internal(error.to_string()))?;
@@ -3111,6 +3112,11 @@ fn operation_upload_grant<D: OperationDescriptor>(
     let (window_frames, window_bytes) = crate::data_plane::budget::ReceiveBudget::process()
         .offer(max_frame_bytes)
         .ok_or_else(|| ServerError::Internal("transfer receive capacity exhausted".to_owned()))?;
+    let lifetime_seconds = if D::STREAM {
+        TRANSFER_OPERATION_STREAM_LIFETIME_SECONDS
+    } else {
+        TRANSFER_OPERATION_UPLOAD_LIFETIME_SECONDS
+    };
     Ok(UploadTransferGrant {
         origin: trellis_protocol::transfer::TransferOrigin {
             api_id: D::API_ID.to_owned(),
@@ -3136,18 +3142,21 @@ fn operation_upload_grant<D: OperationDescriptor>(
             connection_id: caller.runtime_id.clone(),
             session_key: caller.session_public_key.clone(),
         },
-        data_subject: subject(TransferSubjectKind::UploadData)?,
-        control_subject: subject(TransferSubjectKind::Control)?,
-        signal_subject: subject(TransferSubjectKind::Signal)?,
-        expires_at: (OffsetDateTime::now_utc()
-            + time::Duration::seconds(TRANSFER_OPERATION_UPLOAD_LIFETIME_SECONDS as i64))
-        .format(&Rfc3339)
-        .map_err(|error| ServerError::Internal(error.to_string()))?,
-        max_frame_bytes,
-        window_frames,
-        window_bytes,
+        transport: super::transfer::TransferTransport::NatsStream(
+            super::transfer::NatsStreamTransferTransport {
+                data_subject: subject(TransferSubjectKind::UploadData)?,
+                control_subject: subject(TransferSubjectKind::Control)?,
+                signal_subject: subject(TransferSubjectKind::Signal)?,
+                max_frame_bytes,
+                window_frames,
+                window_bytes,
+            },
+        ),
+        expires_at: (OffsetDateTime::now_utc() + time::Duration::seconds(lifetime_seconds as i64))
+            .format(&Rfc3339)
+            .map_err(|error| ServerError::Internal(error.to_string()))?,
         transfer_id,
-        max_bytes: Some(TRANSFER_OPERATION_UPLOAD_MAX_BYTES),
+        max_bytes: (!D::STREAM).then_some(TRANSFER_OPERATION_UPLOAD_MAX_BYTES),
         content_type,
         metadata: Default::default(),
     })
@@ -4154,4 +4163,79 @@ fn record_ownership_event(action: &'static str, ok: bool) {
             crate::telemetry::KeyValue::new("trellis.outcome", if ok { "ok" } else { "error" }),
         ],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trellis_protocol::{PrincipalKind, SessionBinding};
+
+    struct TestUploadOp<const STREAM: bool>;
+
+    impl<const STREAM: bool> OperationDescriptor for TestUploadOp<STREAM> {
+        type Input = Value;
+        type Progress = Value;
+        type Output = Value;
+        type Update = Value;
+        type UpdateEvidence = crate::client::NoOperationUpdates;
+        type Error = OperationFailure;
+
+        const API_ID: &'static str = "example.test.v1";
+        const KEY: &'static str = "example.test@v1:operation:Ingest";
+        const SUBJECT: &'static str = "example.test.v1.operation.ingest";
+        const CANCELABLE: bool = true;
+        const UPLOAD: bool = true;
+        const STREAM: bool = STREAM;
+        const INPUT_SCHEMA_JSON: &'static str = "{}";
+        const PROGRESS_SCHEMA_JSON: Option<&'static str> = None;
+        const OUTPUT_SCHEMA_JSON: &'static str = "{}";
+        const UPDATE_SCHEMA_JSON: Option<&'static str> = None;
+        const SIGNAL_INPUT_SCHEMAS_JSON: &'static str = "{}";
+    }
+
+    fn test_caller() -> crate::client::AuthenticatedCaller {
+        crate::client::AuthenticatedCaller {
+            authority_digest: "digest".to_owned(),
+            principal_id: "U01J00000000000000000000001".to_owned(),
+            principal_kind: PrincipalKind::User,
+            binding: SessionBinding::Browser {
+                client_id: "trellis.cli".to_owned(),
+                origin: "https://localhost".to_owned(),
+            },
+            authorization_session_id: "SE01J00000000000000000000002".to_owned(),
+            runtime_id: "runtime-1".to_owned(),
+            session_public_key: "key-1".to_owned(),
+            inbox_prefix: "inbox.1".to_owned(),
+            login_session_id: None,
+            oauth_grant_id: None,
+            capabilities: Vec::new(),
+            apis: Vec::new(),
+            user: None,
+        }
+    }
+
+    #[test]
+    fn operation_upload_grant_omits_staging_cap_for_stream_operations() {
+        let caller = test_caller();
+        let before = OffsetDateTime::now_utc();
+        let stream_grant = operation_upload_grant::<TestUploadOp<true>>(
+            "service", "svc-key", "conn-1", &caller, 1_048_576, None,
+        )
+        .expect("stream operation upload grant");
+        let staged_grant = operation_upload_grant::<TestUploadOp<false>>(
+            "service", "svc-key", "conn-1", &caller, 1_048_576, None,
+        )
+        .expect("staged operation upload grant");
+
+        assert_eq!(stream_grant.max_bytes, None);
+        assert_eq!(
+            staged_grant.max_bytes,
+            Some(trellis_protocol::transfer::TRANSFER_OPERATION_UPLOAD_MAX_BYTES)
+        );
+
+        let stream_expiry = OffsetDateTime::parse(&stream_grant.expires_at, &Rfc3339).unwrap();
+        let staged_expiry = OffsetDateTime::parse(&staged_grant.expires_at, &Rfc3339).unwrap();
+        assert!((stream_expiry - before).whole_seconds() >= 3_590);
+        assert!((staged_expiry - before).whole_seconds() <= 905);
+    }
 }

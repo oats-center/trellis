@@ -65,7 +65,7 @@ test("device enrollment and independent companion consent survive restart withou
     const connectOptions = {
       servers: [...server.natsServers],
       trellisInstanceId: server.trust.instanceId,
-      audienceNatsAccount: server.trust.account,
+      transportAudience: server.trust.account,
       issuers: [server.trust.issuer],
       natsSentinel: server.natsSentinel,
       seed: identity.identitySeedBase64url,

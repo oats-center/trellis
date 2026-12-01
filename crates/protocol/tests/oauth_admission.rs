@@ -8,7 +8,7 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use trellis_protocol::{
     sign_oauth_admission, verify_oauth_admission, AuthorityIssuerKey, AuthorityIssuerState,
-    OAuthAdmission, OAuthAdmissionBinding, OAUTH_ADMISSION_FORMAT_V1,
+    OAuthAdmission, OAuthAdmissionBinding, TransportPublicKey, OAUTH_ADMISSION_FORMAT_V1,
 };
 
 #[test]
@@ -22,31 +22,29 @@ fn native_oauth_admission_authenticates_scope_time_and_identity_in_packaged_wasm
     let instance = "IN01JY0000000000000000000001";
     let account = nkeys::KeyPair::new_account().public_key();
     let ephemeral_nkey = nkeys::KeyPair::new_user().public_key();
+    let transport_public_key = TransportPublicKey::nkey_ed25519(ephemeral_nkey);
     let jkt = URL_SAFE_NO_PAD.encode([31; 32]);
-    let signed = sign_oauth_admission(
-        OAuthAdmission {
-            format: OAUTH_ADMISSION_FORMAT_V1.into(),
-            issuer_key_id: issuer.key_id.clone(),
-            trellis_instance_id: instance.into(),
-            audience_nats_account: account.clone(),
-            oauth_grant_id: "OG01JY0000000000000000000002".into(),
-            refresh_family_id: "refresh-family".into(),
-            login_session_id: "SE01JY0000000000000000000003".into(),
-            principal_id: "U01JY0000000000000000000004".into(),
-            client_id: "https://app.example/native.json".into(),
-            binding: OAuthAdmissionBinding::Native {
-                native_dpop_jkt: jkt.clone(),
-            },
-            persistent_dpop_jkt: jkt,
-            runtime_id: URL_SAFE_NO_PAD.encode([37; 16]),
-            ephemeral_nkey: ephemeral_nkey.clone(),
-            issued_at: 1_000,
-            not_before: 1_000,
-            expires_at: 1_060,
+    let base_admission = OAuthAdmission {
+        format: OAUTH_ADMISSION_FORMAT_V1.into(),
+        issuer_key_id: issuer.key_id.clone(),
+        trellis_instance_id: instance.into(),
+        transport_audience: account.clone(),
+        oauth_grant_id: "OG01JY0000000000000000000002".into(),
+        refresh_family_id: "refresh-family".into(),
+        login_session_id: "SE01JY0000000000000000000003".into(),
+        principal_id: "U01JY0000000000000000000004".into(),
+        client_id: "https://app.example/native.json".into(),
+        binding: OAuthAdmissionBinding::Native {
+            native_dpop_jkt: jkt.clone(),
         },
-        &signing_key,
-    )
-    .unwrap();
+        persistent_dpop_jkt: jkt,
+        runtime_id: URL_SAFE_NO_PAD.encode([37; 16]),
+        transport_public_key: transport_public_key.clone(),
+        issued_at: 1_000,
+        not_before: 1_000,
+        expires_at: 1_060,
+    };
+    let signed = sign_oauth_admission(base_admission.clone(), &signing_key).unwrap();
     let bytes = serde_json::to_vec(&signed).unwrap();
     assert_eq!(
         verify_oauth_admission(
@@ -54,12 +52,60 @@ fn native_oauth_admission_authenticates_scope_time_and_identity_in_packaged_wasm
             &issuer,
             instance,
             &account,
-            &ephemeral_nkey,
+            &transport_public_key,
             1_000,
             60
         )
         .unwrap(),
         signed
+    );
+    let ed25519_key = TransportPublicKey::ed25519(
+        URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&[41; 32]).verifying_key().as_bytes()),
+    );
+    let ed25519_signed = sign_oauth_admission(
+        OAuthAdmission {
+            transport_audience: "https://gateway.example".into(),
+            transport_public_key: ed25519_key.clone(),
+            ..base_admission.clone()
+        },
+        &signing_key,
+    )
+    .unwrap();
+    assert_eq!(
+        verify_oauth_admission(
+            &serde_json::to_vec(&ed25519_signed).unwrap(),
+            &issuer,
+            instance,
+            "https://gateway.example",
+            &ed25519_key,
+            1_000,
+            60,
+        )
+        .unwrap(),
+        ed25519_signed
+    );
+    let mtls_key = TransportPublicKey::mtls(URL_SAFE_NO_PAD.encode([43; 32]));
+    let mtls_signed = sign_oauth_admission(
+        OAuthAdmission {
+            transport_audience: "spiffe://cluster.local/gateway".into(),
+            transport_public_key: mtls_key.clone(),
+            ..base_admission
+        },
+        &signing_key,
+    )
+    .unwrap();
+    assert_eq!(
+        verify_oauth_admission(
+            &serde_json::to_vec(&mtls_signed).unwrap(),
+            &issuer,
+            instance,
+            "spiffe://cluster.local/gateway",
+            &mtls_key,
+            1_000,
+            60,
+        )
+        .unwrap(),
+        mtls_signed
     );
     let mut forged = signed.clone();
     forged.credential.principal_id = "U01JY0000000000000000000005".into();
@@ -68,7 +114,7 @@ fn native_oauth_admission_authenticates_scope_time_and_identity_in_packaged_wasm
         &issuer,
         instance,
         &account,
-        &ephemeral_nkey,
+        &transport_public_key,
         1_000,
         60,
     )
@@ -87,10 +133,32 @@ fn native_oauth_admission_authenticates_scope_time_and_identity_in_packaged_wasm
             "verification": {
                 "issuer": issuer,
                 "trellisInstanceId": instance,
-                "audienceNatsAccount": account,
-                "ephemeralNkey": ephemeral_nkey,
+                "transportAudience": account,
+                "transportPublicKey": transport_public_key,
                 "nowUnixSeconds": 1_000,
                 "maximumLifetimeSeconds": 60,
+            },
+            "ed25519": {
+                "signed": ed25519_signed,
+                "verification": {
+                    "issuer": issuer,
+                    "trellisInstanceId": instance,
+                    "transportAudience": "https://gateway.example",
+                    "transportPublicKey": ed25519_key,
+                    "nowUnixSeconds": 1_000,
+                    "maximumLifetimeSeconds": 60,
+                },
+            },
+            "mtls": {
+                "signed": mtls_signed,
+                "verification": {
+                    "issuer": issuer,
+                    "trellisInstanceId": instance,
+                    "transportAudience": "spiffe://cluster.local/gateway",
+                    "transportPublicKey": mtls_key,
+                    "nowUnixSeconds": 1_000,
+                    "maximumLifetimeSeconds": 60,
+                },
             },
         }))
         .unwrap(),

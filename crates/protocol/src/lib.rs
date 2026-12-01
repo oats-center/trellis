@@ -31,7 +31,8 @@ pub use admission::{
     verify_admission_get, verify_oauth_admission, verify_provisioned_admission, AdmissionContext,
     AdmissionGet, OAuthAdmission, OAuthAdmissionBinding, ProvisionedAdmission,
     SignedAdmissionContext, SignedAdmissionGet, SignedOAuthAdmission, SignedProvisionedAdmission,
-    MAX_ADMISSION_RESPONSE_BYTES, OAUTH_ADMISSION_FORMAT_V1, PROVISIONED_ADMISSION_FORMAT_V1,
+    TransportPublicKey, MAX_ADMISSION_RESPONSE_BYTES, OAUTH_ADMISSION_FORMAT_V1,
+    PROVISIONED_ADMISSION_FORMAT_V1,
 };
 pub use authorization::{
     parse_session_authority, session_event_signing_digest, session_request_signing_digest,

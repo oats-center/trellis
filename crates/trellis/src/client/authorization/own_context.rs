@@ -121,12 +121,14 @@ impl AuthorizationContextCache {
         let credential = self.credential.read().map_err(|_| unavailable())?;
         match &credential.0 {
             AuthorizationCredential::OAuth(admission) => {
+                let expected_key =
+                    trellis_protocol::TransportPublicKey::nkey_ed25519(auth.session_nkey()?);
                 trellis_protocol::verify_oauth_admission(
                     &serde_json::to_vec(admission)?,
                     &credential.1,
                     &self.trust.instance_id,
                     &self.trust.account,
-                    &auth.session_nkey()?,
+                    &expected_key,
                     super::super::proof::now_iat_seconds() as i64,
                     u32::MAX,
                 )?;
@@ -141,7 +143,8 @@ impl AuthorizationContextCache {
             } => {
                 let mut admission = admission.clone();
                 admission.runtime_id = self.runtime.runtime_id.clone();
-                admission.ephemeral_nkey = auth.session_nkey()?;
+                admission.transport_public_key =
+                    trellis_protocol::TransportPublicKey::nkey_ed25519(auth.session_nkey()?);
                 admission.issued_at = super::super::proof::now_iat_seconds() as i64;
                 admission.expires_at = admission.issued_at.saturating_add(30);
                 Ok(serde_json::to_string(
@@ -163,12 +166,13 @@ impl AuthorizationContextCache {
         admission: trellis_protocol::SignedOAuthAdmission,
     ) -> Result<(), TrellisClientError> {
         let issuer = self.owner.current_trust()?.issuer;
+        let expected_key = trellis_protocol::TransportPublicKey::nkey_ed25519(auth.session_nkey()?);
         trellis_protocol::verify_oauth_admission(
             &serde_json::to_vec(&admission)?,
             &issuer,
             &self.trust.instance_id,
             &self.trust.account,
-            &auth.session_nkey()?,
+            &expected_key,
             super::super::proof::now_iat_seconds() as i64,
             u32::MAX,
         )?;
@@ -244,7 +248,7 @@ impl AuthorizationContextCache {
             catalog.check(
                 &issuer,
                 &authority.authority().trellis_instance_id,
-                &authority.authority().audience_nats_account,
+                &authority.authority().transport_audience,
             )?;
             if catalog.api_id != reference.api_id
                 || catalog.generation != reference.generation

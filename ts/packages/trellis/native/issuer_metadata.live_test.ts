@@ -70,7 +70,7 @@ test(
             verification: {
               issuer: connected.owner.trustSnapshot.issuer,
               trellisInstanceId: connected.owner.instanceId,
-              audienceNatsAccount: connected.owner.account,
+              transportAudience: connected.owner.account,
               policy: connected.owner.policy(),
               purpose: "live",
               revocationCutoff: null,

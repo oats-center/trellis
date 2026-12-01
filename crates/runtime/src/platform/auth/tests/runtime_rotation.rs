@@ -89,7 +89,7 @@ fn server_binary() -> PathBuf {
     std::env::var_os("TRELLIS_TEST_SERVER_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release/trellis-server")
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/trellis-server")
         })
 }
 
@@ -371,7 +371,7 @@ async fn native_cold_rotation_resumes_custody_and_calls_signed_sessions_me() {
         let (offline_storage, offline_config, account, principal, offline_pin) = (
             storage.clone(),
             config.clone(),
-            identity.audience_nats_account.clone(),
+            identity.transport_audience.clone(),
             identity.principal_id.clone(),
             pinned.clone(),
         );

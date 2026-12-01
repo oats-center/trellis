@@ -228,10 +228,18 @@ construct subjects or resolve physical storage.
 
 A transfer id is `TR` and 128 random bits from the operating system, written as
 26 uppercase Crockford base32 characters; it is a capability, not a ULID, and
-both ends check its prefix and length. A grant binds its transfer id, direction, expiry, provider and consumer logical
-connection/session identities, exact data/control/signal subjects, and
-frame/byte limits. Receive grants additionally bind logical `FileInfo`. The
-subject families use the same canonical identity-token encoding as Live:
+both ends check its prefix and length.
+
+A grant carries a transport-agnostic logical envelope binding its transfer id,
+direction, expiry, and provider/consumer logical connection and session
+identities, together with a tagged `transport` block describing how bytes and
+session controls flow. Under `trellis.transfer.v1`, `transport.kind =
+"nats-stream"` carries the exact NATS data/control/signal subjects and
+frame/byte window bounds, allowing direct HTTPS object transports such as
+presigned URLs in future additions without placing NATS subject coordinates at
+the top level of the grant envelope. Receive grants additionally bind logical
+`FileInfo`. The subject families use the same canonical identity-token encoding
+as Live:
 
 ```text
 transfer.v1.upload.data.<b64(P)>.<b64(C)>.<T>

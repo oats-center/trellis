@@ -183,14 +183,12 @@ model WebhooksAttemptsInspectResponse {
 model WebhooksAttemptsReverifyRequest { service: string; endpoint: string; attemptId: ulid; }
 model WebhooksAttemptsReverifyResponse { attempt: WebhookAttempt; }
 
-model WebhooksErrorData { message: string; }
-
 api webhooks@v1 {
   title "Trellis Webhooks";
   description "Webhook endpoints services declare, and the requests Trellis received for them.";
   version "1.0.0";
-  error NotFoundError(WebhooksErrorData);
-  error Unavailable(WebhooksErrorData);
+  error NotFoundError;
+  error Unavailable;
   error UnexpectedError;
   error ValidationError;
   /// A request to an endpoint passed verification.

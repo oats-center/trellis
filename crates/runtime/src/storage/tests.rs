@@ -195,7 +195,10 @@ fn migration_check_leaves_no_copy_behind() -> Result<(), Box<dyn std::error::Err
     connection.execute("UPDATE refinery_schema_history SET checksum = '0'", [])?;
     assert!(matches!(
         store.check_migrations(),
-        Err(StoreError::MigrateSqlite { .. })
+        Err(StoreError::IncompatibleSchema {
+            subsystem: "platform",
+            ..
+        })
     ));
     assert_eq!(listing(&data, true)?, before);
     Ok(())
@@ -215,7 +218,10 @@ fn migration_check_reads_committed_wal_history() -> Result<(), Box<dyn std::erro
     assert!(
         matches!(
             store.check_migrations(),
-            Err(StoreError::MigrateSqlite { .. })
+            Err(StoreError::IncompatibleSchema {
+                subsystem: "platform",
+                ..
+            })
         ),
         "snapshot must include the committed WAL migration history, not only the main database"
     );
@@ -633,5 +639,103 @@ fn a_changed_baseline_in_the_last_database_is_refused_before_any_database_is_tou
         !path("jobs.sqlite").exists(),
         "the refused start created the jobs database"
     );
+    Ok(())
+}
+
+#[test]
+fn newer_release_migration_and_cross_band_history_follow_subsystem_bands(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("platform.sqlite");
+    let store = SqliteStore::new(SubsystemName::Platform, sqlite_config(path.clone()));
+    store.migrate()?;
+
+    // A migration outside Platform's 1000..2000 version band belongs to another
+    // subsystem sharing the history table and does not fail Platform checks.
+    let connection = store.open()?;
+    connection.execute(
+        "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+        VALUES (2000, 'jobs_init', '2026-01-01T00:00:00Z', '999')",
+        [],
+    )?;
+    store.check_migrations()?;
+    store.migrate()?;
+
+    // A migration inside Platform's 1000..2000 band that this binary does not
+    // ship came from a newer release and must be refused on read-only checks.
+    connection.execute(
+        "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+        VALUES (1001, 'future_change', '2026-01-01T00:00:00Z', '12345')",
+        [],
+    )?;
+    let error = store.check_migrations().unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            StoreError::IncompatibleSchema {
+                subsystem: "platform",
+                migration,
+                reason,
+                ..
+            } if migration.contains("1001") && reason.contains("newer release")
+        ),
+        "expected newer-release IncompatibleSchema, got: {error}"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+fn downgrade_refusal_on_newer_migration_leaves_all_databases_untouched(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = |name: &str| directory.path().join(name);
+    let mut config = runtime_config();
+    config.platform = Some(subsystem_config(path("platform.sqlite")));
+    config.jobs = Some(subsystem_config(path("jobs.sqlite")));
+    config.health = Some(subsystem_config(path("health.sqlite")));
+    config.events = Some(subsystem_config(path("events.sqlite")));
+    let stores = RuntimeStores::from_config(&config, RuntimeMode::All)?;
+    stores.migrate_all()?;
+
+    Connection::open(path("platform.sqlite"))?.execute(
+        "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+        VALUES (1001, 'future_change', '2026-01-01T00:00:00Z', '12345')",
+        [],
+    )?;
+    for name in ["jobs.sqlite", "health.sqlite", "events.sqlite"] {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{suffix}", path(name).display()));
+        }
+    }
+    let before = fs::read(path(WEBHOOKS_DATABASE))?;
+
+    for result in [
+        stores.check_compatibility(),
+        stores.check_all(),
+        stores.migrate_all(),
+        stores.migrate_group(crate::ownership::OwnerGroup::Platform),
+    ] {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                StoreError::IncompatibleSchema {
+                    subsystem: "platform",
+                    migration,
+                    reason,
+                    ..
+                } if migration.contains("1001") && reason.contains("newer release")
+            ),
+            "expected newer-release IncompatibleSchema, got: {error}"
+        );
+    }
+    assert_eq!(fs::read(path(WEBHOOKS_DATABASE))?, before);
+    for unmigrated in ["jobs.sqlite", "health.sqlite", "events.sqlite"] {
+        assert!(
+            !path(unmigrated).exists(),
+            "refused downgrade touched {unmigrated}"
+        );
+    }
     Ok(())
 }

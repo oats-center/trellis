@@ -59,6 +59,21 @@ export type ReceiveTransferGrant =
   import("./auth/protocol_wasm.ts").TransferReceiveGrantWire;
 /** Runtime-owned prepared transfer session. */
 export type TransferGrant = import("./auth/protocol_wasm.ts").TransferGrantWire;
+/** NATS framed-stream transport coordinates carried inside a transfer grant. */
+export type TransferNatsStreamTransport =
+  import("./auth/protocol_wasm.ts").TransferNatsStreamTransportWire;
+/** Tagged transport mechanism carrying bytes and session coordination for a transfer grant. */
+export type TransferTransport =
+  import("./auth/protocol_wasm.ts").TransferTransportWire;
+
+function requireNatsStreamTransport(
+  grant: TransferGrant,
+): TransferNatsStreamTransport {
+  if (grant.transport.kind !== "nats-stream") {
+    throw new Error("unsupported transfer transport");
+  }
+  return grant.transport;
+}
 
 /**
  * Decode an untrusted transfer grant with the shared Rust/WASM wire validator.
@@ -113,16 +128,17 @@ class ClientSession {
     this.session = session;
     this.activationDeadlineMs = activationDeadlineMs;
     this.timeoutMs = timeoutMs;
+    const transport = requireNatsStreamTransport(session.grant);
     // Reject only through owned cancellation races; no unobserved rejected gates.
     session.subscriptions.push(
-      session.lease.nc.subscribe(session.grant.signalSubject, {
+      session.lease.nc.subscribe(transport.signalSubject, {
         callback: (error, msg) => {
           if (error) {
             session.fail(error);
             return;
           }
           if (
-            ++this.#pending > session.grant.windowFrames ||
+            ++this.#pending > transport.windowFrames ||
             msg.data.length > transferConstants().maxControlBytes
           ) {
             session.fail(new Error("transfer signal flood"));
@@ -138,6 +154,7 @@ class ClientSession {
   }
 
   async #signal(msg: Msg): Promise<void> {
+    const transport = requireNatsStreamTransport(this.session.grant);
     // Match nats-core's noMux request classifier: only an empty 503 is
     // broker unavailability, never an unsigned Transfer business message.
     if (msg.data.length === 0 && msg.headers?.code === 503) {
@@ -145,7 +162,7 @@ class ClientSession {
         code: "trellis.request.unavailable",
         message: "Trellis could not reach the transfer provider.",
         hint: "Check that the transfer provider is reachable, then try again.",
-        cause: new NoRespondersError(this.session.grant.controlSubject),
+        cause: new NoRespondersError(transport.controlSubject),
       });
     }
     let signal: ReturnType<typeof transferParseSignal>;
@@ -182,7 +199,7 @@ class ClientSession {
         if (
           signal.controlSeq !== "1" ||
           signal.requestId !== this.#activationRequestId ||
-          signal.maxFrameBytes > this.session.grant.maxFrameBytes ||
+          signal.maxFrameBytes > transport.maxFrameBytes ||
           signal.maxFrameBytes > this.#offeredMaxFrameBytes ||
           signal.windowFrames > this.#limitFrames ||
           signal.windowBytes > this.#limitBytes
@@ -244,6 +261,7 @@ class ClientSession {
   ): Promise<void> {
     this.#controlLane = this.#controlLane.then(async () => {
       const session = this.session;
+      const transport = requireNatsStreamTransport(session.grant);
       const payload = new TextEncoder().encode(
         JSON.stringify({
           format: "trellis.transfer.v1",
@@ -268,7 +286,7 @@ class ClientSession {
         }),
       );
       const headers = await session.requestHeaders(
-        session.grant.controlSubject,
+        transport.controlSubject,
         payload,
         this.#controlSeq,
         "control",
@@ -277,9 +295,9 @@ class ClientSession {
         this.#activationRequestId = headers.get("request-id");
       }
       session.throwIfAborted();
-      session.lease.nc.publish(session.grant.controlSubject, payload, {
+      session.lease.nc.publish(transport.controlSubject, payload, {
         headers,
-        reply: session.grant.signalSubject,
+        reply: transport.signalSubject,
       });
       recordTransferMessage(
         session.grant.direction,
@@ -307,8 +325,9 @@ class ClientSession {
 
   /** Largest raw DATA frame both this connection and the grant can carry. */
   #maxFrameBytes(): number {
+    const transport = requireNatsStreamTransport(this.session.grant);
     const maxFrameBytes = Math.min(
-      this.session.grant.maxFrameBytes,
+      transport.maxFrameBytes,
       (this.session.lease.nc.info?.max_payload ?? 0) -
         transferConstants().headerReserve,
     );
@@ -327,12 +346,13 @@ class ClientSession {
   admitReceiveWindow(): [number, number] {
     if (this.#receiveWindow) return this.#receiveWindow;
     const session = this.session;
+    const transport = requireNatsStreamTransport(session.grant);
     const budget = processReceiveBudget();
     const offered = budget.offer(this.#maxFrameBytes());
     if (!offered) throw new Error("transfer receive capacity exhausted");
     const window: [number, number] = [
-      Math.min(offered[0], session.grant.windowFrames),
-      Math.min(offered[1], session.grant.windowBytes),
+      Math.min(offered[0], transport.windowFrames),
+      Math.min(offered[1], transport.windowBytes),
     ];
     const release = budget.reserve(window[1]);
     if (!release) throw new Error("transfer receive capacity exhausted");
@@ -343,6 +363,7 @@ class ClientSession {
 
   async activate(): Promise<number> {
     const session = this.session;
+    const transport = requireNatsStreamTransport(session.grant);
     const timer = setTimeout(
       () =>
         session.fail(
@@ -363,8 +384,8 @@ class ClientSession {
           ? this.admitReceiveWindow()
           : undefined;
       [this.#limitFrames, this.#limitBytes] = receiveWindow ?? [
-        session.grant.windowFrames,
-        session.grant.windowBytes,
+        transport.windowFrames,
+        transport.windowBytes,
       ];
       await transferWait(session.lease.nc.flush(), session.abort.signal);
       await transferWait(
@@ -428,16 +449,17 @@ abstract class BaseTransferHandle {
       Date.now() + this.timeoutMs,
       Date.parse(grant.expiresAt),
     );
+    const transport = requireNatsStreamTransport(grant);
     const lease = await this.transport.acquireFor(
       {
         publish:
           grant.direction === "send"
-            ? [grant.controlSubject, grant.dataSubject]
-            : [grant.controlSubject],
+            ? [transport.controlSubject, transport.dataSubject]
+            : [transport.controlSubject],
         subscribe:
           grant.direction === "send"
-            ? [grant.signalSubject]
-            : [grant.signalSubject, grant.dataSubject],
+            ? [transport.signalSubject]
+            : [transport.signalSubject, transport.dataSubject],
       },
       {
         deadlineMs: activationDeadlineMs,
@@ -474,6 +496,7 @@ export class SendTransferHandle extends BaseTransferHandle {
         try {
           client = await this.open(this.grant);
           const session = client.session;
+          const transport = requireNatsStreamTransport(this.grant);
           const maxFrameBytes = await client.activate();
           const window = (client.window = new SenderWindow({
             maxFrameBytes,
@@ -518,14 +541,14 @@ export class SendTransferHandle extends BaseTransferHandle {
               throw new Error("transfer sequence exhausted");
             }
             const headers = await session.requestHeaders(
-              this.grant.dataSubject,
+              transport.dataSubject,
               frame,
               seq,
             );
             session.throwIfAborted();
-            session.lease.nc.publish(this.grant.dataSubject, frame, {
+            session.lease.nc.publish(transport.dataSubject, frame, {
               headers,
-              reply: this.grant.signalSubject,
+              reply: transport.signalSubject,
             });
             if (window.commitFrame(seq, frame.length)) {
               throw new Error("transfer frame accounting failed");
@@ -551,15 +574,15 @@ export class SendTransferHandle extends BaseTransferHandle {
             }),
           );
           const completionHeaders = await session.requestHeaders(
-            this.grant.dataSubject,
+            transport.dataSubject,
             completion,
             window.highestSent,
             "complete",
           );
           session.throwIfAborted();
-          session.lease.nc.publish(this.grant.dataSubject, completion, {
+          session.lease.nc.publish(transport.dataSubject, completion, {
             headers: completionHeaders,
-            reply: this.grant.signalSubject,
+            reply: transport.signalSubject,
           });
           recordTransferMessage(
             "send",
@@ -631,6 +654,7 @@ export class ReceiveTransferHandle extends BaseTransferHandle {
         try {
           client = await this.open(this.grant);
           const session = client.session;
+          const transport = requireNatsStreamTransport(this.grant);
           const C = transferConstants();
           let received = 0n;
           let consumed = 0n;
@@ -658,7 +682,7 @@ export class ReceiveTransferHandle extends BaseTransferHandle {
           // The provider sends within the window this consumer admits.
           const [receiveFrames, receiveBytes] = client.admitReceiveWindow();
           const ingress = new TransferIngress(
-            this.grant.maxFrameBytes,
+            transport.maxFrameBytes,
             receiveFrames,
             receiveBytes,
             (seq, bytes) => {
@@ -686,7 +710,7 @@ export class ReceiveTransferHandle extends BaseTransferHandle {
             once: true,
           });
           session.subscriptions.push(
-            session.lease.nc.subscribe(this.grant.dataSubject, {
+            session.lease.nc.subscribe(transport.dataSubject, {
               callback: (error, msg) => {
                 if (error) {
                   session.fail(error);

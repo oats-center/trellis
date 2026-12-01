@@ -14,19 +14,37 @@ const RESOURCE_ENVELOPE_FORMAT: u8 = 1;
 type MigrationFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'static>>;
 type Migration<T> = Arc<dyn Fn(serde_json::Value) -> MigrationFuture<T> + Send + Sync>;
 
-/// Opaque storage revision returned by State and KV resources.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ResourceRevision(u64);
+/// Opaque storage revision token returned by State and KV resources.
+///
+/// Revisions support equality comparison and round-tripping through
+/// `replace` and `delete`, without exposing backend ordering or arithmetic.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct ResourceRevision(Arc<str>);
 
 impl ResourceRevision {
     #[doc(hidden)]
-    pub const fn from_backend(value: u64) -> Self {
-        Self(value)
+    pub fn from_backend(value: impl Into<Arc<str>>) -> Self {
+        Self(value.into())
     }
 
     #[doc(hidden)]
-    pub const fn into_backend(self) -> u64 {
-        self.0
+    pub fn from_nats_sequence(value: u64) -> Self {
+        Self(Arc::from(value.to_string()))
+    }
+
+    #[doc(hidden)]
+    pub fn as_backend_token(&self) -> &str {
+        &self.0
+    }
+
+    #[doc(hidden)]
+    pub fn parse_nats_sequence(&self) -> Option<u64> {
+        let raw = self.0.as_ref();
+        if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        raw.parse::<u64>().ok()
     }
 }
 
@@ -36,6 +54,12 @@ impl fmt::Debug for ResourceRevision {
             .debug_tuple("ResourceRevision")
             .field(&self.0)
             .finish()
+    }
+}
+
+impl fmt::Display for ResourceRevision {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
     }
 }
 
@@ -251,7 +275,7 @@ pub struct RawStateValue {
 }
 
 /// State write mode enforced by the authoritative State backend.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum StateWriteMode {
     Create,
@@ -362,14 +386,13 @@ impl TryFrom<WireStoredState> for RawStateValue {
 
     fn try_from(value: WireStoredState) -> Result<Self, Self::Error> {
         use time::format_description::well_known::Rfc3339;
-        let revision = value
-            .revision
-            .parse()
-            .map_err(|error| format!("invalid State revision: {error}"))?;
+        if value.revision.is_empty() {
+            return Err("invalid State revision: empty".to_owned());
+        }
         Ok(Self {
             value: value.value.into(),
             representation_version: value.representation_version,
-            revision: ResourceRevision::from_backend(revision),
+            revision: ResourceRevision::from_backend(value.revision),
             created_at: OffsetDateTime::parse(&value.created_at, &Rfc3339)
                 .map_err(|error| error.to_string())?,
             updated_at: OffsetDateTime::parse(&value.updated_at, &Rfc3339)
@@ -454,7 +477,7 @@ impl<D: 'static> StateResourceClient for BoundStateResourceClient<D> {
             StateWriteMode::Create => ("create", None),
             StateWriteMode::Set => ("set", None),
             StateWriteMode::Replace(revision) => {
-                ("replace", Some(revision.into_backend().to_string()))
+                ("replace", Some(revision.as_backend_token().to_owned()))
             }
         };
         let mut body = serde_json::json!({
@@ -491,7 +514,7 @@ impl<D: 'static> StateResourceClient for BoundStateResourceClient<D> {
     ) -> Result<(), RawStateWriteError> {
         let mut body = serde_json::json!({ "resourceName": resource_name });
         if let Some(revision) = revision {
-            body["revision"] = revision.into_backend().to_string().into();
+            body["revision"] = revision.as_backend_token().into();
         }
         match self.call("Delete", body).await {
             Ok(_) => Ok(()),
@@ -932,20 +955,25 @@ where
     /// Replace the value only when `revision` remains current.
     pub async fn replace(
         &self,
-        revision: ResourceRevision,
+        revision: &ResourceRevision,
         value: &T,
     ) -> Result<StateValue<T>, StateWriteError<T>> {
-        self.write(value, StateWriteMode::Replace(revision)).await
+        self.write(value, StateWriteMode::Replace(revision.clone()))
+            .await
     }
 
     /// Delete unconditionally or only at the supplied revision.
     pub async fn delete(
         &self,
-        revision: Option<ResourceRevision>,
+        revision: Option<&ResourceRevision>,
     ) -> Result<(), StateWriteError<T>> {
         self.ensure_current()
             .map_err(|_| StateWriteError::Unavailable)?;
-        match self.client.delete(&self.resource_name, revision).await {
+        match self
+            .client
+            .delete(&self.resource_name, revision.cloned())
+            .await
+        {
             Ok(()) => Ok(()),
             Err(RawStateWriteError::Conflict(current)) => Err(StateWriteError::Conflict {
                 current: self.project_optional(current).await?,
@@ -1071,5 +1099,48 @@ mod tests {
             &codec.encode(&Current { value: 8 }).unwrap()[..9],
             b"TRKV\x01\x00\x00\x00\x02"
         );
+    }
+
+    #[test]
+    fn resource_revision_accepts_opaque_state_tokens_and_validates_nats_sequences() {
+        for token in ["etag:W/\"abc-123\"", "v1:01JABCDEF"] {
+            let wire = WireStoredState {
+                value: vec![1, 2, 3],
+                representation_version: 1,
+                revision: token.to_owned(),
+                created_at: "2026-01-01T00:00:00Z".to_owned(),
+                updated_at: "2026-01-01T00:00:00Z".to_owned(),
+            };
+            let parsed = RawStateValue::try_from(wire).expect("opaque revision decodes");
+            assert_eq!(parsed.revision, ResourceRevision::from_backend(token));
+            assert_eq!(parsed.revision.as_backend_token(), token);
+            assert_eq!(parsed.revision.to_string(), token);
+            assert_eq!(parsed.revision.parse_nats_sequence(), None);
+        }
+
+        let empty = WireStoredState {
+            value: vec![],
+            representation_version: 1,
+            revision: String::new(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        assert!(RawStateValue::try_from(empty).is_err());
+
+        assert_eq!(
+            ResourceRevision::from_nats_sequence(1).parse_nats_sequence(),
+            Some(1)
+        );
+        assert_eq!(
+            ResourceRevision::from_nats_sequence(u64::MAX).parse_nats_sequence(),
+            Some(u64::MAX)
+        );
+        for invalid in ["", "0", "01", "etag:abc", "18446744073709551616"] {
+            assert_eq!(
+                ResourceRevision::from_backend(invalid).parse_nats_sequence(),
+                None,
+                "rejected non-canonical JetStream sequence {invalid:?}"
+            );
+        }
     }
 }

@@ -16,7 +16,7 @@ const metadataSchema = z.object({
   issuer: z.string(),
   trellis: z.object({
     trellisInstanceId: z.string().min(1),
-    audienceNatsAccount: z.string().min(1),
+    transportAudience: z.string().min(1),
     natsEndpoints: z.array(z.string()).min(1),
     authorityFormat: z.literal("trellis.session-authority.v1"),
     admissionFormat: z.literal("trellis.oauth-admission.v1"),
@@ -122,9 +122,9 @@ export async function discoverNativeOAuth(
       throw new AuthError({ reason: "InvalidIssuer" });
     codecs.ulid.decode(metadata.trellis.trellisInstanceId);
     if (
-      !metadata.trellis.audienceNatsAccount.startsWith("A") ||
-      fromPublic(metadata.trellis.audienceNatsAccount).getPublicKey() !==
-        metadata.trellis.audienceNatsAccount
+      !metadata.trellis.transportAudience.startsWith("A") ||
+      fromPublic(metadata.trellis.transportAudience).getPublicKey() !==
+        metadata.trellis.transportAudience
     )
       throw new AuthError({ reason: "InvalidIssuer" });
     for (const issuer of metadata.trellis.issuers) {
@@ -176,7 +176,7 @@ export async function discoverNativeOAuth(
       natsServers: nativeServers,
       trust: {
         instanceId: metadata.trellis.trellisInstanceId,
-        account: metadata.trellis.audienceNatsAccount,
+        account: metadata.trellis.transportAudience,
         issuer: active[0],
         rotationSequence: metadata.trellis.rotationSequence,
       },

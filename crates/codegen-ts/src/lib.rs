@@ -876,7 +876,7 @@ fn render_api(
         }
         lines.push("  }".into());
         lines.push(format!(
-            "  get data(): {data} {{ return {{ ...this.baseSerializable(), {payload_value}type: {name}.type }} as {data}; }}"
+            "  get data(): {data} {{ return {{ {payload_value}...this.baseSerializable(), type: {name}.type }} as {data}; }}"
         ));
         let options = "{ id: error.id, message: error.message, \
             ...(error.context !== undefined ? { context: error.context } : {}), \
@@ -3037,13 +3037,14 @@ mod tests {
             type When = timestamp;
             enum Status { ready; "roles.manage"; }
             model Node { id: bare_ulid; next?: Node; data: Blob; count: Count; when: When; status: Status; }
+            model Failure { node: Node; }
             model Empty {}
             model PrivateV1 { value: string; }
             model PrivateState { entries: list<Node>; lookup: map<Node>; maybe: Node | null; }
             api orders@v1 {
               title "Orders";
               description "Order operations.";
-              error Failed(Node);
+              error Failed(Failure);
               rpc Get { input Node; output Node; errors [Failed]; }
               operation Work { input Empty; output Node; progress Node; signals { Wake Empty; } upload; }
               event Changed { payload Node; }
@@ -3103,7 +3104,11 @@ if (decoded.count !== 18446744073709551615n || decoded.data[2] !== 255 || decode
   throw new Error("Generated app-local State codec corrupted the value");
 }
 const node: Node = decoded;
-const failure = new Failed(node);
+const failure = new Failed({ node });
+const spoofed = new Failed(Object.assign({ node }, { id: "spoofed-error-id" }));
+if (spoofed.data.id !== spoofed.id) {
+  throw new Error("Declared error payload extra property overwrote envelope error id");
+}
 export { requested, decoded, ordersIdentity, failure };
 export async function useState(client: ConnectedTrellisClient<typeof apps.Sensor_Console.request>) {
   const state = client.state.values;

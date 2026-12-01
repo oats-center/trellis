@@ -38,7 +38,7 @@ const certificate = await authenticateProviderCertificateWasm(
   {
     issuer: fixture.verification.certificateIssuer,
     trellisInstanceId: fixture.authorityVerification.trellisInstanceId,
-    audienceNatsAccount: fixture.authorityVerification.audienceNatsAccount,
+    transportAudience: fixture.authorityVerification.transportAudience,
     nowUnixSeconds: fixture.verification.policy.nowUnixSeconds,
   },
 );

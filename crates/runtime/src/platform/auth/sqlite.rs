@@ -696,7 +696,7 @@ impl SqliteAuthorizationStore {
             FROM auth_issuer_rotations \
             WHERE next_key_id=?1 \
             AND trellis_instance_id=?3 \
-            AND audience_nats_account=?4),0)",
+            AND transport_audience=?4),0)",
             params![
                 issuer.key_id,
                 issuer.public_key,

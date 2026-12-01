@@ -239,15 +239,20 @@ impl KvResourceClient for BoundKvResourceClient {
         &self,
         key: &str,
         value: Bytes,
-        revision: u64,
+        revision: &crate::client::ResourceRevision,
     ) -> Result<RawKvResourceEntry, ServerError> {
+        let Some(expected) = revision.parse_nats_sequence() else {
+            return Err(ServerError::Internal(
+                "invalid JetStream KV revision token".to_owned(),
+            ));
+        };
         let deadline = self.deadline();
         timeout_at(tokio::time::Instant::from_std(deadline), async {
             let guard = self.guard(ResourceTransportAction::Write, deadline).await?;
-            match guard.store.update(key, value, revision).await {
+            match guard.store.update(key, value, expected).await {
                 Ok(revision) => entry_at(&guard.store, key, revision).await,
                 Err(error) if error.kind() == UpdateErrorKind::WrongLastRevision => {
-                    Err(kv_revision_mismatch(&guard.store, key, revision).await)
+                    Err(kv_revision_mismatch(&guard.store, key, expected).await)
                 }
                 Err(error) => Err(nats_error(error)),
             }
@@ -272,18 +277,27 @@ impl KvResourceClient for BoundKvResourceClient {
         .map_err(|_| resource_timeout("kv delete"))?
     }
 
-    async fn delete_revision(&self, key: &str, revision: u64) -> Result<(), ServerError> {
+    async fn delete_revision(
+        &self,
+        key: &str,
+        revision: &crate::client::ResourceRevision,
+    ) -> Result<(), ServerError> {
+        let Some(expected) = revision.parse_nats_sequence() else {
+            return Err(ServerError::Internal(
+                "invalid JetStream KV revision token".to_owned(),
+            ));
+        };
         let deadline = self.deadline();
         timeout_at(tokio::time::Instant::from_std(deadline), async {
             let guard = self.guard(ResourceTransportAction::Write, deadline).await?;
             match guard
                 .store
-                .delete_expect_revision(key, Some(revision))
+                .delete_expect_revision(key, Some(expected))
                 .await
             {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == UpdateErrorKind::WrongLastRevision => {
-                    Err(kv_revision_mismatch(&guard.store, key, revision).await)
+                    Err(kv_revision_mismatch(&guard.store, key, expected).await)
                 }
                 Err(error) => Err(nats_error(error)),
             }
@@ -364,10 +378,10 @@ async fn kv_revision_mismatch(
         .await
         .ok()
         .flatten()
-        .map(|entry| entry.revision);
+        .map(|entry| entry.revision.as_backend_token().to_owned());
     ServerError::KvRevisionMismatch {
         key: key.to_string(),
-        expected,
+        expected: expected.to_string(),
         actual,
     }
 }
@@ -404,7 +418,7 @@ fn kv_entry_from_nats(entry: async_nats::jetstream::kv::Entry) -> RawKvResourceE
     RawKvResourceEntry {
         key: entry.key,
         value: (operation == KvResourceOperation::Put).then_some(entry.value),
-        revision: entry.revision,
+        revision: crate::client::ResourceRevision::from_nats_sequence(entry.revision),
         timestamp: entry.created,
         operation,
     }

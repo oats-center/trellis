@@ -20,7 +20,10 @@ use tokio::{
 };
 use trellis_protocol::transfer::*;
 
-pub use crate::service::transfer::{DownloadTransferGrant, TransferIdentity, UploadTransferGrant};
+pub use crate::service::transfer::{
+    DownloadTransferGrant, NatsStreamTransferTransport, TransferIdentity, TransferTransport,
+    UploadTransferGrant,
+};
 pub use trellis_protocol::transfer::TransferFileInfo as FileInfo;
 
 /// Cloneable cancellation for an active transfer.
@@ -448,6 +451,10 @@ pub(crate) async fn put_upload_grant_from_with_cancel<R: AsyncRead + Unpin + Sen
     cancellation: Option<&TransferCancellation>,
 ) -> Result<FileInfo, TrellisClientError> {
     parse_transfer_grant(&serde_json::to_vec(grant)?).map_err(fail)?;
+    let transport = grant
+        .transport
+        .as_nats_stream()
+        .ok_or_else(|| fail("unsupported transfer transport"))?;
     let coordinates = Coordinates {
         action: crate::live::authority::LiveAction {
             api_id: grant.origin.api_id.clone(),
@@ -457,13 +464,13 @@ pub(crate) async fn put_upload_grant_from_with_cancel<R: AsyncRead + Unpin + Sen
         expires: &grant.expires_at,
         provider: &grant.provider,
         consumer: &grant.consumer,
-        data: &grant.data_subject,
-        control: &grant.control_subject,
-        signal: &grant.signal_subject,
+        data: &transport.data_subject,
+        control: &transport.control_subject,
+        signal: &transport.signal_subject,
         direction: TransferDirection::Send,
-        max_frame: grant.max_frame_bytes,
-        frames: grant.window_frames,
-        bytes: grant.window_bytes,
+        max_frame: transport.max_frame_bytes,
+        frames: transport.window_frames,
+        bytes: transport.window_bytes,
     };
     validate_coordinates(
         client,
@@ -539,8 +546,8 @@ pub(crate) async fn put_upload_grant_from_with_cancel<R: AsyncRead + Unpin + Sen
                     let headers = wire::caller_headers(
                         client,
                         &coordinates.action,
-                        &grant.data_subject,
-                        &grant.signal_subject,
+                        &transport.data_subject,
+                        &transport.signal_subject,
                         &descriptor,
                         &bytes,
                     )
@@ -552,8 +559,8 @@ pub(crate) async fn put_upload_grant_from_with_cancel<R: AsyncRead + Unpin + Sen
                         .lease
                         .nats()
                         .publish_with_reply_and_headers(
-                            grant.data_subject.clone(),
-                            grant.signal_subject.clone(),
+                            transport.data_subject.clone(),
+                            transport.signal_subject.clone(),
                             headers,
                             bytes.bytes.clone(),
                         )
@@ -593,8 +600,8 @@ pub(crate) async fn put_upload_grant_from_with_cancel<R: AsyncRead + Unpin + Sen
                 let headers = wire::caller_headers(
                     client,
                     &coordinates.action,
-                    &grant.data_subject,
-                    &grant.signal_subject,
+                    &transport.data_subject,
+                    &transport.signal_subject,
                     &descriptor,
                     &payload,
                 )
@@ -603,8 +610,8 @@ pub(crate) async fn put_upload_grant_from_with_cancel<R: AsyncRead + Unpin + Sen
                     .lease
                     .nats()
                     .publish_with_reply_and_headers(
-                        grant.data_subject.clone(),
-                        grant.signal_subject.clone(),
+                        transport.data_subject.clone(),
+                        transport.signal_subject.clone(),
                         headers,
                         payload,
                     )
@@ -781,6 +788,10 @@ pub(crate) async fn get_download_grant_into_with_cancel<W: AsyncWrite + Unpin + 
     cancellation: Option<&TransferCancellation>,
 ) -> Result<FileInfo, TrellisClientError> {
     parse_transfer_grant(&serde_json::to_vec(grant)?).map_err(fail)?;
+    let transport = grant
+        .transport
+        .as_nats_stream()
+        .ok_or_else(|| fail("unsupported transfer transport"))?;
     let coordinates = Coordinates {
         action: crate::live::authority::LiveAction {
             api_id: grant.origin.api_id.clone(),
@@ -790,13 +801,13 @@ pub(crate) async fn get_download_grant_into_with_cancel<W: AsyncWrite + Unpin + 
         expires: &grant.expires_at,
         provider: &grant.provider,
         consumer: &grant.consumer,
-        data: &grant.data_subject,
-        control: &grant.control_subject,
-        signal: &grant.signal_subject,
+        data: &transport.data_subject,
+        control: &transport.control_subject,
+        signal: &transport.signal_subject,
         direction: TransferDirection::Receive,
-        max_frame: grant.max_frame_bytes,
-        frames: grant.window_frames,
-        bytes: grant.window_bytes,
+        max_frame: transport.max_frame_bytes,
+        frames: transport.window_frames,
+        bytes: transport.window_bytes,
     };
     validate_coordinates(
         client,

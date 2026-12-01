@@ -28,6 +28,7 @@ export {
   type SessionRequest,
   type SessionEvent,
   type SessionResponse,
+  type TransportPublicKey,
   type VerifySessionResponseArgs,
   type VerifySessionResponseResult,
   verifySessionRequestWasm,

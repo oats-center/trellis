@@ -91,11 +91,12 @@ pub enum StoreError {
     },
     /// A database's schema is not one this release's migrations continue
     /// from: the schema baseline it was created with differs from this
-    /// release's, as between release candidates. Nothing was changed.
+    /// release's, or the database was migrated by a newer release. Nothing was
+    /// changed.
     #[error(
         "Trellis {release} can't upgrade the installation's {subsystem} database{made_by}: its \
-        schema migration {migration} differs from this release's. Start it with {start_with}, \
-        or create a new installation",
+        schema migration {migration} {reason}. Start it with {start_with}, or create a new \
+        installation",
         made_by = installed
             .as_ref()
             .map_or_else(String::new, |installed| format!(", made by Trellis {installed}")),
@@ -107,8 +108,10 @@ pub enum StoreError {
     IncompatibleSchema {
         /// Subsystem whose database was refused.
         subsystem: &'static str,
-        /// The applied migration that differs.
+        /// The applied migration that is incompatible.
         migration: String,
+        /// Why the applied migration cannot be used by this release.
+        reason: &'static str,
         /// This server's release.
         release: &'static str,
         /// The release that last started the installation, when known.
@@ -166,6 +169,16 @@ impl Schema {
                 sqlite_migrations::events::migrations::runner()
             }
             Self::Webhooks => sqlite_migrations::webhooks::migrations::runner(),
+        }
+    }
+
+    fn version_band(self) -> std::ops::Range<refinery::SchemaVersion> {
+        match self {
+            Self::Subsystem(SubsystemName::Platform) => 1000..2000,
+            Self::Subsystem(SubsystemName::Jobs) => 2000..3000,
+            Self::Subsystem(SubsystemName::Health) => 3000..4000,
+            Self::Subsystem(SubsystemName::Events) => 4000..5000,
+            Self::Webhooks => 5000..6000,
         }
     }
 }
@@ -234,6 +247,17 @@ impl SqliteStore {
     /// it stays on the database's filesystem, and the folder goes when the
     /// check ends, whether or not it succeeds.
     pub fn check_migrations(&self) -> Result<(), StoreError> {
+        self.snapshot_and_migrate(None)?;
+        Ok(())
+    }
+
+    /// Snapshot the database into a temporary directory, reject divergent or
+    /// newer-release migrations in this schema's band, and run pending
+    /// migrations on the temporary copy.
+    pub(crate) fn snapshot_and_migrate(
+        &self,
+        installed: Option<String>,
+    ) -> Result<(tempfile::TempDir, Self), StoreError> {
         if !self.config.path.exists() {
             return Err(StoreError::MissingSqlite {
                 path: self.config.path.clone(),
@@ -252,6 +276,17 @@ impl SqliteStore {
             SNAPSHOT_STALL_LIMIT,
         )?;
         let mut connection = copy.open()?;
+        if let Some((migration, reason)) =
+            self.incompatible_migration_on_connection(&mut connection)?
+        {
+            return Err(StoreError::IncompatibleSchema {
+                subsystem: self.schema.name(),
+                migration,
+                reason,
+                release: env!("CARGO_PKG_VERSION"),
+                installed,
+            });
+        }
         self.schema
             .runner()
             .set_abort_missing(false)
@@ -261,7 +296,7 @@ impl SqliteStore {
                 subsystem: self.schema.name(),
                 source,
             })?;
-        Ok(())
+        Ok((directory, copy))
     }
 
     /// A copy of this database's committed contents at `path`, read without
@@ -335,16 +370,10 @@ impl SqliteStore {
         })
     }
 
-    /// The first migration applied to this existing database that differs
-    /// from this release's migration of the same version, read without
-    /// writing anything. `None` when the database does not exist, has no
-    /// migrations applied or only lacks later ones.
-    #[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
-    fn divergent_migration(&self) -> Result<Option<String>, StoreError> {
-        if !self.exists() {
-            return Ok(None);
-        }
-        let mut connection = self.open_read_only()?;
+    fn incompatible_migration_on_connection(
+        &self,
+        connection: &mut Connection,
+    ) -> Result<Option<(String, &'static str)>, StoreError> {
         let migrate_error = |source| StoreError::MigrateSqlite {
             path: self.config.path.clone(),
             subsystem: self.schema.name(),
@@ -366,19 +395,82 @@ impl SqliteStore {
         }
         let runner = self.schema.runner();
         let applied = runner
-            .get_applied_migrations(&mut connection)
+            .get_applied_migrations(connection)
             .map_err(migrate_error)?;
-        // As in `migrate_sqlite`, an applied migration this schema lacks
-        // belongs to another subsystem sharing the history table.
-        Ok(applied
+        let embedded = runner.get_migrations();
+        let band = self.schema.version_band();
+        // Applied migrations in this schema's band that differ in definition/
+        // checksum or are unknown to this binary (from a newer release) must be
+        // refused before mutating anything; applied migrations outside `band`
+        // belong to another subsystem sharing the history table.
+        for migration in &applied {
+            if let Some(expected) = embedded
+                .iter()
+                .find(|candidate| candidate.version() == migration.version())
+            {
+                if expected != migration {
+                    return Ok(Some((migration.to_string(), "differs from this release's")));
+                }
+            } else if band.contains(&migration.version()) {
+                return Ok(Some((
+                    migration.to_string(),
+                    "is not in this release (the database was migrated by a newer release)",
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The first migration applied to this existing database that differs from
+    /// this release's migration of the same version or belongs to this schema's
+    /// band from a newer release, read without writing anything. `None` when
+    /// the database does not exist, has no migrations applied, or only lacks
+    /// later migrations of this release.
+    #[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+    pub(crate) fn incompatible_migration(
+        &self,
+    ) -> Result<Option<(String, &'static str)>, StoreError> {
+        if !self.exists() {
+            return Ok(None);
+        }
+        let mut connection = self.open_read_only()?;
+        self.incompatible_migration_on_connection(&mut connection)
+    }
+
+    /// Whether this store has any embedded migrations not yet recorded in
+    /// `refinery_schema_history`, read without writing anything.
+    #[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+    pub(crate) fn has_pending_migrations(&self) -> Result<bool, StoreError> {
+        if !self.exists() {
+            return Ok(true);
+        }
+        let mut connection = self.open_read_only()?;
+        let has_history = connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+                WHERE type = 'table' AND name = 'refinery_schema_history')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|source| StoreError::OpenSqlite {
+                path: self.config.path.clone(),
+                source,
+            })?;
+        if !has_history {
+            return Ok(true);
+        }
+        let runner = self.schema.runner();
+        let applied = runner
+            .get_applied_migrations(&mut connection)
+            .map_err(|source| StoreError::MigrateSqlite {
+                path: self.config.path.clone(),
+                subsystem: self.schema.name(),
+                source,
+            })?;
+        Ok(runner
+            .get_migrations()
             .iter()
-            .find(|applied| {
-                runner
-                    .get_migrations()
-                    .iter()
-                    .any(|embedded| embedded.version() == applied.version() && embedded != *applied)
-            })
-            .map(ToString::to_string))
+            .any(|embedded| !applied.iter().any(|m| m.version() == embedded.version())))
     }
 
     pub(crate) fn open(&self) -> Result<Connection, StoreError> {
@@ -465,16 +557,80 @@ impl RuntimeStores {
         Ok(stores)
     }
 
-    /// Migrates the selected subsystem stores, and the webhook records with
-    /// the platform's, before any other startup work.
-    ///
-    /// A database whose applied schema differs from this release's, as one a
-    /// different release candidate created, is refused with an error naming
-    /// both releases (see [`StoreError::IncompatibleSchema`]). Every existing
-    /// database is checked before any is migrated or created, so a refused
-    /// start leaves the data directory as it found it.
+    /// Read-only check of every configured store before touching any file or
+    /// acquiring any lease. Refuses databases whose baseline differs or that
+    /// carry newer-release migrations in their subsystem band.
+    pub(crate) fn check_compatibility(&self) -> Result<(), StoreError> {
+        self.check_stores_compatibility([
+            &self.platform,
+            &self.webhooks,
+            &self.jobs,
+            &self.health,
+            &self.events,
+        ])
+    }
+
+    fn check_stores_compatibility<'a>(
+        &self,
+        stores: impl IntoIterator<Item = &'a Option<SqliteStore>>,
+    ) -> Result<(), StoreError> {
+        for store in stores.into_iter().flatten() {
+            if let Some((migration, reason)) = store.incompatible_migration()? {
+                return Err(StoreError::IncompatibleSchema {
+                    subsystem: store.schema.name(),
+                    migration,
+                    reason,
+                    release: env!("CARGO_PKG_VERSION"),
+                    installed: self.installed_release(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Migrates the store(s) owned by `group` once compatibility has been
+    /// checked across the group.
+    pub(crate) fn migrate_group(
+        &self,
+        group: crate::ownership::OwnerGroup,
+    ) -> Result<(), StoreError> {
+        use crate::ownership::OwnerGroup;
+        match group {
+            OwnerGroup::Platform => {
+                let stores = [&self.platform, &self.webhooks];
+                self.check_stores_compatibility(stores)?;
+                for store in stores.into_iter().flatten() {
+                    store.migrate()?;
+                }
+            }
+            OwnerGroup::Jobs => {
+                self.check_stores_compatibility([&self.jobs])?;
+                if let Some(store) = &self.jobs {
+                    store.migrate()?;
+                }
+            }
+            OwnerGroup::Health => {
+                self.check_stores_compatibility([&self.health])?;
+                if let Some(store) = &self.health {
+                    store.migrate()?;
+                }
+            }
+            OwnerGroup::Events => {
+                self.check_stores_compatibility([&self.events])?;
+                if let Some(store) = &self.events {
+                    store.migrate()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Migrates every configured subsystem store (for offline restore and tests);
+    /// runtime startup migrates per owner group under lease ownership via
+    /// [`Self::migrate_group`].
     pub(crate) fn migrate_all(&self) -> Result<(), StoreError> {
-        let stores = [
+        self.check_compatibility()?;
+        for store in [
             &self.platform,
             &self.webhooks,
             &self.jobs,
@@ -482,18 +638,8 @@ impl RuntimeStores {
             &self.events,
         ]
         .into_iter()
-        .flatten();
-        for store in stores.clone() {
-            if let Some(applied) = store.divergent_migration()? {
-                return Err(StoreError::IncompatibleSchema {
-                    subsystem: store.schema.name(),
-                    migration: applied,
-                    release: env!("CARGO_PKG_VERSION"),
-                    installed: self.installed_release(),
-                });
-            }
-        }
-        for store in stores {
+        .flatten()
+        {
             store.migrate()?;
         }
         Ok(())
@@ -503,7 +649,7 @@ impl RuntimeStores {
     /// package its built-in platform participant was last installed from,
     /// since each release installs its own build of it. `None` when the
     /// platform database cannot tell.
-    fn installed_release(&self) -> Option<String> {
+    pub(crate) fn installed_release(&self) -> Option<String> {
         use trellis_rs::generated::ParticipantDescriptor as _;
         use trellis_runtime_apis::participants::trellis_platform::Participant;
         self.platform
@@ -525,6 +671,7 @@ impl RuntimeStores {
     }
 
     pub(crate) fn check_all(&self) -> Result<(), StoreError> {
+        let installed = self.installed_release();
         for store in [
             &self.platform,
             &self.webhooks,
@@ -535,7 +682,7 @@ impl RuntimeStores {
         .into_iter()
         .flatten()
         {
-            store.check_migrations()?;
+            store.snapshot_and_migrate(installed.clone())?;
         }
         Ok(())
     }

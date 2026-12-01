@@ -147,20 +147,26 @@ where
     C: StoreResourceClient,
     F: Fn(OperationTransferProgress) + Send + Sync + 'static,
 {
+    let transport = session
+        .plan
+        .grant
+        .transport
+        .as_nats_stream()
+        .ok_or_else(|| error("unsupported transfer transport"))?;
     // The provider receives the upload: admit its granted window first.
     let reservation = Arc::new(
         crate::data_plane::budget::ReceiveBudget::process()
-            .reserve(session.plan.grant.window_bytes)
+            .reserve(transport.window_bytes)
             .ok_or_else(|| error("transfer receive capacity exhausted"))?,
     );
     let data = lease
         .nats()
-        .subscribe(session.plan.grant.data_subject.clone())
+        .subscribe(transport.data_subject.clone())
         .await
         .map_err(error)?;
     let control = lease
         .nats()
-        .subscribe(session.plan.grant.control_subject.clone())
+        .subscribe(transport.control_subject.clone())
         .await
         .map_err(error)?;
     lease.nats().flush().await.map_err(error)?;
@@ -201,22 +207,28 @@ pub async fn spawn_stream_upload_endpoint<F>(
 where
     F: Fn(OperationTransferProgress) + Send + Sync + 'static,
 {
+    let transport = session
+        .plan
+        .grant
+        .transport
+        .as_nats_stream()
+        .ok_or_else(|| error("unsupported transfer transport"))?;
     // The provider receives the upload: admit its granted window first. The
     // handler's reader shares the reservation: frames it has not read yet stay
     // admitted after the endpoint itself ends.
     let reservation = Arc::new(
         crate::data_plane::budget::ReceiveBudget::process()
-            .reserve(session.plan.grant.window_bytes)
+            .reserve(transport.window_bytes)
             .ok_or_else(|| error("transfer receive capacity exhausted"))?,
     );
     let data = lease
         .nats()
-        .subscribe(session.plan.grant.data_subject.clone())
+        .subscribe(transport.data_subject.clone())
         .await
         .map_err(error)?;
     let control = lease
         .nats()
-        .subscribe(session.plan.grant.control_subject.clone())
+        .subscribe(transport.control_subject.clone())
         .await
         .map_err(error)?;
     lease.nats().flush().await.map_err(error)?;
@@ -292,6 +304,11 @@ where
     F: Fn(OperationTransferProgress) + Send + Sync + 'static,
 {
     let grant = session.plan.grant.clone();
+    let grant_transport = grant
+        .transport
+        .as_nats_stream()
+        .ok_or_else(|| error("unsupported transfer transport"))?;
+    let signal_subject = &grant_transport.signal_subject;
     let observation = telemetry::observation(TransferDirection::Send, "provider");
     let admission = &session.plan.admission;
     let digest = admission
@@ -403,7 +420,7 @@ where
                         lease.nats(),
                         &client,
                         &local.guard,
-                        &grant.signal_subject,
+                        signal_subject,
                         TransferDirection::Send,
                         TransferSignal::Credit {
                             format: TransferFormat::V1,
@@ -443,7 +460,7 @@ where
                             &message,
                             &descriptor,
                             &grant.provider.connection_id,
-                            &grant.signal_subject,
+                            signal_subject,
                         )
                         .await
                     {
@@ -477,11 +494,14 @@ where
                                 return Err(error("upload activation conflict"));
                             }
                             if !activated {
-                                session.plan.grant.max_frame_bytes = session
+                                let transport = session
                                     .plan
                                     .grant
-                                    .max_frame_bytes
-                                    .min(receive_max_frame_bytes);
+                                    .transport
+                                    .as_nats_stream_mut()
+                                    .ok_or_else(|| error("unsupported transfer transport"))?;
+                                transport.max_frame_bytes =
+                                    transport.max_frame_bytes.min(receive_max_frame_bytes);
                                 if let Some(store) = store.take() {
                                     session.start(store)?;
                                 } else if !stream {
@@ -490,11 +510,18 @@ where
                                 activated = true;
                                 activate_body = Some(message.payload.clone());
                             }
+                            let negotiated_max_frame_bytes = session
+                                .plan
+                                .grant
+                                .transport
+                                .as_nats_stream()
+                                .ok_or_else(|| error("unsupported transfer transport"))?
+                                .max_frame_bytes;
                             publish_signal(
                                 lease.nats(),
                                 &client,
                                 &local.guard,
-                                &grant.signal_subject,
+                                signal_subject,
                                 TransferDirection::Send,
                                 TransferSignal::Activated {
                                     format: TransferFormat::V1,
@@ -507,9 +534,9 @@ where
                                             .ok_or_else(|| error("headers missing"))?,
                                         "request-id",
                                     )?,
-                                    max_frame_bytes: session.plan.grant.max_frame_bytes,
-                                    window_frames: grant.window_frames,
-                                    window_bytes: grant.window_bytes,
+                                    max_frame_bytes: negotiated_max_frame_bytes,
+                                    window_frames: grant_transport.window_frames,
+                                    window_bytes: grant_transport.window_bytes,
                                 },
                             )
                             .await?;
@@ -528,7 +555,7 @@ where
                                 lease.nats(),
                                 &client,
                                 &local.guard,
-                                &grant.signal_subject,
+                                signal_subject,
                                 TransferDirection::Send,
                                 TransferSignal::Cancelled {
                                     format: TransferFormat::V1,
@@ -557,7 +584,7 @@ where
                             &message,
                             &descriptor,
                             &grant.provider.connection_id,
-                            &grant.signal_subject,
+                            signal_subject,
                         )
                         .await
                         .is_err()
@@ -644,7 +671,7 @@ where
                                                         &message,
                                                         &descriptor,
                                                         &grant.provider.connection_id,
-                                                        &grant.signal_subject,
+                                                        signal_subject,
                                                     )
                                                     .await
                                                     .is_err()
@@ -684,7 +711,7 @@ where
                                 lease.nats(),
                                 &client,
                                 &local.guard,
-                                &grant.signal_subject,
+                                signal_subject,
                                 TransferDirection::Send,
                                 TransferSignal::Credit {
                                     format: TransferFormat::V1,
@@ -717,7 +744,7 @@ where
                                 lease.nats(),
                                 &client,
                                 &local.guard,
-                                &grant.signal_subject,
+                                signal_subject,
                                 TransferDirection::Send,
                                 TransferSignal::Committed {
                                     format: TransferFormat::V1,
@@ -745,7 +772,7 @@ where
             lease.nats(),
             &client,
             &local.guard,
-            &grant.signal_subject,
+            signal_subject,
             TransferDirection::Send,
             TransferSignal::Error {
                 format: TransferFormat::V1,
@@ -769,9 +796,14 @@ pub async fn spawn_download_transfer_endpoint<C>(
 where
     C: StoreResourceClient,
 {
+    let transport = plan
+        .grant
+        .transport
+        .as_nats_stream()
+        .ok_or_else(|| error("unsupported transfer transport"))?;
     let control = lease
         .nats()
-        .subscribe(plan.grant.control_subject.clone())
+        .subscribe(transport.control_subject.clone())
         .await
         .map_err(error)?;
     lease.nats().flush().await.map_err(error)?;
@@ -797,9 +829,14 @@ pub async fn spawn_stream_download_endpoint<R>(
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
+    let transport = plan
+        .grant
+        .transport
+        .as_nats_stream()
+        .ok_or_else(|| error("unsupported transfer transport"))?;
     let control = lease
         .nats()
-        .subscribe(plan.grant.control_subject.clone())
+        .subscribe(transport.control_subject.clone())
         .await
         .map_err(error)?;
     lease.nats().flush().await.map_err(error)?;
@@ -865,12 +902,14 @@ pub fn plan_upload_transfer_grant(
             expires_at: args.expires_at.into(),
             provider,
             consumer,
-            data_subject: subject(TransferSubjectKind::UploadData)?,
-            control_subject: subject(TransferSubjectKind::Control)?,
-            signal_subject: subject(TransferSubjectKind::Signal)?,
-            max_frame_bytes,
-            window_frames,
-            window_bytes,
+            transport: TransferTransport::NatsStream(NatsStreamTransferTransport {
+                data_subject: subject(TransferSubjectKind::UploadData)?,
+                control_subject: subject(TransferSubjectKind::Control)?,
+                signal_subject: subject(TransferSubjectKind::Signal)?,
+                max_frame_bytes,
+                window_frames,
+                window_bytes,
+            }),
             max_bytes,
             content_type: args.content_type.map(Into::into),
             metadata: args.metadata,
@@ -941,12 +980,14 @@ pub fn plan_download_transfer_grant(
                 connection_id: args.consumer_connection_id.into(),
                 session_key: args.session_key.into(),
             },
-            data_subject: subject(TransferSubjectKind::DownloadData)?,
-            control_subject: subject(TransferSubjectKind::Control)?,
-            signal_subject: subject(TransferSubjectKind::Signal)?,
-            max_frame_bytes,
-            window_frames: TRANSFER_WINDOW_FRAMES,
-            window_bytes: TRANSFER_WINDOW_BYTES,
+            transport: TransferTransport::NatsStream(NatsStreamTransferTransport {
+                data_subject: subject(TransferSubjectKind::DownloadData)?,
+                control_subject: subject(TransferSubjectKind::Control)?,
+                signal_subject: subject(TransferSubjectKind::Signal)?,
+                max_frame_bytes,
+                window_frames: TRANSFER_WINDOW_FRAMES,
+                window_bytes: TRANSFER_WINDOW_BYTES,
+            }),
             info: args.info,
         },
     })

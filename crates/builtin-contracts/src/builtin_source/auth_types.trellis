@@ -614,8 +614,10 @@ model AuthRuntimeDiagnosticsResponse {
   status: AuthDiagnosticsStatus;
   server: AuthDiagnosticsServer;
   health: AuthDiagnosticsHealth;
-  jetstream: AuthDiagnosticsJetStream;
-  disk: AuthDiagnosticsDisk;
+  /// JetStream usage against its limits, when this installation uses JetStream.
+  jetstream?: AuthDiagnosticsJetStream;
+  /// Free and total space of the file system holding the local Auth database, when local storage is used.
+  disk?: AuthDiagnosticsDisk;
   certificates: AuthDiagnosticsCertificates;
   failures: AuthDiagnosticsFailures;
   work: AuthDiagnosticsWork;
@@ -1119,7 +1121,7 @@ model AuthServiceBundleInstance {
 model AuthServiceBundleResource {
   kind: AuthResourceKind;
   name: string;
-  /// Stored entries: KV revisions, store chunks, or unfinished jobs.
+  /// Stored entries: KV revisions, store objects, or unfinished jobs.
   messages: uint64;
   bytes: uint64;
 }

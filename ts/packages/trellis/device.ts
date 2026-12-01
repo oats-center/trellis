@@ -594,7 +594,7 @@ export async function connectDeviceWithDeps<TContract extends DeviceContract>(
           session.oauthGrantId !== assignment.oauthGrantId ||
           session.scope.clientId !== assignment.clientId ||
           session.trust.instanceId !== args.trellisInstanceId ||
-          session.trust.account !== args.audienceNatsAccount
+          session.trust.account !== args.transportAudience
         )
           throw new Error("CompanionAssignmentMismatch");
         try {

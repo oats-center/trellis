@@ -30,8 +30,8 @@ pub enum SessionResponseKind {
 pub struct SessionResponse {
     /// Pinned installation identity.
     pub trellis_instance_id: String,
-    /// Pinned public NATS account.
-    pub audience_nats_account: String,
+    /// Pinned transport audience.
+    pub transport_audience: String,
     /// Immutable provider authority digest.
     pub provider_authority_digest: String,
     /// Auth-issued provider action certificate digest.
@@ -89,7 +89,7 @@ pub(crate) fn response_signing_digest_sha256(
     payload_sha256: &[u8; 32],
 ) -> Result<[u8; 32], ProtocolError> {
     validate_text(&response.trellis_instance_id, &["trellisInstanceId"])?;
-    validate_text(&response.audience_nats_account, &["audienceNatsAccount"])?;
+    validate_text(&response.transport_audience, &["transportAudience"])?;
     crate::validate_api_id(&response.api_id)?;
     validate_text(&response.action, &["action"])?;
     validate_subject(&response.subject)?;
@@ -120,7 +120,7 @@ pub(crate) fn response_signing_digest_sha256(
     for component in [
         MESSAGE_RESPONSE_DOMAIN_V1.as_bytes(),
         response.trellis_instance_id.as_bytes(),
-        response.audience_nats_account.as_bytes(),
+        response.transport_audience.as_bytes(),
         provider.as_slice(),
         certificate.as_slice(),
         response.api_id.as_bytes(),
@@ -221,7 +221,7 @@ pub fn verify_session_response(
     certificate.check_at(
         input.certificate_issuer,
         &provider.trellis_instance_id,
-        &provider.audience_nats_account,
+        &provider.transport_audience,
         input.policy.now_unix_seconds,
     )?;
     let certificate_digest = certificate.digest();
@@ -263,7 +263,7 @@ pub fn verify_session_response(
         ));
     }
     if response.trellis_instance_id != provider.trellis_instance_id
-        || response.audience_nats_account != provider.audience_nats_account
+        || response.transport_audience != provider.transport_audience
         || response.provider_authority_digest != input.provider.digest()
         || response.provider_certificate_digest != certificate_digest
         || response.api_id != request.api_id

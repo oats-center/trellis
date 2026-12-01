@@ -11,7 +11,7 @@
 //! could not read as a problem instead of failing the report: a read that
 //! failed never passes for an empty one.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -115,8 +115,8 @@ pub(crate) fn register_rpc<P: trellis_rs::generated::ParticipantDescriptor>(
         let oauth = Arc::clone(&oauth);
         let diagnostics = diagnostics.clone();
         async move {
-            caller(&context, None).map_err(rpc_error)?;
-            report(oauth, diagnostics).await.map_err(rpc_error)
+            let actor = caller(&context, None).map_err(rpc_error)?;
+            report(oauth, diagnostics, actor).await.map_err(rpc_error)
         }
     });
 }
@@ -124,11 +124,21 @@ pub(crate) fn register_rpc<P: trellis_rs::generated::ParticipantDescriptor>(
 async fn report(
     oauth: Arc<OAuthEngine>,
     diagnostics: Diagnostics,
+    actor: String,
 ) -> Result<AuthRuntimeDiagnosticsResponse, AuthError> {
     let now = OffsetDateTime::now_utc();
     let config = Arc::clone(&diagnostics.config);
-    let stored =
-        blocking(move || Ok::<_, AuthError>(stored_sections(&oauth, &config, now))).await?;
+    let stored = blocking(move || {
+        oauth.server.store().authority.read(|connection| {
+            super::SqliteAuthorizationStore::require_capability(
+                connection,
+                &actor,
+                "trellis.auth.v1:diagnostics.read",
+            )
+        })?;
+        Ok::<_, AuthError>(stored_sections(&oauth, &config, now))
+    })
+    .await?;
     let jetstream = jetstream(&diagnostics).await;
     let server = section(
         &[],
@@ -148,19 +158,21 @@ async fn report(
     let certificates = certificates(&diagnostics.config, now);
     let failures = failures(now);
     let sections = [
-        ("server", server),
-        ("health", stored.health),
-        ("jetstream", jetstream),
+        ("server", Some(server)),
+        ("health", Some(stored.health)),
+        ("jetstream", Some(jetstream)),
         ("disk", stored.disk),
-        ("certificates", certificates),
-        ("failures", failures),
-        ("work", stored.work),
+        ("certificates", Some(certificates)),
+        ("failures", Some(failures)),
+        ("work", Some(stored.work)),
     ];
     let mut response = json!({ "asOf": rfc3339(now) });
     let mut worst = Status::Ok;
-    for (name, (status, value)) in sections {
-        worst = worst.max(status);
-        response[name] = value;
+    for (name, entry) in sections {
+        if let Some((status, value)) = entry {
+            worst = worst.max(status);
+            response[name] = value;
+        }
     }
     response["status"] = json!(worst.as_str());
     serde_json::from_value(response).map_err(|error| AuthError::Invalid(error.to_string()))
@@ -169,7 +181,7 @@ async fn report(
 /// The sections read from the databases, on the blocking pool.
 struct Stored {
     health: (Status, Value),
-    disk: (Status, Value),
+    disk: Option<(Status, Value)>,
     work: (Status, Value),
 }
 
@@ -610,15 +622,15 @@ fn disk_status(free: u64, total: u64) -> Status {
 
 /// Free and total space of the file system holding the Trellis data
 /// directory, the Auth database's folder, judged by [`disk_status`].
-fn disk(config: &RuntimeConfig) -> (Status, Value) {
-    let mut findings = Findings::new();
+fn disk(config: &RuntimeConfig) -> Option<(Status, Value)> {
     let path = match config.platform_storage_backend() {
         Ok(StorageBackend::Sqlite(sqlite)) => sqlite
             .path
             .parent()
             .map_or_else(|| sqlite.path.clone(), Path::to_path_buf),
-        _ => PathBuf::new(),
+        _ => return None,
     };
+    let mut findings = Findings::new();
     let space = file_system_space(&path);
     match space {
         Some((free, total)) if total > 0 => {
@@ -643,21 +655,21 @@ fn disk(config: &RuntimeConfig) -> (Status, Value) {
             format!("the free space of {} could not be read", path.display()),
         )),
     }
-    section(
+    Some(section(
         &findings,
         json!({
             "path": path.display().to_string(),
             "free": space.map(|(free, _)| free.to_string()),
             "total": space.map(|(_, total)| total.to_string()),
         }),
-    )
+    ))
 }
 
 /// Bytes available to the server and the file system's size.
 #[cfg(unix)]
 // The `statvfs` field types differ between platforms; on some they are `u64`.
 #[allow(clippy::unnecessary_cast)]
-fn file_system_space(path: &Path) -> Option<(u64, u64)> {
+pub(super) fn file_system_space(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt as _;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -676,7 +688,7 @@ fn file_system_space(path: &Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(not(unix))]
-fn file_system_space(_path: &Path) -> Option<(u64, u64)> {
+pub(super) fn file_system_space(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 

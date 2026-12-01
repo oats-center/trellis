@@ -5,6 +5,15 @@ name: Pipeline
 # it; renaming it requires updating those publisher settings first.
 on:
   workflow_dispatch:
+    inputs:
+      runtime_profile:
+        description: Cargo profile for trellis and trellis-server binaries (release is always used on release/v* branches)
+        required: false
+        type: choice
+        default: dev
+        options:
+          - dev
+          - release
   push:
     branches:
       - main
@@ -24,7 +33,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_HTTP_MULTIPLEXING: false
   REGISTRY: ghcr.io
-  RUNTIME_PROFILE: ${{ startsWith(github.ref, 'refs/heads/release/v') && 'release' || 'dev' }}
+  RUNTIME_PROFILE: ${{ (startsWith(github.ref, 'refs/heads/release/v') || (github.event_name == 'workflow_dispatch' && inputs.runtime_profile == 'release')) && 'release' || 'dev' }}
   # CI debug/test artifacts retain file-and-line backtraces, not full DWARF.
   # Production release optimization and debug assertions remain unchanged.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -284,11 +293,10 @@ jobs:
         if: runner.environment == 'self-hosted'
         run: |
           git clean -ffdx --exclude=/target/
-          if [ -n "${TRELLIS_CI_TARGET_ROOT:-}" ]; then
-            mkdir -p "$TRELLIS_CI_TARGET_ROOT/$GITHUB_JOB"
-            [ -L target ] || rm -rf target
-            ln -sfn "$TRELLIS_CI_TARGET_ROOT/$GITHUB_JOB" target
-          fi
+          cache="${TRELLIS_CI_TARGET_ROOT:-$RUNNER_TOOL_CACHE/trellis/$GITHUB_REPOSITORY}/$GITHUB_JOB"
+          mkdir -p "$cache"
+          [ -L target ] || rm -rf target
+          ln -sfn "$cache" target
 
       - name: Restore pipeline inputs
         uses: ./.github/actions/check-inputs
@@ -412,18 +420,11 @@ jobs:
           # A self-hosted runner keeps target/ so Cargo rebuilds only what changed.
           clean: ${{ runner.environment == 'github-hosted' }}
 
-      # Keep the build output, never stale generated files or downloads. A
-      # runner whose environment sets TRELLIS_CI_TARGET_ROOT shares each job's
-      # target/ with the other runners on its host.
-      - name: Remove untracked files except target/
+      # Keep the build output, never stale generated files or downloads. Build runs
+      # Cargo exclusively inside Docker BuildKit, so it needs no host target/.
+      - name: Remove untracked files
         if: runner.environment == 'self-hosted'
-        run: |
-          git clean -ffdx --exclude=/target/
-          if [ -n "${TRELLIS_CI_TARGET_ROOT:-}" ]; then
-            mkdir -p "$TRELLIS_CI_TARGET_ROOT/$GITHUB_JOB"
-            [ -L target ] || rm -rf target
-            ln -sfn "$TRELLIS_CI_TARGET_ROOT/$GITHUB_JOB" target
-          fi
+        run: git clean -ffdx
 
       - name: Restore pipeline inputs
         uses: ./.github/actions/check-inputs
@@ -458,6 +459,7 @@ jobs:
           rm -rf "$staging"
           mkdir -p "$staging"
           cp "$RUNNER_TEMP/release/trellis" "$RUNNER_TEMP/release/trellis-server" "$staging/"
+          printf '%s\n' "$RUNTIME_PROFILE" > "$staging/runtime-profile"
           bash scripts/acquire-test-nats.sh --dest "$staging/nats"
           tar -C "$staging" -czf "$RUNNER_TEMP/runtime-binaries.tar.gz" .
           version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f 2)"
@@ -509,10 +511,15 @@ jobs:
           protocol-wasm: true
           portal: true
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Build runtime binaries with the selected profile
         run: |
           set -euo pipefail
-          docker buildx build --builder default --pull \
+          docker buildx build --pull \
+            --cache-from "type=gha,scope=arm64-${RUNTIME_PROFILE}" \
+            --cache-to "type=gha,mode=max,scope=arm64-${RUNTIME_PROFILE}" \
             --build-arg BUILD_PROFILE="$RUNTIME_PROFILE" \
             --file crates/runtime/Containerfile.build \
             --output "type=local,dest=$RUNNER_TEMP/release" \
@@ -1041,11 +1048,10 @@ jobs:
         if: runner.environment == 'self-hosted'
         run: |
           git clean -ffdx --exclude=/target/
-          if [ -n "${TRELLIS_CI_TARGET_ROOT:-}" ]; then
-            mkdir -p "$TRELLIS_CI_TARGET_ROOT/$GITHUB_JOB"
-            [ -L target ] || rm -rf target
-            ln -sfn "$TRELLIS_CI_TARGET_ROOT/$GITHUB_JOB" target
-          fi
+          cache="${TRELLIS_CI_TARGET_ROOT:-$RUNNER_TOOL_CACHE/trellis/$GITHUB_REPOSITORY}/$GITHUB_JOB"
+          mkdir -p "$cache"
+          [ -L target ] || rm -rf target
+          ln -sfn "$cache" target
 
       - name: Download generated artifacts
         uses: actions/download-artifact@v8

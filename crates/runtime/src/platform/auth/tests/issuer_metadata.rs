@@ -20,7 +20,7 @@ fn public_metadata_retains_signed_cutoff_and_authenticates_rotated_issuer_withou
     .unwrap();
     let request = IssuerMetadataRequest {
         trellis_instance_id: f.store.settings.instance_id.clone(),
-        audience_nats_account: f.store.settings.account.clone(),
+        transport_audience: f.store.settings.account.clone(),
         request_nonce: URL_SAFE_NO_PAD.encode([27; 16]),
         query: IssuerMetadataQuery::AuthorityStatus {
             authorization_session_id: issued.authority.unsigned.authorization_session_id.clone(),
@@ -68,7 +68,7 @@ fn public_metadata_retains_signed_cutoff_and_authenticates_rotated_issuer_withou
     assert!(verify_session_authority(SessionAuthorityVerificationInput {
         issuer: &original,
         trellis_instance_id: &f.store.settings.instance_id,
-        audience_nats_account: &f.store.settings.account,
+        transport_audience: &f.store.settings.account,
         authority: &issued.authority,
         policy: &policy,
         purpose: SessionAuthorityPurpose::Live,

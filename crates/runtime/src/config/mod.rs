@@ -25,6 +25,7 @@ pub const EVENT_STREAM_RETENTION_DAYS: u32 = 7;
 
 /// TOML runtime configuration for `trellis-server`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
     /// Human-readable Trellis instance name.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -933,6 +934,7 @@ pub(crate) fn warn_oauth_cookie_isolation(oauth: &Url, application: &Url) {
 
 /// Optional host path-root overrides from the `[paths]` config section.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuntimePathsConfig {
     /// Default root for subsystem databases and other durable data.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1082,6 +1084,7 @@ impl RuntimePathDefaults {
 
 /// HTTP listener configuration for the runtime.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct HttpConfig {
     /// TCP port for the HTTP server.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1127,6 +1130,7 @@ impl CanonicalOrigin {
 
 /// NATS configuration for runtime connections and auth callout material.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct NatsConfig {
     /// `trellis-server` starts and stops the NATS server described by
     /// `nats.conf` beside the config file. Off, it connects to `servers`.
@@ -1239,6 +1243,7 @@ impl std::fmt::Debug for ResolvedNatsAuthCalloutConfig {
 
 /// Browser/client connection hints emitted by the runtime.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientConfig {
     /// WebSocket NATS server URLs for browser clients.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1250,6 +1255,7 @@ pub struct ClientConfig {
 
 /// Runtime lease configuration.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct LeasesConfig {
     /// NATS KV bucket used for runtime leases.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1320,6 +1326,7 @@ pub struct ResolvedLeasesConfig {
 
 /// Runtime authentication configuration.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// Optional external profile-image resolution policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1482,6 +1489,7 @@ pub struct TlsConfig {
 /// Authorization context-runtime policy. The issuer's signing seed is
 /// `authorization_issuer_seed` in `secrets.toml`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorizationConfig {
     /// Maximum newly issued context lifetime in seconds.
     pub context_lifetime_seconds: u64,
@@ -1558,6 +1566,7 @@ fn refuse_local_identity<'de, D: serde::Deserializer<'de>>(
 
 /// Configuration for a built-in runtime subsystem.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubsystemConfig {
     /// Storage configuration for the subsystem.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1583,6 +1592,7 @@ pub struct SubsystemConfig {
 
 /// Storage configuration for a built-in runtime subsystem.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     /// Storage backend kind. Only `sqlite` is implemented today.
     pub kind: String,

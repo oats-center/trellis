@@ -336,7 +336,7 @@ export async function sessionResponseSigningDigest(
       lengthPrefixed([
         encoder.encode(MESSAGE_RESPONSE_DOMAIN_V1),
         encoder.encode(response.trellisInstanceId),
-        encoder.encode(response.audienceNatsAccount),
+        encoder.encode(response.transportAudience),
         fixed(response.providerAuthorityDigest, 32, "providerAuthorityDigest"),
         fixed(
           response.providerCertificateDigest,

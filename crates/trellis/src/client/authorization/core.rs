@@ -223,7 +223,7 @@ impl AuthorizationVerificationCore {
         input.catalog.check(
             input.catalog_issuer,
             &body.trellis_instance_id,
-            &body.audience_nats_account,
+            &body.transport_audience,
         )?;
         if input.request.api_id != input.catalog.api_id
             || input.request.action != input.action.name
@@ -257,7 +257,7 @@ impl AuthorizationVerificationCore {
         input.catalog.check(
             input.catalog_issuer,
             &body.trellis_instance_id,
-            &body.audience_nats_account,
+            &body.transport_audience,
         )?;
         let mut authorized = input
             .catalog

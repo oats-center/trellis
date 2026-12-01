@@ -142,40 +142,22 @@ pub(crate) fn map_query_error(error: EventsQueryError) -> ServerError {
         EventsQueryError::EventNotFound {
             event_id,
             stream_sequence,
-        } => {
-            let id = event_id
-                .clone()
-                .unwrap_or_else(|| stream_sequence.unwrap_or_default().to_string());
-            ServerError::DeclaredRpc(DeclaredRpcError::new(
-                "NotFoundError",
-                "Event not found",
-                [
-                    ("type", serde_json::json!("NotFoundError")),
-                    ("id", serde_json::json!(id)),
-                    ("message", serde_json::json!("Event not found")),
-                    (
-                        "context",
-                        serde_json::json!({
-                            "eventId": event_id,
-                            "streamSequence": stream_sequence,
-                        }),
-                    ),
-                ],
-            ))
-        }
+        } => ServerError::DeclaredRpc(DeclaredRpcError::new(
+            "NotFoundError",
+            "Event not found",
+            [(
+                "context",
+                serde_json::json!({
+                    "eventId": event_id,
+                    "streamSequence": stream_sequence,
+                }),
+            )],
+        )),
         EventsQueryError::ConsumerNotFound(name) => {
             ServerError::DeclaredRpc(DeclaredRpcError::new(
                 "NotFoundError",
                 format!("Consumer '{name}' not found"),
-                [
-                    ("type", serde_json::json!("NotFoundError")),
-                    ("id", serde_json::json!(name)),
-                    (
-                        "message",
-                        serde_json::json!(format!("Consumer '{name}' not found")),
-                    ),
-                    ("context", serde_json::json!({ "resourceId": name })),
-                ],
+                [("context", serde_json::json!({ "resourceId": name }))],
             ))
         }
         EventsQueryError::Validation { field, details } => {

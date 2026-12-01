@@ -16,7 +16,6 @@ type HealthStatusChangedEventSummary = string(max_length=1024);
 type HealthWatchRequestContractIdsItem = string(min_length=1, max_length=256);
 type HealthWatchRequestDeploymentIdsItem = string(min_length=1, max_length=128);
 type HealthWatchRequestInstanceIdsItem = string(min_length=1, max_length=128);
-type HealthNotFoundErrorDataId = string(min_length=1);
 type HealthNotFoundErrorDataResource = string(min_length=1);
 type HealthHeartbeatSampleChecksItemError = string(max_length=1024);
 type HealthHeartbeatSampleChecksItemLatencyMs = number(min=0, max=3600000);
@@ -126,7 +125,6 @@ type JobsWorkbenchJobRowId = string(min_length=1);
 type JobsWorkbenchJobRowMaxTries = int64(min=1);
 type JobsWorkbenchJobRowService = string(min_length=1);
 type JobsWorkbenchJobRowType = string(min_length=1);
-type JobsNotFoundErrorDataId = string(min_length=1);
 type JobsNotFoundErrorDataJobId = string(min_length=1);
 type JobsNotFoundErrorDataResource = string(min_length=1);
 type JobConcurrencyKey = string(min_length=1);
@@ -561,12 +559,7 @@ model HealthWatchRequest {
 }
 
 model HealthNotFoundErrorData {
-  context?: HealthNotFoundErrorDataContext;
-  id: HealthNotFoundErrorDataId;
-  message: string;
   resource: HealthNotFoundErrorDataResource;
-  traceId?: string;
-  type: HealthNotFoundErrorDataType;
 }
 
 model HealthHeartbeatSampleChecksItem {
@@ -705,10 +698,6 @@ model HealthWatchFrameValue2 {
   changes?: list<HealthWatchFrameValue2ChangesItem>;
   projectionRevision: uint64;
   type: HealthWatchFrameValue2Type;
-}
-
-model HealthNotFoundErrorDataContext {
-
 }
 
 model HealthHeartbeatSampleChecksItemInfo {
@@ -859,10 +848,6 @@ enum HealthStatusChangedEventStatus {
 enum HealthWatchRequestParticipantKinds {
   service;
   device;
-}
-
-enum HealthNotFoundErrorDataType {
-  NotFoundError;
 }
 
 enum HealthHeartbeatSampleChecksItemStatus {
@@ -1619,13 +1604,8 @@ model JobsWorkbenchStats {
 }
 
 model JobsNotFoundErrorData {
-  context?: JobsNotFoundErrorDataContext;
-  id: JobsNotFoundErrorDataId;
   jobId?: JobsNotFoundErrorDataJobId;
-  message: string;
   resource: JobsNotFoundErrorDataResource;
-  traceId?: string;
-  type: JobsNotFoundErrorDataType;
 }
 
 model JobConcurrency {
@@ -2157,10 +2137,6 @@ model JobsWorkbenchJobRowWaitingOnItem {
   label?: JobsWorkbenchJobRowWaitingOnItemLabel;
   startedAt: string;
   target: JobsWorkbenchJobRowWaitingOnItemTarget;
-}
-
-model JobsNotFoundErrorDataContext {
-
 }
 
 model JobWaitingOnItemTarget {
@@ -3172,10 +3148,6 @@ enum JobsWorkbenchJobRowState {
   dismissed;
 }
 
-enum JobsNotFoundErrorDataType {
-  NotFoundError;
-}
-
 enum JobLogsItemLevel {
   info;
   warn;
@@ -3918,13 +3890,6 @@ model EventsWatchRequest {
   subject?: string;
 }
 
-model EventsNotFoundErrorData {
-  context?: EventsNotFoundErrorDataContext;
-  id: string;
-  message: string;
-  type: EventsNotFoundErrorDataType;
-}
-
 model EventsMetricsResponseBucketsItem {
   byResolution: EventsMetricsResponseBucketsItemByResolution;
   byVerificationStatus: EventsMetricsResponseBucketsItemByVerificationStatus;
@@ -3958,12 +3923,6 @@ model EventsQueryRequestIncludeEventTypesItem {
 model EventsQueryRequestSort {
   direction: EventsSortDirection;
   field: EventsSortField;
-}
-
-model EventsNotFoundErrorDataContext {
-  eventId?: string;
-  resourceId?: string;
-  streamSequence?: uint64;
 }
 
 model EventsDeadLetterCounts {
@@ -4082,9 +4041,6 @@ enum EventsRowVerificationStatus {
   verified;
 }
 
-enum EventsNotFoundErrorDataType {
-  NotFoundError;
-}
 model JobsHistoryRequest {
   queue: string;
   jobId: string;

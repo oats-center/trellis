@@ -186,7 +186,7 @@ mod tests {
         let _server = serve(
             serde_json::json!({
                 "http":{"public_origin":trellis},
-                "auth":{"instance_id":"IN01ARZ3NDEKTSV4RRFFQ69G5FAV","oauth_storage_key_file":"./auth/oauth.key"}
+                "auth":{"instance_id":"IN01ARZ3NDEKTSV4RRFFQ69G5FAV"}
             }),
             listener,
         );
@@ -227,7 +227,7 @@ mod tests {
             serde_json::json!({
                 "http":{"public_origin":trellis},
                 "console":{"enabled":false},
-                "auth":{"instance_id":"IN01ARZ3NDEKTSV4RRFFQ69G5FAV","oauth_storage_key_file":"./auth/oauth.key"}
+                "auth":{"instance_id":"IN01ARZ3NDEKTSV4RRFFQ69G5FAV"}
             }),
             listener,
         );
@@ -254,7 +254,7 @@ mod tests {
             serde_json::json!({
                 "http":{"public_origin":trellis},
                 "console":{"origin":console},
-                "auth":{"instance_id":"IN01ARZ3NDEKTSV4RRFFQ69G5FAV","oauth_storage_key_file":"./auth/oauth.key"}
+                "auth":{"instance_id":"IN01ARZ3NDEKTSV4RRFFQ69G5FAV"}
             }),
             listener,
         );

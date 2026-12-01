@@ -302,4 +302,3 @@ These grow with use and have no policy yet; `Health.Storage` shows their size:
 - Auth database: `auth_session_authorities` gains a permanent row per issued
   authorization context, and authorization sessions, login sessions, grants,
   idempotency results, and resource history have no removal.
-- `events_consumer_samples` is declared but nothing writes it.

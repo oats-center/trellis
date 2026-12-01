@@ -279,7 +279,7 @@ impl SqliteAuthorizationStore {
         }
         let request: IssuerMetadataRequest = serde_json::from_slice(bytes)?;
         if request.trellis_instance_id != self.settings.instance_id
-            || request.audience_nats_account != self.settings.account
+            || request.transport_audience != self.settings.account
         {
             return Err(AuthError::Denied);
         }
@@ -609,7 +609,7 @@ impl SqliteAuthorizationStore {
                     format: ADMISSION_GET_DOMAIN_V1.into(),
                     issuer_key_id: plan.issuer.key_id.clone(),
                     trellis_instance_id: self.settings.instance_id.clone(),
-                    audience_nats_account: self.settings.account.clone(),
+                    transport_audience: self.settings.account.clone(),
                     runtime_id: request.request.runtime_id,
                     request_nonce: request.request.request_nonce,
                     request_subject: subject.into(),
@@ -668,7 +668,7 @@ pub(super) fn ensure_first_reply_fits(
         format: ADMISSION_GET_DOMAIN_V1.into(),
         issuer_key_id: issuer_key_id.into(),
         trellis_instance_id: settings.instance_id.clone(),
-        audience_nats_account: settings.account.clone(),
+        transport_audience: settings.account.clone(),
         runtime_id: authority.runtime_id.clone(),
         request_nonce: base64::Engine::encode(
             &base64::engine::general_purpose::URL_SAFE_NO_PAD,

@@ -378,10 +378,12 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
         trellis_protocol::ProvisionedAdmission {
             format: trellis_protocol::PROVISIONED_ADMISSION_FORMAT_V1.into(),
             trellis_instance_id: f.store.settings.instance_id.clone(),
-            audience_nats_account: f.store.settings.account.clone(),
+            transport_audience: f.store.settings.account.clone(),
             credential_id: URL_SAFE_NO_PAD.encode(Sha256::digest(public.as_bytes())),
             runtime_id: URL_SAFE_NO_PAD.encode([28; 16]),
-            ephemeral_nkey: ephemeral.public_key(),
+            transport_public_key: trellis_protocol::TransportPublicKey::nkey_ed25519(
+                ephemeral.public_key(),
+            ),
             issued_at: NOW,
             expires_at: NOW + 60,
         },
@@ -888,10 +890,12 @@ async fn public_provision_materializes_empty_and_kv_declarations_before_signed_s
             trellis_protocol::ProvisionedAdmission {
                 format: trellis_protocol::PROVISIONED_ADMISSION_FORMAT_V1.into(),
                 trellis_instance_id: store.settings.instance_id.clone(),
-                audience_nats_account: store.settings.account.clone(),
+                transport_audience: store.settings.account.clone(),
                 credential_id: URL_SAFE_NO_PAD.encode(Sha256::digest(public.as_bytes())),
                 runtime_id: URL_SAFE_NO_PAD.encode([seed; 16]),
-                ephemeral_nkey: ephemeral.public_key(),
+                transport_public_key: trellis_protocol::TransportPublicKey::nkey_ed25519(
+                    ephemeral.public_key(),
+                ),
                 issued_at: NOW,
                 expires_at: NOW + 60,
             },

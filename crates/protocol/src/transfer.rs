@@ -38,10 +38,12 @@ pub const TRANSFER_CREDIT_BYTE_STEP: u64 = 1_048_576;
 pub const TRANSFER_CREDIT_MAX_DELAY_MS: u64 = 25;
 /// NATS payload capacity reserved for proof and descriptor headers.
 pub const TRANSFER_HEADER_RESERVE: u64 = 4_096;
-/// Lifetime of an Operation upload grant. Its expiry ends the transfer, so it
-/// bounds activation and the whole upload in both SDKs.
+/// Lifetime of a staged Operation upload grant. Its expiry ends the transfer,
+/// so it bounds activation and the whole upload in both SDKs.
 pub const TRANSFER_OPERATION_UPLOAD_LIFETIME_SECONDS: u64 = 900;
-/// Largest object an Operation upload grant admits in both SDKs.
+/// Lifetime of a direct `stream;` Operation upload grant (no staging object).
+pub const TRANSFER_OPERATION_STREAM_LIFETIME_SECONDS: u64 = 3_600;
+/// Largest object a staged Operation upload grant admits in both SDKs.
 pub const TRANSFER_OPERATION_UPLOAD_MAX_BYTES: u64 = 536_870_912;
 /// Maximum JSON control, signal or terminal descriptor size.
 pub const MAX_TRANSFER_CONTROL_BYTES: usize = 8_192;
@@ -763,6 +765,49 @@ pub struct TransferOrigin {
     pub action: crate::CatalogActionIdentity,
 }
 
+/// NATS framed-stream transport coordinates for a Transfer v1 session.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct NatsStreamTransferTransport {
+    /// Exact upload or download DATA subject.
+    pub data_subject: String,
+    /// Exact caller control subject.
+    pub control_subject: String,
+    /// Exact provider signal subject.
+    pub signal_subject: String,
+    /// Negotiated maximum raw frame bytes.
+    pub max_frame_bytes: u64,
+    /// Outstanding frame window.
+    pub window_frames: u64,
+    /// Outstanding byte window.
+    pub window_bytes: u64,
+}
+
+/// Tagged transport mechanism carrying bytes and session coordination for a Transfer grant.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum TransferTransport {
+    /// Broker-framed NATS Transfer v1 subjects and negotiated flow window.
+    NatsStream(NatsStreamTransferTransport),
+}
+
+impl TransferTransport {
+    /// Return NATS framed-stream coordinates when this grant uses `nats-stream`.
+    pub fn as_nats_stream(&self) -> Option<&NatsStreamTransferTransport> {
+        match self {
+            Self::NatsStream(transport) => Some(transport),
+        }
+    }
+
+    /// Return mutable NATS framed-stream coordinates when this grant uses `nats-stream`.
+    pub fn as_nats_stream_mut(&mut self) -> Option<&mut NatsStreamTransferTransport> {
+        match self {
+            Self::NatsStream(transport) => Some(transport),
+        }
+    }
+}
+
 /// Caller-to-provider grant payload; direction is owned by [`TransferGrant`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -784,18 +829,8 @@ pub struct TransferSendGrant {
     pub provider: TransferGrantIdentity,
     /// Pinned consumer identity.
     pub consumer: TransferGrantIdentity,
-    /// Exact upload DATA subject.
-    pub data_subject: String,
-    /// Exact caller control subject.
-    pub control_subject: String,
-    /// Exact provider signal subject.
-    pub signal_subject: String,
-    /// Negotiated maximum raw frame bytes.
-    pub max_frame_bytes: u64,
-    /// Outstanding frame window.
-    pub window_frames: u64,
-    /// Outstanding byte window.
-    pub window_bytes: u64,
+    /// Tagged session transport mechanism and negotiated coordinates.
+    pub transport: TransferTransport,
     /// Optional full-object size cap.
     #[serde(
         default,
@@ -840,18 +875,8 @@ pub struct TransferReceiveGrant {
     pub provider: TransferGrantIdentity,
     /// Pinned consumer identity.
     pub consumer: TransferGrantIdentity,
-    /// Exact download DATA subject.
-    pub data_subject: String,
-    /// Exact caller control subject.
-    pub control_subject: String,
-    /// Exact provider signal subject.
-    pub signal_subject: String,
-    /// Negotiated maximum raw frame bytes.
-    pub max_frame_bytes: u64,
-    /// Outstanding frame window.
-    pub window_frames: u64,
-    /// Outstanding byte window.
-    pub window_bytes: u64,
+    /// Tagged session transport mechanism and negotiated coordinates.
+    pub transport: TransferTransport,
     /// Logical metadata authenticated independently at EOF.
     pub info: TransferFileInfo,
 }
@@ -869,55 +894,30 @@ pub enum TransferGrant {
 impl TransferGrant {
     /// Validate exact session coordinates and logical transfer bounds.
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        let origin = match self {
-            Self::Send(grant) => &grant.origin,
-            Self::Receive(grant) => &grant.origin,
-        };
-        crate::validate_api_id(&origin.api_id)?;
-        crate::identifiers::validate_logical_name(&origin.action.name)?;
-        let (
-            service,
-            id,
-            expiry,
-            provider,
-            consumer,
-            data,
-            control,
-            signal,
-            frame,
-            frames,
-            bytes,
-            data_kind,
-        ) = match self {
+        let (origin, service, id, expiry, provider, consumer, transport, data_kind) = match self {
             Self::Send(grant) => (
+                &grant.origin,
                 &grant.service,
                 &grant.transfer_id,
                 &grant.expires_at,
                 &grant.provider,
                 &grant.consumer,
-                &grant.data_subject,
-                &grant.control_subject,
-                &grant.signal_subject,
-                grant.max_frame_bytes,
-                grant.window_frames,
-                grant.window_bytes,
+                &grant.transport,
                 TransferSubjectKind::UploadData,
             ),
             Self::Receive(grant) => (
+                &grant.origin,
                 &grant.service,
                 &grant.transfer_id,
                 &grant.expires_at,
                 &grant.provider,
                 &grant.consumer,
-                &grant.data_subject,
-                &grant.control_subject,
-                &grant.signal_subject,
-                grant.max_frame_bytes,
-                grant.window_frames,
-                grant.window_bytes,
+                &grant.transport,
                 TransferSubjectKind::DownloadData,
             ),
         };
+        crate::validate_api_id(&origin.api_id)?;
+        crate::identifiers::validate_logical_name(&origin.action.name)?;
         if service.is_empty() || service.trim() != service {
             return Err(invalid(
                 "service",
@@ -931,24 +931,32 @@ impl TransferGrant {
             VerifyingKey::from_bytes(&key)
                 .map_err(|_| invalid("sessionKey", "invalid Ed25519 public key"))?;
         }
-        validate_frame_limit(frame)?;
-        validate_window(frames, bytes, frame)?;
-        for (kind, actual) in [
-            (data_kind, data),
-            (TransferSubjectKind::Control, control),
-            (TransferSubjectKind::Signal, signal),
-        ] {
-            let expected = derive_transfer_subject(
-                kind,
-                &provider.connection_id,
-                &consumer.connection_id,
-                id,
-            )?;
-            if *actual != expected {
-                return Err(invalid(
-                    "subject",
-                    "grant subject does not match direction and pinned identities",
-                ));
+        match transport {
+            TransferTransport::NatsStream(transport) => {
+                validate_frame_limit(transport.max_frame_bytes)?;
+                validate_window(
+                    transport.window_frames,
+                    transport.window_bytes,
+                    transport.max_frame_bytes,
+                )?;
+                for (kind, actual) in [
+                    (data_kind, &transport.data_subject),
+                    (TransferSubjectKind::Control, &transport.control_subject),
+                    (TransferSubjectKind::Signal, &transport.signal_subject),
+                ] {
+                    let expected = derive_transfer_subject(
+                        kind,
+                        &provider.connection_id,
+                        &consumer.connection_id,
+                        id,
+                    )?;
+                    if *actual != expected {
+                        return Err(invalid(
+                            "subject",
+                            "grant subject does not match direction and pinned identities",
+                        ));
+                    }
+                }
             }
         }
         match self {
@@ -1453,10 +1461,15 @@ mod tests {
             "transferId": id(), "expiresAt": "2026-10-04T12:00:00Z",
             "provider": {"connectionId": "provider", "sessionKey": provider_key},
             "consumer": {"connectionId": "consumer", "sessionKey": consumer_key},
-            "dataSubject": subjects.upload_data_subject,
-            "controlSubject": subjects.control_subject,
-            "signalSubject": subjects.signal_subject,
-            "maxFrameBytes": 4096, "windowFrames": TRANSFER_WINDOW_FRAMES, "windowBytes": TRANSFER_WINDOW_BYTES,
+            "transport": {
+                "kind": "nats-stream",
+                "dataSubject": subjects.upload_data_subject,
+                "controlSubject": subjects.control_subject,
+                "signalSubject": subjects.signal_subject,
+                "maxFrameBytes": 4096,
+                "windowFrames": TRANSFER_WINDOW_FRAMES,
+                "windowBytes": TRANSFER_WINDOW_BYTES,
+            },
         });
         let parsed = parse_transfer_grant(&serde_json::to_vec(&send).unwrap()).unwrap();
         assert!(matches!(parsed, TransferGrant::Send(_)));
@@ -1479,13 +1492,31 @@ mod tests {
             receive.as_object_mut().unwrap().remove(field);
         }
         receive["direction"] = json!("receive");
-        receive["dataSubject"] = json!(subjects.download_data_subject);
+        receive["transport"]["dataSubject"] = json!(subjects.download_data_subject);
         receive["info"] = info.clone();
         let parsed = parse_transfer_grant(&serde_json::to_vec(&receive).unwrap()).unwrap();
         assert!(matches!(parsed, TransferGrant::Receive(_)));
         assert_eq!(serde_json::to_value(&parsed).unwrap(), receive);
         for (field, value) in [
             ("direction", json!("receive")),
+            ("transferId", json!("not-a-random-session-id")),
+            ("expiresAt", json!("invalid timestamp")),
+            ("maxBytes", json!(9_007_199_254_740_992u64)),
+            ("maxBytes", serde_json::Value::Null),
+            ("info", info.clone()),
+            ("storageBucket", json!("private backend")),
+            ("dataSubject", json!(subjects.upload_data_subject)),
+        ] {
+            let mut invalid_grant = send.clone();
+            invalid_grant[field] = value;
+            assert!(
+                parse_transfer_grant(&serde_json::to_vec(&invalid_grant).unwrap()).is_err(),
+                "admitted invalid {field}"
+            );
+        }
+        for (field, value) in [
+            ("kind", json!("presigned-https")),
+            ("kind", json!("unknown")),
             ("dataSubject", json!(subjects.download_data_subject)),
             (
                 "signalSubject",
@@ -1498,22 +1529,17 @@ mod tests {
                 .unwrap()),
             ),
             ("controlSubject", json!("transfer.v1.control.*.*.*")),
-            ("transferId", json!("not-a-random-session-id")),
             ("maxFrameBytes", json!(MAX_TRANSFER_FRAME_BYTES + 1)),
             ("windowFrames", json!(0)),
             ("windowBytes", json!(TRANSFER_MAX_WINDOW_BYTES + 1)),
             ("windowFrames", json!(TRANSFER_MAX_WINDOW_FRAMES + 1)),
-            ("expiresAt", json!("invalid timestamp")),
-            ("maxBytes", json!(9_007_199_254_740_992u64)),
-            ("maxBytes", serde_json::Value::Null),
-            ("info", info.clone()),
             ("storageBucket", json!("private backend")),
         ] {
             let mut invalid_grant = send.clone();
-            invalid_grant[field] = value;
+            invalid_grant["transport"][field] = value;
             assert!(
                 parse_transfer_grant(&serde_json::to_vec(&invalid_grant).unwrap()).is_err(),
-                "admitted invalid {field}"
+                "admitted invalid transport.{field}"
             );
         }
         for identity in ["provider", "consumer"] {
@@ -1544,6 +1570,12 @@ mod tests {
                 .unwrap()
                 .replacen("{", "{\"direction\":\"receive\",", 1);
         assert!(parse_transfer_grant(duplicate_direction.as_bytes()).is_err());
+        let duplicate_transport_kind = serde_json::to_string(&send).unwrap().replacen(
+            "\"kind\":\"nats-stream\"",
+            "\"kind\":\"nats-stream\",\"kind\":\"unknown\"",
+            1,
+        );
+        assert!(parse_transfer_grant(duplicate_transport_kind.as_bytes()).is_err());
     }
 
     // Proves signatures cannot be replayed onto other bytes, cursors, sessions,

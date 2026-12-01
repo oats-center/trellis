@@ -258,6 +258,9 @@ export class TransferSession {
       (api) => api.apiId === this.grant.origin.apiId,
     );
     if (!api) throw new Error("transfer origin API unavailable");
+    if (this.grant.transport.kind !== "nats-stream") {
+      throw new Error("unsupported transfer transport");
+    }
     const request: SessionRequest = {
       authorityDigest: contextDigest,
       apiId: api.apiId,
@@ -265,7 +268,7 @@ export class TransferSession {
       acceptedRevision: api.acceptedRevision,
       action: this.grant.origin.action.name,
       subject,
-      replySubject: this.grant.signalSubject,
+      replySubject: this.grant.transport.signalSubject,
       requestId,
       issuedAt: iat,
     };

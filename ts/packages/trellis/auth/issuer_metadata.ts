@@ -27,7 +27,7 @@ export async function requestIssuerMetadata(options: {
   const nonce = crypto.getRandomValues(new Uint8Array(16));
   const request: IssuerMetadataRequest = {
     trellisInstanceId: options.instanceId,
-    audienceNatsAccount: options.account,
+    transportAudience: options.account,
     requestNonce: btoa(String.fromCharCode(...nonce))
       .replaceAll("+", "-")
       .replaceAll("/", "_")

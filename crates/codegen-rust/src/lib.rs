@@ -1092,19 +1092,8 @@ fn render_api(graph: &PackageGraph, api: &ApiDefinition) -> Result<String, Codeg
         if let Some(payload) = payload {
             out.push_str(&format!(
                 "impl {rust_name} {{ pub fn payload(&self) -> Result<{}, \
-                serde_json::Error> {{ let mut payload = self.error.extra.clone(); \
-                payload.insert(\"id\".to_owned(), \
-                serde_json::Value::String(self.error.id.clone())); \
-                payload.insert(\"type\".to_owned(), \
-                serde_json::Value::String(self.error.error_type.clone())); \
-                payload.insert(\"message\".to_owned(), \
-                serde_json::Value::String(self.error.message.clone())); if let \
-                Some(context) = &self.error.context {{ \
-                payload.insert(\"context\".to_owned(), \
-                serde_json::Value::Object(context.clone())); }} if let Some(trace_id) \
-                = &self.error.trace_id {{ payload.insert(\"traceId\".to_owned(), \
-                serde_json::Value::String(trace_id.clone())); }} \
-                serde_json::from_value(serde_json::Value::Object(payload)) }} }}\n",
+                serde_json::Error> {{ serde_json::from_value(serde_json::Value::Object(\
+                self.error.extra.clone())) }} }}\n",
                 type_path(payload)
             ));
         }
@@ -4000,7 +3989,7 @@ async fn registers_app_state(
     observation.close().await?;
     let _terminal = observation.closed().await;
     if let Some(current) = state.get().await? {
-        state.replace(current.revision, &current.value).await?;
+        state.replace(&current.revision, &current.value).await?;
     }
     Ok(())
 }
@@ -4120,7 +4109,10 @@ fn optional_nullable_fields_keep_an_explicit_null() {
 
 #[test]
 fn download_output_round_trips_transfer_grant() {
-    use trellis_rs::client::{DownloadTransferGrant, FileInfo, TransferOrigin, CatalogActionIdentity, ApiSurfaceKind, PermissionAction};
+    use trellis_rs::client::{
+        ApiSurfaceKind, CatalogActionIdentity, DownloadTransferGrant, FileInfo,
+        NatsStreamTransferTransport, PermissionAction, TransferOrigin, TransferTransport,
+    };
     use trellis_rs::service::TransferIdentity;
     use trellis_rs::generated::Codec;
 
@@ -4136,13 +4128,15 @@ fn download_output_round_trips_transfer_grant() {
         provider: TransferIdentity { connection_id: "provider".into(), session_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into() },
         consumer: TransferIdentity { connection_id: "consumer".into(), session_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into() },
         transfer_id: "TR00000000000000000000000000".into(),
-        data_subject: "transfer.v1.download.data.cHJvdmlkZXI.Y29uc3VtZXI.TR00000000000000000000000000".into(),
-        control_subject: "transfer.v1.control.cHJvdmlkZXI.Y29uc3VtZXI.TR00000000000000000000000000".into(),
-        signal_subject: "transfer.v1.signal.cHJvdmlkZXI.Y29uc3VtZXI.TR00000000000000000000000000".into(),
+        transport: TransferTransport::NatsStream(NatsStreamTransferTransport {
+            data_subject: "transfer.v1.download.data.cHJvdmlkZXI.Y29uc3VtZXI.TR00000000000000000000000000".into(),
+            control_subject: "transfer.v1.control.cHJvdmlkZXI.Y29uc3VtZXI.TR00000000000000000000000000".into(),
+            signal_subject: "transfer.v1.signal.cHJvdmlkZXI.Y29uc3VtZXI.TR00000000000000000000000000".into(),
+            max_frame_bytes: 1_048_576,
+            window_frames: 16,
+            window_bytes: 4_194_304,
+        }),
         expires_at: "2030-01-01T00:00:00Z".into(),
-        max_frame_bytes: 1_048_576,
-        window_frames: 16,
-        window_bytes: 4_194_304,
         info: FileInfo {
             key: "evidence/a".into(),
             size: 3,

@@ -19,6 +19,20 @@ struct Cli {
 
 impl Cli {
     async fn login(runtime: &mut TrellisTestRuntime) -> Self {
+        Self::login_with(runtime, None).await
+    }
+
+    async fn login_as_user(
+        runtime: &mut TrellisTestRuntime,
+        user: &trellis_testkit::TestUserIdentity,
+    ) -> Self {
+        Self::login_with(runtime, Some(user)).await
+    }
+
+    async fn login_with(
+        runtime: &mut TrellisTestRuntime,
+        user: Option<&trellis_testkit::TestUserIdentity>,
+    ) -> Self {
         let config = runtime
             .workdir()
             .join(format!("cli-{}", ulid::Ulid::generate()));
@@ -54,13 +68,23 @@ impl Cli {
         })
         .await
         .unwrap();
-        runtime
-            .approve_device_login_with_administration(
-                "trellis.cli",
-                challenge["userCode"].as_str().unwrap(),
-            )
-            .await
-            .unwrap();
+        match user {
+            None => runtime
+                .approve_device_login_with_administration(
+                    "trellis.cli",
+                    challenge["userCode"].as_str().unwrap(),
+                )
+                .await
+                .unwrap(),
+            Some(user) => runtime
+                .approve_device_login_as(
+                    "trellis.cli",
+                    challenge["userCode"].as_str().unwrap(),
+                    user,
+                )
+                .await
+                .unwrap(),
+        }
         let status = tokio::time::timeout(Duration::from_secs(30), login.wait())
             .await
             .unwrap()
@@ -571,4 +595,82 @@ fn database(runtime: &TrellisTestRuntime, file: &str) -> PathBuf {
         }
     }
     panic!("the runtime has no {file}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doctor_rejects_a_session_whose_diagnostics_capability_was_revoked() {
+    let mut runtime = TrellisTestRuntime::builder().start().await.unwrap();
+    let admin_cli = Cli::login(&mut runtime).await;
+    let user = runtime.create_user("diag-reader").await.unwrap();
+    let created = admin_cli
+        .run(&[
+            "--format",
+            "json",
+            "roles",
+            "create",
+            "--title",
+            "DiagReaders",
+            "--capability",
+            "trellis.auth.v1:diagnostics.read",
+            "--no-new-users",
+        ])
+        .await;
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let created: Value = serde_json::from_slice(&created.stdout).unwrap();
+    let role_id = created["role"]["roleId"].as_str().unwrap().to_owned();
+    let assigned = admin_cli
+        .run(&[
+            "--format",
+            "json",
+            "roles",
+            "assign",
+            &role_id,
+            "--user",
+            user.principal_id(),
+        ])
+        .await;
+    assert!(
+        assigned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&assigned.stderr)
+    );
+
+    let user_cli = Cli::login_as_user(&mut runtime, &user).await;
+    user_cli.passing().await;
+
+    let revoked = admin_cli
+        .run(&[
+            "--format",
+            "json",
+            "roles",
+            "revoke",
+            &role_id,
+            "--user",
+            user.principal_id(),
+        ])
+        .await;
+    assert!(
+        revoked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revoked.stderr)
+    );
+
+    let after = user_cli.run(&["--format", "json", "doctor"]).await;
+    assert!(
+        !after.status.success(),
+        "doctor should reject a session after diagnostics.read is revoked: {}",
+        String::from_utf8_lossy(&after.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&after.stderr);
+    assert!(
+        stderr.contains("optional action unavailable")
+            || stderr.contains("denied")
+            || stderr.contains("Not authorized"),
+        "{stderr}"
+    );
+    runtime.shutdown().await.unwrap();
 }

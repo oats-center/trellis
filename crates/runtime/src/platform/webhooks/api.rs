@@ -13,7 +13,7 @@ fn declared(error_type: &'static str, message: &str) -> ServerError {
     ServerError::DeclaredRpc(DeclaredRpcError::new(
         error_type,
         message,
-        [("message", serde_json::Value::String(message.to_owned()))],
+        std::iter::empty::<(&'static str, serde_json::Value)>(),
     ))
 }
 
@@ -35,10 +35,7 @@ fn unexpected(error: impl std::fmt::Display) -> ServerError {
         DeclaredRpcError::new(
             "trellis.webhooks@v1::UnexpectedError",
             "Request failed",
-            [(
-                "message",
-                serde_json::Value::String("Request failed".to_owned()),
-            )],
+            std::iter::empty::<(&'static str, serde_json::Value)>(),
         )
         .with_cause(error),
     )

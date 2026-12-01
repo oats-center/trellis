@@ -213,7 +213,7 @@ pub(super) fn retire_session(
         format: SESSION_REVOCATION_FORMAT_V1.into(),
         issuer_key_id: store.current_issuer(connection)?.key_id,
         trellis_instance_id: store.settings.instance_id.clone(),
-        audience_nats_account: store.settings.account.clone(),
+        transport_audience: store.settings.account.clone(),
         authorization_session_id: session.into(),
         effective_cutoff: now,
         reason: reason.into(),

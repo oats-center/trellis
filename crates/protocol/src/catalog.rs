@@ -82,8 +82,8 @@ pub struct SignedCatalogSnapshot {
     pub issuer_key_id: String,
     /// Owning Trellis instance.
     pub trellis_instance_id: String,
-    /// Intended NATS account.
-    pub audience_nats_account: String,
+    /// Intended transport audience.
+    pub transport_audience: String,
     /// Version-qualified API ID.
     pub api_id: String,
     /// Active API generation assigned by Auth.
@@ -116,8 +116,8 @@ pub struct SignedProviderCertificate {
     pub issuer_key_id: String,
     /// Owning Trellis instance.
     pub trellis_instance_id: String,
-    /// Intended NATS account.
-    pub audience_nats_account: String,
+    /// Intended transport audience.
+    pub transport_audience: String,
     /// Provisioned principal.
     pub principal_id: String,
     /// Authorized deployment.
@@ -156,8 +156,8 @@ pub struct SignedIssuerRotation {
     pub format: String,
     /// Owning Trellis instance.
     pub trellis_instance_id: String,
-    /// Intended NATS account.
-    pub audience_nats_account: String,
+    /// Intended transport audience.
+    pub transport_audience: String,
     /// Monotonic authenticated chain position.
     pub sequence: U64s,
     /// Previously trusted signer.
@@ -188,8 +188,8 @@ pub struct SignedSessionRevocation {
     pub issuer_key_id: String,
     /// Owning Trellis instance.
     pub trellis_instance_id: String,
-    /// Intended NATS account.
-    pub audience_nats_account: String,
+    /// Intended transport audience.
+    pub transport_audience: String,
     /// Irreversibly retired logical session.
     pub authorization_session_id: String,
     /// Exclusive historical publication acceptance cutoff.
@@ -229,14 +229,14 @@ fn verify_metadata(
     signature: &str,
     issuer: &AuthorityIssuerKey,
     instance: &str,
-    account: &str,
+    transport_audience: &str,
 ) -> Result<(), ProtocolError> {
     let value = serde_json::to_value(record)?;
     // These records are bounded cold-path material, not a per-message policy graph.
     if canonicalize_json(&value)?.len() > 1_048_576
         || value["format"] != domain
         || value["trellisInstanceId"] != instance
-        || value["audienceNatsAccount"] != account
+        || value["transportAudience"] != transport_audience
         || value["critical"]
             .as_array()
             .is_none_or(|items| !items.is_empty())
@@ -379,7 +379,7 @@ impl SignedProviderCertificate {
         self.verify(
             issuer,
             &body.trellis_instance_id,
-            &body.audience_nats_account,
+            &body.transport_audience,
             at,
         )?;
         self.event_publication_matches(
@@ -582,7 +582,7 @@ pub struct Authenticated<T> {
     issuer_key_id: String,
     issuer_public_key: String,
     instance: String,
-    account: String,
+    transport_audience: String,
 }
 
 /// A catalog snapshot authenticated once, with its content address.
@@ -611,13 +611,13 @@ impl<T> Authenticated<T> {
         &self,
         issuer: &AuthorityIssuerKey,
         instance: &str,
-        account: &str,
+        transport_audience: &str,
     ) -> Result<(), ProtocolError> {
         if issuer.key_id != self.issuer_key_id
             || issuer.public_key != self.issuer_public_key
             || issuer.state == AuthorityIssuerState::Revoked
             || instance != self.instance
-            || account != self.account
+            || transport_audience != self.transport_audience
         {
             return Err(metadata_error());
         }
@@ -629,7 +629,7 @@ impl<T> Authenticated<T> {
         digest: String,
         issuer: &AuthorityIssuerKey,
         instance: &str,
-        account: &str,
+        transport_audience: &str,
     ) -> Self {
         Self {
             record,
@@ -637,7 +637,7 @@ impl<T> Authenticated<T> {
             issuer_key_id: issuer.key_id.clone(),
             issuer_public_key: issuer.public_key.clone(),
             instance: instance.to_owned(),
-            account: account.to_owned(),
+            transport_audience: transport_audience.to_owned(),
         }
     }
 }
@@ -725,7 +725,7 @@ impl AuthenticatedProviderCertificate {
         self.check_at(
             issuer,
             &body.trellis_instance_id,
-            &body.audience_nats_account,
+            &body.transport_audience,
             at,
         )?;
         self.record.event_publication_matches(

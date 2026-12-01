@@ -3277,7 +3277,7 @@ function connectServiceSession<
         const provisioned = {
           servers: [...server.natsServers],
           trellisInstanceId: server.trust.instanceId,
-          audienceNatsAccount: server.trust.account,
+          transportAudience: server.trust.account,
           issuers: [server.trust.issuer],
           rotationSequence: server.trust.rotationSequence,
           natsSentinel: server.natsSentinel,

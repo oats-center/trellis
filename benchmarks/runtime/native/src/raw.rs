@@ -17,11 +17,11 @@ pub(crate) async fn run(
     warmups: usize,
 ) -> Result<Vec<Sample>, Error> {
     let connect = || async {
-        async_nats::ConnectOptions::with_credentials_file(creds)
-            .await?
-            .connect(url)
-            .await
-            .map_err(Error::from)
+        let options = crate::trust_roots().into_iter().fold(
+            async_nats::ConnectOptions::with_credentials_file(creds).await?,
+            async_nats::ConnectOptions::add_root_certificates,
+        );
+        options.connect(url).await.map_err(Error::from)
     };
     let sender = connect().await?;
     let receiver = connect().await?;

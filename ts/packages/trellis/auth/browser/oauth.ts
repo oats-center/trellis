@@ -5,7 +5,10 @@ import { authenticateIssuerChain } from "../issuer_trust.ts";
 import { createAuth, type TrellisAuth } from "../session_auth.ts";
 import { base64urlEncode, sha256, utf8, toArrayBuffer } from "../utils.ts";
 import { BrowserSessionStore, type BrowserOAuthScope } from "./storage.ts";
-import { type SignedOAuthAdmission } from "../protocol_wasm.ts";
+import {
+  nkeyTransportPublicKey,
+  type SignedOAuthAdmission,
+} from "../protocol_wasm.ts";
 import {
   boundedJson,
   dpopThumbprint,
@@ -27,7 +30,7 @@ const metadataSchema = z.object({
   code_challenge_methods_supported: z.array(z.string()),
   trellis: z.object({
     trellisInstanceId: z.string().min(1),
-    audienceNatsAccount: z.string().min(1),
+    transportAudience: z.string().min(1),
     rotationSequence: z.string().regex(/^(0|[1-9][0-9]*)$/),
     natsEndpoints: z.array(z.string().min(1)).min(1),
     natsSentinel: z.string().min(1),
@@ -169,7 +172,7 @@ export class BrowserOAuthClient {
       const scope: BrowserOAuthScope = {
         issuer: metadata.issuer,
         instanceId: metadata.trellis.trellisInstanceId,
-        account: metadata.trellis.audienceNatsAccount,
+        account: metadata.trellis.transportAudience,
         browserOrigin: location.origin,
         clientId: options.clientId,
         credentialHandle: options.credentialHandle,
@@ -441,7 +444,7 @@ export class BrowserOAuthClient {
       this.#owner?.trustSnapshot ?? this.store.trust,
       {
         instanceId: metadata.trellis.trellisInstanceId,
-        account: metadata.trellis.audienceNatsAccount,
+        account: metadata.trellis.transportAudience,
         issuer: active[0],
         rotationSequence: metadata.trellis.rotationSequence,
       },
@@ -528,7 +531,7 @@ export class BrowserOAuthClient {
       if (this.#owner) await this.store.retainTrust(this.#owner);
       const verified = await verifyAdmission({
         admission: token.trellis_admission,
-        ephemeralNkey: auth.sessionNkey,
+        transportPublicKey: nkeyTransportPublicKey(auth.sessionNkey),
         nowUnixSeconds: () => auth.currentIat(),
         trust: () => this.store.trust,
         refreshTrust: async () => await this.#prepareTrust(),

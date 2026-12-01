@@ -1310,10 +1310,12 @@ impl TrellisClient {
         let admission = trellis_protocol::ProvisionedAdmission {
             format: trellis_protocol::PROVISIONED_ADMISSION_FORMAT_V1.into(),
             trellis_instance_id: trust.instance_id.clone(),
-            audience_nats_account: trust.account.clone(),
+            transport_audience: trust.account.clone(),
             credential_id: identity.key_id(),
             runtime_id: runtime_id.clone(),
-            ephemeral_nkey: auth.session_nkey()?,
+            transport_public_key: trellis_protocol::TransportPublicKey::nkey_ed25519(
+                auth.session_nkey()?,
+            ),
             issued_at: now,
             expires_at: now + 60,
         };
@@ -1413,7 +1415,7 @@ impl TrellisClient {
                     || companion_session.session.trust.instance_id
                         != context.unsigned.trellis_instance_id
                     || companion_session.session.trust.account
-                        != context.unsigned.audience_nats_account
+                        != context.unsigned.transport_audience
                 {
                     return Err(TrellisClientError::AuthorizationUnavailable(
                         "companion grant assignment mismatch".into(),

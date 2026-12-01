@@ -113,6 +113,8 @@ API bodies contain title, description, optional human version, named RPC,
 Operation, Event, and Live declarations, API-scoped named errors, and one
 capabilities block. Action names are exact unquoted identifiers or dot paths.
 Inputs, outputs, progress, events, and error payloads reference top-level types.
+Error payloads must resolve to a model and cannot declare the reserved Trellis
+error envelope fields (`id`, `type`, `message`, `context`, `traceId`).
 There is no `rpc internal`, `EventClass`, per-action version, general transfer
 block, participant-local schema, or API State.
 

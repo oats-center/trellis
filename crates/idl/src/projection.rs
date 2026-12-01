@@ -252,7 +252,7 @@ fn primitive_schema(value: Primitive, bounds: &Bounds) -> Value {
             json!({
                 "type":"string",
                 "format":"date-time",
-                "pattern":r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z$",
+                "pattern":r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$",
                 "x-trellis-canonical":"utc-rfc3339"
             })
         }

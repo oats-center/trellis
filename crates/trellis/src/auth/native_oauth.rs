@@ -54,7 +54,7 @@ struct ResourceDocument {
 #[serde(rename_all = "camelCase")]
 struct DiscoveryTrellis {
     trellis_instance_id: String,
-    audience_nats_account: String,
+    transport_audience: String,
     nats_endpoints: Vec<String>,
     authority_format: String,
     admission_format: String,
@@ -140,12 +140,12 @@ pub async fn discover_native_oauth(
         &[trellis_protocol::model::IdKind::Installation],
     )
     .map_err(|_| NativeOAuthError::InvalidResponse)?;
-    let account = nkeys::KeyPair::from_public_key(&metadata.audience_nats_account)
+    let account = nkeys::KeyPair::from_public_key(&metadata.transport_audience)
         .map_err(|_| NativeOAuthError::InvalidResponse)?;
     if document.issuer != issuer
         || instance.to_string() != metadata.trellis_instance_id
-        || !metadata.audience_nats_account.starts_with('A')
-        || account.public_key() != metadata.audience_nats_account
+        || !metadata.transport_audience.starts_with('A')
+        || account.public_key() != metadata.transport_audience
         || metadata.authority_format != trellis_protocol::SESSION_AUTHORITY_FORMAT_V1
         || metadata.admission_format != trellis_protocol::OAUTH_ADMISSION_FORMAT_V1
         || metadata.required_authorization_details_types.is_empty()
@@ -205,7 +205,7 @@ pub async fn discover_native_oauth(
         nats_servers,
         trust: RuntimeAuthorizationTrust {
             instance_id: metadata.trellis_instance_id,
-            account: metadata.audience_nats_account,
+            account: metadata.transport_audience,
             issuer: current.ok_or(NativeOAuthError::InvalidResponse)?,
             rotation_sequence: metadata.rotation_sequence.get(),
             root_certificates: root_certificates.to_vec(),
@@ -595,12 +595,14 @@ impl NativeOAuthClient {
             let auth = SessionAuth::from_seed_base64url(&retained.session_seed).ok()?;
             let now = time::OffsetDateTime::now_utc().unix_timestamp();
             // Signed by the pinned issuer for this installation and session key.
+            let expected_key =
+                trellis_protocol::TransportPublicKey::nkey_ed25519(auth.session_nkey().ok()?);
             let admission = verify_oauth_admission(
                 retained.admission.as_bytes(),
                 &self.trust.issuer,
                 &self.trust.instance_id,
                 &self.trust.account,
-                &auth.session_nkey().ok()?,
+                &expected_key,
                 now,
                 300,
             )
@@ -938,13 +940,14 @@ impl NativeOAuthClient {
             .auth
             .session_nkey()
             .map_err(|_| NativeOAuthError::InvalidResponse)?;
+        let expected_key = trellis_protocol::TransportPublicKey::nkey_ed25519(session_nkey);
         let verify = |trust: &RuntimeAuthorizationTrust| {
             verify_oauth_admission(
                 response.trellis_admission.as_bytes(),
                 &trust.issuer,
                 &scope.instance_id,
                 &scope.account,
-                &session_nkey,
+                &expected_key,
                 time::OffsetDateTime::now_utc().unix_timestamp(),
                 300,
             )
