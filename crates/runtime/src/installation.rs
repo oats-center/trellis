@@ -297,27 +297,139 @@ async fn push_nats_accounts(
         .split(',')
         .map(|server| server.trim().to_owned())
         .collect();
+    use futures_util::StreamExt as _;
+
     let client = options
-        .connect(urls)
+        .connect(urls.clone())
         .await
         .map_err(|error| InstallationError::Nats(format!("connect as the system user: {error}")))?;
+    let expected_servers = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.request("$SYS.REQ.SERVER.PING.JSZ", "{}".into()),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|reply| serde_json::from_slice::<serde_json::Value>(&reply.payload).ok())
+    .and_then(|reply| reply["data"]["meta_cluster"]["cluster_size"].as_u64())
+    .and_then(|size| usize::try_from(size).ok())
+    .filter(|size| *size > 0)
+    .unwrap_or(1);
     for jwt in jwts {
-        let reply = client
-            .request("$SYS.REQ.CLAIMS.UPDATE", jwt.into())
+        let inbox = client.new_inbox();
+        let mut replies = client
+            .subscribe(inbox.clone())
             .await
             .map_err(|error| InstallationError::Nats(error.to_string()))?;
-        let reply: serde_json::Value = serde_json::from_slice(&reply.payload)
+        client
+            .flush()
+            .await
             .map_err(|error| InstallationError::Nats(error.to_string()))?;
-        if reply["data"]["code"].as_u64() != Some(200) {
+        client
+            .publish_with_reply("$SYS.REQ.CLAIMS.UPDATE", inbox, jwt.into())
+            .await
+            .map_err(|error| InstallationError::Nats(error.to_string()))?;
+        client
+            .flush()
+            .await
+            .map_err(|error| InstallationError::Nats(error.to_string()))?;
+        let mut accepted = std::collections::BTreeSet::new();
+        let first_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut wait_until = first_deadline;
+        let mut synthetic_id = 0usize;
+        loop {
+            let remaining = wait_until.saturating_duration_since(tokio::time::Instant::now());
+            let Some(message) = tokio::time::timeout(remaining, replies.next())
+                .await
+                .ok()
+                .flatten()
+            else {
+                break;
+            };
+            let reply: serde_json::Value = serde_json::from_slice(&message.payload)
+                .map_err(|error| InstallationError::Nats(error.to_string()))?;
+            if reply["data"]["code"].as_u64() != Some(200) {
+                return Err(InstallationError::Nats(
+                    reply["error"]["description"]
+                        .as_str()
+                        .unwrap_or("the servers rejected an account")
+                        .to_owned(),
+                ));
+            }
+            let server_id = match reply["server"]["id"].as_str() {
+                Some(id) => id.to_owned(),
+                None => {
+                    synthetic_id += 1;
+                    format!("server-{synthetic_id}")
+                }
+            };
+            if accepted.is_empty() {
+                let peer_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                wait_until = first_deadline.min(peer_deadline);
+            }
+            accepted.insert(server_id);
+            if accepted.len() >= expected_servers {
+                break;
+            }
+        }
+        let _ = replies.unsubscribe().await;
+        if accepted.is_empty() {
             return Err(InstallationError::Nats(
-                reply["error"]["description"]
-                    .as_str()
-                    .unwrap_or("the servers rejected an account")
-                    .to_owned(),
+                "timed out waiting for NATS servers to accept account update".into(),
             ));
         }
     }
     let _ = client.drain().await;
+
+    // Wait until the JetStream meta-leader enables JetStream for the newly pushed
+    // `TRELLIS` account so `confirm_broker` does not immediately hit 10039.
+    let trellis_creds = accounts.trellis_user.creds();
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut trellis_client: Option<async_nats::Client> = None;
+    loop {
+        if trellis_client.is_none() {
+            if let Ok(trellis_options) =
+                async_nats::ConnectOptions::with_credentials(&trellis_creds)
+            {
+                let trellis_options = trellis_options
+                    .name("trellis-provisioning-ready")
+                    .connection_timeout(Duration::from_secs(5));
+                if let Ok(trellis_options) =
+                    trellis_rs::__internal::nats_tls_options(trellis_options, &roots, None)
+                {
+                    if let Ok(connected) = trellis_options.connect(urls.clone()).await {
+                        trellis_client = Some(connected);
+                    }
+                }
+            }
+        }
+        if let Some(connected) = trellis_client.as_ref() {
+            if let Ok(Ok(reply)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                connected.request("$JS.API.STREAM.NAMES", "{}".into()),
+            )
+            .await
+            {
+                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&reply.payload) {
+                    let err = json
+                        .get("error")
+                        .and_then(|value| (!value.is_null()).then_some(value));
+                    match err {
+                        None => break,
+                        Some(error) if error["err_code"].as_u64() == Some(10039) => {}
+                        Some(_) => break,
+                    }
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= ready_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if let Some(connected) = trellis_client {
+        let _ = connected.drain().await;
+    }
     Ok(())
 }
 

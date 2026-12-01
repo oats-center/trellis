@@ -794,35 +794,66 @@ async fn three_node_cluster_replicates_provisioned_service_and_operation_stores_
         servers.push(server);
     }
 
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        if let Ok(mut sock) = tokio::net::TcpStream::connect(("127.0.0.1", monitor_ports[0])).await
-        {
-            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-            let req = format!(
-                "GET /jsz HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-                monitor_ports[0]
-            );
-            if sock.write_all(req.as_bytes()).await.is_ok() {
-                let mut raw = Vec::new();
-                if sock.read_to_end(&mut raw).await.is_ok() {
-                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        if let Ok(json) =
-                            serde_json::from_slice::<serde_json::Value>(&raw[pos + 4..])
-                        {
-                            let size = json["meta_cluster"]["cluster_size"].as_u64().unwrap_or(0);
-                            let leader = json["meta_cluster"]["leader"].as_str().unwrap_or("");
-                            if size == 3 && !leader.is_empty() {
-                                break;
+        let mut all_ready = true;
+        let mut agreed_leader: Option<String> = None;
+        let mut leader_has_current_replicas = false;
+        for port in monitor_ports {
+            let mut node_json = None;
+            if let Ok(mut sock) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                let req = format!(
+                    "GET /jsz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                );
+                if sock.write_all(req.as_bytes()).await.is_ok() {
+                    let mut raw = Vec::new();
+                    if sock.read_to_end(&mut raw).await.is_ok() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            if let Ok(json) =
+                                serde_json::from_slice::<serde_json::Value>(&raw[pos + 4..])
+                            {
+                                node_json = Some(json);
                             }
                         }
                     }
                 }
             }
+            let Some(json) = node_json else {
+                all_ready = false;
+                break;
+            };
+            let meta = &json["meta_cluster"];
+            let size = meta["cluster_size"].as_u64().unwrap_or(0);
+            let leader = meta["leader"].as_str().unwrap_or("");
+            if size != 3 || leader.is_empty() {
+                all_ready = false;
+                break;
+            }
+            match &agreed_leader {
+                None => agreed_leader = Some(leader.to_owned()),
+                Some(first) if first != leader => {
+                    all_ready = false;
+                    break;
+                }
+                _ => {}
+            }
+            if meta["replicas"].as_array().is_some_and(|replicas| {
+                replicas.len() == 2
+                    && replicas.iter().all(|replica| {
+                        replica["current"].as_bool() == Some(true)
+                            && !replica["offline"].as_bool().unwrap_or(false)
+                    })
+            }) {
+                leader_has_current_replicas = true;
+            }
+        }
+        if all_ready && leader_has_current_replicas {
+            break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "3-node NATS cluster never elected JetStream leader"
+            "3-node NATS cluster never became ready with all 3 peers online"
         );
         for server in &mut servers {
             assert!(server.try_wait().unwrap().is_none(), "NATS exited early");
@@ -842,14 +873,36 @@ async fn three_node_cluster_replicates_provisioned_service_and_operation_stores_
         client_ports[0]
     ))
     .unwrap();
-    crate::resources::ExpectedRuntimeResources::for_mode(
+    let expected_resources = crate::resources::ExpectedRuntimeResources::for_mode(
         crate::RuntimeMode::All,
         &jobs_config,
         async_nats::jetstream::stream::StorageType::File,
-    )
-    .converge_streams(nats.clone(), &crate::capacity::Shortages::default())
-    .await
-    .unwrap();
+    );
+    // Even after Raft `_meta_` membership converges, JetStream's `selectPeers`
+    // marks a peer offline until its next `$SYS` `STATSZ` heartbeat lands.
+    let converge_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match expected_resources
+            .converge_streams(nats.clone(), &crate::capacity::Shortages::default())
+            .await
+        {
+            Ok(()) => break,
+            Err(crate::supervisor::RuntimeError::Nats(error))
+                if (error.contains("error code 10005") && error.contains("peer offline"))
+                    || error.contains("timed out") =>
+            {
+                assert!(
+                    tokio::time::Instant::now() < converge_deadline,
+                    "converge_streams timed out waiting for peers to come online: {error}"
+                );
+                for server in &mut servers {
+                    assert!(server.try_wait().unwrap().is_none(), "NATS exited early");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("converge_streams failed: {error}"),
+        }
+    }
 
     let source = r#"
         model Payload { value: string; }

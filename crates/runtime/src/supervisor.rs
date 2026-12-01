@@ -510,6 +510,14 @@ async fn check_nats_connection(
     Ok(client)
 }
 
+// Genuine cluster sizing misconfigurations stay permanent (1-node returns
+// error code 10074; 2-node returns error code 10005 without "peer offline").
+fn is_transient_jetstream_startup(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    (lower.contains("error code 10005") && lower.contains("peer offline"))
+        || lower.contains("timed out")
+}
+
 /// Error returned while starting or running the Trellis runtime.
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -995,7 +1003,42 @@ pub async fn run_with_stop(
         config.instance_name.as_deref().unwrap_or("trellis-runtime"),
         trellis_protocol::model::IdKind::Owner.generate()
     );
-    let manager = RuntimeOwnership::open(trellis_nats.clone(), &leases, owner_id).await?;
+    let mut lease_retry_log = trellis_rs::__internal::LogLimit::default();
+    let manager = match trellis_rs::__internal::retry(
+        trellis_rs::__internal::Backoff::default(),
+        || RuntimeOwnership::open(trellis_nats.clone(), &leases, owner_id.clone()),
+        |error| match error {
+            RuntimeError::LeaseBucketOpen { source, .. }
+                if is_transient_jetstream_startup(&source.to_string()) =>
+            {
+                trellis_rs::__internal::Failure::Transient
+            }
+            _ => trellis_rs::__internal::Failure::Permanent,
+        },
+        |error, delay| {
+            if let Some(suppressed) = lease_retry_log.admit() {
+                tracing::warn!(
+                    %error,
+                    suppressed,
+                    retry_in_ms = delay.as_millis(),
+                    "runtime lease bucket is waiting for JetStream cluster readiness"
+                );
+            }
+        },
+        startup_stop.stopped(),
+    )
+    .await
+    {
+        Ok(manager) => manager,
+        Err(trellis_rs::__internal::Halted::Stopped(_)) => {
+            tracing::info!("runtime stop requested before startup finished");
+            return Ok(());
+        }
+        Err(
+            trellis_rs::__internal::Halted::Permanent(error)
+            | trellis_rs::__internal::Halted::Unusable(error),
+        ) => return Err(error),
+    };
     // Register the OS shutdown signal before any listener becomes observable. A
     // host can connect to a bound port immediately, so a SIGTERM delivered
     // during startup must already stop the runtime cooperatively instead of
@@ -1035,14 +1078,29 @@ pub async fn run_with_stop(
         &config,
         async_nats::jetstream::stream::StorageType::File,
     );
+    let mut stream_retry_log = trellis_rs::__internal::LogLimit::default();
     match trellis_rs::__internal::retry(
         trellis_rs::__internal::Backoff::default(),
         || expected.converge_streams(trellis_nats.clone(), &shortages),
         |error| match error {
             RuntimeError::JetStreamExhausted(_) => trellis_rs::__internal::Failure::Transient,
+            RuntimeError::Nats(message) if is_transient_jetstream_startup(message) => {
+                trellis_rs::__internal::Failure::Transient
+            }
             _ => trellis_rs::__internal::Failure::Permanent,
         },
-        |_, _| {},
+        |error, delay| {
+            if !matches!(error, RuntimeError::JetStreamExhausted(_)) {
+                if let Some(suppressed) = stream_retry_log.admit() {
+                    tracing::warn!(
+                        %error,
+                        suppressed,
+                        retry_in_ms = delay.as_millis(),
+                        "runtime stream convergence is waiting for JetStream cluster readiness"
+                    );
+                }
+            }
+        },
         process_stop.stopped(),
     )
     .await

@@ -653,12 +653,41 @@ async fn three_node_cluster_replicates_all_streams_and_survives_node_loss() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        if let Ok(jsz) = http_get_json(monitor_port, "/jsz").await {
-            let size = jsz["meta_cluster"]["cluster_size"].as_u64().unwrap_or(0);
-            let leader = jsz["meta_cluster"]["leader"].as_str().unwrap_or("");
-            if size == 3 && !leader.is_empty() {
+        let mut all_ready = true;
+        let mut agreed_leader: Option<String> = None;
+        let mut leader_has_current_replicas = false;
+        for offset in 0..3u16 {
+            let Ok(jsz) = http_get_json(monitor_port + offset, "/jsz").await else {
+                all_ready = false;
+                break;
+            };
+            let meta = &jsz["meta_cluster"];
+            let size = meta["cluster_size"].as_u64().unwrap_or(0);
+            let leader = meta["leader"].as_str().unwrap_or("");
+            if size != 3 || leader.is_empty() {
+                all_ready = false;
                 break;
             }
+            match &agreed_leader {
+                None => agreed_leader = Some(leader.to_owned()),
+                Some(first) if first != leader => {
+                    all_ready = false;
+                    break;
+                }
+                _ => {}
+            }
+            if meta["replicas"].as_array().is_some_and(|replicas| {
+                replicas.len() == 2
+                    && replicas.iter().all(|replica| {
+                        replica["current"].as_bool() == Some(true)
+                            && !replica["offline"].as_bool().unwrap_or(false)
+                    })
+            }) {
+                leader_has_current_replicas = true;
+            }
+        }
+        if all_ready && leader_has_current_replicas {
+            break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
