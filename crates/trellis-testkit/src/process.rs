@@ -4,7 +4,7 @@ use crate::{TrellisTestError, TrellisTestErrorKind, TrellisTestStage};
 use std::{
     fs::OpenOptions,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Mutex,
     time::{Duration, Instant},
@@ -12,6 +12,7 @@ use std::{
 
 pub(crate) struct Process {
     child: Mutex<Child>,
+    log: PathBuf,
     exit_reported: bool,
 }
 
@@ -45,6 +46,7 @@ impl Process {
         let child = command.stdout(file.try_clone()?).stderr(file).spawn()?;
         Ok(Self {
             child: Mutex::new(child),
+            log: log.to_path_buf(),
             exit_reported: false,
         })
     }
@@ -85,6 +87,23 @@ impl Process {
                 }
             }
         }
+        let log = &self.log;
+        let tail = || -> String {
+            let Ok(content) = std::fs::read_to_string(log) else {
+                return String::new();
+            };
+            let lines: Vec<&str> = content.lines().collect();
+            let start = lines.len().saturating_sub(40);
+            if start == lines.len() {
+                return String::new();
+            }
+            format!(
+                "\n--- {} (last {} lines) ---\n{}",
+                log.display(),
+                lines.len() - start,
+                lines[start..].join("\n")
+            )
+        };
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = child.try_wait()? {
@@ -95,7 +114,7 @@ impl Process {
                 return Err(TrellisTestError::new(
                     TrellisTestErrorKind::Runtime,
                     TrellisTestStage::Shutdown,
-                    format!("production child exited with {status}"),
+                    format!("production child exited with {status}{}", tail()),
                 ));
             }
             if Instant::now() >= deadline {
@@ -105,7 +124,10 @@ impl Process {
                 return Err(TrellisTestError::new(
                     TrellisTestErrorKind::Timeout,
                     TrellisTestStage::Shutdown,
-                    "production child did not stop gracefully before its deadline",
+                    format!(
+                        "production child did not stop gracefully before its deadline{}",
+                        tail()
+                    ),
                 ));
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

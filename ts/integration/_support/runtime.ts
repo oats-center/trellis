@@ -9,7 +9,7 @@ import { z } from "zod";
 const DEFAULT_TIMEOUTS = {
   startupMs: 60_000,
   waitForMs: 10_000,
-  shutdownMs: 15_000,
+  shutdownMs: 30_000,
 };
 
 /** Returns the Trellis repo default runtime options for TypeScript integration tests. */

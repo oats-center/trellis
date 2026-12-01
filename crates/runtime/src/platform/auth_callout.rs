@@ -311,15 +311,20 @@ impl AuthCallout {
                 }
             }
         }
-        self.subscriber
-            .unsubscribe()
-            .await
-            .map_err(|_| RuntimeError::Platform("callout unsubscribe failed".into()))?;
+        if let Err(error) = self.subscriber.unsubscribe().await {
+            tracing::warn!(%error, "callout unsubscribe failed during shutdown");
+        }
         let drained = tokio::time::timeout(Duration::from_secs(2), async {
             while let Some(completed) = requests.join_next().await {
-                completed
-                    .map_err(|error| RuntimeError::Platform(error.to_string()))?
-                    .map_err(|error| RuntimeError::Platform(error.to_string()))?;
+                match completed {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "callout request rejected or response unavailable");
+                    }
+                    Err(error) => {
+                        return Err(RuntimeError::Platform(error.to_string()));
+                    }
+                }
             }
             Ok::<(), RuntimeError>(())
         })

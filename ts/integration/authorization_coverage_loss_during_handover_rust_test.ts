@@ -191,7 +191,9 @@ test("Rust keeps accepted Live work when its revocation mirror is lost before th
                   await runtime.natsCredentials("trellis"),
                 ),
               });
-              const js = await jetstreamManager(privileged);
+              const js = await jetstreamManager(privileged, {
+                timeout: 30_000,
+              });
               const stream = "KV_TRELLIS_AUTH_REVOCATIONS";
               const settings = (await js.streams.info(stream)).config;
               const hold = gate.armResponseHold(

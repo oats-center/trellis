@@ -150,9 +150,7 @@ fi
 # runners to avoid saturating JetStream/SQLite writes while keeping local fast.
 cores="$(nproc)"
 if [[ -n "${CI:-}" ]]; then
-  default_concurrency=$(( cores / 2 ))
-  (( default_concurrency < 4 )) && default_concurrency=4
-  (( default_concurrency > 8 )) && default_concurrency=8
+  default_concurrency=4
 else
   default_concurrency=$(( cores > 4 ? cores : 4 ))
 fi

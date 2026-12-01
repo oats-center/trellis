@@ -378,22 +378,26 @@ export async function waitForConsoleConnected(
       );
     });
   const deadline = Date.now() + timeoutMs;
+  let lastText = "";
   while (Date.now() < deadline) {
-    const text = await page
+    lastText = await page
       .locator("body")
       .innerText()
       .catch(() => "");
     // Only the signed-in shell has the search box, and it covers the page
     // with a notice whenever it isn't connected.
     if (
-      text.includes("Search Trellis") &&
-      !text.includes("Reconnecting to Trellis") &&
-      !text.includes("Can't reach Trellis")
+      lastText.includes("Search Trellis") &&
+      !lastText.includes("Reconnecting to Trellis") &&
+      !lastText.includes("Can't reach Trellis")
     )
       return;
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  throw new Error("the console did not reach the connected state");
+  const preview = lastText.replace(/\s+/g, " ").trim().slice(0, 400);
+  throw new Error(
+    `the console did not reach the connected state (url=${page.url()}, body=${JSON.stringify(preview)})`,
+  );
 }
 
 /** Waits for the authenticated console shell with its authorized navigation. */

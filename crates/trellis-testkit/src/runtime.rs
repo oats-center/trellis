@@ -257,6 +257,10 @@ impl Infrastructure {
         if failure.is_some() {
             self.mark_failed();
         }
+        let workdir = self
+            .sandbox
+            .as_ref()
+            .map(|sandbox| sandbox.root().to_path_buf());
         if let Some(sandbox) = self.sandbox.as_mut() {
             if let Some(error) = sandbox.cleanup() {
                 failure = Some(merge_failure(failure, error));
@@ -264,7 +268,12 @@ impl Infrastructure {
         }
         self.sandbox = None;
         self.port_ownership = None;
-        failure.map_or(Ok(()), Err)
+        failure
+            .map(|error| match workdir {
+                Some(workdir) if error.workdir().is_none() => error.with_workdir(workdir),
+                _ => error,
+            })
+            .map_or(Ok(()), Err)
     }
 }
 

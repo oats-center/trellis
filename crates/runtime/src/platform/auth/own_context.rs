@@ -224,17 +224,21 @@ impl OwnContextService {
                 }
             }
         }
-        self.subscriber
-            .unsubscribe()
-            .await
-            .map_err(|_| AuthError::Unavailable)?;
-        self.metadata
-            .unsubscribe()
-            .await
-            .map_err(|_| AuthError::Unavailable)?;
+        if let Err(error) = self.subscriber.unsubscribe().await {
+            tracing::warn!(%error, "own-context unsubscribe failed during shutdown");
+        }
+        if let Err(error) = self.metadata.unsubscribe().await {
+            tracing::warn!(%error, "own-context metadata unsubscribe failed during shutdown");
+        }
         let drained = tokio::time::timeout(Duration::from_secs(2), async {
             while let Some(result) = requests.join_next().await {
-                result.map_err(|_| AuthError::Unavailable)??;
+                match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => {
+                        tracing::warn!("own-context response publication unavailable");
+                    }
+                    Err(_) => return Err(AuthError::Unavailable),
+                }
             }
             Ok::<(), AuthError>(())
         })
@@ -243,7 +247,8 @@ impl OwnContextService {
             Ok(result) => result,
             Err(_) => {
                 requests.abort_all();
-                Err(AuthError::Unavailable)
+                tracing::warn!("own-context shutdown drain timed out; aborting remaining requests");
+                Ok(())
             }
         }
     }

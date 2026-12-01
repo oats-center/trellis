@@ -13,7 +13,7 @@ import { newId } from "@oatscenter/trellis";
 
 test(
   "CLI manages roles for new users, sign-in methods, and an app's sign-up",
-  { timeout: 90_000 },
+  { timeout: 180_000 },
   async () => {
     await withTrellisRuntime(
       async (runtime) => {

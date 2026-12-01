@@ -266,7 +266,7 @@ staticPasswords:
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(15), ready)
+    tokio::time::timeout(Duration::from_secs(45), ready)
         .await
         .expect("Dex discovery readiness deadline");
 

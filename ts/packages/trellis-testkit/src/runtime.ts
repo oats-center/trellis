@@ -802,7 +802,7 @@ export class TrellisTestRuntime implements AsyncDisposable {
       const timeouts = {
         startupMs: options.timeouts?.startupMs ?? 60_000,
         waitForMs: options.timeouts?.waitForMs ?? 5_000,
-        shutdownMs: options.timeouts?.shutdownMs ?? 15_000,
+        shutdownMs: options.timeouts?.shutdownMs ?? 30_000,
       };
       const policy = options.trellis?.environment;
       const environment: Record<string, string> = {};

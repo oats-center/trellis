@@ -774,6 +774,28 @@ mod tests {
             .status()
             .unwrap()
             .success());
+        #[cfg(target_os = "linux")]
+        if signal == "-STOP" {
+            let stat_path = format!("/proc/{pid}/stat");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Ok(stat) = std::fs::read_to_string(&stat_path) {
+                    if let Some(pos) = stat.rfind(')') {
+                        if matches!(
+                            stat[pos + 1..].trim_start().as_bytes().first(),
+                            Some(b'T' | b't')
+                        ) {
+                            break;
+                        }
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for broker process {pid} to enter stopped state"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
     }
 
     /// A broker that stalls longer than one KV request timeout, but less than

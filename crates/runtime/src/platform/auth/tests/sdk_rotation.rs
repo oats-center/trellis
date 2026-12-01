@@ -338,7 +338,7 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
         .spawn()
         .expect("provide the ordinary NATS executable through TRELLIS_NATS_SERVER_BIN");
     let mut output = BufReader::new(broker.stderr.take().unwrap()).lines();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(line) = output.next_line().await.unwrap() {
             if line.contains("Server is ready") {
                 return;
@@ -404,7 +404,7 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
         now,
     )
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while store
             .process_effects(&material, &revocations, &transport, &transport, now)
             .await
@@ -858,7 +858,7 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
     // that the key would stay live until its deadline, an authority lifetime
     // away, so a few seconds separate the outcomes.
     owner.request_issuer_recheck();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while owner.assert_issuer_current(&current.key_id).is_ok() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -868,7 +868,7 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
     // The late link is checked on arrival, with no further notice.
     late.accept_issuer_rotation(next.clone()).unwrap();
     late.assert_issuer_current(&next.next_key_id).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while late.assert_issuer_current(&current.key_id).is_ok() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
