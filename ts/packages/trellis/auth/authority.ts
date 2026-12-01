@@ -56,15 +56,23 @@ type CachedAuthority = {
   retired: boolean;
   byteLength: number;
 };
-type VerifiedMaterial<H = undefined> = {
+type VerifiedMaterial = {
   bytes: Uint8Array;
   digest: string;
   record: RecordObject;
+};
+type RetainedMaterial<H> = VerifiedMaterial & {
   /** Shared-protocol handle authenticated once at fetch, for per-use checks. */
   handle: H;
+  references: number;
+  retired: boolean;
 };
-type CatalogMaterial = VerifiedMaterial<CatalogHandle>;
-type ProviderMaterial = VerifiedMaterial<ProviderCertificateHandle>;
+type CatalogMaterial = RetainedMaterial<CatalogHandle>;
+type ProviderMaterial = RetainedMaterial<ProviderCertificateHandle>;
+type RetainedMaterialLease<M extends CatalogMaterial | ProviderMaterial> = {
+  material: M;
+  release(): void;
+};
 
 /** Signed bootstrap registry locations. These are runtime internals, never app authoring input. */
 export type AuthorityRegistryBinding = {
@@ -274,7 +282,7 @@ export class SessionAuthorityOwner {
   #own?: CachedAuthority;
   #ownAvailable = false;
   #stopped = false;
-  #overloaded = false;
+  #revocationOverflowUntil = 0;
 
   /** Supply issuer pins from trusted provisioning or selected HTTPS discovery, not peer material. */
   constructor(options: {
@@ -404,7 +412,8 @@ export class SessionAuthorityOwner {
           !this.#mirrorCovered)
       ) {
         this.#mirrorCovered = false;
-        this.#mirrorFailed = !transportLost && !nats.isClosed();
+        this.#mirrorFailed =
+          !transportLost && !nats.isClosed() && !nats.isDraining();
         for (const listener of this.#listeners) {
           try {
             listener();
@@ -425,7 +434,12 @@ export class SessionAuthorityOwner {
       options.timeoutMs ?? 30_000,
     );
     const check = () => {
-      if (!current() || nats.isClosed() || options.signal?.aborted)
+      if (
+        !current() ||
+        nats.isClosed() ||
+        nats.isDraining() ||
+        options.signal?.aborted
+      )
         throw new Error("authority mirror superseded");
     };
     const cover = () => {
@@ -691,7 +705,19 @@ export class SessionAuthorityOwner {
 
   /** Verified retirement observed by the runtime's single mirror. */
   isRevoked(sessionId: string): boolean {
-    return this.#revocations.has(sessionId);
+    return this.#revocation(sessionId) !== undefined;
+  }
+
+  #revocation(
+    sessionId: string,
+  ): { cutoff: number; expiresAt: number } | undefined {
+    const record = this.#revocations.get(sessionId);
+    if (!record) return undefined;
+    if (record.expiresAt <= this.#now()) {
+      this.#revocations.delete(sessionId);
+      return undefined;
+    }
+    return record;
   }
 
   /** Observe promotion and sticky lifecycle changes, without a per-context subscription. */
@@ -884,9 +910,7 @@ export class SessionAuthorityOwner {
         payloadSha256: await payloadSha256(payload),
         proof,
         policy: this.policy(),
-        knownRevoked: this.#revocations.has(
-          entry.authority.authorizationSessionId,
-        ),
+        knownRevoked: this.isRevoked(entry.authority.authorizationSessionId),
       });
       if (!verified.ok) throw new Error(verified.error.code);
       caller.assertCurrent();
@@ -908,11 +932,13 @@ export class SessionAuthorityOwner {
     Extract<AuthenticatedCaller["binding"], { kind: "service" | "device" }>
   > {
     const provider = await this.peer(response.providerAuthorityDigest);
+    let certificateLease: RetainedMaterialLease<ProviderMaterial> | undefined;
     try {
-      const certificate = await this.#metadata(
+      certificateLease = await this.#metadata(
         "provider",
         response.providerCertificateDigest,
       );
+      const certificate = certificateLease.material;
       const issuer = await this.#issuer(String(certificate.record.issuerKeyId));
       await this.#settleMirrorUpdates();
       const verified = await verifySessionResponseWasm({
@@ -928,9 +954,7 @@ export class SessionAuthorityOwner {
         expectedDeploymentId: pending.expectedDeploymentId,
         receivedSubject,
         policy: this.policy(),
-        knownRevoked: this.#revocations.has(
-          provider.authority.authorizationSessionId,
-        ),
+        knownRevoked: this.isRevoked(provider.authority.authorizationSessionId),
       });
       if (!verified.ok) throw new Error(verified.error.code);
       await this.#settleMirrorUpdates();
@@ -960,6 +984,7 @@ export class SessionAuthorityOwner {
       }
       return provider.authority.binding;
     } finally {
+      certificateLease?.release();
       provider.release();
     }
   }
@@ -1006,7 +1031,7 @@ export class SessionAuthorityOwner {
           historicalCutoff = revocation.record.effectiveCutoff;
         } else if (status.state !== "active")
           throw new Error("historical cutoff unavailable");
-        const known = this.#revocations.get(hints.authorizationSessionId);
+        const known = this.#revocation(hints.authorizationSessionId);
         if (known)
           historicalCutoff = Math.min(
             historicalCutoff ?? known.cutoff,
@@ -1048,14 +1073,12 @@ export class SessionAuthorityOwner {
         proof,
         policy: this.policy(),
         originalPublication,
-        knownRevoked: this.#revocations.has(
-          entry.authority.authorizationSessionId,
-        ),
+        knownRevoked: this.isRevoked(entry.authority.authorizationSessionId),
       });
       if (!verified.ok) throw new Error(verified.error.code);
       if (!originalPublication) this.assertCurrent(entry);
       else {
-        const observed = this.#revocations.get(
+        const observed = this.#revocation(
           entry.authority.authorizationSessionId,
         )?.cutoff;
         const cutoff = Math.min(
@@ -1096,18 +1119,29 @@ export class SessionAuthorityOwner {
         expectedSession !== authorizationSessionId)
     )
       throw new Error("invalid revocation record");
+    const now = this.#now();
     for (const [id, record] of this.#revocations)
-      if (record.expiresAt <= this.#now()) this.#revocations.delete(id);
+      if (record.expiresAt <= now) this.#revocations.delete(id);
     const current = this.#revocations.get(authorizationSessionId);
     if (
       !current &&
-      latestContextExpiry > this.#now() &&
+      latestContextExpiry > now &&
       this.#revocations.size >= 4096
     ) {
-      this.#overloaded = true;
+      this.#revocationOverflowUntil = Math.max(
+        this.#revocationOverflowUntil,
+        latestContextExpiry,
+      );
+      for (const listener of this.#listeners) {
+        try {
+          listener();
+        } catch {
+          /* overflow fence remains active until latestContextExpiry */
+        }
+      }
       throw new Error("revocation budget exceeded");
     }
-    if (latestContextExpiry > this.#now()) {
+    if (latestContextExpiry > now) {
       this.#revocations.set(authorizationSessionId, {
         cutoff: Math.min(current?.cutoff ?? effectiveCutoff, effectiveCutoff),
         expiresAt: Math.max(
@@ -1138,7 +1172,8 @@ export class SessionAuthorityOwner {
 
   /** Recheck observed revocation and expiry after every cold asynchronous boundary. */
   assertCurrent(entry: CachedAuthority): void {
-    if (this.#stopped || this.#overloaded)
+    const now = this.#now();
+    if (this.#stopped || this.#revocationOverflowUntil > now)
       throw new Error("authority owner unavailable");
     const issuer = this.#liveIssuer(entry.authority.issuerKeyId);
     if (issuer?.state !== "active")
@@ -1146,7 +1181,7 @@ export class SessionAuthorityOwner {
     assertSessionAuthorityHandleCurrentWasm(
       entry.handle,
       this.policy(),
-      this.#revocations.has(entry.authority.authorizationSessionId),
+      this.isRevoked(entry.authority.authorizationSessionId),
     );
   }
 
@@ -1173,52 +1208,67 @@ export class SessionAuthorityOwner {
     if (!historical) this.assertCurrent(entry);
     const api = entry.authority.apis.find((api) => api.apiId === apiId);
     if (!api) return false;
-    const catalog = await this.#metadata("catalog", api.catalogSnapshotDigest);
-    const issuer = await this.#issuer(String(catalog.record.issuerKeyId));
-    let allowed = await authorizeCatalogActionWasm(
-      entry.handle,
-      catalog.handle,
-      this.#metadataPolicy(issuer),
-      action,
+    const catalogLease = await this.#metadata(
+      "catalog",
+      api.catalogSnapshotDigest,
     );
-    if (!allowed && action.kind === "event" && action.direction === "publish") {
-      const binding = entry.authority.providerBindings.find(
-        (binding) => binding.apiId === apiId,
+    let certificateLease: RetainedMaterialLease<ProviderMaterial> | undefined;
+    try {
+      const catalog = catalogLease.material;
+      const issuer = await this.#issuer(String(catalog.record.issuerKeyId));
+      let allowed = await authorizeCatalogActionWasm(
+        entry.handle,
+        catalog.handle,
+        this.#metadataPolicy(issuer),
+        action,
       );
       if (
-        binding &&
-        (entry.authority.binding.kind === "service" ||
-          entry.authority.binding.kind === "device")
+        !allowed &&
+        action.kind === "event" &&
+        action.direction === "publish"
       ) {
-        const at = publication?.at ?? this.#now();
-        const certificate = await this.#metadata(
-          "provider",
-          binding.providerCertificateDigest,
-          at,
+        const binding = entry.authority.providerBindings.find(
+          (binding) => binding.apiId === apiId,
         );
-        const providerIssuer = await this.#issuer(
-          String(certificate.record.issuerKeyId),
-        );
-        allowed = await authorizeProviderEventPublicationWasm(
-          entry.handle,
-          catalog.handle,
-          certificate.handle,
-          {
-            catalogIssuer: issuer,
-            certificateIssuer: providerIssuer,
-            trellisInstanceId: this.instanceId,
-            transportAudience: this.account,
+        if (
+          binding &&
+          (entry.authority.binding.kind === "service" ||
+            entry.authority.binding.kind === "device")
+        ) {
+          const at = publication?.at ?? this.#now();
+          certificateLease = await this.#metadata(
+            "provider",
+            binding.providerCertificateDigest,
             at,
-            ...(publication?.publishedAt !== undefined
-              ? { publishedAt: publication.publishedAt }
-              : {}),
-          },
-          action,
-        );
+          );
+          const certificate = certificateLease.material;
+          const providerIssuer = await this.#issuer(
+            String(certificate.record.issuerKeyId),
+          );
+          allowed = await authorizeProviderEventPublicationWasm(
+            entry.handle,
+            catalog.handle,
+            certificate.handle,
+            {
+              catalogIssuer: issuer,
+              certificateIssuer: providerIssuer,
+              trellisInstanceId: this.instanceId,
+              transportAudience: this.account,
+              at,
+              ...(publication?.publishedAt !== undefined
+                ? { publishedAt: publication.publishedAt }
+                : {}),
+            },
+            action,
+          );
+        }
       }
+      if (!historical) this.assertCurrent(entry);
+      return allowed;
+    } finally {
+      certificateLease?.release();
+      catalogLease.release();
     }
-    if (!historical) this.assertCurrent(entry);
-    return allowed;
   }
 
   /** Resolve immutable catalog evidence for one API bound to a live verified authority. @internal */
@@ -1229,18 +1279,25 @@ export class SessionAuthorityOwner {
     this.assertCurrent(entry);
     const api = entry.authority.apis.find((api) => api.apiId === apiId);
     if (!api) return undefined;
-    const catalog = await this.#metadata("catalog", api.catalogSnapshotDigest);
-    const record = catalog.record;
-    await this.#issuer(String(record.issuerKeyId));
-    if (
-      record.apiId !== apiId ||
-      record.generation !== api.generation ||
-      typeof record.acceptedRevision !== "string" ||
-      BigInt(record.acceptedRevision) < BigInt(api.acceptedRevision)
-    )
-      throw new Error("catalog does not match authority binding");
-    this.assertCurrent(entry);
-    return structuredClone(record);
+    const catalogLease = await this.#metadata(
+      "catalog",
+      api.catalogSnapshotDigest,
+    );
+    try {
+      const record = catalogLease.material.record;
+      await this.#issuer(String(record.issuerKeyId));
+      if (
+        record.apiId !== apiId ||
+        record.generation !== api.generation ||
+        typeof record.acceptedRevision !== "string" ||
+        BigInt(record.acceptedRevision) < BigInt(api.acceptedRevision)
+      )
+        throw new Error("catalog does not match authority binding");
+      this.assertCurrent(entry);
+      return structuredClone(record);
+    } finally {
+      catalogLease.release();
+    }
   }
 
   /** Authenticate the provider certificate and exact advertised action for a retained endpoint. */
@@ -1261,34 +1318,40 @@ export class SessionAuthorityOwner {
         authority.binding.kind !== "device")
     )
       throw new Error("PermissionDenied");
-    const certificate = (
-      await this.#metadata("provider", binding.providerCertificateDigest)
-    ).record;
-    if (
-      certificate.principalId !== authority.principalId ||
-      certificate.sessionPublicKey !== authority.sessionPublicKey ||
-      certificate.deploymentId !== authority.binding.deploymentId ||
-      certificate.instanceId !== authority.binding.instanceId ||
-      certificate.apiId !== apiId ||
-      certificate.generation !== generation ||
-      certificate.implementationDigest !== binding.implementationDigest ||
-      certificate.deploymentId !== binding.deploymentId ||
-      typeof certificate.notBefore !== "number" ||
-      typeof certificate.expiresAt !== "number" ||
-      certificate.notBefore > this.#now() ||
-      certificate.expiresAt <= this.#now() ||
-      !Array.isArray(certificate.implementedActions) ||
-      !certificate.implementedActions.some(
-        (member) =>
-          member &&
-          typeof member === "object" &&
-          Reflect.get(member, "kind") === action.kind &&
-          Reflect.get(member, "name") === action.name &&
-          Reflect.get(member, "direction") === action.direction,
+    const certificateLease = await this.#metadata(
+      "provider",
+      binding.providerCertificateDigest,
+    );
+    const certificate = certificateLease.material.record;
+    try {
+      if (
+        certificate.principalId !== authority.principalId ||
+        certificate.sessionPublicKey !== authority.sessionPublicKey ||
+        certificate.deploymentId !== authority.binding.deploymentId ||
+        certificate.instanceId !== authority.binding.instanceId ||
+        certificate.apiId !== apiId ||
+        certificate.generation !== generation ||
+        certificate.implementationDigest !== binding.implementationDigest ||
+        certificate.deploymentId !== binding.deploymentId ||
+        typeof certificate.notBefore !== "number" ||
+        typeof certificate.expiresAt !== "number" ||
+        certificate.notBefore > this.#now() ||
+        certificate.expiresAt <= this.#now() ||
+        !Array.isArray(certificate.implementedActions) ||
+        !certificate.implementedActions.some(
+          (member) =>
+            member &&
+            typeof member === "object" &&
+            Reflect.get(member, "kind") === action.kind &&
+            Reflect.get(member, "name") === action.name &&
+            Reflect.get(member, "direction") === action.direction,
+        )
       )
-    )
-      throw new Error("PermissionDenied");
-    this.assertCurrent(entry);
+        throw new Error("PermissionDenied");
+      this.assertCurrent(entry);
+    } finally {
+      certificateLease.release();
+    }
   }
 
   /** Stop owned local work without erasing durable OAuth credentials or published historical material. */
@@ -1312,6 +1375,10 @@ export class SessionAuthorityOwner {
       if (!entry.references) entry.handle.free();
     }
     this.#peers.clear();
+    for (const entry of this.#materials.values()) {
+      entry.retired = true;
+      if (!entry.references) entry.handle.free();
+    }
     this.#materials.clear();
     this.#own = undefined;
     for (const listener of this.#listeners) {
@@ -1606,7 +1673,7 @@ export class SessionAuthorityOwner {
     const issuer = await this.#issuer(hints.issuerKeyId);
     const revoked =
       typeof hints.authorizationSessionId === "string"
-        ? this.#revocations.get(hints.authorizationSessionId)
+        ? this.#revocation(hints.authorizationSessionId)
         : undefined;
     const verified = await createSessionAuthorityHandleWasm({
       authorityBytes: bytes,
@@ -1666,7 +1733,6 @@ export class SessionAuthorityOwner {
       bytes: bytes.slice(),
       digest: verified.digest,
       record: verified.record,
-      handle: undefined,
     };
   }
 
@@ -1688,30 +1754,52 @@ export class SessionAuthorityOwner {
       kind === "catalog"
         ? await authenticateCatalogWasm(bytes, policy)
         : await authenticateProviderCertificateWasm(bytes, policy);
-    return { bytes: bytes.slice(), ...authenticated };
+    return {
+      bytes: bytes.slice(),
+      ...authenticated,
+      references: 0,
+      retired: false,
+    };
+  }
+
+  #retainMaterial<M extends CatalogMaterial | ProviderMaterial>(
+    material: M,
+  ): RetainedMaterialLease<M> {
+    material.references++;
+    let released = false;
+    return {
+      material,
+      release: () => {
+        if (released) return;
+        released = true;
+        material.references--;
+        if (material.retired && material.references === 0)
+          material.handle.free();
+      },
+    };
   }
 
   async #metadata(
     kind: "catalog",
     digest: string,
     at?: number,
-  ): Promise<CatalogMaterial>;
+  ): Promise<RetainedMaterialLease<CatalogMaterial>>;
   async #metadata(
     kind: "provider",
     digest: string,
     at?: number,
-  ): Promise<ProviderMaterial>;
+  ): Promise<RetainedMaterialLease<ProviderMaterial>>;
   async #metadata(
     kind: "catalog" | "provider",
     digest: string,
     at?: number,
-  ): Promise<CatalogMaterial | ProviderMaterial> {
+  ): Promise<RetainedMaterialLease<CatalogMaterial | ProviderMaterial>> {
     const key = `${kind}.${digest}`;
     const cached = this.#materials.get(key);
     if (cached) {
       this.#materials.delete(key);
       this.#materials.set(key, cached);
-      return cached;
+      return this.#retainMaterial(cached);
     }
     let pending = this.#coldMaterials.get(key);
     if (!pending) {
@@ -1723,29 +1811,40 @@ export class SessionAuthorityOwner {
           await this.#read(kind, digest),
           at,
         );
-        if (verified.digest !== digest)
-          throw new Error("metadata digest mismatch");
-        if (this.#stopped) throw new Error("authority owner stopped");
-        let total = [...this.#materials.values()].reduce(
-          (size, entry) => size + entry.bytes.length,
-          verified.bytes.length,
-        );
-        while (this.#materials.size >= 256 || total > 16 * 1024 * 1024) {
-          const oldest = this.#materials.keys().next().value;
-          if (oldest === undefined)
-            throw new Error("metadata byte budget exceeded");
-          total -= this.#materials.get(oldest)!.bytes.length;
-          this.#materials.delete(oldest);
+        try {
+          if (verified.digest !== digest)
+            throw new Error("metadata digest mismatch");
+          if (this.#stopped) throw new Error("authority owner stopped");
+          let total = [...this.#materials.values()].reduce(
+            (size, entry) => size + entry.bytes.length,
+            verified.bytes.length,
+          );
+          while (this.#materials.size >= 256 || total > 16 * 1024 * 1024) {
+            const oldest = this.#materials.keys().next().value;
+            if (oldest === undefined)
+              throw new Error("metadata byte budget exceeded");
+            const evicted = this.#materials.get(oldest)!;
+            total -= evicted.bytes.length;
+            this.#materials.delete(oldest);
+            evicted.retired = true;
+            if (!evicted.references) evicted.handle.free();
+          }
+          this.#materials.set(key, verified);
+          return verified;
+        } catch (error) {
+          verified.handle.free();
+          throw error;
         }
-        this.#materials.set(key, verified);
-        return verified;
       })();
       this.#coldMaterials.set(key, pending);
       void pending
         .finally(() => this.#coldMaterials.delete(key))
         .catch(() => undefined);
     }
-    return await pending;
+    const material = await pending;
+    if (this.#stopped || material.retired)
+      throw new Error("authority material unavailable");
+    return this.#retainMaterial(material);
   }
 
   #prunePeers(incomingBytes: number): void {

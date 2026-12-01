@@ -121,6 +121,7 @@ import {
   type TrellisTransportProvider,
 } from "../../transport/generations.ts";
 import { TypedKV } from "../../kv.ts";
+import { Backoff } from "../../backoff.ts";
 import {
   type FileInfo,
   FileInfoSchema,
@@ -549,6 +550,16 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
     nc: NatsConnection;
     records: Map<string, DurableOperationRecord>;
   }>();
+  #operationRecordWaiters = new Map<
+    string,
+    Set<(record: DurableOperationRecord | undefined) => void>
+  >();
+  #operationWatchLostWaiters = new Set<() => void>();
+  #operationTransportCloseWaiters = new WeakMap<
+    NatsConnection,
+    Set<() => void>
+  >();
+  #operationCancellationWatches = new Map<string, () => void>();
   #operationRecoveryAbort = new AbortController();
   #operationRecoveryInstall?: Promise<void>;
   #operationRecoveryScan?: ReturnType<typeof setInterval>;
@@ -687,35 +698,223 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
     );
   }
 
+  #subscribeOperationRecord(
+    operationId: string,
+    listener: (record: DurableOperationRecord | undefined) => void,
+  ): () => void {
+    let waiters = this.#operationRecordWaiters.get(operationId);
+    if (!waiters) {
+      waiters = new Set();
+      this.#operationRecordWaiters.set(operationId, waiters);
+    }
+    waiters.add(listener);
+    return () => {
+      waiters.delete(listener);
+      if (
+        waiters.size === 0 &&
+        this.#operationRecordWaiters.get(operationId) === waiters
+      ) {
+        this.#operationRecordWaiters.delete(operationId);
+      }
+    };
+  }
+
+  #notifyOperationRecordChange(
+    operationId: string,
+    record: DurableOperationRecord | undefined,
+  ): void {
+    const waiters = this.#operationRecordWaiters.get(operationId);
+    if (!waiters) return;
+    for (const waiter of [...waiters]) {
+      waiter(record);
+    }
+  }
+
+  #notifyOperationWatchLost(): void {
+    for (const waiter of [...this.#operationWatchLostWaiters]) {
+      waiter();
+    }
+  }
+
+  #watchOperationTransportClose(
+    nc: NatsConnection,
+    listener: () => void,
+  ): () => void {
+    if (nc.isClosed()) {
+      queueMicrotask(listener);
+      return () => {};
+    }
+    let waiters = this.#operationTransportCloseWaiters.get(nc);
+    if (!waiters) {
+      waiters = new Set();
+      this.#operationTransportCloseWaiters.set(nc, waiters);
+      void nc.closed().then(() => {
+        const active = this.#operationTransportCloseWaiters.get(nc);
+        this.#operationTransportCloseWaiters.delete(nc);
+        if (!active) return;
+        for (const notify of [...active]) {
+          notify();
+        }
+        active.clear();
+      });
+    }
+    waiters.add(listener);
+    return () => {
+      waiters.delete(listener);
+    };
+  }
+
   #nextSignalAfter(
     operationId: string,
     afterSequence: number,
   ): AsyncResult<RuntimeOperationSignal, BaseError> {
     return AsyncResult.from(
       (async () => {
-        while (true) {
-          const durable = await this.loadOperationRecord(operationId);
-          if (
-            !durable ||
-            durable.deploymentId !== this.#operationDeploymentId
-          ) {
-            return err(this.#operationNotFoundError(operationId));
-          }
+        let needsLoad = true;
+        let latestRecord: DurableOperationRecord | undefined;
+        let terminalError: BaseError | undefined;
+        let readySignal: RuntimeOperationSignal | undefined;
+        let wake: (() => void) | undefined;
+        let attachedRuntime: RuntimeOperationRecord | undefined;
+        let runtimeWaiter:
+          | ((result: Result<RuntimeOperationSignal, BaseError>) => void)
+          | undefined;
 
-          const queued = durable.signals.find(
-            (signal) => !signal.acknowledged && signal.sequence > afterSequence,
+        const trigger = () => {
+          const notify = wake;
+          wake = undefined;
+          notify?.();
+        };
+
+        const attachRuntime = () => {
+          const current = this.#operations.get(operationId);
+          if (current === attachedRuntime) return;
+          if (attachedRuntime && runtimeWaiter) {
+            attachedRuntime.signalWaiters.delete(runtimeWaiter);
+          }
+          attachedRuntime = current;
+          if (!current) {
+            runtimeWaiter = undefined;
+            return;
+          }
+          runtimeWaiter = (result) => {
+            const value = result.take();
+            if (isErr(value)) {
+              terminalError ??= value.error;
+            } else if (!value.acknowledged && value.sequence > afterSequence) {
+              readySignal ??= value;
+            } else {
+              return;
+            }
+            trigger();
+          };
+          current.signalWaiters.add(runtimeWaiter);
+        };
+
+        const unsubscribeRecord = this.#subscribeOperationRecord(
+          operationId,
+          (record) => {
+            if (!record) {
+              needsLoad = true;
+              latestRecord = undefined;
+            } else if (
+              !latestRecord ||
+              record.revision >= latestRecord.revision
+            ) {
+              latestRecord = record;
+            }
+            trigger();
+          },
+        );
+        const onWatchLost = () => {
+          needsLoad = true;
+          trigger();
+        };
+        this.#operationWatchLostWaiters.add(onWatchLost);
+        const onAbort = () => {
+          trigger();
+        };
+        this.#operationRecoveryAbort.signal.addEventListener("abort", onAbort, {
+          once: true,
+        });
+        let fallbackBackoff: Backoff | undefined;
+
+        try {
+          while (true) {
+            if (this.#operationRecoveryAbort.signal.aborted) {
+              return err(
+                new UnexpectedError({
+                  cause: new Error("operation runtime stopped"),
+                }),
+              );
+            }
+            if (readySignal) return ok(readySignal);
+            if (terminalError) return err(terminalError);
+
+            attachRuntime();
+            if (needsLoad) {
+              needsLoad = false;
+              const loaded = await this.loadOperationRecord(operationId);
+              if (
+                !loaded ||
+                loaded.deploymentId !== this.#operationDeploymentId
+              ) {
+                return err(this.#operationNotFoundError(operationId));
+              }
+              if (!latestRecord || loaded.revision >= latestRecord.revision) {
+                latestRecord = loaded;
+              }
+              attachRuntime();
+            }
+
+            if (latestRecord) {
+              if (latestRecord.deploymentId !== this.#operationDeploymentId) {
+                return err(this.#operationNotFoundError(operationId));
+              }
+              const queued = latestRecord.signals.find(
+                (signal) =>
+                  !signal.acknowledged && signal.sequence > afterSequence,
+              );
+              if (queued) {
+                return ok(queued);
+              }
+              if (isTerminalRuntimeOperationSnapshot(latestRecord.snapshot)) {
+                return err(this.#operationAlreadyTerminalError(latestRecord));
+              }
+            }
+
+            if (readySignal || terminalError || needsLoad) continue;
+
+            await new Promise<void>((resolve) => {
+              let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+              wake = () => {
+                if (fallbackTimer !== undefined) {
+                  clearTimeout(fallbackTimer);
+                }
+                resolve();
+              };
+              // Only fall back to bounded polling when no shared bucket watch is active.
+              if (this.#operationRecoveryIndexes.size === 0) {
+                fallbackBackoff ??= new Backoff(50, 1_000);
+                fallbackTimer = setTimeout(() => {
+                  needsLoad = true;
+                  wake = undefined;
+                  resolve();
+                }, fallbackBackoff.failed());
+              }
+            });
+          }
+        } finally {
+          wake = undefined;
+          if (attachedRuntime && runtimeWaiter) {
+            attachedRuntime.signalWaiters.delete(runtimeWaiter);
+          }
+          unsubscribeRecord();
+          this.#operationWatchLostWaiters.delete(onWatchLost);
+          this.#operationRecoveryAbort.signal.removeEventListener(
+            "abort",
+            onAbort,
           );
-          if (queued) {
-            return ok(queued);
-          }
-          if (
-            durable.snapshot.state === "completed" ||
-            durable.snapshot.state === "failed" ||
-            durable.snapshot.state === "cancelled"
-          ) {
-            return err(this.#operationAlreadyTerminalError(durable));
-          }
-          await new Promise((resolve) => setTimeout(resolve, 50));
         }
       })(),
     );
@@ -788,6 +987,9 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
       if (existing.cancelRequestedAt || existing.terminal) {
         existing.cancellation.abort("operation cancelled");
       }
+      if (existing.terminal) {
+        this.#operations.delete(operationId);
+      }
       return existing;
     }
     if (existing) {
@@ -839,7 +1041,9 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
     if (runtime.cancelRequestedAt || runtime.terminal) {
       cancellation.abort("operation cancelled");
     }
-    this.#operations.set(operationId, runtime);
+    if (!runtime.terminal) {
+      this.#operations.set(operationId, runtime);
+    }
     return runtime;
   }
 
@@ -925,6 +1129,10 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
                     )
                       index.records.set(entry.key, record);
                     else index.records.delete(entry.key);
+                    this.#notifyOperationRecordChange(
+                      entry.key,
+                      record ?? undefined,
+                    );
                   }
                 } catch (error) {
                   if (!controller.signal.aborted) {
@@ -936,6 +1144,7 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
                 }
                 index.records.clear();
                 if (controller.signal.aborted) break;
+                this.#notifyOperationWatchLost();
                 // Re-establish an unexpectedly ended index without enumerating
                 // keys. Retirement interrupts the backoff and joins this task.
                 await new Promise<void>((resolve) => {
@@ -1001,6 +1210,7 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
       }
     })();
     await this.#operationRecoveryInstall;
+    if (this.#operationRecoveryAbort.signal.aborted) return;
     const scan = () => {
       if (
         !this.#operationRecoveryTask &&
@@ -1021,6 +1231,7 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
     this.#operationRecoveryScan ??= setInterval(() => {
       void scan();
     }, 1_000);
+    this.#operationRecoveryScan.unref?.();
     await scan();
   }
 
@@ -1113,6 +1324,14 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
       );
       this.#activeOperationFences.delete(operationId);
       this.#operationTransferSessions.delete(operationId);
+      this.#operationUpdateSequences.delete(
+        `${operationId}:${fence.ownerEpoch}`,
+      );
+      const watchKey = `${operationId}:${fence.ownerInstanceId}:${fence.ownerConnectionId}:${fence.ownerEpoch}`;
+      const stopWatch = this.#operationCancellationWatches.get(watchKey);
+      if (stopWatch) {
+        stopWatch();
+      }
       this.#releaseOperationTransport(operationId);
     } else {
       this.#log.debug(
@@ -1312,6 +1531,9 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
               observation.finish(state);
             this.#releaseOperationFence(runtime.id, fence);
             this.#rejectSignalWaiters(runtime);
+            if (this.#operations.get(runtime.id) === runtime) {
+              this.#operations.delete(runtime.id);
+            }
           }
 
           return ok(runtime.snapshot);
@@ -1621,6 +1843,37 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
             "trellis.action": "control",
             "trellis.outcome": "ok",
           });
+          this.#notifyOperationRecordChange(runtime.id, {
+            invocationId: runtime.id,
+            deploymentId: runtime.deploymentId,
+            callerSessionKey: runtime.callerSessionKey,
+            invocationDigest: runtime.invocationDigest,
+            caller: runtime.caller,
+            creatorPrincipalId: runtime.creatorPrincipalId,
+            creatorBinding: runtime.creatorBinding,
+            apiId: runtime.apiId,
+            operation: runtime.operation,
+            input: runtime.input,
+            ...(runtime.telemetry ? { telemetry: runtime.telemetry } : {}),
+            revision: runtime.revision,
+            ownerInstanceId: runtime.ownerInstanceId,
+            ownerConnectionId: runtime.ownerConnectionId,
+            ownerEpoch: runtime.ownerEpoch,
+            leaseExpiresAt: runtime.leaseExpiresAt,
+            ...(runtime.cancelRequestedAt
+              ? { cancelRequestedAt: runtime.cancelRequestedAt }
+              : {}),
+            ...(runtime.transferGrant
+              ? { transferGrant: runtime.transferGrant }
+              : {}),
+            ...(runtime.uploadState
+              ? { uploadState: runtime.uploadState }
+              : {}),
+            sequence: runtime.sequence,
+            signalSequence: runtime.signalSequence,
+            signals: runtime.signals,
+            snapshot: runtime.snapshot,
+          });
           break;
         } catch (cause) {
           if (retry >= 3 || !isOperationRevisionConflict(cause)) throw cause;
@@ -1703,6 +1956,9 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
           this.#releaseOperationFence(runtime.id, fence);
           this.#rejectSignalWaiters(runtime);
           this.#executionObservations.get(runtime)?.finish("cancelled");
+          if (this.#operations.get(runtime.id) === runtime) {
+            this.#operations.delete(runtime.id);
+          }
           return;
         } catch (cause) {
           if (retry >= 3 || !isOperationRevisionConflict(cause)) throw cause;
@@ -1807,19 +2063,6 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
         "Trellis-Accepted-Revision",
         authorization.request.acceptedRevision,
       );
-      this.#log.info(
-        {
-          operationId: runtime.id,
-          operation: runtime.operation,
-          ownerExecutorId: fence.ownerInstanceId,
-          ownerConnectionId: runtime.ownerConnectionId,
-          ownerEpoch: fence.ownerEpoch,
-          sequence,
-          subject,
-          reply,
-        },
-        "Publishing transient operation update",
-      );
       // Publish on the receiving generation so an observation opened on that
       // generation keeps seeing transient updates after a newer generation
       // takes over new intake.
@@ -1829,11 +2072,16 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
         reply,
       });
       await transportNats.flush();
-      this.#log.info(
+      this.#log.debug(
         {
           operationId: runtime.id,
+          operation: runtime.operation,
+          ownerExecutorId: fence.ownerInstanceId,
+          ownerConnectionId: runtime.ownerConnectionId,
           ownerEpoch: fence.ownerEpoch,
           sequence,
+          subject,
+          reply,
         },
         "Published transient operation update",
       );
@@ -3087,12 +3335,38 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
     // only the opening evidence recorded on the session.
     let updateSub: ReturnType<NatsConnection["subscribe"]> | undefined;
     let updateLease: TransportLease | undefined;
-    let durableWatch: AsyncIterator<unknown> | undefined;
+    let unsubscribeRecord: (() => void) | undefined;
     let updates: Promise<void> = Promise.resolve();
     let terminalSeen = false;
+    let stopped = false;
+    type PendingWatchEvent =
+      { kind: "record"; record: DurableOperationRecord } | { kind: "deleted" };
+    let pendingEvent: PendingWatchEvent | undefined;
+    let watchLost = false;
+    let wake: (() => void) | undefined;
+    const triggerWake = () => {
+      const notify = wake;
+      wake = undefined;
+      notify?.();
+    };
+    const onWatchLost = () => {
+      watchLost = true;
+      triggerWake();
+    };
+    const onRecoveryAbort = () => {
+      triggerWake();
+    };
     const stop = () => {
+      stopped = true;
       updateSub?.unsubscribe();
-      void durableWatch?.return?.();
+      unsubscribeRecord?.();
+      unsubscribeRecord = undefined;
+      this.#operationWatchLostWaiters.delete(onWatchLost);
+      this.#operationRecoveryAbort.signal.removeEventListener(
+        "abort",
+        onRecoveryAbort,
+      );
+      triggerWake();
     };
     signal.addEventListener("abort", stop, { once: true });
     // Both backend sources funnel through this single arbiter; the provider's
@@ -3101,6 +3375,18 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
     const arbiter = new OperationObserverArbiter(emit);
 
     try {
+      if (this.#operationRecoveryInstall) {
+        await this.#operationRecoveryInstall;
+      } else {
+        await this.#ensureOperationRecovery();
+      }
+      if (signal.aborted) throw new Error("operation watch aborted");
+      if (
+        this.#operationRecoveryAbort.signal.aborted ||
+        this.#operationRecoveryIndexes.size === 0
+      ) {
+        throw new Error("operation watch source ended");
+      }
       // Observation owns a live carrier independently of execution. The old
       // executor's pin may already be disconnected while its durable lease
       // awaits takeover; all admitted carriers receive the same update subject.
@@ -3113,10 +3399,29 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
             `${operationControlSubject(ctx, this.#operationDeploymentId ?? "").slice(0, -".control".length)}.updates.${operationId}`,
           )
         : undefined;
-      const watchIterator = (
-        await (await this.operationStoreHandle()).watch(operationId).orThrow()
-      )[Symbol.asyncIterator]();
-      durableWatch = watchIterator as AsyncIterator<unknown>;
+      // Subscribe to the shared recovery watcher before reading the baseline
+      // record so no KV revision change between load and wait can be missed.
+      unsubscribeRecord = this.#subscribeOperationRecord(
+        operationId,
+        (record) => {
+          if (!record) {
+            pendingEvent = { kind: "deleted" };
+          } else if (
+            !pendingEvent ||
+            pendingEvent.kind === "deleted" ||
+            record.revision >= pendingEvent.record.revision
+          ) {
+            pendingEvent = { kind: "record", record };
+          }
+          triggerWake();
+        },
+      );
+      this.#operationWatchLostWaiters.add(onWatchLost);
+      this.#operationRecoveryAbort.signal.addEventListener(
+        "abort",
+        onRecoveryAbort,
+        { once: true },
+      );
       if (signal.aborted) throw new Error("operation watch aborted");
       if (updateSub) await watchNats.flush();
       const current = await this.loadOperationRecord(operationId);
@@ -3262,33 +3567,65 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
 
       for (;;) {
         if (signal.aborted) throw new Error("operation watch aborted");
-        const next = await watchIterator.next();
-        if (next.done) {
+        if (this.#operationRecoveryAbort.signal.aborted || stopped) {
+          if (callerAuthority().checkNow()) {
+            throw new Error("authorization unavailable");
+          }
           throw new Error("operation watch source ended");
         }
-        const changed = next.value;
-        const durable = changed.take();
-        if (isErr(durable)) throw durable.error;
-        if (!durable.value) {
-          throw new Error("operation watch source ended");
+        let nextRecord: DurableOperationRecord;
+        const event = pendingEvent;
+        pendingEvent = undefined;
+        if (event) {
+          if (event.kind === "deleted") {
+            throw new Error("operation watch source ended");
+          }
+          nextRecord = event.record;
+        } else if (watchLost) {
+          watchLost = false;
+          if (
+            this.#operationRecoveryAbort.signal.aborted ||
+            this.#operationRecoveryIndexes.size === 0
+          ) {
+            throw new Error("operation watch source ended");
+          }
+          const reloaded = await this.loadOperationRecord(operationId);
+          if (signal.aborted) throw new Error("operation watch aborted");
+          if (
+            !reloaded ||
+            reloaded.deploymentId !== this.#operationDeploymentId ||
+            !this.#matchesOperationRoute(reloaded, operation, ctx, caller)
+          ) {
+            throw new Error("operation watch source ended");
+          }
+          nextRecord = reloaded;
+        } else {
+          if (this.#operationRecoveryIndexes.size === 0) {
+            throw new Error("operation watch source ended");
+          }
+          await new Promise<void>((resolve) => {
+            wake = () => {
+              wake = undefined;
+              resolve();
+            };
+          });
+          continue;
         }
-        if (durable.value.revision <= revision) continue;
-        revision = durable.value.revision;
-        if (
-          !this.#matchesOperationRoute(durable.value, operation, ctx, caller)
-        ) {
+        if (nextRecord.revision <= revision) continue;
+        revision = nextRecord.revision;
+        if (!this.#matchesOperationRoute(nextRecord, operation, ctx, caller)) {
           throw new Error("operation watch source ended");
         }
         if (callerAuthority().checkNow()) {
           throw new Error("authorization unavailable");
         }
         const terminal =
-          durable.value.snapshot.state === "completed" ||
-          durable.value.snapshot.state === "failed" ||
-          durable.value.snapshot.state === "cancelled";
+          nextRecord.snapshot.state === "completed" ||
+          nextRecord.snapshot.state === "failed" ||
+          nextRecord.snapshot.state === "cancelled";
         // Lease-only writes advance the storage revision without changing the
         // business snapshot; they must not invent progress.
-        const snapshotJson = JSON.stringify(durable.value.snapshot);
+        const snapshotJson = JSON.stringify(nextRecord.snapshot);
         if (snapshotJson === lastSnapshot && !terminal) continue;
         lastSnapshot = snapshotJson;
         if (terminal) {
@@ -3298,13 +3635,13 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
         }
         await arbiter.snapshot({
           kind: "snapshot",
-          snapshot: durable.value.snapshot,
+          snapshot: nextRecord.snapshot,
         });
         this.#log.debug(
           {
             operationId,
-            transferredBytes: durable.value.snapshot.transfer?.transferredBytes,
-            revision: durable.value.snapshot.revision,
+            transferredBytes: nextRecord.snapshot.transfer?.transferredBytes,
+            revision: nextRecord.snapshot.revision,
           },
           "Operation observer durable snapshot emitted",
         );
@@ -3921,51 +4258,166 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
           runtime: RuntimeOperationRecord,
           fence: RuntimeOperationFence,
         ) => {
-          if (this.#operationRecoveryAbort.signal.aborted) return;
+          if (
+            this.#operationRecoveryAbort.signal.aborted ||
+            runtime.terminal ||
+            runtime.cancelRequestedAt
+          ) {
+            return;
+          }
+          const watchKey = `${runtime.id}:${fence.ownerInstanceId}:${fence.ownerConnectionId}:${fence.ownerEpoch}`;
           let reading = false;
-          let cleanupScheduled = !!runtime.cancelRequestedAt;
-          const cancellationWatch = setInterval(() => {
-            if (reading || runtime.terminal || cleanupScheduled) {
-              if (runtime.terminal || cleanupScheduled) {
-                clearInterval(cancellationWatch);
+          let stopped = false;
+          let cleanupScheduled = false;
+          let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+          let unsubscribeRecord = () => {};
+          let unsubscribeTransportClose = () => {};
+          const stopWatch = () => {
+            if (stopped) return;
+            stopped = true;
+            if (fallbackTimer !== undefined) {
+              clearTimeout(fallbackTimer);
+              fallbackTimer = undefined;
+            }
+            unsubscribeRecord();
+            unsubscribeTransportClose();
+            unsubscribeTransportClose = () => {};
+            this.#operationWatchLostWaiters.delete(verifyAuthoritative);
+            this.#operationRecoveryAbort.signal.removeEventListener(
+              "abort",
+              stopWatch,
+            );
+            runtime.cancellation.signal.removeEventListener(
+              "abort",
+              onRuntimeAbort,
+            );
+            if (
+              this.#operationCancellationWatches.get(watchKey) === stopWatch
+            ) {
+              this.#operationCancellationWatches.delete(watchKey);
+            }
+          };
+          const handleRecord = (durable: DurableOperationRecord | null) => {
+            if (
+              stopped ||
+              runtime.terminal ||
+              cleanupScheduled ||
+              this.#operationRecoveryAbort.signal.aborted
+            ) {
+              stopWatch();
+              return;
+            }
+            if (!durable || !this.#ownsOperation(durable, fence)) {
+              runtime.cancellation.abort(
+                "operation cancelled or ownership lost",
+              );
+              stopWatch();
+            } else if (durable.cancelRequestedAt) {
+              runtime.cancelRequestedAt = durable.cancelRequestedAt;
+              runtime.cancellation.abort("operation cancelled");
+              cleanupScheduled = true;
+              stopWatch();
+              if (!this.#operationExecutions.has(runtime.id)) {
+                void scheduleHandler(
+                  runtime,
+                  fence,
+                  runtime.caller,
+                  this.#operationTransferSessions.get(runtime.id),
+                  {},
+                  true,
+                );
               }
+            }
+          };
+          const verifyAuthoritative = () => {
+            if (
+              stopped ||
+              reading ||
+              runtime.terminal ||
+              cleanupScheduled ||
+              this.#operationRecoveryAbort.signal.aborted
+            ) {
               return;
             }
             reading = true;
             void this.loadOperationRecord(runtime.id)
-              .then((durable) => {
-                if (!durable || !this.#ownsOperation(durable, fence)) {
-                  runtime.cancellation.abort(
-                    "operation cancelled or ownership lost",
-                  );
-                  clearInterval(cancellationWatch);
-                } else if (durable.cancelRequestedAt) {
-                  runtime.cancelRequestedAt = durable.cancelRequestedAt;
-                  runtime.cancellation.abort("operation cancelled");
-                  cleanupScheduled = true;
-                  if (!this.#operationExecutions.has(runtime.id)) {
-                    void scheduleHandler(
-                      runtime,
-                      fence,
-                      runtime.caller,
-                      this.#operationTransferSessions.get(runtime.id),
-                      {},
-                      true,
-                    );
-                  }
-                }
-              })
+              .then((durable) => handleRecord(durable))
               .catch(() => {
                 runtime.cancellation.abort("operation state unavailable");
                 if (!runtime.cancelRequestedAt) {
                   this.#releaseOperationFence(runtime.id, fence);
                 }
-                clearInterval(cancellationWatch);
+                stopWatch();
               })
               .finally(() => {
                 reading = false;
               });
-          }, 100);
+          };
+          const onRuntimeAbort = () => {
+            if (!runtime.cancelRequestedAt || runtime.terminal) {
+              stopWatch();
+            }
+          };
+
+          this.#operationCancellationWatches.set(watchKey, stopWatch);
+          this.#operationRecoveryAbort.signal.addEventListener(
+            "abort",
+            stopWatch,
+            { once: true },
+          );
+          runtime.cancellation.signal.addEventListener(
+            "abort",
+            onRuntimeAbort,
+            { once: true },
+          );
+          unsubscribeRecord = this.#subscribeOperationRecord(
+            runtime.id,
+            (durable) => {
+              if (!durable) {
+                verifyAuthoritative();
+                return;
+              }
+              if (
+                durable.revision < runtime.revision &&
+                !durable.cancelRequestedAt
+              ) {
+                return;
+              }
+              handleRecord(durable);
+            },
+          );
+          this.#operationWatchLostWaiters.add(verifyAuthoritative);
+          const transportNc =
+            this.#operationTransport.get(runtime.id)?.nc ??
+            this.#operationNats(runtime.id);
+          unsubscribeTransportClose = this.#watchOperationTransportClose(
+            transportNc,
+            () => {
+              if (!stopped && !runtime.terminal && !runtime.cancelRequestedAt) {
+                verifyAuthoritative();
+              }
+            },
+          );
+          for (const index of this.#operationRecoveryIndexes) {
+            const known = index.records.get(runtime.id);
+            if (
+              known &&
+              (known.cancelRequestedAt || known.revision >= runtime.revision)
+            ) {
+              handleRecord(known);
+              break;
+            }
+          }
+          if (!stopped && this.#operationRecoveryIndexes.size === 0) {
+            const scheduleFallback = () => {
+              if (stopped || runtime.terminal || cleanupScheduled) return;
+              fallbackTimer = setTimeout(() => {
+                verifyAuthoritative();
+                scheduleFallback();
+              }, 250);
+            };
+            scheduleFallback();
+          }
         };
 
         const authenticate = (msg: Msg, parseInput = true) =>
@@ -4022,14 +4474,14 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
                 .take();
               if (isErr(staged)) return;
               if (this.#operationRecoveryAbort.signal.aborted) return;
-              startLeaseHeartbeat(runtime, fence);
-              watchCancellation(runtime, fence);
               const transferSession = {
                 grant: runtime.transferGrant,
                 storageKey: runtime.uploadState.stagingKey,
                 transfer: staged,
               };
               this.#operationTransferSessions.set(runtime.id, transferSession);
+              startLeaseHeartbeat(runtime, fence);
+              watchCancellation(runtime, fence);
               void scheduleHandler(
                 runtime,
                 fence,
@@ -4067,6 +4519,7 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
             };
             const current = await this.loadOperationRecord(runtime.id);
             if (!current || !this.#ownsOperation(current, fence)) {
+              reopened.release?.();
               runtime.cancellation.abort("operation ownership lost");
               return;
             }
@@ -4075,11 +4528,19 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
             delete runtime.snapshot.transfer;
             runtime.snapshot.revision++;
             runtime.snapshot.updatedAt = now();
-            await this.saveOperationRecord(runtime);
-            if (this.#operationRecoveryAbort.signal.aborted) return;
+            try {
+              await this.saveOperationRecord(runtime);
+            } catch (error) {
+              reopened.release?.();
+              throw error;
+            }
+            if (this.#operationRecoveryAbort.signal.aborted) {
+              reopened.release?.();
+              return;
+            }
+            this.#operationTransferSessions.set(runtime.id, reopened);
             startLeaseHeartbeat(runtime, fence);
             watchCancellation(runtime, fence);
-            this.#operationTransferSessions.set(runtime.id, reopened);
             void scheduleHandler(
               runtime,
               fence,
@@ -4587,7 +5048,6 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
               cancellation: new AbortController(),
             };
             const transferFence = this.#operationFence(runtime);
-            this.#activeOperationFences.set(runtime.id, transferFence);
             if (!reclaimed) {
               this.#operations.set(operationId, runtime);
               try {
@@ -4603,7 +5063,10 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
                     ? "conflict"
                     : "error",
                 });
-                this.#operations.delete(operationId);
+                if (this.#operations.get(operationId) === runtime) {
+                  this.#operations.delete(operationId);
+                }
+                transferSession?.release?.();
                 const accepted = await this.#resolveOperation(operationId);
                 if (!accepted) {
                   this.respondWithError(
@@ -4669,8 +5132,7 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
               }
             }
 
-            startLeaseHeartbeat(runtime, transferFence!);
-            watchCancellation(runtime, transferFence!);
+            this.#activeOperationFences.set(runtime.id, transferFence);
 
             const accepted: RuntimeOperationAcceptedEnvelope = {
               kind: "accepted",
@@ -4699,6 +5161,8 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
             // Ownership of the delivery's generation lease transfers to the
             // accepted execution; the loop releases only rejected deliveries.
             this.#pinOperationTransport(runtime.id, nc, delivery);
+            startLeaseHeartbeat(runtime, transferFence);
+            watchCancellation(runtime, transferFence);
             void scheduleHandler(
               runtime,
               transferFence!,
@@ -4777,6 +5241,7 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
       await this.retractFrameworkIntake("operation-recovery");
       if (this.#operationRecoveryScan) {
         clearInterval(this.#operationRecoveryScan);
+        this.#operationRecoveryScan = undefined;
       }
       this.#operationRecoverers.clear();
       this.#operationRecoveryIndexes.clear();
@@ -4785,6 +5250,12 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
         clearInterval(heartbeat);
       }
       this.#operationLeaseHeartbeats.clear();
+      for (const stopWatch of [
+        ...this.#operationCancellationWatches.values(),
+      ]) {
+        stopWatch();
+      }
+      this.#operationCancellationWatches.clear();
       for (const close of this.#operationIntakeClosers) close();
       for (const drain of this.#operationIntakeDrains) {
         void drain().catch(() => undefined);

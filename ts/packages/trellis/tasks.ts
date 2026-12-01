@@ -20,16 +20,27 @@ export class TrellisTasks {
       throw new Error(`Task ${name} already running`);
     }
     this.#log.debug({ name }, "Added task");
-    this.#tasks[name] = task.then((r: Result<void, E>) => {
+    const tracked = task.then((r: Result<void, E>) => {
       if (Result.isErr(r)) {
         logFailure(this.#log, r.error, { extra: { task: name } });
       }
 
       return r;
     });
+    this.#tasks[name] = tracked;
+    const cleanup = () => {
+      if (this.#tasks[name] === tracked) {
+        delete this.#tasks[name];
+      }
+    };
+    void tracked.then(cleanup, cleanup);
   }
 
   wait(): AsyncResult<void, BaseError> {
-    return AsyncResult.any(Object.values(this.#tasks));
+    const active = Object.values(this.#tasks);
+    if (active.length === 0) {
+      return AsyncResult.ok(undefined);
+    }
+    return AsyncResult.any(active);
   }
 }

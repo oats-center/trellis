@@ -43,6 +43,70 @@ function isErrValue<T, E extends BaseError>(
   return !value.success;
 }
 
+function contextualizeError<E extends BaseError>(
+  original: E,
+  added: Record<string, unknown>,
+): E {
+  const mergedContext: Record<string, unknown> = {
+    ...original.getContext(),
+    ...added,
+  };
+  let overrideTraceId: string | undefined;
+  return new Proxy(original, {
+    get(target, prop, receiver) {
+      if (prop === "getContext") {
+        return () => mergedContext;
+      }
+      if (prop === "withContext") {
+        return (more?: Record<string, unknown>) => {
+          if (more) {
+            Object.assign(mergedContext, more);
+          }
+          return receiver;
+        };
+      }
+      if (prop === "withTraceId") {
+        return (traceId: string | undefined) => {
+          if (
+            overrideTraceId === undefined &&
+            traceId !== undefined &&
+            target.toSerializable().traceId === undefined
+          ) {
+            overrideTraceId = traceId;
+          }
+          return receiver;
+        };
+      }
+      if (prop === "toSerializable") {
+        return () => {
+          const data = target.toSerializable();
+          return {
+            ...data,
+            context: { ...(data.context ?? {}), ...mergedContext },
+            ...(overrideTraceId !== undefined && data.traceId === undefined
+              ? { traceId: overrideTraceId }
+              : {}),
+          };
+        };
+      }
+      if (prop === "toJSON") {
+        return () => JSON.stringify((receiver as BaseError).toSerializable());
+      }
+      const value = Reflect.get(target, prop, target);
+      if (typeof value === "function") {
+        return (...args: unknown[]) => {
+          const out = (value as (...a: unknown[]) => unknown).apply(
+            target,
+            args,
+          );
+          return out === target ? receiver : out;
+        };
+      }
+      return value;
+    },
+  });
+}
+
 /**
  * Extracts the Ok type T from a Result<T, E>.
  *
@@ -517,12 +581,13 @@ export class Result<T, E extends BaseError> {
   }
 
   /**
-   * Adds context to an Err result for early returns.
-   * Chainable with take() for adding context when propagating errors.
+   * Returns a new Result with context added to an Err error without mutating
+   * the original Result or error instance. Chainable with take() for adding
+   * context when propagating errors.
    *
    * @param message - Context message describing the operation that failed
    * @param extra - Optional additional context data
-   * @returns This Result with context added to the error
+   * @returns This Result when Ok, or a new Err Result with added context
    *
    * @example
    * ```typescript
@@ -537,7 +602,7 @@ export class Result<T, E extends BaseError> {
     const value = this._value;
     if (isErrValue(value)) {
       const contextData = extra ? { message, ...extra } : { message };
-      value.error.withContext(contextData);
+      return Result.err(contextualizeError(value.error, contextData));
     }
     return this;
   }
@@ -926,37 +991,50 @@ export class AsyncResult<T, E extends BaseError> implements PromiseLike<
   static all<T, E extends BaseError>(
     results: readonly (AsyncResult<T, E> | Promise<Result<T, E>>)[],
   ): AsyncResult<T[], E> {
+    if (results.length === 0) {
+      return AsyncResult.ok([]);
+    }
     return new AsyncResult(
-      (async () => {
-        const resolvedResults = await Promise.all(
-          results.map(async (r) => {
-            if (r instanceof AsyncResult) {
-              const res = await r;
-              return res;
-            }
-            return r;
-          }),
-        );
-
-        const values: T[] = [];
-        for (const result of resolvedResults) {
-          if (result.isErr()) {
-            return result as Result<T[], E>;
-          }
-          const resultValue = result._unsafeValue();
-          if (resultValue.success) {
-            values.push(resultValue.value);
-          }
-        }
-        return Result.ok(values);
-      })(),
+      new Promise<Result<T[], E>>((resolve, reject) => {
+        const values = new Array<T>(results.length);
+        let remaining = results.length;
+        let settled = false;
+        results.forEach((item, index) => {
+          const promise =
+            item instanceof AsyncResult ? item.promise : Promise.resolve(item);
+          promise.then(
+            (res) => {
+              if (settled) return;
+              if (res.isErr()) {
+                settled = true;
+                resolve(res as Result<T[], E>);
+                return;
+              }
+              const resultValue = res._unsafeValue();
+              if (resultValue.success) {
+                values[index] = resultValue.value;
+              }
+              remaining -= 1;
+              if (remaining === 0) {
+                settled = true;
+                resolve(Result.ok(values));
+              }
+            },
+            (reason) => {
+              if (settled) return;
+              settled = true;
+              reject(reason);
+            },
+          );
+        });
+      }),
     );
   }
 
   /**
    * Returns the first Ok result from an array of AsyncResults.
    *
-   * If any Result is Ok, returns that Ok result.
+   * If any Result is Ok, resolves immediately with that Ok result.
    * If all Results are Err, returns the last Err.
    *
    * @template T - The type of the Ok values
@@ -982,29 +1060,44 @@ export class AsyncResult<T, E extends BaseError> implements PromiseLike<
   static any<T, E extends BaseError>(
     results: readonly (AsyncResult<T, E> | Promise<Result<T, E>>)[],
   ): AsyncResult<T, E> {
+    if (results.length === 0) {
+      return new AsyncResult(
+        Promise.reject(
+          new Error("AsyncResult.any requires at least one result"),
+        ),
+      );
+    }
     return new AsyncResult(
-      (async () => {
-        const resolvedResults = await Promise.all(
-          results.map(async (r) => {
-            if (r instanceof AsyncResult) {
-              const res = await r;
-              return res;
-            }
-            return r;
-          }),
-        );
-
-        for (const result of resolvedResults) {
-          if (result.isOk()) {
-            return result;
-          }
-        }
-        const last = resolvedResults[resolvedResults.length - 1];
-        if (!last) {
-          throw new Error("AsyncResult.any requires at least one result");
-        }
-        return last;
-      })(),
+      new Promise<Result<T, E>>((resolve, reject) => {
+        const errors = new Array<Result<T, E> | undefined>(results.length);
+        let remaining = results.length;
+        let settled = false;
+        results.forEach((item, index) => {
+          const promise =
+            item instanceof AsyncResult ? item.promise : Promise.resolve(item);
+          promise.then(
+            (res) => {
+              if (settled) return;
+              if (res.isOk()) {
+                settled = true;
+                resolve(res);
+                return;
+              }
+              errors[index] = res;
+              remaining -= 1;
+              if (remaining === 0) {
+                settled = true;
+                resolve(errors[results.length - 1]!);
+              }
+            },
+            (reason) => {
+              if (settled) return;
+              settled = true;
+              reject(reason);
+            },
+          );
+        });
+      }),
     );
   }
 
@@ -1146,10 +1239,7 @@ export class AsyncResult<T, E extends BaseError> implements PromiseLike<
    */
   context(message: string, extra?: Record<string, unknown>): AsyncResult<T, E> {
     return new AsyncResult(
-      this.promise.then((result) => {
-        result.context(message, extra);
-        return result;
-      }),
+      this.promise.then((result) => result.context(message, extra)),
     );
   }
 

@@ -114,10 +114,12 @@ owner, restores persisted input and caller identity, and invokes the handler
 with `resuming: true` and durable progress. The result is the latest snapshot
 after that attempt. A live lease is not stolen.
 
-`operation.cancel()` resolves with a terminal `Cancelled` only after the owning
-handler returns from cleanup. The handler's `signal` aborts on cancellation or
-ownership loss; stop and await any side-effecting child work before returning.
-While cleanup is stalled, cancellation remains requested, the snapshot stays
+`operation.cancel(options?)` resolves with a terminal `Cancelled` only after
+the owning handler returns from cleanup; pass `{ signal }` to bound how long
+the caller waits for terminal convergence without undoing an accepted
+cancellation request. The handler's `signal` aborts on cancellation or ownership
+loss; stop and await any side-effecting child work before returning. While
+cleanup is stalled, cancellation remains requested, the snapshot stays
 nonterminal, and the owner renews its lease. After owner loss, arbitrary
 external side effects may overlap with a successor: make them idempotent or
 fence them outside Trellis.

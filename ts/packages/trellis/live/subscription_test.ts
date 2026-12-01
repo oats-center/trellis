@@ -105,3 +105,32 @@ test("consumer permit releases on dispose", () => {
   second[Symbol.dispose]();
   assert.deepEqual(manager.consumerCount(), 0);
 });
+
+test("await using LiveSubscription cancels, discards queue, and commits cancelled close", async () => {
+  const cancellation = new LiveCancellation();
+  const core = new ConsumerCore<string>("sub-dispose", "standalone");
+  core.setPhase("active");
+  assert.equal(core.admit({ value: "buffered", encodedLen: 8 }), true);
+  let closeCalls = 0;
+  let closedOutcome: LiveEnd | undefined;
+
+  {
+    await using sub = new LiveSubscription(core, cancellation, async () => {
+      closeCalls += 1;
+      return {
+        end: new LiveEnd("cancelled"),
+        remote: "not-required",
+        cleanup: "complete",
+      };
+    });
+    closedOutcome = await Promise.race([sub.closed, (async () => undefined)()]);
+    assert.equal(closedOutcome, undefined);
+  }
+
+  assert.equal(cancellation.aborted, true);
+  assert.equal(cancellation.signal.aborted, true);
+  assert.equal(closeCalls, 1);
+  assert.equal(core.hasQueued(), false);
+  const committed = core.committedEnd();
+  assert.equal(committed?.reason, "cancelled");
+});

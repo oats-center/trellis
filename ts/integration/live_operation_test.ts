@@ -1,3 +1,8 @@
+import {
+  TransportError,
+  UnexpectedError,
+  ValidationError,
+} from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -279,6 +284,163 @@ test("an operation watch is fenced by its connection close", async () => {
         failures,
         "Operation watch body or cleanup failed",
       );
+    }
+  });
+});
+
+test("start observationSignal detaches observation without cancelling durable operation", async () => {
+  await withTrellisRuntime(async (runtime) => {
+    const identity = await runtime.registerService({
+      name: "v3-operation-detach-provider",
+      contract: participants.Provider.participant,
+    });
+    const service = await TrellisService.connect({
+      trellisUrl: runtime.trellisUrl,
+      participant: participants.Provider.participant,
+      seed: identity.seed,
+    }).orThrow();
+    await service.handleWork(async ({ input, op }) => {
+      await op.started().orThrow();
+      await op
+        .progress({
+          value: "running",
+          nested: { count: 1n, payload: new Uint8Array([1]) },
+        })
+        .orThrow();
+      const accepted = await op.nextSignal("Continue").orThrow();
+      await op.acknowledgeSignal(accepted.sequence).orThrow();
+      return await op.complete({ value: `done:${input.value}` }).orThrow();
+    });
+    const serviceExit = service.wait();
+    const caller = await runtime.connectClient({
+      name: "v3-operation-detach-caller",
+      contract: apps.Caller.request,
+    });
+    try {
+      const obsController = new AbortController();
+      const handle = await caller
+        .work({ value: "detach" })
+        .onProgress(() => {
+          obsController.abort();
+        })
+        .start(undefined, { observationSignal: obsController.signal })
+        .orThrow();
+      const outcome = await handle.observationClosed;
+      assert.equal(outcome?.reason, "cancelled");
+
+      await handle.signal("Continue", { value: "go" }).orThrow();
+      const snapshot = await handle.wait().orThrow();
+      assert.equal(snapshot.state, "completed");
+      assert.deepEqual(snapshot.output, { value: "done:detach" });
+    } finally {
+      await caller.connection.close();
+      await service.stop();
+      await serviceExit;
+    }
+  });
+});
+
+test("cancel({ signal }) aborts waiting with TransportError while cancellation finishes", async () => {
+  await withTrellisRuntime(async (runtime) => {
+    const identity = await runtime.registerService({
+      name: "v3-operation-cancel-abort-provider",
+      contract: participants.Provider.participant,
+    });
+    const service = await TrellisService.connect({
+      trellisUrl: runtime.trellisUrl,
+      participant: participants.Provider.participant,
+      seed: identity.seed,
+    }).orThrow();
+    const cancelStarted = Promise.withResolvers<void>();
+    const releaseCleanup = Promise.withResolvers<void>();
+    await service.handleWork(async ({ op }) => {
+      await op.started().orThrow();
+      await op.cancel().orThrow();
+      cancelStarted.resolve();
+      await releaseCleanup.promise;
+    });
+    const serviceExit = service.wait();
+    const caller = await runtime.connectClient({
+      name: "v3-operation-cancel-abort-caller",
+      contract: apps.Caller.request,
+    });
+    try {
+      const handle = await caller
+        .work({ value: "cancel-abort" })
+        .start()
+        .orThrow();
+      const cancelController = new AbortController();
+      const cancelPromise = handle.cancel({ signal: cancelController.signal });
+      await cancelStarted.promise;
+      cancelController.abort();
+
+      const cancelResult = await cancelPromise;
+      assert(cancelResult.isErr());
+      assert(cancelResult.error instanceof TransportError);
+      assert.equal(cancelResult.error.code, "trellis.operation.cancel_aborted");
+
+      releaseCleanup.resolve();
+      const terminal = await handle.wait().orThrow();
+      assert.equal(terminal.state, "cancelled");
+    } finally {
+      releaseCleanup.resolve();
+      await caller.connection.close();
+      await service.stop();
+      await serviceExit;
+    }
+  });
+});
+
+test("synchronous encode throws return UnexpectedError and invalid event prepare returns ValidationError", async () => {
+  await withTrellisRuntime(async (runtime) => {
+    const identity = await runtime.registerService({
+      name: "v3-operation-encode-provider",
+      contract: participants.Provider.participant,
+    });
+    const service = await TrellisService.connect({
+      trellisUrl: runtime.trellisUrl,
+      participant: participants.Provider.participant,
+      seed: identity.seed,
+    }).orThrow();
+    await service.handleWork(async ({ op }) => {
+      await op.started().orThrow();
+      const accepted = await op.nextSignal("Continue").orThrow();
+      await op.acknowledgeSignal(accepted.sequence).orThrow();
+      return await op.complete({ value: "ok" }).orThrow();
+    });
+    const serviceExit = service.wait();
+    const caller = await runtime.connectClient({
+      name: "v3-operation-encode-caller",
+      contract: apps.Caller.request,
+    });
+    try {
+      const throwingInput = {
+        get value(): string {
+          throw new Error("encode boom");
+        },
+      };
+      const startResult = await caller.work(throwingInput).start();
+      assert(startResult.isErr());
+      assert(startResult.error instanceof UnexpectedError);
+
+      const handle = await caller.work({ value: "live" }).start().orThrow();
+      const signalResult = await handle.signal("Continue", throwingInput);
+      assert(signalResult.isErr());
+      assert(signalResult.error instanceof UnexpectedError);
+
+      await handle.signal("Continue", { value: "finish" }).orThrow();
+      const terminal = await handle.wait().orThrow();
+      assert.equal(terminal.state, "completed");
+
+      const prepared = caller.publishChanged.prepare(
+        JSON.parse('{"value":123}'),
+      );
+      assert(prepared.isErr());
+      assert(prepared.error instanceof ValidationError);
+    } finally {
+      await caller.connection.close();
+      await service.stop();
+      await serviceExit;
     }
   });
 });

@@ -1,8 +1,5 @@
-import {
-  UnexpectedError,
-  type UnexpectedErrorData,
-  UnexpectedErrorDataSchema,
-} from "@oatscenter/result";
+import Type from "typebox";
+import { UnexpectedError, type UnexpectedErrorData } from "@oatscenter/result";
 import { AuthError } from "./AuthError.ts";
 import type { AuthErrorData } from "./AuthError.ts";
 import { AuthErrorDataSchema } from "./AuthError.ts";
@@ -44,6 +41,14 @@ type RuntimeRpcErrorDesc = {
   schema?: unknown;
   fromSerializable(data: unknown): Error;
 };
+
+export const UnexpectedErrorDataSchema = Type.Object({
+  id: Type.String(),
+  type: Type.Literal("UnexpectedError"),
+  message: Type.String(),
+  context: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+  traceId: Type.Optional(Type.String()),
+});
 
 export { UnexpectedError } from "@oatscenter/result";
 export { TrellisError } from "./TrellisError.ts";

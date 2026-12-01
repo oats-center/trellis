@@ -37,3 +37,45 @@ export class Backoff {
     this.#failures = 0;
   }
 }
+
+/**
+ * Lets repeated failure logs through at most once per interval while counting
+ * repeats held back between logged lines, matching `LogLimit` in Rust.
+ */
+export class LogLimit {
+  readonly #everyMs: number;
+  #lastMs: number | undefined;
+  #held = 0;
+
+  /** Lets a line through at most once every `everyMs` (default 60s). */
+  constructor(everyMs = 60_000) {
+    this.#everyMs = everyMs;
+  }
+
+  /**
+   * Whether to log the failure now: returns how many repeats were held back
+   * since the last logged line (`0` on the first failure), or `undefined` to
+   * hold this repeat back.
+   */
+  admit(nowMs = performance.now()): number | undefined {
+    if (this.#lastMs !== undefined && nowMs - this.#lastMs < this.#everyMs) {
+      this.#held += 1;
+      return undefined;
+    }
+    this.#lastMs = nowMs;
+    const held = this.#held;
+    this.#held = 0;
+    return held;
+  }
+
+  /**
+   * Records that the work succeeded. Returns `true` when at least one failure
+   * had been logged since the last recovery, so the next failure logs at once.
+   */
+  recovered(): boolean {
+    this.#held = 0;
+    const hadFailure = this.#lastMs !== undefined;
+    this.#lastMs = undefined;
+    return hadFailure;
+  }
+}

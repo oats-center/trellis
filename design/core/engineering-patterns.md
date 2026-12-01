@@ -150,11 +150,12 @@ while it lasts and once when it recovers, and the `enforcement` health check is
 degraded meanwhile (5d7588c1d). JetStream refusals are logged at most every ten
 minutes and listed in `Health.Storage` (66df7e1f1).
 
-**Check.** Rust uses `trellis_rs::__internal::LogLimit`. A cadence that must
-survive a restart keeps its last-logged time in the same transaction that
-records the failure, as stuck enforcement does with `stuck_logged_at`. Look for
-a `warn!` or `error!` inside a retry loop with no limiter, and for a persistent
-failure no health check reports.
+**Check.** Rust uses `trellis_rs::__internal::LogLimit`; TypeScript uses
+`LogLimit` from `ts/packages/trellis/backoff.ts`. A cadence that must survive a
+restart keeps its last-logged time in the same transaction that records the
+failure, as stuck enforcement does with `stuck_logged_at`. Look for a `warn!`
+or `error!` inside a retry loop with no limiter, and for a persistent failure no
+health check reports.
 
 ### Revocation is eventually consistent, and a stale view never blocks good traffic
 

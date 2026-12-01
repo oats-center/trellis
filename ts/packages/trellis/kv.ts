@@ -448,11 +448,11 @@ export class TypedKV<T> {
    */
   async #acquire(
     action?: "read" | "write",
-  ): Promise<{ kv: KV; release: () => void }> {
+  ): Promise<{ kv: KV; nc: NatsConnection; release: () => void }> {
     const lease = await this.#lease(action);
     try {
       const kv = await this.#adapter(lease.nc);
-      return { kv, release: () => lease.release() };
+      return { kv, nc: lease.nc, release: () => lease.release() };
     } catch (cause) {
       lease.release();
       throw cause;
@@ -725,6 +725,9 @@ export class TypedKV<T> {
             const acquired = await this.#acquire("read");
             let watcher;
             try {
+              if (acquired.nc.isClosed() || acquired.nc.isDraining()) {
+                throw new Error("KV transport is closing");
+              }
               watcher = await acquired.kv.watch({
                 ...(key === undefined ? {} : { key: escapeKvKey(key) }),
                 include: key === undefined ? "" : "history",
@@ -743,22 +746,67 @@ export class TypedKV<T> {
                 released = true;
                 acquired.release();
               }
+              options.signal?.removeEventListener("abort", stop);
             };
             options.signal?.addEventListener("abort", stop, { once: true });
             if (options.signal?.aborted) stop();
             return Result.ok({
-              async *[Symbol.asyncIterator]() {
-                try {
-                  for await (const entry of watcher) {
-                    if (!isCurrent()) {
-                      throw new Error("KV resource binding is stale");
-                    }
-                    yield await decodeEntry(representation, migrations, entry);
+              [Symbol.asyncIterator](): AsyncIterator<KvWatchItem<T>> {
+                const inner = watcher[Symbol.asyncIterator]();
+                let closed = false;
+                let closing: Promise<void> | undefined;
+                const close = (): Promise<void> => {
+                  if (!closing) {
+                    closed = true;
+                    closing = (async () => {
+                      stop();
+                      await inner.return?.(undefined).catch(() => undefined);
+                    })();
                   }
-                } finally {
+                  return closing;
+                };
+                if (options.signal?.aborted) {
                   stop();
-                  options.signal?.removeEventListener("abort", stop);
+                  closed = true;
                 }
+                return {
+                  async next(): Promise<IteratorResult<KvWatchItem<T>>> {
+                    if (closed || options.signal?.aborted) {
+                      await close();
+                      return { value: undefined, done: true };
+                    }
+                    try {
+                      const entry = await inner.next();
+                      if (entry.done) {
+                        await close();
+                        return { value: undefined, done: true };
+                      }
+                      if (!isCurrent()) {
+                        await close();
+                        throw new Error("KV resource binding is stale");
+                      }
+                      const item = await decodeEntry(
+                        representation,
+                        migrations,
+                        entry.value,
+                      );
+                      return { value: item, done: false };
+                    } catch (error) {
+                      await close();
+                      throw error;
+                    }
+                  },
+                  async return(): Promise<IteratorResult<KvWatchItem<T>>> {
+                    await close();
+                    return { value: undefined, done: true };
+                  },
+                  async throw(
+                    error?: unknown,
+                  ): Promise<IteratorResult<KvWatchItem<T>>> {
+                    await close();
+                    throw error;
+                  },
+                };
               },
             });
           } catch (cause) {

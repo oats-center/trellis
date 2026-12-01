@@ -2206,12 +2206,46 @@ type JobLifecycleTracker = {
   stop(): void;
 };
 
+const MAX_TERMINAL_JOB_SNAPSHOTS = 1024;
+const MAX_TRACKED_JOB_ATTEMPTS = 4096;
+
 function createJobLifecycleTracker(nc: NatsConnection): JobLifecycleTracker {
   const snapshots = new Map<string, JobSnapshot<unknown, unknown>>();
+  const terminalKeys = new Set<string>();
   const attempts = new Map<string, number>();
   const waiters = new Map<string, JobLifecycleWaiter<unknown, unknown>[]>();
   const subscriptions = new Map<string, Subscription>();
   let stopped = false;
+
+  const recordAttempt = (key: string, tries: number) => {
+    const next = Math.max(attempts.get(key) ?? 0, tries);
+    attempts.delete(key);
+    attempts.set(key, next);
+    while (attempts.size > MAX_TRACKED_JOB_ATTEMPTS) {
+      const oldest = attempts.keys().next().value;
+      if (oldest === undefined) break;
+      attempts.delete(oldest);
+    }
+  };
+
+  const trackSnapshot = (
+    key: string,
+    snapshot: JobSnapshot<unknown, unknown>,
+  ) => {
+    snapshots.set(key, snapshot);
+    if (isTerminalJobSnapshot(snapshot)) {
+      terminalKeys.delete(key);
+      terminalKeys.add(key);
+      while (terminalKeys.size > MAX_TERMINAL_JOB_SNAPSHOTS) {
+        const oldest = terminalKeys.values().next().value;
+        if (oldest === undefined) break;
+        terminalKeys.delete(oldest);
+        snapshots.delete(oldest);
+      }
+    } else {
+      terminalKeys.delete(key);
+    }
+  };
 
   const notify = (key: string, snapshot: JobSnapshot<unknown, unknown>) => {
     if (!isTerminalJobSnapshot(snapshot)) return;
@@ -2224,13 +2258,13 @@ function createJobLifecycleTracker(nc: NatsConnection): JobLifecycleTracker {
     event: InternalJobEvent<TPayload, TResult>,
   ): JobSnapshot<TPayload, TResult> | undefined => {
     const key = jobLifecycleKey(event.service, event.jobType, event.jobId);
-    attempts.set(key, Math.max(attempts.get(key) ?? 0, event.tries));
+    recordAttempt(key, event.tries);
     const current = snapshots.get(key) as
       JobSnapshot<TPayload, TResult> | undefined;
     if (!current) return undefined;
 
     const next = snapshotFromLifecycleEvent(current, event);
-    snapshots.set(key, next as JobSnapshot<unknown, unknown>);
+    trackSnapshot(key, next as JobSnapshot<unknown, unknown>);
     notify(key, next as JobSnapshot<unknown, unknown>);
     return next;
   };
@@ -2265,11 +2299,11 @@ function createJobLifecycleTracker(nc: NatsConnection): JobLifecycleTracker {
     },
     seed<TPayload, TResult>(snapshot: JobSnapshot<TPayload, TResult>) {
       const key = jobLifecycleKey(snapshot.service, snapshot.type, snapshot.id);
-      attempts.set(key, Math.max(attempts.get(key) ?? 0, snapshot.tries));
+      recordAttempt(key, snapshot.tries);
       const current = snapshots.get(key) as
         JobSnapshot<TPayload, TResult> | undefined;
       if (current && isTerminalJobState(current.state)) return;
-      snapshots.set(key, snapshot as JobSnapshot<unknown, unknown>);
+      trackSnapshot(key, snapshot as JobSnapshot<unknown, unknown>);
       notify(key, snapshot as JobSnapshot<unknown, unknown>);
     },
     get<TPayload, TResult>(args: {
@@ -2322,6 +2356,8 @@ function createJobLifecycleTracker(nc: NatsConnection): JobLifecycleTracker {
         for (const waiter of pending) waiter.reject(error);
       }
       waiters.clear();
+      snapshots.clear();
+      terminalKeys.clear();
       attempts.clear();
     },
   };

@@ -7,7 +7,7 @@ await buildTypeScriptPackage(
     description:
       "Class-based Result and AsyncResult types for Trellis TypeScript applications.",
     exports: { ".": { types: "./mod.d.ts", import: "./mod.js" } },
-    dependencies: { typebox: "^1.1.33", ulid: "^3.0.2" },
+    dependencies: { ulid: "^3.0.2" },
   },
   config.version,
 );

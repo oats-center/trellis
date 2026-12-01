@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Backoff } from "./backoff.ts";
+import { Backoff, LogLimit } from "./backoff.ts";
 
 test("backoff doubles to its bound, never overflows, and restarts after success", () => {
   const backoff = new Backoff(250, 5_000);
@@ -10,4 +10,16 @@ test("backoff doubles to its bound, never overflows, and restarts after success"
   assert.equal(backoff.nextDelayMs, 5_000);
   backoff.succeeded();
   assert.equal(backoff.failed(), 250);
+});
+
+test("log limit admits immediately, counts suppressed repeats, and resets on recovery", () => {
+  const limit = new LogLimit(60_000);
+  assert.equal(limit.recovered(), false);
+  assert.equal(limit.admit(1_000), 0);
+  assert.equal(limit.admit(1_100), undefined);
+  assert.equal(limit.admit(60_999), undefined);
+  assert.equal(limit.admit(61_000), 2);
+  assert.equal(limit.recovered(), true);
+  assert.equal(limit.recovered(), false);
+  assert.equal(limit.admit(61_001), 0);
 });

@@ -2299,8 +2299,9 @@ owner-fenced local handle; non-owners cannot borrow the fence. Use
 `service.handleReportsGenerate.reconcile(id)` from another replica to ask the
 current owner to re-enter the handler. The handler's `signal` aborts on
 cancellation or ownership loss; await cleanup of side-effecting children before
-returning. Caller `operation.cancel()` returns terminal `Cancelled` only after
-this cleanup and the fenced terminal write. Throwing, returning an error, or
+returning. Caller `operation.cancel(options?)` returns terminal `Cancelled` only after
+this cleanup and the fenced terminal write; pass `{ signal }` to bound waiting
+for terminal convergence without undoing an accepted cancel request. Throwing, returning an error, or
 `op.defer()` does not acknowledge successful cleanup. Recovered handlers enter
 with the signal already aborted: check it and clean up before business work, and
 return successfully only after cleanup completes. A stale executor cannot

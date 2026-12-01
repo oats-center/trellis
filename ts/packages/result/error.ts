@@ -4,24 +4,22 @@
  */
 
 import { ulid } from "ulid";
-import Type, { type Static } from "typebox";
 
 type StackTraceErrorConstructor = ErrorConstructor & {
   captureStackTrace?: (targetObject: object, constructorOpt?: object) => void;
 };
 
 /**
- * Base error serialization schema.
+ * Base error serialization shape.
  * All errors serialize to this structure with optional additional fields.
  */
-export const BaseErrorSchema = Type.Object({
-  id: Type.String(),
-  type: Type.String(),
-  message: Type.String(),
-  context: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-  traceId: Type.Optional(Type.String()),
-});
-export type BaseErrorSchema = Static<typeof BaseErrorSchema>;
+export type BaseErrorSchema = {
+  id: string;
+  type: string;
+  message: string;
+  context?: Record<string, unknown>;
+  traceId?: string;
+};
 
 export type BaseErrorOptions = ErrorOptions & {
   context?: Record<string, unknown>;
@@ -222,16 +220,11 @@ export function describeUnknown(value: unknown): string {
 }
 
 /**
- * Schema for UnexpectedError serialization.
+ * Serialized representation of UnexpectedError.
  */
-export const UnexpectedErrorDataSchema = Type.Object({
-  id: Type.String(),
-  type: Type.Literal("UnexpectedError"),
-  message: Type.String(),
-  context: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-  traceId: Type.Optional(Type.String()),
-});
-export type UnexpectedErrorData = Static<typeof UnexpectedErrorDataSchema>;
+export type UnexpectedErrorData = BaseErrorSchema & {
+  type: "UnexpectedError";
+};
 
 /**
  * Represents an unexpected error.

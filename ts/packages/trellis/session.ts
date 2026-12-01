@@ -73,7 +73,7 @@ import { ulid } from "ulid";
 import { encodeSchema, type JsonValue, parse } from "./codec.ts";
 import {
   AuthError,
-  type SchemaValidationError,
+  SchemaValidationError,
   TransferError,
   TransportError,
   UnexpectedError,
@@ -3189,10 +3189,19 @@ export class Trellis<
         time: new Date().toISOString(),
       };
       const payload = Object.freeze({ ...data });
-      const msg = encodeSchema(ctx.event, payload).take();
+      const msg = encodeRuntimeSchema(ctx.event, payload).take();
       if (isErr(msg)) {
         logger.error({ err: msg.error }, "Failed to encode event.");
-        const error = new UnexpectedError({ cause: msg.error });
+        const error =
+          msg.error instanceof SchemaValidationError
+            ? new ValidationError({
+                errors: msg.error.issues.map((issue) => ({
+                  path: issue.path,
+                  message: issue.message,
+                })),
+                cause: msg.error,
+              })
+            : msg.error;
         recordRuntimeError(error, {
           surface: "event",
           direction: "publisher",

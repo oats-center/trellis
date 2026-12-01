@@ -732,11 +732,16 @@ export async function authenticateCatalogWasm(
     bytes,
     JSON.stringify(verification),
   );
-  const { digest, record } = JSON.parse(handle.projection()) as {
-    digest: string;
-    record: JsonObject;
-  };
-  return { handle, digest, record };
+  try {
+    const { digest, record } = JSON.parse(handle.projection()) as {
+      digest: string;
+      record: JsonObject;
+    };
+    return { handle, digest, record };
+  } catch (error) {
+    handle.free();
+    throw error;
+  }
 }
 
 /**
@@ -756,11 +761,16 @@ export async function authenticateProviderCertificateWasm(
     bytes,
     JSON.stringify(verification),
   );
-  const { digest, record } = JSON.parse(handle.projection()) as {
-    digest: string;
-    record: JsonObject;
-  };
-  return { handle, digest, record };
+  try {
+    const { digest, record } = JSON.parse(handle.projection()) as {
+      digest: string;
+      record: JsonObject;
+    };
+    return { handle, digest, record };
+  } catch (error) {
+    handle.free();
+    throw error;
+  }
 }
 
 /** Original broker provenance; never synthesized from a publisher's header. */

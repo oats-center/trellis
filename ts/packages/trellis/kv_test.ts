@@ -212,3 +212,61 @@ test("TypedKV exposes opaque string revisions for create, replace, history order
     await nats?.stop();
   }
 });
+
+test("KV watch early return before first next stops JetStream consumer and releases transport lease", async () => {
+  let nats: TrellisTestRuntime | undefined;
+  try {
+    nats = await startTrellisRuntime();
+    const nc = await nats.connectNats();
+    const baseProvider = fixedTransportProvider(nc);
+    let activeLeases = 0;
+    let releasedLeases = 0;
+    const trackedProvider: typeof baseProvider = {
+      ...baseProvider,
+      acquireFor: async (requirement, options) => {
+        const lease = await baseProvider.acquireFor(requirement, options);
+        activeLeases += 1;
+        return {
+          ...lease,
+          release: () => {
+            activeLeases -= 1;
+            releasedLeases += 1;
+            lease.release();
+          },
+        };
+      },
+    };
+    const kv = await TypedKV.open(
+      trackedProvider,
+      "early_return_bucket",
+      current,
+      { history: 5 },
+    ).orThrow();
+    await kv.put("item", { count: 1 }).orThrow();
+    assert.equal(activeLeases, 0);
+    const releasedBeforeWatch = releasedLeases;
+
+    const jsm = await jetstreamManager(nc);
+    const iterator = (await kv.watch("item").orThrow())[Symbol.asyncIterator]();
+    assert.equal(activeLeases, 1);
+    assert.equal(releasedLeases, releasedBeforeWatch);
+    await nats.waitFor(async () => {
+      const active = await jsm.consumers.list("KV_early_return_bucket").next();
+      return active.length === 1 && active[0]?.push_bound === true;
+    });
+
+    const closed = await iterator.return?.();
+    assert.deepEqual(closed, { value: undefined, done: true });
+    assert.equal(activeLeases, 0);
+    assert.equal(releasedLeases, releasedBeforeWatch + 1);
+
+    await nats.waitFor(async () => {
+      const remaining = await jsm.consumers
+        .list("KV_early_return_bucket")
+        .next();
+      return remaining.length === 0 || remaining.every((c) => !c.push_bound);
+    });
+  } finally {
+    await nats?.stop();
+  }
+});

@@ -780,3 +780,88 @@ test("MaybeAsync consumers handle synchronous and asynchronous results uniformly
   assert.deepEqual(val1, "cached");
   assert.deepEqual(val2, "fetched");
 });
+
+class PrivateFieldError extends BaseError {
+  override readonly name = "PrivateFieldError" as const;
+  #secret: string;
+
+  constructor(
+    message: string,
+    secret: string,
+    context?: Record<string, unknown>,
+  ) {
+    super(message, { context });
+    this.#secret = secret;
+  }
+
+  reveal(): string {
+    return this.#secret;
+  }
+
+  override toSerializable() {
+    return {
+      id: this.id,
+      type: this.name,
+      message: this.message,
+      context: { ...this.getContext(), secret: this.#secret },
+    };
+  }
+}
+
+test("Result and AsyncResult context do not mutate original error and preserve subclass state", async () => {
+  const original = new PrivateFieldError("boom", "token-1", { step: "parse" });
+  const contextual = Result.err<PrivateFieldError, number>(original).context(
+    "handling request",
+    { requestId: "req-1" },
+  );
+  assert.deepEqual(original.getContext(), { step: "parse" });
+  assert(contextual.isErr());
+  assert(contextual.error instanceof PrivateFieldError);
+  assert.equal(contextual.error.reveal(), "token-1");
+  assert.deepEqual(contextual.error.getContext(), {
+    step: "parse",
+    message: "handling request",
+    requestId: "req-1",
+  });
+  assert.deepEqual(contextual.error.toSerializable().context, {
+    step: "parse",
+    message: "handling request",
+    requestId: "req-1",
+    secret: "token-1",
+  });
+
+  const asyncDerived = await AsyncResult.err<PrivateFieldError, number>(
+    original,
+  ).context("retrying request", { attempt: 2 });
+  assert(asyncDerived.isErr());
+  assert.deepEqual(original.getContext(), { step: "parse" });
+  assert.deepEqual(asyncDerived.error.getContext(), {
+    step: "parse",
+    message: "retrying request",
+    attempt: 2,
+  });
+});
+
+test("AsyncResult.all and AsyncResult.any short-circuit without waiting for pending peers", async () => {
+  const empty = await AsyncResult.all<number, TestError>([]);
+  assert(empty.isOk());
+  assert.deepEqual(empty.orThrow(), []);
+
+  const neverSettles = AsyncResult.from(
+    new Promise<Result<number, TestError>>(() => {}),
+  );
+  const allWinner = await AsyncResult.all([
+    neverSettles,
+    AsyncResult.err<TestError, number>(new TestError("fast failure")),
+  ]);
+  assert(allWinner.isErr());
+  assert.equal(allWinner.error.message, "fast failure");
+
+  const anyWinner = await AsyncResult.any([
+    neverSettles,
+    AsyncResult.err<TestError, number>(new TestError("miss")),
+    AsyncResult.ok<number, TestError>(99),
+  ]);
+  assert(anyWinner.isOk());
+  assert.equal(anyWinner.orThrow(), 99);
+});

@@ -66,12 +66,7 @@ export const err = ResultClass.err;
 export const isOk = ResultClass.isOk;
 export const isErr = ResultClass.isErr;
 
-export {
-  BaseError,
-  describeUnknown,
-  UnexpectedError,
-  UnexpectedErrorDataSchema,
-} from "./error.ts";
+export { BaseError, describeUnknown, UnexpectedError } from "./error.ts";
 export type {
   BaseErrorOptions,
   BaseErrorSchema,

@@ -261,6 +261,31 @@ if (options.role !== "client") {
     }
     return await op.complete(result.result).orThrow();
   });
+  await service.handleAwaitSignal(async ({ op }) => {
+    await op.started().orThrow();
+    await op.progress({ value: "waiting" }).orThrow();
+    const accepted = await op.nextSignal("Continue").orThrow();
+    const wokeMs = performance.timeOrigin + performance.now();
+    const sentMs =
+      accepted.input &&
+      typeof accepted.input === "object" &&
+      !Array.isArray(accepted.input)
+        ? Number(accepted.input.value)
+        : Number.NaN;
+    const providerWakeupMs = Math.max(
+      0,
+      Date.now() - Date.parse(accepted.acceptedAt),
+    );
+    const deliveryMs = Number.isFinite(sentMs)
+      ? Math.max(0, wokeMs - sentMs)
+      : 0;
+    await op.acknowledgeSignal(accepted.sequence).orThrow();
+    return await op
+      .complete({
+        value: JSON.stringify({ wakeupMs: providerWakeupMs, deliveryMs }),
+      })
+      .orThrow();
+  });
   await service.handleWatch(async ({ input, emit }) => {
     await emit(input).orThrow();
   });
@@ -541,401 +566,629 @@ if (options.role !== "client") {
     held.push(client);
     const ephemeral = new Map<string, () => void>();
     const durable = new Map<string, () => void>();
-    if (options.workload === "all") {
-      await client
-        .onChanged(
-          (event) => {
-            ephemeral.get(event.value)?.();
-            return ok(undefined);
-          },
-          { mode: "ephemeral" },
-        )
-        .orThrow();
-      await client
-        .onDelivered(
-          (event) => {
-            durable.get(event.value)?.();
-            return ok(undefined);
-          },
-          { mode: "ephemeral" },
-        )
-        .orThrow();
-      for (let index = 0; index < options.samples; index++) {
-        const value = `action-${index}`;
-        await measure("state-write-read", "trellis", async () => {
-          await client.state.saved.set({ value }).orThrow();
-          const stored = await client.state.saved.get().orThrow();
-          if (stored?.value.value !== value) {
-            throw new Error("State round trip lost data");
-          }
-        });
-        await measure("rpc-kv-write-read", "trellis", async () => {
-          await client.putRecord({ value }).orThrow();
-          const stored = await client.readRecord({ value }).orThrow();
-          if (stored.value !== value) {
-            throw new Error("KV round trip lost data");
-          }
-        });
-        await measure("operation-progress-complete", "trellis", async () => {
-          const operation = await client.work({ value }).start().orThrow();
-          const terminal = await operation.wait().orThrow();
-          if (
-            terminal.state !== "completed" ||
-            terminal.output?.value !== value ||
-            terminal.progress?.value !== value
-          )
-            throw new Error("Operation outcome or progress was lost");
-        });
-        await measure("operation-private-job-complete", "trellis", async () => {
-          const operation = await client.queueWork({ value }).start().orThrow();
-          const terminal = await operation.wait().orThrow();
-          if (
-            terminal.state !== "completed" ||
-            terminal.output?.value !== value
-          )
-            throw new Error("Job-backed operation lost its result");
-        });
-        await measure("live-start-first-frame", "trellis", async () => {
-          const abort = new AbortController();
-          try {
-            const feed = await client
-              .performanceWatch({ value }, { signal: abort.signal })
-              .orThrow();
-            const received = await deadline(
-              feed[Symbol.asyncIterator]().next(),
-            );
-            if (received.done || received.value.value !== value) {
-              throw new Error("Live first frame was lost");
-            }
-          } finally {
-            abort.abort();
-          }
-        });
-        await measure("live-start-first-frame", "http", async () => {
-          const response = await http.send("GET", `/live?value=${value}`);
-          if (response.statusCode !== 200) {
-            response.resume();
-            throw new Error("HTTP stream failed");
-          }
-          let text = "";
-          const decoder = new TextDecoder();
-          for await (const frame of response as AsyncIterable<Uint8Array>) {
-            text += decoder.decode(frame, { stream: true });
-            if (text.includes("\n")) break;
-          }
-          if (!text.includes("\n")) {
-            throw new Error("HTTP stream ended before a frame");
-          }
-          if (JSON.parse(text.split("\n")[0]).value !== value) {
-            throw new Error("HTTP stream returned incorrect data");
-          }
-        });
-        const seen = Promise.withResolvers<void>();
-        const handled = Promise.withResolvers<void>();
-        const durableValue = `durable-${value}`;
-        ephemeral.set(value, seen.resolve);
-        durable.set(durableValue, handled.resolve);
-        await measure(
-          "event-publish-ephemeral-receive",
-          "trellis",
-          async () => {
-            await client.publishChanged({ value }).orThrow();
-            await deadline(seen.promise);
-          },
-        );
-        await measure("event-durable-handler-reply", "trellis", async () => {
-          await client.publishChanged({ value: durableValue }).orThrow();
-          await deadline(handled.promise);
-        });
-        ephemeral.delete(value);
-        durable.delete(durableValue);
-      }
-    }
-    for (let trial = -options.warmups; trial < options.samples; trial++) {
-      // Alternate protocols to avoid consistently giving one the warmer host.
-      const pair =
-        trial % 2
-          ? (["http", "trellis"] as const)
-          : (["trellis", "http"] as const);
-      for (const transport of pair) {
-        await phase(`${transport}/echo-window`);
-        const before = await snapshotResources(
-          options.output,
-          options.cpuTicks,
-        );
-        const windowStart = performance.now();
-        const running = new Set<Promise<void>>();
-        const allWork: Promise<void>[] = [];
-        let attempted = 0;
-        for (let index = 0; index < options.calls; index++) {
-          const offeredAt = options.arrivalRate
-            ? windowStart + (index * 1000) / options.arrivalRate
-            : undefined;
-          if (offeredAt !== undefined && offeredAt > performance.now()) {
-            await new Promise((resolve) =>
-              setTimeout(resolve, offeredAt - performance.now()),
-            );
-          }
-          if (running.size >= options.maxOutstanding) {
-            const now = performance.now();
-            samples.push({
-              scenario: "echo",
-              transport,
-              startedUnixMs: Date.now(),
-              offeredUnixMs: Date.now() - (now - offeredAt!),
-              durationMs: now - offeredAt!,
-              schedulerDelayMs: Math.max(0, now - offeredAt!),
-              loadGeneratorDrop: true,
-              warmup: trial < 0,
-              error:
-                "Load generator max-outstanding reached; no request was sent",
-            });
-            continue;
-          }
-          attempted++;
-          const work = measure(
-            "echo",
-            transport,
-            async () => {
-              const value = `echo-${index}`;
-              const response =
-                transport === "trellis"
-                  ? await client.echo({ value }).orThrow()
-                  : JSON.parse(
-                      await text(
-                        await http.send("GET", `/echo?value=${value}`),
-                      ),
-                    );
-              if (response.value !== value) {
-                throw new Error("Incorrect echo response");
-              }
-            },
-            undefined,
-            offeredAt,
-            trial < 0,
+    if (options.workload === "waiting-operations") {
+      await phase("trellis/waiting-operations");
+      await client.echo({ value: "warm" }).orThrow();
+      const concurrency = 100;
+      const handles = await Promise.all(
+        Array.from({ length: concurrency }, (_, index) =>
+          client
+            .awaitSignal({ value: `wait-${index}` })
+            .start()
+            .orThrow(),
+        ),
+      );
+      const readyDeadline = Date.now() + 30_000;
+      const pendingReady = new Set(handles);
+      while (pendingReady.size > 0) {
+        if (Date.now() > readyDeadline) {
+          throw new Error(
+            `Timed out waiting for ${pendingReady.size}/${concurrency} operations to report waiting`,
           );
-          if (!options.arrivalRate) await work;
-          else {
-            running.add(work);
-            allWork.push(work);
-            void work.then(
-              () => running.delete(work),
-              () => running.delete(work),
-            );
+        }
+        const snapshots = await Promise.all(
+          Array.from(pendingReady, async (handle) => ({
+            handle,
+            snapshot: await handle.get().orThrow(),
+          })),
+        );
+        for (const { handle, snapshot } of snapshots) {
+          if (snapshot.progress?.value === "waiting") {
+            pendingReady.delete(handle);
+          } else if (
+            snapshot.state !== "pending" &&
+            snapshot.state !== "running"
+          ) {
+            throw new Error(`AwaitSignal ended prematurely: ${snapshot.state}`);
           }
         }
-        await Promise.all(allWork);
-        const durationMs = performance.now() - windowStart;
-        const after = await snapshotResources(options.output, options.cpuTicks);
-        if (trial >= 0) {
-          windows.push({
-            scenario: "echo",
-            transport,
-            calls: attempted,
-            durationMs,
-            before,
-            after,
+        if (pendingReady.size > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const idleStartUnixMs = Date.now();
+      await new Promise((resolve) =>
+        setTimeout(resolve, options.idleSeconds * 1000),
+      );
+      const idleEndUnixMs = Date.now();
+      await writeFile(
+        `${options.output}/waiting-operations-window.json`,
+        JSON.stringify(
+          { concurrency, idleStartUnixMs, idleEndUnixMs },
+          null,
+          2,
+        ),
+      );
+      for (const handle of handles) {
+        const startedUnixMs = Date.now();
+        const sentMs = performance.timeOrigin + performance.now();
+        await handle.signal("Continue", { value: String(sentMs) }).orThrow();
+        const snapshot = await handle.wait().orThrow();
+        if (snapshot.state !== "completed" || !snapshot.output) {
+          throw new Error(`AwaitSignal ended unexpectedly: ${snapshot.state}`);
+        }
+        const parsed: unknown = JSON.parse(snapshot.output.value);
+        const wakeupMs =
+          parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? Reflect.get(parsed, "wakeupMs")
+            : undefined;
+        const deliveryMs =
+          parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? Reflect.get(parsed, "deliveryMs")
+            : undefined;
+        if (
+          typeof wakeupMs !== "number" ||
+          !Number.isFinite(wakeupMs) ||
+          typeof deliveryMs !== "number" ||
+          !Number.isFinite(deliveryMs)
+        ) {
+          throw new Error(
+            `Invalid wakeup timing from provider: ${snapshot.output.value}`,
+          );
+        }
+        samples.push(
+          {
+            scenario: "waiting-operations/signal-wakeup",
+            transport: "trellis",
+            bytes: 0,
+            warmup: false,
+            startedUnixMs,
+            durationMs: wakeupMs,
+          },
+          {
+            scenario: "waiting-operations/signal-delivery",
+            transport: "trellis",
+            bytes: 0,
+            warmup: false,
+            startedUnixMs,
+            durationMs: deliveryMs,
+          },
+        );
+      }
+    } else {
+      if (options.workload === "all") {
+        await client
+          .onChanged(
+            (event) => {
+              ephemeral.get(event.value)?.();
+              return ok(undefined);
+            },
+            { mode: "ephemeral" },
+          )
+          .orThrow();
+        await client
+          .onDelivered(
+            (event) => {
+              durable.get(event.value)?.();
+              return ok(undefined);
+            },
+            { mode: "ephemeral" },
+          )
+          .orThrow();
+        for (let index = 0; index < options.samples; index++) {
+          const value = `action-${index}`;
+          await measure("state-write-read", "trellis", async () => {
+            await client.state.saved.set({ value }).orThrow();
+            const stored = await client.state.saved.get().orThrow();
+            if (stored?.value.value !== value) {
+              throw new Error("State round trip lost data");
+            }
+          });
+          await measure("rpc-kv-write-read", "trellis", async () => {
+            await client.putRecord({ value }).orThrow();
+            const stored = await client.readRecord({ value }).orThrow();
+            if (stored.value !== value) {
+              throw new Error("KV round trip lost data");
+            }
+          });
+          await measure("operation-progress-complete", "trellis", async () => {
+            const operation = await client.work({ value }).start().orThrow();
+            const terminal = await operation.wait().orThrow();
+            if (
+              terminal.state !== "completed" ||
+              terminal.output?.value !== value ||
+              terminal.progress?.value !== value
+            )
+              throw new Error("Operation outcome or progress was lost");
+          });
+          await measure(
+            "operation-private-job-complete",
+            "trellis",
+            async () => {
+              const operation = await client
+                .queueWork({ value })
+                .start()
+                .orThrow();
+              const terminal = await operation.wait().orThrow();
+              if (
+                terminal.state !== "completed" ||
+                terminal.output?.value !== value
+              )
+                throw new Error("Job-backed operation lost its result");
+            },
+          );
+          await measure("live-start-first-frame", "trellis", async () => {
+            const abort = new AbortController();
+            try {
+              const feed = await client
+                .performanceWatch({ value }, { signal: abort.signal })
+                .orThrow();
+              const received = await deadline(
+                feed[Symbol.asyncIterator]().next(),
+              );
+              if (received.done || received.value.value !== value) {
+                throw new Error("Live first frame was lost");
+              }
+            } finally {
+              abort.abort();
+            }
+          });
+          await measure("live-start-first-frame", "http", async () => {
+            const response = await http.send("GET", `/live?value=${value}`);
+            if (response.statusCode !== 200) {
+              response.resume();
+              throw new Error("HTTP stream failed");
+            }
+            let text = "";
+            const decoder = new TextDecoder();
+            for await (const frame of response as AsyncIterable<Uint8Array>) {
+              text += decoder.decode(frame, { stream: true });
+              if (text.includes("\n")) break;
+            }
+            if (!text.includes("\n")) {
+              throw new Error("HTTP stream ended before a frame");
+            }
+            if (JSON.parse(text.split("\n")[0]).value !== value) {
+              throw new Error("HTTP stream returned incorrect data");
+            }
+          });
+          const seen = Promise.withResolvers<void>();
+          const handled = Promise.withResolvers<void>();
+          const durableValue = `durable-${value}`;
+          ephemeral.set(value, seen.resolve);
+          durable.set(durableValue, handled.resolve);
+          await measure(
+            "event-publish-ephemeral-receive",
+            "trellis",
+            async () => {
+              await client.publishChanged({ value }).orThrow();
+              await deadline(seen.promise);
+            },
+          );
+          await measure("event-durable-handler-reply", "trellis", async () => {
+            await client.publishChanged({ value: durableValue }).orThrow();
+            await deadline(handled.promise);
+          });
+          ephemeral.delete(value);
+          durable.delete(durableValue);
+        }
+      }
+      for (let trial = -options.warmups; trial < options.samples; trial++) {
+        // Alternate protocols to avoid consistently giving one the warmer host.
+        const pair =
+          trial % 2
+            ? (["http", "trellis"] as const)
+            : (["trellis", "http"] as const);
+        for (const transport of pair) {
+          await phase(`${transport}/echo-window`);
+          const before = await snapshotResources(
+            options.output,
+            options.cpuTicks,
+          );
+          const windowStart = performance.now();
+          const running = new Set<Promise<void>>();
+          const allWork: Promise<void>[] = [];
+          let attempted = 0;
+          for (let index = 0; index < options.calls; index++) {
+            const offeredAt = options.arrivalRate
+              ? windowStart + (index * 1000) / options.arrivalRate
+              : undefined;
+            if (offeredAt !== undefined && offeredAt > performance.now()) {
+              await new Promise((resolve) =>
+                setTimeout(resolve, offeredAt - performance.now()),
+              );
+            }
+            if (running.size >= options.maxOutstanding) {
+              const now = performance.now();
+              samples.push({
+                scenario: "echo",
+                transport,
+                startedUnixMs: Date.now(),
+                offeredUnixMs: Date.now() - (now - offeredAt!),
+                durationMs: now - offeredAt!,
+                schedulerDelayMs: Math.max(0, now - offeredAt!),
+                loadGeneratorDrop: true,
+                warmup: trial < 0,
+                error:
+                  "Load generator max-outstanding reached; no request was sent",
+              });
+              continue;
+            }
+            attempted++;
+            const work = measure(
+              "echo",
+              transport,
+              async () => {
+                const value = `echo-${index}`;
+                const response =
+                  transport === "trellis"
+                    ? await client.echo({ value }).orThrow()
+                    : JSON.parse(
+                        await text(
+                          await http.send("GET", `/echo?value=${value}`),
+                        ),
+                      );
+                if (response.value !== value) {
+                  throw new Error("Incorrect echo response");
+                }
+              },
+              undefined,
+              offeredAt,
+              trial < 0,
+            );
+            if (!options.arrivalRate) await work;
+            else {
+              running.add(work);
+              allWork.push(work);
+              void work.then(
+                () => running.delete(work),
+                () => running.delete(work),
+              );
+            }
+          }
+          await Promise.all(allWork);
+          const durationMs = performance.now() - windowStart;
+          const after = await snapshotResources(
+            options.output,
+            options.cpuTicks,
+          );
+          if (trial >= 0) {
+            windows.push({
+              scenario: "echo",
+              transport,
+              calls: attempted,
+              durationMs,
+              before,
+              after,
+            });
+          }
+        }
+      }
+      if (options.workload === "all") {
+        for (let index = 0; index < options.samples; index++) {
+          await measure("operation-cancel", "trellis", async () => {
+            const value = `cancel-${index}`;
+            const ready = Promise.withResolvers<void>();
+            const started = performance.now();
+            const operation = await client
+              .awaitCancellation({ value })
+              .onProgress((event) => {
+                if (event.progress.value !== value) {
+                  throw new Error("Wrong cancellation operation progress");
+                }
+                ready.resolve();
+              })
+              .onEvent((event) => {
+                if (
+                  "snapshot" in event &&
+                  event.snapshot.progress?.value === value
+                ) {
+                  ready.resolve();
+                }
+              })
+              .start()
+              .orThrow();
+            try {
+              const finished = operation.wait().orThrow();
+              await deadline(
+                Promise.race([
+                  ready.promise,
+                  finished.then((result) => {
+                    throw new Error(
+                      `Cancellation target ended before progress: ${JSON.stringify(
+                        result,
+                      )}`,
+                    );
+                  }),
+                ]),
+                20_000,
+              ).catch(async (error: unknown) => {
+                console.error(
+                  "BENCHMARK_CANCEL_NOT_READY",
+                  JSON.stringify(await operation.get().orThrow()),
+                );
+                throw error;
+              });
+              const setupMs = performance.now() - started;
+              const cancelStarted = performance.now();
+              const result = await deadline(
+                operation.cancel().orThrow(),
+                25_000,
+              ).catch(async (error: unknown) => {
+                console.error(
+                  "BENCHMARK_CANCEL_STATE",
+                  JSON.stringify(await operation.get().orThrow()),
+                );
+                throw error;
+              });
+              if (result.state !== "cancelled") {
+                throw new Error("Operation cancellation did not finish");
+              }
+              return {
+                setupMs,
+                cancellationMs: performance.now() - cancelStarted,
+              };
+            } finally {
+              await operation.stopObserving().orThrow();
+            }
+          });
+          await measure("job-key-contention", "trellis", async () => {
+            const batch = await Promise.allSettled(
+              Array.from({ length: 10 }, async (_, member) => {
+                const input = {
+                  key: "shared",
+                  value: `batch-${index}-${member}`,
+                };
+                const operation = await client
+                  .queueKeyed(input)
+                  .start()
+                  .orThrow();
+                const result = await operation.wait().orThrow();
+                if (
+                  result.state !== "completed" ||
+                  result.output?.value !== input.value ||
+                  result.output.key !== input.key
+                ) {
+                  throw new Error(
+                    `Contended job returned the wrong result for ${JSON.stringify(
+                      input,
+                    )}: ${JSON.stringify(result)}`,
+                  );
+                }
+              }),
+            );
+            const failures = batch.filter(
+              (result) => result.status === "rejected",
+            );
+            if (failures.length) {
+              throw new AggregateError(
+                failures.map((result) => result.reason),
+                "Contended jobs failed",
+              );
+            }
+            return { operations: 10 };
+          });
+          await measure("job-retry-after-upload", "trellis", async () => {
+            const input = { value: `upload-retry-${index}` };
+            const missing = Promise.withResolvers<void>();
+            ephemeral.set(input.value, missing.resolve);
+            const operation = await client.awaitObject(input).start().orThrow();
+            try {
+              const finished = operation.wait().orThrow();
+              await deadline(
+                Promise.race([
+                  missing.promise,
+                  finished.then((result) => {
+                    throw new Error(
+                      `Object-dependent operation ended before its missing-object read: ${JSON.stringify(
+                        result,
+                      )}`,
+                    );
+                  }),
+                ]),
+              );
+              const body = payload(1024);
+              const upload = await client
+                .upload({ value: `retry-${index}` })
+                .transfer(body)
+                .start()
+                .orThrow();
+              const transferred = await upload.wait().orThrow();
+              if (transferred.terminal.state !== "completed") {
+                throw new Error("Retry dependency upload did not complete");
+              }
+              const result = await finished;
+              if (
+                result.state !== "completed" ||
+                result.output?.value !== (await digest(body))
+              )
+                throw new Error("Retried job did not read the uploaded object");
+            } finally {
+              ephemeral.delete(input.value);
+            }
           });
         }
       }
-    }
-    if (options.workload === "all") {
-      for (let index = 0; index < options.samples; index++) {
-        await measure("operation-cancel", "trellis", async () => {
-          const value = `cancel-${index}`;
-          const ready = Promise.withResolvers<void>();
-          const started = performance.now();
-          const operation = await client
-            .awaitCancellation({ value })
-            .onProgress((event) => {
-              if (event.progress.value !== value) {
-                throw new Error("Wrong cancellation operation progress");
-              }
-              ready.resolve();
-            })
-            .onEvent((event) => {
-              if (
-                "snapshot" in event &&
-                event.snapshot.progress?.value === value
-              ) {
-                ready.resolve();
-              }
-            })
-            .start()
-            .orThrow();
-          try {
-            const finished = operation.wait().orThrow();
-            await deadline(
-              Promise.race([
-                ready.promise,
-                finished.then((result) => {
-                  throw new Error(
-                    `Cancellation target ended before progress: ${JSON.stringify(
-                      result,
-                    )}`,
-                  );
-                }),
-              ]),
-              20_000,
-            ).catch(async (error: unknown) => {
-              console.error(
-                "BENCHMARK_CANCEL_NOT_READY",
-                JSON.stringify(await operation.get().orThrow()),
-              );
-              throw error;
-            });
-            const setupMs = performance.now() - started;
-            const cancelStarted = performance.now();
-            const result = await deadline(
-              operation.cancel().orThrow(),
-              25_000,
-            ).catch(async (error: unknown) => {
-              console.error(
-                "BENCHMARK_CANCEL_STATE",
-                JSON.stringify(await operation.get().orThrow()),
-              );
-              throw error;
-            });
-            if (result.state !== "cancelled") {
-              throw new Error("Operation cancellation did not finish");
-            }
-            return {
-              setupMs,
-              cancellationMs: performance.now() - cancelStarted,
-            };
-          } finally {
-            await operation.stopObserving().orThrow();
+      const hashStream = async (
+        stream: AsyncIterable<Uint8Array>,
+        start: number,
+      ) => {
+        let firstByteMs: number | undefined;
+        const hash = createHash("sha256");
+        let length = 0;
+        for await (const chunk of stream) {
+          if (chunk.length && firstByteMs === undefined) {
+            firstByteMs = performance.now() - start;
           }
-        });
-        await measure("job-key-contention", "trellis", async () => {
-          const batch = await Promise.allSettled(
-            Array.from({ length: 10 }, async (_, member) => {
-              const input = {
-                key: "shared",
-                value: `batch-${index}-${member}`,
-              };
-              const operation = await client
-                .queueKeyed(input)
-                .start()
-                .orThrow();
-              const result = await operation.wait().orThrow();
-              if (
-                result.state !== "completed" ||
-                result.output?.value !== input.value ||
-                result.output.key !== input.key
-              ) {
-                throw new Error(
-                  `Contended job returned the wrong result for ${JSON.stringify(
-                    input,
-                  )}: ${JSON.stringify(result)}`,
+          length += chunk.length;
+          hash.update(chunk);
+        }
+        return { length, digest: hash.digest("hex"), firstByteMs };
+      };
+      for (const size of options.sizes) {
+        const expected = (await streamDigest(payloadChunks(size))).digest;
+        for (let index = -options.warmups; index < options.samples; index++) {
+          // Alternate which transport goes first; HTTP modes keep a fixed order.
+          for (const transport of index % 2
+            ? (["http", "trellis"] as const)
+            : (["trellis", "http"] as const)) {
+            if (transport === "trellis") {
+              for (const scenario of ["download", "download-stream"] as const) {
+                await measure(
+                  scenario,
+                  "trellis",
+                  async () => {
+                    const start = performance.now();
+                    const response = await (
+                      scenario === "download"
+                        ? client.download({ value: String(size) })
+                        : client.downloadStream({ value: String(size) })
+                    ).orThrow();
+                    const grant = decodeTransferGrant(
+                      response.transfer,
+                    ).orThrow();
+                    if (grant.direction !== "receive") {
+                      throw new Error("Download returned a send grant");
+                    }
+                    const stream = await client
+                      .transfer(grant)
+                      .stream()
+                      .orThrow();
+                    const setupMs = performance.now() - start;
+                    const received = await hashStream(stream, start);
+                    if (
+                      received.length !== size ||
+                      received.digest !== expected
+                    ) {
+                      throw new Error("Corrupt download");
+                    }
+                    return {
+                      setupMs,
+                      firstByteMs: received.firstByteMs,
+                      verifiedMs: performance.now() - start,
+                    };
+                  },
+                  size,
+                  undefined,
+                  index < 0,
                 );
               }
-            }),
-          );
-          const failures = batch.filter(
-            (result) => result.status === "rejected",
-          );
-          if (failures.length) {
-            throw new AggregateError(
-              failures.map((result) => result.reason),
-              "Contended jobs failed",
-            );
-          }
-          return { operations: 10 };
-        });
-        await measure("job-retry-after-upload", "trellis", async () => {
-          const input = { value: `upload-retry-${index}` };
-          const missing = Promise.withResolvers<void>();
-          ephemeral.set(input.value, missing.resolve);
-          const operation = await client.awaitObject(input).start().orThrow();
-          try {
-            const finished = operation.wait().orThrow();
-            await deadline(
-              Promise.race([
-                missing.promise,
-                finished.then((result) => {
-                  throw new Error(
-                    `Object-dependent operation ended before its missing-object read: ${JSON.stringify(
-                      result,
-                    )}`,
-                  );
-                }),
-              ]),
-            );
-            const body = payload(1024);
-            const upload = await client
-              .upload({ value: `retry-${index}` })
-              .transfer(body)
-              .start()
-              .orThrow();
-            const transferred = await upload.wait().orThrow();
-            if (transferred.terminal.state !== "completed") {
-              throw new Error("Retry dependency upload did not complete");
+              for (const scenario of [
+                "upload-persisted",
+                "upload-staged",
+                "upload-stream",
+                "upload-stream-store",
+              ] as const) {
+                await measure(
+                  scenario,
+                  "trellis",
+                  async () => {
+                    const started = performance.now();
+                    let payloadSuppliedMs: number | undefined;
+                    const body = (async function* () {
+                      yield* payloadChunks(size);
+                      payloadSuppliedMs = performance.now() - started;
+                    })();
+                    const operation = await (
+                      scenario === "upload-staged"
+                        ? client.uploadStaged({ value: String(size) })
+                        : scenario === "upload-stream"
+                          ? client.uploadStream({ value: String(size) })
+                          : scenario === "upload-stream-store"
+                            ? client.uploadStream({ value: `store:${size}` })
+                            : client.upload({ value: String(size) })
+                    )
+                      .transfer(body)
+                      .start()
+                      .orThrow();
+                    // Authenticated commit: verified and durably staged.
+                    const committedMs = performance.now() - started;
+                    const result = await operation.wait().orThrow();
+                    if (
+                      result.terminal.state !== "completed" ||
+                      result.transferred.size !== size ||
+                      result.terminal.output?.value !== expected
+                    ) {
+                      throw new Error(
+                        `Upload did not complete with the sent bytes: ${JSON.stringify(
+                          {
+                            state: result.terminal.state,
+                            size: result.transferred.size,
+                            output: result.terminal.output?.value,
+                            error: result.terminal.error,
+                          },
+                        )}`,
+                      );
+                    }
+                    // A stream's commit is verified delivery to the handler; its
+                    // durable write, when it has one, completes with the handler.
+                    return {
+                      payloadSuppliedMs,
+                      committedMs,
+                      verifiedMs: committedMs,
+                      ...(scenario === "upload-stream"
+                        ? {}
+                        : {
+                            durableMs:
+                              scenario === "upload-staged"
+                                ? committedMs
+                                : performance.now() - started,
+                          }),
+                    };
+                  },
+                  size,
+                  undefined,
+                  index < 0,
+                );
+              }
+              continue;
             }
-            const result = await finished;
-            if (
-              result.state !== "completed" ||
-              result.output?.value !== (await digest(body))
-            )
-              throw new Error("Retried job did not read the uploaded object");
-          } finally {
-            ephemeral.delete(input.value);
-          }
-        });
-      }
-    }
-    const hashStream = async (
-      stream: AsyncIterable<Uint8Array>,
-      start: number,
-    ) => {
-      let firstByteMs: number | undefined;
-      const hash = createHash("sha256");
-      let length = 0;
-      for await (const chunk of stream) {
-        if (chunk.length && firstByteMs === undefined) {
-          firstByteMs = performance.now() - start;
-        }
-        length += chunk.length;
-        hash.update(chunk);
-      }
-      return { length, digest: hash.digest("hex"), firstByteMs };
-    };
-    for (const size of options.sizes) {
-      const expected = (await streamDigest(payloadChunks(size))).digest;
-      for (let index = -options.warmups; index < options.samples; index++) {
-        // Alternate which transport goes first; HTTP modes keep a fixed order.
-        for (const transport of index % 2
-          ? (["http", "trellis"] as const)
-          : (["trellis", "http"] as const)) {
-          if (transport === "trellis") {
-            for (const scenario of ["download", "download-stream"] as const) {
+            for (const mode of HTTP_MODES) {
               await measure(
-                scenario,
-                "trellis",
+                `download-${mode}`,
+                "http",
                 async () => {
                   const start = performance.now();
-                  const response = await (
-                    scenario === "download"
-                      ? client.download({ value: String(size) })
-                      : client.downloadStream({ value: String(size) })
-                  ).orThrow();
-                  const grant = decodeTransferGrant(
-                    response.transfer,
-                  ).orThrow();
-                  if (grant.direction !== "receive") {
-                    throw new Error("Download returned a send grant");
+                  const response = await http.send(
+                    "GET",
+                    `/download/${mode}?size=${size}`,
+                  );
+                  if (response.statusCode !== 200) {
+                    response.resume();
+                    throw new Error(`HTTP download ${response.statusCode}`);
                   }
-                  const stream = await client
-                    .transfer(grant)
-                    .stream()
-                    .orThrow();
+                  const encoding = response.headers["content-encoding"];
+                  if (encoding && encoding !== "identity") {
+                    throw new Error(`Unexpected HTTP compression: ${encoding}`);
+                  }
                   const setupMs = performance.now() - start;
-                  const received = await hashStream(stream, start);
+                  const received = await hashStream(
+                    response as AsyncIterable<Uint8Array>,
+                    start,
+                  );
+                  const declared = response.headers["x-bench-digest"];
                   if (
                     received.length !== size ||
-                    received.digest !== expected
+                    received.digest !== expected ||
+                    (typeof declared === "string" &&
+                      declared !== "" &&
+                      Buffer.from(
+                        declared.replace(/^SHA-256=/, ""),
+                        "base64url",
+                      ).toString("hex") !== expected)
                   ) {
-                    throw new Error("Corrupt download");
+                    throw new Error("Corrupt HTTP download");
                   }
                   return {
                     setupMs,
@@ -947,68 +1200,36 @@ if (options.role !== "client") {
                 undefined,
                 index < 0,
               );
-            }
-            for (const scenario of [
-              "upload-persisted",
-              "upload-staged",
-              "upload-stream",
-              "upload-stream-store",
-            ] as const) {
               await measure(
-                scenario,
-                "trellis",
+                `upload-${mode}`,
+                "http",
                 async () => {
                   const started = performance.now();
+                  const startedWall = performance.timeOrigin + started;
                   let payloadSuppliedMs: number | undefined;
-                  const body = (async function* () {
-                    yield* payloadChunks(size);
+                  const chunks = (async function* () {
+                    yield* payloadChunks(size, options.httpChunkBytes);
                     payloadSuppliedMs = performance.now() - started;
                   })();
-                  const operation = await (
-                    scenario === "upload-staged"
-                      ? client.uploadStaged({ value: String(size) })
-                      : scenario === "upload-stream"
-                        ? client.uploadStream({ value: String(size) })
-                        : scenario === "upload-stream-store"
-                          ? client.uploadStream({ value: `store:${size}` })
-                          : client.upload({ value: String(size) })
-                  )
-                    .transfer(body)
-                    .start()
-                    .orThrow();
-                  // Authenticated commit: verified and durably staged.
-                  const committedMs = performance.now() - started;
-                  const result = await operation.wait().orThrow();
-                  if (
-                    result.terminal.state !== "completed" ||
-                    result.transferred.size !== size ||
-                    result.terminal.output?.value !== expected
-                  ) {
+                  const response = await http.send(
+                    "PUT",
+                    `/upload/${mode}?size=${size}`,
+                    { chunks, length: size },
+                  );
+                  const reply = await text(response);
+                  if (response.statusCode !== 200) {
                     throw new Error(
-                      `Upload did not complete with the sent bytes: ${JSON.stringify(
-                        {
-                          state: result.terminal.state,
-                          size: result.transferred.size,
-                          output: result.terminal.output?.value,
-                          error: result.terminal.error,
-                        },
-                      )}`,
+                      `HTTP upload ${response.statusCode}: ${reply}`,
                     );
                   }
-                  // A stream's commit is verified delivery to the handler; its
-                  // durable write, when it has one, completes with the handler.
+                  const stored = JSON.parse(reply);
+                  if (stored.size !== size || stored.digest !== expected) {
+                    throw new Error("Corrupt persisted upload");
+                  }
                   return {
                     payloadSuppliedMs,
-                    committedMs,
-                    verifiedMs: committedMs,
-                    ...(scenario === "upload-stream"
-                      ? {}
-                      : {
-                          durableMs:
-                            scenario === "upload-staged"
-                              ? committedMs
-                              : performance.now() - started,
-                        }),
+                    verifiedMs: stored.verifiedUnixMs - startedWall,
+                    durableMs: stored.durableUnixMs - startedWall,
                   };
                 },
                 size,
@@ -1016,263 +1237,189 @@ if (options.role !== "client") {
                 index < 0,
               );
             }
-            continue;
-          }
-          for (const mode of HTTP_MODES) {
-            await measure(
-              `download-${mode}`,
-              "http",
-              async () => {
-                const start = performance.now();
-                const response = await http.send(
-                  "GET",
-                  `/download/${mode}?size=${size}`,
-                );
-                if (response.statusCode !== 200) {
-                  response.resume();
-                  throw new Error(`HTTP download ${response.statusCode}`);
-                }
-                const encoding = response.headers["content-encoding"];
-                if (encoding && encoding !== "identity") {
-                  throw new Error(`Unexpected HTTP compression: ${encoding}`);
-                }
-                const setupMs = performance.now() - start;
-                const received = await hashStream(
-                  response as AsyncIterable<Uint8Array>,
-                  start,
-                );
-                const declared = response.headers["x-bench-digest"];
-                if (
-                  received.length !== size ||
-                  received.digest !== expected ||
-                  (typeof declared === "string" &&
-                    declared !== "" &&
-                    Buffer.from(
-                      declared.replace(/^SHA-256=/, ""),
-                      "base64url",
-                    ).toString("hex") !== expected)
-                ) {
-                  throw new Error("Corrupt HTTP download");
-                }
-                return {
-                  setupMs,
-                  firstByteMs: received.firstByteMs,
-                  verifiedMs: performance.now() - start,
-                };
-              },
-              size,
-              undefined,
-              index < 0,
-            );
-            await measure(
-              `upload-${mode}`,
-              "http",
-              async () => {
-                const started = performance.now();
-                const startedWall = performance.timeOrigin + started;
-                let payloadSuppliedMs: number | undefined;
-                const chunks = (async function* () {
-                  yield* payloadChunks(size, options.httpChunkBytes);
-                  payloadSuppliedMs = performance.now() - started;
-                })();
-                const response = await http.send(
-                  "PUT",
-                  `/upload/${mode}?size=${size}`,
-                  { chunks, length: size },
-                );
-                const reply = await text(response);
-                if (response.statusCode !== 200) {
-                  throw new Error(
-                    `HTTP upload ${response.statusCode}: ${reply}`,
-                  );
-                }
-                const stored = JSON.parse(reply);
-                if (stored.size !== size || stored.digest !== expected) {
-                  throw new Error("Corrupt persisted upload");
-                }
-                return {
-                  payloadSuppliedMs,
-                  verifiedMs: stored.verifiedUnixMs - startedWall,
-                  durableMs: stored.durableUnixMs - startedWall,
-                };
-              },
-              size,
-              undefined,
-              index < 0,
-            );
           }
         }
       }
-    }
-    if (options.workload === "all") {
-      for (const count of options.sessionCounts) {
-        while (held.length < count) held.push(await connect());
-        await measure("idle-sessions", "trellis", async () => {
-          await phase(`trellis/idle-sessions/${count}`);
-          await new Promise((resolve) =>
-            setTimeout(resolve, options.idleSeconds * 1000),
-          );
-          return { sessions: count };
-        });
-        await phase("idle-validation");
-        for (const connection of held) {
-          const result = await connection
-            .echo({ value: "idle-alive" })
-            .orThrow();
-          if (result.value !== "idle-alive") {
-            throw new Error("Idle connection stopped working");
-          }
-        }
-      }
-    }
-    if (options.workload === "transfer" && options.sizes.length) {
-      // Responsiveness probes: Live first frame, or an Echo RPC round trip.
-      const probeLive = async (
-        scenario: string,
-        active?: () => boolean,
-        kind: "live" | "rpc" = "live",
-      ) => {
-        if (kind === "live") await phase(`trellis/${scenario}`);
-        const offered = performance.now();
-        for (let index = 0; index < 30; index++) {
-          const offeredAt = offered + index * 50;
-          if (offeredAt > performance.now()) {
+      if (options.workload === "all") {
+        for (const count of options.sessionCounts) {
+          while (held.length < count) held.push(await connect());
+          await measure("idle-sessions", "trellis", async () => {
+            await phase(`trellis/idle-sessions/${count}`);
             await new Promise((resolve) =>
-              setTimeout(resolve, offeredAt - performance.now()),
+              setTimeout(resolve, options.idleSeconds * 1000),
             );
-          }
-          if (active && !active()) break;
-          const started = performance.now();
-          const row: Sample = {
-            scenario,
-            transport: "trellis",
-            startedUnixMs: Date.now(),
-            offeredUnixMs: Date.now() - (started - offeredAt),
-            schedulerDelayMs: Math.max(0, started - offeredAt),
-            durationMs: 0,
-          };
-          const abort = new AbortController();
-          try {
-            const value = `${scenario}-${index}`;
-            if (kind === "rpc") {
-              const reply = await deadline(client.echo({ value }).orThrow());
-              if (reply.value !== value) throw new Error("RPC probe lost data");
-              continue;
-            }
-            const feed = await client
-              .performanceWatch({ value }, { signal: abort.signal })
+            return { sessions: count };
+          });
+          await phase("idle-validation");
+          for (const connection of held) {
+            const result = await connection
+              .echo({ value: "idle-alive" })
               .orThrow();
-            const received = await deadline(
-              feed[Symbol.asyncIterator]().next(),
-            );
-            if (received.done || received.value.value !== value)
-              throw new Error("Live probe lost its first frame");
-          } catch (error) {
-            row.error = inspect(error, { colors: false, depth: 6 });
-          } finally {
-            row.durationMs = performance.now() - offeredAt;
-            abort.abort();
-            samples.push(row);
+            if (result.value !== "idle-alive") {
+              throw new Error("Idle connection stopped working");
+            }
           }
         }
-      };
-      await probeLive("live-first-frame-idle");
-      await probeLive("rpc-echo-idle", undefined, "rpc");
-      const size = Math.max(...options.sizes);
-      const expected = (await streamDigest(payloadChunks(size))).digest;
-      await measure(
-        "mixed-upload-download",
-        "trellis",
-        async () => {
-          let dataActive = 2;
-          const downloadReady = Promise.withResolvers<void>();
-          const uploadReady = Promise.withResolvers<void>();
-          const finished = Promise.allSettled([
-            (async () => {
-              try {
-                const response = await client
-                  .download({ value: String(size) })
-                  .orThrow();
-                const grant = decodeTransferGrant(response.transfer).orThrow();
-                if (grant.direction !== "receive")
-                  throw new Error("Download returned a send grant");
-                const stream = await client.transfer(grant).stream().orThrow();
-                const hash = createHash("sha256");
-                let length = 0;
-                for await (const chunk of stream) {
-                  if (chunk.length) downloadReady.resolve();
-                  length += chunk.length;
-                  hash.update(chunk);
-                }
-                if (length !== size || hash.digest("hex") !== expected)
-                  throw new Error("Corrupt concurrent download");
-              } finally {
-                dataActive--;
+      }
+      if (options.workload === "transfer" && options.sizes.length) {
+        // Responsiveness probes: Live first frame, or an Echo RPC round trip.
+        const probeLive = async (
+          scenario: string,
+          active?: () => boolean,
+          kind: "live" | "rpc" = "live",
+        ) => {
+          if (kind === "live") await phase(`trellis/${scenario}`);
+          const offered = performance.now();
+          for (let index = 0; index < 30; index++) {
+            const offeredAt = offered + index * 50;
+            if (offeredAt > performance.now()) {
+              await new Promise((resolve) =>
+                setTimeout(resolve, offeredAt - performance.now()),
+              );
+            }
+            if (active && !active()) break;
+            const started = performance.now();
+            const row: Sample = {
+              scenario,
+              transport: "trellis",
+              startedUnixMs: Date.now(),
+              offeredUnixMs: Date.now() - (started - offeredAt),
+              schedulerDelayMs: Math.max(0, started - offeredAt),
+              durationMs: 0,
+            };
+            const abort = new AbortController();
+            try {
+              const value = `${scenario}-${index}`;
+              if (kind === "rpc") {
+                const reply = await deadline(client.echo({ value }).orThrow());
+                if (reply.value !== value)
+                  throw new Error("RPC probe lost data");
+                continue;
               }
-            })(),
-            (async () => {
-              let sending = true;
-              try {
-                const body = (async function* () {
-                  for await (const chunk of payloadChunks(size)) {
-                    uploadReady.resolve();
-                    yield chunk;
-                  }
-                })();
-                const operation = await client
-                  .upload({ value: String(size) })
-                  .transfer(body)
-                  .start()
-                  .orThrow();
-                dataActive--;
-                sending = false;
-                const result = await operation.wait().orThrow();
-                if (
-                  result.transferred.size !== size ||
-                  result.terminal.state !== "completed" ||
-                  result.terminal.output?.value !== expected
-                )
-                  throw new Error("Corrupt concurrent persisted upload");
-              } finally {
-                if (sending) dataActive--;
-              }
-            })(),
-          ]);
-          let results: Awaited<typeof finished>;
-          try {
-            await deadline(
-              Promise.race([
-                Promise.all([downloadReady.promise, uploadReady.promise]),
-                finished.then(() => {
-                  throw new Error(
-                    "Transfers settled before both sources became active",
-                  );
-                }),
-              ]),
-            );
-            await Promise.all([
-              probeLive(
-                "live-first-frame-under-transfer",
-                () => dataActive > 0,
-              ),
-              probeLive("rpc-echo-under-transfer", () => dataActive > 0, "rpc"),
-            ]);
-            await phase("trellis/mixed-upload-download");
-          } finally {
-            results = await finished;
+              const feed = await client
+                .performanceWatch({ value }, { signal: abort.signal })
+                .orThrow();
+              const received = await deadline(
+                feed[Symbol.asyncIterator]().next(),
+              );
+              if (received.done || received.value.value !== value)
+                throw new Error("Live probe lost its first frame");
+            } catch (error) {
+              row.error = inspect(error, { colors: false, depth: 6 });
+            } finally {
+              row.durationMs = performance.now() - offeredAt;
+              abort.abort();
+              samples.push(row);
+            }
           }
-          const failures = results.filter(
-            (result) => result.status === "rejected",
-          );
-          if (failures.length)
-            throw new AggregateError(
-              failures.map((result) => result.reason),
-              "Concurrent transfers failed",
+        };
+        await probeLive("live-first-frame-idle");
+        await probeLive("rpc-echo-idle", undefined, "rpc");
+        const size = Math.max(...options.sizes);
+        const expected = (await streamDigest(payloadChunks(size))).digest;
+        await measure(
+          "mixed-upload-download",
+          "trellis",
+          async () => {
+            let dataActive = 2;
+            const downloadReady = Promise.withResolvers<void>();
+            const uploadReady = Promise.withResolvers<void>();
+            const finished = Promise.allSettled([
+              (async () => {
+                try {
+                  const response = await client
+                    .download({ value: String(size) })
+                    .orThrow();
+                  const grant = decodeTransferGrant(
+                    response.transfer,
+                  ).orThrow();
+                  if (grant.direction !== "receive")
+                    throw new Error("Download returned a send grant");
+                  const stream = await client
+                    .transfer(grant)
+                    .stream()
+                    .orThrow();
+                  const hash = createHash("sha256");
+                  let length = 0;
+                  for await (const chunk of stream) {
+                    if (chunk.length) downloadReady.resolve();
+                    length += chunk.length;
+                    hash.update(chunk);
+                  }
+                  if (length !== size || hash.digest("hex") !== expected)
+                    throw new Error("Corrupt concurrent download");
+                } finally {
+                  dataActive--;
+                }
+              })(),
+              (async () => {
+                let sending = true;
+                try {
+                  const body = (async function* () {
+                    for await (const chunk of payloadChunks(size)) {
+                      uploadReady.resolve();
+                      yield chunk;
+                    }
+                  })();
+                  const operation = await client
+                    .upload({ value: String(size) })
+                    .transfer(body)
+                    .start()
+                    .orThrow();
+                  dataActive--;
+                  sending = false;
+                  const result = await operation.wait().orThrow();
+                  if (
+                    result.transferred.size !== size ||
+                    result.terminal.state !== "completed" ||
+                    result.terminal.output?.value !== expected
+                  )
+                    throw new Error("Corrupt concurrent persisted upload");
+                } finally {
+                  if (sending) dataActive--;
+                }
+              })(),
+            ]);
+            let results: Awaited<typeof finished>;
+            try {
+              await deadline(
+                Promise.race([
+                  Promise.all([downloadReady.promise, uploadReady.promise]),
+                  finished.then(() => {
+                    throw new Error(
+                      "Transfers settled before both sources became active",
+                    );
+                  }),
+                ]),
+              );
+              await Promise.all([
+                probeLive(
+                  "live-first-frame-under-transfer",
+                  () => dataActive > 0,
+                ),
+                probeLive(
+                  "rpc-echo-under-transfer",
+                  () => dataActive > 0,
+                  "rpc",
+                ),
+              ]);
+              await phase("trellis/mixed-upload-download");
+            } finally {
+              results = await finished;
+            }
+            const failures = results.filter(
+              (result) => result.status === "rejected",
             );
-          return { operations: 2 };
-        },
-        2 * size,
-      );
+            if (failures.length)
+              throw new AggregateError(
+                failures.map((result) => result.reason),
+                "Concurrent transfers failed",
+              );
+            return { operations: 2 };
+          },
+          2 * size,
+        );
+      }
     }
   } catch (error) {
     samples.push({
@@ -1287,9 +1434,11 @@ if (options.role !== "client") {
     http.close();
     for (const client of held) await client.connection.close().catch(() => {});
     await phase("trellis/after-disconnect");
-    await new Promise((resolve) =>
-      setTimeout(resolve, options.idleSeconds * 1000),
-    );
+    if (options.workload !== "waiting-operations") {
+      await new Promise((resolve) =>
+        setTimeout(resolve, options.idleSeconds * 1000),
+      );
+    }
     await writeFile(
       `${options.output}/samples.json`,
       JSON.stringify(

@@ -18,13 +18,14 @@ api performance@v1 {
   operation Work { input Value; progress Value; output Value; }
   operation QueueWork { input Value; output Value; }
   operation AwaitCancellation { input Value; progress Value; output Value; }
+  operation AwaitSignal { input Value; progress Value; output Value; signals { Continue Value; } }
   operation AwaitObject { input Value; output Value; }
   operation QueueKeyed { input KeyedValue; output KeyedValue; }
   live Watch { input Value; event Value; }
   event Changed { payload Value; }
   event Delivered { payload Value; }
   capabilities {
-    capability workloads.run { title "Run performance workloads"; description "Exercise measured RPC, operation, transfer, and event paths."; grants "The caller may run the benchmark workloads and observe their results."; allows { rpc Echo; rpc PutRecord; rpc ReadRecord; rpc Download; rpc DownloadStream; operation Upload; operation UploadStaged; operation UploadStream; operation Work; operation QueueWork; operation AwaitCancellation; operation AwaitObject; operation QueueKeyed; live Watch; publish event Changed; subscribe event Changed; subscribe event Delivered; } }
+    capability workloads.run { title "Run performance workloads"; description "Exercise measured RPC, operation, transfer, and event paths."; grants "The caller may run the benchmark workloads and observe their results."; allows { rpc Echo; rpc PutRecord; rpc ReadRecord; rpc Download; rpc DownloadStream; operation Upload; operation UploadStaged; operation UploadStream; operation Work; operation QueueWork; operation AwaitCancellation; operation AwaitSignal; operation AwaitObject; operation QueueKeyed; live Watch; publish event Changed; subscribe event Changed; subscribe event Delivered; } }
     capability deliveries.publish { title "Publish delivery results"; description "Report a completed durable delivery."; grants "The provider may publish Delivered events."; allows { publish event Delivered; } }
   }
 }

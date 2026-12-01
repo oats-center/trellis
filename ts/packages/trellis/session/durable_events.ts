@@ -55,7 +55,8 @@ import {
   type RuntimeEventConsumers,
 } from "./events.ts";
 import { ulid } from "ulid";
-import { eventHeaderId, sleep, traceIdFromTraceparent } from "./helpers.ts";
+import { Backoff, LogLimit } from "../backoff.ts";
+import { eventHeaderId, traceIdFromTraceparent } from "./helpers.ts";
 
 import { logFailure, recordRuntimeError } from "./handler_errors.ts";
 import { recordCatalogCounter } from "../telemetry/mod.ts";
@@ -125,6 +126,8 @@ export class DurableEventConsumers<TA extends RuntimeApi> {
   #serving?: PromiseWithResolvers<void>;
   /** Deliveries a handler is working on now. */
   readonly #active = new Set<{ nak(): void }>();
+  readonly #stopController = new AbortController();
+  readonly #sleepWakeups = new Set<() => void>();
   #workersExited = Promise.withResolvers<void>();
 
   constructor(host: DurableEventHost<TA>, consumers: RuntimeEventConsumers) {
@@ -138,6 +141,8 @@ export class DurableEventConsumers<TA extends RuntimeApi> {
    */
   async drain(): Promise<void> {
     this.#draining = true;
+    this.#stopController.abort();
+    for (const wake of [...this.#sleepWakeups]) wake();
     this.#serving?.resolve();
     for (const loop of this.#loops.values()) loop.attached.resolve();
     while (
@@ -158,6 +163,8 @@ export class DurableEventConsumers<TA extends RuntimeApi> {
   /** Stops durable event listener loops without closing the underlying transport. */
   stop(): void {
     this.#stopped = true;
+    this.#stopController.abort();
+    for (const wake of [...this.#sleepWakeups]) wake();
     this.#serving?.resolve();
     for (const loop of this.#loops.values()) {
       loop.registrations.splice(0, loop.registrations.length);
@@ -317,6 +324,7 @@ export class DurableEventConsumers<TA extends RuntimeApi> {
         const index = loop.registrations.indexOf(registration);
         if (index >= 0) loop.registrations.splice(index, 1);
         if (!this.#durableEventConsumerGroupReady(args.group, loop)) {
+          for (const wake of [...this.#sleepWakeups]) wake();
           for (const messages of loop.messages) messages.stop();
         }
       },
@@ -399,6 +407,23 @@ export class DurableEventConsumers<TA extends RuntimeApi> {
     }
   }
 
+  #sleepInterruptible(ms: number): Promise<void> {
+    if (this.#stopped || this.#draining) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.#stopController.signal.removeEventListener("abort", finish);
+        this.#sleepWakeups.delete(finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      this.#stopController.signal.addEventListener("abort", finish, {
+        once: true,
+      });
+      this.#sleepWakeups.add(finish);
+    });
+  }
+
   #runDurableEventConsumer(
     group: string,
     loop: DurableEventConsumerLoop<TA>,
@@ -418,129 +443,138 @@ export class DurableEventConsumers<TA extends RuntimeApi> {
           );
         }
 
-        let originalOpened = false;
-        let fetchingReplay = true;
+        const startupBackoff = new Backoff(50, 5_000);
+        const errorBackoff = new Backoff(250, 30_000);
+        const logLimit = new LogLimit(60_000);
         try {
-          const infoResult = await AsyncResult.try(async () => {
-            return await this.#withDurableEventGeneration(({ jsm }) =>
-              jsm.consumers.info(binding.stream, binding.consumerName),
-            );
-          });
-          const info = infoResult.take();
-          if (isErr(info)) {
-            if (
-              this.#stopped ||
-              !this.#durableEventConsumerGroupReady(group, loop)
-            ) {
-              return ok(undefined);
-            }
-            if (isConsumerNotFoundError(info.error.cause)) {
-              this.#host.log.debug(
-                {
-                  group,
-                  stream: binding.stream,
-                  consumer: binding.consumerName,
-                },
-                "Durable event consumer is not available yet; retrying",
-              );
-              await sleep(25);
-              return ok(undefined);
-            }
-            if (
-              this.#host.adaptiveTransport &&
-              this.#host.transport().isClosed()
-            ) {
-              // A closed connection never attaches: stop retrying.
-              this.#stopped = true;
-              return ok(undefined);
-            }
-            await sleep(25);
-            return info;
-          }
-          originalOpened = true;
-
-          // Consumer metadata is stable across generations; only the physical
-          // connection it is consumed on moves.
-          const replayInfo = await this.#withDurableEventGeneration(({ jsm }) =>
-            jsm.consumers.info(
-              binding.replayBinding.stream,
-              binding.replayBinding.consumerName,
-            ),
-          );
-          // Both consumers exist at the broker: deliveries reach this group.
-          loop.attached.resolve();
-          // A service takes no delivery before it serves.
-          await this.#serving?.promise;
-          let replay = false;
           while (
             !this.#stopped &&
             !this.#draining &&
             this.#durableEventConsumerGroupReady(group, loop)
           ) {
-            fetchingReplay = replay;
-            const isReplay = replay;
-            replay = !replay;
-            // One bounded batch per fetch on the current ready generation, pinned
-            // through the handler and its ack. Idle iterations release promptly,
-            // so growth is adopted on the next fetch with no second logical
-            // consumer.
-            await this.#withDurableEventGeneration(async ({ js }) => {
-              const messages = await js.consumers
-                .getConsumerFromInfo(isReplay ? replayInfo : info)
-                .fetch({ max_messages: 1, expires: 1_000 });
-              loop.messages.add(messages);
-              if (!this.#durableEventConsumerGroupReady(group, loop)) {
-                messages.stop();
-                loop.messages.delete(messages);
-                return;
+            let originalOpened = false;
+            let fetchingReplay = true;
+            try {
+              const info = await this.#withDurableEventGeneration(({ jsm }) =>
+                jsm.consumers.info(binding.stream, binding.consumerName),
+              );
+              originalOpened = true;
+
+              // Consumer metadata is stable across generations; only the physical
+              // connection it is consumed on moves.
+              const replayInfo = await this.#withDurableEventGeneration(
+                ({ jsm }) =>
+                  jsm.consumers.info(
+                    binding.replayBinding.stream,
+                    binding.replayBinding.consumerName,
+                  ),
+              );
+              startupBackoff.succeeded();
+              // Both consumers exist at the broker: deliveries reach this group.
+              loop.attached.resolve();
+              // A service takes no delivery before it serves.
+              await this.#serving?.promise;
+              let replay = false;
+              while (
+                !this.#stopped &&
+                !this.#draining &&
+                this.#durableEventConsumerGroupReady(group, loop)
+              ) {
+                fetchingReplay = replay;
+                const isReplay = replay;
+                replay = !replay;
+                // One bounded batch per fetch on the current ready generation, pinned
+                // through the handler and its ack. Idle iterations release promptly,
+                // so growth is adopted on the next fetch with no second logical
+                // consumer.
+                await this.#withDurableEventGeneration(async ({ js }) => {
+                  const messages = await js.consumers
+                    .getConsumerFromInfo(isReplay ? replayInfo : info)
+                    .fetch({ max_messages: 1, expires: 1_000 });
+                  loop.messages.add(messages);
+                  if (!this.#durableEventConsumerGroupReady(group, loop)) {
+                    messages.stop();
+                    loop.messages.delete(messages);
+                    return;
+                  }
+                  try {
+                    await this.#handleDurableEventConsumer(
+                      group,
+                      loop,
+                      messages,
+                      isReplay,
+                    ).orThrow();
+                    errorBackoff.succeeded();
+                    if (logLimit.recovered()) {
+                      this.#host.log.info(
+                        { group, stream: binding.stream },
+                        "Durable event consumer recovered",
+                      );
+                    }
+                  } finally {
+                    loop.messages.delete(messages);
+                  }
+                });
               }
-              try {
-                await this.#handleDurableEventConsumer(
-                  group,
-                  loop,
-                  messages,
-                  isReplay,
-                ).orThrow();
-              } finally {
-                loop.messages.delete(messages);
+            } catch (cause) {
+              if (
+                this.#stopped ||
+                this.#draining ||
+                !this.#durableEventConsumerGroupReady(group, loop)
+              ) {
+                return ok(undefined);
               }
-            });
+              if (
+                this.#host.adaptiveTransport &&
+                this.#host.transport().isClosed()
+              ) {
+                // Terminal: a closed or revoked logical transport must stop durable
+                // consumption rather than retrying forever against no generation.
+                // A group that never attached does not count as attached.
+                this.#stopped = true;
+                return ok(undefined);
+              }
+              if (
+                isConsumerNotFoundError(cause) &&
+                (fetchingReplay || !originalOpened)
+              ) {
+                this.#host.log.debug(
+                  {
+                    group,
+                    stream: binding.stream,
+                    consumer: binding.consumerName,
+                  },
+                  "Durable event consumer is not available yet; retrying",
+                );
+                await this.#sleepInterruptible(startupBackoff.failed());
+                continue;
+              }
+              const held = logLimit.admit();
+              if (held !== undefined) {
+                logFailure(
+                  this.#host.log,
+                  new UnexpectedError({ cause, context: { group } }),
+                  {
+                    service: this.#host.name,
+                    extra: {
+                      group,
+                      ...(held > 0 ? { held } : {}),
+                    },
+                  },
+                );
+              }
+              await this.#sleepInterruptible(errorBackoff.failed());
+            }
           }
-        } catch (cause) {
-          if (
-            this.#stopped ||
-            !this.#durableEventConsumerGroupReady(group, loop)
-          ) {
-            return ok(undefined);
-          }
-          if (
-            this.#host.adaptiveTransport &&
-            this.#host.transport().isClosed()
-          ) {
-            // Terminal: a closed or revoked logical transport must stop durable
-            // consumption rather than retrying forever against no generation.
-            // A group that never attached does not count as attached.
-            this.#stopped = true;
-            return ok(undefined);
-          }
-          if (
-            isConsumerNotFoundError(cause) &&
-            (fetchingReplay || !originalOpened)
-          ) {
-            this.#host.log.debug(
-              { group, stream: binding.stream, consumer: binding.consumerName },
-              "Durable event consumer is not available yet; retrying",
-            );
-            await sleep(25);
-            return ok(undefined);
-          }
-          await sleep(25);
-          return err(new UnexpectedError({ cause, context: { group } }));
         } finally {
           loop.startedWorkers.delete(workerIndex);
           this.#workersExited.resolve();
           this.#workersExited = Promise.withResolvers<void>();
-          if (!this.#stopped) {
+          if (
+            !this.#stopped &&
+            !this.#draining &&
+            this.#durableEventConsumerGroupReady(group, loop)
+          ) {
             this.#startDurableEventConsumer(group, loop);
           }
         }
@@ -580,9 +614,39 @@ export class DurableEventConsumers<TA extends RuntimeApi> {
             "data" | "headers" | "subject" | "json"
           > = msg;
           if (isReplay) {
-            const parsedReplayEnvelope = JSON.parse(
-              new TextDecoder().decode(msg.data),
-            ) as ConsumerReplayEnvelope;
+            let parsedReplayEnvelope: ConsumerReplayEnvelope;
+            try {
+              const candidate: unknown = JSON.parse(
+                new TextDecoder("utf-8", { fatal: true }).decode(msg.data),
+              );
+              if (
+                !candidate ||
+                typeof candidate !== "object" ||
+                Array.isArray(candidate) ||
+                typeof Reflect.get(candidate, "deadLetterId") !== "string" ||
+                typeof Reflect.get(candidate, "generation") !== "number" ||
+                typeof Reflect.get(candidate, "resourceId") !== "string" ||
+                typeof Reflect.get(candidate, "originalRecordSequence") !==
+                  "number" ||
+                typeof Reflect.get(candidate, "originalSubject") !== "string" ||
+                !Array.isArray(
+                  Reflect.get(candidate, "originalPayloadBytes"),
+                ) ||
+                !Reflect.get(candidate, "originalHeaders") ||
+                typeof Reflect.get(candidate, "originalHeaders") !== "object" ||
+                Array.isArray(Reflect.get(candidate, "originalHeaders"))
+              ) {
+                throw new Error("Malformed dead-letter replay envelope");
+              }
+              parsedReplayEnvelope = candidate as ConsumerReplayEnvelope;
+            } catch (cause) {
+              this.#host.log.error(
+                { cause, group, subject: msg.subject },
+                "Malformed dead-letter replay envelope; terminating delivery",
+              );
+              this.#recordEventDisposition("term", () => msg.term());
+              continue;
+            }
             replayEnvelope = parsedReplayEnvelope;
             if (
               parsedReplayEnvelope.resourceId !== binding.resourceId ||

@@ -487,6 +487,7 @@ export class LiveSubscription<T> implements AsyncIterableIterator<T> {
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
+    this.#cancel();
     await this.#settleClose().catch(() => {
       // Disposal is best-effort; the bounded close exchange already ran.
     });

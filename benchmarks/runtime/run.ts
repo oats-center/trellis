@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { inspect, parseArgs, promisify } from "node:util";
 import { chromium } from "playwright";
 import { ulid } from "ulid";
-import { codecs } from "@oatscenter/trellis/generated";
+import { newId } from "@oatscenter/trellis";
 import { z } from "zod";
 import {
   type TrellisTestClientParticipant,
@@ -67,7 +67,15 @@ const samples = positive.parse(args.samples);
 const calls = positive.parse(args.calls);
 const warmups = z.coerce.number().int().nonnegative().parse(args.warmups);
 const lane = z
-  .enum(["typescript", "transfer", "lifecycle", "browser", "rust", "contract"])
+  .enum([
+    "typescript",
+    "transfer",
+    "lifecycle",
+    "waiting-operations",
+    "browser",
+    "rust",
+    "contract",
+  ])
   .parse(args.lane);
 const providerCount = positive.parse(args.providers);
 if (lane === "transfer" && providerCount !== 1) {
@@ -424,7 +432,7 @@ try {
       development: true,
       impliedConsent: [],
       expectedRevision: 0n,
-      idempotencyKey: codecs.ulid.decode(ulid()),
+      idempotencyKey: newId("idempotencyKey"),
     });
   }
   const options = {
@@ -443,7 +451,12 @@ try {
     sessionCounts,
     idleSeconds,
     warmups,
-    workload: lane === "transfer" || lane === "lifecycle" ? lane : "all",
+    workload:
+      lane === "transfer" ||
+      lane === "lifecycle" ||
+      lane === "waiting-operations"
+        ? lane
+        : "all",
     httpChunkBytes,
     httpTlsDir,
   };
@@ -524,7 +537,12 @@ try {
     }
   });
   await writeFile(`${output}/phase.txt`, "baseline-idle");
-  await new Promise((resolve) => setTimeout(resolve, idleSeconds * 1000));
+  await new Promise((resolve) =>
+    setTimeout(
+      resolve,
+      lane === "waiting-operations" ? 250 : idleSeconds * 1000,
+    ),
+  );
   const resourceRows = (await readFile(`${output}/resources.jsonl`, "utf8"))
     .trim()
     .split("\n");
@@ -943,6 +961,34 @@ try {
       );
     }
   } else {
+    const directGetTimes: number[] = [];
+    const streamMsgGetTimes: number[] = [];
+    let kvEventsTotal = 0;
+    let waitingObserver:
+      Awaited<ReturnType<typeof runtime.connectNats>> | undefined;
+    let waitingPump: Promise<void> | undefined;
+    if (lane === "waiting-operations") {
+      waitingObserver = await runtime.connectNats();
+      const directSub = waitingObserver.subscribe("$JS.API.DIRECT.GET.KV_>");
+      const streamMsgSub = waitingObserver.subscribe(
+        "$JS.API.STREAM.MSG.GET.KV_>",
+      );
+      const kvEventsSub = waitingObserver.subscribe("$KV.>");
+      waitingPump = Promise.all([
+        (async () => {
+          for await (const _msg of directSub) directGetTimes.push(Date.now());
+        })(),
+        (async () => {
+          for await (const _msg of streamMsgSub) {
+            streamMsgGetTimes.push(Date.now());
+          }
+        })(),
+        (async () => {
+          for await (const _msg of kvEventsSub) kvEventsTotal += 1;
+        })(),
+      ]).then(() => undefined);
+      await waitingObserver.flush();
+    }
     const client = await startWorker(
       lane === "contract"
         ? resolve(z.string().parse(args["contract-worker"]))
@@ -955,8 +1001,78 @@ try {
     );
     const result = await client.exited;
     if (result.code !== 0) {
+      await waitingObserver?.close().catch(() => {});
       throw new Error(
         `Load generator exited ${result.code}; partial samples are retained in ${output}`,
+      );
+    }
+    if (lane === "waiting-operations" && waitingObserver) {
+      await waitingObserver.drain();
+      await waitingPump;
+      const window = z
+        .object({
+          concurrency: positive,
+          idleStartUnixMs: z.number(),
+          idleEndUnixMs: z.number(),
+        })
+        .parse(
+          JSON.parse(
+            await readFile(`${output}/waiting-operations-window.json`, "utf8"),
+          ),
+        );
+      const inIdle = (timestamps: number[]) =>
+        timestamps.filter(
+          (ts) => ts >= window.idleStartUnixMs && ts <= window.idleEndUnixMs,
+        ).length;
+      const idleKvDirectGets = inIdle(directGetTimes);
+      const idleKvStreamMsgGets = inIdle(streamMsgGetTimes);
+      const idleKvGetsTotal = idleKvDirectGets + idleKvStreamMsgGets;
+      const idleSecondsActual = Math.max(
+        0.001,
+        (window.idleEndUnixMs - window.idleStartUnixMs) / 1000,
+      );
+      const idleKvGetsPerSec = idleKvGetsTotal / idleSecondsActual;
+      const samplesJson = z
+        .object({
+          summary: z.array(
+            z.object({
+              name: z.string(),
+              attempts: z.number(),
+              errors: z.number(),
+              medianMs: z.number().nullable(),
+              p95Ms: z.number().nullable(),
+              p99Ms: z.number().nullable(),
+            }),
+          ),
+        })
+        .parse(JSON.parse(await readFile(`${output}/samples.json`, "utf8")));
+      const wakeupSummary =
+        samplesJson.summary.find(
+          (entry) =>
+            entry.name === "trellis/waiting-operations/signal-wakeup/0/1",
+        ) ?? null;
+      const deliverySummary =
+        samplesJson.summary.find(
+          (entry) =>
+            entry.name === "trellis/waiting-operations/signal-delivery/0/1",
+        ) ?? null;
+      const waitingSummary = {
+        concurrency: window.concurrency,
+        idleSecondsActual,
+        kvEventsTotal,
+        idleKvDirectGets,
+        idleKvStreamMsgGets,
+        idleKvGetsTotal,
+        idleKvGetsPerSec,
+        wakeupSummary,
+        deliverySummary,
+      };
+      await writeFile(
+        `${output}/waiting-operations-summary.json`,
+        JSON.stringify(waitingSummary, null, 2),
+      );
+      console.log(
+        `waiting-operations: concurrency=${window.concurrency} kvEventsTotal=${kvEventsTotal} idleKvGetsTotal=${idleKvGetsTotal} idleKvGetsPerSec=${idleKvGetsPerSec.toFixed(3)} wakeup=${JSON.stringify(wakeupSummary)} delivery=${JSON.stringify(deliverySummary)}`,
       );
     }
   }

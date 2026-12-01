@@ -1,5 +1,6 @@
 import { AsyncResult, err, isErr, ok, type Result } from "@oatscenter/result";
 
+import { Backoff } from "./backoff.ts";
 import { type JsonValue, parseUnknownSchema } from "./codec.ts";
 import type { InferSchemaType } from "./participant.ts";
 import { newId, parseId } from "./values.ts";
@@ -159,7 +160,9 @@ export type OperationRef<
   /** Stop only the automatic callback observer. Does not cancel the Operation. */
   stopObserving(): AsyncResult<null, UnexpectedError>;
   [Symbol.asyncDispose](): Promise<void>;
-  cancel(): AsyncResult<
+  cancel(
+    options?: OperationCancelOptions,
+  ): AsyncResult<
     OperationSnapshot<TProgress, TOutput>,
     OperationControlError | UnexpectedError
   >;
@@ -184,6 +187,12 @@ export type OperationWatchOptions = {
 export type OperationWaitOptions = {
   /** Stop only this observer loop; never dispatches a business cancel. */
   observationSignal?: AbortSignal;
+};
+
+/** Options controlling how long {@link OperationRef.cancel} waits for terminal convergence. */
+export type OperationCancelOptions = {
+  /** Stop waiting for terminal convergence; does not undo an accepted cancel request. */
+  signal?: AbortSignal;
 };
 
 /** Identify an invocation within its accepting deployment, not across alternative providers. */
@@ -551,21 +560,30 @@ function operationRequestBody(
   };
 }
 
-function encodeOperationInput(schema: unknown, value: unknown): JsonValue {
+function encodeOperationInput(
+  schema: unknown,
+  value: unknown,
+): Result<JsonValue, UnexpectedError> {
   if (
     value === undefined ||
     value === null ||
     schema === undefined ||
     schema === null
   ) {
-    return value as JsonValue;
+    return ok(value as JsonValue);
   }
   if (typeof Reflect.get(schema, "encode") === "function") {
-    return (schema as { encode(value: unknown): unknown }).encode(
-      value,
-    ) as JsonValue;
+    try {
+      return ok(
+        (schema as { encode(value: unknown): unknown }).encode(
+          value,
+        ) as JsonValue,
+      );
+    } catch (cause) {
+      return err(new UnexpectedError({ cause }));
+    }
   }
-  return value as JsonValue;
+  return ok(value as JsonValue);
 }
 
 /** Derive an explicit Operation destination from authenticated deployment identity. @internal */
@@ -1072,18 +1090,52 @@ class RuntimeOperationRef<
     );
   }
 
-  cancel(): AsyncResult<
+  cancel(
+    options?: OperationCancelOptions,
+  ): AsyncResult<
     OperationSnapshot<TProgress, TOutput>,
     OperationControlError | UnexpectedError
   > {
+    const cancelAborted = () =>
+      err(
+        createTransportError({
+          code: "trellis.operation.cancel_aborted",
+          message: "Stopped waiting for operation cancellation to finalize.",
+          hint: "The cancellation request may still have been accepted; call get() or wait() later to observe convergence.",
+          context: { operationId: this.id },
+        }),
+      );
     return AsyncResult.from(
       (async () => {
+        // Caller-interactive cancellation convergence uses 250ms -> 5s backoff
+        // rather than the background 30s cap so interactive CLI/UI waits converge promptly.
+        const backoff = new Backoff(250, 5_000);
         for (;;) {
+          if (options?.signal?.aborted) {
+            return cancelAborted();
+          }
           const snapshot = await this.#controlSnapshot("cancel").take();
           if (isErr(snapshot)) return snapshot;
           if (isTerminalState(snapshot.state)) return ok(snapshot);
-          // ponytail: poll through the same cancel grant; observing may require a separate grant.
-          await new Promise((resolve) => setTimeout(resolve, 250));
+          const delayMs = backoff.failed();
+          const waited = await new Promise<boolean>((resolve) => {
+            if (options?.signal?.aborted) {
+              resolve(false);
+              return;
+            }
+            const onAbort = () => {
+              clearTimeout(timer);
+              resolve(false);
+            };
+            const timer = setTimeout(() => {
+              options?.signal?.removeEventListener("abort", onAbort);
+              resolve(true);
+            }, delayMs);
+            options?.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+          if (!waited) {
+            return cancelAborted();
+          }
         }
       })(),
     );
@@ -1117,7 +1169,11 @@ class RuntimeOperationRef<
           const signals = (
             this.#descriptor as { signals?: Record<string, unknown> }
           ).signals;
-          body.input = encodeOperationInput(signals?.[signal], input);
+          const encoded = encodeOperationInput(signals?.[signal], input).take();
+          if (isErr(encoded)) {
+            return encoded;
+          }
+          body.input = encoded;
         }
 
         const responseValue = await settleRequest(() =>
@@ -1399,13 +1455,17 @@ function invokeOperation<
           }),
         );
       }
+      const encodedInput = encodeOperationInput(descriptor.input, input).take();
+      if (isErr(encodedInput)) {
+        return encodedInput;
+      }
       const responseValue = await settleRequest(() =>
         transport.requestJson(
           targetDeploymentId === undefined
             ? descriptor.subject
             : operationStartSubject(descriptor, targetDeploymentId),
           operationRequestBody(
-            encodeOperationInput(descriptor.input, input),
+            encodedInput,
             invocationId ?? newId("operation"),
             cancellationRequested,
           ),
@@ -1612,6 +1672,7 @@ function startObservedOperation<
         {
           ready: ready.promise,
           skipEvent: createAcceptedReplayFilter(startedValue.accepted),
+          observationSignal: options?.observationSignal,
         },
       ).take();
       if (isErr(observedValue)) {
@@ -1821,7 +1882,7 @@ function createPublicOperationRef<
         })(),
       ),
     live: (options?: OperationWatchOptions) => operation.live(options),
-    cancel: () => operation.cancel(),
+    cancel: (options?: OperationCancelOptions) => operation.cancel(options),
     signal: (signal: string, input?: unknown) =>
       operation.signal(signal, input),
     observationClosed: observation.closed,

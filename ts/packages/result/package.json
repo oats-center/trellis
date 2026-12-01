@@ -9,7 +9,6 @@
     "build": "node scripts/build_npm.ts"
   },
   "dependencies": {
-    "typebox": "^1.1.33",
     "ulid": "^3.0.2"
   }
 }

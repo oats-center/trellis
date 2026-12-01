@@ -22,7 +22,7 @@ const row = codecs.model({
 });
 const rows = codecs.list(row);
 const rowsWire = Array.from({ length: 10_000 }, (_, index) => ({
-  id: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  id: "IK01ARZ3NDEKTSV4RRFFQ69G5FAV",
   name: `row-${index}`,
   count: index,
   ...(index % 3 === 0 ? { note: null } : index % 3 === 1 ? { note: "n" } : {}),

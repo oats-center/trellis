@@ -1,10 +1,7 @@
 import type { NatsConnection } from "@nats-io/nats-core";
 import { isErr } from "@oatscenter/result";
 import { API as HealthApi } from "./internal_sdk/generated/apis/health/mod.js";
-import {
-  type HealthHeartbeatSample,
-  HealthHeartbeatSampleCodec,
-} from "./internal_sdk/generated/types/_internal/p0.js";
+import type { HealthHeartbeatSample } from "./internal_sdk/generated/types/_internal/p0.js";
 import { getApiRuntime } from "./participant_runtime/participant.ts";
 import { Trellis, type TrellisAuth } from "./session.ts";
 import type { TrellisTransportProvider } from "./transport/generations.ts";
@@ -47,7 +44,7 @@ export function createHealthHeartbeatPublisher(args: {
       ) {
         throw new Error("health publisher has no signed participant metadata");
       }
-      const sample = HealthHeartbeatSampleCodec.encode({
+      const sample: HealthHeartbeatSample = {
         ...sampleValue,
         participant: {
           ...sampleValue.participant,
@@ -56,21 +53,17 @@ export function createHealthHeartbeatPublisher(args: {
           contractDigest: metadata.participantDigest,
           instanceId: binding.instanceId,
         },
-      });
-      if (!sample || typeof sample !== "object" || Array.isArray(sample)) {
-        throw new Error("invalid encoded health sample");
-      }
+      };
+      const prepared = publisher
+        .prepare(`${HealthApi.identity}:event:Heartbeat`, sample)
+        .take();
+      if (isErr(prepared)) throw prepared.error;
       if (
-        new TextEncoder().encode(JSON.stringify(sample)).byteLength > 65_536
+        new TextEncoder().encode(prepared.encodedPayload).byteLength > 65_536
       ) {
         throw new Error("health heartbeat sample exceeds 64 KiB");
       }
-      const result = await publisher
-        .publish(
-          `${HealthApi.identity}:event:Heartbeat`,
-          sample as Record<string, unknown>,
-        )
-        .take();
+      const result = await publisher.publishPrepared(prepared).take();
       if (isErr(result)) throw result.error;
     } finally {
       authorityLease.release();

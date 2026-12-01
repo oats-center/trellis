@@ -4,8 +4,8 @@ root = "localhost/performance-trellis"
 [[packages]]
 id = "localhost/performance-trellis"
 version = "0.100.0"
-digest = "zyMEKgeiKGGNWa6mv0ppket8OPg7dDwtjYDN0X8X550"
-distribution-digest = "sha256:070e2dbb8035ffb656b19f94bce2fe87f68512d6ce558fe58e7ba9d47690622e"
+digest = "CH1eR2y64Oqmdnpg8UVBQzV1VzI1yo7ZDa1NWUVBNxo"
+distribution-digest = "sha256:200878450f6795fa39be5236ac018f9e81d766965fe506de13acd9ae36cfb70c"
 
 [[packages.dependencies]]
 id = "trellis"

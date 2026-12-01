@@ -547,23 +547,21 @@ export class ServiceTransfer {
       return Result.ok({
         grant,
         storageKey: session.storageKey,
-        ...(session.live
-          ? {
-              live: session.live,
-              release: () => {
-                if (!session.committed) {
-                  session.wire.fail(
-                    new TransferError({
-                      operation: "stream",
-                      cause: new Error(
-                        "stream Operation handler finished before its upload completed",
-                      ),
-                    }),
-                  );
-                }
-              },
-            }
-          : {}),
+        ...(session.live ? { live: session.live } : {}),
+        release: () => {
+          if (!session.committed) {
+            session.wire.fail(
+              new TransferError({
+                operation: args.stream ? "stream" : "staged",
+                cause: new Error(
+                  args.stream
+                    ? "stream Operation handler finished before its upload completed"
+                    : "staged Operation upload was abandoned",
+                ),
+              }),
+            );
+          }
+        },
       });
     } catch (cause) {
       return Result.err(
@@ -708,6 +706,7 @@ export class ServiceTransfer {
         return Result.ok({
           grant,
           storageKey,
+          ...(release ? { release } : {}),
           transfer: {
             updates: () => updates.subscribe(),
             completed: () => AsyncResult.from(completed.promise),
