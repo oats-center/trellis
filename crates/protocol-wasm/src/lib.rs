@@ -2,6 +2,10 @@
 
 #![deny(missing_docs)]
 
+pub mod data_plane;
+pub mod live_state;
+pub mod transfer_state;
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 use trellis_protocol::{
