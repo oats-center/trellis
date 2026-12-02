@@ -6273,6 +6273,7 @@ dependencies = [
  "trellis-protocol",
  "trellis-rs",
  "trellis-runtime-apis",
+ "trellis-runtime-support",
  "trellis-testkit",
  "ulid",
 ]
@@ -6313,6 +6314,7 @@ dependencies = [
  "trellis-protocol",
  "trellis-rs",
  "trellis-runtime-apis",
+ "trellis-runtime-support",
 ]
 
 [[package]]
@@ -6482,6 +6484,7 @@ dependencies = [
  "trellis-protocol",
  "trellis-rs",
  "trellis-runtime-apis",
+ "trellis-runtime-support",
  "trellis-self-update",
  "ulid",
  "url",
@@ -6498,6 +6501,14 @@ dependencies = [
  "trellis-models",
  "trellis-protocol",
  "trellis-rs",
+]
+
+[[package]]
+name = "trellis-runtime-support"
+version = "0.100.0"
+dependencies = [
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

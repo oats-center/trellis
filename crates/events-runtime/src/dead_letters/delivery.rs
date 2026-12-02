@@ -661,8 +661,8 @@ pub async fn start_exhaustion_advisory_loop(
                             .map_err(nats)?;
                     }
                     Err(DeliveryReportError::NotFound(_)) => {
-                        let recorded = trellis_rs::__internal::retry(
-                            trellis_rs::__internal::Backoff::default(),
+                        let recorded = trellis_runtime_support::retry(
+                            trellis_runtime_support::Backoff::default(),
                             || {
                                 std::future::ready(
                                     events_store.record_retention_gap(advisory.stream_sequence),
@@ -670,11 +670,11 @@ pub async fn start_exhaustion_advisory_loop(
                             },
                             |error: &crate::storage::EventsStoreError| {
                                 if error.database_unusable() {
-                                    trellis_rs::__internal::Failure::Unusable
+                                    trellis_runtime_support::Failure::Unusable
                                 } else if error.transient() {
-                                    trellis_rs::__internal::Failure::Transient
+                                    trellis_runtime_support::Failure::Transient
                                 } else {
-                                    trellis_rs::__internal::Failure::Permanent
+                                    trellis_runtime_support::Failure::Permanent
                                 }
                             },
                             |error, delay| {
@@ -689,14 +689,14 @@ pub async fn start_exhaustion_advisory_loop(
                         .await;
                         match recorded {
                             Ok(_) => {}
-                            Err(trellis_rs::__internal::Halted::Unusable(error)) => {
+                            Err(trellis_runtime_support::Halted::Unusable(error)) => {
                                 return Err(ServerError::Internal(format!(
                                     "the Events database is unusable: {error}"
                                 )));
                             }
                             Err(
-                                trellis_rs::__internal::Halted::Permanent(error)
-                                | trellis_rs::__internal::Halted::Stopped(error),
+                                trellis_runtime_support::Halted::Permanent(error)
+                                | trellis_runtime_support::Halted::Stopped(error),
                             ) => {
                                 tracing::error!(
                                     %error,

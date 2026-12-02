@@ -379,7 +379,7 @@ pub(crate) async fn connect_nats(
     use async_nats::ConnectErrorKind;
     let give_up = tokio::time::Instant::now() + NATS_CONNECT_RETRY_WINDOW;
     let mut backoff =
-        trellis_rs::__internal::Backoff::new(Duration::from_millis(250), Duration::from_secs(2));
+        trellis_runtime_support::Backoff::new(Duration::from_millis(250), Duration::from_secs(2));
     loop {
         let error = match nats_connect_options(nats, credentials)?
             .connect(nats.server_urls())
@@ -405,7 +405,7 @@ pub(crate) async fn connect_nats(
 ///
 /// A failure that can pass, such as a lock another process holds past the busy
 /// timeout, is logged and the work runs again after a growing wait (the
-/// default [`trellis_rs::__internal::Backoff`]). A database that is unusable,
+/// default [`trellis_runtime_support::Backoff`]). A database that is unusable,
 /// or work that fails the same way every time, such as a migration whose
 /// checksum differs, ends startup with a message naming the work. So does `stopping`, which ends
 /// the wait at once.
@@ -469,9 +469,9 @@ where
     E: crate::storage::ClassifiedFailure,
     F: Future<Output = Result<T, E>>,
 {
-    use trellis_rs::__internal::Halted;
-    trellis_rs::__internal::retry(
-        trellis_rs::__internal::Backoff::default(),
+    use trellis_runtime_support::Halted;
+    trellis_runtime_support::retry(
+        trellis_runtime_support::Backoff::default(),
         step,
         E::storage_failure,
         |error, delay| {
@@ -1003,17 +1003,17 @@ pub async fn run_with_stop(
         config.instance_name.as_deref().unwrap_or("trellis-runtime"),
         trellis_protocol::model::IdKind::Owner.generate()
     );
-    let mut lease_retry_log = trellis_rs::__internal::LogLimit::default();
-    let manager = match trellis_rs::__internal::retry(
-        trellis_rs::__internal::Backoff::default(),
+    let mut lease_retry_log = trellis_runtime_support::LogLimit::default();
+    let manager = match trellis_runtime_support::retry(
+        trellis_runtime_support::Backoff::default(),
         || RuntimeOwnership::open(trellis_nats.clone(), &leases, owner_id.clone()),
         |error| match error {
             RuntimeError::LeaseBucketOpen { source, .. }
                 if is_transient_jetstream_startup(&source.to_string()) =>
             {
-                trellis_rs::__internal::Failure::Transient
+                trellis_runtime_support::Failure::Transient
             }
-            _ => trellis_rs::__internal::Failure::Permanent,
+            _ => trellis_runtime_support::Failure::Permanent,
         },
         |error, delay| {
             if let Some(suppressed) = lease_retry_log.admit() {
@@ -1030,13 +1030,13 @@ pub async fn run_with_stop(
     .await
     {
         Ok(manager) => manager,
-        Err(trellis_rs::__internal::Halted::Stopped(_)) => {
+        Err(trellis_runtime_support::Halted::Stopped(_)) => {
             tracing::info!("runtime stop requested before startup finished");
             return Ok(());
         }
         Err(
-            trellis_rs::__internal::Halted::Permanent(error)
-            | trellis_rs::__internal::Halted::Unusable(error),
+            trellis_runtime_support::Halted::Permanent(error)
+            | trellis_runtime_support::Halted::Unusable(error),
         ) => return Err(error),
     };
     // Register the OS shutdown signal before any listener becomes observable. A
@@ -1078,16 +1078,16 @@ pub async fn run_with_stop(
         &config,
         async_nats::jetstream::stream::StorageType::File,
     );
-    let mut stream_retry_log = trellis_rs::__internal::LogLimit::default();
-    match trellis_rs::__internal::retry(
-        trellis_rs::__internal::Backoff::default(),
+    let mut stream_retry_log = trellis_runtime_support::LogLimit::default();
+    match trellis_runtime_support::retry(
+        trellis_runtime_support::Backoff::default(),
         || expected.converge_streams(trellis_nats.clone(), &shortages),
         |error| match error {
-            RuntimeError::JetStreamExhausted(_) => trellis_rs::__internal::Failure::Transient,
+            RuntimeError::JetStreamExhausted(_) => trellis_runtime_support::Failure::Transient,
             RuntimeError::Nats(message) if is_transient_jetstream_startup(message) => {
-                trellis_rs::__internal::Failure::Transient
+                trellis_runtime_support::Failure::Transient
             }
-            _ => trellis_rs::__internal::Failure::Permanent,
+            _ => trellis_runtime_support::Failure::Permanent,
         },
         |error, delay| {
             if !matches!(error, RuntimeError::JetStreamExhausted(_)) {
@@ -1106,13 +1106,13 @@ pub async fn run_with_stop(
     .await
     {
         Ok(()) => {}
-        Err(trellis_rs::__internal::Halted::Stopped(_)) => {
+        Err(trellis_runtime_support::Halted::Stopped(_)) => {
             tracing::info!("runtime stop requested before startup finished");
             return Ok(());
         }
         Err(
-            trellis_rs::__internal::Halted::Permanent(error)
-            | trellis_rs::__internal::Halted::Unusable(error),
+            trellis_runtime_support::Halted::Permanent(error)
+            | trellis_runtime_support::Halted::Unusable(error),
         ) => return Err(error),
     }
     let listener = crate::bind_http_listener(&config).await?;
@@ -1488,7 +1488,7 @@ async fn run_owned_group(
             return Ok(());
         }
         let mut backoff =
-            trellis_rs::__internal::Backoff::new(PROVIDER_RETRY_INITIAL, PROVIDER_RETRY_MAX);
+            trellis_runtime_support::Backoff::new(PROVIDER_RETRY_INITIAL, PROVIDER_RETRY_MAX);
         loop {
             match bootstrap_live_provider(context, role).await {
                 Err(RuntimeError::AuthUnavailable(reason)) => {

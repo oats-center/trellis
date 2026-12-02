@@ -210,7 +210,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
     // Startup drains committed effects before serving. A database another
     // process holds locked, or a broker that is not answering yet, delays it;
     // only an unusable database stops startup.
-    let mut backoff = trellis_rs::__internal::Backoff::default();
+    let mut backoff = trellis_runtime_support::Backoff::default();
     loop {
         match Box::pin(store.process_effects(
             &material,
@@ -347,7 +347,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
             let mut next_retirement = 0;
             // A database another process holds locked, or a passing I/O error,
             // fails a pass; the work stays durable and the pass runs again.
-            let mut backoff = trellis_rs::__internal::Backoff::default();
+            let mut backoff = trellis_runtime_support::Backoff::default();
             loop {
                 let ticked = tokio::select! {
                     () = worker_stop.stopped() => return Ok(()),
@@ -468,7 +468,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                 let mut queued = event_store.work_signal();
                 let mut interval = tokio::time::interval(Duration::from_secs(1));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut backoff = trellis_rs::__internal::Backoff::default();
+                let mut backoff = trellis_runtime_support::Backoff::default();
                 loop {
                     tokio::select! {
                         () = provider_stop.stopped() => break Ok::<(), RuntimeError>(()),
@@ -1071,11 +1071,11 @@ pub(crate) async fn preflight_builtin_upgrades(
     }
 
     impl crate::storage::ClassifiedFailure for PreflightError {
-        fn storage_failure(&self) -> trellis_rs::__internal::Failure {
+        fn storage_failure(&self) -> trellis_runtime_support::Failure {
             match self {
                 Self::Store(error) => error.storage_failure(),
                 Self::Auth(error) => error.storage_failure(),
-                Self::Runtime(_) => trellis_rs::__internal::Failure::Permanent,
+                Self::Runtime(_) => trellis_runtime_support::Failure::Permanent,
             }
         }
     }

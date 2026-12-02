@@ -1276,12 +1276,14 @@ where
         )
     };
 
-    resources.key_coordinator = key_coordinator_for_queue(
-        nats.clone(),
-        resources.manager.bindings().namespace.as_str(),
-        &resources.queue,
-    )
-    .await?;
+    if resources.key_coordinator.is_none() {
+        resources.key_coordinator = key_coordinator_for_queue(
+            nats.clone(),
+            resources.manager.bindings().namespace.as_str(),
+            &resources.queue,
+        )
+        .await?;
+    }
     // Keep the large generic loop off the surrounding worker poll frames.
     let result = Box::pin(run_prepared_queue_worker_loop(resources, handler)).await;
     drop(cancellation_task);
@@ -2102,6 +2104,7 @@ struct JobsWorkerIngress {
     generation_id: u64,
     retire: tokio::sync::watch::Sender<bool>,
     queues: BTreeMap<String, (JobsQueueBinding, stream::Stream<()>, consumer::PullConsumer)>,
+    key_coordinators: BTreeMap<String, Option<NatsKeyCoordinator>>,
     nats: async_nats::Client,
     // Raw subscriptions hold no generation lease and outlive individual receives.
     cancellation_listeners: std::sync::Mutex<Vec<AbortWorkerTask>>,
@@ -2251,6 +2254,7 @@ where
         let nats = lease.nats().clone();
         let jetstream = jetstream::new(nats.clone());
         let mut queues = BTreeMap::new();
+        let mut key_coordinators = BTreeMap::new();
         let mut cancellation_listeners = Vec::new();
         for queue_type in &self.queue_types {
             let queue = self.binding.jobs.queues[queue_type].clone();
@@ -2266,6 +2270,16 @@ where
                     queue_type: queue_type.clone(),
                     details: error.to_string(),
                 })?;
+            let key_coordinator = key_coordinator_for_queue(
+                nats.clone(),
+                self.binding.jobs.namespace.as_str(),
+                &queue,
+            )
+            .await
+            .map_err(|error| WorkerHostError::WorkerStartup {
+                queue_type: queue_type.clone(),
+                details: error.to_string(),
+            })?;
             cancellation_listeners.push(
                 prepare_cancellation_listener(
                     &nats,
@@ -2279,6 +2293,7 @@ where
                     details: error.to_string(),
                 })?,
             );
+            key_coordinators.insert(queue_type.clone(), key_coordinator);
             queues.insert(queue_type.clone(), (queue, lifecycle, consumer));
         }
         // Every replacement listener is broker-ready before candidate adoption
@@ -2296,6 +2311,7 @@ where
             generation_id: lease.generation_id(),
             retire,
             queues,
+            key_coordinators,
             nats,
             cancellation_listeners: std::sync::Mutex::new(cancellation_listeners),
             reservations: std::sync::Mutex::new(0),
@@ -2409,7 +2425,11 @@ where
                                     manager,
                                     cancellation,
                                     cancellation_registry: owner.cancellation_registry.clone(),
-                                    key_coordinator: None,
+                                    key_coordinator: source
+                                        .key_coordinators
+                                        .get(&queue_type)
+                                        .cloned()
+                                        .flatten(),
                                     _lease: Some(lease),
                                     retire: Some(source.retire.subscribe()),
                                     stopping: Some(Arc::clone(&owner.stopped)),

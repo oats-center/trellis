@@ -467,7 +467,7 @@ async fn run_owner(
     let mut retention = tokio::time::interval(Duration::from_secs(60 * 60));
     // The outbox and deadlines tick several times a second; a failure that
     // repeats is logged at most once a minute.
-    let mut failures = trellis_rs::__internal::LogLimit::default();
+    let mut failures = trellis_runtime_support::LogLimit::default();
 
     loop {
         tokio::select! {
@@ -769,7 +769,7 @@ fn validate_sample(
 async fn publish_outbox(
     store: &HealthStore,
     owner: &trellis_rs::__internal::LiveProviderOwner,
-    failures: &mut trellis_rs::__internal::LogLimit,
+    failures: &mut trellis_runtime_support::LogLimit,
 ) -> Result<(), RuntimeError> {
     const WORK: &str = "Health status events";
     let read_store = store.clone();
@@ -831,7 +831,7 @@ async fn set_aside(
     store: &HealthStore,
     event_id: &str,
     reason: &str,
-    failures: &mut trellis_rs::__internal::LogLimit,
+    failures: &mut trellis_runtime_support::LogLimit,
 ) -> Result<(), RuntimeError> {
     tracing::error!(
         event_id,
@@ -930,7 +930,7 @@ fn map_store_error(error: store::HealthStoreError) -> ServerError {
 fn retained(
     error: store::HealthStoreError,
     work: &str,
-    failures: &mut trellis_rs::__internal::LogLimit,
+    failures: &mut trellis_runtime_support::LogLimit,
 ) -> Result<(), RuntimeError> {
     use crate::storage::Failure;
     let failure = error.storage_failure();

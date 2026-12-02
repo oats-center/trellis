@@ -273,8 +273,8 @@ impl AuthCallout {
                         let store = self.store.clone();
                         let now = crate::clock::unix_now();
                         disconnecting.spawn(async move {
-                            let recorded = trellis_rs::__internal::retry(
-                                trellis_rs::__internal::Backoff::default(),
+                            let recorded = trellis_runtime_support::retry(
+                                trellis_runtime_support::Backoff::default(),
                                 || {
                                     let (closing, on, nkey) =
                                         (store.clone(), server.clone(), key.clone());
@@ -294,9 +294,9 @@ impl AuthCallout {
                             )
                             .await;
                             if let Err(
-                                trellis_rs::__internal::Halted::Permanent(error)
-                                | trellis_rs::__internal::Halted::Unusable(error)
-                                | trellis_rs::__internal::Halted::Stopped(error),
+                                trellis_runtime_support::Halted::Permanent(error)
+                                | trellis_runtime_support::Halted::Unusable(error)
+                                | trellis_runtime_support::Halted::Stopped(error),
                             ) = recorded
                             {
                                 tracing::error!(

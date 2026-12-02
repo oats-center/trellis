@@ -138,7 +138,7 @@ impl RuntimeOwnership {
         // The reason of the stall found last, until NATS is seen expiring
         // the records again.
         let mut stalled: Option<String> = None;
-        let mut stalled_log = trellis_rs::__internal::LogLimit::default();
+        let mut stalled_log = trellis_runtime_support::LogLimit::default();
         loop {
             if stop.is_stopped() {
                 return None;
@@ -401,7 +401,7 @@ async fn run_owned_lease(
     let jitter = renewal_jitter(&owner_id, manager.renew, manager.ttl);
     // Retries run every quarter second, so the first failure is logged and
     // the rest of the round only counted; giving up logs the last one.
-    let mut failure_log = trellis_rs::__internal::LogLimit::default();
+    let mut failure_log = trellis_runtime_support::LogLimit::default();
     let renewal_result = 'rounds: loop {
         let next_renewal = confirmed + manager.renew + jitter;
         tokio::select! {

@@ -5,24 +5,7 @@
 //! waits, classifies and logs the same way (see
 //! `design/core/engineering-patterns.md`).
 
-use std::future::Future;
 use std::time::{Duration, Instant};
-
-/// What a failure of retried work calls for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Failure {
-    /// It can pass, such as a lock another connection holds, a busy database,
-    /// a broker that is not answering yet, or a full disk. The same work is
-    /// tried again after a wait.
-    Transient,
-    /// Trying the same work again fails the same way, such as a constraint
-    /// violation or a value of the wrong type. The work is set aside so the
-    /// work after it can go on.
-    Permanent,
-    /// The state the work needs cannot be used, such as a corrupt database
-    /// file. The subsystem that owns it stops.
-    Unusable,
-}
 
 /// The waits between attempts of work that keeps failing: `first` after the
 /// first failure, doubling with each further failure up to `longest`, and
@@ -71,58 +54,6 @@ impl Backoff {
     /// Starts the waits over after the work succeeded.
     pub fn succeeded(&mut self) {
         self.failures = 0;
-    }
-}
-
-/// Why [`retry`] gave up on its work, with the failure that ended it.
-#[derive(Debug)]
-pub enum Halted<E> {
-    /// The work failed in a way trying again cannot change.
-    Permanent(E),
-    /// The state the work needs cannot be used.
-    Unusable(E),
-    /// The stop signal arrived while the work was waiting to run again after
-    /// this failure.
-    Stopped(E),
-}
-
-/// Runs `step` until it succeeds, waiting by `backoff` after each failure
-/// `classify` calls transient.
-///
-/// `retrying` sees each transient failure with the wait before the next
-/// attempt, to log it. A permanent or unusable failure ends the retries at
-/// once, and so does `stopped` completing during a wait.
-///
-/// # Errors
-///
-/// Returns the failure that ended the retries, as [`Halted`] says why.
-pub async fn retry<T, E, F>(
-    mut backoff: Backoff,
-    mut step: impl FnMut() -> F,
-    classify: impl Fn(&E) -> Failure,
-    mut retrying: impl FnMut(&E, Duration),
-    stopped: impl Future<Output = ()>,
-) -> Result<T, Halted<E>>
-where
-    F: Future<Output = Result<T, E>>,
-{
-    let mut stopped = std::pin::pin!(stopped);
-    loop {
-        let error = match step().await {
-            Ok(value) => return Ok(value),
-            Err(error) => error,
-        };
-        match classify(&error) {
-            Failure::Transient => {}
-            Failure::Permanent => return Err(Halted::Permanent(error)),
-            Failure::Unusable => return Err(Halted::Unusable(error)),
-        }
-        let delay = backoff.failed();
-        retrying(&error, delay);
-        tokio::select! {
-            () = &mut stopped => return Err(Halted::Stopped(error)),
-            () = tokio::time::sleep(delay) => {}
-        }
     }
 }
 
@@ -221,63 +152,5 @@ mod tests {
         assert!(limit.recovered());
         assert!(!limit.recovered());
         assert_eq!(limit.admit_at(start + Duration::from_secs(62)), Some(0));
-    }
-
-    #[tokio::test]
-    async fn retry_waits_out_transient_failures_and_stops_on_the_others() {
-        let mut attempts = 0;
-        let mut waits = Vec::new();
-        let result = retry(
-            Backoff::new(Duration::from_millis(1), Duration::from_millis(2)),
-            || {
-                attempts += 1;
-                std::future::ready(if attempts < 4 {
-                    Err(attempts)
-                } else {
-                    Ok("done")
-                })
-            },
-            |_| Failure::Transient,
-            |_, delay| waits.push(delay.as_millis()),
-            std::future::pending(),
-        )
-        .await;
-        assert_eq!(result.ok(), Some("done"));
-        assert_eq!(waits, [1, 2, 2]);
-
-        let permanent = retry(
-            Backoff::default(),
-            || std::future::ready(Err::<(), _>("constraint")),
-            |_| Failure::Permanent,
-            |_, _| panic!("a permanent failure is not retried"),
-            std::future::pending(),
-        )
-        .await;
-        assert!(matches!(permanent, Err(Halted::Permanent("constraint"))));
-
-        let unusable = retry(
-            Backoff::default(),
-            || std::future::ready(Err::<(), _>("corrupt")),
-            |_| Failure::Unusable,
-            |_, _| panic!("an unusable failure is not retried"),
-            std::future::pending(),
-        )
-        .await;
-        assert!(matches!(unusable, Err(Halted::Unusable("corrupt"))));
-
-        // A stop during the wait ends it at once, with the last failure.
-        let stopped = tokio::time::timeout(
-            Duration::from_secs(10),
-            retry(
-                Backoff::new(Duration::from_secs(60), Duration::from_secs(60)),
-                || std::future::ready(Err::<(), _>("locked")),
-                |_| Failure::Transient,
-                |_, _| {},
-                std::future::ready(()),
-            ),
-        )
-        .await
-        .expect("a stop ends the wait");
-        assert!(matches!(stopped, Err(Halted::Stopped("locked"))));
     }
 }

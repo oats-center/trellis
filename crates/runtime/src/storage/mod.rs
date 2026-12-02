@@ -740,7 +740,7 @@ fn create_parent_dir(path: &Path) -> Result<(), StoreError> {
 /// database, an interrupted or failed I/O or a full disk can pass and is
 /// tried again; a constraint violation or a value of the wrong type is set
 /// aside; a corrupt file, or one that is not a database, stops its subsystem.
-pub(crate) use trellis_rs::__internal::Failure;
+pub(crate) use trellis_runtime_support::Failure;
 
 /// Classifies a SQLite failure (see [`Failure`]).
 pub(crate) fn sqlite_failure(error: &rusqlite::Error) -> Failure {

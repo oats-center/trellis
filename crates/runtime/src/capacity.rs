@@ -324,7 +324,7 @@ struct Shortage {
     kind: Exhaustion,
     /// The refusal with its numbers, as [`Shortages::refused`] returned it.
     reason: String,
-    log: trellis_rs::__internal::LogLimit,
+    log: trellis_runtime_support::LogLimit,
 }
 
 /// The runtime resources JetStream currently refuses to create or write, and
@@ -382,7 +382,7 @@ impl Shortages {
                 .get(resource)
                 .filter(|shortage| shortage.kind == exhaustion)
                 .map_or_else(
-                    || trellis_rs::__internal::LogLimit::new(LOG_EVERY),
+                    || trellis_runtime_support::LogLimit::new(LOG_EVERY),
                     |shortage| shortage.log,
                 );
             let admitted = log.admit().is_some();

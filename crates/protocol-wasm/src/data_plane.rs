@@ -131,7 +131,8 @@ impl SenderWindowHandle {
         }
     }
 
-    /// Validate authenticated peer credit without mutating state (`0` = ok, `1..=4` = `FlowError::code`).
+    /// Validate authenticated peer credit without mutating state
+    /// (`0` = ok, `1..=4` = `FlowError::code`).
     pub fn validate_credit(
         &self,
         received_through: u64,
