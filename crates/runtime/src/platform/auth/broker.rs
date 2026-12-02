@@ -219,12 +219,12 @@ impl SqliteAuthorizationStore {
         now: i64,
     ) -> Result<usize, AuthError> {
         let started = std::time::Instant::now();
+        let enforcement_progress =
+            super::repository::SessionAuthorityRepository::enforce_next_page(self, now)
+                .await?
+                .is_some();
         let store = Arc::clone(self);
-        let (enforcement_progress, effects) = blocking(move || {
-            let progress = store.enforce_next_page(now)?.is_some();
-            Ok::<_, AuthError>((progress, store.claim_effects(8, now, 10, false)?))
-        })
-        .await?;
+        let effects = blocking(move || store.claim_effects(8, now, 10, false)).await?;
         // An empty enforcement page still advances durable work. In particular,
         // startup must drain bootstrap scopes before accepting policy mutations.
         let mut completed = usize::from(enforcement_progress);

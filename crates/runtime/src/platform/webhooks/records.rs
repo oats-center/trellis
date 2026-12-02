@@ -84,7 +84,6 @@ pub(crate) struct Records {
 ///
 /// SQLite ([`Records`]) is the sole implementation in this release; future
 /// PostgreSQL backends implement this trait without changing webhook handlers.
-#[allow(dead_code)]
 pub(crate) trait WebhookRecordsRepository: Send + Sync {
     /// Persist a newly received webhook attempt and its initial outcome.
     fn insert_attempt<'a>(

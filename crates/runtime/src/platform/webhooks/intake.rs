@@ -624,17 +624,17 @@ async fn intake(
                         super::StoreFailure::Other(_) => "intake storage unavailable".to_owned(),
                         known => known.to_string(),
                     };
-                    let _ = records
-                        .set_outcome(
-                            attempt_id,
-                            Outcome {
-                                outcome: "unavailable",
-                                reason: Some(reason),
-                                status: Some(503),
-                                ..Outcome::default()
-                            },
-                        )
-                        .await;
+                    let _ = super::records::WebhookRecordsRepository::set_attempt_outcome(
+                        records,
+                        attempt_id,
+                        Outcome {
+                            outcome: "unavailable",
+                            reason: Some(reason),
+                            status: Some(503),
+                            ..Outcome::default()
+                        },
+                    )
+                    .await;
                     Ok((
                         "unavailable",
                         503,
@@ -651,7 +651,9 @@ async fn intake(
             let outcome = verdict.outcome(false);
             let label = outcome.outcome;
             let status = outcome.status.unwrap_or(definition.status);
-            let _ = records.insert(new(), outcome).await;
+            let _ =
+                super::records::WebhookRecordsRepository::insert_attempt(records, new(), outcome)
+                    .await;
             if matches!(verdict, Verdict::Rejected { .. }) {
                 webhooks
                     .inner

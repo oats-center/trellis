@@ -829,7 +829,10 @@ impl Webhooks {
                 _ = sweep.tick() => {
                     self.release_removed().await;
                     self.sweep().await;
-                    if let Ok(count) = self.inner.records.pending().await {
+                    if let Ok(count) =
+                        records::WebhookRecordsRepository::pending_attempts(&self.inner.records)
+                            .await
+                    {
                         pending.store(count, std::sync::atomic::Ordering::Relaxed);
                     }
                 }

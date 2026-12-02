@@ -76,7 +76,7 @@ const wasmWindow = new (protocolBindings().SenderWindowHandle)(
 const wasmDeadlines = protocolBindings().LiveDeadlinesHandle.reserved(1000);
 wasmDeadlines.commit_active(1500, true);
 const wasmControl = new (protocolBindings().TransferControlTrackerHandle)();
-wasmControl.observe(1n, true);
+wasmControl.observe(1n, true, false);
 let wasmSeq = 0n;
 let controlSeq = 1n;
 
@@ -134,7 +134,7 @@ const cases: BenchCase[] = [
     iterations: 50_000,
     fn: () => {
       controlSeq += 1n;
-      wasmControl.observe(controlSeq, false);
+      wasmControl.observe(controlSeq, false, false);
     },
   },
   {
@@ -167,6 +167,29 @@ const cases: BenchCase[] = [
 const results = cases.map((c) => runBench(c));
 wasmCredit.free();
 wasmWindow.free();
+const wasmRevocation = new (protocolBindings().RevocationWindowHandle)(4096);
+results.push(
+  runBench({
+    name: "wasm/revocation-window/admit-evaluate",
+    iterations: 200_000,
+    fn: () => {
+      wasmRevocation.admit_entry(true, 1_700_000_000, 300);
+      wasmRevocation.evaluate(false, 1_700_000_000);
+    },
+  }),
+);
+const proto = protocolBindings();
+results.push(
+  runBench({
+    name: "wasm/job-key-slot/admission-decision",
+    iterations: 200_000,
+    fn: () => {
+      proto.key_slot_heartbeat_stale(1_000, 15_000, 30_000);
+      proto.key_slot_admission_decision(1, 2, 0, 10, true, false);
+    },
+  }),
+);
+wasmRevocation.free();
 wasmDeadlines.free();
 wasmControl.free();
 

@@ -161,8 +161,7 @@ impl Webhooks {
         attempt_id: &str,
     ) -> Result<serde_json::Value, ServerError> {
         let records = &self.inner.records;
-        let attempt = records
-            .get(attempt_id)
+        let attempt = super::records::WebhookRecordsRepository::get_attempt(records, attempt_id)
             .await
             .map_err(unexpected)?
             .filter(|attempt| attempt.service == service && attempt.endpoint == endpoint)

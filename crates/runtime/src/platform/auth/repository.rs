@@ -22,9 +22,9 @@ pub(crate) type PlatformFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, AuthError>> + Send + 'a>>;
 
 /// Domain repository for authorization telemetry and post-commit enforcement.
-#[allow(dead_code)]
 pub(crate) trait SessionAuthorityRepository: Send + Sync {
     /// Capture a read-only telemetry snapshot of issued authorities and outbox depth.
+    #[allow(dead_code)]
     fn telemetry_snapshot(&self, now: i64) -> PlatformFuture<'_, AuthorizationTelemetrySnapshot>;
 
     /// Process the next page of pending revocation/policy enforcement effects.
@@ -32,9 +32,9 @@ pub(crate) trait SessionAuthorityRepository: Send + Sync {
 }
 
 /// Domain repository for service update review and durable reconciliation.
-#[allow(dead_code)]
 pub(crate) trait ServiceUpdateRepository: Send + Sync {
     /// Read one service update by ID.
+    #[allow(dead_code)]
     fn read_service_update<'a>(
         &'a self,
         update_id: &'a str,
@@ -48,6 +48,7 @@ pub(crate) trait ServiceUpdateRepository: Send + Sync {
     ) -> PlatformFuture<'a, AuthServiceUpdatesListResponse>;
 
     /// Record an administrator decision on a pending service update.
+    #[allow(dead_code)]
     fn decide_service_update<'a>(
         &'a self,
         oauth_storage: &'a OAuthStorage,

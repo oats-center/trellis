@@ -1,10 +1,13 @@
+use rusqlite::params;
 use serde_json::json;
 use trellis_rs::jobs::types::{
     JobContext, JobEvent, JobEventType, JobLineage, JobLogEntry, JobLogLevel, JobWaitEdge,
     JobWaitTarget, JobWaitTargetKind,
 };
 
+use super::projector::MAX_FTS_SEARCH_CHARS;
 use super::*;
+use crate::worker_presence::WorkerPresenceRecord;
 
 fn job(id: &str, service: &str, job_type: &str, updated_at: &str, state: JobState) -> Job {
     Job {

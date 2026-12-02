@@ -3,7 +3,9 @@
 #![deny(missing_docs)]
 
 pub mod data_plane;
+pub mod job_key_slot;
 pub mod live_state;
+pub mod revocation_state;
 pub mod transfer_state;
 
 use serde::Deserialize;

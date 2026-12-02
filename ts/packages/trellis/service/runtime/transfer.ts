@@ -29,6 +29,7 @@ import type {
   TransferNatsStreamTransport,
 } from "../../transfer.ts";
 import {
+  protocolBindings,
   transferConstants,
   transferGenerateId,
   transferParseComplete,
@@ -154,6 +155,20 @@ export type StoredTransfer = {
   info: FileInfo;
 };
 
+type WasmControlTracker = InstanceType<
+  ReturnType<typeof protocolBindings>["TransferControlTrackerHandle"]
+>;
+
+const controlTrackerFinalizer = new FinalizationRegistry<WasmControlTracker>(
+  (handle) => {
+    try {
+      handle.free();
+    } catch {
+      // Already freed on session teardown.
+    }
+  },
+);
+
 type ProviderSession = {
   wire: TransferSession;
   startedAt: number;
@@ -162,10 +177,12 @@ type ProviderSession = {
   callerGuard: LiveAuthorityGuard;
   signalLane: Promise<void>;
   terminalSent: boolean;
-  controlSeq: bigint;
+  controlTracker: WasmControlTracker;
   lastControl: string;
   active: boolean;
   maxFrameBytes: number;
+  windowFrames: number;
+  windowBytes: number;
   received: bigint;
   consumed: bigint;
   consumedBytes: number;
@@ -306,10 +323,17 @@ export class ServiceTransfer {
         callerGuard,
         signalLane: Promise.resolve(),
         terminalSent: false,
-        controlSeq: 0n,
+        controlTracker: (() => {
+          const tracker =
+            new (protocolBindings().TransferControlTrackerHandle)();
+          controlTrackerFinalizer.register(wire, tracker, wire);
+          return tracker;
+        })(),
         lastControl: "",
         active: false,
         maxFrameBytes: transport.maxFrameBytes,
+        windowFrames: transport.windowFrames,
+        windowBytes: transport.windowBytes,
         received: 0n,
         consumed: 0n,
         consumedBytes: 0,
@@ -1132,11 +1156,26 @@ export class ServiceTransfer {
     );
     const seq = BigInt(control.controlSeq);
     const body = JSON.stringify(control);
-    if (seq === session.controlSeq && body === session.lastControl) return;
-    if (seq !== session.controlSeq + 1n) {
+    const decision = session.controlTracker.observe(
+      seq,
+      control.action === "activate",
+      body === session.lastControl,
+    );
+    if (decision === 2) return;
+    if (decision === 1) {
+      await this.#signal(session, {
+        type: "activated",
+        controlSeq: control.controlSeq,
+        requestId: msg.headers?.get("request-id") ?? "",
+        maxFrameBytes: session.maxFrameBytes,
+        windowFrames: session.windowFrames,
+        windowBytes: session.windowBytes,
+      });
+      return;
+    }
+    if (decision !== 0) {
       throw new Error("transfer control sequence gap");
     }
-    session.controlSeq = seq;
     session.lastControl = body;
     const received = BigInt(control.receivedSeq);
     const consumed = BigInt(control.consumedSeq);
@@ -1182,6 +1221,8 @@ export class ServiceTransfer {
         declared?.[1] ?? grantTransport.windowBytes,
       );
       session.maxFrameBytes = Math.min(session.maxFrameBytes, windowBytes);
+      session.windowFrames = windowFrames;
+      session.windowBytes = windowBytes;
       session.active = true;
       if (grant.direction === "send") this.#startUpload(session);
       else {

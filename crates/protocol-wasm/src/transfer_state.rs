@@ -31,8 +31,10 @@ impl TransferControlTrackerHandle {
 
     /// Classify and advance on an incoming control message
     /// (`0` = accept, `1` = replay_activate, `2` = duplicate, `3` = invalid).
-    pub fn observe(&mut self, control_seq: u64, is_activate: bool) -> u8 {
-        self.inner.observe(control_seq, is_activate).code()
+    pub fn observe(&mut self, control_seq: u64, is_activate: bool, same_body_as_last: bool) -> u8 {
+        self.inner
+            .observe(control_seq, is_activate, same_body_as_last)
+            .code()
     }
 }
 

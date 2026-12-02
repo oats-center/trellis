@@ -4336,4 +4336,155 @@ mod tests {
         let _ = worker_task.await;
         nats.stop().unwrap();
     }
+
+    #[tokio::test]
+    async fn idle_keyed_worker_emits_zero_stream_info_polls() {
+        use crate::jobs::bindings::{JobKeyConcurrencyBinding, JobKeyStalePolicy};
+        use crate::jobs::{JobsBinding, TrellisJobEventPublisher, TrellisJobMetaSource};
+        use async_nats::jetstream::{consumer, stream};
+        use futures_util::StreamExt;
+
+        let source = tempfile::tempdir().unwrap();
+        trellis_bootstrap::generate_nats_bootstrap(&trellis_bootstrap::NatsBootstrapOptions::new(
+            source.path(),
+        ))
+        .unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut nats = trellis_local_nats::LocalNats::builder()
+            .binary(trellis_local_nats::NatsBinarySource::DownloadPinned)
+            .cache_dir(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/trellis-test-cache"),
+            )
+            .source(source.path())
+            .temporary_state()
+            .ephemeral_ports()
+            .output(trellis_local_nats::NatsOutput::Log {
+                path: state.path().join("nats.log"),
+                mirror: false,
+            })
+            .start()
+            .unwrap();
+        let client = async_nats::ConnectOptions::new()
+            .credentials_file(source.path().join("creds/trellis-auth.creds"))
+            .await
+            .unwrap()
+            .connect(nats.nats_url())
+            .await
+            .unwrap();
+        let js = async_nats::jetstream::new(client.clone());
+        js.create_stream(stream::Config {
+            name: "JOBS".into(),
+            subjects: vec!["jobs.>".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let _ = js
+            .create_key_value(async_nats::jetstream::kv::Config {
+                bucket: "JOBS_KEYS_documents".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let lifecycle = js.get_stream_no_info("JOBS").await.unwrap();
+        let queue = JobsQueueBinding {
+            queue_type: "keyed_idle".into(),
+            publish_prefix: "jobs.keyed_idle".into(),
+            updates_prefix: None,
+            work_subject: "jobs.keyed_idle.*.created".into(),
+            consumer_name: "keyed-idle-worker".into(),
+            max_deliver: 5,
+            backoff_ms: vec![100],
+            ack_wait_ms: 1_000,
+            default_deadline_ms: None,
+            update: None,
+            key_concurrency: Some(JobKeyConcurrencyBinding {
+                key: vec!["/key".into()],
+                max_active: 1,
+                heartbeat_interval_ms: 30_000,
+                heartbeat_ttl_ms: 30_000,
+                stale_policy: JobKeyStalePolicy::FailStale,
+            }),
+            queue: None,
+        };
+        let key_coordinator = super::key_coordinator_for_queue(client.clone(), "documents", &queue)
+            .await
+            .unwrap();
+        assert!(
+            key_coordinator.is_some(),
+            "keyed queue must resolve a cached key coordinator"
+        );
+        let manager = crate::jobs::manager::JobManager::new(
+            TrellisJobEventPublisher::new(client.clone()),
+            JobsBinding {
+                service_name: "documents".into(),
+                namespace: "documents".into(),
+                queues: [("keyed_idle".into(), queue.clone())].into(),
+            },
+            TrellisJobMetaSource,
+        );
+        let consumer = lifecycle
+            .create_consumer(consumer::pull::Config {
+                durable_name: Some("keyed-idle-worker".into()),
+                filter_subject: queue.work_subject.clone(),
+                ack_policy: consumer::AckPolicy::Explicit,
+                ack_wait: Duration::from_secs(1),
+                max_deliver: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let cancellation = JobCancellationToken::new();
+        let worker_task = tokio::spawn(super::run_prepared_queue_worker_loop(
+            super::WorkerLoopResources {
+                history_client: None,
+                consumer,
+                lifecycle_stream: js.get_stream_no_info("JOBS").await.unwrap(),
+                queue,
+                manager,
+                cancellation: cancellation.clone(),
+                cancellation_registry: Default::default(),
+                key_coordinator,
+                _lease: None,
+                retire: None,
+                stopping: None,
+                single_receive: false,
+            },
+            |_active| async {
+                Ok::<_, crate::jobs::manager::JobProcessError<String>>(
+                    serde_json::json!({"ok":true}),
+                )
+            },
+        ));
+
+        // Let the worker settle into its steady-state idle fetch loop, then observe
+        // `$JS.API.STREAM.INFO.>` for >2s (multiple 1s pull-fetch cycles).
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let observer = async_nats::ConnectOptions::new()
+            .credentials_file(source.path().join("creds/trellis-auth.creds"))
+            .await
+            .unwrap()
+            .connect(nats.nats_url())
+            .await
+            .unwrap();
+        let mut sub = observer.subscribe("$JS.API.STREAM.INFO.>").await.unwrap();
+        observer.flush().await.unwrap();
+
+        let mut stream_info_polls = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2_200);
+        while let Ok(Some(_msg)) = tokio::time::timeout_at(deadline, sub.next()).await {
+            stream_info_polls += 1;
+        }
+        assert_eq!(
+            stream_info_polls, 0,
+            "idle keyed worker must not poll $JS.API.STREAM.INFO"
+        );
+
+        cancellation.cancel_for_shutdown();
+        let _ = worker_task.await;
+        nats.stop().unwrap();
+    }
 }
