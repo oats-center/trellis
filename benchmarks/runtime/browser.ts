@@ -1,6 +1,6 @@
 import { AuthError, BaseError, TrellisClient } from "@oatscenter/trellis";
 import { z } from "zod";
-import { apps } from "./packages/performance-trellis/index.js";
+import { request as browserCallerRequest } from "./packages/performance-trellis/apps/BrowserCaller/mod.js";
 import { type Sample } from "./model.ts";
 
 const query = new URLSearchParams(location.search);
@@ -45,7 +45,7 @@ async function connect() {
   return await TrellisClient.connect({
     trellisUrl: config.trellisUrl,
     name: "benchmark-browser",
-    request: apps.BrowserCaller.request,
+    request: browserCallerRequest,
     auth: {
       clientId: config.clientId,
       credentialHandle: config.credentialHandle,

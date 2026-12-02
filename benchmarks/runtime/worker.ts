@@ -1,8 +1,10 @@
 import { renameSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { text } from "node:stream/consumers";
 import { inspect } from "node:util";
+import { Agent, buildConnector, fetch as undiciFetch } from "undici";
+import { z } from "zod";
 import { StoreError, decodeTransferGrant } from "@oatscenter/trellis";
 import {
   connectNativeClient,
@@ -372,57 +374,312 @@ if (options.role !== "client") {
   let credentialIndex = 0;
   const initializedCredentials = new Set<string>();
   const custodyByCredential = new Map<string, MemoryNativeOAuthCustody>();
+  const trellisHost = new URL(options.trellisUrl).hostname;
+  const canShardLoopback =
+    process.platform === "linux" &&
+    (trellisHost === "127.0.0.1" || trellisHost === "localhost");
+  const loopbackCa =
+    canShardLoopback && process.env.TRELLIS_CA_CERTIFICATE
+      ? await readFile(process.env.TRELLIS_CA_CERTIFICATE)
+      : undefined;
+  const baseConnector = canShardLoopback
+    ? buildConnector(loopbackCa ? { ca: loopbackCa } : {})
+    : undefined;
+  const makeLoopbackAgent = (localAddress: string) =>
+    new Agent({
+      connect(opts, callback) {
+        baseConnector!(
+          {
+            ...opts,
+            ...(opts.hostname === "localhost"
+              ? {
+                  hostname: "127.0.0.1",
+                  servername: opts.servername || "localhost",
+                }
+              : {}),
+            localAddress,
+          },
+          callback,
+        );
+      },
+    });
+  const clientDispatchers = baseConnector
+    ? [1, 2, 3, 4].map((index) => makeLoopbackAgent(`127.0.250.${index}`))
+    : [];
+  let clientDispatcherIndex = 0;
+  let activeDispatcher: Agent | undefined;
+  const originalFetch = globalThis.fetch;
+  if (baseConnector) {
+    globalThis.fetch = async (input, init) => {
+      const dispatcher = activeDispatcher;
+      if (!dispatcher) return await originalFetch(input, init);
+      const url =
+        typeof input === "string" || input instanceof URL ? input : input.url;
+      const headers = new Headers(
+        init?.headers ?? (input instanceof Request ? input.headers : undefined),
+      );
+      const body =
+        typeof init?.body === "string" ||
+        init?.body instanceof Uint8Array ||
+        init?.body instanceof ArrayBuffer ||
+        init?.body instanceof URLSearchParams
+          ? init.body
+          : undefined;
+      const method =
+        init?.method ?? (input instanceof Request ? input.method : undefined);
+      const res = await undiciFetch(url, {
+        ...(method ? { method } : {}),
+        headers: Array.from(headers.entries()),
+        ...(body !== undefined ? { body } : {}),
+        ...(init?.redirect ? { redirect: init.redirect } : {}),
+        ...(init?.signal ? { signal: init.signal } : {}),
+        dispatcher,
+      });
+      const resHeaders = new Headers();
+      for (const [k, v] of res.headers.entries()) {
+        resHeaders.append(k, v);
+      }
+      const bytes =
+        res.status === 204 || res.status === 304
+          ? null
+          : await res.arrayBuffer();
+      return new Response(bytes, {
+        status: res.status,
+        statusText: res.statusText,
+        headers: resHeaders,
+      });
+    };
+  }
+  const bulkPresentationSchema = z.object({
+    presentationId: z.string(),
+    clientId: z.string(),
+    deviceUserCode: z.string().nullable().optional(),
+    capabilities: z.array(
+      z.object({
+        capabilityId: z.string(),
+        administrative: z.boolean().optional(),
+        required: z.boolean(),
+        available: z.boolean(),
+      }),
+    ),
+  });
+  async function approveBulkDeviceCode(
+    cookies: Map<string, string>,
+    args: {
+      issuer: string;
+      clientId: string;
+      userCode: string;
+      username: string;
+      password: string;
+    },
+  ): Promise<void> {
+    const signal = AbortSignal.timeout(30_000);
+    const request = async (
+      path: string,
+      form?: URLSearchParams,
+    ): Promise<Response> => {
+      const headers: Record<string, string> = {};
+      if (form) headers["Origin"] = args.issuer;
+      if (cookies.size > 0) {
+        headers["Cookie"] = [...cookies]
+          .map(([key, value]) => `${key}=${value}`)
+          .join("; ");
+      }
+      const response = await fetch(new URL(path, args.issuer), {
+        method: form ? "POST" : "GET",
+        body: form,
+        headers,
+        redirect: "manual",
+        signal,
+      });
+      for (const cookie of response.headers.getSetCookie()) {
+        const pair = cookie.split(";", 1)[0];
+        const index = pair.indexOf("=");
+        if (index > 0) cookies.set(pair.slice(0, index), pair.slice(index + 1));
+      }
+      return response;
+    };
+    const portal = await request("/device");
+    await portal.body?.cancel();
+    const location = new URL(portal.headers.get("Location") ?? "", args.issuer);
+    const transaction = location.searchParams.get("transaction");
+    let csrf = cookies.get("__Host-trellis-portal-csrf");
+    if (!csrf || !transaction) {
+      throw new Error(
+        `Bulk device page failed (${portal.status} ${location.pathname})`,
+      );
+    }
+    if (location.pathname === "/login") {
+      const login = await request(
+        "/portal/login",
+        new URLSearchParams({
+          csrf,
+          username: args.username,
+          password: args.password,
+          request_id: transaction,
+        }),
+      );
+      if (!login.ok) {
+        throw new Error(`Bulk portal login denied (${login.status})`);
+      }
+      await login.body?.cancel();
+      csrf = cookies.get("__Host-trellis-portal-csrf");
+      if (!csrf) throw new Error("Bulk portal login missing csrf cookie");
+    } else if (location.pathname !== "/device") {
+      throw new Error(`Unexpected device redirect: ${location.pathname}`);
+    }
+    const entered = await request(
+      "/portal/device",
+      new URLSearchParams({ csrf, transaction, user_code: args.userCode }),
+    );
+    await entered.body?.cancel();
+    if (
+      entered.headers.get("Location") !== `/device?transaction=${transaction}`
+    ) {
+      throw new Error(`Bulk device code denied (${entered.status})`);
+    }
+    const confirmed = await request(
+      "/portal/device/confirm",
+      new URLSearchParams({ csrf, transaction, decision: "confirm" }),
+    );
+    await confirmed.body?.cancel();
+    if (
+      confirmed.headers.get("Location") !==
+      `/consent?transaction=${transaction}`
+    ) {
+      throw new Error(`Bulk device confirmation denied (${confirmed.status})`);
+    }
+    const response = await request(
+      `/portal/authorization/${encodeURIComponent(transaction)}`,
+    );
+    if (!response.ok) {
+      throw new Error(`Bulk consent presentation denied (${response.status})`);
+    }
+    const view = bulkPresentationSchema.parse(await response.json());
+    if (
+      view.clientId !== args.clientId ||
+      view.deviceUserCode !== args.userCode
+    ) {
+      throw new Error("Bulk consent identity mismatch");
+    }
+    const form = new URLSearchParams({
+      csrf,
+      transaction,
+      presentation: view.presentationId,
+      decision: "approve",
+    });
+    for (const item of view.capabilities) {
+      if (item.required && !item.available) {
+        throw new Error("Required capability unavailable");
+      }
+      const approved = item.administrative ? item.required : true;
+      if (item.available && approved) {
+        form.append("approved", item.capabilityId);
+        if (item.administrative) form.set("confirm_administration", "true");
+      }
+    }
+    const approved = await request("/portal/approve", form);
+    if (
+      approved.status < 300 ||
+      approved.status >= 400 ||
+      approved.headers.get("Location") !== "/device/complete?decision=approved"
+    ) {
+      throw new Error(
+        `Bulk device consent did not complete (${approved.status})`,
+      );
+    }
+    await approved.body?.cancel();
+  }
+  let authWindowStart = performance.now();
+  let deviceApprovalsInWindow = 0;
+  function noteDeviceApproval() {
+    const now = performance.now();
+    if (now - authWindowStart >= 61_000) {
+      authWindowStart = now;
+      deviceApprovalsInWindow = 0;
+    }
+    deviceApprovalsInWindow += 1;
+  }
+  type DiscoveredServer = ReturnType<
+    Awaited<ReturnType<typeof discoverNativeOAuth>>["orThrow"]
+  >;
+  let cachedServer: DiscoveredServer | undefined;
   async function connect(
     credentialHandle = options.credentialHandles[credentialIndex++],
+    preDiscovered?: DiscoveredServer,
+    bulkPortalCookies?: Map<string, string>,
   ) {
     if (!credentialHandle) throw new Error("Insufficient credential handles");
-    const server = (await discoverNativeOAuth(options.trellisUrl)).orThrow();
-    let custody = custodyByCredential.get(credentialHandle);
-    if (!custody) {
-      custody = new MemoryNativeOAuthCustody();
-      custodyByCredential.set(credentialHandle, custody);
+    const ownedDispatcher =
+      activeDispatcher === undefined && clientDispatchers.length > 0;
+    if (ownedDispatcher) {
+      activeDispatcher =
+        clientDispatchers[clientDispatcherIndex++ % clientDispatchers.length];
     }
-    const native = (
-      await NativeOAuthClient.open({
-        custody,
-        scope: {
-          issuer: server.issuer,
-          instanceId: server.trust.instanceId,
-          account: server.trust.account,
-          clientId: apps.Caller.request.id,
-          credentialHandle,
-        },
-        trust: server.trust,
-      })
-    ).orThrow();
     try {
-      let session: NativeOAuthSession;
-      if (initializedCredentials.has(credentialHandle)) {
-        session = (await native.resume()).orThrow();
-      } else {
-        const device = (
-          await native.startDevice(apps.Caller.request)
-        ).orThrow();
-        await approveNativeDeviceCode({
-          issuer: server.issuer,
-          clientId: apps.Caller.request.id,
-          userCode: device.userCode,
-          username: options.username,
-          password: options.password,
-        });
-        session = (await device.complete()).orThrow();
+      const server =
+        preDiscovered ??
+        (await discoverNativeOAuth(options.trellisUrl)).orThrow();
+      let custody = custodyByCredential.get(credentialHandle);
+      if (!custody) {
+        custody = new MemoryNativeOAuthCustody();
+        custodyByCredential.set(credentialHandle, custody);
       }
-      const client = await connectNativeClient({
-        session,
-        servers: server.natsServers,
-        name: "benchmark-client",
-        request: apps.Caller.request,
-      }).orThrow();
-      initializedCredentials.add(credentialHandle);
-      return client;
-    } catch (error) {
-      await native.close();
-      throw error;
+      const native = (
+        await NativeOAuthClient.open({
+          custody,
+          scope: {
+            issuer: server.issuer,
+            instanceId: server.trust.instanceId,
+            account: server.trust.account,
+            clientId: apps.Caller.request.id,
+            credentialHandle,
+          },
+          trust: server.trust,
+        })
+      ).orThrow();
+      try {
+        let session: NativeOAuthSession;
+        if (initializedCredentials.has(credentialHandle)) {
+          session = (await native.resume()).orThrow();
+        } else {
+          const device = (
+            await native.startDevice(apps.Caller.request)
+          ).orThrow();
+          noteDeviceApproval();
+          if (bulkPortalCookies) {
+            await approveBulkDeviceCode(bulkPortalCookies, {
+              issuer: server.issuer,
+              clientId: apps.Caller.request.id,
+              userCode: device.userCode,
+              username: options.username,
+              password: options.password,
+            });
+          } else {
+            await approveNativeDeviceCode({
+              issuer: server.issuer,
+              clientId: apps.Caller.request.id,
+              userCode: device.userCode,
+              username: options.username,
+              password: options.password,
+            });
+          }
+          session = (await device.complete()).orThrow();
+        }
+        const client = await connectNativeClient({
+          session,
+          servers: server.natsServers,
+          name: "benchmark-client",
+          request: apps.Caller.request,
+        }).orThrow();
+        initializedCredentials.add(credentialHandle);
+        return client;
+      } catch (error) {
+        await native.close();
+        throw error;
+      }
+    } finally {
+      if (ownedDispatcher) activeDispatcher = undefined;
     }
   }
   async function measure(
@@ -1241,8 +1498,43 @@ if (options.role !== "client") {
         }
       }
       if (options.workload === "all") {
+        const portalCookies = new Map<string, string>();
         for (const count of options.sessionCounts) {
-          while (held.length < count) held.push(await connect());
+          if (held.length < count && !cachedServer) {
+            cachedServer = (
+              await discoverNativeOAuth(options.trellisUrl)
+            ).orThrow();
+          }
+          while (held.length < count) {
+            const elapsed = performance.now() - authWindowStart;
+            if (elapsed >= 61_000) {
+              authWindowStart = performance.now();
+              deviceApprovalsInWindow = 0;
+            } else if (deviceApprovalsInWindow >= 190) {
+              await phase("pacing-auth-window");
+              await new Promise((resolve) =>
+                setTimeout(resolve, Math.ceil(61_000 - elapsed)),
+              );
+              authWindowStart = performance.now();
+              deviceApprovalsInWindow = 0;
+            }
+            if (baseConnector) {
+              const group = held.length;
+              const localAddress = `127.0.${1 + Math.floor(group / 250)}.${1 + (group % 250)}`;
+              const dispatcher = makeLoopbackAgent(localAddress);
+              activeDispatcher = dispatcher;
+              try {
+                held.push(
+                  await connect(undefined, cachedServer, portalCookies),
+                );
+              } finally {
+                activeDispatcher = undefined;
+                await dispatcher.close();
+              }
+            } else {
+              held.push(await connect(undefined, cachedServer, portalCookies));
+            }
+          }
           await measure("idle-sessions", "trellis", async () => {
             await phase(`trellis/idle-sessions/${count}`);
             await new Promise((resolve) =>
@@ -1431,6 +1723,10 @@ if (options.role !== "client") {
     });
     throw error;
   } finally {
+    globalThis.fetch = originalFetch;
+    for (const dispatcher of clientDispatchers) {
+      await dispatcher.close().catch(() => {});
+    }
     http.close();
     for (const client of held) await client.connection.close().catch(() => {});
     await phase("trellis/after-disconnect");
