@@ -7,7 +7,10 @@
   import { canPerform } from "$lib/console/operations.ts";
   import { RequestScope } from "$lib/console/request_scope.ts";
   import { classifyMutationError } from "$lib/console/mutation.ts";
-  import { projectConsoleError } from "$lib/console/display_value.ts";
+  import {
+    displayJson,
+    projectConsoleError,
+  } from "$lib/console/display_value.ts";
   import {
     parseWebhookSetting,
     showWebhookSetting,
@@ -533,10 +536,8 @@
                         {:else if detail.error}
                           <span class="text-error">{detail.error}</span>
                         {:else if detail.delivery}
-                          <pre class="overflow-x-auto text-xs">{JSON.stringify(
+                          <pre class="overflow-x-auto text-xs">{displayJson(
                               detail.delivery,
-                              null,
-                              2,
                             )}</pre>
                         {:else}
                           No stored delivery payload available.
