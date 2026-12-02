@@ -528,6 +528,22 @@ fn type_mismatch(
     target_graph: &PackageGraph,
     visited: &mut BTreeSet<(TypeRef, TypeRef)>,
 ) -> Option<String> {
+    expression_mismatch(
+        &TypeExpression::Named(source.clone()),
+        source_graph,
+        &TypeExpression::Named(target.clone()),
+        target_graph,
+        visited,
+    )
+}
+
+fn nominal_type_mismatch(
+    source: &TypeRef,
+    source_graph: &PackageGraph,
+    target: &TypeRef,
+    target_graph: &PackageGraph,
+    visited: &mut BTreeSet<(TypeRef, TypeRef)>,
+) -> Option<String> {
     if source.package != target.package || source.id != target.id {
         return Some(".type".to_owned());
     }
@@ -547,6 +563,45 @@ fn type_mismatch(
         return Some(".type".to_owned());
     };
     definition_mismatch(source, source_graph, target, target_graph, visited)
+}
+
+fn resolve_expression<'a>(
+    mut expr: &'a TypeExpression,
+    graph: &'a PackageGraph,
+) -> Option<&'a TypeExpression> {
+    let mut seen = BTreeSet::new();
+    while let TypeExpression::Named(reference) = expr {
+        let definition = graph
+            .package(&reference.package)?
+            .types()
+            .get(&reference.id)?;
+        match definition {
+            TypeDefinition::Alias(inner) => {
+                if !seen.insert(reference.clone()) {
+                    return None;
+                }
+                expr = inner;
+            }
+            TypeDefinition::Model(_) | TypeDefinition::Enum(_) => break,
+        }
+    }
+    Some(expr)
+}
+
+fn unwrap_nullable<'a>(
+    mut expr: &'a TypeExpression,
+    graph: &'a PackageGraph,
+) -> Option<(&'a TypeExpression, bool)> {
+    let mut nullable = false;
+    loop {
+        expr = resolve_expression(expr, graph)?;
+        if let TypeExpression::Nullable(inner) = expr {
+            nullable = true;
+            expr = inner;
+        } else {
+            return Some((expr, nullable));
+        }
+    }
 }
 
 fn definition_mismatch(
@@ -595,9 +650,18 @@ fn expression_mismatch(
     target_graph: &PackageGraph,
     visited: &mut BTreeSet<(TypeRef, TypeRef)>,
 ) -> Option<String> {
+    let Some((source, source_nullable)) = unwrap_nullable(source, source_graph) else {
+        return Some(".type".to_owned());
+    };
+    let Some((target, target_nullable)) = unwrap_nullable(target, target_graph) else {
+        return Some(".type".to_owned());
+    };
+    if source_nullable && !target_nullable {
+        return Some(".kind".to_owned());
+    }
     match (source, target) {
         (TypeExpression::Named(source), TypeExpression::Named(target)) => {
-            type_mismatch(source, source_graph, target, target_graph, visited)
+            nominal_type_mismatch(source, source_graph, target, target_graph, visited)
         }
         (TypeExpression::Primitive(a, x), TypeExpression::Primitive(b, y)) => {
             (a != b || !bounds_subset(x, y)).then(|| ".bounds".to_owned())
@@ -611,12 +675,8 @@ fn expression_mismatch(
             }
         }
         (TypeExpression::Map(a), TypeExpression::Map(b))
-        | (TypeExpression::Nullable(a), TypeExpression::Nullable(b))
         | (TypeExpression::CursorPage(a), TypeExpression::CursorPage(b)) => {
             expression_mismatch(a, source_graph, b, target_graph, visited)
-        }
-        (source, TypeExpression::Nullable(target)) => {
-            expression_mismatch(source, source_graph, target, target_graph, visited)
         }
         (TypeExpression::CursorQuery, TypeExpression::CursorQuery) => None,
         _ => Some(".kind".to_owned()),
