@@ -33,6 +33,7 @@ mod profiles;
 mod registries;
 mod release_check;
 mod remote_http;
+mod repository;
 mod resources;
 mod state;
 pub(crate) use state::StateDeclaration;

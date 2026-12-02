@@ -1716,7 +1716,7 @@ pub(super) fn read_update(
     })
 }
 
-fn read_updates(
+pub(super) fn read_updates(
     connection: &Connection,
     store: &SqliteAuthorizationStore,
     input: &AuthServiceUpdatesListRequest,
