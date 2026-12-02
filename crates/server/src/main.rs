@@ -109,9 +109,8 @@ enum SecretsSubcommand {
     /// Rotate `oauth_storage_key` in `secrets.toml` and re-seal all encrypted
     /// platform SQLite records in bounded batches.
     RotateStorageKey {
-        /// Path to `config.toml` for the installation.
-        #[arg(long)]
-        config: PathBuf,
+        #[command(flatten)]
+        profile: InstallationArgs,
         /// Optional explicit base64url 32-byte replacement key; generated via
         /// CSPRNG when omitted.
         #[arg(long)]
@@ -969,9 +968,14 @@ async fn serve() -> miette::Result<()> {
         Some(OperationArgs::Export(export)) => return commands::export(export).await,
         Some(OperationArgs::Import(import)) => return commands::import(import).await,
         Some(OperationArgs::Upgrade(upgrade_args)) => return upgrade(&upgrade_args),
-        Some(OperationArgs::Secrets(SecretsSubcommand::RotateStorageKey { config, key })) => {
-            let report = trellis_runtime::rotate_oauth_storage_key(&config, key.as_deref())
-                .into_diagnostic()?;
+        Some(OperationArgs::Secrets(SecretsSubcommand::RotateStorageKey { profile, key })) => {
+            let config = commands::installation_config(&profile)?;
+            let report = std::thread::spawn(move || {
+                trellis_runtime::rotate_oauth_storage_key(&config, key.as_deref())
+            })
+            .join()
+            .map_err(|_| miette!("rotate-storage-key worker panicked"))?
+            .into_diagnostic()?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&report).into_diagnostic()?

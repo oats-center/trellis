@@ -532,7 +532,7 @@ pub(crate) struct ImportArgs {
 
 /// The configuration of an installation that has started once, with the
 /// installation ID its first start kept in `secrets.toml`.
-fn installation_config(
+pub(crate) fn installation_config(
     profile: &crate::InstallationArgs,
 ) -> miette::Result<trellis_runtime::RuntimeConfig> {
     let paths = profile.paths(|name| std::env::var_os(name))?;

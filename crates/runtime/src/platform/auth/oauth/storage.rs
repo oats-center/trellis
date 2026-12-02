@@ -2200,14 +2200,13 @@ impl Storage for OAuthStorage {
 /// Rotate the installation's `oauth_storage_key` in `secrets.toml` and re-seal
 /// all encrypted SQLite records across all 5 platform tables in bounded batches.
 pub fn rotate_oauth_storage_key(
-    config_path: &std::path::Path,
+    config: &crate::config::RuntimeConfig,
     explicit_new_key: Option<&str>,
 ) -> Result<ResealReport, crate::RuntimeError> {
-    let config = crate::config::RuntimeConfig::load_from_path(config_path)?;
-    let secrets_path = config_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("secrets.toml");
+    let secrets_path = config
+        .secrets_path
+        .clone()
+        .ok_or_else(|| crate::RuntimeError::Platform("RuntimeConfig has no secrets_path".into()))?;
     let mut secrets = crate::config::Secrets::load(&secrets_path)?;
     let old_key_str = secrets.oauth_storage_key.clone().ok_or_else(|| {
         crate::RuntimeError::Platform("secrets.toml has no oauth_storage_key".into())
@@ -2264,10 +2263,10 @@ pub fn rotate_oauth_storage_key(
     // 2. Open platform SQLite and re-seal all 5 encrypted tables in batches.
     let crate::StorageBackend::Sqlite(storage_cfg) = config.platform_storage_backend()?;
     let sqlite = crate::storage::SqliteStore::new(crate::SubsystemName::Platform, storage_cfg);
-    let keys = crate::platform::callout_keys(&config)?;
+    let keys = crate::platform::callout_keys(config)?;
     let authority = Arc::new(SqliteAuthorizationStore::open(
         &sqlite,
-        &config,
+        config,
         keys.target_account(),
     )?);
     let storage = OAuthStorage::with_previous_keys(authority, &new_key, &previous_keys)
