@@ -125,6 +125,7 @@ fn databases(config: &RuntimeConfig) -> Vec<StorageClass> {
     let events_days = config.events_history_retention_days();
     let dead_letter_days = config.dead_letter_retention_days();
     let jobs_days = config.jobs_history_retention_days();
+    let audit_days = config.audit_retention_days();
     let paths = [
         (config.platform_storage_backend(), "authDatabase"),
         (config.health_storage_backend(), "healthDatabase"),
@@ -164,7 +165,7 @@ fn databases(config: &RuntimeConfig) -> Vec<StorageClass> {
                 bytes,
                 records: None,
                 oldest: None,
-                retention: "while in use; audit kept".to_owned(),
+                retention: format!("while in use; audit {audit_days} days + signed archive"),
             }),
             "healthDatabase" => classes.push(StorageClass {
                 name,

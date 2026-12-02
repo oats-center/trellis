@@ -35,9 +35,6 @@ use super::{blocking, AuthError, SqliteAuthorizationStore};
 /// cleared prematurely.
 pub(crate) const MIN_AUDIT_RETENTION_SECONDS: i64 = 7 * 86_400;
 
-/// Default retention window for `auth_security_audit` compaction (90 days).
-pub(crate) const DEFAULT_AUDIT_RETENTION_DAYS: u32 = 90;
-
 const AUDIT_ARCHIVE_BATCH: usize = 500;
 const AUDIT_CAPABILITY: &str = "trellis.auth.v1:audit.read";
 const AUDIT_ARCHIVE_SIGNATURE_DOMAIN: &[u8] = b"trellis.auth.audit_archive.v1\0";
@@ -443,4 +440,228 @@ pub(crate) fn archive_and_compact_batch(
     })?;
 
     Ok(Some((archive_path, manifest)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
+
+    fn open_test_store(dir: &Path) -> SqliteAuthorizationStore {
+        let db_path = dir.join("platform.db");
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        let v1 = refinery::Migration::unapplied(
+            "V1__platform_init",
+            include_str!("../../storage/sqlite/platform/V1__platform_init.sql"),
+        )
+        .unwrap();
+        let v2 = refinery::Migration::unapplied(
+            "V2__platform_audit_and_retention",
+            include_str!("../../storage/sqlite/platform/V2__platform_audit_and_retention.sql"),
+        )
+        .unwrap();
+        refinery::Runner::new(&[v1, v2]).run(&mut conn).unwrap();
+        let store = SqliteAuthorizationStore::from_connection(
+            conn,
+            ed25519_dalek::SigningKey::from_bytes(&[29; 32]),
+            super::super::sqlite::AuthSettings {
+                avatar_external_fetch_enabled: false,
+                administration: Default::default(),
+                instance_id: trellis_protocol::model::IdKind::Installation.generate(),
+                account: "audit-test".into(),
+                oauth_issuer: "https://auth.example".into(),
+                console_origin: Some("https://trellis.example".into()),
+                nats_sentinel: None,
+                authority_lifetime_seconds: 300,
+                clock_skew_seconds: 30,
+                oauth_admission_lifetime_seconds: 300,
+                issuer_activation_delay_seconds: 60,
+                login_lifetime_seconds: 86400,
+                enforcement_page_size: 128,
+                jetstream_replicas: 1,
+            },
+            dir.join("issuer.keys"),
+        )
+        .unwrap();
+        store.initialize_issuer(1_000).unwrap();
+        store
+    }
+
+    #[test]
+    fn query_audit_filters_paginates_and_archives_with_valid_ed25519_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_test_store(dir.path());
+        let actor_a = store
+            .seed_administrator_and_console(
+                "https://trellis.example",
+                "admin",
+                "Passw0rd!1234",
+                1_000,
+            )
+            .unwrap();
+        let actor_b = trellis_protocol::model::IdKind::User.generate();
+        let id_old_1 = trellis_protocol::model::IdKind::Audit.generate();
+        let id_old_2 = trellis_protocol::model::IdKind::Audit.generate();
+        let id_new_1 = trellis_protocol::model::IdKind::Audit.generate();
+
+        store
+            .transaction(|conn| {
+                conn.execute(
+                    "INSERT INTO auth_principals(principal_id,kind,state,created_at,updated_at,version) \
+                     VALUES(?1,'user','active',1,1,1)",
+                    rusqlite::params![&actor_b],
+                )?;
+                conn.execute("DELETE FROM auth_security_audit", [])?;
+                for (id, actor, kind, target, ts) in [
+                    (&id_old_1, &actor_a, "rpc.users.create", "target-1", 100i64),
+                    (&id_old_2, &actor_b, "rpc.users.disable", "target-2", 200i64),
+                    (&id_new_1, &actor_a, "rpc.users.create", "target-3", 900_000i64),
+                ] {
+                    conn.execute(
+                        "INSERT INTO auth_security_audit(audit_id,actor_principal_id,kind,target_id,data_json,created_at) \
+                         VALUES(?1,?2,?3,?4,'{\"ok\":true}',?5)",
+                        rusqlite::params![id, actor, kind, target, ts],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Keyset pagination: page 1 (limit 2) + page 2 (limit 2).
+        let page1 = query_audit(
+            &store,
+            &actor_a,
+            &AuthAuditQueryRequest {
+                actor_principal_id: None,
+                kind: None,
+                target_id: None,
+                since: None,
+                until: None,
+                search: None,
+                page: Some(trellis_runtime_apis::CursorQuery {
+                    limit: Some(2),
+                    cursor: None,
+                }),
+                extra: Default::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(page1.items.len(), 2);
+        assert_eq!(page1.items[0].audit_id.to_string(), id_new_1);
+        assert_eq!(page1.items[1].audit_id.to_string(), id_old_2);
+        let cursor = page1.page.next_cursor.expect("expected next cursor");
+
+        let page2 = query_audit(
+            &store,
+            &actor_a,
+            &AuthAuditQueryRequest {
+                actor_principal_id: None,
+                kind: None,
+                target_id: None,
+                since: None,
+                until: None,
+                search: None,
+                page: Some(trellis_runtime_apis::CursorQuery {
+                    limit: Some(2),
+                    cursor: Some(cursor),
+                }),
+                extra: Default::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(page2.items.len(), 1);
+        assert_eq!(page2.items[0].audit_id.to_string(), id_old_1);
+        assert!(page2.page.next_cursor.is_none());
+
+        // Filter by actor + kind.
+        let filtered = query_audit(
+            &store,
+            &actor_a,
+            &AuthAuditQueryRequest {
+                actor_principal_id: Some(Ulid::parse(&actor_a).unwrap()),
+                kind: Some(AuthName("rpc.users.create".to_owned())),
+                target_id: None,
+                since: None,
+                until: None,
+                search: None,
+                page: None,
+                extra: Default::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(filtered.items.len(), 2);
+
+        // Archive & compact rows older than cutoff (now = 1_000_000, retention = 7 days -> cutoff = 395_200).
+        let archive_dir = dir.path().join("audit-archives");
+        let (archive_path, manifest) =
+            archive_and_compact_batch(&store, &archive_dir, 1_000_000, MIN_AUDIT_RETENTION_SECONDS)
+                .unwrap()
+                .expect("expected archive batch");
+        assert_eq!(manifest.row_count, 2);
+        assert!(archive_path.exists());
+
+        // Verify SHA-256 of the .jsonl.gz file and Ed25519 signature.
+        let gz_bytes = std::fs::read(&archive_path).unwrap();
+        let actual_sha = URL_SAFE_NO_PAD.encode(Sha256::digest(&gz_bytes));
+        assert_eq!(manifest.sha256, actual_sha);
+
+        let public_key_b64: String = store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT public_key FROM auth_authorization_issuers WHERE key_id=?1",
+                    [&manifest.key_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        let pk_bytes: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(public_key_b64)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let verifying_key = VerifyingKey::from_bytes(&pk_bytes).unwrap();
+        let sig_bytes: [u8; 64] = URL_SAFE_NO_PAD
+            .decode(&manifest.signature)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let sig = Signature::from_bytes(&sig_bytes);
+        let unsigned = json!({
+            "archiveFile": manifest.archive_file,
+            "installationId": manifest.installation_id,
+            "keyId": manifest.key_id,
+            "firstAuditId": manifest.first_audit_id,
+            "lastAuditId": manifest.last_audit_id,
+            "rowCount": manifest.row_count,
+            "sha256": manifest.sha256,
+            "archivedAt": manifest.archived_at,
+        });
+        let canonical = canonicalize_json(&unsigned).unwrap();
+        let mut signing_input =
+            Vec::with_capacity(AUDIT_ARCHIVE_SIGNATURE_DOMAIN.len() + canonical.len());
+        signing_input.extend_from_slice(AUDIT_ARCHIVE_SIGNATURE_DOMAIN);
+        signing_input.extend_from_slice(canonical.as_bytes());
+        verifying_key
+            .verify(&signing_input, &sig)
+            .expect("Ed25519 archive signature must verify");
+
+        // Only the 2 archived rows were compacted; the newer row survives.
+        let remaining = query_audit(
+            &store,
+            &actor_a,
+            &AuthAuditQueryRequest {
+                actor_principal_id: None,
+                kind: None,
+                target_id: None,
+                since: None,
+                until: None,
+                search: None,
+                page: None,
+                extra: Default::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(remaining.items.len(), 1);
+        assert_eq!(remaining.items[0].audit_id.to_string(), id_new_1);
+    }
 }

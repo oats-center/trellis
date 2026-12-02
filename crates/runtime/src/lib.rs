@@ -28,6 +28,8 @@ pub mod tls;
 
 #[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
 pub mod backup;
+#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+pub use platform::auth::{rotate_oauth_storage_key, ResealReport};
 mod blocking;
 pub use blocking::store_work_pending;
 #[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]

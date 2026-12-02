@@ -26,6 +26,10 @@ pub struct Secrets {
     /// Keep it across restarts and issuer rotations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_storage_key: Option<String>,
+    /// Previous base64url 32-byte keys retained temporarily during online
+    /// `oauth_storage_key` rotation until all sealed blobs are re-sealed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_oauth_storage_keys: Vec<String>,
     /// Canonical base64url Ed25519 seed the authorization issuer signs with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_issuer_seed: Option<String>,

@@ -19,10 +19,33 @@ use sha2::{Digest, Sha256};
 use super::super::revocation::enqueue_scope;
 use super::super::{AuthError, EnforcementScope, SqliteAuthorizationStore};
 
+struct StorageKeyring {
+    primary_key_id: String,
+    primary: LessSafeKey,
+    previous: Vec<(String, LessSafeKey)>,
+}
+
+/// Summary of rows re-sealed during an `oauth_storage_key` rotation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResealReport {
+    /// Re-sealed rows in `auth_oauth_artifacts`.
+    pub oauth_artifacts: usize,
+    /// Re-sealed rows in `auth_oidc_providers`.
+    pub oidc_providers: usize,
+    /// Re-sealed rows in `auth_package_registries`.
+    pub package_registries: usize,
+    /// Re-sealed rows in `auth_config_revisions`.
+    pub config_revisions: usize,
+    /// Re-sealed rows in `auth_idempotency_results`.
+    pub idempotency_results: usize,
+}
+
 #[derive(Clone)]
 pub(crate) struct OAuthStorage {
     pub(crate) authority: Arc<SqliteAuthorizationStore>,
-    sealing_key: Arc<LessSafeKey>,
+    keyring: Arc<std::sync::RwLock<StorageKeyring>>,
+    secrets_path: Option<std::path::PathBuf>,
 }
 
 struct Record<'a, T> {
@@ -39,8 +62,22 @@ struct Record<'a, T> {
 
 #[derive(Serialize, Deserialize)]
 struct Sealed {
+    #[serde(rename = "keyId", default, skip_serializing_if = "Option::is_none")]
+    key_id: Option<String>,
     nonce: String,
     ciphertext: String,
+}
+
+pub(crate) fn storage_key_id(key: &[u8; 32]) -> String {
+    let digest = Sha256::digest(key);
+    URL_SAFE_NO_PAD.encode(&digest[..16])
+}
+
+fn is_sealed_with(sealed: &[u8], expected_key_id: &str) -> bool {
+    serde_json::from_slice::<Sealed>(sealed)
+        .ok()
+        .and_then(|s| s.key_id)
+        .is_some_and(|id| id == expected_key_id)
 }
 
 fn hash(value: &str) -> String {
@@ -208,6 +245,7 @@ impl OAuthStorage {
 
     /// Open durable OAuth custody using provisioned installation material. Never
     /// generate or replace a key during startup: losing it loses stored secrets.
+    #[cfg(test)]
     pub(crate) fn open(
         authority: Arc<SqliteAuthorizationStore>,
         key: &[u8; 32],
@@ -828,9 +866,18 @@ impl OAuthStorage {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn new(
         authority: Arc<SqliteAuthorizationStore>,
         key: &[u8; 32],
+    ) -> Result<Self, StorageError> {
+        Self::with_previous_keys(authority, key, &[])
+    }
+
+    pub(crate) fn with_previous_keys(
+        authority: Arc<SqliteAuthorizationStore>,
+        key: &[u8; 32],
+        previous_keys: &[[u8; 32]],
     ) -> Result<Self, StorageError> {
         authority.avatar_signer.get_or_init(|| {
             Arc::new(super::super::avatars::AvatarSigner::new(
@@ -838,13 +885,399 @@ impl OAuthStorage {
                 &authority.settings.instance_id,
             ))
         });
+        let primary = LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, key)
+                .map_err(|_| StorageError::new("invalid OAuth sealing key"))?,
+        );
+        let primary_key_id = storage_key_id(key);
+        let mut previous = Vec::with_capacity(previous_keys.len());
+        for prev in previous_keys {
+            let id = storage_key_id(prev);
+            if id != primary_key_id {
+                previous.push((
+                    id,
+                    LessSafeKey::new(
+                        UnboundKey::new(&AES_256_GCM, prev)
+                            .map_err(|_| StorageError::new("invalid previous OAuth sealing key"))?,
+                    ),
+                ));
+            }
+        }
         Ok(Self {
             authority,
-            sealing_key: Arc::new(LessSafeKey::new(
-                UnboundKey::new(&AES_256_GCM, key)
-                    .map_err(|_| StorageError::new("invalid OAuth sealing key"))?,
-            )),
+            keyring: Arc::new(std::sync::RwLock::new(StorageKeyring {
+                primary_key_id,
+                primary,
+                previous,
+            })),
+            secrets_path: None,
         })
+    }
+
+    /// Open OAuth storage using the primary and any previous sealing keys from
+    /// `config`'s `secrets.toml`, enabling on-demand reload during online key
+    /// rotation.
+    pub(crate) fn open_from_config(
+        authority: Arc<SqliteAuthorizationStore>,
+        config: &crate::config::RuntimeConfig,
+    ) -> Result<Self, crate::RuntimeError> {
+        let primary = super::super::oauth_storage_key(config)?;
+        let previous: Vec<[u8; 32]> = config
+            .secrets
+            .previous_oauth_storage_keys
+            .iter()
+            .filter_map(|value| {
+                URL_SAFE_NO_PAD
+                    .decode(value.trim())
+                    .ok()
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            })
+            .collect();
+        let mut storage = Self::with_previous_keys(authority, &primary, &previous)
+            .map_err(|error| crate::RuntimeError::Platform(error.to_string()))?;
+        storage.secrets_path = config.secrets_path.clone();
+        Ok(storage)
+    }
+
+    fn reload_keyring_from_disk(&self) -> bool {
+        let Some(ref path) = self.secrets_path else {
+            return false;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(secrets) = toml::from_str::<crate::config::Secrets>(&raw) else {
+            return false;
+        };
+        let Some(primary_str) = secrets.oauth_storage_key else {
+            return false;
+        };
+        let Ok(primary_bytes) = URL_SAFE_NO_PAD.decode(primary_str.trim()) else {
+            return false;
+        };
+        let Ok(primary_arr): Result<[u8; 32], _> = primary_bytes.try_into() else {
+            return false;
+        };
+        let Ok(primary_unbound) = UnboundKey::new(&AES_256_GCM, &primary_arr) else {
+            return false;
+        };
+        let primary_key_id = storage_key_id(&primary_arr);
+        let mut previous = Vec::new();
+        for prev_str in &secrets.previous_oauth_storage_keys {
+            if let Ok(bytes) = URL_SAFE_NO_PAD.decode(prev_str.trim()) {
+                if let Ok(arr) = <[u8; 32]>::try_from(bytes) {
+                    let id = storage_key_id(&arr);
+                    if id != primary_key_id {
+                        if let Ok(unbound) = UnboundKey::new(&AES_256_GCM, &arr) {
+                            previous.push((id, LessSafeKey::new(unbound)));
+                        }
+                    }
+                }
+            }
+        }
+        let Ok(mut ring) = self.keyring.write() else {
+            return false;
+        };
+        *ring = StorageKeyring {
+            primary_key_id,
+            primary: LessSafeKey::new(primary_unbound),
+            previous,
+        };
+        true
+    }
+
+    /// Return the active primary sealing key ID.
+    pub(crate) fn primary_key_id(&self) -> Result<String, StorageError> {
+        self.keyring
+            .read()
+            .map(|ring| ring.primary_key_id.clone())
+            .map_err(|_| StorageError::new("OAuth keyring unavailable"))
+    }
+
+    /// Re-seal all encrypted SQLite blobs that are not already sealed under the
+    /// active primary key ID across all 5 encrypted platform tables.
+    pub(crate) fn reseal_all_tables(&self) -> Result<ResealReport, StorageError> {
+        let primary_id = self.primary_key_id()?;
+        let mut report = ResealReport::default();
+
+        // 1. auth_oauth_artifacts (AAD: "{kind}:{lookup_hash}")
+        let artifact_keys: Vec<(String, String, Vec<u8>)> = self.transaction(|connection| {
+            let mut stmt = connection
+                .prepare("SELECT kind, lookup_hash, sealed_record FROM auth_oauth_artifacts")
+                .map_err(failure)?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(failure)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(failure)?;
+            Ok(rows)
+        })?;
+        for chunk in artifact_keys.chunks(64) {
+            self.transaction(|connection| {
+                for (kind, lookup_hash, sealed) in chunk {
+                    if is_sealed_with(sealed, &primary_id) {
+                        continue;
+                    }
+                    let value: serde_json::Value = self.decode(kind, lookup_hash, sealed)?;
+                    let updated = self.encode(kind, lookup_hash, &value)?;
+                    connection
+                        .execute(
+                            "UPDATE auth_oauth_artifacts SET sealed_record=?1 \
+                             WHERE kind=?2 AND lookup_hash=?3 AND sealed_record=?4",
+                            params![updated, kind, lookup_hash, sealed],
+                        )
+                        .map_err(failure)?;
+                    report.oauth_artifacts += 1;
+                }
+                Ok(())
+            })?;
+        }
+
+        // 2. auth_oidc_providers (AAD: "upstreamSecret:{hash(provider_id)}")
+        let provider_rows: Vec<(String, Vec<u8>)> = self.transaction(|connection| {
+            let mut stmt = connection
+                .prepare(
+                    "SELECT provider_id, sealed_client_secret FROM auth_oidc_providers \
+                     WHERE sealed_client_secret IS NOT NULL",
+                )
+                .map_err(failure)?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(failure)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(failure)?;
+            Ok(rows)
+        })?;
+        for chunk in provider_rows.chunks(64) {
+            self.transaction(|connection| {
+                for (provider_id, sealed) in chunk {
+                    if is_sealed_with(sealed, &primary_id) {
+                        continue;
+                    }
+                    let key = hash(provider_id);
+                    let value: serde_json::Value = self.decode("upstreamSecret", &key, sealed)?;
+                    let updated = self.encode("upstreamSecret", &key, &value)?;
+                    connection
+                        .execute(
+                            "UPDATE auth_oidc_providers SET sealed_client_secret=?1 \
+                             WHERE provider_id=?2 AND sealed_client_secret=?3",
+                            params![updated, provider_id, sealed],
+                        )
+                        .map_err(failure)?;
+                    report.oidc_providers += 1;
+                }
+                Ok(())
+            })?;
+        }
+
+        // 3. auth_package_registries (AAD: "packageRegistry:{name}")
+        let registry_rows: Vec<(String, Vec<u8>)> = self.transaction(|connection| {
+            let mut stmt = connection
+                .prepare(
+                    "SELECT name, sealed_secret FROM auth_package_registries \
+                     WHERE sealed_secret IS NOT NULL",
+                )
+                .map_err(failure)?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(failure)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(failure)?;
+            Ok(rows)
+        })?;
+        for chunk in registry_rows.chunks(64) {
+            self.transaction(|connection| {
+                for (name, sealed) in chunk {
+                    if is_sealed_with(sealed, &primary_id) {
+                        continue;
+                    }
+                    let value: serde_json::Value = self.decode("packageRegistry", name, sealed)?;
+                    let updated = self.encode("packageRegistry", name, &value)?;
+                    connection
+                        .execute(
+                            "UPDATE auth_package_registries SET sealed_secret=?1 \
+                             WHERE name=?2 AND sealed_secret=?3",
+                            params![updated, name, sealed],
+                        )
+                        .map_err(failure)?;
+                    report.package_registries += 1;
+                }
+                Ok(())
+            })?;
+        }
+
+        // 4. auth_config_revisions (AAD: "configSecrets:{target_key}")
+        let config_rows: Vec<(String, i64, Vec<u8>)> = self.transaction(|connection| {
+            let mut stmt = connection
+                .prepare(
+                    "SELECT target_key, revision, sealed_secrets FROM auth_config_revisions \
+                     WHERE sealed_secrets IS NOT NULL",
+                )
+                .map_err(failure)?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(failure)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(failure)?;
+            Ok(rows)
+        })?;
+        for chunk in config_rows.chunks(64) {
+            self.transaction(|connection| {
+                for (target_key, revision, sealed) in chunk {
+                    if is_sealed_with(sealed, &primary_id) {
+                        continue;
+                    }
+                    let value: serde_json::Value =
+                        self.decode("configSecrets", target_key, sealed)?;
+                    let updated = self.encode("configSecrets", target_key, &value)?;
+                    connection
+                        .execute(
+                            "UPDATE auth_config_revisions SET sealed_secrets=?1 \
+                             WHERE target_key=?2 AND revision=?3 AND sealed_secrets=?4",
+                            params![updated, target_key, revision, sealed],
+                        )
+                        .map_err(failure)?;
+                    report.config_revisions += 1;
+                }
+                Ok(())
+            })?;
+        }
+
+        // 5. auth_idempotency_results (5 encrypted purposes)
+        let idemp_rows: Vec<(String, String, String, String, String)> =
+            self.transaction(|connection| {
+                let mut stmt = connection
+                    .prepare(
+                        "SELECT scope_key, purpose, signer_id, request_id, result_json \
+                         FROM auth_idempotency_results \
+                         WHERE purpose IN (\
+                           'rpc.users.passwordReset.create',\
+                           'rpc.users.identityLink.create',\
+                           'rpc.device.provision',\
+                           'administrator.initialize',\
+                           'administrator.reset'\
+                         )",
+                    )
+                    .map_err(failure)?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    })
+                    .map_err(failure)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(failure)?;
+                Ok(rows)
+            })?;
+        for chunk in idemp_rows.chunks(64) {
+            self.transaction(|connection| {
+                for (scope_key, purpose, signer_id, request_id, result_json) in chunk {
+                    let updated_json = match purpose.as_str() {
+                        "rpc.users.passwordReset.create" => {
+                            let bytes: Vec<u8> =
+                                serde_json::from_str(result_json).map_err(failure)?;
+                            if is_sealed_with(&bytes, &primary_id) {
+                                continue;
+                            }
+                            let key = super::super::sqlite::digest(&(
+                                signer_id,
+                                request_id,
+                                "password_reset",
+                            ))
+                            .map_err(failure)?;
+                            let val: serde_json::Value =
+                                self.decode("account-response", &key, &bytes)?;
+                            let sealed = self.encode("account-response", &key, &val)?;
+                            serde_json::to_string(&sealed).map_err(failure)?
+                        }
+                        "rpc.users.identityLink.create" => {
+                            let bytes: Vec<u8> =
+                                serde_json::from_str(result_json).map_err(failure)?;
+                            if is_sealed_with(&bytes, &primary_id) {
+                                continue;
+                            }
+                            let key = super::super::sqlite::digest(&(
+                                signer_id,
+                                request_id,
+                                "identity_link",
+                            ))
+                            .map_err(failure)?;
+                            let val: serde_json::Value =
+                                self.decode("account-response", &key, &bytes)?;
+                            let sealed = self.encode("account-response", &key, &val)?;
+                            serde_json::to_string(&sealed).map_err(failure)?
+                        }
+                        "rpc.device.provision" => {
+                            let bytes: Vec<u8> =
+                                serde_json::from_str(result_json).map_err(failure)?;
+                            if is_sealed_with(&bytes, &primary_id) {
+                                continue;
+                            }
+                            let key = super::super::sqlite::digest(&(
+                                signer_id,
+                                request_id,
+                                "device.provision",
+                            ))
+                            .map_err(failure)?;
+                            let val: serde_json::Value =
+                                self.decode("device-provision-response", &key, &bytes)?;
+                            let sealed = self.encode("device-provision-response", &key, &val)?;
+                            serde_json::to_string(&sealed).map_err(failure)?
+                        }
+                        "administrator.reset" => {
+                            let bytes: Vec<u8> =
+                                serde_json::from_str(result_json).map_err(failure)?;
+                            if is_sealed_with(&bytes, &primary_id) {
+                                continue;
+                            }
+                            let val: serde_json::Value =
+                                self.decode("administrator-reset", request_id, &bytes)?;
+                            let sealed = self.encode("administrator-reset", request_id, &val)?;
+                            serde_json::to_string(&sealed).map_err(failure)?
+                        }
+                        "administrator.initialize" => {
+                            let mut obj: serde_json::Value =
+                                serde_json::from_str(result_json).map_err(failure)?;
+                            let Some(setup) = obj
+                                .get("setup_response")
+                                .and_then(|v| {
+                                    serde_json::from_value::<Option<Vec<u8>>>(v.clone()).ok()
+                                })
+                                .flatten()
+                            else {
+                                continue;
+                            };
+                            if is_sealed_with(&setup, &primary_id) {
+                                continue;
+                            }
+                            let val: serde_json::Value =
+                                self.decode("administrator-setup", signer_id, &setup)?;
+                            let sealed = self.encode("administrator-setup", signer_id, &val)?;
+                            obj["setup_response"] =
+                                serde_json::to_value(&sealed).map_err(failure)?;
+                            serde_json::to_string(&obj).map_err(failure)?
+                        }
+                        _ => continue,
+                    };
+                    connection
+                        .execute(
+                            "UPDATE auth_idempotency_results SET result_json=?1 \
+                             WHERE scope_key=?2 AND result_json=?3",
+                            params![updated_json, scope_key, result_json],
+                        )
+                        .map_err(failure)?;
+                    report.idempotency_results += 1;
+                }
+                Ok(())
+            })?;
+        }
+
+        Ok(report)
     }
 
     fn transaction<T>(
@@ -873,17 +1306,65 @@ impl OAuthStorage {
             .map_err(failure)?
             .try_into()
             .map_err(|_| StorageError::new("invalid OAuth record nonce"))?;
-        let mut ciphertext = URL_SAFE_NO_PAD.decode(sealed.ciphertext).map_err(failure)?;
+        let ciphertext_bytes = URL_SAFE_NO_PAD.decode(sealed.ciphertext).map_err(failure)?;
         let associated = format!("{kind}:{key}");
-        let plaintext = self
-            .sealing_key
-            .open_in_place(
+        for attempt_idx in 0..2 {
+            let ring = self
+                .keyring
+                .read()
+                .map_err(|_| StorageError::new("OAuth keyring unavailable"))?;
+            if let Some(ref key_id) = sealed.key_id {
+                let maybe_key = if key_id == &ring.primary_key_id {
+                    Some(&ring.primary)
+                } else {
+                    ring.previous
+                        .iter()
+                        .find(|(id, _)| id == key_id)
+                        .map(|(_, k)| k)
+                };
+                if let Some(sealing_key) = maybe_key {
+                    let mut buf = ciphertext_bytes;
+                    let plaintext = sealing_key
+                        .open_in_place(
+                            Nonce::assume_unique_for_key(nonce),
+                            Aad::from(associated.as_bytes()),
+                            &mut buf,
+                        )
+                        .map_err(|_| StorageError::new("OAuth record authentication failed"))?;
+                    return serde_json::from_slice(plaintext).map_err(failure);
+                }
+                drop(ring);
+                if attempt_idx == 0 && self.reload_keyring_from_disk() {
+                    continue;
+                }
+                return Err(StorageError::new("unknown OAuth record keyId"));
+            }
+            // Legacy v0.100.0 blob without keyId: try primary, then previous keys.
+            let mut buf = ciphertext_bytes.clone();
+            if let Ok(plaintext) = ring.primary.open_in_place(
                 Nonce::assume_unique_for_key(nonce),
                 Aad::from(associated.as_bytes()),
-                &mut ciphertext,
-            )
-            .map_err(|_| StorageError::new("OAuth record authentication failed"))?;
-        serde_json::from_slice(plaintext).map_err(failure)
+                &mut buf,
+            ) {
+                return serde_json::from_slice(plaintext).map_err(failure);
+            }
+            for (_, prev_key) in &ring.previous {
+                let mut attempt = ciphertext_bytes.clone();
+                if let Ok(plaintext) = prev_key.open_in_place(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(associated.as_bytes()),
+                    &mut attempt,
+                ) {
+                    return serde_json::from_slice(plaintext).map_err(failure);
+                }
+            }
+            drop(ring);
+            if attempt_idx == 0 && self.reload_keyring_from_disk() {
+                continue;
+            }
+            return Err(StorageError::new("OAuth record authentication failed"));
+        }
+        Err(StorageError::new("OAuth record authentication failed"))
     }
 
     fn read<T: DeserializeOwned>(
@@ -983,7 +1464,11 @@ impl OAuthStorage {
         getrandom::fill(&mut nonce).map_err(failure)?;
         let mut plaintext = serde_json::to_vec(value).map_err(failure)?;
         let associated = format!("{kind}:{key}");
-        self.sealing_key
+        let ring = self
+            .keyring
+            .read()
+            .map_err(|_| StorageError::new("OAuth keyring unavailable"))?;
+        ring.primary
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
                 Aad::from(associated.as_bytes()),
@@ -991,6 +1476,7 @@ impl OAuthStorage {
             )
             .map_err(|_| StorageError::new("OAuth record sealing failed"))?;
         serde_json::to_vec(&Sealed {
+            key_id: Some(ring.primary_key_id.clone()),
             nonce: URL_SAFE_NO_PAD.encode(nonce),
             ciphertext: URL_SAFE_NO_PAD.encode(plaintext),
         })
@@ -1711,6 +2197,92 @@ impl Storage for OAuthStorage {
     }
 }
 
+/// Rotate the installation's `oauth_storage_key` in `secrets.toml` and re-seal
+/// all encrypted SQLite records across all 5 platform tables in bounded batches.
+pub fn rotate_oauth_storage_key(
+    config_path: &std::path::Path,
+    explicit_new_key: Option<&str>,
+) -> Result<ResealReport, crate::RuntimeError> {
+    let config = crate::config::RuntimeConfig::load_from_path(config_path)?;
+    let secrets_path = config_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("secrets.toml");
+    let mut secrets = crate::config::Secrets::load(&secrets_path)?;
+    let old_key_str = secrets.oauth_storage_key.clone().ok_or_else(|| {
+        crate::RuntimeError::Platform("secrets.toml has no oauth_storage_key".into())
+    })?;
+    let decode_key = |raw: &str| -> Result<[u8; 32], crate::RuntimeError> {
+        let bytes = URL_SAFE_NO_PAD.decode(raw).map_err(|e| {
+            crate::RuntimeError::Platform(format!("invalid oauth_storage_key: {e}"))
+        })?;
+        bytes
+            .try_into()
+            .map_err(|_| crate::RuntimeError::Platform("oauth_storage_key must be 32 bytes".into()))
+    };
+    let old_key = decode_key(&old_key_str)?;
+    let mut previous_keys = vec![old_key];
+    for prev in &secrets.previous_oauth_storage_keys {
+        previous_keys.push(decode_key(prev)?);
+    }
+
+    let (new_key, new_key_str) = match explicit_new_key {
+        Some(raw) => (decode_key(raw)?, raw.to_owned()),
+        None => {
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes).map_err(|e| {
+                crate::RuntimeError::Platform(format!("generate oauth_storage_key: {e}"))
+            })?;
+            let encoded = URL_SAFE_NO_PAD.encode(bytes);
+            (bytes, encoded)
+        }
+    };
+
+    let write_secrets = |s: &crate::config::Secrets| -> Result<(), crate::RuntimeError> {
+        let tmp = secrets_path.with_extension("toml.tmp");
+        std::fs::write(&tmp, s.to_toml())
+            .map_err(|e| crate::RuntimeError::Platform(format!("write secrets.toml: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| crate::RuntimeError::Platform(format!("chmod secrets.toml: {e}")))?;
+        }
+        std::fs::rename(&tmp, &secrets_path)
+            .map_err(|e| crate::RuntimeError::Platform(format!("replace secrets.toml: {e}")))?;
+        Ok(())
+    };
+
+    // 1. Persist new primary + old key in previous_oauth_storage_keys first so
+    // any concurrent reader or crash recovery can decrypt both old and new blobs.
+    secrets.oauth_storage_key = Some(new_key_str);
+    if !secrets.previous_oauth_storage_keys.contains(&old_key_str) {
+        secrets.previous_oauth_storage_keys.push(old_key_str);
+    }
+    write_secrets(&secrets)?;
+
+    // 2. Open platform SQLite and re-seal all 5 encrypted tables in batches.
+    let crate::StorageBackend::Sqlite(storage_cfg) = config.platform_storage_backend()?;
+    let sqlite = crate::storage::SqliteStore::new(crate::SubsystemName::Platform, storage_cfg);
+    let keys = crate::platform::callout_keys(&config)?;
+    let authority = Arc::new(SqliteAuthorizationStore::open(
+        &sqlite,
+        &config,
+        keys.target_account(),
+    )?);
+    let storage = OAuthStorage::with_previous_keys(authority, &new_key, &previous_keys)
+        .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
+    let report = storage
+        .reseal_all_tables()
+        .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
+
+    // 3. Retire previous keys once all rows are re-sealed under the new key.
+    secrets.previous_oauth_storage_keys.clear();
+    write_secrets(&secrets)?;
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::portal::{ConsentRequest, PortalAuthorization};
@@ -1920,5 +2492,111 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn reseal_all_tables_migrates_legacy_unprefixed_blobs_and_retires_old_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut connection =
+            rusqlite::Connection::open(directory.path().join("platform.db")).unwrap();
+        let v1 = refinery::Migration::unapplied(
+            "V1__platform_init",
+            include_str!("../../../storage/sqlite/platform/V1__platform_init.sql"),
+        )
+        .unwrap();
+        let v2 = refinery::Migration::unapplied(
+            "V2__platform_audit_and_retention",
+            include_str!("../../../storage/sqlite/platform/V2__platform_audit_and_retention.sql"),
+        )
+        .unwrap();
+        refinery::Runner::new(&[v1, v2])
+            .run(&mut connection)
+            .unwrap();
+
+        let authority = Arc::new(
+            SqliteAuthorizationStore::from_connection(
+                connection,
+                ed25519_dalek::SigningKey::from_bytes(&[23; 32]),
+                super::super::super::sqlite::AuthSettings {
+                    avatar_external_fetch_enabled: false,
+                    administration: Default::default(),
+                    instance_id: trellis_protocol::model::IdKind::Installation.generate(),
+                    account: "reseal-test".into(),
+                    oauth_issuer: "https://auth.example".into(),
+                    console_origin: Some("https://trellis.example".into()),
+                    nats_sentinel: None,
+                    authority_lifetime_seconds: 300,
+                    clock_skew_seconds: 30,
+                    oauth_admission_lifetime_seconds: 300,
+                    issuer_activation_delay_seconds: 60,
+                    login_lifetime_seconds: 86400,
+                    enforcement_page_size: 128,
+                    jetstream_replicas: 1,
+                },
+                directory.path().join("issuer.keys"),
+            )
+            .unwrap(),
+        );
+        let old_key = [0x11u8; 32];
+        let new_key = [0x22u8; 32];
+
+        // Manually write a legacy v0.100.0 blob (without `keyId`) into `auth_oauth_artifacts`.
+        let old_less_safe = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &old_key).unwrap());
+        let lookup_hash = hash("legacy-artifact-1");
+        let aad = format!("code:{lookup_hash}");
+        let nonce_bytes = [0x33u8; 12];
+        let mut plaintext =
+            serde_json::to_vec(&serde_json::json!({ "secret": "v0100-data" })).unwrap();
+        old_less_safe
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(aad.as_bytes()),
+                &mut plaintext,
+            )
+            .unwrap();
+        let legacy_sealed = serde_json::to_vec(&serde_json::json!({
+            "nonce": URL_SAFE_NO_PAD.encode(nonce_bytes),
+            "ciphertext": URL_SAFE_NO_PAD.encode(plaintext),
+        }))
+        .unwrap();
+        authority
+            .transaction(|conn| {
+                conn.execute(
+                    "INSERT INTO auth_oauth_artifacts(kind,lookup_hash,sealed_record,revision,expires_at) \
+                     VALUES('code',?1,?2,1,9999999999)",
+                    params![lookup_hash, legacy_sealed],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Open with new primary + old previous key and re-seal all tables.
+        let rotating =
+            OAuthStorage::with_previous_keys(authority.clone(), &new_key, &[old_key]).unwrap();
+        let report = rotating.reseal_all_tables().unwrap();
+        assert_eq!(report.oauth_artifacts, 1);
+
+        // Reopen with ONLY the new key (old key completely retired) and verify decryption.
+        let retired = OAuthStorage::open(authority.clone(), &new_key).unwrap();
+        let sealed_after: Vec<u8> = authority
+            .transaction(|conn| {
+                Ok(conn.query_row(
+                    "SELECT sealed_record FROM auth_oauth_artifacts WHERE kind='code' AND lookup_hash=?1",
+                    [&lookup_hash],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(is_sealed_with(&sealed_after, &storage_key_id(&new_key)));
+        let decoded: serde_json::Value =
+            retired.decode("code", &lookup_hash, &sealed_after).unwrap();
+        assert_eq!(decoded["secret"], "v0100-data");
+
+        // Tampering with the sealed record must fail authentication.
+        let mut tampered = sealed_after.clone();
+        tampered[10] ^= 0xff;
+        assert!(retired
+            .decode::<serde_json::Value>("code", &lookup_hash, &tampered)
+            .is_err());
     }
 }

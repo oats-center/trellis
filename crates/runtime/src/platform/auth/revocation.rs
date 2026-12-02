@@ -1267,4 +1267,51 @@ impl SqliteAuthorizationStore {
             Ok(connection.execute("DELETE FROM auth_api_reviews WHERE expires_at<=?1", [now])?)
         })
     }
+
+    /// Prune expired login/portal/idempotency rows and retired session authorities
+    /// older than the event-verification retention window in bounded batches.
+    pub(crate) fn prune_bounded_retention(
+        &self,
+        now: i64,
+        retention_seconds: i64,
+    ) -> Result<usize, AuthError> {
+        let cutoff = now.saturating_sub(retention_seconds.max(7 * 86_400));
+        self.transaction(|connection| {
+            let mut total = 0usize;
+            total += connection.execute(
+                "DELETE FROM auth_portal_sessions WHERE expires_at <= ?1",
+                [now],
+            )?;
+            total += connection.execute(
+                "DELETE FROM auth_oauth_barriers WHERE expires_at <= ?1",
+                [now],
+            )?;
+            total += connection.execute(
+                "DELETE FROM auth_idempotency_results \
+                 WHERE purpose != 'administrator.initialize' AND expires_at <= ?1",
+                [now],
+            )?;
+            // Leaf-to-root pruning of closed attachments and expired authorities
+            // past the event-verification retention window.
+            total += connection.execute(
+                "DELETE FROM auth_attachments \
+                 WHERE state = 'closed' AND context_digest IN (\
+                     SELECT context_digest FROM auth_session_authorities \
+                     WHERE maximum_acceptance_deadline <= ?1 LIMIT 256\
+                 )",
+                [cutoff],
+            )?;
+            total += connection.execute(
+                "DELETE FROM auth_session_authorities \
+                 WHERE maximum_acceptance_deadline <= ?1 \
+                   AND NOT EXISTS (\
+                       SELECT 1 FROM auth_attachments a \
+                       WHERE a.context_digest = auth_session_authorities.context_digest\
+                   ) \
+                 LIMIT 256",
+                [cutoff],
+            )?;
+            Ok(total)
+        })
+    }
 }
