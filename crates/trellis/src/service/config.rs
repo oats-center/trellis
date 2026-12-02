@@ -44,6 +44,8 @@ pub struct ConfigRevision {
     pub deployment: Option<u32>,
     /// This instance's override revision, absent when it has none.
     pub instance: Option<u32>,
+    /// The application's OAuth client config revision, absent before its first write.
+    pub app: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -847,13 +849,15 @@ fn rejected(revision: ConfigRevision, refused: Vec<Refusal>) -> (Outcome, Vec<St
 pub(crate) struct LiveConfig {
     pub(crate) live: Arc<Live>,
     task: tokio::task::JoinHandle<()>,
-    reporting: tokio::task::JoinHandle<()>,
+    reporting: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for LiveConfig {
     fn drop(&mut self) {
         self.task.abort();
-        self.reporting.abort();
+        if let Some(reporting) = &self.reporting {
+            reporting.abort();
+        }
         self.live.stopped.cancel();
     }
 }
@@ -971,6 +975,7 @@ fn revision_of(response: &Value) -> ConfigRevision {
     ConfigRevision {
         deployment: number("deploymentRevision"),
         instance: number("instanceRevision"),
+        app: number("revision"),
     }
 }
 
@@ -1205,7 +1210,123 @@ pub(crate) fn follow(
     LiveConfig {
         live,
         task,
-        reporting,
+        reporting: Some(reporting),
+    }
+}
+
+#[cfg(feature = "native-oauth")]
+async fn read_app(client: &TrellisClient) -> Result<Value, TrellisClientError> {
+    client
+        .request_json_value(
+            AUTH_API,
+            action("Config.App.Get"),
+            &trellis_protocol::derive_rpc_subject(AUTH_API, "Config.App.Get")?,
+            &serde_json::json!({}),
+        )
+        .await
+}
+
+/// Read an application's settings at connect. App settings always have defaults,
+/// so an app never waits for an administrator.
+#[cfg(feature = "native-oauth")]
+pub(crate) async fn load_app(client: &TrellisClient) -> Result<ConfigState, TrellisClientError> {
+    let response = read_app(client).await?;
+    Ok(ConfigState {
+        values: Arc::new(values_of(&response)),
+        revision: revision_of(&response),
+    })
+}
+
+/// Follow `Config.Changed` for a signed-in application's OAuth client.
+#[cfg(feature = "native-oauth")]
+pub(crate) fn follow_app(
+    client: Arc<TrellisClient>,
+    fields: &'static [ConfigField],
+    request_id: &str,
+    initial: ConfigState,
+    client_id: String,
+) -> LiveConfig {
+    let live = Live::new(
+        fields,
+        request_id.to_owned(),
+        None,
+        Box::new(|_| {}),
+        false,
+        initial,
+    );
+    let following = Arc::clone(&live);
+    let task = tokio::spawn(async move {
+        let live = following;
+        let subject = match trellis_protocol::derive_event_subject(AUTH_API, "Config.Changed") {
+            Ok(subject) => subject,
+            Err(error) => {
+                tracing::error!(%error, "cannot derive the settings change subject");
+                return;
+            }
+        };
+        let refresh = || async {
+            match read_app(&client).await {
+                Ok(response) => live.take(&response).await,
+                Err(error) => tracing::warn!(%error, "could not read changed app settings"),
+            }
+        };
+        loop {
+            let mut publication = client.subscribe_transport_publication();
+            let deadline = Instant::now() + Duration::from_millis(client.timeout_ms());
+            let lease = match client
+                .acquire_transport(&[], std::slice::from_ref(&subject), deadline)
+                .await
+            {
+                Ok(lease) => lease,
+                Err(error) => {
+                    tracing::warn!(%error, "app settings watch interrupted; retrying");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+            let mut subscription = match lease.nats().subscribe(subject.clone()).await {
+                Ok(subscription) => subscription,
+                Err(error) => {
+                    tracing::warn!(%error, "app settings watch interrupted; retrying");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+            if let Err(error) = lease.nats().flush().await {
+                tracing::warn!(%error, "app settings watch interrupted; retrying");
+                continue;
+            }
+            refresh().await;
+            loop {
+                tokio::select! {
+                    message = subscription.next() => {
+                        let Some(message) = message else { break };
+                        let Ok(event) = serde_json::from_slice::<Value>(&message.payload) else {
+                            continue;
+                        };
+                        if event["clientId"].as_str() != Some(client_id.as_str()) {
+                            continue;
+                        }
+                        refresh().await;
+                    }
+                    () = lease.wait_lost() => break,
+                    changed = publication.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        let published = *publication.borrow_and_update();
+                        if published.is_some_and(|id| id != lease.generation_id()) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    LiveConfig {
+        live,
+        task,
+        reporting: None,
     }
 }
 

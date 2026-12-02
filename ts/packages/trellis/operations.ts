@@ -1,18 +1,32 @@
-import { AsyncResult, err, isErr, ok, type Result } from "@oatscenter/result";
+import {
+  AsyncResult,
+  type BaseError,
+  err,
+  isErr,
+  ok,
+  type Result,
+} from "@oatscenter/result";
 
 import { Backoff } from "./backoff.ts";
 import { type JsonValue, parseUnknownSchema } from "./codec.ts";
-import type { InferSchemaType } from "./participant.ts";
+import type {
+  InferRuntimeRpcError,
+  InferSchemaInputType,
+  InferSchemaType,
+  RuntimeRpcErrorDesc,
+} from "./participant_runtime/api.ts";
 import { newId, parseId } from "./values.ts";
 import {
   getBuiltinRpcError,
   OperationAlreadyTerminalError,
   OperationMismatchError,
   OperationNotFoundError,
+  RemoteError,
   TransferError,
   TransportError,
   UnexpectedError,
 } from "./errors/index.ts";
+import { reconstructDeclaredRpcError } from "./session/handler_errors.ts";
 import type { LiveSubscription } from "./live/subscription.ts";
 import { LiveEnd, LiveStreamError } from "./live/types.ts";
 import type {
@@ -118,8 +132,9 @@ export type StartedTransfer<
   TProgress = OperationProgressOf<TDesc>,
   TOutput = OperationOutputOf<TDesc>,
   TUpdate = OperationUpdateOf<TDesc>,
+  TError = OperationErrorOf<TDesc>,
 > = {
-  operation: OperationRef<TDesc, TProgress, TOutput, TUpdate>;
+  operation: OperationRef<TDesc, TProgress, TOutput, TUpdate, TError>;
   wait(): AsyncResult<
     CompletedTransfer<TDesc, TProgress, TOutput>,
     OperationControlError | UnexpectedError | TransferError
@@ -131,6 +146,7 @@ export type OperationRef<
   TProgress = OperationProgressOf<TDesc>,
   TOutput = OperationOutputOf<TDesc>,
   TUpdate = OperationUpdateOf<TDesc>,
+  TError = OperationErrorOf<TDesc>,
 > = {
   id: string;
   service: string;
@@ -152,7 +168,7 @@ export type OperationRef<
   live(
     options?: OperationWatchOptions,
   ): AsyncResult<
-    LiveSubscription<OperationEvent<TProgress, TOutput, TUpdate>>,
+    LiveSubscription<OperationEvent<TProgress, TOutput, TUpdate, TError>>,
     OperationControlError | UnexpectedError
   >;
   /** Resolves when the automatic callback observer ends, if start created one. */
@@ -274,8 +290,14 @@ export type CompletedOperationEvent<TProgress = unknown, TOutput = unknown> = {
   snapshot: TerminalOperation<TProgress, TOutput>;
 };
 
-export type FailedOperationEvent<TProgress = unknown, TOutput = unknown> = {
+export type FailedOperationEvent<
+  TProgress = unknown,
+  TOutput = unknown,
+  TError = RemoteError | UnexpectedError,
+> = {
   type: "failed";
+  /** Decoded declared domain error, or `RemoteError` / `UnexpectedError` when undeclared or malformed. */
+  error: TError;
   snapshot: TerminalOperation<TProgress, TOutput>;
 };
 
@@ -288,6 +310,7 @@ export type OperationEvent<
   TProgress = unknown,
   TOutput = unknown,
   TUpdate = unknown,
+  TError = RemoteError | UnexpectedError,
 > =
   | AcceptedOperationEvent<TProgress, TOutput>
   | StartedOperationEvent<TProgress, TOutput>
@@ -295,13 +318,14 @@ export type OperationEvent<
   | ProgressOperationEvent<TProgress, TOutput>
   | UpdateOperationEvent<TProgress, TOutput, TUpdate>
   | CompletedOperationEvent<TProgress, TOutput>
-  | FailedOperationEvent<TProgress, TOutput>
+  | FailedOperationEvent<TProgress, TOutput, TError>
   | CancelledOperationEvent<TProgress, TOutput>;
 
 export type OperationObserverCallbacks<
   TProgress = unknown,
   TOutput = unknown,
   TUpdate = unknown,
+  TError = RemoteError | UnexpectedError,
 > = {
   onAccepted?: (
     event: AcceptedOperationEvent<TProgress, TOutput>,
@@ -322,13 +346,13 @@ export type OperationObserverCallbacks<
     event: CompletedOperationEvent<TProgress, TOutput>,
   ) => void | Promise<void>;
   onFailed?: (
-    event: FailedOperationEvent<TProgress, TOutput>,
+    event: FailedOperationEvent<TProgress, TOutput, TError>,
   ) => void | Promise<void>;
   onCancelled?: (
     event: CancelledOperationEvent<TProgress, TOutput>,
   ) => void | Promise<void>;
   onEvent?: (
-    event: OperationEvent<TProgress, TOutput, TUpdate>,
+    event: OperationEvent<TProgress, TOutput, TUpdate, TError>,
   ) => void | Promise<void>;
   /** Automatic observer transport/callback failure. Does not cancel business work. */
   onObservationError?: (error: LiveStreamError) => void | Promise<void>;
@@ -339,6 +363,7 @@ interface OperationObserverBuilderBase<
   TProgress = unknown,
   TOutput = unknown,
   TUpdate = unknown,
+  TError = RemoteError | UnexpectedError,
 > {
   onAccepted(
     handler: NonNullable<
@@ -367,7 +392,12 @@ interface OperationObserverBuilderBase<
   ): TBuilder;
   onFailed(
     handler: NonNullable<
-      OperationObserverCallbacks<TProgress, TOutput>["onFailed"]
+      OperationObserverCallbacks<
+        TProgress,
+        TOutput,
+        TUpdate,
+        TError
+      >["onFailed"]
     >,
   ): TBuilder;
   onCancelled(
@@ -377,7 +407,7 @@ interface OperationObserverBuilderBase<
   ): TBuilder;
   onEvent(
     handler: NonNullable<
-      OperationObserverCallbacks<TProgress, TOutput, TUpdate>["onEvent"]
+      OperationObserverCallbacks<TProgress, TOutput, TUpdate, TError>["onEvent"]
     >,
   ): TBuilder;
 }
@@ -387,13 +417,20 @@ interface OperationInputBuilderBase<
   TProgress,
   TOutput,
   TUpdate,
+  TError,
   TBuilder,
-> extends OperationObserverBuilderBase<TBuilder, TProgress, TOutput, TUpdate> {
+> extends OperationObserverBuilderBase<
+  TBuilder,
+  TProgress,
+  TOutput,
+  TUpdate,
+  TError
+> {
   start(
-    callbacks?: OperationObserverCallbacks<TProgress, TOutput, TUpdate>,
+    callbacks?: OperationObserverCallbacks<TProgress, TOutput, TUpdate, TError>,
     options?: OperationStartOptions,
   ): AsyncResult<
-    OperationRef<TDesc, TProgress, TOutput, TUpdate>,
+    OperationRef<TDesc, TProgress, TOutput, TUpdate, TError>,
     OperationControlError | UnexpectedError
   >;
 }
@@ -403,22 +440,24 @@ export interface TransferOperationBuilder<
   TProgress = OperationProgressOf<TDesc>,
   TOutput = OperationOutputOf<TDesc>,
   TUpdate = OperationUpdateOf<TDesc>,
+  TError = OperationErrorOf<TDesc>,
 > extends OperationObserverBuilderBase<
-  TransferOperationBuilder<TDesc, TProgress, TOutput, TUpdate>,
+  TransferOperationBuilder<TDesc, TProgress, TOutput, TUpdate, TError>,
   TProgress,
   TOutput,
-  TUpdate
+  TUpdate,
+  TError
 > {
   onTransfer(
     handler: NonNullable<
       OperationObserverCallbacks<TProgress, TOutput>["onTransfer"]
     >,
-  ): TransferOperationBuilder<TDesc, TProgress, TOutput, TUpdate>;
+  ): TransferOperationBuilder<TDesc, TProgress, TOutput, TUpdate, TError>;
   start(
-    callbacks?: OperationObserverCallbacks<TProgress, TOutput, TUpdate>,
+    callbacks?: OperationObserverCallbacks<TProgress, TOutput, TUpdate, TError>,
     options?: OperationTransferStartOptions,
   ): AsyncResult<
-    StartedTransfer<TDesc, TProgress, TOutput, TUpdate>,
+    StartedTransfer<TDesc, TProgress, TOutput, TUpdate, TError>,
     OperationControlError | UnexpectedError | TransferError
   >;
 }
@@ -428,12 +467,14 @@ export interface OperationInputBuilder<
   TProgress = OperationProgressOf<TDesc>,
   TOutput = OperationOutputOf<TDesc>,
   TUpdate = OperationUpdateOf<TDesc>,
+  TError = OperationErrorOf<TDesc>,
 > extends OperationInputBuilderBase<
   TDesc,
   TProgress,
   TOutput,
   TUpdate,
-  OperationInputBuilder<TDesc, TProgress, TOutput, TUpdate>
+  TError,
+  OperationInputBuilder<TDesc, TProgress, TOutput, TUpdate, TError>
 > {}
 
 export interface TransferCapableOperationInputBuilder<
@@ -441,16 +482,24 @@ export interface TransferCapableOperationInputBuilder<
   TProgress = OperationProgressOf<TDesc>,
   TOutput = OperationOutputOf<TDesc>,
   TUpdate = OperationUpdateOf<TDesc>,
+  TError = OperationErrorOf<TDesc>,
 > extends OperationInputBuilderBase<
   TDesc,
   TProgress,
   TOutput,
   TUpdate,
-  TransferCapableOperationInputBuilder<TDesc, TProgress, TOutput, TUpdate>
+  TError,
+  TransferCapableOperationInputBuilder<
+    TDesc,
+    TProgress,
+    TOutput,
+    TUpdate,
+    TError
+  >
 > {
   transfer(
     body: TransferBody,
-  ): TransferOperationBuilder<TDesc, TProgress, TOutput>;
+  ): TransferOperationBuilder<TDesc, TProgress, TOutput, TUpdate, TError>;
 }
 
 type OperationAcceptedEnvelope<TProgress = unknown, TOutput = unknown> = {
@@ -479,6 +528,11 @@ type OperationControlErrorFrame = {
   };
 };
 
+type OperationErrorClass = {
+  readonly type: string;
+  fromSerializable(data: unknown): BaseError;
+};
+
 type OperationShape = {
   subject: string;
   permissions: {
@@ -491,9 +545,12 @@ type OperationShape = {
   /** Caller-sent bytes; `stream` delivers them to the running handler. */
   transfer?: { direction: "send"; stream?: boolean };
   cancel?: boolean;
+  errors?: readonly (OperationErrorClass | string)[];
+  declaredErrorTypes?: readonly string[];
+  runtimeErrors?: readonly RuntimeRpcErrorDesc[];
 };
 
-type OperationInputOf<TDesc extends OperationShape> = InferSchemaType<
+type OperationInputOf<TDesc extends OperationShape> = InferSchemaInputType<
   TDesc["input"]
 >;
 type OperationProgressOf<TDesc extends OperationShape> =
@@ -508,6 +565,17 @@ type OperationOutputOf<TDesc extends OperationShape> =
   TDesc["output"] extends undefined
     ? unknown
     : InferSchemaType<NonNullable<TDesc["output"]>>;
+type OperationErrorOf<TDesc extends OperationShape> =
+  | (TDesc["errors"] extends readonly (infer TErrorClass)[]
+      ? TErrorClass extends { fromSerializable(data: unknown): infer TError }
+        ? TError
+        : never
+      : TDesc["runtimeErrors"] extends readonly (infer TRuntimeError extends
+            RuntimeRpcErrorDesc)[]
+        ? InferRuntimeRpcError<TRuntimeError>
+        : never)
+  | RemoteError
+  | UnexpectedError;
 
 export interface OperationTransport {
   requestJson(
@@ -686,6 +754,8 @@ function snapshotToEvent<TProgress, TOutput, TUpdate = unknown>(
     case "failed":
       return {
         type: "failed",
+        error: decodeOperationFailure(undefined, snapshot) as
+          RemoteError | UnexpectedError,
         snapshot: snapshot as TerminalOperation<TProgress, TOutput>,
       };
     case "cancelled":
@@ -696,10 +766,64 @@ function snapshotToEvent<TProgress, TOutput, TUpdate = unknown>(
   }
 }
 
-function isTerminalEvent<TProgress, TOutput, TUpdate>(
-  event: OperationEvent<TProgress, TOutput, TUpdate>,
+function decodeOperationFailure(
+  descriptor: OperationShape | undefined,
+  snapshot: OperationSnapshot<unknown, unknown> | undefined,
+): BaseError {
+  const raw = snapshot?.error;
+  if (
+    !raw ||
+    typeof raw !== "object" ||
+    typeof raw.type !== "string" ||
+    typeof raw.message !== "string"
+  ) {
+    return new UnexpectedError({
+      cause: new Error(
+        "Failed operation snapshot is missing valid error metadata",
+      ),
+      context: {
+        ...(snapshot
+          ? { operationId: snapshot.id, operation: snapshot.operation }
+          : {}),
+      },
+    });
+  }
+  const declaredTypes =
+    descriptor?.declaredErrorTypes ??
+    descriptor?.errors?.map((entry) =>
+      typeof entry === "string" ? entry : entry.type,
+    );
+  const errorClasses = descriptor?.errors?.filter(
+    (entry): entry is OperationErrorClass => typeof entry !== "string",
+  );
+  const runtimeErrors: readonly RuntimeRpcErrorDesc[] | undefined =
+    descriptor?.runtimeErrors ??
+    (errorClasses && errorClasses.length > 0
+      ? errorClasses.map((entry) => ({
+          type: entry.type,
+          fromSerializable: (data) => entry.fromSerializable(data),
+        }))
+      : undefined);
+  const serializable = {
+    ...raw,
+    id: typeof raw.id === "string" ? raw.id : "",
+    type: raw.type,
+    message: raw.message,
+  };
+  const reconstructed = reconstructDeclaredRpcError(
+    declaredTypes,
+    runtimeErrors,
+    serializable,
+    raw as JsonValue,
+  );
+  if (reconstructed) return reconstructed;
+  return new RemoteError({ error: serializable });
+}
+
+function isTerminalEvent<TProgress, TOutput, TUpdate, TError>(
+  event: OperationEvent<TProgress, TOutput, TUpdate, TError>,
 ): event is Extract<
-  OperationEvent<TProgress, TOutput, TUpdate>,
+  OperationEvent<TProgress, TOutput, TUpdate, TError>,
   { type: "completed" | "failed" | "cancelled" }
 > {
   return (
@@ -759,9 +883,14 @@ function normalizeOperationEvent<TProgress, TOutput, TUpdate>(
   }
 }
 
-async function dispatchObservedOperationEvent<TProgress, TOutput, TUpdate>(
-  options: OperationObserverCallbacks<TProgress, TOutput, TUpdate>,
-  event: OperationEvent<TProgress, TOutput, TUpdate>,
+async function dispatchObservedOperationEvent<
+  TProgress,
+  TOutput,
+  TUpdate,
+  TError,
+>(
+  options: OperationObserverCallbacks<TProgress, TOutput, TUpdate, TError>,
+  event: OperationEvent<TProgress, TOutput, TUpdate, TError>,
 ): Promise<void> {
   switch (event.type) {
     case "accepted":
@@ -793,8 +922,8 @@ async function dispatchObservedOperationEvent<TProgress, TOutput, TUpdate>(
   await options.onEvent?.(event);
 }
 
-function hasObserverCallbacks<TProgress, TOutput, TUpdate>(
-  options: OperationObserverCallbacks<TProgress, TOutput, TUpdate>,
+function hasObserverCallbacks<TProgress, TOutput, TUpdate, TError>(
+  options: OperationObserverCallbacks<TProgress, TOutput, TUpdate, TError>,
 ): boolean {
   return Boolean(
     options.onAccepted ||
@@ -912,6 +1041,7 @@ class RuntimeOperationRef<
   TProgress = OperationProgressOf<TDesc>,
   TOutput = OperationOutputOf<TDesc>,
   TUpdate = OperationUpdateOf<TDesc>,
+  TError = OperationErrorOf<TDesc>,
 > {
   readonly id: string;
   readonly service: string;
@@ -956,7 +1086,7 @@ class RuntimeOperationRef<
 
   #decodeEvent(
     event: OperationEvent<TProgress, TOutput, TUpdate>,
-  ): OperationEvent<TProgress, TOutput, TUpdate> {
+  ): OperationEvent<TProgress, TOutput, TUpdate, TError> {
     const descriptor = this.#descriptor as {
       update?: unknown;
       progress?: unknown;
@@ -972,15 +1102,24 @@ class RuntimeOperationRef<
           descriptor.progress,
           event.progress,
         ) as TProgress,
-      } as OperationEvent<TProgress, TOutput, TUpdate>;
+      } as OperationEvent<TProgress, TOutput, TUpdate, TError>;
     }
     if (event.type === "update") {
       return {
         ...decoded,
         update: this.#decodePayload(descriptor.update, event.update) as TUpdate,
-      } as OperationEvent<TProgress, TOutput, TUpdate>;
+      } as OperationEvent<TProgress, TOutput, TUpdate, TError>;
     }
-    return decoded as OperationEvent<TProgress, TOutput, TUpdate>;
+    if (event.type === "failed") {
+      return {
+        ...decoded,
+        error: decodeOperationFailure(
+          this.#descriptor,
+          decoded.snapshot ?? event.snapshot,
+        ) as TError,
+      } as OperationEvent<TProgress, TOutput, TUpdate, TError>;
+    }
+    return decoded as OperationEvent<TProgress, TOutput, TUpdate, TError>;
   }
 
   get(): AsyncResult<
@@ -1216,7 +1355,7 @@ class RuntimeOperationRef<
   live(
     options: OperationWatchOptions = {},
   ): AsyncResult<
-    LiveSubscription<OperationEvent<TProgress, TOutput, TUpdate>>,
+    LiveSubscription<OperationEvent<TProgress, TOutput, TUpdate, TError>>,
     OperationControlError | UnexpectedError
   > {
     return AsyncResult.from(
@@ -1395,9 +1534,11 @@ function watchFailure(cause: unknown): OperationControlError | UnexpectedError {
   return new UnexpectedError({ cause });
 }
 
-type ObservedWatchOptions<TProgress, TOutput, TUpdate> = {
+type ObservedWatchOptions<TProgress, TOutput, TUpdate, TError> = {
   ready?: Promise<void>;
-  skipEvent?: (event: OperationEvent<TProgress, TOutput, TUpdate>) => boolean;
+  skipEvent?: (
+    event: OperationEvent<TProgress, TOutput, TUpdate, TError>,
+  ) => boolean;
   /** Stops only this automatic observer; never a business cancel. */
   observationSignal?: AbortSignal;
 };
@@ -1407,9 +1548,10 @@ type InvokedOperation<
   TProgress,
   TOutput,
   TUpdate,
+  TError,
 > = {
   accepted: AcceptedOperationEvent<TProgress, TOutput>;
-  operation: RuntimeOperationRef<TDesc, TProgress, TOutput, TUpdate>;
+  operation: RuntimeOperationRef<TDesc, TProgress, TOutput, TUpdate, TError>;
 };
 
 function invokeOperation<
@@ -1417,6 +1559,7 @@ function invokeOperation<
   TProgress,
   TOutput,
   TUpdate,
+  TError,
 >(
   transport: OperationTransport,
   descriptor: TDesc,
@@ -1425,7 +1568,7 @@ function invokeOperation<
   cancellationRequested = false,
   targetDeploymentId?: string,
 ): AsyncResult<
-  InvokedOperation<TDesc, TProgress, TOutput, TUpdate>,
+  InvokedOperation<TDesc, TProgress, TOutput, TUpdate, TError>,
   OperationControlError | UnexpectedError
 > {
   return AsyncResult.from(
@@ -1501,12 +1644,13 @@ function invokeOperation<
           type: "accepted",
           snapshot: decodeOperationSnapshot(descriptor, envelope.snapshot)!,
         },
-        operation: new RuntimeOperationRef<TDesc, TProgress, TOutput, TUpdate>(
-          transport,
-          descriptor,
-          envelope.ref,
-          envelope.transfer,
-        ),
+        operation: new RuntimeOperationRef<
+          TDesc,
+          TProgress,
+          TOutput,
+          TUpdate,
+          TError
+        >(transport, descriptor, envelope.ref, envelope.transfer),
       });
     })(),
   );
@@ -1517,10 +1661,11 @@ function beginObservedWatch<
   TProgress,
   TOutput,
   TUpdate,
+  TError,
 >(
-  operation: RuntimeOperationRef<TDesc, TProgress, TOutput, TUpdate>,
-  callbacks: OperationObserverCallbacks<TProgress, TOutput, TUpdate>,
-  options: ObservedWatchOptions<TProgress, TOutput, TUpdate> = {},
+  operation: RuntimeOperationRef<TDesc, TProgress, TOutput, TUpdate, TError>,
+  callbacks: OperationObserverCallbacks<TProgress, TOutput, TUpdate, TError>,
+  options: ObservedWatchOptions<TProgress, TOutput, TUpdate, TError> = {},
 ): AsyncResult<
   OperationWatchObservation<TProgress, TOutput>,
   OperationControlError | UnexpectedError
@@ -1635,14 +1780,15 @@ function startObservedOperation<
   TProgress,
   TOutput,
   TUpdate,
+  TError,
 >(
   transport: OperationTransport,
   descriptor: TDesc,
   input: unknown,
-  callbacks: OperationObserverCallbacks<TProgress, TOutput, TUpdate>,
+  callbacks: OperationObserverCallbacks<TProgress, TOutput, TUpdate, TError>,
   options?: OperationStartOptions,
 ): AsyncResult<
-  OperationRef<TDesc, TProgress, TOutput, TUpdate>,
+  OperationRef<TDesc, TProgress, TOutput, TUpdate, TError>,
   OperationControlError | UnexpectedError
 > {
   return AsyncResult.from(
@@ -1651,7 +1797,8 @@ function startObservedOperation<
         TDesc,
         TProgress,
         TOutput,
-        TUpdate
+        TUpdate,
+        TError
       >(
         transport,
         descriptor,
@@ -1717,15 +1864,16 @@ function startObservedTransfer<
   TProgress,
   TOutput,
   TUpdate,
+  TError,
 >(
   transport: OperationTransport,
   descriptor: TDesc,
   input: unknown,
   body: TransferBody,
-  callbacks: OperationObserverCallbacks<TProgress, TOutput, TUpdate>,
+  callbacks: OperationObserverCallbacks<TProgress, TOutput, TUpdate, TError>,
   options?: OperationTransferStartOptions,
 ): AsyncResult<
-  StartedTransfer<TDesc, TProgress, TOutput, TUpdate>,
+  StartedTransfer<TDesc, TProgress, TOutput, TUpdate, TError>,
   OperationControlError | UnexpectedError | TransferError
 > {
   return AsyncResult.from(
@@ -1734,7 +1882,8 @@ function startObservedTransfer<
         TDesc,
         TProgress,
         TOutput,
-        TUpdate
+        TUpdate,
+        TError
       >(
         transport,
         descriptor,
@@ -1808,10 +1957,11 @@ function createPublicOperationRef<
   TProgress,
   TOutput,
   TUpdate,
+  TError,
 >(
-  operation: RuntimeOperationRef<TDesc, TProgress, TOutput, TUpdate>,
+  operation: RuntimeOperationRef<TDesc, TProgress, TOutput, TUpdate, TError>,
   observation: OperationWatchObservation<TProgress, TOutput>,
-): OperationRef<TDesc, TProgress, TOutput, TUpdate> {
+): OperationRef<TDesc, TProgress, TOutput, TUpdate, TError> {
   const base = {
     id: operation.id,
     service: operation.service,
@@ -1899,7 +2049,7 @@ function createPublicOperationRef<
     },
   };
 
-  return base as OperationRef<TDesc, TProgress, TOutput, TUpdate>;
+  return base as OperationRef<TDesc, TProgress, TOutput, TUpdate, TError>;
 }
 
 function createOperationInputBuilder<
@@ -1907,18 +2057,35 @@ function createOperationInputBuilder<
   TProgress,
   TOutput,
   TUpdate,
+  TError,
 >(
   transport: OperationTransport,
   descriptor: TDesc,
   input: unknown,
-  callbacks: OperationObserverCallbacks<TProgress, TOutput, TUpdate> = {},
+  callbacks: OperationObserverCallbacks<
+    TProgress,
+    TOutput,
+    TUpdate,
+    TError
+  > = {},
 ): TDesc["transfer"] extends undefined
-  ? OperationInputBuilder<TDesc, TProgress, TOutput, TUpdate>
-  : TransferCapableOperationInputBuilder<TDesc, TProgress, TOutput, TUpdate> {
+  ? OperationInputBuilder<TDesc, TProgress, TOutput, TUpdate, TError>
+  : TransferCapableOperationInputBuilder<
+      TDesc,
+      TProgress,
+      TOutput,
+      TUpdate,
+      TError
+    > {
   const rebuild = (
-    nextCallbacks: OperationObserverCallbacks<TProgress, TOutput, TUpdate>,
+    nextCallbacks: OperationObserverCallbacks<
+      TProgress,
+      TOutput,
+      TUpdate,
+      TError
+    >,
   ) =>
-    createOperationInputBuilder<TDesc, TProgress, TOutput, TUpdate>(
+    createOperationInputBuilder<TDesc, TProgress, TOutput, TUpdate, TError>(
       transport,
       descriptor,
       input,
@@ -1963,7 +2130,12 @@ function createOperationInputBuilder<
     },
     onFailed(
       handler: NonNullable<
-        OperationObserverCallbacks<TProgress, TOutput>["onFailed"]
+        OperationObserverCallbacks<
+          TProgress,
+          TOutput,
+          TUpdate,
+          TError
+        >["onFailed"]
       >,
     ) {
       return rebuild({ ...callbacks, onFailed: handler });
@@ -1977,16 +2149,26 @@ function createOperationInputBuilder<
     },
     onEvent(
       handler: NonNullable<
-        OperationObserverCallbacks<TProgress, TOutput, TUpdate>["onEvent"]
+        OperationObserverCallbacks<
+          TProgress,
+          TOutput,
+          TUpdate,
+          TError
+        >["onEvent"]
       >,
     ) {
       return rebuild({ ...callbacks, onEvent: handler });
     },
     start(
-      startCallbacks?: OperationObserverCallbacks<TProgress, TOutput, TUpdate>,
+      startCallbacks?: OperationObserverCallbacks<
+        TProgress,
+        TOutput,
+        TUpdate,
+        TError
+      >,
       options?: OperationStartOptions,
     ) {
-      return startObservedOperation<TDesc, TProgress, TOutput, TUpdate>(
+      return startObservedOperation<TDesc, TProgress, TOutput, TUpdate, TError>(
         transport,
         descriptor,
         input,
@@ -1999,7 +2181,8 @@ function createOperationInputBuilder<
     TProgress,
     TOutput,
     TUpdate,
-    OperationInputBuilder<TDesc, TProgress, TOutput, TUpdate>
+    TError,
+    OperationInputBuilder<TDesc, TProgress, TOutput, TUpdate, TError>
   >;
 
   if (descriptor.transfer) {
@@ -2010,22 +2193,30 @@ function createOperationInputBuilder<
           TDesc,
           TProgress,
           TOutput,
-          TUpdate
+          TUpdate,
+          TError
         >(transport, descriptor, input, body, callbacks);
       },
     } as TDesc["transfer"] extends undefined
-      ? OperationInputBuilder<TDesc, TProgress, TOutput, TUpdate>
+      ? OperationInputBuilder<TDesc, TProgress, TOutput, TUpdate, TError>
       : TransferCapableOperationInputBuilder<
           TDesc,
           TProgress,
           TOutput,
-          TUpdate
+          TUpdate,
+          TError
         >;
   }
 
   return baseBuilder as TDesc["transfer"] extends undefined
-    ? OperationInputBuilder<TDesc, TProgress, TOutput, TUpdate>
-    : TransferCapableOperationInputBuilder<TDesc, TProgress, TOutput, TUpdate>;
+    ? OperationInputBuilder<TDesc, TProgress, TOutput, TUpdate, TError>
+    : TransferCapableOperationInputBuilder<
+        TDesc,
+        TProgress,
+        TOutput,
+        TUpdate,
+        TError
+      >;
 }
 
 function createTransferOperationBuilder<
@@ -2033,17 +2224,28 @@ function createTransferOperationBuilder<
   TProgress,
   TOutput,
   TUpdate,
+  TError,
 >(
   transport: OperationTransport,
   descriptor: TDesc,
   input: unknown,
   body: TransferBody,
-  callbacks: OperationObserverCallbacks<TProgress, TOutput, TUpdate> = {},
-): TransferOperationBuilder<TDesc, TProgress, TOutput, TUpdate> {
+  callbacks: OperationObserverCallbacks<
+    TProgress,
+    TOutput,
+    TUpdate,
+    TError
+  > = {},
+): TransferOperationBuilder<TDesc, TProgress, TOutput, TUpdate, TError> {
   const rebuild = (
-    nextCallbacks: OperationObserverCallbacks<TProgress, TOutput, TUpdate>,
+    nextCallbacks: OperationObserverCallbacks<
+      TProgress,
+      TOutput,
+      TUpdate,
+      TError
+    >,
   ) =>
-    createTransferOperationBuilder<TDesc, TProgress, TOutput, TUpdate>(
+    createTransferOperationBuilder<TDesc, TProgress, TOutput, TUpdate, TError>(
       transport,
       descriptor,
       input,
@@ -2080,10 +2282,15 @@ function createTransferOperationBuilder<
       return rebuild({ ...callbacks, onEvent: handler });
     },
     start(
-      startCallbacks?: OperationObserverCallbacks<TProgress, TOutput, TUpdate>,
+      startCallbacks?: OperationObserverCallbacks<
+        TProgress,
+        TOutput,
+        TUpdate,
+        TError
+      >,
       options?: OperationTransferStartOptions,
     ) {
-      return startObservedTransfer<TDesc, TProgress, TOutput, TUpdate>(
+      return startObservedTransfer<TDesc, TProgress, TOutput, TUpdate, TError>(
         transport,
         descriptor,
         input,
@@ -2101,6 +2308,7 @@ export class OperationInvoker<
   TProgress = OperationProgressOf<TDesc>,
   TOutput = OperationOutputOf<TDesc>,
   TUpdate = OperationUpdateOf<TDesc>,
+  TError = OperationErrorOf<TDesc>,
 > {
   readonly #transport: OperationTransport;
   readonly #descriptor: TDesc;
@@ -2112,9 +2320,9 @@ export class OperationInvoker<
 
   resume(
     ref: OperationRefData,
-  ): OperationRef<TDesc, TProgress, TOutput, TUpdate> {
+  ): OperationRef<TDesc, TProgress, TOutput, TUpdate, TError> {
     return createPublicOperationRef(
-      new RuntimeOperationRef<TDesc, TProgress, TOutput, TUpdate>(
+      new RuntimeOperationRef<TDesc, TProgress, TOutput, TUpdate, TError>(
         this.#transport,
         this.#descriptor,
         ref,
@@ -2125,12 +2333,18 @@ export class OperationInvoker<
 
   start(
     input: TInput,
-    callbacks?: OperationObserverCallbacks<TProgress, TOutput, TUpdate>,
+    callbacks?: OperationObserverCallbacks<TProgress, TOutput, TUpdate, TError>,
   ): AsyncResult<
-    OperationRef<TDesc, TProgress, TOutput, TUpdate>,
+    OperationRef<TDesc, TProgress, TOutput, TUpdate, TError>,
     OperationControlError | UnexpectedError
   > {
-    return createOperationInputBuilder<TDesc, TProgress, TOutput, TUpdate>(
+    return createOperationInputBuilder<
+      TDesc,
+      TProgress,
+      TOutput,
+      TUpdate,
+      TError
+    >(
       this.#transport,
       this.#descriptor,
       input as OperationInputOf<TDesc>,
@@ -2140,19 +2354,32 @@ export class OperationInvoker<
   input(
     input: TInput,
   ): TDesc["transfer"] extends undefined
-    ? OperationInputBuilder<TDesc, TProgress, TOutput, TUpdate>
-    : TransferCapableOperationInputBuilder<TDesc, TProgress, TOutput, TUpdate> {
-    return createOperationInputBuilder<TDesc, TProgress, TOutput, TUpdate>(
+    ? OperationInputBuilder<TDesc, TProgress, TOutput, TUpdate, TError>
+    : TransferCapableOperationInputBuilder<
+        TDesc,
+        TProgress,
+        TOutput,
+        TUpdate,
+        TError
+      > {
+    return createOperationInputBuilder<
+      TDesc,
+      TProgress,
+      TOutput,
+      TUpdate,
+      TError
+    >(
       this.#transport,
       this.#descriptor,
       input as OperationInputOf<TDesc>,
     ) as TDesc["transfer"] extends undefined
-      ? OperationInputBuilder<TDesc, TProgress, TOutput, TUpdate>
+      ? OperationInputBuilder<TDesc, TProgress, TOutput, TUpdate, TError>
       : TransferCapableOperationInputBuilder<
           TDesc,
           TProgress,
           TOutput,
-          TUpdate
+          TUpdate,
+          TError
         >;
   }
 }
@@ -2299,9 +2526,14 @@ function deferred<T>(): {
   return { promise, resolve };
 }
 
-function createAcceptedReplayFilter<TProgress, TOutput>(
+function createAcceptedReplayFilter<
+  TProgress,
+  TOutput,
+  TUpdate = unknown,
+  TError = unknown,
+>(
   accepted: AcceptedOperationEvent<TProgress, TOutput>,
-): (event: OperationEvent<TProgress, TOutput>) => boolean {
+): (event: OperationEvent<TProgress, TOutput, TUpdate, TError>) => boolean {
   return (event) => {
     return (
       event.type === "accepted" &&
@@ -2328,8 +2560,8 @@ function failedObservation<TProgress, TOutput>(
   };
 }
 
-async function reportObservationError<TProgress, TOutput, TUpdate>(
-  callbacks: OperationObserverCallbacks<TProgress, TOutput, TUpdate>,
+async function reportObservationError<TProgress, TOutput, TUpdate, TError>(
+  callbacks: OperationObserverCallbacks<TProgress, TOutput, TUpdate, TError>,
   error: LiveStreamError,
 ): Promise<void> {
   try {
@@ -2339,9 +2571,14 @@ async function reportObservationError<TProgress, TOutput, TUpdate>(
   }
 }
 
-async function dispatchOperationEventResult<TProgress, TOutput, TUpdate>(
-  callbacks: OperationObserverCallbacks<TProgress, TOutput, TUpdate>,
-  event: OperationEvent<TProgress, TOutput, TUpdate>,
+async function dispatchOperationEventResult<
+  TProgress,
+  TOutput,
+  TUpdate,
+  TError,
+>(
+  callbacks: OperationObserverCallbacks<TProgress, TOutput, TUpdate, TError>,
+  event: OperationEvent<TProgress, TOutput, TUpdate, TError>,
 ): Promise<Result<void, UnexpectedError>> {
   try {
     await dispatchObservedOperationEvent(callbacks, event);

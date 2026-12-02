@@ -1669,6 +1669,13 @@ impl TrellisTestRuntime {
         }
         self.reserve_name(name)?;
         let client_id = self.admin()?.register_native_client(name).await?;
+        if !P::CONFIG_FIELDS.is_empty() {
+            if let Some(evidence) = P::package_evidence() {
+                self.admin()?
+                    .declare_app_config(&client_id, P::ID, evidence)
+                    .await?;
+            }
+        }
         self.native_applications
             .insert(client_id.clone(), P::ID.to_owned());
         Ok(TestRegisteredNativeClient {
@@ -1676,6 +1683,19 @@ impl TrellisTestRuntime {
             client_id,
             request: std::marker::PhantomData,
         })
+    }
+
+    /// Update live settings for a registered native application via the admin surface.
+    ///
+    /// # Errors
+    /// Rejects stopped runtimes and admin RPC failures.
+    pub async fn set_app_config(
+        &self,
+        client_id: &str,
+        values: serde_json::Value,
+    ) -> Result<(), TrellisTestError> {
+        self.ensure_running()?;
+        self.admin()?.set_app_config(client_id, values).await
     }
 
     /// Complete independent Device Code and Portal consent for a user on the same registered app.

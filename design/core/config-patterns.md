@@ -90,8 +90,7 @@ A field without a default is required, unless its type allows null: a
 waits for it. The type may allow null through an alias, local or imported,
 such as `type OptionalKey = string | null;`. An app's fields must all have defaults,
 since an app cannot wait for an administrator the way a service does. A
-default is a JSON scalar (a quoted
-string, a number, `true`, `false`, or `null`) and the compiler checks it
+default is any JSON literal (scalar, list, or object) and the compiler checks it
 against the field's JSON Schema, the one Auth checks writes against, after
 resolving named types and their constraints in whatever package declares them.
 Auth serves a default when nothing is stored, so a default that could not be
@@ -128,7 +127,9 @@ the same command again replays the saved registration through its idempotency
 key and retries the declaration. A client with no declaration has no settings. An app reads its values with `Config.App.Get`,
 which answers for the client of the caller's own session. The TypeScript
 browser and native app SDKs expose them as `client.config`, with `current`,
-`revision.app`, and `onChange`.
+`revision.app`, and `onChange`, and generated Rust native apps expose them via
+`apps::<app>::Client::connect(...)` and `client.config()` returning
+`ConfigHandle<Config>` with `revision().app`.
 
 ## Storage and revisions
 

@@ -912,12 +912,8 @@ fn inline_constraints_project_round_trip_and_match_aliases() {
     )
     .expect("aliased constraints compile");
     let api = inline.root_package().apis().keys().next().unwrap();
-    assert!(
-        compare_implementation(inline.api(&api).unwrap(), aliased.api(&api).unwrap()).compatible
-    );
-    assert!(
-        compare_implementation(aliased.api(&api).unwrap(), inline.api(&api).unwrap()).compatible
-    );
+    assert!(compare_implementation(inline.api(api).unwrap(), aliased.api(api).unwrap()).compatible);
+    assert!(compare_implementation(aliased.api(api).unwrap(), inline.api(api).unwrap()).compatible);
 }
 
 #[test]
@@ -1019,8 +1015,8 @@ fn accepts_versions_sort_numerically_and_match_canonical_digest() {
         .next()
         .unwrap();
     assert_eq!(
-        unordered.participant_needs(&participant).unwrap().digest(),
-        round_trip.participant_needs(&participant).unwrap().digest(),
+        unordered.participant_needs(participant).unwrap().digest(),
+        round_trip.participant_needs(participant).unwrap().digest(),
     );
 }
 

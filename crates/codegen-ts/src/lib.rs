@@ -89,20 +89,46 @@ pub fn collect_ts_package_sources(
     name: &str,
 ) -> Result<Vec<GeneratedTsSource>, CodegenTsError> {
     let root = graph.root_package();
-    let public_types = api_reachable_types(graph);
+    let reachable_apis = reachable_apis(graph);
+    let public_types = api_reachable_types(graph, &reachable_apis);
     let participant_types = root
         .participants()
         .iter()
         .map(|(id, participant)| (id, participant_reachable_types(graph, participant)))
         .collect::<BTreeMap<_, _>>();
+    let mut all_reachable_types = public_types.clone();
+    for types in participant_types.values() {
+        all_reachable_types.extend(types.iter().cloned());
+    }
+    for request in root.app_requests().values() {
+        all_reachable_types.extend(app_request_reachable_types(graph, request));
+    }
+    for id in root.types().keys() {
+        collect_type(
+            graph,
+            &TypeRef {
+                package: root.identity().clone(),
+                id: id.clone(),
+            },
+            &mut all_reachable_types,
+        );
+    }
     validate_names(graph, &public_types, &participant_types)?;
     let package_modules = graph
         .packages()
-        .keys()
+        .iter()
+        .filter(|(package_id, package)| {
+            package.types().keys().any(|id| {
+                all_reachable_types.contains(&TypeRef {
+                    package: (*package_id).clone(),
+                    id: id.clone(),
+                })
+            })
+        })
         .enumerate()
-        .map(|(index, id)| (id.as_str().to_owned(), format!("p{index}")))
+        .map(|(index, (id, _))| (id.as_str().to_owned(), format!("p{index}")))
         .collect::<BTreeMap<_, _>>();
-    let api_modules = api_modules(graph);
+    let api_modules = api_modules(graph, &reachable_apis);
     // Each subpath mirrors its root namespace member, so `apis.Orders` is also
     // `<package>/apis/Orders`.
     let mut exports = vec![
@@ -133,21 +159,27 @@ pub fn collect_ts_package_sources(
     }
 
     for (package_id, package) in graph.packages() {
+        if !package_modules.contains_key(package_id.as_str()) {
+            continue;
+        }
         sources.push(GeneratedTsSource {
             path: PathBuf::from("types/_internal")
                 .join(&package_modules[package_id.as_str()])
                 .with_extension("ts"),
-            contents: render_types(graph, package, &package_modules),
+            contents: render_types(graph, package, &package_modules, &all_reachable_types),
         });
     }
     sources.push(GeneratedTsSource {
         path: "types/index.ts".into(),
-        contents: render_type_exports(&public_types, "./_internal/", &package_modules),
+        contents: render_type_exports(graph, &public_types, "./_internal/", &package_modules),
     });
 
     let mut api_index = String::new();
     for package in graph.packages().values() {
         for api in package.apis().values() {
+            if !reachable_apis.contains(api.identity()) {
+                continue;
+            }
             let module = &api_modules[api.identity().as_str()];
             exports.push((format!("./apis/{module}"), format!("apis/{module}/mod")));
             writeln!(
@@ -447,20 +479,230 @@ fn insert_generated_name(
 }
 
 fn validate_type_export_names(
-    scope: &str,
+    _scope: &str,
     types: &BTreeSet<TypeRef>,
 ) -> Result<(), CodegenTsError> {
-    let mut names = BTreeMap::new();
     for reference in types {
         validate_export_name("type", reference.id.as_str())?;
-        if let Some(previous) = names.insert(reference.id.as_str(), reference.package.as_str()) {
-            return Err(CodegenTsError::ExportNameCollision(format!(
-                "{scope}/{}: '{}' and '{}'",
-                reference.id, previous, reference.package
-            )));
-        }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TypeVariant {
+    Input,
+    Output,
+}
+
+fn has_distinct_input_type(
+    graph: &PackageGraph,
+    expr: &TypeExpression,
+    visiting: &mut BTreeSet<TypeRef>,
+) -> bool {
+    match expr {
+        TypeExpression::Primitive(_, _) => false,
+        TypeExpression::CursorQuery | TypeExpression::CursorPage(_) => true,
+        TypeExpression::List(inner, _)
+        | TypeExpression::Map(inner)
+        | TypeExpression::Nullable(inner) => has_distinct_input_type(graph, inner, visiting),
+        TypeExpression::Named(reference) => {
+            if !visiting.insert(reference.clone()) {
+                return false;
+            }
+            let distinct = match &graph
+                .package(&reference.package)
+                .expect("resolved type package")
+                .types()[&reference.id]
+            {
+                TypeDefinition::Model(_) => true,
+                TypeDefinition::Enum(_) => false,
+                TypeDefinition::Alias(inner) => has_distinct_input_type(graph, inner, visiting),
+            };
+            visiting.remove(reference);
+            distinct
+        }
+    }
+}
+
+fn type_ref_has_distinct_input(graph: &PackageGraph, reference: &TypeRef) -> bool {
+    has_distinct_input_type(
+        graph,
+        &TypeExpression::Named(reference.clone()),
+        &mut BTreeSet::new(),
+    )
+}
+
+fn collect_generated_type_imports(
+    expr: &TypeExpression,
+    variant: TypeVariant,
+    imports: &mut BTreeSet<&'static str>,
+) {
+    match expr {
+        TypeExpression::Primitive(Primitive::Timestamp, _) => {
+            imports.insert("Timestamp");
+        }
+        TypeExpression::Primitive(Primitive::Ulid, _) => {
+            imports.insert("Ulid");
+        }
+        TypeExpression::Primitive(Primitive::BareUlid, _) => {
+            imports.insert("BareUlid");
+        }
+        TypeExpression::Primitive(Primitive::Json, _) => {
+            imports.insert("JsonValue");
+        }
+        TypeExpression::Primitive(_, _) | TypeExpression::Named(_) => {}
+        TypeExpression::List(inner, _)
+        | TypeExpression::Map(inner)
+        | TypeExpression::Nullable(inner) => {
+            collect_generated_type_imports(inner, variant, imports);
+        }
+        TypeExpression::CursorQuery => {
+            imports.insert(match variant {
+                TypeVariant::Input => "CursorQueryInput",
+                TypeVariant::Output => "CursorQuery",
+            });
+        }
+        TypeExpression::CursorPage(inner) => {
+            imports.insert(match variant {
+                TypeVariant::Input => "CursorPageInput",
+                TypeVariant::Output => "CursorPage",
+            });
+            collect_generated_type_imports(inner, variant, imports);
+        }
+    }
+}
+
+/// Tarjan's SCC over intra-package `TypeExpression::Named` edges, returning
+/// `(ordered_ids, cyclic_ids)` in topological order (dependencies first).
+fn topo_and_cyclic_types(
+    package: &SemanticPackage,
+    selected: &BTreeSet<trellis_idl::TypeId>,
+) -> (Vec<trellis_idl::TypeId>, BTreeSet<trellis_idl::TypeId>) {
+    let mut edges: BTreeMap<trellis_idl::TypeId, BTreeSet<trellis_idl::TypeId>> = BTreeMap::new();
+    for id in selected {
+        let definition = &package.types()[id];
+        let deps = type_definition_refs(definition)
+            .into_iter()
+            .filter(|reference| {
+                reference.package == *package.identity() && selected.contains(&reference.id)
+            })
+            .map(|reference| reference.id.clone())
+            .collect();
+        edges.insert(id.clone(), deps);
+    }
+
+    struct Tarjan<'a> {
+        edges: &'a BTreeMap<trellis_idl::TypeId, BTreeSet<trellis_idl::TypeId>>,
+        next_index: usize,
+        indices: BTreeMap<trellis_idl::TypeId, usize>,
+        lowlink: BTreeMap<trellis_idl::TypeId, usize>,
+        stack: Vec<trellis_idl::TypeId>,
+        on_stack: BTreeSet<trellis_idl::TypeId>,
+        sccs: Vec<Vec<trellis_idl::TypeId>>,
+    }
+
+    impl Tarjan<'_> {
+        fn visit(&mut self, node: &trellis_idl::TypeId) {
+            let index = self.next_index;
+            self.next_index += 1;
+            self.indices.insert(node.clone(), index);
+            self.lowlink.insert(node.clone(), index);
+            self.stack.push(node.clone());
+            self.on_stack.insert(node.clone());
+
+            if let Some(neighbors) = self.edges.get(node) {
+                for neighbor in neighbors {
+                    if !self.indices.contains_key(neighbor) {
+                        self.visit(neighbor);
+                        let low = self.lowlink[node].min(self.lowlink[neighbor]);
+                        self.lowlink.insert(node.clone(), low);
+                    } else if self.on_stack.contains(neighbor) {
+                        let low = self.lowlink[node].min(self.indices[neighbor]);
+                        self.lowlink.insert(node.clone(), low);
+                    }
+                }
+            }
+
+            if self.lowlink[node] == self.indices[node] {
+                let mut component = Vec::new();
+                while let Some(member) = self.stack.pop() {
+                    self.on_stack.remove(&member);
+                    let done = member == *node;
+                    component.push(member);
+                    if done {
+                        break;
+                    }
+                }
+                component.sort();
+                self.sccs.push(component);
+            }
+        }
+    }
+
+    let mut state = Tarjan {
+        edges: &edges,
+        next_index: 0,
+        indices: BTreeMap::new(),
+        lowlink: BTreeMap::new(),
+        stack: Vec::new(),
+        on_stack: BTreeSet::new(),
+        sccs: Vec::new(),
+    };
+    for id in selected {
+        if !state.indices.contains_key(id) {
+            state.visit(id);
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(selected.len());
+    let mut cyclic = BTreeSet::new();
+    for scc in state.sccs {
+        let is_cyclic = scc.len() > 1
+            || (scc.len() == 1
+                && edges
+                    .get(&scc[0])
+                    .is_some_and(|deps| deps.contains(&scc[0])));
+        if is_cyclic {
+            cyclic.extend(scc.iter().cloned());
+        }
+        ordered.extend(scc);
+    }
+    (ordered, cyclic)
+}
+
+fn barrel_export_names(types: &BTreeSet<TypeRef>) -> BTreeMap<TypeRef, String> {
+    let mut by_name: BTreeMap<&str, Vec<&TypeRef>> = BTreeMap::new();
+    for reference in types {
+        by_name
+            .entry(reference.id.as_str())
+            .or_default()
+            .push(reference);
+    }
+    let mut result = BTreeMap::new();
+    for (name, group) in by_name {
+        if group.len() == 1 {
+            result.insert(group[0].clone(), name.to_owned());
+            continue;
+        }
+        let keys = group
+            .iter()
+            .map(|reference| {
+                (
+                    format!("{}.{}", reference.package, reference.id),
+                    name.to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let disambiguated = trellis_idl::generated_names(
+            keys.iter()
+                .map(|(key, preferred)| (key.as_str(), preferred.clone())),
+            pascal,
+        );
+        for (reference, (key, _)) in group.into_iter().zip(keys.iter()) {
+            result.insert(reference.clone(), disambiguated[key.as_str()].clone());
+        }
+    }
+    result
 }
 
 fn validate_export_name(kind: &str, name: &str) -> Result<(), CodegenTsError> {
@@ -476,13 +718,64 @@ fn render_types(
     graph: &PackageGraph,
     package: &SemanticPackage,
     modules: &BTreeMap<String, String>,
+    reachable: &BTreeSet<TypeRef>,
 ) -> String {
     let own_module = &modules[package.identity().as_str()];
-    let mut lines = vec!["import { codecs } from \"@oatscenter/trellis/generated\";".to_owned()];
-    for dependency in package
+    let selected_ids: BTreeSet<trellis_idl::TypeId> = package
         .types()
-        .values()
-        .flat_map(type_definition_refs)
+        .keys()
+        .filter(|id| {
+            reachable.contains(&TypeRef {
+                package: package.identity().clone(),
+                id: (*id).clone(),
+            })
+        })
+        .cloned()
+        .collect();
+    let (ordered_ids, cyclic_ids) = topo_and_cyclic_types(package, &selected_ids);
+    let mut type_imports = BTreeSet::new();
+    if !ordered_ids.is_empty() {
+        type_imports.insert("Codec");
+    }
+    for id in &ordered_ids {
+        let definition = &package.types()[id];
+        match definition {
+            TypeDefinition::Model(fields) => {
+                for field in fields.values() {
+                    collect_generated_type_imports(
+                        &field.ty,
+                        TypeVariant::Output,
+                        &mut type_imports,
+                    );
+                    collect_generated_type_imports(
+                        &field.ty,
+                        TypeVariant::Input,
+                        &mut type_imports,
+                    );
+                }
+            }
+            TypeDefinition::Alias(expr) => {
+                collect_generated_type_imports(expr, TypeVariant::Output, &mut type_imports);
+                if has_distinct_input_type(graph, expr, &mut BTreeSet::new()) {
+                    collect_generated_type_imports(expr, TypeVariant::Input, &mut type_imports);
+                }
+            }
+            TypeDefinition::Enum(_) => {}
+        }
+    }
+    let mut lines = Vec::new();
+    if !ordered_ids.is_empty() {
+        lines.push("import { codecs } from \"@oatscenter/trellis/generated\";".to_owned());
+    }
+    if !type_imports.is_empty() {
+        let names = type_imports.into_iter().collect::<Vec<_>>().join(", ");
+        lines.push(format!(
+            "import type {{ {names} }} from \"@oatscenter/trellis/generated\";"
+        ));
+    }
+    for dependency in ordered_ids
+        .iter()
+        .flat_map(|id| type_definition_refs(&package.types()[id]))
         .filter(|reference| reference.package.as_str() != package.identity().as_str())
         .map(|reference| reference.package.as_str())
         .collect::<BTreeSet<_>>()
@@ -494,56 +787,162 @@ fn render_types(
         ));
     }
     lines.push(String::new());
-    for (id, definition) in package.types() {
+    for id in &ordered_ids {
+        let definition = &package.types()[id];
         let name = id.as_str();
-        lines.push(format!(
-            "{}export type {name} = {};",
-            js_doc(
-                &type_documentation(graph, package.identity(), name, definition),
-                ""
-            ),
-            render_type_definition(graph, package, name, definition, modules)
-        ));
-        lines.push(format!(
-            "export const {name}Codec: {{ decode(value: unknown): {name}; \
-            encode(value: {name}): unknown }} = /* @__PURE__ */ codecs.recursive<{name}>(() => \
-            codecs.named({}, {}));",
-            js_string(&format!("{}.{name}", package.identity())),
-            render_codec_definition(definition, package.identity().as_str(), own_module, modules)
-        ));
+        let doc = js_doc(
+            &type_documentation(graph, package.identity(), name, definition),
+            "",
+        );
+        let distinct_input = match definition {
+            TypeDefinition::Model(_) => true,
+            TypeDefinition::Enum(_) => false,
+            TypeDefinition::Alias(expr) => {
+                has_distinct_input_type(graph, expr, &mut BTreeSet::new())
+            }
+        };
+        match definition {
+            TypeDefinition::Model(fields) => {
+                lines.push(format!(
+                    "{doc}export interface {name}Input {}",
+                    render_model_body(graph, package, name, fields, modules, TypeVariant::Input,)
+                ));
+                lines.push(format!(
+                    "{doc}export interface {name} {}",
+                    render_model_body(graph, package, name, fields, modules, TypeVariant::Output,)
+                ));
+            }
+            TypeDefinition::Enum(values) => {
+                lines.push(format!(
+                    "{doc}export type {name} = {} | (string & {{ readonly __openEnum?: never }});",
+                    values
+                        .iter()
+                        .map(|value| js_string(value))
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                ));
+            }
+            TypeDefinition::Alias(expr) => {
+                if distinct_input {
+                    lines.push(format!(
+                        "{doc}export type {name}Input = {};",
+                        render_type_expression(
+                            graph,
+                            expr,
+                            package.identity().as_str(),
+                            modules,
+                            TypeVariant::Input,
+                        )
+                    ));
+                }
+                lines.push(format!(
+                    "{doc}export type {name} = {};",
+                    render_type_expression(
+                        graph,
+                        expr,
+                        package.identity().as_str(),
+                        modules,
+                        TypeVariant::Output,
+                    )
+                ));
+            }
+        }
+        let codec_type = if distinct_input {
+            format!("Codec<{name}, {name}Input>")
+        } else {
+            format!("Codec<{name}>")
+        };
+        let codec_body =
+            render_codec_definition(definition, package.identity().as_str(), own_module, modules);
+        if cyclic_ids.contains(id) {
+            lines.push(format!(
+                "export const {name}Codec: {codec_type} = /* @__PURE__ */ codecs.recursive(() => {codec_body});"
+            ));
+        } else {
+            lines.push(format!(
+                "export const {name}Codec: {codec_type} = /* @__PURE__ */ {codec_body};"
+            ));
+        }
         lines.push(String::new());
     }
-    if package.types().is_empty() {
+    if ordered_ids.is_empty() {
         lines.push("export {};".to_owned());
     }
     format!("{}\n", lines.join("\n"))
 }
 
 fn render_type_exports(
+    graph: &PackageGraph,
     types: &BTreeSet<TypeRef>,
     internal_prefix: &str,
     modules: &BTreeMap<String, String>,
 ) -> String {
+    let export_names = barrel_export_names(types);
     let mut output = String::new();
     for reference in types {
         let path = format!(
             "{internal_prefix}{}.js",
             modules[reference.package.as_str()]
         );
-        writeln!(
-            output,
-            "export type {{ {} }} from {};",
-            reference.id,
-            js_string(&path)
-        )
-        .unwrap();
-        writeln!(
-            output,
-            "export {{ {}Codec }} from {};",
-            reference.id,
-            js_string(&path)
-        )
-        .unwrap();
+        let exported = &export_names[reference];
+        let distinct_input = type_ref_has_distinct_input(graph, reference);
+        if exported == reference.id.as_str() {
+            if distinct_input {
+                writeln!(
+                    output,
+                    "export type {{ {}, {}Input }} from {};",
+                    reference.id,
+                    reference.id,
+                    js_string(&path)
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    output,
+                    "export type {{ {} }} from {};",
+                    reference.id,
+                    js_string(&path)
+                )
+                .unwrap();
+            }
+            writeln!(
+                output,
+                "export {{ {}Codec }} from {};",
+                reference.id,
+                js_string(&path)
+            )
+            .unwrap();
+        } else {
+            if distinct_input {
+                writeln!(
+                    output,
+                    "export type {{ {} as {}, {}Input as {}Input }} from {};",
+                    reference.id,
+                    exported,
+                    reference.id,
+                    exported,
+                    js_string(&path)
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    output,
+                    "export type {{ {} as {} }} from {};",
+                    reference.id,
+                    exported,
+                    js_string(&path)
+                )
+                .unwrap();
+            }
+            writeln!(
+                output,
+                "export {{ {}Codec as {}Codec }} from {};",
+                reference.id,
+                exported,
+                js_string(&path)
+            )
+            .unwrap();
+        }
     }
     if output.is_empty() {
         output.push_str("export {};\n");
@@ -576,50 +975,43 @@ fn expression_refs<'a>(value: &'a TypeExpression, refs: &mut Vec<&'a TypeRef>) {
     }
 }
 
-fn render_type_definition(
+fn render_model_body(
     graph: &PackageGraph,
     semantic: &SemanticPackage,
     model: &str,
-    definition: &TypeDefinition,
+    fields: &BTreeMap<String, trellis_idl::ModelField>,
     modules: &BTreeMap<String, String>,
+    variant: TypeVariant,
 ) -> String {
     let package = semantic.identity().as_str();
-    match definition {
-        TypeDefinition::Model(fields) => {
-            let mut output = String::from("{\n");
-            for (name, field) in fields {
-                writeln!(
-                    output,
-                    "{}  readonly {}{}: {};",
-                    js_doc(
-                        &field_documentation(graph, semantic.identity(), model, name, field),
-                        "  "
-                    ),
-                    property_name(name),
-                    if field.optional { "?" } else { "" },
-                    render_type_expression(&field.ty, package, modules)
-                )
-                .unwrap();
-            }
-            output.push_str("  readonly [key: string]: unknown;\n}");
-            output
-        }
-        TypeDefinition::Enum(values) => format!(
-            "{} | (string & {{ readonly __openEnum?: never }})",
-            values
-                .iter()
-                .map(|value| js_string(value))
-                .collect::<Vec<_>>()
-                .join(" | ")
-        ),
-        TypeDefinition::Alias(value) => render_type_expression(value, package, modules),
+    let mut output = String::from("{\n");
+    for (name, field) in fields {
+        writeln!(
+            output,
+            "{}  readonly {}{}: {};",
+            js_doc(
+                &field_documentation(graph, semantic.identity(), model, name, field),
+                "  "
+            ),
+            property_name(name),
+            if field.optional { "?" } else { "" },
+            render_type_expression(graph, &field.ty, package, modules, variant)
+        )
+        .unwrap();
     }
+    if variant == TypeVariant::Output {
+        output.push_str("  readonly [key: string]: unknown;\n");
+    }
+    output.push('}');
+    output
 }
 
 fn render_type_expression(
+    graph: &PackageGraph,
     value: &TypeExpression,
     package: &str,
     modules: &BTreeMap<String, String>,
+    variant: TypeVariant,
 ) -> String {
     match value {
         TypeExpression::Primitive(value, _) => match value {
@@ -628,39 +1020,59 @@ fn render_type_expression(
             Primitive::Int32 | Primitive::Uint32 | Primitive::Number => "number".into(),
             Primitive::Int64 | Primitive::Uint64 => "bigint".into(),
             Primitive::Bytes => "Uint8Array".into(),
-            Primitive::Timestamp => "ReturnType<typeof codecs.timestamp.decode>".into(),
-            Primitive::Ulid => "ReturnType<typeof codecs.ulid.decode>".into(),
-            Primitive::BareUlid => "ReturnType<typeof codecs.bareUlid.decode>".into(),
-            Primitive::Json => "ReturnType<typeof codecs.json.decode>".into(),
+            Primitive::Timestamp => "Timestamp".into(),
+            Primitive::Ulid => "Ulid".into(),
+            Primitive::BareUlid => "BareUlid".into(),
+            Primitive::Json => "JsonValue".into(),
         },
-        TypeExpression::Named(reference) if reference.package.as_str() == package => {
-            reference.id.as_str().into()
+        TypeExpression::Named(reference) => {
+            let suffix =
+                if variant == TypeVariant::Input && type_ref_has_distinct_input(graph, reference) {
+                    "Input"
+                } else {
+                    ""
+                };
+            if reference.package.as_str() == package {
+                format!("{}{suffix}", reference.id.as_str())
+            } else {
+                format!(
+                    "{}.{}{suffix}",
+                    module_alias(&modules[reference.package.as_str()]),
+                    reference.id
+                )
+            }
         }
-        TypeExpression::Named(reference) => format!(
-            "{}.{}",
-            module_alias(&modules[reference.package.as_str()]),
-            reference.id
-        ),
         TypeExpression::List(value, _) => {
-            format!("Array<{}>", render_type_expression(value, package, modules))
+            let inner = render_type_expression(graph, value, package, modules, variant);
+            match variant {
+                TypeVariant::Input => format!("readonly ({inner})[]"),
+                TypeVariant::Output => format!("Array<{inner}>"),
+            }
         }
-        TypeExpression::Map(value) => format!(
-            "Record<string, {}>",
-            render_type_expression(value, package, modules)
-        ),
+        TypeExpression::Map(value) => {
+            let inner = render_type_expression(graph, value, package, modules, variant);
+            match variant {
+                TypeVariant::Input => format!("Readonly<Record<string, {inner}>>"),
+                TypeVariant::Output => format!("Record<string, {inner}>"),
+            }
+        }
         TypeExpression::Nullable(value) => {
-            format!("{} | null", render_type_expression(value, package, modules))
+            format!(
+                "{} | null",
+                render_type_expression(graph, value, package, modules, variant)
+            )
         }
-        TypeExpression::CursorQuery => {
-            "{ readonly cursor?: string; readonly limit?: number; readonly [key: string]: unknown }"
-                .into()
+        TypeExpression::CursorQuery => match variant {
+            TypeVariant::Input => "CursorQueryInput".into(),
+            TypeVariant::Output => "CursorQuery".into(),
+        },
+        TypeExpression::CursorPage(value) => {
+            let inner = render_type_expression(graph, value, package, modules, variant);
+            match variant {
+                TypeVariant::Input => format!("CursorPageInput<{inner}>"),
+                TypeVariant::Output => format!("CursorPage<{inner}>"),
+            }
         }
-        TypeExpression::CursorPage(value) => format!(
-            "{{ readonly items: Array<{}>; readonly page: {{ readonly nextCursor?: \
-            string; readonly [key: string]: unknown }}; readonly [key: string]: \
-            unknown }}",
-            render_type_expression(value, package, modules)
-        ),
     }
 }
 
@@ -735,13 +1147,9 @@ fn render_codec_expression(
         TypeExpression::Named(reference) => {
             let target = &modules[reference.package.as_str()];
             if reference.package.as_str() == package && target == own_module {
-                format!("codecs.ref(() => {}Codec)", reference.id)
+                format!("{}Codec", reference.id)
             } else {
-                format!(
-                    "codecs.ref(() => {}.{}Codec)",
-                    module_alias(target),
-                    reference.id
-                )
+                format!("{}.{}Codec", module_alias(target), reference.id)
             }
         }
         TypeExpression::List(value, bounds) => bounded(
@@ -909,7 +1317,7 @@ fn render_api(
             ActionDefinition::Rpc { input, output, .. } => {
                 lines.push(format!(
                     "export type {base}Input = {};",
-                    type_ref(input, package, modules)
+                    type_ref_variant(graph, input, package, modules, TypeVariant::Input)
                 ));
                 lines.push(format!(
                     "export type {base}Output = {};",
@@ -926,7 +1334,7 @@ fn render_api(
             } => {
                 lines.push(format!(
                     "export type {base}Input = {};",
-                    type_ref(input, package, modules)
+                    type_ref_variant(graph, input, package, modules, TypeVariant::Input)
                 ));
                 lines.push(format!(
                     "export type {base}Output = {};",
@@ -955,7 +1363,7 @@ fn render_api(
                     lines.push(format!(
                         "export type {base}{}Signal = {};",
                         pascal(name),
-                        type_ref(ty, package, modules)
+                        type_ref_variant(graph, ty, package, modules, TypeVariant::Input)
                     ));
                 }
             }
@@ -968,7 +1376,7 @@ fn render_api(
             ActionDefinition::Live { input, event } => {
                 lines.push(format!(
                     "export type {base}Input = {};",
-                    type_ref(input, package, modules)
+                    type_ref_variant(graph, input, package, modules, TypeVariant::Input)
                 ));
                 lines.push(format!(
                     "export type {base}Event = {};",
@@ -1281,10 +1689,27 @@ fn render_app_request(
         "import type { AppRequestDescriptor } from \"@oatscenter/trellis/generated\";".to_owned(),
     ];
     if !request.config().is_empty() {
+        let mut config_type_imports = BTreeSet::new();
+        for field in request.config().values() {
+            collect_generated_type_imports(
+                &field.ty,
+                TypeVariant::Output,
+                &mut config_type_imports,
+            );
+        }
+        if !config_type_imports.is_empty() {
+            let names = config_type_imports
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "import type {{ {names} }} from \"@oatscenter/trellis/generated\";"
+            ));
+        }
         lines.push("import { codecs } from \"@oatscenter/trellis/generated\";".to_owned());
         lines.push("import { packageEvidence } from \"../../_internal/evidence.js\";".to_owned());
     }
-    let api_modules = api_modules(graph);
+    let api_modules = api_modules(graph, &reachable_apis(graph));
     let mut aliases = BTreeMap::new();
     for (index, id) in uses.keys().enumerate() {
         let alias = format!("Api{index}");
@@ -1324,7 +1749,8 @@ fn render_app_request(
         .join(", ");
     let mut use_types = Vec::new();
     let mut use_values = Vec::new();
-    let action_names = facade_action_names(graph, uses.keys(), &api_modules)?;
+    let action_names =
+        facade_action_names(graph, uses.keys(), &api_modules, CALLER_RESERVED_NAMES)?;
     let mut name_types = Vec::new();
     let mut name_values = Vec::new();
     let mut names = BTreeMap::new();
@@ -1369,9 +1795,10 @@ fn render_app_request(
             ));
             let full_key = format!("{}:{}", id.as_str(), descriptor_name(&selected.action));
             let name = action_names[&full_key].clone();
-            name_types.push(format!("readonly [{key}]: {};", js_string(&name)));
-            name_values.push(format!("[{key}]: {}", js_string(&name)));
-            names.insert(full_key, name);
+            if names.insert(full_key, name.clone()).is_none() {
+                name_types.push(format!("readonly [{key}]: {};", js_string(&name)));
+                name_values.push(format!("[{key}]: {}", js_string(&name)));
+            }
             let direction = js_string(direction(selected.direction));
             action_types.push(format!(
                 "{{ readonly descriptorName: {descriptor}; readonly direction: \
@@ -1435,7 +1862,7 @@ fn render_app_request(
             "readonly {}: {{ readonly codec: {{ decode(value: unknown): {}; }}; \
             readonly required: false; readonly secret: false; readonly restart: {}; }};",
             property_name(name),
-            render_type_expression(&field.ty, "", modules),
+            render_type_expression(graph, &field.ty, "", modules, TypeVariant::Output),
             field.restart
         ));
     }
@@ -1612,7 +2039,7 @@ fn render_participant_tree(
         .expect("participant type closure");
     sources.push(GeneratedTsSource {
         path: directory.join("types.ts"),
-        contents: render_type_exports(private_types, "../../types/_internal/", modules),
+        contents: render_type_exports(graph, private_types, "../../types/_internal/", modules),
     });
     sources.push(GeneratedTsSource {
         path: directory.join("mod.ts"),
@@ -1693,7 +2120,20 @@ fn render_participant(
         .chain(uses.keys())
         .collect::<BTreeSet<_>>();
     let mut aliases = BTreeMap::new();
-    let api_modules = api_modules(graph);
+    let api_modules = api_modules(graph, &reachable_apis(graph));
+    let mut config_type_imports = BTreeSet::new();
+    for field in participant.config().values() {
+        collect_generated_type_imports(&field.ty, TypeVariant::Output, &mut config_type_imports);
+    }
+    if !config_type_imports.is_empty() {
+        let names = config_type_imports
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "import type {{ {names} }} from \"@oatscenter/trellis/generated\";"
+        ));
+    }
     for (index, id) in referenced.iter().enumerate() {
         let api = find_api(graph, id)?;
         let alias = format!("Api{index}");
@@ -1703,7 +2143,12 @@ fn render_participant(
         ));
         aliases.insert(id.as_str(), alias);
     }
-    let action_names = facade_action_names(graph, referenced.iter().copied(), &api_modules)?;
+    let reserved = match participant.kind() {
+        ParticipantKind::Service => CALLER_RESERVED_NAMES,
+        ParticipantKind::Device => DEVICE_CALLER_RESERVED_NAMES,
+    };
+    let action_names =
+        facade_action_names(graph, referenced.iter().copied(), &api_modules, reserved)?;
     for package_id in participant_resource_packages(participant) {
         let module = &modules[package_id];
         lines.push(format!(
@@ -1759,7 +2204,7 @@ fn render_participant(
                 "  "
             ),
             property_name(name),
-            render_type_expression(&field.ty, "", modules)
+            render_type_expression(graph, &field.ty, "", modules, TypeVariant::Output)
         ));
     }
     lines.push("};".into());
@@ -1836,7 +2281,7 @@ fn render_participant(
                 "    "
             ),
             property_name(name),
-            render_type_expression(&field.ty, "", modules),
+            render_type_expression(graph, &field.ty, "", modules, TypeVariant::Output),
             field.default.is_none(),
             field.secret,
             field.restart
@@ -2463,10 +2908,51 @@ fn package_evidence(graph: &PackageGraph) -> Result<String, CodegenTsError> {
     .to_string())
 }
 
-fn api_reachable_types(graph: &PackageGraph) -> BTreeSet<TypeRef> {
+fn reachable_apis(graph: &PackageGraph) -> BTreeSet<trellis_idl::ApiId> {
+    let root = graph.root_package();
+    let mut apis: BTreeSet<trellis_idl::ApiId> = root.apis().keys().cloned().collect();
+    let mut needs_state_api = false;
+    for participant in root.participants().values() {
+        apis.extend(participant.implements().iter().cloned());
+        apis.extend(participant.uses().keys().cloned());
+        for resource in participant.resources().values() {
+            match resource {
+                ResourceDefinition::Consumer { events, .. } => {
+                    apis.extend(events.iter().map(|(api, _)| api.clone()));
+                }
+                ResourceDefinition::State { .. } => needs_state_api = true,
+                _ => {}
+            }
+        }
+    }
+    for request in root.app_requests().values() {
+        apis.extend(request.uses().keys().cloned());
+        if !request.states().is_empty() {
+            needs_state_api = true;
+        }
+    }
+    if needs_state_api {
+        for package in graph.packages().values() {
+            for id in package.apis().keys() {
+                if id.as_str() == "trellis.state@v1" {
+                    apis.insert(id.clone());
+                }
+            }
+        }
+    }
+    apis
+}
+
+fn api_reachable_types(
+    graph: &PackageGraph,
+    reachable_apis: &BTreeSet<trellis_idl::ApiId>,
+) -> BTreeSet<TypeRef> {
     let mut result = BTreeSet::new();
     for package in graph.packages().values() {
         for api in package.apis().values() {
+            if !reachable_apis.contains(api.identity()) {
+                continue;
+            }
             for reference in api.errors().values().flatten() {
                 collect_type(graph, reference, &mut result);
             }
@@ -2477,6 +2963,41 @@ fn api_reachable_types(graph: &PackageGraph) -> BTreeSet<TypeRef> {
             }
         }
     }
+    let root = graph.root_package();
+    if root.apis().is_empty() && root.participants().is_empty() && root.app_requests().is_empty() {
+        for id in root.types().keys() {
+            collect_type(
+                graph,
+                &TypeRef {
+                    package: root.identity().clone(),
+                    id: id.clone(),
+                },
+                &mut result,
+            );
+        }
+    }
+    result
+}
+
+fn app_request_reachable_types(
+    graph: &PackageGraph,
+    request: &trellis_idl::AppRequestDefinition,
+) -> BTreeSet<TypeRef> {
+    let mut result = BTreeSet::new();
+    for state in request.states().values() {
+        if let ResourceDefinition::State {
+            schema, accepts, ..
+        } = state
+        {
+            collect_type(graph, schema, &mut result);
+            for historic in accepts {
+                collect_type(graph, &historic.ty, &mut result);
+            }
+        }
+    }
+    for field in request.config().values() {
+        collect_expression(graph, &field.ty, &mut result);
+    }
     result
 }
 
@@ -2485,6 +3006,9 @@ fn participant_reachable_types(
     participant: &ParticipantDefinition,
 ) -> BTreeSet<TypeRef> {
     let mut result = BTreeSet::new();
+    for field in participant.config().values() {
+        collect_expression(graph, &field.ty, &mut result);
+    }
     for resource in participant.resources().values() {
         match resource {
             ResourceDefinition::State {
@@ -2591,6 +3115,22 @@ fn type_ref(reference: &TypeRef, _package: &str, modules: &BTreeMap<String, Stri
     format!("{module}.{}", reference.id)
 }
 
+fn type_ref_variant(
+    graph: &PackageGraph,
+    reference: &TypeRef,
+    _package: &str,
+    modules: &BTreeMap<String, String>,
+    variant: TypeVariant,
+) -> String {
+    let module = module_alias(&modules[reference.package.as_str()]);
+    let suffix = if variant == TypeVariant::Input && type_ref_has_distinct_input(graph, reference) {
+        "Input"
+    } else {
+        ""
+    };
+    format!("{module}.{}{suffix}", reference.id)
+}
+
 fn type_codec(reference: &TypeRef, _package: &str, modules: &BTreeMap<String, String>) -> String {
     format!(
         "{}.{}Codec",
@@ -2627,18 +3167,52 @@ fn type_union(types: Vec<String>) -> String {
 /// The API part of a participant's or app's facade method names: each API's
 /// own name, or its generated module name when another API the same
 /// participant uses or serves has that name too.
+const CALLER_RESERVED_NAMES: &[&str] = &[
+    "connection",
+    "availability",
+    "watchAvailability",
+    "state",
+    "kv",
+    "store",
+    "config",
+    "publishPrepared",
+    "transfer",
+    "wait",
+];
+
+const DEVICE_CALLER_RESERVED_NAMES: &[&str] = &[
+    "connection",
+    "availability",
+    "watchAvailability",
+    "state",
+    "kv",
+    "store",
+    "config",
+    "publishPrepared",
+    "transfer",
+    "wait",
+    "health",
+    "companion",
+];
+
 /// The generated name of every action of `apis`, keyed
 /// `<API ID>:<descriptor>`. An action keeps its own name unless another
 /// action's name gives the same SDK method (`orders.Get` and `OrdersGet` both
-/// become `ordersGet`); then each such action not yet qualified takes its
-/// API's facade name, `orders.Get`, until every method is distinct.
+/// become `ordersGet`) or collides with a reserved caller property; then each
+/// such action not yet qualified takes its API's facade name, `orders.Get`,
+/// until every method is distinct.
 fn facade_action_names<'a>(
     graph: &PackageGraph,
     apis: impl IntoIterator<Item = &'a trellis_idl::ApiId>,
     api_modules: &BTreeMap<String, String>,
+    reserved: &[&str],
 ) -> Result<BTreeMap<String, String>, CodegenTsError> {
     let apis = apis.into_iter().collect::<Vec<_>>();
     let api_names = facade_api_names(graph, apis.iter().copied(), api_modules)?;
+    let reserved_methods: BTreeSet<String> = reserved
+        .iter()
+        .map(|name| surface_pascal(name).to_ascii_lowercase())
+        .collect();
     let mut names = BTreeMap::new();
     for id in apis {
         for action in find_api(graph, id)?.actions().keys() {
@@ -2660,9 +3234,9 @@ fn facade_action_names<'a>(
                 .push(key);
         }
         let shared = methods
-            .into_values()
-            .filter(|keys| keys.len() > 1)
-            .flatten()
+            .into_iter()
+            .filter(|(method, keys)| keys.len() > 1 || reserved_methods.contains(method))
+            .flat_map(|(_, keys)| keys)
             .cloned()
             .collect::<Vec<_>>();
         let mut changed = false;
@@ -2676,7 +3250,7 @@ fn facade_action_names<'a>(
         if !changed {
             if !shared.is_empty() {
                 return Err(CodegenTsError::ExportNameCollision(format!(
-                    "actions {} generate the same SDK methods",
+                    "actions {} generate the same SDK methods or collide with reserved caller properties",
                     shared.join(", ")
                 )));
             }
@@ -2714,11 +3288,15 @@ fn facade_api_names<'a>(
         .collect())
 }
 
-fn api_modules(graph: &PackageGraph) -> BTreeMap<String, String> {
+fn api_modules(
+    graph: &PackageGraph,
+    reachable: &BTreeSet<trellis_idl::ApiId>,
+) -> BTreeMap<String, String> {
     let apis = graph
         .packages()
         .values()
         .flat_map(|package| package.apis().values())
+        .filter(|api| reachable.contains(api.identity()))
         .collect::<Vec<_>>();
     // An API is named by its own name, and only when that is shared by its
     // short ID, then its full ID, then a hash suffix.
@@ -3572,6 +4150,154 @@ export async function call(client: ConnectedTrellisClient<typeof apps.Viewer.req
   const beta: string = (await client.ghcrIoBetaKrishiOrdersV1Get({ id: "b" })).orThrow().id;
   const cart: string = (await client.shopGhcrIoAlphaKrishiOrdersV1Get({ cart: "c" })).orThrow().cart;
   return [alpha, beta, cart];
+}
+"#,
+        )
+        .unwrap();
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert!(std::process::Command::new("node")
+            .args([
+                "-e",
+                "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')"
+            ])
+            .arg(repo.join("node_modules"))
+            .arg(root.join("node_modules"))
+            .status()
+            .unwrap()
+            .success());
+        let output = std::process::Command::new("node")
+            .arg(repo.join("node_modules/typescript/bin/tsc"))
+            .args([
+                "--noEmit",
+                "--strict",
+                "--target",
+                "ES2022",
+                "--lib",
+                "ESNext,DOM,DOM.Iterable",
+                "--module",
+                "NodeNext",
+                "--allowImportingTsExtensions",
+                "--resolveJsonModule",
+            ])
+            .arg(root.join("consumer.ts"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn chunk5_tree_shaking_disambiguation_reserved_names_and_strict_inputs() {
+        let dependency = |package: &str, path: &str| trellis_idl::project::Dependency {
+            package: package.into(),
+            workspace: None,
+            version: None,
+            path: Some(path.into()),
+        };
+        let compile = |workspace: Option<&str>,
+                       name: &str,
+                       dependencies: BTreeMap<String, trellis_idl::project::Dependency>,
+                       graphs: BTreeMap<String, PackageGraph>,
+                       source: &str| {
+            trellis_idl::compile_project(
+                &PackageManifest {
+                    package: PackageMetadata {
+                        name: name.into(),
+                        workspace: workspace.map(str::to_owned),
+                        version: "1.0.0".parse().unwrap(),
+                    },
+                    sources: BTreeMap::from([("main".into(), "main.trellis".into())]),
+                    dependencies,
+                    generate: GenerateConfig::default(),
+                },
+                vec![SourceUnit {
+                    alias: "main".into(),
+                    path: "main.trellis".into(),
+                    source: source.into(),
+                }],
+                graphs,
+            )
+            .unwrap()
+        };
+        let dep_pkg = |workspace: &str, extra_apis: bool| {
+            let mut src = String::from(
+                "model Order { id: string; }\n\
+                 api orders@v1 {\n\
+                   title \"Orders\";\n\
+                   description \"Orders.\";\n\
+                   rpc WatchAvailability { input Order; output Order; }\n\
+                   rpc Config { input Order; output Order; }\n\
+                   capabilities { public { allows { rpc WatchAvailability; rpc Config; } } }\n\
+                 }\n",
+            );
+            if extra_apis {
+                for i in 0..8 {
+                    src.push_str(&format!(
+                        "model Unused{i} {{ field{i}: string; }}\n\
+                         api unused{i}@v1 {{\n\
+                           title \"Unused {i}\";\n\
+                           description \"Unused {i}.\";\n\
+                           rpc Do{i} {{ input Unused{i}; output Unused{i}; }}\n\
+                           capabilities {{ public {{ allows {{ rpc Do{i}; }} }} }}\n\
+                         }}\n"
+                    ));
+                }
+            }
+            compile(
+                Some(workspace),
+                "orders",
+                BTreeMap::new(),
+                BTreeMap::new(),
+                &src,
+            )
+        };
+        let graph = compile(
+            None,
+            "shop",
+            BTreeMap::from([
+                ("alpha".into(), dependency("orders", "../alpha")),
+                ("beta".into(), dependency("orders", "../beta")),
+            ]),
+            BTreeMap::from([
+                ("alpha".into(), dep_pkg("ghcr.io/alpha", true)),
+                ("beta".into(), dep_pkg("ghcr.io/beta", false)),
+            ]),
+            r#"
+            import { orders } from alpha;
+            import { orders as betaOrders } from beta;
+            app Viewer {
+              use orders { required capability public; }
+              use betaOrders { required capability public; }
+            }
+            "#,
+        );
+        let root = unique_temp_dir("chunk5");
+        generate_ts_package(&graph, &root, "@example/chunk5").unwrap();
+        // Unused dependency APIs are tree-shaken away.
+        assert!(!root.join("apis/unused0").exists());
+        assert!(!root.join("apis/unused7").exists());
+        fs::write(
+            root.join("consumer.ts"),
+            r#"
+import { apps } from "./index.js";
+import type { ConnectedTrellisClient } from "@oatscenter/trellis";
+import type { GhcrIoAlphaOrdersOrderInput, GhcrIoAlphaOrdersOrder } from "./types/index.js";
+
+export async function call(client: ConnectedTrellisClient<typeof apps.Viewer.request>) {
+  // Reserved caller properties are qualified to `<api><Action>`.
+  const a: GhcrIoAlphaOrdersOrder = (await client.ghcrIoAlphaOrdersOrdersV1WatchAvailability({ id: "1" })).orThrow();
+  const b: GhcrIoAlphaOrdersOrder = (await client.ghcrIoAlphaOrdersOrdersV1Config({ id: "2" })).orThrow();
+  // Open output preserves unknown wire fields.
+  const _unknownField: unknown = a.futureWireField;
+  // Strict *Input rejects unknown properties at compile time.
+  // @ts-expect-error unknown property is rejected on strict OrderInput
+  const _bad: GhcrIoAlphaOrdersOrderInput = { id: "3", bogus: 123 };
+  return [a, b, _unknownField, _bad];
 }
 "#,
         )

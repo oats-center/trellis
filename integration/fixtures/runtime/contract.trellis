@@ -395,6 +395,11 @@ agent ConfiguredAgent {
   config greeting { title "Greeting"; description "What the app says first."; type string; default "hello"; }
   config limit { title "Limit"; description "Rows the app shows per page."; type int32; default 10; }
 }
+agent ConfiguredRichAgent {
+  use transport_growth { capability growth.extend; }
+  config greeting { title "Greeting"; description "What the app says first."; type string; default "hello"; }
+  config tags { title "Tags"; description "Default tags."; type list<string>; default ["alpha", "beta"]; }
+}
 device ConfiguredDevice {
   config site { title "Site"; description "Where the device is installed."; type string; }
   config interval { title "Interval"; description "Seconds between readings."; type int32; default 60; }
@@ -512,17 +517,19 @@ api finite@v1 {
   rpc HoldDeclared { input Value; output Value; errors [Rejected]; }
   rpc HoldCancelled { input Value; output Value; errors [Rejected]; }
   rpc HoldDeadline { input Value; output Value; errors [Rejected]; }
+  operation HoldDeclaredOp { input Value; output Value; errors [Rejected]; }
   capabilities {
     capability finite.invoke {
       title "Wait for a result";
       description "Execute the finite response fixture.";
       grants "The caller may receive a success or declared failure.";
-      allows { rpc HoldSuccess; rpc HoldDeclared; rpc HoldCancelled; rpc HoldDeadline; }
+      allows { rpc HoldSuccess; rpc HoldDeclared; rpc HoldCancelled; rpc HoldDeadline; operation HoldDeclaredOp; }
     }
   }
 }
 service FiniteProvider { implements finite; }
 service FiniteCaller { use finite { required capability finite.invoke; } }
+agent FiniteCallerAgent { use finite { required capability finite.invoke; } }
 
 service TransportGrowthSubject {
   implements liveprobe;

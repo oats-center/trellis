@@ -102,6 +102,13 @@ export type InferSchemaType<S> =
         ? StaticDecode<S>
         : unknown;
 
+/** Input value accepted by a schema or codec's `encode` method. */
+export type InferSchemaInputType<S> = S extends {
+  encode(value: infer T): unknown;
+}
+  ? T
+  : InferSchemaType<S>;
+
 export function schema<T>(raw: unknown): Schema<T> {
   return { schema: raw } as Schema<T>;
 }

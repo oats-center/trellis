@@ -660,6 +660,48 @@ impl AdminSession {
         Ok(())
     }
 
+    pub(crate) async fn declare_app_config(
+        &self,
+        client_id: &str,
+        request_id: &str,
+        evidence: trellis_rs::generated::PackageEvidence,
+    ) -> Result<(), TrellisTestError> {
+        self.auth
+            .config_apps_declare(&wire(serde_json::json!({
+                "clientId": client_id,
+                "requestId": request_id,
+                "packageEvidence": evidence,
+                "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
+            }))?)
+            .await
+            .map_err(|error| failure(TrellisTestStage::ClientLogin, error))?;
+        Ok(())
+    }
+
+    pub(crate) async fn set_app_config(
+        &self,
+        client_id: &str,
+        values: serde_json::Value,
+    ) -> Result<(), TrellisTestError> {
+        let target = serde_json::json!({ "clientId": client_id });
+        let current = self
+            .auth
+            .config_get(&wire(serde_json::json!({ "target": target }))?)
+            .await
+            .map_err(|error| failure(TrellisTestStage::ClientLogin, error))?;
+        self.auth
+            .config_set(&wire(serde_json::json!({
+                "target": target,
+                "values": values,
+                "secrets": {},
+                "expectedRevision": current.revision,
+                "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
+            }))?)
+            .await
+            .map_err(|error| failure(TrellisTestStage::ClientLogin, error))?;
+        Ok(())
+    }
+
     pub(crate) async fn provision_service_instance(
         &self,
         deployment_id: &str,

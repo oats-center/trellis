@@ -10,7 +10,7 @@ export const ADMIN_USERNAME = "admin";
 export type AdminClient = CallerRuntime<typeof adminParticipant>;
 
 function adminMethod<I, O>(
-  descriptor: { input: Codec<I>; output: Codec<O> },
+  descriptor: { input: Codec<unknown, I>; output: Codec<O, unknown> },
   call: (client: AdminClient, input: I) => Promise<O>,
 ) {
   return {

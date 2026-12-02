@@ -38,6 +38,9 @@ import { cursorItems, cursorPages } from "./pagination.ts";
 type CodecValue<T> = T extends { decode(value: unknown): infer TValue }
   ? TValue
   : never;
+type CodecInput<T> = T extends { encode(value: infer TValue): unknown }
+  ? TValue
+  : CodecValue<T>;
 type GeneratedCodec = Readonly<{ decode(value: unknown): unknown }>;
 type SelectedActionShape = {
   kind: "rpc" | "operation" | "event" | "live";
@@ -71,6 +74,7 @@ type OperationDescriptorFor<TAction> = {
   transfer: TAction extends { upload: true }
     ? { direction: "send" }
     : undefined;
+  errors: TAction extends { errors: infer TErrors } ? TErrors : undefined;
 };
 type SelectedDescriptor<TSelection> = TSelection extends {
   api: { actions: Readonly<Record<string, unknown>> };
@@ -116,21 +120,21 @@ type ActionMethod<TAction extends SelectedActionShape> =
               page: { nextCursor?: string };
             }
             ? ((
-                input: CodecValue<TAction["input"]>,
+                input: CodecInput<TAction["input"]>,
                 opts?: RequestOpts,
               ) => AsyncResult<RpcOutput<TAction>, BaseError>) & {
                 pages(
-                  input?: Omit<CodecValue<TAction["input"]>, "page">,
+                  input?: Omit<CodecInput<TAction["input"]>, "page">,
                   opts?: RequestOpts,
                 ): AsyncIterable<Result<RpcOutput<TAction>, BaseError>>;
                 items(
-                  input?: Omit<CodecValue<TAction["input"]>, "page">,
+                  input?: Omit<CodecInput<TAction["input"]>, "page">,
                   opts?: RequestOpts,
                 ): AsyncIterable<Result<TItem, BaseError>>;
               }
             : never
           : (
-              input: CodecValue<TAction["input"]>,
+              input: CodecInput<TAction["input"]>,
               opts?: RequestOpts,
             ) => AsyncResult<RpcOutput<TAction>, BaseError>
         : never
@@ -138,7 +142,7 @@ type ActionMethod<TAction extends SelectedActionShape> =
     : TAction["kind"] extends "operation"
       ? TAction["input"] extends GeneratedCodec
         ? ((
-            input: CodecValue<TAction["input"]>,
+            input: CodecInput<TAction["input"]>,
           ) => ReturnType<
             OperationInvoker<OperationDescriptorFor<TAction>>["input"]
           >) & {
@@ -149,7 +153,7 @@ type ActionMethod<TAction extends SelectedActionShape> =
         ? TAction["input"] extends GeneratedCodec
           ? TAction["event"] extends GeneratedCodec
             ? (
-                input: CodecValue<TAction["input"]>,
+                input: CodecInput<TAction["input"]>,
                 opts?: LiveSubscribeOpts,
               ) => AsyncResult<
                 LiveSubscription<CodecValue<TAction["event"]>>,
@@ -161,10 +165,10 @@ type ActionMethod<TAction extends SelectedActionShape> =
           ? TAction["payload"] extends GeneratedCodec
             ? TAction["direction"] extends "publish"
               ? ((
-                  event: CodecValue<TAction["payload"]>,
+                  event: CodecInput<TAction["payload"]>,
                 ) => AsyncResult<void, BaseError>) & {
                   prepare(
-                    event: CodecValue<TAction["payload"]>,
+                    event: CodecInput<TAction["payload"]>,
                   ): ReturnType<Trellis["prepare"]>;
                 }
               : (

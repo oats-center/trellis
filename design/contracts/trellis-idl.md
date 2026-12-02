@@ -259,7 +259,7 @@ available rather than feature flags.
 
 A `config NAME { ... }` member declares one setting Trellis keeps for the
 participant or app request. Each has a lowerCamelCase name, nonempty `title` and `description`, a `type`
-expression, and optionally a scalar `default`, `secret`, and `restart`.
+expression, and optionally a `default` (any JSON literal—scalar, list, or object—validated against the field's schema), `secret`, and `restart`.
 A field without a default is required, except that a field whose type allows
 null, directly or through aliases, defaults to null; an app's fields need
 defaults. A default must satisfy the field's JSON Schema, the same one Auth
@@ -298,7 +298,7 @@ deadline.
 
 Top-level declarations are models, enums, named scalar aliases, and API-scoped
 errors. Model fields use lower camel case and may be optional with `?`.
-Supported composition is named references, `list<T>`, `map<T>`, and `T | null`.
+Supported composition is named references, `list<T>`, `map<T>` (or `map<string, T>`), and `T | null`.
 There are no general unions/generics, defaults, duration payload type, patterns,
 or arbitrary string formats; a UUID or email is a `string`. `CursorQuery` and `CursorPage<T>`
 are the only reserved finite generic forms.
@@ -308,8 +308,9 @@ Scalars are `string`, `bool`, `int32`, `uint32`, `int64`, `uint64`, `number`,
 array, string, number, bool, or null) carried unchecked: its schema accepts
 anything, it takes no constraints, and it cannot be an event parameter or job
 key. An optional `json` field distinguishes absent from a present `null`. Constraints are `min_length`, `max_length`,
-`min`, `max`, `min_items`, and `max_items`. Constraints apply only through a
-package-level named type alias. Both SDKs enforce them, so handlers never see an
+`min`, `max`, `min_items`, and `max_items`. Constraints may be written either on
+a package-level named type alias or inline on a field or type expression (and
+alias compatibility compares structurally through aliases). Both SDKs enforce them, so handlers never see an
 out-of-bounds input and a violation is `ValidationError`: generated TypeScript
 codecs check declared limits when decoding and encoding (a provider rejects the
 request before its handler runs, and a caller refuses to send it), and Rust

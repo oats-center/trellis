@@ -235,7 +235,7 @@ if (options.role !== "client") {
     if (result.state !== "completed" || result.result?.value !== input.value) {
       throw new Error("Private job did not complete correctly");
     }
-    return await op.complete(result.result).orThrow();
+    return await op.complete({ value: result.result.value }).orThrow();
   });
   await service.handleAwaitCancellation(async ({ input, op, signal }) => {
     await op.progress(input).orThrow();
@@ -251,7 +251,7 @@ if (options.role !== "client") {
     if (result.state !== "completed" || !result.result) {
       throw new Error("Object-dependent job did not complete");
     }
-    return await op.complete(result.result).orThrow();
+    return await op.complete({ value: result.result.value }).orThrow();
   });
   await service.handleQueueKeyed(async ({ input, op }) => {
     const job = await service.jobs.keyedWork.create(input).orThrow();
@@ -261,7 +261,9 @@ if (options.role !== "client") {
         `Contended job did not complete correctly: ${JSON.stringify(result)}`,
       );
     }
-    return await op.complete(result.result).orThrow();
+    return await op
+      .complete({ key: result.result.key, value: result.result.value })
+      .orThrow();
   });
   await service.handleAwaitSignal(async ({ op }) => {
     await op.started().orThrow();
@@ -303,7 +305,7 @@ if (options.role !== "client") {
         object.error.getContext().reason !== "not_found"
       )
         throw object.error;
-      await service.publishChanged(job.payload).orThrow();
+      await service.publishChanged({ value: job.payload.value }).orThrow();
       return err(new RetryJobError());
     }
     return ok({ value: await digest(await object.bytes().orThrow()) });
