@@ -2671,7 +2671,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-models"
-version = "0.100.0-rc.59"
+version = "0.100.0-rc.60"
 dependencies = [
  "serde",
  "serde_json",
@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-protocol"
-version = "0.100.0-rc.59"
+version = "0.100.0-rc.60"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
@@ -2728,7 +2728,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-rs"
-version = "0.100.0-rc.59"
+version = "0.100.0-rc.60"
 dependencies = [
  "async-nats",
  "base64 0.23.1",

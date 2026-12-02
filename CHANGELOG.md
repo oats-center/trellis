@@ -8,6 +8,17 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.100.0-rc.60] - 2026-12-02
+
+### Changed
+
+- **Breaking (pre-release v1 baseline consolidation):** Consolidated all Trellis-owned format, migration, lockfile, token, and ABI baselines to version `1` ahead of the first `0.100.0` release: independent SQLite subsystem migrations (`V1000`–`V5000` to `V1`, removing cross-subsystem version bands), service bundle container format (`2` to `1`), durable Operation record representation (`2` to `1`), `trellis.lock` format (`3` to `1`), signed avatar token version byte (`3` to `1`), and generated Rust SDK ABI (`2` to `1`).
+- Removed pre-release compatibility shims and obsolete fixtures (`[auth.local_identity]` config rejection shim, retired `trellis.rust-models.v1` snapshot handling, and unused authorization-trust testkit fixtures), and documented the release compatibility policy requiring human review and approval for public format or version changes and automatic forward migration and backwards compatibility after `0.100.0`.
+
+### Fixed
+
+- Hardened multi-node (`[nats] replicas > 1`) NATS cluster startup and readiness checks to tolerate transient JetStream peer-offline (`10005`), account-propagation (`10039`), and request-timeout windows while cluster members converge before provisioning streams and KV buckets.
+
 ## [0.100.0-rc.59] - 2026-12-01
 
 ### Added
