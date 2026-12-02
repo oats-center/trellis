@@ -5,6 +5,7 @@ use super::Administration;
 use crate::platform::auth::blocking;
 use crate::platform::auth::rpc::{requested_id, DEPLOYMENT_KINDS, PRINCIPAL_KINDS};
 use std::sync::Arc;
+use trellis_protocol::model::IdKind;
 
 use crate::platform::auth::sqlite::Connection;
 use rusqlite::{params, OptionalExtension};
@@ -250,7 +251,8 @@ pub(crate) fn register_credential_rpc<P: ParticipantDescriptor>(
          actor: &str,
          verified: &AuthenticatedCaller,
          input: &AuthDelegationReviewRequest| store.transaction(|connection| {
-            let delegation = read_delegation(connection, &input.delegation_id.to_string())?;
+            let delegation_id = requested_id(&input.delegation_id, &[IdKind::OauthGrant])?;
+            let delegation = read_delegation(connection, &delegation_id)?;
             if delegation.principal_id.to_string() != actor {
                 if !verified.holds(Administration::ManagePrincipals.capability_id()) {
                     return Err(AuthError::Denied);
@@ -1213,16 +1215,17 @@ pub(super) fn kick_connection(
             &identity.actor,
             Administration::ManagePrincipals,
         )?;
+        let attachment_id = requested_id(&input.attachment_id, &[IdKind::Attachment])?;
         let (server, client, session, state): (String, u64, String, String) = connection
             .query_row(
                 "SELECT server_id,broker_client_id,authorization_session_id,state \
                 FROM auth_attachments \
                 WHERE attachment_id=?1",
-                [input.attachment_id.to_string()],
+                [&attachment_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?
-            .ok_or_else(|| AuthError::NotFound(format!("no connection {}", input.attachment_id)))?;
+            .ok_or_else(|| AuthError::NotFound(format!("no connection {attachment_id}")))?;
         if state == "closed" {
             return Err(AuthError::Invalid(format!(
                 "connection {} is already closed",
@@ -1541,7 +1544,8 @@ pub(super) fn revoke_delegation(
         input,
         now,
         |connection| {
-            let delegation = read_delegation(connection, &input.delegation_id.to_string())?;
+            let delegation_id = requested_id(&input.delegation_id, &[IdKind::OauthGrant])?;
+            let delegation = read_delegation(connection, &delegation_id)?;
             if delegation.principal_id.to_string() != identity.actor {
                 if !verified.holds(Administration::ManagePrincipals.capability_id()) {
                     return Err(AuthError::Denied);

@@ -4512,33 +4512,34 @@ export class TrellisServiceRuntime extends Trellis<RuntimeApi, TrellisMode> {
               })
               .take();
             if (isErr(reopened)) return;
-            runtime.transferGrant = reopened.grant;
-            runtime.uploadState = {
-              stagingKey: reopened.storageKey,
-              state: "pending",
-            };
-            const current = await this.loadOperationRecord(runtime.id);
-            if (!current || !this.#ownsOperation(current, fence)) {
-              reopened.release?.();
-              runtime.cancellation.abort("operation ownership lost");
-              return;
-            }
-            runtime.revision = current.revision;
-            runtime.snapshot = { ...current.snapshot };
-            delete runtime.snapshot.transfer;
-            runtime.snapshot.revision++;
-            runtime.snapshot.updatedAt = now();
+            let transferredOwnership = false;
             try {
+              runtime.transferGrant = reopened.grant;
+              runtime.uploadState = {
+                stagingKey: reopened.storageKey,
+                state: "pending",
+              };
+              const current = await this.loadOperationRecord(runtime.id);
+              if (!current || !this.#ownsOperation(current, fence)) {
+                runtime.cancellation.abort("operation ownership lost");
+                return;
+              }
+              runtime.revision = current.revision;
+              runtime.snapshot = { ...current.snapshot };
+              delete runtime.snapshot.transfer;
+              runtime.snapshot.revision++;
+              runtime.snapshot.updatedAt = now();
               await this.saveOperationRecord(runtime);
-            } catch (error) {
-              reopened.release?.();
-              throw error;
+              if (this.#operationRecoveryAbort.signal.aborted) {
+                return;
+              }
+              this.#operationTransferSessions.set(runtime.id, reopened);
+              transferredOwnership = true;
+            } finally {
+              if (!transferredOwnership) {
+                reopened.release?.();
+              }
             }
-            if (this.#operationRecoveryAbort.signal.aborted) {
-              reopened.release?.();
-              return;
-            }
-            this.#operationTransferSessions.set(runtime.id, reopened);
             startLeaseHeartbeat(runtime, fence);
             watchCancellation(runtime, fence);
             void scheduleHandler(

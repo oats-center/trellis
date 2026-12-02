@@ -1253,7 +1253,36 @@ class RuntimeOperationRef<
           if (options?.signal?.aborted) {
             return cancelAborted();
           }
-          const snapshot = await this.#controlSnapshot("cancel").take();
+          const request = this.#controlSnapshot("cancel").take();
+          const snapshot = options?.signal
+            ? await new Promise<
+                Awaited<typeof request> | ReturnType<typeof cancelAborted>
+              >((resolve) => {
+                const signal = options.signal!;
+                if (signal.aborted) {
+                  resolve(cancelAborted());
+                  return;
+                }
+                const onAbort = () => resolve(cancelAborted());
+                signal.addEventListener("abort", onAbort, { once: true });
+                void request.then(
+                  (value) => {
+                    signal.removeEventListener("abort", onAbort);
+                    resolve(value);
+                  },
+                  (cause) => {
+                    signal.removeEventListener("abort", onAbort);
+                    resolve(
+                      err(
+                        cause instanceof UnexpectedError
+                          ? cause
+                          : new UnexpectedError({ cause }),
+                      ),
+                    );
+                  },
+                );
+              })
+            : await request;
           if (isErr(snapshot)) return snapshot;
           if (isTerminalState(snapshot.state)) return ok(snapshot);
           const delayMs = backoff.failed();

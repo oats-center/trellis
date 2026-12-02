@@ -518,15 +518,16 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Build runtime binaries with the selected profile
-        run: |
-          set -euo pipefail
-          docker buildx build --pull \
-            --cache-from "type=gha,scope=arm64-${RUNTIME_PROFILE}" \
-            --cache-to "type=gha,mode=max,scope=arm64-${RUNTIME_PROFILE}" \
-            --build-arg BUILD_PROFILE="$RUNTIME_PROFILE" \
-            --file crates/runtime/Containerfile.build \
-            --output "type=local,dest=$RUNNER_TEMP/release" \
-            .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: crates/runtime/Containerfile.build
+          pull: true
+          build-args: |
+            BUILD_PROFILE=${{ env.RUNTIME_PROFILE }}
+          cache-from: type=gha,scope=arm64-${{ env.RUNTIME_PROFILE }}
+          cache-to: type=gha,mode=max,scope=arm64-${{ env.RUNTIME_PROFILE }}
+          outputs: type=local,dest=${{ runner.temp }}/release
 
       - uses: actions/upload-artifact@v7
         with:

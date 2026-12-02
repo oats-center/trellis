@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { RuntimeAuthorizationTrust } from "../auth/authority.ts";
 import { base64urlDecode, base64urlEncode, sha256 } from "../auth/utils.ts";
 import { codecs } from "../generated_support.ts";
+import { parseId } from "../values.ts";
 import { AuthError } from "../errors/AuthError.ts";
 
 /** Exact native credential identity, independent of the application's request descriptor. */
@@ -114,20 +115,22 @@ export function validateNativeScope(scope: NativeCredentialScope): void {
     throw invalid(
       `issuer '${scope.issuer}' must be an https origin (http only on loopback) without a trailing slash`,
     );
-  // The installation ID has its kind's prefix; the credential handle is a
-  // bare ULID the client makes for its own store, as the Rust SDK's is.
-  for (const [field, codec] of [
-    ["instanceId", codecs.ulid],
-    ["credentialHandle", codecs.bareUlid],
-  ] as const) {
-    try {
-      codec.decode(scope[field]);
-    } catch (cause) {
-      throw invalid(
-        `${field} '${scope[field]}' is not a ULID: ${cause instanceof Error ? cause.message : String(cause)}`,
-        cause,
-      );
-    }
+  // The installation ID has its kind's prefix (`IN`); the credential handle is
+  // a bare ULID the client makes for its own store, as the Rust SDK's is.
+  const parsedInstance = parseId(scope.instanceId, "installation");
+  if (parsedInstance.isErr()) {
+    throw invalid(
+      `instanceId '${scope.instanceId}' is not an installation ID: ${parsedInstance.error.message}`,
+      parsedInstance.error,
+    );
+  }
+  try {
+    codecs.bareUlid.decode(scope.credentialHandle);
+  } catch (cause) {
+    throw invalid(
+      `credentialHandle '${scope.credentialHandle}' is not a ULID: ${cause instanceof Error ? cause.message : String(cause)}`,
+      cause,
+    );
   }
   let account = false;
   try {

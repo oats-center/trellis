@@ -241,3 +241,24 @@ fn ordinary_user_can_revoke_own_grant_but_cannot_revoke_another_login() {
         Err(AuthError::Denied)
     ));
 }
+
+#[test]
+fn connection_kick_rejects_wrong_id_kind() {
+    let f = fixture();
+    let input = AuthConnectionsKickRequest {
+        attachment_id: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::OauthGrant,
+        )
+        .into(),
+        idempotency_key: trellis_protocol::model::Ulid::generate_for(
+            trellis_protocol::model::IdKind::IdempotencyKey,
+        )
+        .into(),
+        extra: Default::default(),
+    };
+    let identity = mutation(&f.admin, &input);
+    assert!(matches!(
+        kick_connection(&f.store, &identity, &input, NOW + 1),
+        Err(AuthError::Invalid(_))
+    ));
+}

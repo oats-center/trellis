@@ -49,10 +49,7 @@ export function secondsFromRetirementHours(
   ) {
     return originalSeconds;
   }
-  return Math.max(
-    3600,
-    Math.round((Number.isFinite(hours) ? hours : 1) * 3600),
-  );
+  return Math.max(60, Math.round((Number.isFinite(hours) ? hours : 1) * 3600));
 }
 
 /** Plain description of an offline retirement interval for sub-hour and fractional hours. */

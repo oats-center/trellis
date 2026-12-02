@@ -86,13 +86,12 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
     let materializing: Materializing = Arc::default();
     let submit_store = Arc::clone(&store);
     let submit_operational = operational.clone();
-    let submit_materializing = Arc::clone(&materializing);
     provider.register_service_updates_submit(move |context, input| {
         let store = Arc::clone(&submit_store);
         let operational = submit_operational.clone();
-        let materializing = Arc::clone(&submit_materializing);
         async move {
             let actor = caller(&context, None).map_err(rpc_error)?;
+            let decider = actor.clone();
             let session = context
                 .request()
                 .verified_request()
@@ -100,7 +99,7 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                 .ok_or_else(|| rpc_error(AuthError::Denied))?;
             let now = crate::clock::unix_now();
             let saved = Arc::clone(&store);
-            let (update, enforcement) = blocking(move || {
+            let (mut update, enforcement) = blocking(move || {
                 submit(
                     &saved,
                     &actor,
@@ -111,24 +110,30 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
             })
             .await
             .map_err(rpc_error)?;
-            let _guard = enforcement
-                .as_ref()
-                .map(|_| MaterializingGuard::start(&materializing, update.update_id.to_string()));
-            materialize(&store, &operational, &update, now).await?;
             if let Some(scope) = enforcement {
+                let deployment = update.deployment_id.to_string();
+                super::resources::prepare_for_instance(&store, &operational, &deployment, now)
+                    .await
+                    .map_err(rpc_error)?;
+                let update_id = update.update_id.to_string();
                 let notify_store = Arc::clone(&store);
-                blocking(move || {
+                update = blocking(move || {
                     notify_store.transaction(|connection| {
-                        SqliteAuthorizationStore::policy_changed(connection, &scope, now)?;
-                        super::revocation::defer_caller_enforcement(
-                            connection, &session, &scope, now,
-                        )
+                        finalize_reconciled_update(
+                            connection,
+                            &update_id,
+                            &decider,
+                            now,
+                            &scope,
+                            Some(&session),
+                            now,
+                        )?;
+                        read_update(connection, &notify_store, &update_id)
                     })
                 })
                 .await
                 .map_err(rpc_error)?;
             }
-            drop(_guard);
             Ok(AuthServiceUpdateResponse {
                 update,
                 extra: Default::default(),
@@ -307,16 +312,57 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
             let now = crate::clock::unix_now();
             let saved = Arc::clone(&store);
             let engine = Arc::clone(&oauth);
-            let (response, enforcement) =
+            let decision = input.decision.clone();
+            let idempotency_actor = identity.actor.clone();
+            let idempotency_request_id = identity.request_id.clone();
+            let (mut response, mut enforcement) =
                 blocking(move || decide(&saved, engine.server.store(), &identity, &input, now))
                     .await
                     .map_err(rpc_error)?;
-            materialize(&store, &operational, &response.update, now).await?;
-            if let Some(scope) = enforcement {
+            if enforcement.is_none() && decision == AuthDecision::Approved {
+                let check_store = Arc::clone(&store);
+                let check_update_id = response.update.update_id.to_string();
+                let (live_update, pending) = blocking(move || {
+                    check_store.transaction(|connection| {
+                        Ok((
+                            read_update(connection, &check_store, &check_update_id)?,
+                            pending_resource_reconcile(connection, &check_update_id)?,
+                        ))
+                    })
+                })
+                .await
+                .map_err(rpc_error)?;
+                response.update = live_update;
+                enforcement = pending;
+            }
+            if let Some((decided_by, scope)) = enforcement {
+                let deployment = response.update.deployment_id.to_string();
+                super::resources::prepare_for_instance(&store, &operational, &deployment, now)
+                    .await
+                    .map_err(rpc_error)?;
+                let update_id = response.update.update_id.to_string();
                 let notify_store = Arc::clone(&store);
-                blocking(move || {
+                response = blocking(move || {
                     notify_store.transaction(|connection| {
-                        SqliteAuthorizationStore::policy_changed(connection, &scope, now).map(drop)
+                        finalize_reconciled_update(
+                            connection,
+                            &update_id,
+                            &decided_by,
+                            now,
+                            &scope,
+                            None,
+                            now,
+                        )?;
+                        let finalized = AuthServiceUpdateResponse {
+                            update: read_update(connection, &notify_store, &update_id)?,
+                            extra: Default::default(),
+                        };
+                        connection.execute(
+                            "UPDATE auth_idempotency_results SET result_json=?1 \
+                            WHERE purpose='rpc.serviceUpdates.decide' AND signer_id=?2 AND request_id=?3",
+                            params![json(&finalized)?, idempotency_actor, idempotency_request_id],
+                        )?;
+                        Ok(finalized)
                     })
                 })
                 .await
@@ -328,26 +374,142 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
     });
 }
 
-/// Create storage the newly installed revision declares, through the same owner
-/// as instance provisioning. A failure leaves the committed update applied;
-/// approving it again retries the materialization.
-async fn materialize(
+/// Persists pending resource reconciliation for an approved service update so
+/// the update stays `pending` until storage is ready and `policy_changed` is
+/// durably queued.
+fn enqueue_resource_reconcile(
+    connection: &Connection,
+    update_id: &str,
+    deployment_id: &str,
+    decided_by: &str,
+    scope: &EnforcementScope,
+    now: i64,
+) -> Result<(), AuthError> {
+    let (scope_kind, scope_id) = match scope {
+        EnforcementScope::Deployment(id) => ("deployment", id.as_str()),
+        EnforcementScope::Principal(id) => ("principal", id.as_str()),
+        _ => return Err(AuthError::Unavailable),
+    };
+    super::revocation::enqueue_effect(
+        connection,
+        "resource_reconcile",
+        &serde_json::json!({
+            "updateId": update_id,
+            "deploymentId": deployment_id,
+            "decidedBy": decided_by,
+            "decidedAt": now,
+            "scopeKind": scope_kind,
+            "scopeId": scope_id,
+        }),
+        None,
+        now,
+    )?;
+    Ok(())
+}
+
+/// Returns any pending `resource_reconcile` post-commit action for `update_id`.
+fn pending_resource_reconcile(
+    connection: &Connection,
+    update_id: &str,
+) -> Result<Option<(String, EnforcementScope)>, AuthError> {
+    let payload: Option<String> = connection
+        .query_row(
+            "SELECT payload_json FROM auth_post_commit_actions \
+            WHERE kind='resource_reconcile' AND json_extract(payload_json, '$.updateId')=?1 \
+            ORDER BY action_id DESC LIMIT 1",
+            [update_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload) = payload else {
+        return Ok(None);
+    };
+    let payload: Value = decode(&payload)?;
+    let decided_by = payload["decidedBy"]
+        .as_str()
+        .ok_or(AuthError::Unavailable)?
+        .to_owned();
+    let scope = match (payload["scopeKind"].as_str(), payload["scopeId"].as_str()) {
+        (Some("deployment"), Some(id)) => EnforcementScope::Deployment(id.to_owned()),
+        (Some("principal"), Some(id)) => EnforcementScope::Principal(id.to_owned()),
+        _ => return Err(AuthError::Unavailable),
+    };
+    Ok(Some((decided_by, scope)))
+}
+
+/// Atomically marks a pending service update `applied`, queues its durable
+/// policy-change enforcement, and removes any pending `resource_reconcile`
+/// post-commit action for the same update.
+pub(super) fn finalize_reconciled_update(
+    connection: &Connection,
+    update_id: &str,
+    decided_by: &str,
+    decided_at: i64,
+    scope: &EnforcementScope,
+    defer_session: Option<&str>,
+    now: i64,
+) -> Result<(), AuthError> {
+    let changed = connection.execute(
+        "UPDATE auth_service_updates SET state='applied',decided_at=?2,decided_by=?3,\
+        revision=revision+1 WHERE update_id=?1 AND state='pending'",
+        params![update_id, decided_at, decided_by],
+    )?;
+    let deleted = connection.execute(
+        "DELETE FROM auth_post_commit_actions \
+        WHERE kind='resource_reconcile' AND json_extract(payload_json, '$.updateId')=?1",
+        [update_id],
+    )?;
+    if changed > 0 || deleted > 0 {
+        SqliteAuthorizationStore::policy_changed(connection, scope, now)?;
+        if let Some(session) = defer_session {
+            super::revocation::defer_caller_enforcement(connection, session, scope, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Completes a persisted `resource_reconcile` effect in the background outbox
+/// worker when the originating RPC failed or the server restarted mid-approval.
+pub(super) async fn process_resource_reconcile(
     store: &Arc<SqliteAuthorizationStore>,
     operational: &async_nats::Client,
-    update: &AuthServiceUpdate,
+    payload: &serde_json::Value,
     now: i64,
-) -> Result<(), trellis_rs::service::ServerError> {
-    if update.state != AuthServiceUpdateState::Applied {
-        return Ok(());
-    }
-    super::resources::prepare_for_instance(
-        store,
-        operational,
-        &update.deployment_id.to_string(),
-        now,
-    )
+) -> Result<(), AuthError> {
+    let update_id = payload["updateId"]
+        .as_str()
+        .ok_or(AuthError::Denied)?
+        .to_owned();
+    let deployment_id = payload["deploymentId"]
+        .as_str()
+        .ok_or(AuthError::Denied)?
+        .to_owned();
+    let decided_by = payload["decidedBy"]
+        .as_str()
+        .unwrap_or("automatic")
+        .to_owned();
+    let decided_at = payload["decidedAt"].as_i64().unwrap_or(now);
+    let scope = match (payload["scopeKind"].as_str(), payload["scopeId"].as_str()) {
+        (Some("deployment"), Some(id)) => EnforcementScope::Deployment(id.to_owned()),
+        (Some("principal"), Some(id)) => EnforcementScope::Principal(id.to_owned()),
+        _ => return Err(AuthError::Denied),
+    };
+    super::resources::prepare_for_instance(store, operational, &deployment_id, now).await?;
+    let store = Arc::clone(store);
+    blocking(move || {
+        store.transaction(|connection| {
+            finalize_reconciled_update(
+                connection,
+                &update_id,
+                &decided_by,
+                decided_at,
+                &scope,
+                None,
+                now,
+            )
+        })
+    })
     .await
-    .map_err(rpc_error)
 }
 
 /// The caller's own service instance: `(instance, deployment, installed revision)`.
@@ -912,7 +1074,7 @@ fn requests_access(changes: &AuthServiceUpdateChanges) -> bool {
         || !changes.accepted_used_apis.is_empty()
 }
 
-fn submit(
+pub(super) fn submit(
     store: &SqliteAuthorizationStore,
     principal: &str,
     submitted: &str,
@@ -955,6 +1117,20 @@ fn submit(
             )));
         }
         let candidate = Candidate::compile(evidence, &participant)?;
+        let pending_reconcile: Option<String> = connection
+            .query_row(
+                "SELECT update_id FROM auth_service_updates \
+                WHERE deployment_id=?1 AND participant_digest=?2 AND state='pending' \
+                ORDER BY update_id DESC LIMIT 1",
+                params![deployment, candidate.digest],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(pending_id) = pending_reconcile {
+            if let Some((_, scope)) = pending_resource_reconcile(connection, &pending_id)? {
+                return Ok((read_update(connection, store, &pending_id)?, Some(scope)));
+            }
+        }
         let running: String = connection.query_row(
             "SELECT participant_digest FROM auth_installed_participants \
             WHERE participant_id=?1 AND revision=?2",
@@ -1139,12 +1315,16 @@ fn apply(
             params![instance, installed.revision, now],
         )?;
     }
-    connection.execute(
-        "UPDATE auth_service_updates SET state='applied',decided_at=?2,decided_by=?3,\
-        revision=revision+1 WHERE update_id=?1",
-        params![update, now, identity.actor],
+    let scope = EnforcementScope::Deployment(deployment.clone());
+    enqueue_resource_reconcile(
+        connection,
+        update,
+        &deployment,
+        &identity.actor,
+        &scope,
+        now,
     )?;
-    Ok(EnforcementScope::Deployment(deployment))
+    Ok(scope)
 }
 
 /// Install a built-in's changed build for the instance holding `identity_key_id`,
@@ -1193,7 +1373,7 @@ pub(super) fn upgrade_builtin(
     let scope = apply(
         connection, store, &identity, &update, &candidate, &changes, &current, now,
     )?;
-    SqliteAuthorizationStore::policy_changed(connection, &scope, now).map(drop)
+    finalize_reconciled_update(connection, &update, administrator, now, &scope, None, now)
 }
 
 /// The capabilities an installed revision of this deployment selects for its
@@ -1244,13 +1424,19 @@ fn selected_capabilities(
     Ok(selected)
 }
 
-fn decide(
+pub(super) fn decide(
     store: &SqliteAuthorizationStore,
     storage: &super::oauth::storage::OAuthStorage,
     identity: &Mutation,
     input: &AuthServiceUpdateDecideRequest,
     now: i64,
-) -> Result<(AuthServiceUpdateResponse, Option<EnforcementScope>), AuthError> {
+) -> Result<
+    (
+        AuthServiceUpdateResponse,
+        Option<(String, EnforcementScope)>,
+    ),
+    AuthError,
+> {
     let mut enforcement = None;
     let response = store.mutate(
         identity,
@@ -1300,14 +1486,32 @@ fn decide(
                         |row| row.get(0),
                     )
                     .optional()?;
-                enforcement = Some(match claim_principal {
-                    Some(principal) => EnforcementScope::Principal(principal),
-                    None => EnforcementScope::Deployment(deployment),
-                });
+                enforcement = Some((
+                    identity.actor.clone(),
+                    match claim_principal {
+                        Some(principal) => EnforcementScope::Principal(principal),
+                        None => EnforcementScope::Deployment(deployment),
+                    },
+                ));
                 return Ok(AuthServiceUpdateResponse {
                     update: read_update(connection, store, &update)?,
                     extra: Default::default(),
                 });
+            }
+            if state == "pending" {
+                if let Some((decided_by, scope)) = pending_resource_reconcile(connection, &update)?
+                {
+                    if input.decision == AuthDecision::Approved {
+                        enforcement = Some((decided_by, scope));
+                        return Ok(AuthServiceUpdateResponse {
+                            update: read_update(connection, store, &update)?,
+                            extra: Default::default(),
+                        });
+                    }
+                    return Err(AuthError::Invalid(format!(
+                        "service update {update} is already approved and installing storage"
+                    )));
+                }
             }
             if state != "pending" {
                 return Err(AuthError::Invalid(format!(
@@ -1327,17 +1531,20 @@ fn decide(
             }
             if input.decision == AuthDecision::Approved && claim_waiting(connection, &deployment)? {
                 let candidate = Candidate::compile(decode(&evidence)?, &participant)?;
-                enforcement = Some(approve_claim(
-                    connection,
-                    store,
-                    storage,
-                    identity,
-                    input,
-                    &deployment,
-                    &update,
-                    &candidate,
-                    now,
-                )?);
+                enforcement = Some((
+                    identity.actor.clone(),
+                    approve_claim(
+                        connection,
+                        store,
+                        storage,
+                        identity,
+                        input,
+                        &deployment,
+                        &update,
+                        &candidate,
+                        now,
+                    )?,
+                ));
                 return Ok(AuthServiceUpdateResponse {
                     update: read_update(connection, store, &update)?,
                     extra: Default::default(),
@@ -1383,9 +1590,12 @@ fn decide(
                     &identity.actor,
                     changes.added_capabilities.iter().map(AsRef::as_ref),
                 )?;
-                enforcement = Some(apply(
-                    connection, store, identity, &update, &candidate, &changes, &current, now,
-                )?);
+                enforcement = Some((
+                    identity.actor.clone(),
+                    apply(
+                        connection, store, identity, &update, &candidate, &changes, &current, now,
+                    )?,
+                ));
             } else {
                 connection.execute(
                     "UPDATE auth_service_updates SET state='rejected',decided_at=?2,\
@@ -1416,7 +1626,7 @@ type UpdateRow = (
     u64,
 );
 
-fn read_update(
+pub(super) fn read_update(
     connection: &Connection,
     store: &SqliteAuthorizationStore,
     update: &str,
@@ -1725,11 +1935,20 @@ fn approve_claim(
     // starts with them when it connects as the new instance.
     super::config::adopt_claim(connection, storage, claim, &deployment)?;
     connection.execute(
-        "UPDATE auth_service_updates SET deployment_id=?2,instance_id=?3,state='applied',\
-        decided_at=?4,decided_by=?5,revision=revision+1 WHERE update_id=?1",
-        params![update, deployment, instance, now, identity.actor],
+        "UPDATE auth_service_updates SET deployment_id=?2,instance_id=?3 \
+        WHERE update_id=?1",
+        params![update, deployment, instance],
     )?;
-    Ok(EnforcementScope::Principal(principal))
+    let scope = EnforcementScope::Principal(principal);
+    enqueue_resource_reconcile(
+        connection,
+        update,
+        &deployment,
+        &identity.actor,
+        &scope,
+        now,
+    )?;
+    Ok(scope)
 }
 
 pub(super) fn create_claim(
