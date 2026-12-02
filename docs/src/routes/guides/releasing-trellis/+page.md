@@ -286,17 +286,28 @@ this bootstrap package. Then configure the crate's trusted publisher for
 release workflow remains OIDC-only and publishes the accepted release package at
 its real version after the acceptance gate passes.
 
-### Database schema baselines
+### Schema baselines and public format versions
 
-Before the first release, each independently migrated schema has exactly one
+All five independent runtime SQLite schemas start at `V1`, and all public
+formats, wire protocols, encrypted containers, `trellis.lock`, signed tokens,
+and generated SDK ABIs start at version `1` (`1`, `v1`, `V1`) for the first
+release (`0.100.0`). Any change to these public format or version numbers
+requires careful human review and explicit human approval.
+
+Before the first release, each independently migrated schema has a single `V1`
 initialization migration. Schema changes edit that baseline in place and use
 fresh development and test databases; do not append migrations to carry an
 earlier pre-release database forward, and older pre-release schema revisions are
 unsupported. The migration runners, history/checksum validation, checks, and
 baseline files are retained infrastructure, and ordinary restarts of a database
-created from the current baseline keep their data without reapplying schema. At
-the first release, freeze each shipped baseline; from then on, schema changes
-add new ordered migrations instead of editing a shipped one.
+created from the current baseline keep their data without reapplying schema.
+
+At the first release (`0.100.0`), freeze every shipped `V1` baseline and `v1`
+format. After that release, all schema, storage, export/backup, and format
+changes must be automatically migrated forward and remain backwards compatible
+unless breaking compatibility is explicitly approved by the human: SQL changes
+add ordered migrations (`V2`, `V3`, ...) instead of editing a shipped baseline,
+and format changes convert earlier shipped formats automatically.
 
 ### Upgrades from the previous release
 
@@ -307,7 +318,7 @@ refused at startup with a message that names both releases, for example:
 
 ```text
 Trellis 0.100.0-rc.55 can't upgrade the installation's platform database, made by
-Trellis 0.100.0-rc.54: its schema migration V1000__platform_init differs from this
+Trellis 0.100.0-rc.54: its schema migration V1__platform_init differs from this
 release's. Start it with Trellis 0.100.0-rc.54, or create a new installation
 ```
 

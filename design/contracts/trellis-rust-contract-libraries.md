@@ -34,7 +34,7 @@ types. Generated packages depend only on `trellis-rs` among Trellis crates:
 `trellis_rs::protocol`, and generated code names protocol types through that
 path. A `trellis-rs` that links a path, git, or alternate-registry
 `trellis-protocol` with no workspace `[patch]` therefore gives the generated
-package that exact crate, never a second copy whose types differ. Their serialization remains unchanged. Generated Rust ABI 2 requires this
+package that exact crate, never a second copy whose types differ. Their serialization remains unchanged. Generated Rust ABI 1 requires this
 shared support; regenerate packages with the matching CLI and SDK instead of
 adding compatibility definitions. This is a Rust support-ABI change, not a wire
 protocol version change.

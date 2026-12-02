@@ -70,7 +70,7 @@ cycles are allowed; package dependency cycles, wildcard/transitive lookup,
 suffix matching, escaping paths, duplicate canonical files, and multiple
 versions of one package identity in a resolved graph are errors.
 
-`trellis.lock` format 3 keys each package by its full identity and records
+`trellis.lock` format 1 keys each package by its full identity and records
 exact versions, semantic and distribution digests, direct edges by full
 identity, and acquisition locations; a registry package records the workspace
 it was pulled from, which is always its own (the built-in package's is

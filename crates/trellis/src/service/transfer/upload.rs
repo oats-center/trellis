@@ -395,7 +395,7 @@ mod tests {
     fn session(window_bytes: u64) -> UploadTransferSession {
         let grant: super::super::protocol::UploadTransferGrant =
             serde_json::from_value(serde_json::json!({
-                "format": "trellis.transfer.v2",
+                "format": "trellis.transfer.v1",
                 "type": "UploadTransferGrant",
                 "direction": "send",
                 "service": "fixture",

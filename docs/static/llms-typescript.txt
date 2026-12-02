@@ -539,10 +539,6 @@ shows the approval screen.
 capabilities the user has never been asked about, such as ones a new app
 version added. It asks once: declining keeps the app on its current grant and
 doesn't ask again on later loads. Asks on page load always redirect.
-Browser IndexedDB version 3 persists only the initiating session seed, nullable
-login metadata, pending signed intent/intent ID, and generation tombstone, keyed
-by canonical origin plus stable participant ID; compare-and-swap fences prevent
-stale tabs from overwriting newer state.
 
 `onAuthRequired` receives `loginUrl` and `mode: "browser"`; caller-owned
 navigation may return `{ status: "handled" }`. Use the connected client's

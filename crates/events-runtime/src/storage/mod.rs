@@ -278,7 +278,7 @@ impl EventsStore {
             .connection
             .lock()
             .map_err(|_| EventsStoreError::Poisoned)?;
-        connection.execute_batch(include_str!("sqlite/V4000__events_init.sql"))?;
+        connection.execute_batch(include_str!("sqlite/V1__events_init.sql"))?;
         let projection_id = format!("{}-{}", std::process::id(), now_timestamp_string());
         connection.execute(
             "INSERT OR IGNORE INTO events_projection_metadata (key, value) \

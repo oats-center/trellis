@@ -402,7 +402,7 @@ mod bundle {
             serde_json::to_vec(&manifest).unwrap(),
         ));
         let mut content = b"TRELLIS-SERVICE\n".to_vec();
-        content.extend_from_slice(&2u32.to_be_bytes());
+        content.extend_from_slice(&1u32.to_be_bytes());
         for (name, bytes) in entries {
             content.extend_from_slice(&u16::try_from(name.len()).unwrap().to_be_bytes());
             content.extend_from_slice(name.as_bytes());
@@ -1841,7 +1841,7 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
     // A container format no Trellis writes, which this one cannot frame.
     let later_format = {
         let mut content = bundle::content(moving_entries.clone());
-        content[16..20].copy_from_slice(&3u32.to_be_bytes());
+        content[16..20].copy_from_slice(&2u32.to_be_bytes());
         let passphrase = std::fs::read_to_string(&passphrase).unwrap();
         let file = work.join("later-format.trellis-service");
         std::fs::write(&file, bundle::seal(&content, passphrase.trim_end())).unwrap();
@@ -1857,7 +1857,7 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
                 path(&passphrase),
             ])
             .await
-            .contains("containerformat3,"),
+            .contains("containerformat2,"),
         "the refusal names the format"
     );
     // A bundle a later release made, as that release records itself in the

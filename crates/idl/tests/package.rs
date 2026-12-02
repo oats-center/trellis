@@ -645,11 +645,11 @@ fn preserves_integer_bounds_without_floating_point_rounding() {
 }
 
 #[test]
-fn format_three_lock_rejects_cycles_inexact_edges_and_mirrors() {
+fn lock_format_one_rejects_cycles_inexact_edges_and_mirrors() {
     let digest = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     let distribution = format!("sha256:{}", "0".repeat(64));
     let mut lock = PackageLock {
-        format: 3,
+        format: trellis_idl::project::LOCK_FORMAT,
         root: "localhost/a".into(),
         packages: vec![
             LockedPackage {

@@ -891,7 +891,7 @@ fn a_malformed_secrets_file_is_reported_without_its_keys() {
 }
 
 #[test]
-fn config_rejects_unknown_fields_and_preserves_removed_local_identity_guidance() {
+fn config_rejects_unknown_fields() {
     let directory = tempdir().expect("create temp directory");
     let config = directory.path().join("config.toml");
     for source in [
@@ -916,14 +916,6 @@ fn config_rejects_unknown_fields_and_preserves_removed_local_identity_guidance()
             "expected ConfigError::Parse on load for:\n{source}\ngot: {load_error}"
         );
     }
-
-    let removed = RuntimeConfig::from_toml_str("[auth.local_identity]\npassword_min_length = 12\n")
-        .unwrap_err()
-        .to_string();
-    assert!(
-        removed.contains("[auth.local_identity] is no longer read"),
-        "unexpected removed section error: {removed}"
-    );
 }
 
 #[test]

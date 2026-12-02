@@ -34,6 +34,9 @@ use ring::rand::{SecureRandom as _, SystemRandom};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Envelope(&'static str, &'static str);
 
+// Passphrase envelope format headers (`<name> v1`) frozen at 0.100.0;
+// changes require human review and explicit approval, and post-0.100.0 changes
+// must keep reading shipped envelopes unless breakage is explicitly approved.
 /// A service bundle, as `trellis svc <id> export` writes it.
 pub const SERVICE_BUNDLE: Envelope = Envelope("trellis-service-bundle", "Trellis service bundle");
 /// An installation export, as `trellis-server export` writes it.

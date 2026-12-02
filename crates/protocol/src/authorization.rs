@@ -14,6 +14,10 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{canonicalize_json, AuthorizationErrorCode, ProtocolError, U64s};
 
+// Public v1 protocol format and signature domain identifiers frozen for the
+// first release (0.100.0). Changing any version requires human review and
+// explicit approval, and post-0.100.0 changes must stay backwards compatible
+// unless breakage is explicitly approved.
 /// The sole session-authority format and issuer-signature domain.
 pub const SESSION_AUTHORITY_FORMAT_V1: &str = "trellis.session-authority.v1";
 /// Caller request proof domain.

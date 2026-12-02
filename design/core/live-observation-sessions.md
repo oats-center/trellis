@@ -71,7 +71,7 @@ Standalone Live uses protocol v1 independently of the application's API major.
 The opaque API token encodes the complete qualified API ID, so
 `documents@v1` and `documents@v2` have different routes without introducing a
 second Live protocol. Deployment-owned Operation controls keep `operation.v1`;
-canonical Operation starts keep the application's `operations.vN` major.
+canonical Operation starts use `operations.v1`.
 
 ```text
 Standalone base:  live.v1.route.<b64(apiId)>.<action>

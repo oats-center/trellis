@@ -74,7 +74,6 @@ fn runtime_config() -> RuntimeConfig {
             avatar: None,
             administration: Default::default(),
             instance_id: None,
-            local_identity: crate::config::RemovedSection,
             authorization: Some(crate::AuthorizationConfig {
                 context_lifetime_seconds: 300,
                 allowed_clock_skew_seconds: 30,
@@ -644,29 +643,19 @@ fn a_changed_baseline_in_the_last_database_is_refused_before_any_database_is_tou
 }
 
 #[test]
-fn newer_release_migration_and_cross_band_history_follow_subsystem_bands(
+fn newer_release_migration_is_refused_in_independent_database(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("platform.sqlite");
     let store = SqliteStore::new(SubsystemName::Platform, sqlite_config(path.clone()));
     store.migrate()?;
 
-    // A migration outside Platform's 1000..2000 version band belongs to another
-    // subsystem sharing the history table and does not fail Platform checks.
+    // A migration absent from this binary came from a newer release and must
+    // be refused on read-only checks.
     let connection = store.open()?;
     connection.execute(
         "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
-        VALUES (2000, 'jobs_init', '2026-01-01T00:00:00Z', '999')",
-        [],
-    )?;
-    store.check_migrations()?;
-    store.migrate()?;
-
-    // A migration inside Platform's 1000..2000 band that this binary does not
-    // ship came from a newer release and must be refused on read-only checks.
-    connection.execute(
-        "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
-        VALUES (1001, 'future_change', '2026-01-01T00:00:00Z', '12345')",
+        VALUES (2, 'future_change', '2026-01-01T00:00:00Z', '12345')",
         [],
     )?;
     let error = store.check_migrations().unwrap_err();
@@ -678,7 +667,7 @@ fn newer_release_migration_and_cross_band_history_follow_subsystem_bands(
                 migration,
                 reason,
                 ..
-            } if migration.contains("1001") && reason.contains("newer release")
+            } if migration.contains("V2__future_change") && reason.contains("newer release")
         ),
         "expected newer-release IncompatibleSchema, got: {error}"
     );
@@ -701,7 +690,7 @@ fn downgrade_refusal_on_newer_migration_leaves_all_databases_untouched(
 
     Connection::open(path("platform.sqlite"))?.execute(
         "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
-        VALUES (1001, 'future_change', '2026-01-01T00:00:00Z', '12345')",
+        VALUES (2, 'future_change', '2026-01-01T00:00:00Z', '12345')",
         [],
     )?;
     for name in ["jobs.sqlite", "health.sqlite", "events.sqlite"] {
@@ -726,7 +715,7 @@ fn downgrade_refusal_on_newer_migration_leaves_all_databases_untouched(
                     migration,
                     reason,
                     ..
-                } if migration.contains("1001") && reason.contains("newer release")
+                } if migration.contains("V2__future_change") && reason.contains("newer release")
             ),
             "expected newer-release IncompatibleSchema, got: {error}"
         );

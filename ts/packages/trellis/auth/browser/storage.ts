@@ -134,6 +134,9 @@ export class BrowserSessionStore {
     ]);
     let database: IDBDatabase | undefined;
     try {
+      // Browser custody schema version frozen at 1 for 0.100.0; changes require
+      // human review and approval, plus post-0.100.0 auto-migration unless
+      // breakage is explicitly approved.
       const opening = indexedDB.open("trellis-oauth", 1);
       opening.onupgradeneeded = () => {
         opening.result.createObjectStore("credentials", { keyPath: "id" });

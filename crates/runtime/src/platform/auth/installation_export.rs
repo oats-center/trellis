@@ -35,11 +35,10 @@ use super::{AuthError, Mutation, OAuthStorage, SqliteAuthorizationStore};
 
 /// The first bytes of the content, before the container's format number.
 const MAGIC: &[u8; 16] = b"TRELLIS-INSTALL\n";
-/// The container format this build writes and reads: how entries are
-/// framed. An export imports into the release that made it and, from the
-/// first stable release on, into every later one; a later release that
-/// changes the format reads this one too. See
-/// `design/auth/installation-export.md`.
+/// The container format this build writes and reads, frozen at 1 for the first
+/// release (0.100.0). Changes require human review and explicit approval, and
+/// after 0.100.0 must retain automatic conversion and backwards compatibility
+/// unless breakage is explicitly approved. See `design/auth/installation-export.md`.
 const FORMAT: u32 = 1;
 /// The largest content chunk accepted, and the size this build writes.
 const MAX_CHUNK: usize = 1 << 20;

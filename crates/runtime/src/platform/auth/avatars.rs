@@ -19,6 +19,11 @@ use super::{
     remote_http, AuthError, SqliteAuthorizationStore,
 };
 
+/// Leading byte of signed avatar URL tokens, frozen at 1 for the first release
+/// (0.100.0). Changes require human review and explicit approval, and after
+/// 0.100.0 must stay backwards compatible unless breakage is explicitly approved.
+const AVATAR_TOKEN_VERSION: u8 = 1;
+
 pub(super) struct AvatarSigner(hmac::Key);
 
 pub(super) struct ImageToken {
@@ -49,7 +54,7 @@ impl AvatarSigner {
         let prefix = prefix.prefix();
         let value: ulid::Ulid = principal[prefix.len()..].parse().ok()?;
         let mut bytes = Vec::with_capacity(59);
-        bytes.push(3);
+        bytes.push(AVATAR_TOKEN_VERSION);
         let mut letters = [0; 2];
         letters[..prefix.len()].copy_from_slice(prefix.as_bytes());
         bytes.extend_from_slice(&letters);
@@ -66,7 +71,7 @@ impl AvatarSigner {
         }
         let bytes = URL_SAFE_NO_PAD.decode(token).ok()?;
         if bytes.len() != 59
-            || bytes[0] != 3
+            || bytes[0] != AVATAR_TOKEN_VERSION
             || hmac::verify(&self.0, &bytes[..27], &bytes[27..]).is_err()
         {
             return None;

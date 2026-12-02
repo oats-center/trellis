@@ -489,7 +489,7 @@ impl SqliteJobsStore {
             .connection
             .lock()
             .map_err(|_| SqliteJobsStoreError::Poisoned)?;
-        connection.execute_batch(include_str!("sqlite/V2000__jobs_projection_init.sql"))?;
+        connection.execute_batch(include_str!("sqlite/V1__jobs_projection_init.sql"))?;
         Ok(())
     }
 

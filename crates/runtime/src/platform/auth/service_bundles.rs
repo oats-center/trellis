@@ -62,11 +62,11 @@ use super::{
 };
 
 /// The container format this build writes and reads: how entries and the
-/// manifest are framed. A bundle imports into the release that made it and,
-/// from the first stable release on, into every later one; a later release
-/// that changes the format reads this one too. See
-/// `design/auth/service-export.md`.
-const FORMAT: u32 = 2;
+/// manifest are framed. Frozen at 1 for the first release (0.100.0): changes
+/// require human review and explicit approval, and after 0.100.0 must retain
+/// automatic conversion and backwards compatibility unless breakage is
+/// explicitly approved. See `design/auth/service-export.md`.
+const FORMAT: u32 = 1;
 /// The first bytes of the content, before the format number.
 const MAGIC: &[u8; 16] = b"TRELLIS-SERVICE\n";
 /// Bytes per spool chunk and per content chunk this build writes.
@@ -2407,13 +2407,6 @@ async fn receive(
         return Err(AuthError::Invalid(format!(
             "the bundle has container format {format}, and this Trellis {} reads format \
             {FORMAT}; a later release made it, so import it into that release or a later one",
-            env!("CARGO_PKG_VERSION")
-        )));
-    }
-    if format < FORMAT {
-        return Err(AuthError::Invalid(format!(
-            "the bundle has container format {format}, which a release candidate before this \
-            Trellis {} wrote; release candidates don't import each other's exports",
             env!("CARGO_PKG_VERSION")
         )));
     }

@@ -18,6 +18,9 @@ import { decodeSubject, escapeKvKey } from "./helpers.ts";
 import { recordCatalogDuration } from "./telemetry/metrics.ts";
 
 const KV_MAGIC = new Uint8Array([0x54, 0x52, 0x4b, 0x56]);
+// TRKV envelope format byte frozen at 1 for 0.100.0; changes require human
+// review and approval, plus post-0.100.0 auto-migration/compatibility unless
+// breakage is approved.
 const KV_ENVELOPE_FORMAT = 1;
 const KV_ENVELOPE_HEADER_BYTES = 9;
 const textEncoder = new TextEncoder();

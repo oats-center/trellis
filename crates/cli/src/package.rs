@@ -416,7 +416,7 @@ async fn resolve_lock(
     )
     .await?;
     Ok(ProjectLock {
-        format: 3,
+        format: crate::project::LOCK_FORMAT,
         root: manifest.identity(),
         packages: resolution.packages.into_values().collect(),
     })

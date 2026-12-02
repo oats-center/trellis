@@ -12,7 +12,10 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{canonicalize_json, encode_subject_token, live, ProtocolError};
 
-/// Exact Transfer protocol discriminator.
+/// Exact Transfer protocol discriminator, frozen at v1 for the first release
+/// (0.100.0). Changes require human review and explicit approval, and
+/// post-0.100.0 changes must stay backwards compatible unless breakage is
+/// explicitly approved.
 pub const TRANSFER_VERSION: &str = "trellis.transfer.v1";
 /// Compact caller frame digest domain, distinct from request-proof signing.
 pub const TRANSFER_FRAME_DOMAIN_V1: &str = "trellis.transfer-frame.v1";

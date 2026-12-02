@@ -179,7 +179,7 @@ identity differs, comparing the identity a path dependency's own
 alias or full identity wins; a package name that fits several dependencies is
 refused with each candidate's alias and full identity.
 
-`trellis.lock` moves to format 3, which keys each package by its full identity
+`trellis.lock` uses format 1, which keys each package by its full identity
 and records the workspace it was pulled from. `trellis update` writes it.
 
 ## Unpublished packages
@@ -435,9 +435,9 @@ through the services themselves after the new deployments exist.
 - RPC and Operation subjects change. Every service, device, and app has to be
   regenerated and rebuilt with the new SDK. Builds from rc.52 cannot reach the
   new release's APIs.
-- `trellis.lock` format 2, the `registry` dependency field, `[registries]`, and
-  `default-registry` are no longer accepted. `trellis update` writes format 3
-  after the manifest names workspaces.
+- The `registry` dependency field, `[registries]`, and `default-registry` are
+  no longer accepted. `trellis update` writes format 1 `trellis.lock` after
+  the manifest names workspaces.
 - The OCI config of a published package names it by full identity (`id`), so
   releases published before workspaces, the built-in `trellis` package's
   included, cannot be read.
@@ -535,7 +535,7 @@ The implementation settled these points the decisions left open.
   validated by `trellis_protocol::validate_workspace`: a lower-case host that
   has a `.` or a port, or is `localhost`, at least one OCI path segment, at
   most 128 bytes.
-- **Lock and evidence fields.** Lock format 3 keys packages and dependency
+- **Lock and evidence fields.** Lock format 1 keys packages and dependency
   edges by `id` (the full identity) and records a registry package's
   `source.workspace`; a lock whose recorded workspace is not the package's own
   is invalid, so there are no mirrors. Evidence keeps its fields

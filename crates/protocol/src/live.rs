@@ -27,7 +27,10 @@ use sha2::{Digest as _, Sha256};
 use crate::model::TokenKind;
 use crate::{identifiers::validate_logical_name, subjects, ProtocolError};
 
-/// Exact protocol discriminator for every live-session body.
+/// Exact protocol discriminator for every live-session body, frozen at v1
+/// for the first release (0.100.0). Changes require human review and explicit
+/// approval, and post-0.100.0 changes must stay backwards compatible unless
+/// breakage is explicitly approved.
 pub const LIVE_VERSION: &str = "trellis.live.v1";
 /// Provider server-message proof signature domain.
 pub const LIVE_SERVER_PROOF_DOMAIN_V1: &str = "trellis.live-server-proof.v1";

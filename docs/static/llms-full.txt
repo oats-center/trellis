@@ -173,7 +173,7 @@ for a local package, whose own `trellis.toml` gives its identity, or
 `{ package, workspace, version }` for a published one (`trellis` alone names no
 workspace). Two dependencies are the same package only when workspace and name
 both match, so a package may depend on another of the same name from another
-workspace under its own alias. `trellis.lock` (format 3) keys each package by
+workspace under its own alias. `trellis.lock` (format 1) keys each package by
 full identity and pins release and digests; each registry dependency is pulled
 from the workspace it names, and a release that declares another identity is
 refused. Credentials use the Docker credential configuration. `trellis publish`
@@ -237,7 +237,7 @@ participants expose typed methods through generated facades.
 
 #### Rust models and published archives
 
-Generated Rust ABI 2 shares primitive wire wrappers, nullable values, and cursor
+Generated Rust ABI 1 shares primitive wire wrappers, nullable values, and cursor
 pages in `trellis-protocol`. Authored model identity and wire serialization do
 not change. Regenerate with the matching CLI and SDK; ABI mismatches fail
 compilation. Generated Rust packages reuse the `trellis-models` bundle that
@@ -693,11 +693,10 @@ database, refuses startup and is left untouched. Restore the matching store, or
 use fresh platform and JetStream state and provision deployments again. A role
 started apart from the platform waits until its platform has bound a new
 broker. Recreating consumers and buckets alone does not recover job
-keys or stored objects. Rust and Node replicas use one deployment-scoped
-Operation storage codec; this pre-release cutover does not migrate earlier
-records, so retain existing installations unchanged and use fresh
-development/test state. Unsupported records fail visibly; the runtime never
-deletes or recreates them as empty state.
+keys or stored objects. Rust and Node replicas share one deployment-scoped
+Operation storage codec (TRKV format 1, representation version 1). Unsupported
+records fail visibly; the runtime never deletes or recreates them as empty
+state.
 
 Runtime data has explicit retention. `[events] history_retention_days`
 (default 90) keeps the recorded event history beyond the event stream's 7 days;
@@ -2517,10 +2516,6 @@ shows the approval screen.
 capabilities the user has never been asked about, such as ones a new app
 version added. It asks once: declining keeps the app on its current grant and
 doesn't ask again on later loads. Asks on page load always redirect.
-Browser IndexedDB version 3 persists only the initiating session seed, nullable
-login metadata, pending signed intent/intent ID, and generation tombstone, keyed
-by canonical origin plus stable participant ID; compare-and-swap fences prevent
-stale tabs from overwriting newer state.
 
 `onAuthRequired` receives `loginUrl` and `mode: "browser"`; caller-owned
 navigation may return `{ status: "handled" }`. Use the connected client's

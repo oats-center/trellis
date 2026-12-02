@@ -14,8 +14,11 @@ pub use trellis_protocol::model::{
     Uint64, Ulid, UlidError,
 };
 
-/// Generated-code ABI version supported by this runtime.
-pub const ABI_VERSION: u32 = 2;
+/// Generated-code ABI version supported by this runtime, frozen at 1 for the
+/// first release (0.100.0). Changes require human review and explicit approval,
+/// and after 0.100.0 must stay backwards compatible unless breakage is
+/// explicitly approved.
+pub const ABI_VERSION: u32 = 1;
 
 /// Fail compilation when generated source targets a different runtime ABI.
 pub const fn assert_abi(version: u32) {

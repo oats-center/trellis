@@ -119,6 +119,12 @@ pub enum StoreError {
     },
 }
 
+// Each subsystem owns an independent SQLite database whose initial baseline is
+// `V1`, frozen at the first release (`0.100.0`). Any change to a migration
+// version or shipped baseline requires careful human review and explicit
+// approval; post-release schema changes must add ordered forward migrations
+// (`V2`, `V3`, ...) that preserve backwards compatibility unless breakage is
+// explicitly approved.
 mod sqlite_migrations {
     pub mod platform {
         use refinery::embed_migrations;
@@ -169,16 +175,6 @@ impl Schema {
                 sqlite_migrations::events::migrations::runner()
             }
             Self::Webhooks => sqlite_migrations::webhooks::migrations::runner(),
-        }
-    }
-
-    fn version_band(self) -> std::ops::Range<refinery::SchemaVersion> {
-        match self {
-            Self::Subsystem(SubsystemName::Platform) => 1000..2000,
-            Self::Subsystem(SubsystemName::Jobs) => 2000..3000,
-            Self::Subsystem(SubsystemName::Health) => 3000..4000,
-            Self::Subsystem(SubsystemName::Events) => 4000..5000,
-            Self::Webhooks => 5000..6000,
         }
     }
 }
@@ -252,8 +248,8 @@ impl SqliteStore {
     }
 
     /// Snapshot the database into a temporary directory, reject divergent or
-    /// newer-release migrations in this schema's band, and run pending
-    /// migrations on the temporary copy.
+    /// newer-release migrations, and run pending migrations on the temporary
+    /// copy.
     pub(crate) fn snapshot_and_migrate(
         &self,
         installed: Option<String>,
@@ -289,7 +285,6 @@ impl SqliteStore {
         }
         self.schema
             .runner()
-            .set_abort_missing(false)
             .run(&mut connection)
             .map_err(|source| StoreError::MigrateSqlite {
                 path: self.config.path.clone(),
@@ -398,11 +393,9 @@ impl SqliteStore {
             .get_applied_migrations(connection)
             .map_err(migrate_error)?;
         let embedded = runner.get_migrations();
-        let band = self.schema.version_band();
-        // Applied migrations in this schema's band that differ in definition/
-        // checksum or are unknown to this binary (from a newer release) must be
-        // refused before mutating anything; applied migrations outside `band`
-        // belong to another subsystem sharing the history table.
+        // Applied migrations that differ in definition/checksum or are unknown to
+        // this binary (from a newer release) must be refused before mutating
+        // anything.
         for migration in &applied {
             if let Some(expected) = embedded
                 .iter()
@@ -411,7 +404,7 @@ impl SqliteStore {
                 if expected != migration {
                     return Ok(Some((migration.to_string(), "differs from this release's")));
                 }
-            } else if band.contains(&migration.version()) {
+            } else {
                 return Ok(Some((
                     migration.to_string(),
                     "is not in this release (the database was migrated by a newer release)",
@@ -422,10 +415,10 @@ impl SqliteStore {
     }
 
     /// The first migration applied to this existing database that differs from
-    /// this release's migration of the same version or belongs to this schema's
-    /// band from a newer release, read without writing anything. `None` when
-    /// the database does not exist, has no migrations applied, or only lacks
-    /// later migrations of this release.
+    /// this release's migration of the same version or comes from a newer
+    /// release, read without writing anything. `None` when the database does
+    /// not exist, has no migrations applied, or only lacks later migrations of
+    /// this release.
     #[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
     pub(crate) fn incompatible_migration(
         &self,
@@ -559,7 +552,7 @@ impl RuntimeStores {
 
     /// Read-only check of every configured store before touching any file or
     /// acquiring any lease. Refuses databases whose baseline differs or that
-    /// carry newer-release migrations in their subsystem band.
+    /// carry newer-release migrations.
     pub(crate) fn check_compatibility(&self) -> Result<(), StoreError> {
         self.check_stores_compatibility([
             &self.platform,
@@ -710,11 +703,7 @@ impl RuntimeStores {
 fn migrate_sqlite(schema: Schema, config: &SqliteStorageConfig) -> Result<(), StoreError> {
     let runner = schema.runner();
     let mut connection = open_sqlite(config)?;
-    // Subsystem runners intentionally see only their own migration directory.
-    // Keep divergent-version checks, but do not treat other subsystem versions
-    // in the shared refinery history table as missing local files.
     runner
-        .set_abort_missing(false)
         .run(&mut connection)
         .map_err(|source| StoreError::MigrateSqlite {
             path: config.path.clone(),

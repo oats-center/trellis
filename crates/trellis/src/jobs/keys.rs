@@ -8,6 +8,9 @@ use crate::jobs::bindings::{JobKeyStalePolicy, JobQueueWhenFull};
 use crate::jobs::types::JobContext;
 
 const JOBS_KEYS_BUCKET_PREFIX: &str = "JOBS_KEYS";
+// Key coordination schema version frozen at 1 for 0.100.0; changes require
+// human review and approval, plus post-0.100.0 auto-migration/compatibility
+// unless breakage is approved.
 const KEY_STATE_VERSION: u32 = 1;
 /// Each conflict means a competing writer committed, so a busy key is still
 /// progressing; retry by time rather than by count so many writers can all land.

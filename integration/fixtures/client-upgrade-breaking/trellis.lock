@@ -1,4 +1,4 @@
-format = 3
+format = 1
 root = "localhost/client-upgrade-fixture"
 
 [[packages]]

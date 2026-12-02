@@ -9,6 +9,9 @@ use crate::generated::Codec;
 const STATE_API_ID: &str = "trellis.state@v1";
 
 const RESOURCE_ENVELOPE_MAGIC: &[u8; 4] = b"TRKV";
+// TRKV envelope format byte frozen at 1 for 0.100.0; changes require human
+// review and approval, plus post-0.100.0 auto-migration/compatibility unless
+// breakage is approved.
 const RESOURCE_ENVELOPE_FORMAT: u8 = 1;
 
 type MigrationFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'static>>;

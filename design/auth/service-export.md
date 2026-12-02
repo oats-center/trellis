@@ -345,7 +345,7 @@ installation import, `administrator`), and for a skipped one the reason. `--chec
 
 The bundle's **content** is a sequence of named entries. It starts with the
 16 bytes `TRELLIS-SERVICE\n` and a 4-byte container format number, currently
-2 (see [between releases](#between-releases)). Each
+1 (see [between releases](#between-releases)). Each
 entry is a 2-byte name length, the name, and the entry's bytes as chunks of a
 4-byte length and that many bytes, ended by a zero length. Chunks let logical
 KV and store streams of unknown size be written cleanly as they are exported.
@@ -434,15 +434,15 @@ a service goes back by importing a bundle that release exported.
   release candidate before this Trellis Y; release candidates don't import
   each other's exports, so import it into Trellis X".
 - **An import reads exactly what its release writes.** The container
-  format is 2; an import refuses a higher one as the work of a later
-  release, and a lower one, which only release candidates wrote, as the work
-  of an earlier release candidate. An entry or a document field the release
-  does not write is damage.
+  format is 1; an import refuses a higher one as the work of a later
+  release. An entry or a document field the release does not write is damage.
 - **The format number is for stable releases.** The passphrase envelope
   (its `trellis-service-bundle v1` header) and the container format mark a
-  change a later release makes. From the first stable release on, a release
-  that changes them reads and converts every earlier stable release's
-  bundles, so they keep importing.
+  change a later release makes. Changing these numbers requires careful human
+  review and explicit approval. From the first stable release (`0.100.0`) on,
+  a release that changes them automatically migrates and converts every
+  earlier stable release's bundles and stays backwards compatible unless
+  breakage is explicitly approved.
 
 `evidence.json` is the build's package evidence as the IDL defines it. A
 service built with an IDL newer than the importing Trellis knows is refused

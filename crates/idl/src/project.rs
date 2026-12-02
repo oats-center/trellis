@@ -262,11 +262,17 @@ impl PackageManifest {
     }
 }
 
-/// Format-3 exact source-package resolution, keyed by full package identity.
+/// Lockfile format version, frozen at `1` for the first release (`0.100.0`).
+/// Changes require human review and explicit approval, and after `0.100.0` must
+/// be automatically migrated or kept backwards compatible unless breakage is
+/// explicitly approved.
+pub const LOCK_FORMAT: u32 = 1;
+
+/// Format-1 exact source-package resolution, keyed by full package identity.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct PackageLock {
-    /// Lock format, always `3`.
+    /// Lock format, always `1` ([`LOCK_FORMAT`]).
     pub format: u32,
     /// Root package's full identity.
     pub root: String,
@@ -326,9 +332,9 @@ pub enum LockedSource {
 impl PackageLock {
     /// Validate format, deterministic ordering, exact edges, and digest syntax.
     pub fn validate(&self) -> Result<()> {
-        if self.format != 3 {
+        if self.format != LOCK_FORMAT {
             return Err(miette!(
-                "lock format must equal 3; run `trellis update` to write a new trellis.lock"
+                "lock format must equal {LOCK_FORMAT}; run `trellis update` to write a new trellis.lock"
             ));
         }
         split_package_identity(&self.root)?;
@@ -438,7 +444,7 @@ pub fn read_manifest(path: &Path) -> Result<PackageManifest> {
     Ok(manifest)
 }
 
-/// Read and validate format-3 `trellis.lock`.
+/// Read and validate format-1 `trellis.lock`.
 pub fn read_lock(path: &Path) -> Result<PackageLock> {
     let lock = toml::from_str::<PackageLock>(&fs::read_to_string(path).into_diagnostic()?)
         .into_diagnostic()

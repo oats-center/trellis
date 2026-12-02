@@ -148,7 +148,7 @@ method aliases are only language ergonomics: a same-named action added to anothe
 API cannot rename an existing Operation or merge its repository scope.
 
 Both SDKs persist one framework-private record through the shared Rust/WASM
-codec: TRKV envelope format 1, representation version 2. Descriptor-encoded JSON
+codec: TRKV envelope format 1, representation version 1. Descriptor-encoded JSON
 input, progress, output, errors, and signal payloads remain JSON values without
 a second binary encoding. Invocation identity, executor epoch/lease, original
 cancellation timestamp, signal acknowledgement, and upload commitment have the
@@ -160,9 +160,10 @@ Application-defined error fields survive repository reads and writes.
 The owning deployment's CAS revision remains authoritative. Codec validation is
 not authorization, an executor claim, or permission to replay application work.
 Unsupported or corrupt persisted data fails visibly without becoming absence,
-being rewritten, or causing empty storage recreation. This pre-release storage
-cutover has no migration or dual-read path; retained installations and their old
-records are never deleted or silently converted.
+being rewritten, or causing empty storage recreation. Changing this format or
+representation version requires careful human review and explicit approval, and
+post-`0.100.0` changes must automatically migrate earlier records unless
+breakage is explicitly approved.
 
 Upload/download staging is platform-managed rather than mapped to a participant
 Store. Committed staged bytes survive executor replacement. An interrupted

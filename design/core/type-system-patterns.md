@@ -25,9 +25,11 @@ not admission authority.
 
 Trellis-owned platform protocol messages (Live, Transfer, admission, signed
 authority, and catalog envelopes) are closed: decoders reject unknown members,
-and each format names one exact version with no negotiation or fallback. An
-additive change to one of these messages after 1.0 therefore requires a new
-format version, not an extra optional field. Contract-authored models stay
+and each format names one exact version (`v1` for the first release, `0.100.0`)
+with no negotiation or fallback. Changing any public protocol or format version
+requires careful human review and explicit approval, and after the first release
+(`0.100.0`) changes must preserve backwards compatibility and automatic forward
+migration unless breakage is explicitly approved. Contract-authored models stay
 open as described above.
 
 Expected domain/RPC failures use generated Result-style variants. Transport,

@@ -1,4 +1,4 @@
-format = 3
+format = 1
 root = "localhost/trellis-test-fixture"
 
 [[packages]]

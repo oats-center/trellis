@@ -36,7 +36,10 @@ use crate::config::{Secrets, StorageBackend, SECRETS_FILE};
 
 /// The file in a backup that names everything in it.
 pub const MANIFEST_FILE: &str = "manifest.json";
-/// The manifest format this build writes and reads.
+/// The manifest format this build writes and reads, frozen at 1 for the first
+/// release (0.100.0). Changes require human review and explicit approval, and
+/// after 0.100.0 must auto-migrate and stay backwards compatible unless breakage
+/// is explicitly approved.
 const FORMAT: u32 = 1;
 /// The data-folder entry where a restore leaves stream snapshots for the next start.
 const STAGED: &str = "restore";

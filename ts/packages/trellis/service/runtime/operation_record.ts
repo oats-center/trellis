@@ -59,10 +59,15 @@ export type PersistedOperationUpload = Omit<
   "grant"
 >;
 
-/** Private repository adapter. TRKV framing and carrier ownership remain in KV. */
+/**
+ * Private repository adapter. TRKV framing and carrier ownership remain in KV.
+ * Version 1 is frozen for the first release (`0.100.0`); changes require human
+ * review and approval, plus post-`0.100.0` automatic migration unless breakage
+ * is explicitly approved.
+ */
 export const operationRecordRepresentation: KvRepresentation<DurableOperationRecord> =
   {
-    version: 2,
+    version: 1,
     migrations: {},
     codec: {
       encode(value) {

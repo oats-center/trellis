@@ -17,7 +17,7 @@ pub struct TransferIdentity {
     pub session_key: String,
 }
 
-/// One prepared caller-to-service v2 streaming grant. Storage identity stays private.
+/// One prepared caller-to-service streaming grant. Storage identity stays private.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UploadTransferGrant {
@@ -53,7 +53,7 @@ pub struct UploadTransferGrant {
     pub metadata: BTreeMap<String, String>,
 }
 
-/// One prepared provider-to-consumer v2 streaming grant.
+/// One prepared provider-to-consumer streaming grant.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DownloadTransferGrant {

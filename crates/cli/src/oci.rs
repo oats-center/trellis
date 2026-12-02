@@ -108,7 +108,7 @@ impl SourcePackage {
         });
         packages.sort_by(|left, right| left.id.cmp(&right.id));
         let lock = ProjectLock {
-            format: 3,
+            format: crate::project::LOCK_FORMAT,
             root: self.id.clone(),
             packages,
         };
@@ -662,7 +662,7 @@ mod tests {
         let lock = package
             .lock(LockedSource::Path { path: ".".into() })
             .unwrap();
-        assert_eq!(lock.format, 3);
+        assert_eq!(lock.format, crate::project::LOCK_FORMAT);
         assert_eq!(lock.root, "ghcr.io/acme/acme-orders");
         assert_eq!(lock.packages.len(), 1);
     }

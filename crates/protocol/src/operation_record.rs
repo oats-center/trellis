@@ -5,8 +5,11 @@ use serde_json::Value;
 
 use crate::{AuthenticatedCaller, SessionBinding};
 
-/// Representation version inside the existing format-1 TRKV envelope.
-pub const OPERATION_RECORD_VERSION: u32 = 2;
+/// Representation version inside the format-1 TRKV envelope, frozen at 1 for
+/// the first release (0.100.0). Changes require human review and explicit
+/// approval, and after 0.100.0 must be auto-migrated and backwards compatible
+/// unless breakage is explicitly approved.
+pub const OPERATION_RECORD_VERSION: u32 = 1;
 
 /// Maximum descriptor-encoded input bytes.
 pub const MAX_OPERATION_INPUT_BYTES: usize = 256 * 1024;

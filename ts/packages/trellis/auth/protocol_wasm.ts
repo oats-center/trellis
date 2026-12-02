@@ -1360,7 +1360,7 @@ type TransferControlBase = {
   consumedSeq: string;
 };
 
-/** Strict v2 caller controls, parsed and validated by canonical Rust/WASM. */
+/** Strict caller controls, parsed and validated by canonical Rust/WASM. */
 export type TransferControlWire = TransferControlBase &
   (
     | {

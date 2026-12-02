@@ -96,16 +96,30 @@ inventories, or evidence ledgers to enforce this section.
   owning their resources).
 - Do not add small or narrowly scoped helper functions that are rarely called.
   Inline the logic until it is repeated enough to justify extraction.
+- All public format, protocol, wire, container, lockfile, token, ABI, and
+  database migration baselines start at version `1` (`1`, `v1`, `V1`) for
+  the first release (`0.100.0`).
+- **Any change to a public format, protocol, schema, migration, or ABI version
+  number requires careful human review and explicit human approval.** Never
+  bump, rename, or alter these numbers unilaterally.
 - Before adding aliases, migration code, compatibility shims, or dual-read or
-  dual-write behavior for a breaking change, ask whether a compatibility path is
-  actually wanted. Prefer a clean break unless the user asks for compatibility
-  or persisted data or shipped behavior requires it.
-- Before the first release, each independently migrated schema keeps exactly one
-  initialization migration: edit that baseline in place for schema changes and
-  use fresh development and test databases instead of appending migrations to
-  carry an earlier pre-release database forward. Keep the migration runners,
-  history/checksum validation, checks, and baseline files. At the first release,
-  freeze each shipped baseline; later schema changes add ordered migrations.
+  dual-write behavior for an unreleased breaking change, ask whether a
+  compatibility path is actually wanted. Prefer a clean break unless the user
+  asks for compatibility or persisted data or shipped behavior requires it.
+- Before the first release (`0.100.0`), each independently migrated schema keeps
+  exactly one `V1` initialization migration: edit that baseline in place for
+  schema changes and use fresh development and test databases instead of
+  appending migrations to carry an earlier pre-release database forward. Keep
+  the migration runners, history/checksum validation, checks, and baseline
+  files.
+- **After the first release (`0.100.0`), all schema, storage, export/backup,
+  and format changes must be automatically migrated forward and remain backwards
+  compatible unless breaking compatibility is explicitly approved by the
+  human.** Freeze every shipped `V1` baseline and `v1` format at `0.100.0`;
+  subsequent SQL changes add ordered forward migrations (`V2`, `V3`, ...)
+  instead of editing shipped baselines, and format changes retain automatic
+  conversion and compatibility for earlier shipped versions unless breakage is
+  approved.
 - The operator of an installation is trusted. Do not add defences or second
   proofs whose only adversary is the operator; see "The operator is trusted"
   in `design/core/engineering-patterns.md`.

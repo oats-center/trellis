@@ -333,8 +333,8 @@ pub(super) fn open_with_replicas(
         .pragma_update(None, "journal_mode", "wal")
         .unwrap();
     let migration = refinery::Migration::unapplied(
-        "V1000__platform_init",
-        include_str!("../../../storage/sqlite/platform/V1000__platform_init.sql"),
+        "V1__platform_init",
+        include_str!("../../../storage/sqlite/platform/V1__platform_init.sql"),
     )
     .unwrap();
     refinery::Runner::new(&[migration])

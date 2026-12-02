@@ -12,6 +12,8 @@ pub struct InvalidPagination;
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Cursor<T> {
+    // Public v1 cursor format frozen at 0.100.0; changes require human review
+    // and approval, plus backwards compatibility unless breakage is approved.
     v: u8,
     query_digest: String,
     after: T,

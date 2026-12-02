@@ -81,9 +81,7 @@ A key policy's refusal (`Rejected` or `Coalesced`) is final, and the prepared
 job is recorded as skipped so anything watching its ID sees it end. Errors
 leave the record pending for another attempt. Dispatching the same job again
 after a crash does not create a second job. The same outbox also carries
-prepared events. Its SQL table has a `kind` column; add
-`kind TEXT NOT NULL DEFAULT 'event'` to an existing `trellis_outbox_events`
-table.
+prepared events via its `kind` column.
 
 ## Progress and live updates
 
