@@ -347,7 +347,8 @@ where
                             // The caller gets these IDs instead of the failure text.
                             let error_id = crate::service::request_loop::error_id();
                             let trace_id = admitted.record.telemetry.as_ref().and_then(|carrier| {
-                                crate::service::request_loop::trace_id_from_traceparent(&carrier.traceparent)
+                                let parent = &carrier.traceparent;
+                                crate::service::request_loop::trace_id_from_traceparent(parent)
                                     .map(str::to_owned)
                             });
                             let record = &admitted.record;

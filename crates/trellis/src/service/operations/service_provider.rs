@@ -752,45 +752,42 @@ where
                 // generation lease) until the durable transfer completes, so the
                 // upload's physical exchange stays pinned to the accepting
                 // generation for its whole lifetime.
-                let completion =
-                    crate::service::transfer::spawn_upload_transfer_endpoint_with_progress_and_completion(
-                        publisher.clone().ok_or_else(|| {
-                            ServerError::Internal(
-                                "operation upload is missing its signing client".to_owned(),
-                            )
-                        })?,
-                        UploadTransferSession::new(plan, now_timestamp()),
-                        staging.clone(),
-                        support.lease.clone().ok_or_else(|| {
-                            ServerError::Internal(
-                                "operation upload is missing its accepting generation".to_owned(),
-                            )
-                        })?,
-                        move |progress| {
-                            progress_sender.send_if_modified(|latest| {
-                                if latest.as_ref().is_some_and(
-                                    |previous: &(
-                                        OperationTransferProgress,
-                                        tokio::time::Instant,
-                                    )| {
-                                        previous.0.transferred_bytes >= progress.transferred_bytes
-                                    },
-                                ) {
-                                    return false;
-                                }
-                                let pending_since = latest
-                                    .as_ref()
-                                    .filter(|previous| {
-                                        previous.0.transferred_bytes
-                                            > checkpoint_bytes.load(Ordering::Relaxed)
-                                    })
-                                    .map_or_else(tokio::time::Instant::now, |previous| previous.1);
-                                *latest = Some((progress, pending_since));
-                                true
-                            });
-                        },
-                    )
-                    .await?;
+                use crate::service::transfer::spawn_upload_transfer_endpoint_with_progress_and_completion as spawn_upload_endpoint;
+                let completion = spawn_upload_endpoint(
+                    publisher.clone().ok_or_else(|| {
+                        ServerError::Internal(
+                            "operation upload is missing its signing client".to_owned(),
+                        )
+                    })?,
+                    UploadTransferSession::new(plan, now_timestamp()),
+                    staging.clone(),
+                    support.lease.clone().ok_or_else(|| {
+                        ServerError::Internal(
+                            "operation upload is missing its accepting generation".to_owned(),
+                        )
+                    })?,
+                    move |progress| {
+                        progress_sender.send_if_modified(|latest| {
+                            if latest.as_ref().is_some_and(
+                                |previous: &(OperationTransferProgress, tokio::time::Instant)| {
+                                    previous.0.transferred_bytes >= progress.transferred_bytes
+                                },
+                            ) {
+                                return false;
+                            }
+                            let pending_since = latest
+                                .as_ref()
+                                .filter(|previous| {
+                                    previous.0.transferred_bytes
+                                        > checkpoint_bytes.load(Ordering::Relaxed)
+                                })
+                                .map_or_else(tokio::time::Instant::now, |previous| previous.1);
+                            *latest = Some((progress, pending_since));
+                            true
+                        });
+                    },
+                )
+                .await?;
                 let operation_id = invocation_id.clone();
                 let service_for_resume = service.clone();
                 let deployment_id_for_resume = deployment_id.clone();
