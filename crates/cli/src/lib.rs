@@ -1,4 +1,5 @@
 //! Trellis CLI library entrypoints and shared support code.
+#![allow(missing_docs)]
 
 #[cfg(feature = "runtime")]
 pub mod app;

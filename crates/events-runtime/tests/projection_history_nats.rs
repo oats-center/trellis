@@ -1,3 +1,5 @@
+//! Live NATS integration tests for Events projection history.
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

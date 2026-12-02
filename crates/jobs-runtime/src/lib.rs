@@ -6,6 +6,7 @@
 //! the retention pass expires only jobs no worker claimed within retention.
 //! Service-local job execution lives in
 //! `trellis_rs::jobs` in the public `trellis` facade.
+#![allow(missing_docs)]
 
 mod bindings;
 mod projector;

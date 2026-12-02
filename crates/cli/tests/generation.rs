@@ -1,3 +1,5 @@
+//! CLI install and code-generation integration tests.
+
 use std::fs;
 
 use trellis_cli::{

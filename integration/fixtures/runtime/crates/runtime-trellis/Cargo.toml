@@ -14,3 +14,5 @@ futures-util = "0.3"
 trellis-builtin-contracts = { path = "../../../../../crates/builtin-contracts" }
 trellis-codegen-rust = { path = "../../../../../crates/codegen-rust" }
 trellis-idl = { path = "../../../../../crates/idl" }
+
+[lints]

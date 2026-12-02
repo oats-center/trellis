@@ -1,3 +1,5 @@
+//! Live NATS integration tests for the Events projector.
+
 use std::sync::Arc;
 use std::time::Duration;
 use trellis_rs::__internal::{FromProviderNats as _, RuntimeOwner as _};

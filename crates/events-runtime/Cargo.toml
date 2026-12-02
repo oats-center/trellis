@@ -30,3 +30,6 @@ tempfile.workspace = true
 trellis-testkit = { path = "../trellis-testkit" }
 trellis-local-nats = { path = "../local-nats" }
 ulid.workspace = true
+
+[lints]
+workspace = true

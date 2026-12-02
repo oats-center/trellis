@@ -33,7 +33,12 @@ pub enum CodegenTsError {
     Json(#[from] serde_json::Error),
     /// Oxc rejected generated TypeScript.
     #[error("invalid generated TypeScript in {path}: {message}")]
-    InvalidTypeScript { path: PathBuf, message: String },
+    InvalidTypeScript {
+        /// Relative path of the generated TypeScript file.
+        path: PathBuf,
+        /// Parser or transformer diagnostic returned by Oxc.
+        message: String,
+    },
     /// Two authored names produce the same public TypeScript export.
     #[error("generated TypeScript export name collision: {0}")]
     ExportNameCollision(String),

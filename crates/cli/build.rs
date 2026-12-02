@@ -1,3 +1,5 @@
+//! Build script embedding the built-in model binding and build metadata for `trellis`.
+
 use std::path::Path;
 use std::process::Command;
 

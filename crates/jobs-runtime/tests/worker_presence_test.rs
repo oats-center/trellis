@@ -1,3 +1,5 @@
+//! Worker presence heartbeat and freshness reduction tests.
+
 use time::OffsetDateTime;
 use trellis_jobs_runtime::worker_presence::{
     reduce_worker_presence, worker_presence_from_heartbeat, worker_presence_is_fresh,

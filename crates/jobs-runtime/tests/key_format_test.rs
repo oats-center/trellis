@@ -1,3 +1,5 @@
+//! Wire-format tests for Jobs key helpers.
+
 use trellis_rs::jobs::keys::job_key;
 
 #[test]

@@ -1,3 +1,5 @@
+//! Integration tests for generated package outputs produced by `xtask`.
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;

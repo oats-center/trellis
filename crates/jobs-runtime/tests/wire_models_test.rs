@@ -1,3 +1,5 @@
+//! Wire-model serialization tests for Jobs runtime types.
+
 use serde_json::json;
 use trellis_rs::jobs::{Job, JobContext, JobState};
 

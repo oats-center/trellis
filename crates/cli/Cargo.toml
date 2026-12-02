@@ -79,3 +79,6 @@ tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-mult
 name = "trellis"
 path = "src/main.rs"
 required-features = ["runtime"]
+
+[lints]
+workspace = true

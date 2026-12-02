@@ -1,3 +1,5 @@
+//! Workspace build, code-generation, and release automation tasks.
+
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};

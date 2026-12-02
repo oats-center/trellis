@@ -2,6 +2,7 @@
 //!
 //! This crate hosts the read-only `trellis.events@v1` API and maintains the
 //! SQLite projection used by the Trellis runtime.
+#![allow(missing_docs)]
 
 mod consumers;
 pub mod dead_letters;

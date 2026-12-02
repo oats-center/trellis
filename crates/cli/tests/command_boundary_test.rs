@@ -1,3 +1,5 @@
+//! CLI command boundary integration tests.
+
 use std::{fs, process::Command};
 
 /// Two packages named `orders` from different workspaces stay separate

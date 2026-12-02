@@ -25,3 +25,6 @@ trellis-runtime-apis = { path = "../runtime-apis", version = "0.100.0-rc.60" }
 async-nats.workspace = true
 tempfile.workspace = true
 trellis-local-nats = { path = "../local-nats" }
+
+[lints]
+workspace = true

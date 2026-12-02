@@ -162,7 +162,8 @@ pub(crate) fn run_release(repo_root: &Path, command: ReleaseCommand) -> Result<(
             let release = parse_release_tag(&tag)?;
             let date = time::OffsetDateTime::now_utc().date().to_string();
             let changelog = release_changelog(repo_root, &release.version, &date)?;
-            let components = components::changed_components(repo_root)?;
+            let stable_release = release.version == release.base_version;
+            let components = components::changed_components(repo_root, stable_release)?;
             let mut changed = prepare_with_components(repo_root, &release, &components)?;
             if changelog {
                 changed.push(repo_root.join("CHANGELOG.md"));

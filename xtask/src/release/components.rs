@@ -35,17 +35,24 @@ pub(super) const CONTRACTS: Component = Component {
 
 const USER_AGENT: &str = "trellis-release (https://github.com/oats-center/trellis)";
 
-/// The components whose contents differ from their published version.
+/// The components whose contents differ from their published version, or that
+/// are still on a prerelease version when cutting a stable release.
 ///
 /// The models are generated from the built-in contracts, embed their
 /// version, and depend on the protocol, so either of those changing changes
 /// the models too. The models comparison uses the generated files on disk;
 /// the Pipeline's `check-published` repeats it against freshly generated ones.
-pub(super) fn changed_components(root: &Path) -> Result<Vec<Component>> {
+pub(super) fn changed_components(root: &Path, stable_release: bool) -> Result<Vec<Component>> {
     let versions = crate_versions(root)?;
-    let contracts = contracts_changed(root, &contracts_version(root)?)?;
-    let protocol = crate_changed(root, PROTOCOL.name, &versions[PROTOCOL.name])?;
-    let models = contracts || protocol || crate_changed(root, MODELS.name, &versions[MODELS.name])?;
+    let contracts_ver = contracts_version(root)?;
+    let contracts = needs_stable_promotion(stable_release, &contracts_ver)
+        || contracts_changed(root, &contracts_ver)?;
+    let protocol = needs_stable_promotion(stable_release, &versions[PROTOCOL.name])
+        || crate_changed(root, PROTOCOL.name, &versions[PROTOCOL.name])?;
+    let models = contracts
+        || protocol
+        || needs_stable_promotion(stable_release, &versions[MODELS.name])
+        || crate_changed(root, MODELS.name, &versions[MODELS.name])?;
     Ok([
         (CONTRACTS, contracts),
         (PROTOCOL, protocol),
@@ -54,6 +61,10 @@ pub(super) fn changed_components(root: &Path) -> Result<Vec<Component>> {
     .into_iter()
     .filter_map(|(component, changed)| changed.then_some(component))
     .collect())
+}
+
+fn needs_stable_promotion(stable_release: bool, version: &str) -> bool {
+    stable_release && version.contains('-')
 }
 
 /// Require each packaged public crate whose version crates.io already has to
@@ -314,5 +325,12 @@ mod tests {
     fn contracts_without_a_release_tag_count_as_changed() {
         let root = released_contracts();
         assert!(contracts_changed(root.path(), "0.100.0-rc.19").unwrap());
+    }
+
+    #[test]
+    fn stable_release_promotes_prerelease_components_but_keeps_stable_ones() {
+        assert!(needs_stable_promotion(true, "0.100.0-rc.60"));
+        assert!(!needs_stable_promotion(true, "0.100.0"));
+        assert!(!needs_stable_promotion(false, "0.100.0-rc.60"));
     }
 }
