@@ -903,8 +903,11 @@ attempts can restart from the same intent.
 The SDK validates OAuth state, callback, PKCE, and DPoP bindings before
 retaining credentials. Browser custody uses nonextractable keys in IndexedDB and
 cross-tab refresh ownership; Rust native custody uses owner-only files and a
-cross-process family lock; Node custody is process-local memory unless the
-application supplies a provider. Device Code needs a native OAuth client: against
+cross-process family lock (or pluggable `NativeOAuthCustody` including
+`FileNativeOAuthCustody`, `KeychainNativeOAuthCustody`, and
+`MemoryNativeOAuthCustody`); Node custody defaults to process-local memory and
+ships built-in `FileNativeOAuthCustody` / `KeychainNativeOAuthCustody` from
+`@oatscenter/trellis/native` alongside the custom `NativeOAuthCustody` contract. Device Code needs a native OAuth client: against
 a browser client, `/device_authorization` answers `unauthorized_client` with an
 `error_description` naming both kinds. A valid login can authenticate new consent
 without another password. Invalid login requires authentication; valid-login
@@ -2148,9 +2151,11 @@ the Portal shows it on the confirmation step as "Device says it is", cut to 64
 characters, and trusts it for nothing. The entrypoint is Node/npm-only and defaults to process-local
 memory, with no credential files or SQLite requirement. Retain an explicit
 `MemoryNativeOAuthCustody` object to resume the same family across connections
-within one process. For remembered login across process restarts, supply an
-application-owned `NativeOAuthCustody` provider; Trellis ships no persistent
-Node backend. Providers must exclusively acquire the exact family, durably mark
+within one process. For remembered login across process restarts, pass the
+built-in `FileNativeOAuthCustody` (owner-only `0o700`/`0o600` files, optional
+OS keychain AES-256-GCM wrapping via `backend: "keychain" | "auto"`, or
+`KeychainNativeOAuthCustody`, exported from `@oatscenter/trellis/native`) or a
+custom `NativeOAuthCustody` provider. Providers must exclusively acquire the exact family, durably mark
 a token spent before returning it for submission, clear that mark in
 `abandonRotation()` (called only when the issuer refused the request unread),
 atomically commit successors, and retain authenticated trust; the SDK awaits
@@ -2807,7 +2812,10 @@ installation, NATS account, and client identity. Owner-only files retain the
 persistent DPoP key and rotating refresh family; an operating-system lock spans
 read, exchange, and commit across processes. Recovery is marked before exchange
 so a lost response cannot trigger replay of a spent refresh token. Platforms
-without the owner-only adapter must supply an explicit secure-store adapter. The
+without the owner-only adapter must supply an explicit secure-store adapter.
+Applications can also pass `FileNativeOAuthCustody`, `KeychainNativeOAuthCustody`,
+`MemoryNativeOAuthCustody`, or a custom `NativeOAuthCustody` implementation to
+`NativeOAuthClient::open_with_custody(...)`. The
 native CLI uses the same custody. Custody also keeps the latest admission and
 its runtime key: a tool run as many short processes calls
 `NativeOAuthClient::resume_retained()`, which reuses it with no HTTP request

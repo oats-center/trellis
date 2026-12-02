@@ -178,9 +178,11 @@ reference does not release the connection's ownership. Await
 awaits the application's asynchronous lease release. Repeated closes join the
 same disposal result, including a release failure.
 
-Remembering login across process restarts requires an explicitly supplied
-application-owned `NativeOAuthCustody` provider. Trellis supplies no persistent
-Node backend. Its acquired `NativeOAuthCustodyLease` must exclusively own the
+Remembering login across process restarts uses either the built-in
+`FileNativeOAuthCustody` / `KeychainNativeOAuthCustody` from
+`@oatscenter/trellis/native` (owner-only `0o700`/`0o600` files with exclusive
+cross-process locking and optional OS keychain AES-256-GCM wrapping via
+`backend: "keychain" | "auto"`) or a custom `NativeOAuthCustody` provider. Its acquired `NativeOAuthCustodyLease` must exclusively own the
 family, keep private signing material private, durably mark a refresh token spent
 before submission, atomically retain successors and verified identity, and retain
 authenticated issuer trust before spending credentials. The SDK awaits those

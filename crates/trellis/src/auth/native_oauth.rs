@@ -15,6 +15,7 @@ use trellis_protocol::{
     verify_oauth_admission, OAuthAdmissionBinding, SignedIssuerRotation, SignedOAuthAdmission,
 };
 
+use super::custody::{NativeOAuthCustody, NativeOAuthCustodyLease};
 use super::oauth_store::{
     NativeCredentialLease, NativeCredentialScope, NativeOAuthGrant, RetainedAdmission,
 };
@@ -403,7 +404,7 @@ impl NativeOAuthSession {
 /// Locked native credential plus bounded, non-redirecting OAuth HTTP transport.
 /// Opening the same credential in another process waits for this lease to drop.
 pub struct NativeOAuthClient {
-    lease: Arc<Mutex<NativeCredentialLease>>,
+    lease: Arc<Mutex<Box<dyn NativeOAuthCustodyLease>>>,
     http: reqwest::Client,
     trust: RuntimeAuthorizationTrust,
     auth: SessionAuth,
@@ -474,13 +475,47 @@ impl NativeOAuthClient {
             return Err(NativeOAuthError::InvalidResponse);
         }
         let (lease, trust) = tokio::task::spawn_blocking(move || {
-            let mut lease = NativeCredentialLease::lock(&directory, scope)?;
+            let mut lease: Box<dyn NativeOAuthCustodyLease> =
+                Box::new(NativeCredentialLease::lock(&directory, scope)?);
             let trust = lease.restore_trust(&trust)?;
             Ok::<_, std::io::Error>((lease, trust))
         })
         .await
         .map_err(|_| NativeOAuthError::Unavailable)?
         .map_err(NativeOAuthError::Custody)?;
+        Self::from_lease(lease, trust)
+    }
+
+    /// Open native OAuth custody using an explicit [`NativeOAuthCustody`]
+    /// implementation (such as [`super::FileNativeOAuthCustody`],
+    /// [`super::KeychainNativeOAuthCustody`], or [`super::MemoryNativeOAuthCustody`]).
+    pub async fn open_with_custody(
+        custody: impl NativeOAuthCustody + 'static,
+        scope: NativeCredentialScope,
+        trust: RuntimeAuthorizationTrust,
+    ) -> Result<Self, NativeOAuthError> {
+        if scope.instance_id != trust.instance_id
+            || scope.account != trust.account
+            || trust.issuer.state != trellis_protocol::AuthorityIssuerState::Active
+            || trust.issuer.verifying_key().is_err()
+        {
+            return Err(NativeOAuthError::InvalidResponse);
+        }
+        let (lease, trust) = tokio::task::spawn_blocking(move || {
+            let mut lease = custody.acquire(scope)?;
+            let trust = lease.restore_trust(&trust)?;
+            Ok::<_, std::io::Error>((lease, trust))
+        })
+        .await
+        .map_err(|_| NativeOAuthError::Unavailable)?
+        .map_err(NativeOAuthError::Custody)?;
+        Self::from_lease(lease, trust)
+    }
+
+    fn from_lease(
+        lease: Box<dyn NativeOAuthCustodyLease>,
+        trust: RuntimeAuthorizationTrust,
+    ) -> Result<Self, NativeOAuthError> {
         let session_seed = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
         let auth = SessionAuth::from_seed_base64url(&session_seed)
             .map_err(|_| NativeOAuthError::Unavailable)?;

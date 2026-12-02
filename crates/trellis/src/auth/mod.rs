@@ -4,6 +4,8 @@ mod browser_login;
 #[cfg(feature = "native-oauth")]
 mod certificate_acceptance;
 mod client;
+#[cfg(feature = "native-oauth")]
+mod custody;
 #[cfg(feature = "device")]
 mod device_activation;
 #[cfg(feature = "device")]
@@ -25,6 +27,11 @@ pub use certificate_acceptance::{
     CERTIFICATE_FINGERPRINT_ENV,
 };
 pub use client::session_public_key;
+#[cfg(feature = "native-oauth")]
+pub use custody::{
+    FileNativeOAuthCustody, KeychainNativeOAuthCustody, MemoryNativeOAuthCustody,
+    NativeOAuthCustody, NativeOAuthCustodyLease,
+};
 #[cfg(feature = "device")]
 pub use device_activation::{
     check_device_activation, derive_device_confirmation_code, wait_for_device_activation,
@@ -41,5 +48,7 @@ pub use native_oauth::{
     NativeOAuthServer, NativeOAuthSession,
 };
 #[cfg(feature = "native-oauth")]
-pub use oauth_store::{NativeCredentialLease, NativeCredentialScope, NativeOAuthGrant};
+pub use oauth_store::{
+    NativeCredentialLease, NativeCredentialScope, NativeOAuthGrant, NativeRetainedAdmission,
+};
 pub use protocol::AuthenticatedUser;

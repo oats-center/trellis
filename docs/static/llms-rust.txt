@@ -211,7 +211,10 @@ installation, NATS account, and client identity. Owner-only files retain the
 persistent DPoP key and rotating refresh family; an operating-system lock spans
 read, exchange, and commit across processes. Recovery is marked before exchange
 so a lost response cannot trigger replay of a spent refresh token. Platforms
-without the owner-only adapter must supply an explicit secure-store adapter. The
+without the owner-only adapter must supply an explicit secure-store adapter.
+Applications can also pass `FileNativeOAuthCustody`, `KeychainNativeOAuthCustody`,
+`MemoryNativeOAuthCustody`, or a custom `NativeOAuthCustody` implementation to
+`NativeOAuthClient::open_with_custody(...)`. The
 native CLI uses the same custody. Custody also keeps the latest admission and
 its runtime key: a tool run as many short processes calls
 `NativeOAuthClient::resume_retained()`, which reuses it with no HTTP request
