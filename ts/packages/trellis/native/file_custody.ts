@@ -65,7 +65,7 @@ const storedTrustSchema = z.object({
   issuer: z.object({
     keyId: z.string().min(1),
     publicKey: z.string().min(1),
-    state: z.enum(["active", "retiring", "retired"]),
+    state: z.enum(["active", "revoked", "retired"]),
   }),
   rotationSequence: z.string().regex(/^(0|[1-9][0-9]*)$/),
 });
@@ -675,7 +675,7 @@ export class FileNativeOAuthCustody implements NativeOAuthCustody {
       }
 
       const signingKey = createPrivateKey({
-        key: secret.privateKeyJwk as webcrypto.JsonWebKey,
+        key: secret.privateKeyJwk,
         format: "jwk",
       });
       return new FileNativeOAuthLease(

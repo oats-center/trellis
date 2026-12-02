@@ -26,7 +26,8 @@ pub struct JobsListArgs {
     /// Filter by job type.
     #[arg(long, name = "type")]
     pub job_type: Option<String>,
-    /// Filter by job state (repeatable: pending, active, retry, completed, failed, cancelled, dead).
+    /// Filter by job state (repeatable: pending, active, retry, completed,
+    /// failed, cancelled, dead).
     #[arg(long)]
     pub state: Vec<String>,
     /// Text search query.

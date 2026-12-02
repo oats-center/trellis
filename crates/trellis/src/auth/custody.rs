@@ -629,7 +629,7 @@ fn keychain_load(service: &str, account: &str) -> io::Result<Option<String>> {
         if text.is_empty() {
             return Ok(None);
         }
-        return Ok(Some(text));
+        Ok(Some(text))
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
     {
@@ -686,7 +686,7 @@ fn keychain_store(service: &str, account: &str, value: &str) -> io::Result<()> {
         if !status.success() {
             return Err(io::Error::other("Linux secret-tool write failed"));
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
     {

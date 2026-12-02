@@ -591,7 +591,8 @@ mod tests {
         .unwrap();
         assert_eq!(filtered.items.len(), 2);
 
-        // Archive & compact rows older than cutoff (now = 1_000_000, retention = 7 days -> cutoff = 395_200).
+        // Archive & compact rows older than cutoff
+        // (now = 1_000_000, retention = 7 days -> cutoff = 395_200).
         let archive_dir = dir.path().join("audit-archives");
         let (archive_path, manifest) =
             archive_and_compact_batch(&store, &archive_dir, 1_000_000, MIN_AUDIT_RETENTION_SECONDS)
