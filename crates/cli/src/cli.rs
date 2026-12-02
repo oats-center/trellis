@@ -3,15 +3,19 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
+mod audit;
 mod auth;
 mod deploy;
 mod events;
+mod jobs;
 mod resources;
 mod self_cmd;
 
+pub use audit::*;
 pub use auth::*;
 pub use deploy::*;
 pub use events::*;
+pub use jobs::*;
 pub use resources::*;
 pub use self_cmd::*;
 
@@ -107,6 +111,12 @@ pub enum TopLevelCommand {
     /// Query and administer Events.
     #[command(subcommand)]
     Events(EventsCommand),
+    /// Inspect and administer Jobs and dead-lettered jobs.
+    #[command(subcommand)]
+    Jobs(JobsCommand),
+    /// Query recorded security and administration audit entries.
+    #[command(subcommand)]
+    Audit(AuditCommand),
     /// Show the disk each kind of Trellis data takes, and how close
     /// JetStream is to its storage and memory limits.
     Storage,
@@ -153,6 +163,8 @@ impl TopLevelCommand {
             Self::Registries(_) => "registries",
             Self::Resources(_) => "resources",
             Self::Events(_) => "events",
+            Self::Jobs(_) => "jobs",
+            Self::Audit(_) => "audit",
             Self::Storage => "storage",
             Self::Doctor => "doctor",
             Self::Keys(_) => "keys",

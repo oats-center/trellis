@@ -33,6 +33,7 @@ pub(crate) fn register_rpc<P: trellis_rs::generated::ParticipantDescriptor>(
     super::instances::register_rpc(provider, store.clone());
     super::registries::register_rpc(provider, oauth.clone());
     super::sign_in::register_rpc(provider, store.clone());
+    super::audit::register_rpc(provider, store.clone());
     super::release_check::register_rpc(provider);
     super::service_updates::register_service_update_rpc(
         provider,

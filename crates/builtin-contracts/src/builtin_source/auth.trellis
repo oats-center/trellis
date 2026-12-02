@@ -1,5 +1,7 @@
 import {
   AuthEmpty,
+  AuthAuditQueryRequest,
+  AuthAuditQueryResponse,
   AuthWebhooksUpdateRequest,
   AuthWebhooksUpdateResponse,
   AuthUserProfileUpdateRequest,
@@ -307,6 +309,8 @@ api auth@v1 {
   /// One report of this Trellis's state: the server, health, JetStream, disk,
   /// certificates, recent server failures, and stuck background work.
   rpc Runtime.Diagnostics { input AuthEmpty; output AuthRuntimeDiagnosticsResponse; errors [AuthError, UnexpectedError, ValidationError]; }
+  /// Query recorded security and administration audit entries.
+  rpc Audit.Query { input AuthAuditQueryRequest; output AuthAuditQueryResponse; errors [AuthError, UnexpectedError, ValidationError]; pagination cursor; }
   /// Change your own name or picture.
   rpc Users.Profile.Update { input AuthUserProfileUpdateRequest; output AuthUserGetResponse; errors [AuthError, UnexpectedError, ValidationError]; }
   /// Change your own password. Your other sign-ins end.
@@ -633,6 +637,12 @@ api auth@v1 {
       description "See one report of this Trellis's state: health, storage, certificates, and recent server failures.";
       grants "Can see server failures, certificates, disk space, and the health of every service.";
       allows { rpc Runtime.Diagnostics; }
+    }
+    capability audit.read {
+      title "Read security audit";
+      description "Read recorded security and administration events.";
+      grants "Can read the security audit log.";
+      allows { rpc Audit.Query; }
     }
     capability platform.manage {
       administrative;

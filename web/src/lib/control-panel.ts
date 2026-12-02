@@ -63,6 +63,7 @@ export const routeTitles = {
   "/admin/apis": "APIs",
   "/admin/sign-in": "Sign-in",
   "/admin/sign-in/appearance": "Sign-in",
+  "/admin/audit": "Audit",
 } as const;
 
 /**
@@ -284,6 +285,22 @@ const navSections: NavSection[] = [
               api: apis.auth.API.identity,
               surface: "rpc",
               name: "Runtime.Diagnostics",
+              action: "call",
+            },
+          },
+        ],
+      },
+      {
+        href: "/admin/audit",
+        label: "Audit",
+        icon: "shield",
+        keywords: "security audit log events history compliance",
+        requires: [
+          {
+            permission: {
+              api: apis.auth.API.identity,
+              surface: "rpc",
+              name: "Audit.Query",
               action: "call",
             },
           },

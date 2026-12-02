@@ -694,6 +694,10 @@ impl SqliteAuthorizationStore {
         self.current_issuer(Connection::new(&connection))
     }
 
+    pub(crate) fn audit_archive_directory(&self) -> std::path::PathBuf {
+        self.custody_directory.with_extension("audit-archives")
+    }
+
     pub(super) fn current_issuer(
         &self,
         connection: &Connection,
@@ -1067,12 +1071,13 @@ impl SqliteAuthorizationStore {
                 now.saturating_add(2_592_000)
             ],
         )?;
+        let audit_id = trellis_protocol::model::IdKind::Audit.generate();
         connection.execute(
             "INSERT INTO auth_security_audit(audit_id,actor_principal_id,kind,\
             target_id,data_json,created_at) \
             VALUES(?1,?2,?3,?4,?5,?6)",
             params![
-                trellis_protocol::model::IdKind::Audit.generate(),
+                audit_id,
                 identity.actor,
                 purpose,
                 identity.request_id,
@@ -1080,6 +1085,13 @@ impl SqliteAuthorizationStore {
                 now
             ],
         )?;
+        super::audit::emit_post_commit_audit(
+            &audit_id,
+            Some(&identity.actor),
+            purpose,
+            &identity.request_id,
+            now,
+        );
         Ok(result)
     }
 

@@ -18,6 +18,7 @@ use trellis_rs::telemetry::{
 };
 use trellis_self_update::{ReleaseChannel, SelfUpdateTarget};
 
+mod audit;
 mod auth;
 mod bundle;
 mod config;
@@ -25,6 +26,7 @@ pub mod deploy;
 mod doctor;
 mod enrollment;
 mod events;
+mod jobs;
 mod native_auth;
 mod resources;
 mod runtime;
@@ -117,6 +119,8 @@ async fn dispatch(command: TopLevelCommand, format: OutputFormat) -> miette::Res
         TopLevelCommand::Registries(command) => deploy::registries(format, command).await?,
         TopLevelCommand::Resources(command) => resources::run(format, command).await?,
         TopLevelCommand::Events(command) => events::run(format, command).await?,
+        TopLevelCommand::Jobs(command) => jobs::run(format, command).await?,
+        TopLevelCommand::Audit(command) => audit::run(format, command).await?,
         TopLevelCommand::Storage => storage::run(format).await?,
         TopLevelCommand::Doctor => doctor::run(format).await?,
         TopLevelCommand::Keys(command) => match command.command {

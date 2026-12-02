@@ -332,12 +332,17 @@ pub(super) fn open_with_replicas(
     connection
         .pragma_update(None, "journal_mode", "wal")
         .unwrap();
-    let migration = refinery::Migration::unapplied(
+    let v1 = refinery::Migration::unapplied(
         "V1__platform_init",
         include_str!("../../../storage/sqlite/platform/V1__platform_init.sql"),
     )
     .unwrap();
-    refinery::Runner::new(&[migration])
+    let v2 = refinery::Migration::unapplied(
+        "V2__platform_audit_and_retention",
+        include_str!("../../../storage/sqlite/platform/V2__platform_audit_and_retention.sql"),
+    )
+    .unwrap();
+    refinery::Runner::new(&[v1, v2])
         .run(&mut connection)
         .unwrap();
     SqliteAuthorizationStore::from_connection(

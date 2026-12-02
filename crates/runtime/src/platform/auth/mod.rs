@@ -7,6 +7,7 @@
 mod access_records;
 mod administration;
 pub(crate) use administration::Administration;
+pub(crate) mod audit;
 mod authorization_sessions;
 mod broker;
 mod catalog;

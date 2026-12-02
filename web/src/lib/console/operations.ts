@@ -213,6 +213,7 @@ export const CONSOLE_OPERATIONS = {
   usersResolve: authRpc("Users.Resolve"),
   runtimeVersion: authRpc("Runtime.Version"),
   runtimeDiagnostics: authRpc("Runtime.Diagnostics"),
+  auditQuery: authRpc("Audit.Query"),
   usersIdentityLinkCreate: authRpc("Users.IdentityLink.Create"),
   usersIdentityLinkProviders: authRpc("Users.IdentityLink.Providers"),
   usersPasswordResetCreate: authRpc("Users.PasswordReset.Create"),

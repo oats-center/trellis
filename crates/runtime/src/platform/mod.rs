@@ -405,6 +405,21 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                             if set_aside > 0 {
                                 tracing::info!(set_aside, "Removed expired set-aside Auth effects");
                             }
+                            let archive_dir = pruned.audit_archive_directory();
+                            let audit_retention =
+                                i64::from(auth::audit::DEFAULT_AUDIT_RETENTION_DAYS) * 86_400;
+                            if let Some((path, manifest)) = auth::audit::archive_and_compact_batch(
+                                &pruned,
+                                &archive_dir,
+                                now,
+                                audit_retention,
+                            )? {
+                                tracing::info!(
+                                    archive = %path.display(),
+                                    rows = manifest.row_count,
+                                    "Archived and compacted expired security audit rows"
+                                );
+                            }
                         }
                         Ok::<_, auth::AuthError>(())
                     })
