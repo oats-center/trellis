@@ -4316,7 +4316,6 @@ async fn import_kv_stream(
     while let Some(header) =
         read_record_header_async::<_, KvEntryHeader>(&mut reader, &mut scratch, &context).await?
     {
-        let publish_now = OffsetDateTime::now_utc();
         let explicit_expiry = header.expires_at.as_deref().and_then(parse_rfc3339);
         let created = parse_rfc3339(&header.created_at);
         let effective_expiry = explicit_expiry.or_else(|| {
@@ -4326,16 +4325,12 @@ async fn import_kv_stream(
                 None
             }
         });
-        let ttl_header = match effective_expiry {
-            Some(exp) => match remaining_ttl_header_until(exp, publish_now) {
-                Some(ttl) => Some(ttl),
-                None => {
-                    drain_exact_async(&mut reader, &mut scratch, header.size, &context).await?;
-                    continue;
-                }
-            },
-            None => None,
-        };
+        if effective_expiry
+            .is_some_and(|exp| remaining_ttl_header_until(exp, OffsetDateTime::now_utc()).is_none())
+        {
+            drain_exact_async(&mut reader, &mut scratch, header.size, &context).await?;
+            continue;
+        }
         let subject = format!("$KV.{bucket}.{}", header.key);
         let ack = match header.operation {
             KvEntryOperation::Put => {
@@ -4350,6 +4345,13 @@ async fn import_kv_stream(
                         }
                     })?;
                 }
+                let ttl_header = match effective_expiry {
+                    Some(exp) => match remaining_ttl_header_until(exp, OffsetDateTime::now_utc()) {
+                        Some(ttl) => Some(ttl),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 if let Some(ttl) = ttl_header {
                     let mut headers = async_nats::HeaderMap::new();
                     headers.insert("Nats-TTL", ttl.as_str());
@@ -4365,6 +4367,13 @@ async fn import_kv_stream(
                 }
             }
             KvEntryOperation::Delete => {
+                let ttl_header = match effective_expiry {
+                    Some(exp) => match remaining_ttl_header_until(exp, OffsetDateTime::now_utc()) {
+                        Some(ttl) => Some(ttl),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 let mut headers = async_nats::HeaderMap::new();
                 headers.insert("KV-Operation", "DEL");
                 if let Some(ttl) = ttl_header {
@@ -4376,6 +4385,13 @@ async fn import_kv_stream(
                     .map_err(broker)?
             }
             KvEntryOperation::Purge => {
+                let ttl_header = match effective_expiry {
+                    Some(exp) => match remaining_ttl_header_until(exp, OffsetDateTime::now_utc()) {
+                        Some(ttl) => Some(ttl),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 let mut headers = async_nats::HeaderMap::new();
                 headers.insert("KV-Operation", "PURGE");
                 headers.insert(async_nats::header::NATS_ROLLUP, "sub");

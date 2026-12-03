@@ -334,24 +334,27 @@ impl OAuthStorage {
                 self.decode::<serde_json::Value>("configSecrets", &target_key, &bytes)
                     .map_err(unsealed)?;
             }
-            // 5. auth_idempotency_results (encrypted purposes)
-            let idemp: Option<(String, String, String, String)> = connection
-                .query_row(
-                    "SELECT purpose,signer_id,request_id,result_json \
-                    FROM auth_idempotency_results \
-                    WHERE purpose IN (\
-                        'rpc.users.passwordReset.create',\
-                        'rpc.users.identityLink.create',\
-                        'rpc.device.provision',\
-                        'administrator.initialize',\
-                        'administrator.reset'\
-                    ) LIMIT 1",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .optional()?;
-            if let Some((purpose, signer_id, request_id, result_json)) = idemp {
-                match purpose.as_str() {
+            // 5. auth_idempotency_results (encrypted purposes): iterate until we
+            //    authenticate at least one actual ciphertext sample, skipping
+            //    unencrypted password-setup `administrator.initialize` rows.
+            let mut idemp_stmt = connection.prepare(
+                "SELECT purpose,signer_id,request_id,result_json \
+                FROM auth_idempotency_results \
+                WHERE purpose IN (\
+                    'rpc.users.passwordReset.create',\
+                    'rpc.users.identityLink.create',\
+                    'rpc.device.provision',\
+                    'administrator.initialize',\
+                    'administrator.reset'\
+                )",
+            )?;
+            let mut idemp_rows = idemp_stmt.query([])?;
+            while let Some(row) = idemp_rows.next()? {
+                let purpose: String = row.get(0)?;
+                let signer_id: String = row.get(1)?;
+                let request_id: String = row.get(2)?;
+                let result_json: String = row.get(3)?;
+                let checked = match purpose.as_str() {
                     "rpc.users.passwordReset.create" => {
                         let bytes: Vec<u8> = serde_json::from_str(&result_json)
                             .map_err(|e| unsealed(StorageError::new(e.to_string())))?;
@@ -362,6 +365,7 @@ impl OAuthStorage {
                         ))?;
                         self.decode::<serde_json::Value>("account-response", &key, &bytes)
                             .map_err(unsealed)?;
+                        true
                     }
                     "rpc.users.identityLink.create" => {
                         let bytes: Vec<u8> = serde_json::from_str(&result_json)
@@ -373,6 +377,7 @@ impl OAuthStorage {
                         ))?;
                         self.decode::<serde_json::Value>("account-response", &key, &bytes)
                             .map_err(unsealed)?;
+                        true
                     }
                     "rpc.device.provision" => {
                         let bytes: Vec<u8> = serde_json::from_str(&result_json)
@@ -384,6 +389,7 @@ impl OAuthStorage {
                         ))?;
                         self.decode::<serde_json::Value>("device-provision-response", &key, &bytes)
                             .map_err(unsealed)?;
+                        true
                     }
                     "administrator.reset" => {
                         let bytes: Vec<u8> = serde_json::from_str(&result_json)
@@ -394,6 +400,7 @@ impl OAuthStorage {
                             &bytes,
                         )
                         .map_err(unsealed)?;
+                        true
                     }
                     "administrator.initialize" => {
                         let result: super::super::initialization::InitializationResult =
@@ -406,9 +413,15 @@ impl OAuthStorage {
                                 bytes,
                             )
                             .map_err(unsealed)?;
+                            true
+                        } else {
+                            false
                         }
                     }
-                    _ => {}
+                    _ => false,
+                };
+                if checked {
+                    break;
                 }
             }
             Ok(())
@@ -1072,44 +1085,53 @@ impl OAuthStorage {
 
     /// Reload the in-memory keyring if `secrets.toml` changed on disk so live
     /// writers switch to the newly rotated primary key before sealing new rows.
-    fn refresh_keyring_if_changed(&self) {
+    /// Fails closed if `secrets.toml` cannot be stat'd, read, or parsed so a
+    /// live writer never silently encrypts under a retired key.
+    fn refresh_keyring_if_changed(&self) -> Result<(), StorageError> {
         let Some(ref path) = self.secrets_path else {
-            return;
+            return Ok(());
         };
-        let current = file_stamp(path);
-        let changed = match self.secrets_stamp.lock() {
-            Ok(guard) => *guard != current,
-            Err(_) => false,
-        };
-        if changed && self.reload_keyring_from_disk() {
-            if let Ok(mut guard) = self.secrets_stamp.lock() {
-                *guard = current;
-            }
+        let current = file_stamp(path).ok_or_else(|| {
+            StorageError::new("OAuth storage secrets file unavailable for keyring reload")
+        })?;
+        let changed = self
+            .secrets_stamp
+            .lock()
+            .map_err(|_| StorageError::new("OAuth keyring stamp lock unavailable"))?
+            .as_ref()
+            != Some(&current);
+        if changed {
+            self.reload_keyring_from_disk()?;
+            let mut guard = self
+                .secrets_stamp
+                .lock()
+                .map_err(|_| StorageError::new("OAuth keyring stamp lock unavailable"))?;
+            *guard = Some(current);
         }
+        Ok(())
     }
 
-    fn reload_keyring_from_disk(&self) -> bool {
+    fn reload_keyring_from_disk(&self) -> Result<(), StorageError> {
         let Some(ref path) = self.secrets_path else {
-            return false;
+            return Ok(());
         };
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return false;
-        };
-        let Ok(secrets) = toml::from_str::<crate::config::Secrets>(&raw) else {
-            return false;
-        };
-        let Some(primary_str) = secrets.oauth_storage_key else {
-            return false;
-        };
-        let Ok(primary_bytes) = URL_SAFE_NO_PAD.decode(primary_str.trim()) else {
-            return false;
-        };
-        let Ok(primary_arr): Result<[u8; 32], _> = primary_bytes.try_into() else {
-            return false;
-        };
-        let Ok(primary_unbound) = UnboundKey::new(&AES_256_GCM, &primary_arr) else {
-            return false;
-        };
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            StorageError::new(format!("read OAuth storage secrets file failed: {e}"))
+        })?;
+        let secrets = toml::from_str::<crate::config::Secrets>(&raw).map_err(|e| {
+            StorageError::new(format!("parse OAuth storage secrets file failed: {e}"))
+        })?;
+        let primary_str = secrets
+            .oauth_storage_key
+            .ok_or_else(|| StorageError::new("OAuth storage key missing from secrets file"))?;
+        let primary_bytes = URL_SAFE_NO_PAD
+            .decode(primary_str.trim())
+            .map_err(|_| StorageError::new("invalid OAuth storage key encoding"))?;
+        let primary_arr: [u8; 32] = primary_bytes
+            .try_into()
+            .map_err(|_| StorageError::new("invalid OAuth storage key length"))?;
+        let primary_unbound = UnboundKey::new(&AES_256_GCM, &primary_arr)
+            .map_err(|_| StorageError::new("invalid OAuth storage key material"))?;
         let primary_key_id = storage_key_id(&primary_arr);
         let mut previous = Vec::new();
         for prev_str in &secrets.previous_oauth_storage_keys {
@@ -1124,15 +1146,16 @@ impl OAuthStorage {
                 }
             }
         }
-        let Ok(mut ring) = self.keyring.write() else {
-            return false;
-        };
+        let mut ring = self
+            .keyring
+            .write()
+            .map_err(|_| StorageError::new("OAuth keyring lock unavailable"))?;
         *ring = StorageKeyring {
             primary_key_id,
             primary: LessSafeKey::new(primary_unbound),
             previous,
         };
-        true
+        Ok(())
     }
 
     /// Return the active primary sealing key ID.
@@ -1477,7 +1500,7 @@ impl OAuthStorage {
                     return serde_json::from_slice(plaintext).map_err(failure);
                 }
                 drop(ring);
-                if attempt_idx == 0 && self.reload_keyring_from_disk() {
+                if attempt_idx == 0 && self.reload_keyring_from_disk().is_ok() {
                     continue;
                 }
                 return Err(StorageError::new("unknown OAuth record keyId"));
@@ -1502,7 +1525,7 @@ impl OAuthStorage {
                 }
             }
             drop(ring);
-            if attempt_idx == 0 && self.reload_keyring_from_disk() {
+            if attempt_idx == 0 && self.reload_keyring_from_disk().is_ok() {
                 continue;
             }
             return Err(StorageError::new("OAuth record authentication failed"));
@@ -1603,7 +1626,7 @@ impl OAuthStorage {
         key: &str,
         value: &T,
     ) -> Result<Vec<u8>, StorageError> {
-        self.refresh_keyring_if_changed();
+        self.refresh_keyring_if_changed()?;
         let mut nonce = [0; 12];
         getrandom::fill(&mut nonce).map_err(failure)?;
         let mut plaintext = serde_json::to_vec(value).map_err(failure)?;
@@ -2383,6 +2406,8 @@ pub fn rotate_oauth_storage_key(
 
     let write_secrets = |s: &crate::config::Secrets| -> Result<(), crate::RuntimeError> {
         use std::io::Write as _;
+        #[cfg(unix)]
+        let existing_meta = std::fs::metadata(&secrets_path).ok();
         let tmp = secrets_path.with_extension("toml.tmp");
         {
             let mut file = std::fs::File::create(&tmp)
@@ -2393,9 +2418,19 @@ pub fn rotate_oauth_storage_key(
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            let mode = existing_meta
+                .as_ref()
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0o600);
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
                 .map_err(|e| crate::RuntimeError::Platform(format!("chmod secrets.toml: {e}")))?;
+            if let Some(meta) = existing_meta.as_ref() {
+                // Preserve ownership when rotation runs as a privileged user
+                // (e.g., root rotating a service-owned secrets.toml) so the
+                // running daemon keeps read access to the replaced file.
+                let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
+            }
         }
         std::fs::rename(&tmp, &secrets_path)
             .map_err(|e| crate::RuntimeError::Platform(format!("replace secrets.toml: {e}")))?;

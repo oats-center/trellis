@@ -118,6 +118,7 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                     .await
                     .map_err(rpc_error)?;
                 let update_id = update.update_id.to_string();
+                let finalized_at = crate::clock::unix_now();
                 let notify_store = Arc::clone(&store);
                 update = blocking(move || {
                     notify_store.transaction(|connection| {
@@ -125,10 +126,10 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                             connection,
                             &update_id,
                             &decider,
-                            now,
+                            finalized_at,
                             &scope,
                             Some(&session),
-                            now,
+                            finalized_at,
                         )?;
                         read_update(connection, &notify_store, &update_id)
                     })
@@ -336,6 +337,7 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                     .await
                     .map_err(rpc_error)?;
                 let update_id = response.update.update_id.to_string();
+                let finalized_at = crate::clock::unix_now();
                 let notify_store = Arc::clone(&store);
                 response = blocking(move || {
                     notify_store.transaction(|connection| {
@@ -343,10 +345,10 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                             connection,
                             &update_id,
                             &decided_by,
-                            now,
+                            finalized_at,
                             &scope,
                             None,
-                            now,
+                            finalized_at,
                         )?;
                         let finalized = AuthServiceUpdateResponse {
                             update: read_update(connection, &notify_store, &update_id)?,
@@ -504,6 +506,7 @@ pub(super) async fn process_resource_reconcile(
     )
     .await?
     .ok_or(AuthError::Unavailable)?;
+    let finalized_at = crate::clock::unix_now();
     let store = Arc::clone(store);
     blocking(move || {
         store.transaction(|connection| {
@@ -514,7 +517,7 @@ pub(super) async fn process_resource_reconcile(
                 decided_at,
                 &scope,
                 defer_session.as_deref(),
-                now,
+                finalized_at,
             )
         })
     })
