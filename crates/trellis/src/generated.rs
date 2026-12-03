@@ -718,6 +718,30 @@ impl Client {
         )))
     }
 
+    /// Connect using a durable user login session for a generated native application.
+    #[cfg(feature = "native-oauth")]
+    pub async fn connect_app<P>(
+        options: crate::client::UserConnectOptions<'_>,
+    ) -> Result<Self, crate::client::TrellisClientError>
+    where
+        P: AppRequestDescriptor,
+    {
+        let client = Arc::new(crate::client::TrellisClient::connect_user(options).await?);
+        let mut connected = Self::from_client(Arc::clone(&client));
+        if !P::CONFIG_FIELDS.is_empty() {
+            let client_id = client.own_oauth_client_id()?;
+            let loaded = crate::service::config::load_app(&client).await?;
+            connected.config = Some(Arc::new(crate::service::config::follow_app(
+                Arc::clone(&client),
+                P::CONFIG_FIELDS,
+                P::ID,
+                loaded,
+                client_id,
+            )));
+        }
+        Ok(connected)
+    }
+
     /// Connect an activated generated device participant.
     pub async fn connect_device<P>(
         options: crate::client::DeviceConnectOptions<'_, P>,
@@ -1460,6 +1484,12 @@ pub trait AppRequestDescriptor {
     const REQUIRED_CAPABILITIES: &'static [&'static str];
     /// Whole capabilities requested only when authorized and approved.
     const OPTIONAL_CAPABILITIES: &'static [&'static str];
+    /// Settings this application reads from Trellis, in field-name order.
+    const CONFIG_FIELDS: &'static [ConfigField] = &[];
+    /// Exact package evidence embedded when this application declares `config`.
+    fn package_evidence() -> Option<PackageEvidence> {
+        None
+    }
 }
 
 /// Lexical application request associated with a device, not another principal.

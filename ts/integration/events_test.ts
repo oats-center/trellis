@@ -596,7 +596,6 @@ test("Rust durable events match registrations and retain unhandled messages", as
           instanceId: codecs.ulid.decode(identity.instanceId),
           expectedRevision: 1n,
           idempotencyKey: newId("idempotencyKey"),
-          reason: "event stream regression complete",
         });
       } finally {
         if (!exited) process.kill("SIGTERM");

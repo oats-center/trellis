@@ -71,11 +71,6 @@ pub(crate) fn compile(
                         .fields
                         .iter()
                         .map(|(field, value)| {
-                            if has_constraints(&value.ty) {
-                                return Err(miette!(
-                                    "constraints require a package-level named type alias"
-                                ));
-                            }
                             Ok((
                                 field.clone(),
                                 crate::semantic::ModelField {
@@ -91,7 +86,6 @@ pub(crate) fn compile(
                     TypeDefinition::Enum(value.symbols.iter().cloned().collect())
                 }
                 Declaration::Alias(value) => {
-                    validate_alias_constraints(&value.ty)?;
                     TypeDefinition::Alias(resolve_type(&value.ty, *source, &scope)?)
                 }
                 _ => unreachable!(),
@@ -239,6 +233,18 @@ pub(crate) fn compile(
                     type: {error}"
                 ));
             }
+            trellis_protocol::canonicalize_json(default).map_err(|error| {
+                miette!(
+                    "the default of config field '{name}' of '{owner}' is not canonical JSON: \
+                    {error}"
+                )
+            })?;
+            validate_config_default_value(&graph, &field.ty, default).map_err(|error| {
+                miette!(
+                    "the default of config field '{name}' of '{owner}' does not match its \
+                    type: {error}"
+                )
+            })?;
         }
     }
     for (id, package) in &graph.packages {
@@ -654,31 +660,141 @@ fn resolve_type(
     })
 }
 
-fn has_constraints(value: &TypeExpr) -> bool {
-    match value {
-        TypeExpr::Primitive(_, bounds) | TypeExpr::List(_, bounds) if !bounds.is_empty() => true,
-        TypeExpr::List(member, _) => has_constraints(member),
-        TypeExpr::Map(member) | TypeExpr::Nullable(member) | TypeExpr::CursorPage(member) => {
-            has_constraints(member)
+fn validate_config_default_value(
+    graph: &PackageGraph,
+    expr: &TypeExpression,
+    value: &serde_json::Value,
+) -> miette::Result<()> {
+    match expr {
+        TypeExpression::Nullable(inner) => {
+            if value.is_null() {
+                Ok(())
+            } else {
+                validate_config_default_value(graph, inner, value)
+            }
         }
-        TypeExpr::Named(_) | TypeExpr::Primitive(_, _) => false,
+        TypeExpression::Named(reference) => {
+            let Some(definition) = graph
+                .package(&reference.package)
+                .and_then(|package| package.types().get(&reference.id))
+            else {
+                return Err(miette!("unknown type '{}'", reference.id));
+            };
+            match definition {
+                TypeDefinition::Alias(inner) => validate_config_default_value(graph, inner, value),
+                TypeDefinition::Enum(_) => Ok(()),
+                TypeDefinition::Model(fields) => {
+                    let Some(object) = value.as_object() else {
+                        return Err(miette!("expected an object"));
+                    };
+                    for (key, item) in object {
+                        let Some(field) = fields.get(key) else {
+                            return Err(miette!("unknown model field '{key}'"));
+                        };
+                        validate_config_default_value(graph, &field.ty, item)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        TypeExpression::List(inner, _) => {
+            let Some(items) = value.as_array() else {
+                return Err(miette!("expected an array"));
+            };
+            for item in items {
+                validate_config_default_value(graph, inner, item)?;
+            }
+            Ok(())
+        }
+        TypeExpression::Map(inner) => {
+            let Some(object) = value.as_object() else {
+                return Err(miette!("expected an object"));
+            };
+            for item in object.values() {
+                validate_config_default_value(graph, inner, item)?;
+            }
+            Ok(())
+        }
+        TypeExpression::Primitive(primitive, bounds) => match primitive {
+            Primitive::Int64 => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| miette!("expected a canonical int64 string"))?;
+                let parsed: i64 = text
+                    .parse()
+                    .map_err(|_| miette!("'{text}' is out of int64 range"))?;
+                if let Some(NumericBound::Integer(min)) = bounds.min {
+                    if i128::from(parsed) < min {
+                        return Err(miette!("int64 value {parsed} is below minimum {min}"));
+                    }
+                }
+                if let Some(NumericBound::Integer(max)) = bounds.max {
+                    if i128::from(parsed) > max {
+                        return Err(miette!("int64 value {parsed} exceeds maximum {max}"));
+                    }
+                }
+                Ok(())
+            }
+            Primitive::Uint64 => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| miette!("expected a canonical uint64 string"))?;
+                let parsed: u64 = text
+                    .parse()
+                    .map_err(|_| miette!("'{text}' is out of uint64 range"))?;
+                if let Some(NumericBound::Integer(min)) = bounds.min {
+                    if i128::from(parsed) < min {
+                        return Err(miette!("uint64 value {parsed} is below minimum {min}"));
+                    }
+                }
+                if let Some(NumericBound::Integer(max)) = bounds.max {
+                    if i128::from(parsed) > max {
+                        return Err(miette!("uint64 value {parsed} exceeds maximum {max}"));
+                    }
+                }
+                Ok(())
+            }
+            Primitive::Bytes => {
+                use base64::Engine as _;
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| miette!("expected a base64 string"))?;
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(text)
+                    .map_err(|_| miette!("invalid base64 value"))?;
+                if base64::engine::general_purpose::STANDARD.encode(&decoded) != text {
+                    return Err(miette!("bytes default must be canonical padded base64"));
+                }
+                Ok(())
+            }
+            Primitive::Timestamp => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| miette!("expected an RFC3339 timestamp string"))?;
+                trellis_protocol::model::Timestamp::parse(text)
+                    .map_err(|error| miette!("invalid timestamp '{text}': {error}"))?;
+                Ok(())
+            }
+            Primitive::Ulid => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| miette!("expected a prefixed ULID string"))?;
+                trellis_protocol::model::Ulid::parse(text)
+                    .map_err(|error| miette!("invalid prefixed ULID '{text}': {error}"))?;
+                Ok(())
+            }
+            Primitive::BareUlid => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| miette!("expected a bare ULID string"))?;
+                trellis_protocol::model::BareUlid::parse(text)
+                    .map_err(|error| miette!("invalid bare ULID '{text}': {error}"))?;
+                Ok(())
+            }
+            _ => Ok(()),
+        },
+        TypeExpression::CursorQuery | TypeExpression::CursorPage(_) => Ok(()),
     }
-}
-
-fn validate_alias_constraints(value: &TypeExpr) -> miette::Result<()> {
-    let nested = match value {
-        TypeExpr::Primitive(_, _) | TypeExpr::Named(_) => None,
-        TypeExpr::List(member, _)
-        | TypeExpr::Map(member)
-        | TypeExpr::Nullable(member)
-        | TypeExpr::CursorPage(member) => Some(member.as_ref()),
-    };
-    if nested.is_some_and(has_constraints) {
-        return Err(miette!(
-            "nested constraints require their own package-level named type alias"
-        ));
-    }
-    Ok(())
 }
 
 fn primitive(name: &str) -> miette::Result<Primitive> {
@@ -2323,6 +2439,11 @@ fn retry(raw: &ast::Resource) -> miette::Result<Option<RetryPolicy>> {
             && backoff_ms.len() == *attempts as usize - 1
             && backoff_ms.iter().all(|value| *value > 0) =>
         {
+            if !backoff_ms.is_sorted() {
+                return Err(miette!(
+                    "retry backoff durations must be in non-decreasing order"
+                ));
+            }
             Ok(Some(RetryPolicy {
                 attempts: *attempts,
                 backoff_ms: backoff_ms.clone(),
@@ -2358,7 +2479,7 @@ fn accepts(
         _ => return Err(miette!("invalid accepts member")),
     };
     let mut seen = BTreeSet::new();
-    values
+    let mut accepted = values
         .iter()
         .map(|(version, ty)| {
             if *version == 0 || *version == current || !seen.insert(*version) {
@@ -2372,7 +2493,9 @@ fn accepts(
                 ty: resolve_type_ref(ty, source, scope)?,
             })
         })
-        .collect()
+        .collect::<miette::Result<Vec<_>>>()?;
+    accepted.sort_by_key(|value| value.version);
+    Ok(accepted)
 }
 
 fn resolve_event(
@@ -2893,14 +3016,15 @@ fn derive_participant_needs(
     for (name, field) in &participant.config {
         append("config");
         append(name);
+        let entry = serde_json::json!({
+            "type": crate::expression_json_schema(graph, &field.ty)?,
+            "default": field.default,
+            "secret": field.secret,
+            "restart": field.restart,
+        });
         append(
-            &serde_json::json!({
-                "type": crate::expression_json_schema(graph, &field.ty)?,
-                "default": field.default,
-                "secret": field.secret,
-                "restart": field.restart,
-            })
-            .to_string(),
+            &trellis_protocol::canonicalize_json(&entry)
+                .map_err(|error| miette!("config field '{name}' is not canonical JSON: {error}"))?,
         );
     }
     for capability in &required_capabilities {

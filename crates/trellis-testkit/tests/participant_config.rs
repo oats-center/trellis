@@ -60,3 +60,54 @@ async fn a_rust_service_reads_typed_settings_and_follows_live_changes() {
     assert_eq!(config.revision().deployment, Some(2));
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rust_native_app_reads_typed_settings_and_availability() {
+    use runtime_trellis::apps::runtime_trellis_configured_rich_agent::{Client, Request};
+
+    let mut runtime = TrellisTestRuntime::builder().start().await.unwrap();
+    let app = runtime
+        .register_native_application::<Request>("configured-rich-agent")
+        .await
+        .unwrap();
+    let user = runtime.create_user("rich-user").await.unwrap();
+    let client_identity = runtime
+        .login_native_application_as(&app, &user)
+        .await
+        .unwrap();
+    let client = Client::connect(client_identity.connect_options())
+        .await
+        .unwrap();
+
+    // Optional capability starts unavailable when not granted.
+    assert!(
+        !client
+            .availability()
+            .runtime_trellis_transport_growth_v1_growth_extend
+    );
+
+    // Typed config reads declared defaults including composite list<string>.
+    let mut config = client.config();
+    let current = config.current().unwrap();
+    assert_eq!(current.greeting, "hello");
+    assert_eq!(current.tags, vec!["alpha".to_owned(), "beta".to_owned()]);
+    assert_eq!(config.revision().app, None);
+
+    // Live admin update propagates through Config.Changed + Config.App.Get.
+    runtime
+        .set_app_config(
+            app.client_id(),
+            json!({ "greeting": "updated", "tags": ["gamma"] }),
+        )
+        .await
+        .unwrap();
+    let changed = tokio::time::timeout(Duration::from_secs(10), config.changed())
+        .await
+        .expect("live app config change arrives")
+        .unwrap();
+    assert_eq!(changed.greeting, "updated");
+    assert_eq!(changed.tags, vec!["gamma".to_owned()]);
+    assert_eq!(config.revision().app, Some(1));
+
+    runtime.shutdown().await.unwrap();
+}

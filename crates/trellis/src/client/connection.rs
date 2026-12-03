@@ -1865,6 +1865,21 @@ impl TrellisClient {
         Ok(context.unsigned.runtime_id.clone())
     }
 
+    #[cfg(feature = "native-oauth")]
+    pub(crate) fn own_oauth_client_id(&self) -> Result<String, TrellisClientError> {
+        let contexts = self.authorization_contexts.as_ref().ok_or_else(|| {
+            TrellisClientError::Bootstrap("authorization context unavailable".into())
+        })?;
+        let context = contexts.installed_signed_context()?;
+        match &context.unsigned.binding {
+            trellis_protocol::SessionBinding::Browser { client_id, .. }
+            | trellis_protocol::SessionBinding::Native { client_id, .. } => Ok(client_id.clone()),
+            _ => Err(TrellisClientError::Bootstrap(
+                "runtime has no OAuth client assignment".into(),
+            )),
+        }
+    }
+
     pub(crate) fn own_instance_id(&self) -> Result<String, TrellisClientError> {
         let contexts = self.authorization_contexts.as_ref().ok_or_else(|| {
             TrellisClientError::Bootstrap("authorization context unavailable".into())

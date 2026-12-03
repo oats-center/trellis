@@ -182,6 +182,15 @@ fn value_notes(graph: &PackageGraph, expression: &TypeExpression) -> Vec<String>
                 );
                 break;
             }
+            TypeExpression::Map(item) => {
+                let item_notes = value_notes(graph, item);
+                notes.extend(
+                    item_notes
+                        .into_iter()
+                        .map(|note| format!("Each value: {}", lower_first(&note))),
+                );
+                break;
+            }
             _ => break,
         }
         depth += 1;

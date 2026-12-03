@@ -75,6 +75,11 @@ function usesWebSocketTransport(servers: string | string[]): boolean {
   );
 }
 
+/** Dynamic import that keeps Node-only transport modules out of browser bundles. */
+function runtimeImport<TModule>(specifier: string): Promise<TModule> {
+  return import(specifier) as Promise<TModule>;
+}
+
 /** Loads WebSocket transport in browsers and native Node transport in Node. */
 export async function loadDefaultRuntimeTransport(): Promise<RuntimeTransport> {
   if (isBrowserRuntime()) {
@@ -86,8 +91,16 @@ export async function loadDefaultRuntimeTransport(): Promise<RuntimeTransport> {
   return {
     connect: async (options) => {
       // The issuer accepted for these servers' installation, and only it.
+      const certModuleUrl = new URL(
+        import.meta.url.endsWith(".ts")
+          ? "./native/certificate_acceptance.ts"
+          : "./native/certificate_acceptance.js",
+        import.meta.url,
+      ).href;
       const { acceptedIssuersFor, installationWebSocket } =
-        await import("./native/certificate_acceptance.ts");
+        await runtimeImport<
+          typeof import("./native/certificate_acceptance.ts")
+        >(certModuleUrl);
       if (usesWebSocketTransport(options.servers)) {
         return await wsconnect({
           ...options,
@@ -97,7 +110,9 @@ export async function loadDefaultRuntimeTransport(): Promise<RuntimeTransport> {
           }),
         });
       }
-      const { connect } = await import("@nats-io/transport-node");
+      const { connect } = await runtimeImport<
+        typeof import("@nats-io/transport-node")
+      >(["@nats-io", "transport-node"].join("/"));
       const servers = Array.isArray(options.servers)
         ? options.servers
         : [options.servers];

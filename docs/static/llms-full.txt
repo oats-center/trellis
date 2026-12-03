@@ -148,7 +148,11 @@ Selections must exactly match a name in the chosen API: `Get` and `Sites.Get`
 are distinct. Invented prefixes are not qualifiers. Unsupported surface members
 and incompatible constraints are compilation errors, not ignored options.
 Numeric bounds accept finite JSON literals such as `-1` and `2.5`; string
-lengths and list counts require unsigned integer literals. The IDL reference
+lengths and list counts require unsigned integer literals. Constraints may be
+written on a package-level named type alias or inline on a field or type
+expression, and `map<string, T>` is accepted as an alias for `map<T>`. Config
+`default` values accept any JSON literal (scalar, list, or object) validated
+against the field's schema. The IDL reference
 documents each surface's members and each constraint's applicable types.
 Use the `json` type for an opaque JSON value (for example free-form
 configuration or details); it is carried unchecked and cannot be an event
@@ -2026,7 +2030,12 @@ execution step.
 Generated types map `int64`/`uint64` to `bigint`, `bytes` to `Uint8Array`, and
 the IDL `json` type to `JsonValue` (exported from
 `@oatscenter/trellis/generated`); encoding a `json` value rejects anything JSON cannot
-represent, such as functions or non-finite numbers.
+represent, such as functions or non-finite numbers. Generated models emit strict
+`{Model}Input` interfaces for caller inputs (rejecting unknown properties at
+compile time) and open `{Model}` interfaces for decoded outputs (preserving
+unknown wire fields), and `FailedOperationEvent.error` decodes declared
+operation errors into their generated error classes (falling back to
+`RemoteError` or `UnexpectedError`).
 
 `timestamp`, `ulid` and `bare_ulid` are branded strings, `Timestamp`, `Ulid`
 and `BareUlid`, exported from `@oatscenter/trellis`. Build a timestamp with
@@ -2776,7 +2785,10 @@ transport handoffs.
 Apps and agents acquire native OAuth admission through the selected
 authorization origin; an `agent` request's generated `Request::KIND` is
 `AppKind::Native`. Pass the verified `NativeOAuthSession` and explicit broker
-endpoints to `UserConnectOptions::new(nats_servers, timeout_ms, session)`. Use
+endpoints to `UserConnectOptions::new(nats_servers, timeout_ms, session)` and
+connect with the generated `apps::<app>::Client::connect(options).await`, which
+exposes `availability()`, `watch_availability()`, and (when the app declares
+`config`) live `config()` (`ConfigHandle<Config>` with `revision().app`). Use
 Authorization Code with PKCE or Device Code according to the registered native
 client's flow. For Device Code, show `verification_uri()` and `user_code()`:
 the person opens the page and types the code; no link carries it.

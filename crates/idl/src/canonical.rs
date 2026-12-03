@@ -824,7 +824,9 @@ fn render_config(
         )
         .unwrap();
         if let Some(value) = &field.default {
-            writeln!(output, "    default {value};").unwrap();
+            let rendered = trellis_protocol::canonicalize_json(value)
+                .expect("validated config default canonicalizes");
+            writeln!(output, "    default {rendered};").unwrap();
         }
         if field.secret {
             output.push_str("    secret;\n");
@@ -1155,7 +1157,7 @@ fn render_accepts(output: &mut String, accepts: &[HistoricRepresentation], impor
     if !accepts.is_empty() {
         output.push_str("    accepts {\n");
         let mut accepts = accepts.iter().collect::<Vec<_>>();
-        accepts.sort_by_key(|value| value.version.to_string());
+        accepts.sort_by_key(|value| value.version);
         for value in accepts {
             writeln!(
                 output,

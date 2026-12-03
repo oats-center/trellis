@@ -142,7 +142,11 @@ Selections must exactly match a name in the chosen API: `Get` and `Sites.Get`
 are distinct. Invented prefixes are not qualifiers. Unsupported surface members
 and incompatible constraints are compilation errors, not ignored options.
 Numeric bounds accept finite JSON literals such as `-1` and `2.5`; string
-lengths and list counts require unsigned integer literals. The IDL reference
+lengths and list counts require unsigned integer literals. Constraints may be
+written on a package-level named type alias or inline on a field or type
+expression, and `map<string, T>` is accepted as an alias for `map<T>`. Config
+`default` values accept any JSON literal (scalar, list, or object) validated
+against the field's schema. The IDL reference
 documents each surface's members and each constraint's applicable types.
 Use the `json` type for an opaque JSON value (for example free-form
 configuration or details); it is carried unchecked and cannot be an event

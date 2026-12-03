@@ -79,7 +79,6 @@ test("service metrics observe real admission, authoritative disable, and disposa
           instanceId: codecs.ulid.decode(identity.instanceId),
           expectedRevision: 1n,
           idempotencyKey: newId("idempotencyKey"),
-          reason: "connection metrics",
         });
         await runtime.waitFor(async () => {
           await provider.forceFlush();

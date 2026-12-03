@@ -49,7 +49,12 @@ execution step.
 Generated types map `int64`/`uint64` to `bigint`, `bytes` to `Uint8Array`, and
 the IDL `json` type to `JsonValue` (exported from
 `@oatscenter/trellis/generated`); encoding a `json` value rejects anything JSON cannot
-represent, such as functions or non-finite numbers.
+represent, such as functions or non-finite numbers. Generated models emit strict
+`{Model}Input` interfaces for caller inputs (rejecting unknown properties at
+compile time) and open `{Model}` interfaces for decoded outputs (preserving
+unknown wire fields), and `FailedOperationEvent.error` decodes declared
+operation errors into their generated error classes (falling back to
+`RemoteError` or `UnexpectedError`).
 
 `timestamp`, `ulid` and `bare_ulid` are branded strings, `Timestamp`, `Ulid`
 and `BareUlid`, exported from `@oatscenter/trellis`. Build a timestamp with

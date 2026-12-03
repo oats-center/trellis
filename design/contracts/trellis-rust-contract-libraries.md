@@ -111,9 +111,15 @@ names that still agree after punctuation is dropped take `_` and an eight-digit
 hash of the full ID (`trellis_idl::generated_names`, shared with the
 TypeScript generator). Every other module keeps its readable name.
 
+Generation emits only APIs and types reachable from the root package's authored
+APIs, participants, and app requests (tree-shaking unused transitive dependency
+surfaces), and disambiguates cross-package barrel type collisions through
+`trellis_idl::generated_names` while still rejecting intra-package collisions.
 Generation rejects collisions across the complete normalized Client method
-namespace, including API accessors, resource accessors, and runtime methods,
-before replacing last-good output. A service's Provider methods are checked the
+namespace, including API accessors, resource accessors, and runtime methods
+(including `availability`, `watch_availability`, `connect`, `config`, and
+`health` on devices), before replacing last-good output. A service's Provider
+methods are checked the
 same way, so a KV, store, or consumer named `config` collides with the settings
 accessor a service with settings gets, as a State named `config` does on a
 device Client. Settings whose names normalize to one Rust field, such as

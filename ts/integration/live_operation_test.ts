@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  apis,
   apps,
   participants,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
@@ -437,6 +438,70 @@ test("synchronous encode throws return UnexpectedError and invalid event prepare
       );
       assert(prepared.isErr());
       assert(prepared.error instanceof ValidationError);
+    } finally {
+      await caller.connection.close();
+      await service.stop();
+      await serviceExit;
+    }
+  });
+});
+
+test("FailedOperationEvent decodes declared domain errors into their generated class", async () => {
+  await withTrellisRuntime(async (runtime) => {
+    const identity = await runtime.registerService({
+      name: "finite-op-error-provider",
+      contract: participants.FiniteProvider.participant,
+    });
+    const service = await TrellisService.connect({
+      trellisUrl: runtime.trellisUrl,
+      participant: participants.FiniteProvider.participant,
+      seed: identity.seed,
+    }).orThrow();
+    await service.handleHoldDeclaredOp(async ({ op }) => {
+      await op.started().orThrow();
+      return await op
+        .fail(new apis.finite.Rejected({ value: "boom" }))
+        .orThrow();
+    });
+    const serviceExit = service.wait();
+    const caller = await runtime.connectClient({
+      name: "finite-op-error-caller",
+      contract: apps.FiniteCallerAgent.request,
+    });
+    try {
+      let callbackError: unknown;
+      const handle = await caller
+        .holdDeclaredOp({ value: "trigger" })
+        .onFailed((ev) => {
+          callbackError = ev.error;
+        })
+        .start()
+        .orThrow();
+      const terminal = await handle.wait().orThrow();
+      assert.equal(terminal.state, "failed");
+      await handle.observationClosed;
+      assert(
+        callbackError instanceof apis.finite.Rejected,
+        `expected Rejected in onFailed, got ${String(callbackError)}`,
+      );
+      assert.equal(callbackError.payload.value, "boom");
+
+      let liveError: unknown;
+      const sub = await handle.live().orThrow();
+      try {
+        for await (const ev of sub) {
+          if (ev.type === "failed") {
+            liveError = ev.error;
+          }
+        }
+      } finally {
+        await sub[Symbol.asyncDispose]();
+      }
+      assert(
+        liveError instanceof apis.finite.Rejected,
+        `expected Rejected in live(), got ${String(liveError)}`,
+      );
+      assert.equal(liveError.payload.value, "boom");
     } finally {
       await caller.connection.close();
       await service.stop();

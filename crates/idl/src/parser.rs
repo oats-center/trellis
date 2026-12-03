@@ -213,19 +213,41 @@ impl<'a> Parser<'a> {
     fn type_member(&mut self) -> miette::Result<TypeExpr> {
         let name = self.ident()?;
         match name.as_str() {
-            "list" | "map" | "CursorPage" => {
+            "list" | "CursorPage" => {
                 self.token(TokenKind::LAngle)?;
                 let member = self.ty()?;
                 self.token(TokenKind::RAngle)?;
                 let constraints = self.constraints()?;
                 match name.as_str() {
                     "list" => Ok(TypeExpr::List(Box::new(member), constraints)),
-                    "map" if constraints.is_empty() => Ok(TypeExpr::Map(Box::new(member))),
                     "CursorPage" if constraints.is_empty() => {
                         Ok(TypeExpr::CursorPage(Box::new(member)))
                     }
                     _ => Err(self.error_previous(format!("{name} does not accept constraints"))),
                 }
+            }
+            "map" => {
+                self.token(TokenKind::LAngle)?;
+                let first = self.ty()?;
+                let member = if self.eat(TokenKind::Comma) {
+                    match &first {
+                        TypeExpr::Primitive(key, constraints)
+                            if key == "string" && constraints.is_empty() => {}
+                        _ => {
+                            return Err(self.error_previous(
+                                "map keys must be 'string', as in 'map<string, T>'",
+                            ));
+                        }
+                    }
+                    self.ty()?
+                } else {
+                    first
+                };
+                self.token(TokenKind::RAngle)?;
+                if !self.constraints()?.is_empty() {
+                    return Err(self.error_previous("map does not accept constraints"));
+                }
+                Ok(TypeExpr::Map(Box::new(member)))
             }
             "string" | "bool" | "int32" | "uint32" | "int64" | "uint64" | "number" | "bytes"
             | "timestamp" | "ulid" | "bare_ulid" | "json" => {
@@ -619,7 +641,7 @@ impl<'a> Parser<'a> {
         Ok(field)
     }
 
-    /// A JSON scalar: a quoted string, a number, `true`, `false`, or `null`.
+    /// A JSON literal: string, number, boolean, null, array, or object.
     fn literal(&mut self) -> miette::Result<serde_json::Value> {
         if self.at(TokenKind::String) {
             return Ok(serde_json::Value::String(self.string()?));
@@ -628,13 +650,45 @@ impl<'a> Parser<'a> {
             let text = self.number_text()?;
             return serde_json::from_str(&text).map_err(|_| self.error_previous("invalid number"));
         }
+        if self.eat(TokenKind::LBracket) {
+            let mut items = Vec::new();
+            while !self.at(TokenKind::RBracket) {
+                items.push(self.literal()?);
+                if !self.eat(TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.token(TokenKind::RBracket)?;
+            return Ok(serde_json::Value::Array(items));
+        }
+        if self.eat(TokenKind::LBrace) {
+            let mut map = serde_json::Map::new();
+            while !self.at(TokenKind::RBrace) {
+                let key = if self.at(TokenKind::String) {
+                    self.string()?
+                } else {
+                    self.ident()?
+                };
+                if map.contains_key(&key) {
+                    return Err(self.error_previous(format!("duplicate object key '{key}'")));
+                }
+                self.token(TokenKind::Colon)?;
+                let value = self.literal()?;
+                map.insert(key, value);
+                if !self.eat(TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.token(TokenKind::RBrace)?;
+            return Ok(serde_json::Value::Object(map));
+        }
         match self.ident()?.as_str() {
             "true" => Ok(serde_json::Value::Bool(true)),
             "false" => Ok(serde_json::Value::Bool(false)),
             "null" => Ok(serde_json::Value::Null),
-            _ => {
-                Err(self.error_previous("expected a quoted string, a number, true, false, or null"))
-            }
+            _ => Err(self.error_previous(
+                "expected a JSON literal (string, number, true, false, null, [...], or {...})",
+            )),
         }
     }
 

@@ -25,7 +25,10 @@ import {
 import { authorizeRustNativeLogin } from "../../ts/integration/_support/runtime.ts";
 import { deadline, type Sample, summarize } from "./model.ts";
 import { snapshotResources } from "./resources.ts";
-import { TrellisTestRuntime } from "../../ts/packages/trellis-testkit/index.ts";
+import {
+  browserTrustEnvironment,
+  TrellisTestRuntime,
+} from "../../ts/packages/trellis-testkit/index.ts";
 import { apps, participants } from "./packages/performance-trellis/index.js";
 import { rawTransfer } from "./raw_transfer.ts";
 import { generateHttpTls } from "./http_security.ts";
@@ -525,6 +528,7 @@ try {
   if (!ready) throw new Error("Provider did not become ready");
   const http = await startWorker(lane === "rust" ? "rust-http" : "http.ts", {
     ...options,
+    serviceSeed: lane === "contract" ? undefined : options.serviceSeed,
     role: lane === "rust" ? "http" : "provider",
   });
   const httpReady = await runtime.waitFor(async () => {
@@ -560,7 +564,9 @@ try {
     ),
   );
   if (lane === "browser") {
-    const browser = await chromium.launch();
+    const browser = await chromium.launch({
+      env: browserTrustEnvironment(),
+    });
     const page = await browser.newPage();
     page.setDefaultTimeout(30_000);
     const windows = [];
@@ -604,7 +610,7 @@ try {
                 .getByRole("button", { name: "Sign in", exact: true })
                 .click();
               const approve = page.getByRole("button", {
-                name: "Authorize application",
+                name: "Allow",
                 exact: true,
               });
               await approve.waitFor();

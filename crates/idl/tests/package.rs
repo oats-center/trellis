@@ -817,28 +817,332 @@ fn selected_compatibility_is_directional_and_recursive() {
 }
 
 #[test]
-fn constraints_require_named_aliases() {
-    let manifest = manifest(&[("types", "types.trellis")]);
-    assert!(compile_project(
+fn inline_constraints_project_round_trip_and_match_aliases() {
+    let manifest = manifest(&[("main", "main.trellis")]);
+    let inline = compile_project(
         &manifest,
         vec![source(
-            "types",
-            "types.trellis",
-            "model Invalid { value: string(min_length=1); }",
+            "main",
+            "main.trellis",
+            r#"
+            model Item {
+                name: string(min_length=1, max_length=120);
+                tags: list<string(min_length=1)>(max_items=10);
+                port?: int32(min=1, max=65535) | null;
+                scores: map<string, int32(min=0, max=100)>;
+            }
+            api catalog@v1 {
+                title "Catalog";
+                description "Catalog.";
+                rpc Get { input Item; output Item; }
+                capabilities {
+                    capability items.read {
+                        title "Read items";
+                        description "Read items.";
+                        grants "Read items.";
+                        allows { rpc Get; }
+                    }
+                }
+            }
+            "#,
         )],
         BTreeMap::new(),
     )
-    .is_err());
-    assert!(compile_project(
+    .expect("inline constraints compile");
+    let item_id = inline
+        .root_package()
+        .types()
+        .keys()
+        .find(|id| id.as_str() == "Item")
+        .unwrap()
+        .clone();
+    let schema = json_schema(
+        &inline,
+        &trellis_idl::TypeRef {
+            package: inline.root().clone(),
+            id: item_id,
+        },
+    )
+    .expect("project schema");
+    let props = &schema["$defs"][format!("{}.Item", inline.root())]["properties"];
+    assert_eq!(props["name"]["minLength"], 1);
+    assert_eq!(props["name"]["maxLength"], 120);
+    assert_eq!(props["tags"]["maxItems"], 10);
+    assert_eq!(props["tags"]["items"]["minLength"], 1);
+    assert_eq!(props["scores"]["additionalProperties"]["minimum"], 0);
+    assert_eq!(props["scores"]["additionalProperties"]["maximum"], 100);
+
+    let evidence = trellis_idl::package_evidence(&inline).expect("evidence");
+    let recompiled = compile_evidence(evidence).expect("evidence round-trip");
+    assert_eq!(inline.root_digest(), recompiled.root_digest());
+
+    let aliased = compile_project(
         &manifest,
         vec![source(
-            "types",
-            "types.trellis",
-            "type Invalid = list<string(min_length=1)>(min_items=1);",
+            "main",
+            "main.trellis",
+            r#"
+            type Name = string(min_length=1, max_length=120);
+            type Tag = string(min_length=1);
+            type Tags = list<Tag>(max_items=10);
+            type Port = int32(min=1, max=65535) | null;
+            type Score = int32(min=0, max=100);
+            model Item {
+                name: Name;
+                tags: Tags;
+                port?: Port;
+                scores: map<Score>;
+            }
+            api catalog@v1 {
+                title "Catalog";
+                description "Catalog.";
+                rpc Get { input Item; output Item; }
+                capabilities {
+                    capability items.read {
+                        title "Read items";
+                        description "Read items.";
+                        grants "Read items.";
+                        allows { rpc Get; }
+                    }
+                }
+            }
+            "#,
         )],
         BTreeMap::new(),
     )
-    .is_err());
+    .expect("aliased constraints compile");
+    let api = inline.root_package().apis().keys().next().unwrap();
+    assert!(compare_implementation(inline.api(api).unwrap(), aliased.api(api).unwrap()).compatible);
+    assert!(compare_implementation(aliased.api(api).unwrap(), inline.api(api).unwrap()).compatible);
+}
+
+#[test]
+fn retry_backoff_must_be_non_decreasing() {
+    let manifest = manifest(&[("main", "main.trellis")]);
+    let ok_equal = compile_project(
+        &manifest,
+        vec![source(
+            "main",
+            "main.trellis",
+            r#"
+            model Work { id: string; }
+            service Worker {
+                job run {
+                    title "Run";
+                    description "Run work.";
+                    payload Work;
+                    retry {
+                        attempts 3;
+                        backoff [250ms, 250ms];
+                    }
+                }
+            }
+            "#,
+        )],
+        BTreeMap::new(),
+    );
+    assert!(ok_equal.is_ok());
+
+    let decreasing = compile_project(
+        &manifest,
+        vec![source(
+            "main",
+            "main.trellis",
+            r#"
+            model Work { id: string; }
+            service Worker {
+                job run {
+                    title "Run";
+                    description "Run work.";
+                    payload Work;
+                    retry {
+                        attempts 3;
+                        backoff [30s, 5s];
+                    }
+                }
+            }
+            "#,
+        )],
+        BTreeMap::new(),
+    );
+    assert!(decreasing.is_err());
+}
+
+#[test]
+fn accepts_versions_sort_numerically_and_match_canonical_digest() {
+    let manifest = manifest(&[("main", "main.trellis")]);
+    let unordered = compile_project(
+        &manifest,
+        vec![source(
+            "main",
+            "main.trellis",
+            r#"
+            model V1 { a: string; }
+            model V2 { a: string; b: string; }
+            model V10 { a: string; b: string; c: string; }
+            model V11 { a: string; b: string; c: string; d: string; }
+            service Store {
+                kv cache {
+                    title "Cache";
+                    description "Cache.";
+                    schema V11;
+                    version 11;
+                    accepts {
+                        10: V10;
+                        2: V2;
+                        1: V1;
+                    }
+                }
+            }
+            "#,
+        )],
+        BTreeMap::new(),
+    )
+    .expect("compile unordered accepts");
+    let canonical = canonical_package(&unordered, unordered.root(), CanonicalMode::Presentation)
+        .expect("canonical");
+    let pos1 = canonical.find("1: V1;").expect("v1");
+    let pos2 = canonical.find("2: V2;").expect("v2");
+    let pos10 = canonical.find("10: V10;").expect("v10");
+    assert!(pos1 < pos2 && pos2 < pos10, "canonical:\n{canonical}");
+
+    let evidence = trellis_idl::package_evidence(&unordered).expect("evidence");
+    let round_trip = compile_evidence(evidence).expect("round-trip");
+    let participant = unordered
+        .root_package()
+        .participants()
+        .keys()
+        .next()
+        .unwrap();
+    assert_eq!(
+        unordered.participant_needs(participant).unwrap().digest(),
+        round_trip.participant_needs(participant).unwrap().digest(),
+    );
+}
+
+#[test]
+fn map_string_syntax_matches_map_shorthand_and_rejects_non_string_keys() {
+    let manifest = manifest(&[("main", "main.trellis")]);
+    let explicit = compile_project(
+        &manifest,
+        vec![source(
+            "main",
+            "main.trellis",
+            "model M { labels: map<string, string>; }",
+        )],
+        BTreeMap::new(),
+    )
+    .expect("map<string, string>");
+    let shorthand = compile_project(
+        &manifest,
+        vec![source(
+            "main",
+            "main.trellis",
+            "model M { labels: map<string>; }",
+        )],
+        BTreeMap::new(),
+    )
+    .expect("map<string>");
+    assert_eq!(explicit.root_digest(), shorthand.root_digest());
+    assert_eq!(
+        canonical_package(&explicit, explicit.root(), CanonicalMode::Presentation).unwrap(),
+        canonical_package(&shorthand, shorthand.root(), CanonicalMode::Presentation).unwrap(),
+    );
+
+    let invalid = compile_project(
+        &manifest,
+        vec![source(
+            "main",
+            "main.trellis",
+            "model M { labels: map<int32, string>; }",
+        )],
+        BTreeMap::new(),
+    );
+    assert!(invalid.is_err());
+}
+
+#[test]
+fn config_supports_composite_json_literal_defaults_and_validates_wire_types() {
+    let manifest = manifest(&[("main", "main.trellis")]);
+    let compiled = compile_project(
+        &manifest,
+        vec![source(
+            "main",
+            "main.trellis",
+            r#"
+            model Endpoint {
+                url: string;
+                timeoutSeconds: int32(min=1);
+            }
+            service Svc {
+                config tags {
+                    title "Tags";
+                    description "Tags.";
+                    type list<string>;
+                    default ["prod", "eu"];
+                }
+                config labels {
+                    title "Labels";
+                    description "Labels.";
+                    type map<string, string>;
+                    default { b: "2", a: "1" };
+                }
+                config upstream {
+                    title "Upstream";
+                    description "Upstream.";
+                    type Endpoint;
+                    default { "timeoutSeconds": 30, "url": "https://example.test" };
+                }
+            }
+            "#,
+        )],
+        BTreeMap::new(),
+    )
+    .expect("composite defaults compile");
+    let evidence = trellis_idl::package_evidence(&compiled).expect("evidence");
+    let round_trip = compile_evidence(evidence).expect("round-trip");
+    assert_eq!(compiled.root_digest(), round_trip.root_digest());
+
+    let unknown_field = compile_project(
+        &manifest,
+        vec![source(
+            "main",
+            "main.trellis",
+            r#"
+            model Endpoint { url: string; }
+            service Svc {
+                config upstream {
+                    title "Upstream";
+                    description "Upstream.";
+                    type Endpoint;
+                    default { url: "https://example.test", typo: true };
+                }
+            }
+            "#,
+        )],
+        BTreeMap::new(),
+    );
+    assert!(unknown_field.is_err());
+
+    let bad_int64 = compile_project(
+        &manifest,
+        vec![source(
+            "main",
+            "main.trellis",
+            r#"
+            service Svc {
+                config limit {
+                    title "Limit";
+                    description "Limit.";
+                    type uint64(min=10, max=20);
+                    default "5";
+                }
+            }
+            "#,
+        )],
+        BTreeMap::new(),
+    );
+    assert!(bad_int64.is_err());
 }
 
 #[test]

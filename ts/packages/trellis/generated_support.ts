@@ -1,7 +1,7 @@
 /** A runtime codec emitted and composed by generated Trellis packages. */
-export type Codec<T> = Readonly<{
-  decode(value: unknown): T;
-  encode(value: T): unknown;
+export type Codec<TOutput, TInput = TOutput> = Readonly<{
+  decode(value: unknown): TOutput;
+  encode(value: TInput): unknown;
 }>;
 
 /** Optional fields when constructing a generated declared error. */
@@ -23,6 +23,9 @@ export type SerializableErrorData = {
 } & Record<string, unknown>;
 
 type CodecValue<C> = C extends { decode(value: unknown): infer T } ? T : never;
+type CodecInputValue<C> = C extends { encode(value: infer T): unknown }
+  ? T
+  : CodecValue<C>;
 type OpenEnum<T extends string> =
   T | (string & { readonly __openEnum?: never });
 /** An IDL `timestamp`: a canonical UTC RFC 3339 string. */
@@ -31,27 +34,70 @@ export type Timestamp = string & { readonly __timestamp: unique symbol };
 export type Ulid = string & { readonly __ulid: unique symbol };
 /** An IDL `bare_ulid`: a canonical ULID with no prefix, for a service's own records. */
 export type BareUlid = string & { readonly __bareUlid: unique symbol };
-type OptionalCodec<T> = Codec<T | undefined> & Readonly<{ optional: true }>;
-type ModelField = Codec<unknown> | OptionalCodec<unknown>;
+/** Strict input shape for IDL `CursorQuery`. */
+export interface CursorQueryInput {
+  readonly cursor?: string;
+  readonly limit?: number;
+}
+/** Open decoded shape for IDL `CursorQuery`. */
+export interface CursorQuery {
+  readonly cursor?: string;
+  readonly limit?: number;
+  readonly [key: string]: unknown;
+}
+/** Strict input shape for cursor pagination metadata. */
+export interface CursorPageInfoInput {
+  readonly nextCursor?: string;
+}
+/** Open decoded shape for cursor pagination metadata. */
+export interface CursorPageInfo {
+  readonly nextCursor?: string;
+  readonly [key: string]: unknown;
+}
+/** Strict input shape for IDL `CursorPage<T>`. */
+export interface CursorPageInput<T> {
+  readonly items: readonly T[];
+  readonly page: CursorPageInfoInput;
+}
+/** Open decoded shape for IDL `CursorPage<T>`. */
+export interface CursorPage<T> {
+  readonly items: T[];
+  readonly page: CursorPageInfo;
+  readonly [key: string]: unknown;
+}
+type OptionalCodec<TOutput, TInput = TOutput> = Codec<
+  TOutput | undefined,
+  TInput | undefined
+> &
+  Readonly<{ optional: true }>;
+type ModelField = Codec<unknown, never> | OptionalCodec<unknown, never>;
 type ModelValue<F extends Readonly<Record<string, ModelField>>> = {
-  [K in keyof F as F[K] extends OptionalCodec<unknown> ? never : K]: CodecValue<
-    F[K]
-  >;
+  [
+    K in keyof F as F[K] extends OptionalCodec<unknown, never> ? never : K
+  ]: CodecValue<F[K]>;
 } & {
-  [K in keyof F as F[K] extends OptionalCodec<unknown> ? K : never]?: Exclude<
-    CodecValue<F[K]>,
-    undefined
-  >;
+  [
+    K in keyof F as F[K] extends OptionalCodec<unknown, never> ? K : never
+  ]?: Exclude<CodecValue<F[K]>, undefined>;
+};
+type ModelInputValue<F extends Readonly<Record<string, ModelField>>> = {
+  [
+    K in keyof F as F[K] extends OptionalCodec<unknown, never> ? never : K
+  ]: CodecInputValue<F[K]>;
+} & {
+  [
+    K in keyof F as F[K] extends OptionalCodec<unknown, never> ? K : never
+  ]?: Exclude<CodecInputValue<F[K]>, undefined>;
 };
 
 function fail(expected: string): never {
   throw new TypeError(`Expected ${expected}`);
 }
 
-function codec<T>(
-  decode: (value: unknown) => T,
-  encode: (value: T) => unknown = decode,
-): Codec<T> {
+function codec<TOutput, TInput = TOutput>(
+  decode: (value: unknown) => TOutput,
+  encode: (value: TInput) => unknown = decode as (value: TInput) => unknown,
+): Codec<TOutput, TInput> {
   return Object.freeze({ decode, encode });
 }
 
@@ -309,7 +355,7 @@ export const codecs = Object.freeze({
   },
   model<const F extends Readonly<Record<string, ModelField>>>(
     fields: F,
-  ): Codec<ModelValue<F>> {
+  ): Codec<ModelValue<F>, ModelInputValue<F>> {
     // Resolve the field table once, not on every value.
     const names = Object.keys(fields);
     const known = new Set(names);
@@ -351,18 +397,23 @@ export const codecs = Object.freeze({
       }
       return target;
     };
-    return codec(
+    return codec<ModelValue<F>, ModelInputValue<F>>(
       (value) => transform(value, decoders) as ModelValue<F>,
       (value) => transform(value, encoders),
     );
   },
-  named<T, Named extends T>(_name: string, value: Codec<T>): Codec<Named> {
+  named<TOutput, NamedOutput extends TOutput, TInput = TOutput>(
+    _name: string,
+    value: Codec<TOutput, TInput>,
+  ): Codec<NamedOutput, TInput> {
     return codec(
-      (input) => value.decode(input) as Named,
+      (input) => value.decode(input) as NamedOutput,
       (input) => value.encode(input),
     );
   },
-  list<T>(item: Codec<T>): Codec<T[]> {
+  list<TOutput, TInput = TOutput>(
+    item: Codec<TOutput, TInput>,
+  ): Codec<TOutput[], readonly TInput[]> {
     return codec(
       (value) =>
         Array.isArray(value) ? value.map(item.decode) : fail("array"),
@@ -370,7 +421,9 @@ export const codecs = Object.freeze({
         Array.isArray(value) ? value.map(item.encode) : fail("array"),
     );
   },
-  map<T>(item: Codec<T>): Codec<Record<string, T>> {
+  map<TOutput, TInput = TOutput>(
+    item: Codec<TOutput, TInput>,
+  ): Codec<Record<string, TOutput>, Readonly<Record<string, TInput>>> {
     return codec(
       (value) => {
         if (
@@ -396,34 +449,42 @@ export const codecs = Object.freeze({
         ),
     );
   },
-  nullable<T>(value: Codec<T>): Codec<T | null> {
+  nullable<TOutput, TInput = TOutput>(
+    value: Codec<TOutput, TInput>,
+  ): Codec<TOutput | null, TInput | null> {
     return codec(
       (input) => (input === null ? null : value.decode(input)),
       (input) => (input === null ? null : value.encode(input)),
     );
   },
-  optional<T>(value: Codec<T>): OptionalCodec<T> {
+  optional<TOutput, TInput = TOutput>(
+    value: Codec<TOutput, TInput>,
+  ): OptionalCodec<TOutput, TInput> {
     return Object.freeze({
       optional: true as const,
       decode: (input: unknown) =>
         input === undefined ? undefined : value.decode(input),
-      encode: (input: T | undefined) =>
+      encode: (input: TInput | undefined) =>
         input === undefined ? undefined : value.encode(input),
     });
   },
-  ref<T>(get: () => Codec<T>): Codec<T> {
+  ref<TOutput, TInput = TOutput>(
+    get: () => Codec<TOutput, TInput>,
+  ): Codec<TOutput, TInput> {
     return codec(
       (value) => get().decode(value),
       (value) => get().encode(value),
     );
   },
-  recursive<T>(build: (self: Codec<T>) => Codec<T>): Codec<T> {
-    let resolved: Codec<T> | undefined;
+  recursive<TOutput, TInput = TOutput>(
+    build: (self: Codec<TOutput, TInput>) => Codec<TOutput, TInput>,
+  ): Codec<TOutput, TInput> {
+    let resolved: Codec<TOutput, TInput> | undefined;
     const get = () => {
       resolved ??= build(self);
       return resolved;
     };
-    const self = codec<T>(
+    const self = codec<TOutput, TInput>(
       (value) => get().decode(value),
       (value) => get().encode(value),
     );
