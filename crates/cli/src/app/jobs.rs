@@ -33,10 +33,14 @@ fn parse_job_state(raw: &str) -> miette::Result<JobsQueryRequestState> {
         "completed" => Ok(JobsQueryRequestState::Completed),
         "failed" => Ok(JobsQueryRequestState::Failed),
         "cancelled" => Ok(JobsQueryRequestState::Cancelled),
+        "skipped" => Ok(JobsQueryRequestState::Skipped),
+        "stale" => Ok(JobsQueryRequestState::Stale),
+        "expired" => Ok(JobsQueryRequestState::Expired),
         "dead" => Ok(JobsQueryRequestState::Dead),
+        "dismissed" => Ok(JobsQueryRequestState::Dismissed),
         other => {
             miette::bail!(
-                "unknown job state '{other}'; expected pending, active, retry, completed, failed, cancelled, or dead"
+                "unknown job state '{other}'; expected pending, active, retry, completed, failed, cancelled, skipped, stale, expired, dead, or dismissed"
             );
         }
     }

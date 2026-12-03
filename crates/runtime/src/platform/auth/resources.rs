@@ -1078,7 +1078,7 @@ pub(super) async fn materialize(
             } else {
                 json(allocation)?
             };
-            if connection.execute(
+            let updated = connection.execute(
                 "UPDATE auth_resources \
                 SET commitment_json=?2,physical_id=?3,actual_json=?4,state='ready',\
                 binding_revision=?5,revision=revision+1,updated_at=?6 \
@@ -1094,12 +1094,34 @@ pub(super) async fn materialize(
                     now,
                     allocation.allocation_id
                 ],
-            )? != 1
-            {
-                return Err(AuthError::Conflict(format!(
-                    "resource {} changed while Trellis was preparing it; try again",
-                    allocation.resource_id
-                )));
+            )?;
+            if updated == 0 {
+                // If another worker (e.g. background resource_reconcile after the
+                // foreground delay) already committed this exact allocation and
+                // revision, treat it as idempotently ready instead of failing
+                // the caller with Conflict.
+                let already_ready: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM auth_resources \
+                    WHERE resource_id=?1 \
+                    AND allocation_id=?2 \
+                    AND physical_id=?3 \
+                    AND binding_revision=?4 \
+                    AND state='ready')",
+                    params![
+                        allocation.resource_id,
+                        allocation.allocation_id,
+                        physical,
+                        plan.binding_revision,
+                    ],
+                    |row| row.get(0),
+                )?;
+                if !already_ready {
+                    return Err(AuthError::Conflict(format!(
+                        "resource {} changed while Trellis was preparing it; try again",
+                        allocation.resource_id
+                    )));
+                }
+                continue;
             }
             connection.execute(
                 "INSERT INTO auth_resource_history SELECT resource_id,revision,\

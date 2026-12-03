@@ -524,13 +524,39 @@ fn has_distinct_input_type(
     }
 }
 
-fn type_ref_has_distinct_input(graph: &PackageGraph, reference: &TypeRef) -> bool {
-    if let Some(pkg) = graph.packages().get(&reference.package) {
-        let input_name = format!("{}Input", reference.id.as_str());
-        if pkg.types().keys().any(|id| id.as_str() == input_name) {
-            return false;
-        }
+fn local_input_type_name(package: &SemanticPackage, name: &str) -> String {
+    let is_taken = |candidate: &str| {
+        package.types().keys().any(|id| {
+            let other = id.as_str();
+            other == candidate || (other != name && format!("{other}Input") == candidate)
+        })
+    };
+    let base = format!("{name}Input");
+    if !is_taken(&base) {
+        return base;
     }
+    let strict = format!("{name}StrictInput");
+    if !is_taken(&strict) {
+        return strict;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{name}StrictInput{n}");
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn package_input_type_name(graph: &PackageGraph, reference: &TypeRef) -> String {
+    let Some(pkg) = graph.packages().get(&reference.package) else {
+        return format!("{}Input", reference.id.as_str());
+    };
+    local_input_type_name(pkg, reference.id.as_str())
+}
+
+fn type_ref_has_distinct_input(graph: &PackageGraph, reference: &TypeRef) -> bool {
     has_distinct_input_type(
         graph,
         &TypeExpression::Named(reference.clone()),
@@ -800,24 +826,19 @@ fn render_types(
             &type_documentation(graph, package.identity(), name, definition),
             "",
         );
-        let input_name = format!("{name}Input");
-        let collides_input = package.types().keys().any(|id| id.as_str() == input_name);
-        let distinct_input = if collides_input {
-            false
-        } else {
-            match definition {
-                TypeDefinition::Model(_) => true,
-                TypeDefinition::Enum(_) => false,
-                TypeDefinition::Alias(expr) => {
-                    has_distinct_input_type(graph, expr, &mut BTreeSet::new())
-                }
+        let input_name = local_input_type_name(package, name);
+        let distinct_input = match definition {
+            TypeDefinition::Model(_) => true,
+            TypeDefinition::Enum(_) => false,
+            TypeDefinition::Alias(expr) => {
+                has_distinct_input_type(graph, expr, &mut BTreeSet::new())
             }
         };
         match definition {
             TypeDefinition::Model(fields) => {
                 if distinct_input {
                     lines.push(format!(
-                        "{doc}export type {name}Input = {};",
+                        "{doc}export type {input_name} = {};",
                         render_model_body(
                             graph,
                             package,
@@ -846,7 +867,7 @@ fn render_types(
             TypeDefinition::Alias(expr) => {
                 if distinct_input {
                     lines.push(format!(
-                        "{doc}export type {name}Input = {};",
+                        "{doc}export type {input_name} = {};",
                         render_type_expression(
                             graph,
                             expr,
@@ -869,7 +890,7 @@ fn render_types(
             }
         }
         let codec_type = if distinct_input {
-            format!("Codec<{name}, {name}Input>")
+            format!("Codec<{name}, {input_name}>")
         } else {
             format!("Codec<{name}>")
         };
@@ -899,7 +920,7 @@ fn render_type_exports(
     modules: &BTreeMap<String, String>,
 ) -> String {
     let export_names = barrel_export_names(types);
-    let all_exported: BTreeSet<&str> = export_names.values().map(String::as_str).collect();
+    let mut taken_exports: BTreeSet<String> = export_names.values().cloned().collect();
     let mut output = String::new();
     for reference in types {
         let path = format!(
@@ -907,19 +928,53 @@ fn render_type_exports(
             modules[reference.package.as_str()]
         );
         let exported = &export_names[reference];
-        let input_export = format!("{exported}Input");
-        let distinct_input = type_ref_has_distinct_input(graph, reference)
-            && !all_exported.contains(input_export.as_str());
+        let distinct_input = type_ref_has_distinct_input(graph, reference);
+        let input_export = if distinct_input {
+            let base = format!("{exported}Input");
+            let chosen = if !taken_exports.contains(&base) {
+                base
+            } else {
+                let strict = format!("{exported}StrictInput");
+                if !taken_exports.contains(&strict) {
+                    strict
+                } else {
+                    let mut n = 2usize;
+                    loop {
+                        let candidate = format!("{exported}StrictInput{n}");
+                        if !taken_exports.contains(&candidate) {
+                            break candidate;
+                        }
+                        n += 1;
+                    }
+                }
+            };
+            taken_exports.insert(chosen.clone());
+            Some((package_input_type_name(graph, reference), chosen))
+        } else {
+            None
+        };
         if exported == reference.id.as_str() {
-            if distinct_input {
-                writeln!(
-                    output,
-                    "export type {{ {}, {}Input }} from {};",
-                    reference.id,
-                    reference.id,
-                    js_string(&path)
-                )
-                .unwrap();
+            if let Some((local_input, export_input)) = input_export {
+                if local_input == export_input {
+                    writeln!(
+                        output,
+                        "export type {{ {}, {} }} from {};",
+                        reference.id,
+                        local_input,
+                        js_string(&path)
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        output,
+                        "export type {{ {}, {} as {} }} from {};",
+                        reference.id,
+                        local_input,
+                        export_input,
+                        js_string(&path)
+                    )
+                    .unwrap();
+                }
             } else {
                 writeln!(
                     output,
@@ -937,14 +992,14 @@ fn render_type_exports(
             )
             .unwrap();
         } else {
-            if distinct_input {
+            if let Some((local_input, export_input)) = input_export {
                 writeln!(
                     output,
-                    "export type {{ {} as {}, {}Input as {}Input }} from {};",
+                    "export type {{ {} as {}, {} as {} }} from {};",
                     reference.id,
                     exported,
-                    reference.id,
-                    exported,
+                    local_input,
+                    export_input,
                     js_string(&path)
                 )
                 .unwrap();
@@ -1050,19 +1105,19 @@ fn render_type_expression(
             Primitive::Json => "JsonValue".into(),
         },
         TypeExpression::Named(reference) => {
-            let suffix =
+            let local_name =
                 if variant == TypeVariant::Input && type_ref_has_distinct_input(graph, reference) {
-                    "Input"
+                    package_input_type_name(graph, reference)
                 } else {
-                    ""
+                    reference.id.as_str().to_owned()
                 };
             if reference.package.as_str() == package {
-                format!("{}{suffix}", reference.id.as_str())
+                local_name
             } else {
                 format!(
-                    "{}.{}{suffix}",
+                    "{}.{}",
                     module_alias(&modules[reference.package.as_str()]),
-                    reference.id
+                    local_name
                 )
             }
         }
@@ -3147,12 +3202,13 @@ fn type_ref_variant(
     variant: TypeVariant,
 ) -> String {
     let module = module_alias(&modules[reference.package.as_str()]);
-    let suffix = if variant == TypeVariant::Input && type_ref_has_distinct_input(graph, reference) {
-        "Input"
-    } else {
-        ""
-    };
-    format!("{module}.{}{suffix}", reference.id)
+    let local_name =
+        if variant == TypeVariant::Input && type_ref_has_distinct_input(graph, reference) {
+            package_input_type_name(graph, reference)
+        } else {
+            reference.id.as_str().to_owned()
+        };
+    format!("{module}.{local_name}")
 }
 
 fn type_codec(reference: &TypeRef, _package: &str, modules: &BTreeMap<String, String>) -> String {
@@ -4251,12 +4307,16 @@ export async function call(client: ConnectedTrellisClient<typeof apps.Viewer.req
         let dep_pkg = |workspace: &str, extra_apis: bool| {
             let mut src = String::from(
                 "model Order { id: string; }\n\
+                 model Colliding { id: string; note?: string; }\n\
+                 model CollidingInput { tag: string; }\n\
                  api orders@v1 {\n\
                    title \"Orders\";\n\
                    description \"Orders.\";\n\
                    rpc WatchAvailability { input Order; output Order; }\n\
                    rpc Config { input Order; output Order; }\n\
-                   capabilities { public { allows { rpc WatchAvailability; rpc Config; } } }\n\
+                   rpc CheckCollision { input Colliding; output Colliding; }\n\
+                   rpc UseCollidingInput { input CollidingInput; output CollidingInput; }\n\
+                   capabilities { public { allows { rpc WatchAvailability; rpc Config; rpc CheckCollision; rpc UseCollidingInput; } } }\n\
                  }\n",
             );
             if extra_apis {
@@ -4321,7 +4381,11 @@ export async function call(client: ConnectedTrellisClient<typeof apps.Viewer.req
   // Strict *Input rejects unknown properties at compile time.
   // @ts-expect-error unknown property is rejected on strict OrderInput
   const _bad: GhcrIoAlphaOrdersOrderInput = { id: "3", bogus: 123 };
-  return [a, b, _unknownField, _bad];
+  // Same-package `Colliding` + `CollidingInput` still rejects misspelled request fields.
+  const c = (await client.ghcrIoAlphaOrdersOrdersV1CheckCollision({ id: "4", note: "ok" })).orThrow();
+  // @ts-expect-error misspelled optional field is rejected despite CollidingInput collision
+  const _badCollision = client.ghcrIoAlphaOrdersOrdersV1CheckCollision({ id: "5", nt: "typo" });
+  return [a, b, c, _unknownField, _bad, _badCollision];
 }
 "#,
         )
