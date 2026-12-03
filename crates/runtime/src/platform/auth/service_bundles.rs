@@ -665,15 +665,19 @@ async fn finish_spool_read(
     }
 }
 
+/// Compute the NATS `Nats-TTL` header value for an entry expiring at `expires_at`.
+///
+/// Uses whole-second floor so repeated moves strictly never round expiry forward.
+/// Returns `None` when fewer than 1 second remains (NATS JetStream rejects
+/// sub-second `Nats-TTL` headers, and rounding up to `1s` would extend expiry).
 fn remaining_ttl_header_until(
     expires_at: OffsetDateTime,
     now_utc: OffsetDateTime,
 ) -> Option<String> {
-    let remaining_ms = (expires_at - now_utc).whole_milliseconds();
-    if remaining_ms <= 0 {
+    let remaining_secs = (expires_at - now_utc).whole_seconds();
+    if remaining_secs <= 0 {
         return None;
     }
-    let remaining_secs = ((remaining_ms + 999) / 1000).max(1);
     Some(format!("{remaining_secs}s"))
 }
 
@@ -4322,19 +4326,16 @@ async fn import_kv_stream(
                 None
             }
         });
-        if effective_expiry.is_some_and(|exp| exp <= publish_now) {
-            drain_exact_async(&mut reader, &mut scratch, header.size, &context).await?;
-            continue;
-        }
-        let ttl_header = effective_expiry.and_then(|exp| {
-            let remaining = exp - publish_now;
-            if remaining.is_positive() {
-                let secs = remaining.whole_seconds().max(1);
-                Some(format!("{secs}s"))
-            } else {
-                None
-            }
-        });
+        let ttl_header = match effective_expiry {
+            Some(exp) => match remaining_ttl_header_until(exp, publish_now) {
+                Some(ttl) => Some(ttl),
+                None => {
+                    drain_exact_async(&mut reader, &mut scratch, header.size, &context).await?;
+                    continue;
+                }
+            },
+            None => None,
+        };
         let subject = format!("$KV.{bucket}.{}", header.key);
         let ack = match header.operation {
             KvEntryOperation::Put => {
@@ -4417,7 +4418,9 @@ async fn import_store_stream(
         } else {
             None
         };
-        if effective_expiry.is_some_and(|exp| exp <= OffsetDateTime::now_utc()) {
+        if effective_expiry
+            .is_some_and(|exp| remaining_ttl_header_until(exp, OffsetDateTime::now_utc()).is_none())
+        {
             drain_exact_async(&mut reader, &mut scratch, header.size, &context).await?;
             continue;
         }
@@ -4429,6 +4432,7 @@ async fn import_store_stream(
         let mut remaining = header.size;
         let mut chunks = 0usize;
         let mut hasher = Sha256::new();
+        let mut expired_mid_stream = false;
         while remaining > 0 {
             let count =
                 usize::try_from(remaining).map_or(STORE_CHUNK_BYTES, |n| n.min(STORE_CHUNK_BYTES));
@@ -4440,11 +4444,22 @@ async fn import_store_stream(
                     io(error)
                 }
             })?;
+            remaining -= count as u64;
             hasher.update(&chunk);
-            let chunk_ttl = effective_expiry.map(|exp| {
-                remaining_ttl_header_until(exp, OffsetDateTime::now_utc())
-                    .unwrap_or_else(|| "1s".to_owned())
-            });
+            let chunk_ttl = match effective_expiry {
+                Some(exp) => match remaining_ttl_header_until(exp, OffsetDateTime::now_utc()) {
+                    Some(ttl) => Some(ttl),
+                    None => {
+                        expired_mid_stream = true;
+                        if remaining > 0 {
+                            drain_exact_async(&mut reader, &mut scratch, remaining, &context)
+                                .await?;
+                        }
+                        break;
+                    }
+                },
+                None => None,
+            };
             let ack = if let Some(ttl) = chunk_ttl.as_deref() {
                 let mut chunk_headers = async_nats::HeaderMap::new();
                 chunk_headers.insert("Nats-TTL", ttl);
@@ -4459,10 +4474,12 @@ async fn import_store_stream(
                     .map_err(broker)?
             };
             push_ack(&mut acks, ack, INFLIGHT_STORE_CHUNKS).await?;
-            remaining -= count as u64;
             chunks += 1;
         }
         drain_acks(&mut acks).await?;
+        if expired_mid_stream {
+            continue;
+        }
         if hasher.finalize().as_slice() != expected_sha256 {
             return Err(damaged(format!(
                 "{context}: object {:?} failed SHA-256 verification",
@@ -4504,10 +4521,13 @@ async fn import_store_stream(
         let payload = serde_json::to_vec(&info)?;
         let mut meta_headers = async_nats::HeaderMap::new();
         meta_headers.insert(async_nats::header::NATS_ROLLUP, "sub");
-        let meta_ttl = effective_expiry.map(|exp| {
-            remaining_ttl_header_until(exp, OffsetDateTime::now_utc())
-                .unwrap_or_else(|| "1s".to_owned())
-        });
+        let meta_ttl = match effective_expiry {
+            Some(exp) => match remaining_ttl_header_until(exp, OffsetDateTime::now_utc()) {
+                Some(ttl) => Some(ttl),
+                None => continue,
+            },
+            None => None,
+        };
         if let Some(ttl) = meta_ttl.as_deref() {
             meta_headers.insert("Nats-TTL", ttl);
         }
@@ -4804,11 +4824,16 @@ mod tests {
                 .as_deref(),
             Some("20s")
         );
-        // Sub-second remaining rounds up to minimum 1s required by NATS Nats-TTL
+        // Fractional remaining floors to whole seconds so repeated moves never extend expiry
         assert_eq!(
-            remaining_ttl_header_until(created + time::Duration::milliseconds(10_250), now)
+            remaining_ttl_header_until(created + time::Duration::milliseconds(30_750), now)
                 .as_deref(),
-            Some("1s")
+            Some("20s")
+        );
+        // Sub-second remaining omits the entry instead of rounding up to 1s
+        assert_eq!(
+            remaining_ttl_header_until(created + time::Duration::milliseconds(10_250), now),
+            None
         );
         // Already expired returns None
         assert_eq!(

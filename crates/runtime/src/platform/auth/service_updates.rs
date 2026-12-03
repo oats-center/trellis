@@ -99,10 +99,12 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                 .ok_or_else(|| rpc_error(AuthError::Denied))?;
             let now = crate::clock::unix_now();
             let saved = Arc::clone(&store);
+            let submit_session = session.clone();
             let (mut update, enforcement) = blocking(move || {
                 submit(
                     &saved,
                     &actor,
+                    Some(&submit_session),
                     &input.participant_id,
                     &input.package_evidence,
                     now,
@@ -490,7 +492,18 @@ pub(super) async fn process_resource_reconcile(
         (Some("principal"), Some(id)) => EnforcementScope::Principal(id.to_owned()),
         _ => return Err(AuthError::Denied),
     };
-    super::resources::materialize_native_kv(store, operational, &deployment_id, now).await?;
+    // If a bundle import is currently restoring this deployment's resources,
+    // treat it as a transient conflict (`Unavailable`) so the background worker
+    // retries once the import completes rather than setting the effect aside.
+    super::resources::materialize(
+        store,
+        operational,
+        &deployment_id,
+        now,
+        super::resources::WhileImporting::Skip,
+    )
+    .await?
+    .ok_or(AuthError::Unavailable)?;
     let store = Arc::clone(store);
     blocking(move || {
         store.transaction(|connection| {
@@ -1073,6 +1086,7 @@ fn requests_access(changes: &AuthServiceUpdateChanges) -> bool {
 pub(super) fn submit(
     store: &SqliteAuthorizationStore,
     principal: &str,
+    session: Option<&str>,
     submitted: &str,
     evidence: &AuthPackageEvidence,
     now: i64,
@@ -1202,7 +1216,7 @@ pub(super) fn submit(
                 actor: principal.into(),
                 request_id: trellis_protocol::model::IdKind::Request.generate(),
                 request_digest: digest(&update)?,
-                session: None,
+                session: session.map(str::to_owned),
             };
             Some(apply(
                 connection, store, &identity, &update, &candidate, &changes, &current, now,

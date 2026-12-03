@@ -396,15 +396,14 @@ impl OAuthStorage {
                         .map_err(unsealed)?;
                     }
                     "administrator.initialize" => {
-                        let value: serde_json::Value = serde_json::from_str(&result_json)
-                            .map_err(|e| unsealed(StorageError::new(e.to_string())))?;
-                        if let Some(sealed_val) = value.get("sealed") {
-                            let bytes: Vec<u8> = serde_json::from_value(sealed_val.clone())
+                        let result: super::super::initialization::InitializationResult =
+                            serde_json::from_str(&result_json)
                                 .map_err(|e| unsealed(StorageError::new(e.to_string())))?;
+                        if let Some(bytes) = result.setup_response.as_deref() {
                             self.decode::<serde_json::Value>(
                                 "administrator-setup",
-                                &signer_id,
-                                &bytes,
+                                &result.principal_id,
+                                bytes,
                             )
                             .map_err(unsealed)?;
                         }
@@ -543,14 +542,14 @@ impl OAuthStorage {
         let observed = seconds(document.observed_at).map_err(|_| AuthError::Unavailable)?;
         let expires = observed.checked_add(300).ok_or(AuthError::Unavailable)?;
         let metadata = serde_json::to_string(&document.metadata)?;
-        let sealed = self
-            .encode("client", &hash(client.client_id.as_str()), &client)
-            .map_err(|_| AuthError::Unavailable)?;
         let now = seconds(SystemTime::now()).map_err(|_| AuthError::Unavailable)?;
         if expires <= now {
             return Err(AuthError::Denied);
         }
         self.authority.transaction(|connection| {
+            let sealed = self
+                .encode("client", &hash(client.client_id.as_str()), &client)
+                .map_err(|_| AuthError::Unavailable)?;
             let registered: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM auth_oauth_clients WHERE client_id=?1)",
                 [client.client_id.as_str()],
@@ -1391,26 +1390,20 @@ impl OAuthStorage {
                             serde_json::to_string(&sealed).map_err(failure)?
                         }
                         "administrator.initialize" => {
-                            let mut obj: serde_json::Value =
+                            let mut result: super::super::initialization::InitializationResult =
                                 serde_json::from_str(result_json).map_err(failure)?;
-                            let Some(setup) = obj
-                                .get("setup_response")
-                                .and_then(|v| {
-                                    serde_json::from_value::<Option<Vec<u8>>>(v.clone()).ok()
-                                })
-                                .flatten()
-                            else {
+                            let Some(setup) = result.setup_response.as_deref() else {
                                 continue;
                             };
-                            if is_sealed_with(&setup, &primary_id) {
+                            if is_sealed_with(setup, &primary_id) {
                                 continue;
                             }
                             let val: serde_json::Value =
-                                self.decode("administrator-setup", signer_id, &setup)?;
-                            let sealed = self.encode("administrator-setup", signer_id, &val)?;
-                            obj["setup_response"] =
-                                serde_json::to_value(&sealed).map_err(failure)?;
-                            serde_json::to_string(&obj).map_err(failure)?
+                                self.decode("administrator-setup", &result.principal_id, setup)?;
+                            let sealed =
+                                self.encode("administrator-setup", &result.principal_id, &val)?;
+                            result.setup_response = Some(sealed);
+                            serde_json::to_string(&result).map_err(failure)?
                         }
                         _ => continue,
                     };
@@ -2501,11 +2494,16 @@ pub fn rotate_oauth_storage_key(
                 let purpose: String = row.get(0)?;
                 let result_json: String = row.get(1)?;
                 let is_current = if purpose == "administrator.initialize" {
-                    serde_json::from_str::<serde_json::Value>(&result_json)
-                        .ok()
-                        .and_then(|v| v.get("sealed").cloned())
-                        .and_then(|s| serde_json::from_value::<Vec<u8>>(s).ok())
-                        .is_none_or(|b| is_sealed_with(&b, &primary_id))
+                    serde_json::from_str::<super::super::initialization::InitializationResult>(
+                        &result_json,
+                    )
+                    .ok()
+                    .is_some_and(|result| {
+                        result
+                            .setup_response
+                            .as_deref()
+                            .is_none_or(|b| is_sealed_with(b, &primary_id))
+                    })
                 } else {
                     serde_json::from_str::<Vec<u8>>(&result_json)
                         .ok()
