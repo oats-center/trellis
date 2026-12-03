@@ -899,6 +899,7 @@ fn render_type_exports(
     modules: &BTreeMap<String, String>,
 ) -> String {
     let export_names = barrel_export_names(types);
+    let all_exported: BTreeSet<&str> = export_names.values().map(String::as_str).collect();
     let mut output = String::new();
     for reference in types {
         let path = format!(
@@ -906,7 +907,9 @@ fn render_type_exports(
             modules[reference.package.as_str()]
         );
         let exported = &export_names[reference];
-        let distinct_input = type_ref_has_distinct_input(graph, reference);
+        let input_export = format!("{exported}Input");
+        let distinct_input = type_ref_has_distinct_input(graph, reference)
+            && !all_exported.contains(input_export.as_str());
         if exported == reference.id.as_str() {
             if distinct_input {
                 writeln!(

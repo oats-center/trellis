@@ -347,6 +347,18 @@ export class FileNativeOAuthCustody implements NativeOAuthCustody {
 
   /** Create a persistent custody store rooted at an absolute owner-only directory. */
   constructor(options: FileNativeOAuthCustodyOptions) {
+    if (
+      typeof options === "object" &&
+      options !== null &&
+      "backend" in options &&
+      (options as Readonly<Record<string, unknown>>)["backend"] !== undefined
+    ) {
+      throw new AuthError({
+        reason: "InvalidScope",
+        message:
+          "FileNativeOAuthCustody does not support OS keychain backends; supply a custom NativeOAuthCustody implementation instead",
+      });
+    }
     if (!path.isAbsolute(options.directory)) {
       throw new AuthError({
         reason: "InvalidScope",

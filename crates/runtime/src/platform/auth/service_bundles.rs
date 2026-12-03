@@ -665,15 +665,10 @@ async fn finish_spool_read(
     }
 }
 
-fn remaining_ttl_header(
-    timestamp: OffsetDateTime,
-    ttl_ms: i64,
+fn remaining_ttl_header_until(
+    expires_at: OffsetDateTime,
     now_utc: OffsetDateTime,
 ) -> Option<String> {
-    if ttl_ms <= 0 {
-        return None;
-    }
-    let expires_at = timestamp.checked_add(time::Duration::milliseconds(ttl_ms))?;
     let remaining_ms = (expires_at - now_utc).whole_milliseconds();
     if remaining_ms <= 0 {
         return None;
@@ -4140,13 +4135,6 @@ async fn drain_acks(acks: &mut VecDeque<PendingPublishAck>) -> Result<(), AuthEr
     Ok(())
 }
 
-fn is_expired(timestamp: OffsetDateTime, ttl_ms: i64, now_utc: OffsetDateTime) -> bool {
-    ttl_ms > 0
-        && timestamp
-            .checked_add(time::Duration::milliseconds(ttl_ms))
-            .is_some_and(|expires_at| expires_at <= now_utc)
-}
-
 /// Parse a NATS `Nats-TTL` header value (e.g., `"30s"`, `"500ms"`, `"1000ns"`,
 /// or integer seconds) into nanoseconds.
 fn parse_nats_ttl_ns(raw: &str) -> Option<i64> {
@@ -4424,11 +4412,15 @@ async fn import_store_stream(
             .await?
     {
         let modified = header.modified_at.as_deref().and_then(parse_rfc3339);
-        if modified.is_some_and(|ts| is_expired(ts, ttl_ms, now_utc)) {
+        let effective_expiry = if ttl_ms > 0 {
+            modified.and_then(|ts| ts.checked_add(time::Duration::milliseconds(ttl_ms)))
+        } else {
+            None
+        };
+        if effective_expiry.is_some_and(|exp| exp <= OffsetDateTime::now_utc()) {
             drain_exact_async(&mut reader, &mut scratch, header.size, &context).await?;
             continue;
         }
-        let ttl_header = modified.and_then(|ts| remaining_ttl_header(ts, ttl_ms, now_utc));
         let expected_sha256 = decode_sha256_hex(&header.sha256)
             .ok_or_else(|| damaged(format!("{context}: invalid object SHA-256")))?;
         let size = usize::try_from(header.size).map_err(|_| AuthError::Unavailable)?;
@@ -4449,7 +4441,11 @@ async fn import_store_stream(
                 }
             })?;
             hasher.update(&chunk);
-            let ack = if let Some(ttl) = ttl_header.as_deref() {
+            let chunk_ttl = effective_expiry.map(|exp| {
+                remaining_ttl_header_until(exp, OffsetDateTime::now_utc())
+                    .unwrap_or_else(|| "1s".to_owned())
+            });
+            let ack = if let Some(ttl) = chunk_ttl.as_deref() {
                 let mut chunk_headers = async_nats::HeaderMap::new();
                 chunk_headers.insert("Nats-TTL", ttl);
                 jetstream
@@ -4508,7 +4504,11 @@ async fn import_store_stream(
         let payload = serde_json::to_vec(&info)?;
         let mut meta_headers = async_nats::HeaderMap::new();
         meta_headers.insert(async_nats::header::NATS_ROLLUP, "sub");
-        if let Some(ttl) = ttl_header.as_deref() {
+        let meta_ttl = effective_expiry.map(|exp| {
+            remaining_ttl_header_until(exp, OffsetDateTime::now_utc())
+                .unwrap_or_else(|| "1s".to_owned())
+        });
+        if let Some(ttl) = meta_ttl.as_deref() {
             meta_headers.insert("Nats-TTL", ttl);
         }
         jetstream
@@ -4795,22 +4795,26 @@ mod tests {
 
     #[test]
     fn remaining_ttl_header_preserves_whole_second_lifetime_and_omits_expired() {
-        use super::{remaining_ttl_header, OffsetDateTime};
+        use super::{remaining_ttl_header_until, OffsetDateTime};
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap();
         let created = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         // 30s TTL with 10s elapsed -> 20s remaining
         assert_eq!(
-            remaining_ttl_header(created, 30_000, now).as_deref(),
+            remaining_ttl_header_until(created + time::Duration::milliseconds(30_000), now)
+                .as_deref(),
             Some("20s")
         );
         // Sub-second remaining rounds up to minimum 1s required by NATS Nats-TTL
         assert_eq!(
-            remaining_ttl_header(created, 10_250, now).as_deref(),
+            remaining_ttl_header_until(created + time::Duration::milliseconds(10_250), now)
+                .as_deref(),
             Some("1s")
         );
-        // Already expired or disabled TTL returns None
-        assert_eq!(remaining_ttl_header(created, 10_000, now), None);
-        assert_eq!(remaining_ttl_header(created, 0, now), None);
+        // Already expired returns None
+        assert_eq!(
+            remaining_ttl_header_until(created + time::Duration::milliseconds(10_000), now),
+            None
+        );
     }
 
     #[tokio::test]

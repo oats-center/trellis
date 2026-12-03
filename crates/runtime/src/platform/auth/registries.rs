@@ -135,15 +135,6 @@ fn put(
         request_digest: digest(&audit)?,
         ..identity.clone()
     };
-    let sealed = input
-        .credentials
-        .as_ref()
-        .map(|credentials| {
-            storage
-                .encode(SEAL, &name, &credentials.secret.0)
-                .map_err(|_| AuthError::Unavailable)
-        })
-        .transpose()?;
     storage
         .authority
         .mutate(&safe, "rpc.packageRegistries.put", &audit, now, |connection| {
@@ -152,6 +143,17 @@ fn put(
                 &identity.actor,
                 Administration::ManagePrincipals,
             )?;
+            // Seal inside the IMMEDIATE write transaction so key rotation
+            // fencing cannot retire the active key while this write is in flight.
+            let sealed = input
+                .credentials
+                .as_ref()
+                .map(|credentials| {
+                    storage
+                        .encode(SEAL, &name, &credentials.secret.0)
+                        .map_err(|_| AuthError::Unavailable)
+                })
+                .transpose()?;
             connection.execute(
                 "INSERT INTO auth_package_registries(name,prefix,username,sealed_secret,updated_at) \
                 VALUES(?1,?2,?3,?4,?5) ON CONFLICT(name) DO UPDATE SET prefix=excluded.prefix, \

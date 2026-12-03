@@ -270,9 +270,10 @@ impl OAuthStorage {
         Ok(storage)
     }
 
-    /// Authenticate real persisted ciphertext before accepting new secrets or
-    /// traffic so a wrong `oauth_storage_key` (for example after a restore)
-    /// fails startup immediately instead of splitting custody across keys.
+    /// Authenticate real persisted ciphertext across all 5 encrypted platform
+    /// tables before accepting new secrets or traffic so a wrong
+    /// `oauth_storage_key` (for example after a restore) fails startup
+    /// immediately instead of splitting custody across keys.
     fn verify_stored_ciphertext(&self) -> Result<(), AuthError> {
         let unsealed = |error: StorageError| {
             AuthError::Invalid(format!(
@@ -280,6 +281,7 @@ impl OAuthStorage {
             ))
         };
         self.authority.transaction(|connection| {
+            // 1. auth_oauth_artifacts
             let artifact: Option<(String, String, Vec<u8>)> = connection
                 .query_row(
                     "SELECT kind,lookup_hash,sealed_record FROM auth_oauth_artifacts LIMIT 1",
@@ -290,20 +292,124 @@ impl OAuthStorage {
             if let Some((kind, lookup, bytes)) = artifact {
                 self.decode::<serde_json::Value>(&kind, &lookup, &bytes)
                     .map_err(unsealed)?;
-            } else {
-                let provider: Option<(String, Vec<u8>)> = connection
-                    .query_row(
-                        "SELECT provider_id,sealed_client_secret \
-                        FROM auth_oidc_providers \
-                        WHERE sealed_client_secret IS NOT NULL \
-                        LIMIT 1",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
-                if let Some((provider, bytes)) = provider {
-                    self.decode::<String>("upstreamSecret", &hash(&provider), &bytes)
+            }
+            // 2. auth_oidc_providers
+            let provider: Option<(String, Vec<u8>)> = connection
+                .query_row(
+                    "SELECT provider_id,sealed_client_secret \
+                    FROM auth_oidc_providers \
+                    WHERE sealed_client_secret IS NOT NULL \
+                    LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((provider, bytes)) = provider {
+                self.decode::<String>("upstreamSecret", &hash(&provider), &bytes)
+                    .map_err(unsealed)?;
+            }
+            // 3. auth_package_registries
+            let registry: Option<(String, Vec<u8>)> = connection
+                .query_row(
+                    "SELECT name,sealed_secret FROM auth_package_registries \
+                    WHERE sealed_secret IS NOT NULL LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((name, bytes)) = registry {
+                self.decode::<String>("packageRegistry", &name, &bytes)
+                    .map_err(unsealed)?;
+            }
+            // 4. auth_config_revisions
+            let config_rev: Option<(String, Vec<u8>)> = connection
+                .query_row(
+                    "SELECT target_key,sealed_secrets FROM auth_config_revisions \
+                    WHERE sealed_secrets IS NOT NULL LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((target_key, bytes)) = config_rev {
+                self.decode::<serde_json::Value>("configSecrets", &target_key, &bytes)
+                    .map_err(unsealed)?;
+            }
+            // 5. auth_idempotency_results (encrypted purposes)
+            let idemp: Option<(String, String, String, String)> = connection
+                .query_row(
+                    "SELECT purpose,signer_id,request_id,result_json \
+                    FROM auth_idempotency_results \
+                    WHERE purpose IN (\
+                        'rpc.users.passwordReset.create',\
+                        'rpc.users.identityLink.create',\
+                        'rpc.device.provision',\
+                        'administrator.initialize',\
+                        'administrator.reset'\
+                    ) LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            if let Some((purpose, signer_id, request_id, result_json)) = idemp {
+                match purpose.as_str() {
+                    "rpc.users.passwordReset.create" => {
+                        let bytes: Vec<u8> = serde_json::from_str(&result_json)
+                            .map_err(|e| unsealed(StorageError::new(e.to_string())))?;
+                        let key = super::super::sqlite::digest(&(
+                            &signer_id,
+                            &request_id,
+                            "password_reset",
+                        ))?;
+                        self.decode::<serde_json::Value>("account-response", &key, &bytes)
+                            .map_err(unsealed)?;
+                    }
+                    "rpc.users.identityLink.create" => {
+                        let bytes: Vec<u8> = serde_json::from_str(&result_json)
+                            .map_err(|e| unsealed(StorageError::new(e.to_string())))?;
+                        let key = super::super::sqlite::digest(&(
+                            &signer_id,
+                            &request_id,
+                            "identity_link",
+                        ))?;
+                        self.decode::<serde_json::Value>("account-response", &key, &bytes)
+                            .map_err(unsealed)?;
+                    }
+                    "rpc.device.provision" => {
+                        let bytes: Vec<u8> = serde_json::from_str(&result_json)
+                            .map_err(|e| unsealed(StorageError::new(e.to_string())))?;
+                        let key = super::super::sqlite::digest(&(
+                            &signer_id,
+                            &request_id,
+                            "device.provision",
+                        ))?;
+                        self.decode::<serde_json::Value>("device-provision-response", &key, &bytes)
+                            .map_err(unsealed)?;
+                    }
+                    "administrator.reset" => {
+                        let bytes: Vec<u8> = serde_json::from_str(&result_json)
+                            .map_err(|e| unsealed(StorageError::new(e.to_string())))?;
+                        self.decode::<serde_json::Value>(
+                            "administrator-reset",
+                            &request_id,
+                            &bytes,
+                        )
                         .map_err(unsealed)?;
+                    }
+                    "administrator.initialize" => {
+                        let value: serde_json::Value = serde_json::from_str(&result_json)
+                            .map_err(|e| unsealed(StorageError::new(e.to_string())))?;
+                        if let Some(sealed_val) = value.get("sealed") {
+                            let bytes: Vec<u8> = serde_json::from_value(sealed_val.clone())
+                                .map_err(|e| unsealed(StorageError::new(e.to_string())))?;
+                            self.decode::<serde_json::Value>(
+                                "administrator-setup",
+                                &signer_id,
+                                &bytes,
+                            )
+                            .map_err(unsealed)?;
+                        }
+                    }
+                    _ => {}
                 }
             }
             Ok(())
@@ -2352,22 +2458,74 @@ pub fn rotate_oauth_storage_key(
         }
     }
 
-    // 3. Verify zero non-primary-key rows remain before retiring previous keys.
-    let remaining = storage
-        .reseal_all_tables()
+    // 3. Fence all SQLite writers with a single IMMEDIATE write transaction
+    //    that verifies zero non-primary-key rows remain across all 5 encrypted
+    //    tables AND retires `previous_oauth_storage_keys` while holding the
+    //    write fence so no concurrent writer can commit old-key ciphertext.
+    let primary_id = storage
+        .primary_key_id()
         .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
-    let still_old = remaining.oauth_artifacts
-        + remaining.oidc_providers
-        + remaining.package_registries
-        + remaining.config_revisions
-        + remaining.idempotency_results;
-    if still_old > 0 {
-        return Err(crate::RuntimeError::Platform(format!(
-            "cannot retire previous_oauth_storage_keys while {still_old} rows are still being written under an old key; re-run rotation once all writers reload secrets.toml"
-        )));
-    }
-    secrets.previous_oauth_storage_keys.clear();
-    write_secrets(&secrets)?;
+    let mut secrets_for_retire = secrets;
+    let secrets_path_for_retire = secrets_path.clone();
+    storage
+        .authority
+        .transaction(|connection| {
+            let mut still_old = 0usize;
+            for sql in [
+                "SELECT sealed_record FROM auth_oauth_artifacts",
+                "SELECT sealed_client_secret FROM auth_oidc_providers WHERE sealed_client_secret IS NOT NULL",
+                "SELECT sealed_secret FROM auth_package_registries WHERE sealed_secret IS NOT NULL",
+                "SELECT sealed_secrets FROM auth_config_revisions WHERE sealed_secrets IS NOT NULL",
+            ] {
+                let mut stmt = connection.prepare(sql)?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let bytes: Vec<u8> = row.get(0)?;
+                    if !is_sealed_with(&bytes, &primary_id) {
+                        still_old += 1;
+                    }
+                }
+            }
+            let mut idemp_stmt = connection.prepare(
+                "SELECT purpose, result_json FROM auth_idempotency_results \
+                 WHERE purpose IN (\
+                   'rpc.users.passwordReset.create',\
+                   'rpc.users.identityLink.create',\
+                   'rpc.device.provision',\
+                   'administrator.initialize',\
+                   'administrator.reset'\
+                 )",
+            )?;
+            let mut idemp_rows = idemp_stmt.query([])?;
+            while let Some(row) = idemp_rows.next()? {
+                let purpose: String = row.get(0)?;
+                let result_json: String = row.get(1)?;
+                let is_current = if purpose == "administrator.initialize" {
+                    serde_json::from_str::<serde_json::Value>(&result_json)
+                        .ok()
+                        .and_then(|v| v.get("sealed").cloned())
+                        .and_then(|s| serde_json::from_value::<Vec<u8>>(s).ok())
+                        .is_none_or(|b| is_sealed_with(&b, &primary_id))
+                } else {
+                    serde_json::from_str::<Vec<u8>>(&result_json)
+                        .ok()
+                        .is_some_and(|b| is_sealed_with(&b, &primary_id))
+                };
+                if !is_current {
+                    still_old += 1;
+                }
+            }
+            if still_old > 0 {
+                return Err(AuthError::Invalid(format!(
+                    "cannot retire previous_oauth_storage_keys while {still_old} rows are still sealed under an old key"
+                )));
+            }
+            secrets_for_retire.previous_oauth_storage_keys.clear();
+            write_secrets(&secrets_for_retire)
+                .map_err(|e| AuthError::Invalid(format!("retire {}: {e}", secrets_path_for_retire.display())))?;
+            Ok(())
+        })
+        .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
 
     Ok(report)
 }

@@ -270,10 +270,7 @@
         void live.start();
         scheduler.notify();
       } else {
-        const attempt = watchAttempt;
-        watchAttempt = null;
-        attempt?.controller.abort();
-        attempt?.stream?.close?.();
+        void live.pause();
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);

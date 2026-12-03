@@ -112,7 +112,7 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
             .map_err(rpc_error)?;
             if let Some(scope) = enforcement {
                 let deployment = update.deployment_id.to_string();
-                super::resources::prepare_for_instance(&store, &operational, &deployment, now)
+                super::resources::materialize_native_kv(&store, &operational, &deployment, now)
                     .await
                     .map_err(rpc_error)?;
                 let update_id = update.update_id.to_string();
@@ -376,6 +376,7 @@ fn enqueue_resource_reconcile(
     deployment_id: &str,
     decided_by: &str,
     scope: &EnforcementScope,
+    defer_session: Option<&str>,
     now: i64,
 ) -> Result<(), AuthError> {
     let (scope_kind, scope_id) = match scope {
@@ -393,6 +394,7 @@ fn enqueue_resource_reconcile(
             "decidedAt": now,
             "scopeKind": scope_kind,
             "scopeId": scope_id,
+            "deferSession": defer_session,
         }),
         None,
         now,
@@ -482,6 +484,7 @@ pub(super) async fn process_resource_reconcile(
         .unwrap_or("automatic")
         .to_owned();
     let decided_at = payload["decidedAt"].as_i64().unwrap_or(now);
+    let defer_session = payload["deferSession"].as_str().map(str::to_owned);
     let scope = match (payload["scopeKind"].as_str(), payload["scopeId"].as_str()) {
         (Some("deployment"), Some(id)) => EnforcementScope::Deployment(id.to_owned()),
         (Some("principal"), Some(id)) => EnforcementScope::Principal(id.to_owned()),
@@ -497,7 +500,7 @@ pub(super) async fn process_resource_reconcile(
                 &decided_by,
                 decided_at,
                 &scope,
-                None,
+                defer_session.as_deref(),
                 now,
             )
         })
@@ -1315,6 +1318,7 @@ fn apply(
         &deployment,
         &identity.actor,
         &scope,
+        identity.session.as_deref(),
         now,
     )?;
     Ok(scope)
@@ -1941,6 +1945,7 @@ fn approve_claim(
         &deployment,
         &identity.actor,
         &scope,
+        identity.session.as_deref(),
         now,
     )?;
     Ok(scope)
