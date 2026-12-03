@@ -54,6 +54,24 @@ const PROVIDERS_NOTICE_SUBJECT_PREFIX = "trellis.auth.providers.";
 const ISSUER_NOTICE_SUBJECT = "trellis.auth.issuers";
 /** Pause before renewing again after a renewal Auth did not answer. */
 const RENEWAL_RETRY_MS = 1_000;
+/** Keepalive ping interval so proxies do not idle-drop WebSockets and dead sockets surface quickly. */
+const TRANSPORT_PING_INTERVAL_MS = 25_000;
+/** Missed keepalive pings before nats.js emits staleConnection and closes the generation. */
+const TRANSPORT_MAX_PING_OUT = 2;
+/** Bounded RTT probe timeout when a suspended browser tab or network wakes up. */
+const WAKE_LIVENESS_PROBE_TIMEOUT_MS = 3_000;
+/** Authority remaining-lifetime threshold on tab wake that triggers an immediate renewal. */
+const WAKE_RENEWAL_LEAD_SECONDS = 75;
+
+type WakeEventTarget = {
+  addEventListener(type: string, listener: (event: unknown) => void): void;
+  removeEventListener(type: string, listener: (event: unknown) => void): void;
+};
+
+type BrowserWakeGlobals = typeof globalThis & {
+  document?: WakeEventTarget & { visibilityState?: string };
+  window?: WakeEventTarget;
+};
 
 const policySchema = z.object({
   format: z.literal("trellis.transport-authorization.v1"),
@@ -477,6 +495,8 @@ export async function connectAdmitted(options: {
           authenticator: connect.authenticators,
           inboxPrefix,
           reconnect: false,
+          pingInterval: TRANSPORT_PING_INTERVAL_MS,
+          maxPingOut: TRANSPORT_MAX_PING_OUT,
           timeout: connect.timeoutMs,
         }),
       );
@@ -731,6 +751,8 @@ export async function connectAdmitted(options: {
         // Like every later generation, the first never reconnects in place: a
         // lost connection is replaced by a freshly admitted generation.
         reconnect: false,
+        pingInterval: TRANSPORT_PING_INTERVAL_MS,
+        maxPingOut: TRANSPORT_MAX_PING_OUT,
         timeout: options.timeout ?? 30_000,
       }),
     );
@@ -751,6 +773,78 @@ export async function connectAdmitted(options: {
     await manager.initialize(nc, prepared);
     const abort = () => void manager.close();
     options.signal?.addEventListener("abort", abort, { once: true });
+    let wakeProbeTask: Promise<void> | undefined;
+    const probeWakeLiveness = (): void => {
+      if (wakeProbeTask || manager.isClosed() || options.signal?.aborted) {
+        return;
+      }
+      wakeProbeTask = (async () => {
+        const lease = await manager.acquirePublishedAttachment();
+        if (!lease) {
+          // Pull a pending idle-backoff recovery attempt forward on tab/network wake.
+          const releaseDemand = manager.demandRecovery();
+          releaseDemand();
+          return;
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const alive = await Promise.race([
+            lease.nc.rtt().then(
+              () => true,
+              () => false,
+            ),
+            new Promise<boolean>((resolve) => {
+              timer = setTimeout(
+                () => resolve(false),
+                WAKE_LIVENESS_PROBE_TIMEOUT_MS,
+              );
+            }),
+          ]);
+          if (manager.isClosed() || options.signal?.aborted) return;
+          if (!alive) {
+            // The underlying WebSocket is half-open/dead after tab suspension;
+            // closing it immediately drives generation recovery instead of
+            // letting foreground RPCs hang until request timeout.
+            void lease.nc.close();
+            return;
+          }
+          if (
+            installedAuthority &&
+            installedAuthority.expiresAt - options.auth.currentIat() <=
+              WAKE_RENEWAL_LEAD_SECONDS
+          ) {
+            void refreshAuthority().catch(() => {
+              /* typed failure is retained by closed() */
+            });
+          }
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+          lease.release();
+        }
+      })().finally(() => {
+        wakeProbeTask = undefined;
+      });
+    };
+    const browserGlobals = globalThis as BrowserWakeGlobals;
+    const onVisibilityChange = () => {
+      if (browserGlobals.document?.visibilityState === "visible") {
+        probeWakeLiveness();
+      }
+    };
+    const onOnline = () => {
+      probeWakeLiveness();
+    };
+    const onPageShow = (event: unknown) => {
+      if ((event as { persisted?: boolean } | null)?.persisted) {
+        probeWakeLiveness();
+      }
+    };
+    browserGlobals.document?.addEventListener(
+      "visibilitychange",
+      onVisibilityChange,
+    );
+    browserGlobals.window?.addEventListener("online", onOnline);
+    browserGlobals.window?.addEventListener("pageshow", onPageShow);
     void (async () => {
       for await (const status of manager.status()) {
         const type = (status as { type?: string }).type;
@@ -768,6 +862,12 @@ export async function connectAdmitted(options: {
       }
     })();
     void manager.closed().finally(() => {
+      browserGlobals.document?.removeEventListener(
+        "visibilitychange",
+        onVisibilityChange,
+      );
+      browserGlobals.window?.removeEventListener("online", onOnline);
+      browserGlobals.window?.removeEventListener("pageshow", onPageShow);
       mirrorRecovery?.abort();
       owner.stop();
       if (renewalTimer !== undefined) clearTimeout(renewalTimer);
