@@ -921,6 +921,19 @@ fn render_type_exports(
 ) -> String {
     let export_names = barrel_export_names(types);
     let mut taken_exports: BTreeSet<String> = export_names.values().cloned().collect();
+    // Reserve every non-colliding default `{exported}Input` alias first so a
+    // fallback `{exported}StrictInput` for another type can never steal an
+    // existing type's default input export name.
+    let mut default_input_exports: BTreeMap<&TypeRef, String> = BTreeMap::new();
+    for reference in types {
+        if type_ref_has_distinct_input(graph, reference) {
+            let base = format!("{}Input", export_names[reference]);
+            if !taken_exports.contains(&base) {
+                taken_exports.insert(base.clone());
+                default_input_exports.insert(reference, base);
+            }
+        }
+    }
     let mut output = String::new();
     for reference in types {
         let path = format!(
@@ -930,12 +943,11 @@ fn render_type_exports(
         let exported = &export_names[reference];
         let distinct_input = type_ref_has_distinct_input(graph, reference);
         let input_export = if distinct_input {
-            let base = format!("{exported}Input");
-            let chosen = if !taken_exports.contains(&base) {
-                base
+            let chosen = if let Some(base) = default_input_exports.get(reference) {
+                base.clone()
             } else {
                 let strict = format!("{exported}StrictInput");
-                if !taken_exports.contains(&strict) {
+                let allocated = if !taken_exports.contains(&strict) {
                     strict
                 } else {
                     let mut n = 2usize;
@@ -946,9 +958,10 @@ fn render_type_exports(
                         }
                         n += 1;
                     }
-                }
+                };
+                taken_exports.insert(allocated.clone());
+                allocated
             };
-            taken_exports.insert(chosen.clone());
             Some((package_input_type_name(graph, reference), chosen))
         } else {
             None
@@ -4309,6 +4322,7 @@ export async function call(client: ConnectedTrellisClient<typeof apps.Viewer.req
                 "model Order { id: string; }\n\
                  model Colliding { id: string; note?: string; }\n\
                  model CollidingInput { tag: string; }\n\
+                 model CollidingStrict { strictOnly: string; }\n\
                  api orders@v1 {\n\
                    title \"Orders\";\n\
                    description \"Orders.\";\n\
@@ -4316,7 +4330,8 @@ export async function call(client: ConnectedTrellisClient<typeof apps.Viewer.req
                    rpc Config { input Order; output Order; }\n\
                    rpc CheckCollision { input Colliding; output Colliding; }\n\
                    rpc UseCollidingInput { input CollidingInput; output CollidingInput; }\n\
-                   capabilities { public { allows { rpc WatchAvailability; rpc Config; rpc CheckCollision; rpc UseCollidingInput; } } }\n\
+                   rpc UseCollidingStrict { input CollidingStrict; output CollidingStrict; }\n\
+                   capabilities { public { allows { rpc WatchAvailability; rpc Config; rpc CheckCollision; rpc UseCollidingInput; rpc UseCollidingStrict; } } }\n\
                  }\n",
             );
             if extra_apis {
@@ -4370,7 +4385,11 @@ export async function call(client: ConnectedTrellisClient<typeof apps.Viewer.req
             r#"
 import { apps } from "./index.js";
 import type { ConnectedTrellisClient } from "@oatscenter/trellis";
-import type { GhcrIoAlphaOrdersOrderInput, GhcrIoAlphaOrdersOrder } from "./types/index.js";
+import type {
+  GhcrIoAlphaOrdersOrderInput,
+  GhcrIoAlphaOrdersOrder,
+  GhcrIoAlphaOrdersCollidingStrictInput,
+} from "./types/index.js";
 
 export async function call(client: ConnectedTrellisClient<typeof apps.Viewer.request>) {
   // Reserved caller properties are qualified to `<api><Action>`.
@@ -4381,11 +4400,16 @@ export async function call(client: ConnectedTrellisClient<typeof apps.Viewer.req
   // Strict *Input rejects unknown properties at compile time.
   // @ts-expect-error unknown property is rejected on strict OrderInput
   const _bad: GhcrIoAlphaOrdersOrderInput = { id: "3", bogus: 123 };
-  // Same-package `Colliding` + `CollidingInput` still rejects misspelled request fields.
+  // Same-package `Colliding` + `CollidingInput` + `CollidingStrict`:
+  // `Colliding` still rejects misspelled fields, and `CollidingStrictInput`
+  // remains bound to `CollidingStrict` (not stolen by `Colliding`'s fallback).
   const c = (await client.ghcrIoAlphaOrdersOrdersV1CheckCollision({ id: "4", note: "ok" })).orThrow();
   // @ts-expect-error misspelled optional field is rejected despite CollidingInput collision
   const _badCollision = client.ghcrIoAlphaOrdersOrdersV1CheckCollision({ id: "5", nt: "typo" });
-  return [a, b, c, _unknownField, _bad, _badCollision];
+  const _strictOk: GhcrIoAlphaOrdersCollidingStrictInput = { strictOnly: "yes" };
+  // @ts-expect-error CollidingStrictInput must stay CollidingStrict's shape, not Colliding's
+  const _strictWrong: GhcrIoAlphaOrdersCollidingStrictInput = { id: "6" };
+  return [a, b, c, _unknownField, _bad, _badCollision, _strictOk, _strictWrong];
 }
 "#,
         )
