@@ -1464,7 +1464,7 @@ pub(crate) async fn prune_terminal_operations(
 ) -> usize {
     use futures_util::TryStreamExt as _;
 
-    const MAX_KEYS_PER_BUCKET_PASS: usize = 500;
+    const MAX_PURGES_PER_BUCKET_PASS: usize = 500;
     let cutoff = now_unix.saturating_sub(i64::try_from(retention_seconds).unwrap_or(i64::MAX));
     let jetstream = async_nats::jetstream::new(nats.clone());
     let mut stream_names = jetstream.stream_names();
@@ -1484,12 +1484,11 @@ pub(crate) async fn prune_terminal_operations(
         let Ok(mut keys) = store.keys().await else {
             continue;
         };
-        let mut inspected = 0usize;
-        while inspected < MAX_KEYS_PER_BUCKET_PASS {
+        let mut bucket_purged = 0usize;
+        while bucket_purged < MAX_PURGES_PER_BUCKET_PASS {
             let Ok(Some(key)) = keys.try_next().await else {
                 break;
             };
-            inspected += 1;
             let Ok(Some(entry)) = store.entry(&key).await else {
                 continue;
             };
@@ -1517,6 +1516,7 @@ pub(crate) async fn prune_terminal_operations(
                 .unwrap_or_else(|| entry.created.unix_timestamp());
             if finished_unix <= cutoff && store.purge(&key).await.is_ok() {
                 purged += 1;
+                bucket_purged += 1;
             }
         }
     }

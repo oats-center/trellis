@@ -793,7 +793,9 @@ fn validate_config_default_value(
             }
             _ => Ok(()),
         },
-        TypeExpression::CursorQuery | TypeExpression::CursorPage(_) => Ok(()),
+        TypeExpression::CursorQuery | TypeExpression::CursorPage(_) => Err(miette!(
+            "default values are not supported for cursor pagination types"
+        )),
     }
 }
 

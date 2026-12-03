@@ -386,18 +386,26 @@ impl NativeCredentialLease {
     }
 
     /// Persist a verified response together with the admission it carried. A
-    /// failed commit marks recovery, which also withholds the admission.
+    /// failed validation leaves existing state untouched; a failed commit marks
+    /// recovery, which also withholds the admission.
     pub(crate) fn install_admitted(
         &mut self,
         grant: NativeOAuthGrant,
         admission: RetainedAdmission,
     ) -> io::Result<()> {
-        self.record.admission = Some(admission);
-        self.install(grant)
+        self.install_with_admission(grant, Some(admission))
     }
 
     /// Persist a successful verified authorization or refresh response atomically.
     pub fn install(&mut self, grant: NativeOAuthGrant) -> io::Result<()> {
+        self.install_with_admission(grant, None)
+    }
+
+    fn install_with_admission(
+        &mut self,
+        grant: NativeOAuthGrant,
+        admission: Option<RetainedAdmission>,
+    ) -> io::Result<()> {
         if grant.refresh_token.is_empty()
             || grant.refresh_token.len() > 16 * 1024
             || [
@@ -418,9 +426,17 @@ impl NativeCredentialLease {
                 "OAuth credential identity mismatch",
             ));
         }
+        let previous_admission = if admission.is_some() {
+            std::mem::replace(&mut self.record.admission, admission)
+        } else {
+            None
+        };
         self.record.grant = Some(grant);
         self.record.recovery_required = false;
         if let Err(error) = self.commit() {
+            if previous_admission.is_some() {
+                self.record.admission = previous_admission;
+            }
             self.record.recovery_required = true;
             return Err(error);
         }

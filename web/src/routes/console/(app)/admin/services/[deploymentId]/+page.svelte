@@ -230,10 +230,11 @@
     }
   }
   // Instances, their heartbeats and the installed build change while an
-  // upgrade runs; subscribe to healthWatch and coalesce refreshes via RefreshScheduler.
+  // upgrade runs; subscribe to healthWatch when visible and permitted, and
+  // coalesce refreshes via RefreshScheduler.
   $effect(() => {
     const key = deployment?.deploymentId;
-    if (!key) return;
+    if (!key || !canPerform(authority.authority, "healthWatch")) return;
     let active = true;
     let watchAttempt: WatchAttempt<unknown> | null = null;
     const scheduler = new RefreshScheduler({
@@ -243,11 +244,16 @@
     });
     const live = new LiveSubscription({
       subscribe: async () => {
+        if (document.visibilityState !== "visible") return;
         const attempt = beginOwnedWatch({
           open: (signal) => trellis.healthWatch({}, { signal }).orThrow(),
           onFrame: () => scheduler.notify(),
           stillOwned: (): boolean => active && watchAttempt === attempt,
-          onUnexpectedEnd: (cause) => live.closed(cause),
+          onUnexpectedEnd: (cause) => {
+            if (document.visibilityState === "visible") {
+              live.closed(cause);
+            }
+          },
         });
         watchAttempt = attempt;
         await attempt.ready;
@@ -259,9 +265,24 @@
         attempt?.stream?.close?.();
       },
     });
-    live.start();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void live.start();
+        scheduler.notify();
+      } else {
+        const attempt = watchAttempt;
+        watchAttempt = null;
+        attempt?.controller.abort();
+        attempt?.stream?.close?.();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    if (document.visibilityState === "visible") {
+      void live.start();
+    }
     return () => {
       active = false;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       scheduler.dispose();
       const attempt = watchAttempt;
       watchAttempt = null;

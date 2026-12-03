@@ -179,10 +179,9 @@ awaits the application's asynchronous lease release. Repeated closes join the
 same disposal result, including a release failure.
 
 Remembering login across process restarts uses either the built-in
-`FileNativeOAuthCustody` / `KeychainNativeOAuthCustody` from
-`@oatscenter/trellis/native` (owner-only `0o700`/`0o600` files with exclusive
-cross-process locking and optional OS keychain AES-256-GCM wrapping via
-`backend: "keychain" | "auto"`) or a custom `NativeOAuthCustody` provider. Its acquired `NativeOAuthCustodyLease` must exclusively own the
+`FileNativeOAuthCustody` from `@oatscenter/trellis/native` (owner-only
+`0o700`/`0o600` Unix files with exclusive cross-process locking) or a custom
+`NativeOAuthCustody` provider. Its acquired `NativeOAuthCustodyLease` must exclusively own the
 family, keep private signing material private, durably mark a refresh token spent
 before submission, atomically retain successors and verified identity, and retain
 authenticated issuer trust before spending credentials. The SDK awaits those

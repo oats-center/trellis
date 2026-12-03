@@ -1303,12 +1303,15 @@ impl SqliteAuthorizationStore {
             )?;
             total += connection.execute(
                 "DELETE FROM auth_session_authorities \
-                 WHERE maximum_acceptance_deadline <= ?1 \
-                   AND NOT EXISTS (\
-                       SELECT 1 FROM auth_attachments a \
-                       WHERE a.context_digest = auth_session_authorities.context_digest\
-                   ) \
-                 LIMIT 256",
+                 WHERE context_digest IN (\
+                     SELECT context_digest FROM auth_session_authorities \
+                     WHERE maximum_acceptance_deadline <= ?1 \
+                       AND NOT EXISTS (\
+                           SELECT 1 FROM auth_attachments a \
+                           WHERE a.context_digest = auth_session_authorities.context_digest\
+                       ) \
+                     LIMIT 256\
+                 )",
                 [cutoff],
             )?;
             Ok(total)

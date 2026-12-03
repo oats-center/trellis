@@ -650,6 +650,11 @@ fn expression_mismatch(
     target_graph: &PackageGraph,
     visited: &mut BTreeSet<(TypeRef, TypeRef)>,
 ) -> Option<String> {
+    if let (TypeExpression::Named(s_ref), TypeExpression::Named(t_ref)) = (source, target) {
+        if !visited.insert((s_ref.clone(), t_ref.clone())) {
+            return None;
+        }
+    }
     let Some((source, source_nullable)) = unwrap_nullable(source, source_graph) else {
         return Some(".type".to_owned());
     };

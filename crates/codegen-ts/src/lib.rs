@@ -525,6 +525,12 @@ fn has_distinct_input_type(
 }
 
 fn type_ref_has_distinct_input(graph: &PackageGraph, reference: &TypeRef) -> bool {
+    if let Some(pkg) = graph.packages().get(&reference.package) {
+        let input_name = format!("{}Input", reference.id.as_str());
+        if pkg.types().keys().any(|id| id.as_str() == input_name) {
+            return false;
+        }
+    }
     has_distinct_input_type(
         graph,
         &TypeExpression::Named(reference.clone()),
@@ -794,19 +800,34 @@ fn render_types(
             &type_documentation(graph, package.identity(), name, definition),
             "",
         );
-        let distinct_input = match definition {
-            TypeDefinition::Model(_) => true,
-            TypeDefinition::Enum(_) => false,
-            TypeDefinition::Alias(expr) => {
-                has_distinct_input_type(graph, expr, &mut BTreeSet::new())
+        let input_name = format!("{name}Input");
+        let collides_input = package.types().keys().any(|id| id.as_str() == input_name);
+        let distinct_input = if collides_input {
+            false
+        } else {
+            match definition {
+                TypeDefinition::Model(_) => true,
+                TypeDefinition::Enum(_) => false,
+                TypeDefinition::Alias(expr) => {
+                    has_distinct_input_type(graph, expr, &mut BTreeSet::new())
+                }
             }
         };
         match definition {
             TypeDefinition::Model(fields) => {
-                lines.push(format!(
-                    "{doc}export interface {name}Input {}",
-                    render_model_body(graph, package, name, fields, modules, TypeVariant::Input,)
-                ));
+                if distinct_input {
+                    lines.push(format!(
+                        "{doc}export interface {name}Input {}",
+                        render_model_body(
+                            graph,
+                            package,
+                            name,
+                            fields,
+                            modules,
+                            TypeVariant::Input,
+                        )
+                    ));
+                }
                 lines.push(format!(
                     "{doc}export interface {name} {}",
                     render_model_body(graph, package, name, fields, modules, TypeVariant::Output,)

@@ -424,9 +424,9 @@ pub(crate) fn archive_and_compact_batch(
             .and_then(|_| file.sync_all())
             .map_err(|_| AuthError::Unavailable)?;
     }
-    if let Ok(dir_file) = File::open(archive_dir) {
-        let _ = dir_file.sync_all();
-    }
+    File::open(archive_dir)
+        .and_then(|dir_file| dir_file.sync_all())
+        .map_err(|_| AuthError::Unavailable)?;
 
     // 3. Delete only the exact archived audit_ids after durable archive sync.
     let ids: Vec<String> = rows.into_iter().map(|row| row.0).collect();
@@ -664,5 +664,12 @@ mod tests {
         .unwrap();
         assert_eq!(remaining.items.len(), 1);
         assert_eq!(remaining.items[0].audit_id.to_string(), id_new_1);
+
+        // Verify prune_bounded_retention executes cleanly on bundled SQLite
+        // (no SQLITE_ENABLE_UPDATE_DELETE_LIMIT syntax error).
+        let pruned = store
+            .prune_bounded_retention(1_000_000, MIN_AUDIT_RETENTION_SECONDS)
+            .unwrap();
+        assert_eq!(pruned, 0);
     }
 }

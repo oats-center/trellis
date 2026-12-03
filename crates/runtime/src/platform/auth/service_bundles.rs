@@ -1125,6 +1125,8 @@ struct KvEntryHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revision: Option<String>,
     created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<String>,
     size: u64,
 }
 
@@ -2091,11 +2093,24 @@ async fn export_kv_stream(
                 } else {
                     &[]
                 };
+                let explicit_ttl_ns = message
+                    .headers
+                    .as_ref()
+                    .and_then(|headers| headers.get("Nats-TTL"))
+                    .and_then(|value| parse_nats_ttl_ns(value.as_str()));
+                let effective_ttl = explicit_ttl_ns
+                    .map(time::Duration::nanoseconds)
+                    .or_else(|| (ttl_ms > 0).then(|| time::Duration::milliseconds(ttl_ms)));
+                let expires_at = effective_ttl
+                    .and_then(|dur| msg_info.published.checked_add(dur))
+                    .map(format_rfc3339)
+                    .transpose()?;
                 let header = KvEntryHeader {
                     key,
                     operation,
                     revision: Some(msg_info.stream_sequence.to_string()),
                     created_at: format_rfc3339(msg_info.published)?,
+                    expires_at,
                     size: payload.len() as u64,
                 };
                 write_record_header(out, &header).await?;
@@ -4132,6 +4147,45 @@ fn is_expired(timestamp: OffsetDateTime, ttl_ms: i64, now_utc: OffsetDateTime) -
             .is_some_and(|expires_at| expires_at <= now_utc)
 }
 
+/// Parse a NATS `Nats-TTL` header value (e.g., `"30s"`, `"500ms"`, `"1000ns"`,
+/// or integer seconds) into nanoseconds.
+fn parse_nats_ttl_ns(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if let Some(v) = s.strip_suffix("ns") {
+        v.parse::<i64>().ok().filter(|&n| n > 0)
+    } else if let Some(v) = s.strip_suffix("us").or_else(|| s.strip_suffix("µs")) {
+        v.parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .and_then(|n| n.checked_mul(1_000))
+    } else if let Some(v) = s.strip_suffix("ms") {
+        v.parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .and_then(|n| n.checked_mul(1_000_000))
+    } else if let Some(v) = s.strip_suffix('s') {
+        v.parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .and_then(|n| n.checked_mul(1_000_000_000))
+    } else if let Some(v) = s.strip_suffix('m') {
+        v.parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .and_then(|n| n.checked_mul(60_000_000_000))
+    } else if let Some(v) = s.strip_suffix('h') {
+        v.parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .and_then(|n| n.checked_mul(3_600_000_000_000))
+    } else {
+        s.parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .and_then(|n| n.checked_mul(1_000_000_000))
+    }
+}
+
 async fn read_record_header_async<R: AsyncRead + Unpin, H: serde::de::DeserializeOwned>(
     reader: &mut R,
     scratch: &mut Vec<u8>,
@@ -4258,7 +4312,7 @@ async fn import_kv_stream(
     jetstream: &async_nats::jetstream::Context,
     resource: &BundledResource,
     spool: Arc<Spool>,
-    now_utc: OffsetDateTime,
+    _now_utc: OffsetDateTime,
 ) -> Result<(), AuthError> {
     let bucket = bucket(resource);
     let ttl_ms = resource.config.ttl_ms.unwrap_or(0);
@@ -4270,12 +4324,29 @@ async fn import_kv_stream(
     while let Some(header) =
         read_record_header_async::<_, KvEntryHeader>(&mut reader, &mut scratch, &context).await?
     {
+        let publish_now = OffsetDateTime::now_utc();
+        let explicit_expiry = header.expires_at.as_deref().and_then(parse_rfc3339);
         let created = parse_rfc3339(&header.created_at);
-        if created.is_some_and(|ts| is_expired(ts, ttl_ms, now_utc)) {
+        let effective_expiry = explicit_expiry.or_else(|| {
+            if ttl_ms > 0 {
+                created.and_then(|ts| ts.checked_add(time::Duration::milliseconds(ttl_ms)))
+            } else {
+                None
+            }
+        });
+        if effective_expiry.is_some_and(|exp| exp <= publish_now) {
             drain_exact_async(&mut reader, &mut scratch, header.size, &context).await?;
             continue;
         }
-        let ttl_header = created.and_then(|ts| remaining_ttl_header(ts, ttl_ms, now_utc));
+        let ttl_header = effective_expiry.and_then(|exp| {
+            let remaining = exp - publish_now;
+            if remaining.is_positive() {
+                let secs = remaining.whole_seconds().max(1);
+                Some(format!("{secs}s"))
+            } else {
+                None
+            }
+        });
         let subject = format!("$KV.{bucket}.{}", header.key);
         let ack = match header.operation {
             KvEntryOperation::Put => {

@@ -26,9 +26,11 @@
   let loading = $state(false);
   let error = $state<string | null>(null);
   let expanded = $state<Record<string, boolean>>({});
+  let requestSeq = 0;
 
   async function load(cursor?: string): Promise<void> {
     if (!canRead) return;
+    const seq = ++requestSeq;
     loading = true;
     error = null;
     try {
@@ -37,6 +39,7 @@
         ...(kind.trim() ? { kind: kind.trim() } : {}),
         ...(search.trim() ? { search: search.trim() } : {}),
       });
+      if (seq !== requestSeq) return;
       result.match({
         ok: (value) => {
           const items = value.items as AuditEntry[];
@@ -48,7 +51,7 @@
         },
       });
     } finally {
-      loading = false;
+      if (seq === requestSeq) loading = false;
     }
   }
 

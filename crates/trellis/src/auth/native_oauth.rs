@@ -487,8 +487,8 @@ impl NativeOAuthClient {
     }
 
     /// Open native OAuth custody using an explicit [`NativeOAuthCustody`]
-    /// implementation (such as [`super::FileNativeOAuthCustody`],
-    /// [`super::KeychainNativeOAuthCustody`], or [`super::MemoryNativeOAuthCustody`]).
+    /// implementation (such as [`super::FileNativeOAuthCustody`] or
+    /// [`super::MemoryNativeOAuthCustody`]).
     pub async fn open_with_custody(
         custody: impl NativeOAuthCustody + 'static,
         scope: NativeCredentialScope,

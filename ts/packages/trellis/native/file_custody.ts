@@ -1,7 +1,4 @@
-import { execFileSync } from "node:child_process";
 import {
-  createCipheriv,
-  createDecipheriv,
   createHash,
   createPrivateKey,
   generateKeyPairSync,
@@ -27,10 +24,7 @@ import {
   type NativeOAuthGrant,
 } from "./custody.ts";
 
-/** Storage backend mode for persistent native OAuth custody. */
-export type FileNativeOAuthCustodyBackend = "file" | "keychain" | "auto";
-
-/** Options for {@link FileNativeOAuthCustody} and {@link KeychainNativeOAuthCustody}. */
+/** Options for {@link FileNativeOAuthCustody}. */
 export type FileNativeOAuthCustodyOptions = Readonly<{
   /**
    * Absolute directory where owner-only (`0o700`) credential files and locks
@@ -38,18 +32,6 @@ export type FileNativeOAuthCustodyOptions = Readonly<{
    * XDG/platform state directory.
    */
   directory: string;
-  /**
-   * Storage backend for secret material:
-   * - `"file"` (default): owner-only `0o600` files in `directory`.
-   * - `"keychain"`: wraps the private key and refresh grant with an AES-256-GCM
-   *   key stored in the OS keychain (`security` on macOS, `secret-tool` on Linux);
-   *   fails if the OS keychain is unavailable.
-   * - `"auto"`: uses the OS keychain when available, falling back to `"file"` for
-   *   newly created credentials when no keychain CLI is installed.
-   */
-  backend?: FileNativeOAuthCustodyBackend;
-  /** Keychain service name used when `backend` is `"keychain"` or `"auto"`. */
-  keychainService?: string;
 }>;
 
 const grantSchema = z.object({
@@ -75,13 +57,6 @@ const secretPayloadSchema = z.object({
   grant: grantSchema.optional(),
 });
 
-const sealedPayloadSchema = z.object({
-  version: z.literal(1),
-  nonce: z.string().min(1),
-  tag: z.string().min(1),
-  ciphertext: z.string().min(1),
-});
-
 const storedRecordSchema = z.object({
   version: z.literal(1),
   scope: z.object({
@@ -99,8 +74,7 @@ const storedRecordSchema = z.object({
   }),
   trust: storedTrustSchema,
   spent: z.boolean(),
-  secret: secretPayloadSchema.optional(),
-  sealedSecret: sealedPayloadSchema.optional(),
+  secret: secretPayloadSchema,
 });
 
 type StoredRecord = z.infer<typeof storedRecordSchema>;
@@ -113,11 +87,20 @@ function invalidCredential(message: string, cause?: unknown): AuthError {
   return new AuthError({ reason: "InvalidCredential", message, cause });
 }
 
+function assertSupportedPlatform(): void {
+  if (process.platform === "win32") {
+    throw invalidCredential(
+      "Owner-only FileNativeOAuthCustody is not supported on Windows; supply a custom NativeOAuthCustody implementation with explicit ACL protection",
+    );
+  }
+}
+
 function assertPrivateMetadata(
   stat: fs.Stats,
   isDir: boolean,
   target: string,
 ): void {
+  assertSupportedPlatform();
   if (stat.isSymbolicLink()) {
     throw invalidCredential(
       `OAuth custody path must not be a symlink: ${target}`,
@@ -128,27 +111,26 @@ function assertPrivateMetadata(
       `OAuth custody path has unexpected file type: ${target}`,
     );
   }
-  if (process.platform !== "win32") {
-    const uid = typeof process.getuid === "function" ? process.getuid() : -1;
-    if (uid >= 0 && stat.uid !== uid) {
-      throw invalidCredential(
-        `OAuth custody path must be owned by current user: ${target}`,
-      );
-    }
-    if ((stat.mode & 0o077) !== 0) {
-      throw invalidCredential(
-        `OAuth custody path must be owner-only (0o700/0o600): ${target}`,
-      );
-    }
-    if (!isDir && stat.nlink !== 1) {
-      throw invalidCredential(
-        `OAuth custody file must not have hard links: ${target}`,
-      );
-    }
+  const uid = typeof process.getuid === "function" ? process.getuid() : -1;
+  if (uid < 0 || stat.uid !== uid) {
+    throw invalidCredential(
+      `OAuth custody path must be owned by current user: ${target}`,
+    );
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    throw invalidCredential(
+      `OAuth custody path must be owner-only (0o700/0o600): ${target}`,
+    );
+  }
+  if (!isDir && stat.nlink !== 1) {
+    throw invalidCredential(
+      `OAuth custody file must not have hard links: ${target}`,
+    );
   }
 }
 
 function ensurePrivateDirectory(directory: string): void {
+  assertSupportedPlatform();
   if (!path.isAbsolute(directory)) {
     throw new AuthError({
       reason: "InvalidScope",
@@ -161,6 +143,7 @@ function ensurePrivateDirectory(directory: string): void {
 }
 
 function writeAtomicPrivateFile(filePath: string, data: Buffer): void {
+  assertSupportedPlatform();
   if (data.length > MAX_CREDENTIAL_BYTES) {
     throw invalidCredential("OAuth custody record exceeds maximum size");
   }
@@ -189,17 +172,11 @@ function writeAtomicPrivateFile(filePath: string, data: Buffer): void {
   }
   fs.closeSync(fd);
   fs.renameSync(tmpPath, filePath);
-  if (process.platform !== "win32") {
-    try {
-      const dirFd = fs.openSync(path.dirname(filePath), fs.constants.O_RDONLY);
-      try {
-        fs.fsyncSync(dirFd);
-      } finally {
-        fs.closeSync(dirFd);
-      }
-    } catch {
-      // Some filesystems do not support fsync on directories.
-    }
+  const dirFd = fs.openSync(path.dirname(filePath), fs.constants.O_RDONLY);
+  try {
+    fs.fsyncSync(dirFd);
+  } finally {
+    fs.closeSync(dirFd);
   }
 }
 
@@ -217,35 +194,6 @@ async function acquireExclusiveLock(
   activeInProcessLocks.add(lockKey);
 
   const hash = createHash("sha256").update(lockKey).digest("hex").slice(0, 24);
-  if (process.platform === "win32") {
-    const pipePath = `\\\\.\\pipe\\trellis-oauth-${hash}`;
-    const server = net.createServer();
-    try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(pipePath, () => {
-          server.removeListener("error", reject);
-          resolve();
-        });
-      });
-    } catch (err) {
-      activeInProcessLocks.delete(lockKey);
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "EADDRINUSE" || code === "EACCES") {
-        throw new AuthError({ reason: "CredentialAlreadyConnected" });
-      }
-      throw invalidCredential("Failed to acquire OAuth custody lock", err);
-    }
-    return {
-      async release() {
-        await new Promise<void>((resolve) => server.close(() => resolve()));
-        activeInProcessLocks.delete(lockKey);
-      },
-    };
-  }
-
-  // Unix: bind a short domain socket path (sun_path <= 104 bytes) in directory
-  // if short enough, otherwise use an exclusive PID lockfile in directory.
   const sockPath = path.join(directory, `${hash}.sock`);
   if (Buffer.byteLength(sockPath) <= 96) {
     const tryListen = (): Promise<net.Server> =>
@@ -278,7 +226,6 @@ async function acquireExclusiveLock(
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "EADDRINUSE") {
-        // Probe whether a live holder is listening; if ECONNREFUSED, socket is stale.
         const alive = await new Promise<boolean>((resolve) => {
           const probe = net.createConnection(sockPath);
           probe.once("connect", () => {
@@ -327,7 +274,6 @@ async function acquireExclusiveLock(
     }
   }
 
-  // Fallback for very long directory paths (> 96 bytes): exclusive PID lockfile.
   const lockFile = path.join(directory, `${hash}.lock`);
   const createLock = (): number =>
     fs.openSync(
@@ -391,113 +337,13 @@ async function acquireExclusiveLock(
   };
 }
 
-function loadOrCreateKeychainKey(
-  service: string,
-  account: string,
-  createIfMissing: boolean,
-): Buffer | undefined {
-  if (process.platform === "darwin") {
-    try {
-      const existing = execFileSync(
-        "security",
-        ["find-generic-password", "-s", service, "-a", account, "-w"],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
-      ).trim();
-      const key = Buffer.from(existing, "base64url");
-      if (key.length === 32) return key;
-    } catch {
-      if (!createIfMissing) return undefined;
-    }
-    if (!createIfMissing) return undefined;
-    const fresh = randomBytes(32);
-    execFileSync(
-      "security",
-      [
-        "add-generic-password",
-        "-U",
-        "-s",
-        service,
-        "-a",
-        account,
-        "-w",
-        fresh.toString("base64url"),
-      ],
-      { stdio: ["ignore", "ignore", "ignore"] },
-    );
-    return fresh;
-  }
-  if (process.platform === "linux") {
-    try {
-      const existing = execFileSync(
-        "secret-tool",
-        ["lookup", "service", service, "account", account],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
-      ).trim();
-      const key = Buffer.from(existing, "base64url");
-      if (key.length === 32) return key;
-    } catch {
-      if (!createIfMissing) return undefined;
-    }
-    if (!createIfMissing) return undefined;
-    const fresh = randomBytes(32);
-    execFileSync(
-      "secret-tool",
-      ["store", `--label=${service}`, "service", service, "account", account],
-      {
-        input: fresh.toString("base64url"),
-        stdio: ["pipe", "ignore", "ignore"],
-      },
-    );
-    return fresh;
-  }
-  return undefined;
-}
-
-function sealSecret(key: Buffer, aad: string, payload: SecretPayload) {
-  const nonce = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", key, nonce);
-  cipher.setAAD(Buffer.from(aad, "utf8"));
-  const encrypted = Buffer.concat([
-    cipher.update(JSON.stringify(payload), "utf8"),
-    cipher.final(),
-  ]);
-  return {
-    version: 1 as const,
-    nonce: nonce.toString("base64url"),
-    tag: cipher.getAuthTag().toString("base64url"),
-    ciphertext: encrypted.toString("base64url"),
-  };
-}
-
-function unsealSecret(
-  key: Buffer,
-  aad: string,
-  sealed: z.infer<typeof sealedPayloadSchema>,
-): SecretPayload {
-  const decipher = createDecipheriv(
-    "aes-256-gcm",
-    key,
-    Buffer.from(sealed.nonce, "base64url"),
-  );
-  decipher.setAAD(Buffer.from(aad, "utf8"));
-  decipher.setAuthTag(Buffer.from(sealed.tag, "base64url"));
-  const decrypted = Buffer.concat([
-    decipher.update(Buffer.from(sealed.ciphertext, "base64url")),
-    decipher.final(),
-  ]);
-  return secretPayloadSchema.parse(JSON.parse(decrypted.toString("utf8")));
-}
-
 /**
- * Persistent owner-only disk (and optional OS keychain) custody for native
- * OAuth credentials. Holds an exclusive cross-process lock, durably fences
- * spent refresh tokens before network exchanges, and never exposes private
- * signing material.
+ * Persistent owner-only disk custody for native OAuth credentials (Unix).
+ * Holds an exclusive cross-process lock, durably fences spent refresh tokens
+ * before network exchanges, and never exposes private signing material.
  */
 export class FileNativeOAuthCustody implements NativeOAuthCustody {
   readonly #directory: string;
-  readonly #backend: FileNativeOAuthCustodyBackend;
-  readonly #keychainService: string;
 
   /** Create a persistent custody store rooted at an absolute owner-only directory. */
   constructor(options: FileNativeOAuthCustodyOptions) {
@@ -508,13 +354,11 @@ export class FileNativeOAuthCustody implements NativeOAuthCustody {
       });
     }
     this.#directory = options.directory;
-    this.#backend = options.backend ?? "file";
-    this.#keychainService = options.keychainService ?? "trellis-native-oauth";
   }
 
   /**
    * Resolve the default per-user state directory for `appName` (`$XDG_STATE_HOME`
-   * on Linux, `~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on Windows).
+   * on Linux, `~/Library/Application Support` on macOS).
    */
   static defaultDirectory(appName: string): string {
     const clean = appName.trim();
@@ -533,12 +377,6 @@ export class FileNativeOAuthCustody implements NativeOAuthCustody {
         "oauth",
       );
     }
-    if (process.platform === "win32") {
-      const local =
-        process.env["LOCALAPPDATA"] ||
-        path.join(os.homedir(), "AppData", "Local");
-      return path.join(local, clean, "oauth");
-    }
     const xdg =
       process.env["XDG_STATE_HOME"] ||
       path.join(os.homedir(), ".local", "state");
@@ -551,6 +389,7 @@ export class FileNativeOAuthCustody implements NativeOAuthCustody {
     initialTrust: RuntimeAuthorizationTrust,
     signal?: AbortSignal,
   ): Promise<NativeOAuthCustodyLease> {
+    assertSupportedPlatform();
     signal?.throwIfAborted();
     validateNativeScope(scope);
     ensurePrivateDirectory(this.#directory);
@@ -572,8 +411,6 @@ export class FileNativeOAuthCustody implements NativeOAuthCustody {
       signal?.throwIfAborted();
       const recordPath = path.join(realDir, `${slotId}.json`);
       let record: StoredRecord;
-      let secret: SecretPayload;
-      let wrappingKey: Buffer | undefined;
 
       if (fs.existsSync(recordPath)) {
         const stat = fs.lstatSync(recordPath);
@@ -593,57 +430,8 @@ export class FileNativeOAuthCustody implements NativeOAuthCustody {
           throw invalidCredential("OAuth custody scope mismatch");
         }
         await validateNativeTrust(scope, record.trust);
-        if (record.sealedSecret) {
-          wrappingKey = loadOrCreateKeychainKey(
-            this.#keychainService,
-            slotId,
-            false,
-          );
-          if (!wrappingKey) {
-            throw invalidCredential(
-              "OS keychain key unavailable for sealed OAuth custody record",
-            );
-          }
-          secret = unsealSecret(
-            wrappingKey,
-            canonicalScope,
-            record.sealedSecret,
-          );
-        } else if (record.secret) {
-          if (this.#backend === "keychain") {
-            throw invalidCredential(
-              "Unsealed file custody record cannot be opened with backend 'keychain'",
-            );
-          }
-          secret = record.secret;
-        } else {
-          throw invalidCredential(
-            "OAuth custody record is missing key material",
-          );
-        }
       } else {
         await validateNativeTrust(scope, initialTrust);
-        if (this.#backend === "keychain" || this.#backend === "auto") {
-          try {
-            wrappingKey = loadOrCreateKeychainKey(
-              this.#keychainService,
-              slotId,
-              true,
-            );
-          } catch (cause) {
-            if (this.#backend === "keychain") {
-              throw invalidCredential(
-                "OS keychain unavailable for OAuth custody",
-                cause,
-              );
-            }
-          }
-          if (this.#backend === "keychain" && !wrappingKey) {
-            throw invalidCredential(
-              "OS keychain unavailable for OAuth custody",
-            );
-          }
-        }
         const { privateKey, publicKey } = generateKeyPairSync("ec", {
           namedCurve: "P-256",
         });
@@ -657,16 +445,13 @@ export class FileNativeOAuthCustody implements NativeOAuthCustody {
           x: string;
           y: string;
         };
-        secret = { privateKeyJwk };
         record = {
           version: 1,
           scope: { ...scope },
           publicJwk: { kty: "EC", crv: "P-256", x: pub.x, y: pub.y },
           trust: structuredClone(initialTrust),
           spent: false,
-          ...(wrappingKey
-            ? { sealedSecret: sealSecret(wrappingKey, canonicalScope, secret) }
-            : { secret }),
+          secret: { privateKeyJwk },
         };
         writeAtomicPrivateFile(
           recordPath,
@@ -675,18 +460,10 @@ export class FileNativeOAuthCustody implements NativeOAuthCustody {
       }
 
       const signingKey = createPrivateKey({
-        key: secret.privateKeyJwk,
+        key: record.secret.privateKeyJwk,
         format: "jwk",
       });
-      return new FileNativeOAuthLease(
-        lock,
-        recordPath,
-        canonicalScope,
-        record,
-        secret,
-        signingKey,
-        wrappingKey,
-      );
+      return new FileNativeOAuthLease(lock, recordPath, record, signingKey);
     } catch (err) {
       await lock.release();
       throw err;
@@ -694,45 +471,25 @@ export class FileNativeOAuthCustody implements NativeOAuthCustody {
   }
 }
 
-/**
- * Convenience persistent custody that requires OS keychain sealing (`backend: "keychain"`).
- * Fails closed if the platform keychain CLI (`security` on macOS, `secret-tool` on Linux)
- * is unavailable.
- */
-export class KeychainNativeOAuthCustody extends FileNativeOAuthCustody {
-  constructor(options: Omit<FileNativeOAuthCustodyOptions, "backend">) {
-    super({ ...options, backend: "keychain" });
-  }
-}
-
 class FileNativeOAuthLease implements NativeOAuthCustodyLease {
   readonly scope: NativeCredentialScope;
   readonly #lock: ExclusiveLock;
   readonly #recordPath: string;
-  readonly #aad: string;
   #record: StoredRecord;
-  #secret: SecretPayload;
   readonly #signingKey: KeyObject;
-  readonly #wrappingKey: Buffer | undefined;
   #closed = false;
 
   constructor(
     lock: ExclusiveLock,
     recordPath: string,
-    aad: string,
     record: StoredRecord,
-    secret: SecretPayload,
     signingKey: KeyObject,
-    wrappingKey: Buffer | undefined,
   ) {
     this.scope = Object.freeze({ ...record.scope });
     this.#lock = lock;
     this.#recordPath = recordPath;
-    this.#aad = aad;
     this.#record = record;
-    this.#secret = secret;
     this.#signingKey = signingKey;
-    this.#wrappingKey = wrappingKey;
   }
 
   get trust(): RuntimeAuthorizationTrust {
@@ -747,12 +504,12 @@ class FileNativeOAuthLease implements NativeOAuthCustodyLease {
 
   get refreshAvailable(): boolean {
     this.#assertOpen();
-    return this.#secret.grant !== undefined && !this.#record.spent;
+    return this.#record.secret.grant !== undefined && !this.#record.spent;
   }
 
   get principalId(): string | undefined {
     this.#assertOpen();
-    return this.#secret.grant?.principalId;
+    return this.#record.secret.grant?.principalId;
   }
 
   async sign(input: Uint8Array<ArrayBuffer>): Promise<ArrayBuffer> {
@@ -768,17 +525,17 @@ class FileNativeOAuthLease implements NativeOAuthCustodyLease {
 
   async beginRotation(): Promise<string> {
     this.#assertOpen();
-    if (!this.#secret.grant || this.#record.spent) {
+    if (!this.#record.secret.grant || this.#record.spent) {
       throw new AuthError({ reason: "OAuthRecoveryRequired" });
     }
     this.#record.spent = true;
     this.#flush();
-    return this.#secret.grant.refreshToken;
+    return this.#record.secret.grant.refreshToken;
   }
 
   async abandonRotation(): Promise<void> {
     this.#assertOpen();
-    if (!this.#secret.grant || !this.#record.spent) {
+    if (!this.#record.secret.grant || !this.#record.spent) {
       throw new AuthError({ reason: "OAuthRecoveryRequired" });
     }
     this.#record.spent = false;
@@ -792,23 +549,25 @@ class FileNativeOAuthLease implements NativeOAuthCustodyLease {
 
   async retainRotatedToken(refreshToken: string): Promise<void> {
     this.#assertOpen();
-    if (!this.#secret.grant) return;
+    if (!this.#record.secret.grant) return;
     if (
       !this.#record.spent ||
-      this.#secret.grant.refreshToken === refreshToken
+      this.#record.secret.grant.refreshToken === refreshToken
     ) {
       throw new AuthError({ reason: "OAuthRecoveryRequired" });
     }
-    const previous = this.#secret.grant;
-    this.#secret = {
-      ...this.#secret,
+    const previous = this.#record.secret.grant;
+    const nextSecret: SecretPayload = {
+      ...this.#record.secret,
       grant: grantSchema.parse({ ...previous, refreshToken }),
     };
+    const previousSecret = this.#record.secret;
+    this.#record.secret = nextSecret;
     this.#record.spent = false;
     try {
       this.#flush();
     } catch (err) {
-      this.#secret = { ...this.#secret, grant: previous };
+      this.#record.secret = previousSecret;
       this.#record.spent = true;
       throw err;
     }
@@ -818,19 +577,19 @@ class FileNativeOAuthLease implements NativeOAuthCustodyLease {
     this.#assertOpen();
     const selected = grantSchema.parse(grant);
     if (
-      this.#secret.grant &&
-      this.#secret.grant.principalId !== selected.principalId
+      this.#record.secret.grant &&
+      this.#record.secret.grant.principalId !== selected.principalId
     ) {
       throw new AuthError({ reason: "InvalidCredential" });
     }
-    const previousGrant = this.#secret.grant;
+    const previousSecret = this.#record.secret;
     const previousSpent = this.#record.spent;
-    this.#secret = { ...this.#secret, grant: selected };
+    this.#record.secret = { ...this.#record.secret, grant: selected };
     this.#record.spent = false;
     try {
       this.#flush();
     } catch (err) {
-      this.#secret = { ...this.#secret, grant: previousGrant };
+      this.#record.secret = previousSecret;
       this.#record.spent = previousSpent;
       throw err;
     }
@@ -857,25 +616,9 @@ class FileNativeOAuthLease implements NativeOAuthCustodyLease {
   }
 
   #flush(): void {
-    const persisted: StoredRecord = {
-      version: 1,
-      scope: this.#record.scope,
-      publicJwk: this.#record.publicJwk,
-      trust: this.#record.trust,
-      spent: this.#record.spent,
-      ...(this.#wrappingKey
-        ? {
-            sealedSecret: sealSecret(
-              this.#wrappingKey,
-              this.#aad,
-              this.#secret,
-            ),
-          }
-        : { secret: this.#secret }),
-    };
     writeAtomicPrivateFile(
       this.#recordPath,
-      Buffer.from(JSON.stringify(persisted), "utf8"),
+      Buffer.from(JSON.stringify(this.#record), "utf8"),
     );
   }
 

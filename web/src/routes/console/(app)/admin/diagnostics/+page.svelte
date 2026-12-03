@@ -379,7 +379,7 @@
               </tr>
             </thead>
             <tbody>
-              {#each report.work.setAside as item (`${item.kind}-${item.at}`)}
+              {#each report.work.setAside as item, idx (`${item.kind}-${item.at}-${idx}`)}
                 <tr>
                   <td class="font-mono text-xs">{item.kind}</td>
                   <td class="whitespace-nowrap text-xs"

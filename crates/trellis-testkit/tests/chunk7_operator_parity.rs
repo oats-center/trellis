@@ -263,23 +263,24 @@ async fn chunk7_audit_jobs_file_custody_and_online_storage_key_rotation() {
     );
 
     // 5. Reopen custody_dir_1 and call resume() against the STILL-RUNNING server
-    //    (without restarting trellis-server!) to prove on-demand keyring reload.
+    //    (without restarting trellis-server!) to prove on-demand keyring reload
+    //    on BOTH decode AND encode (writing a new rotated refresh token).
     let resumed_client = NativeOAuthClient::open_with_custody(
         FileNativeOAuthCustody::new(&custody_dir_1),
-        scope_1,
+        scope_1.clone(),
         server.trust.clone(),
     )
     .await
     .unwrap();
     let resumed_session = resumed_client.resume().await.unwrap();
     let resumed_conn = Client::connect_user(UserConnectOptions::new(
-        server.nats_servers,
+        server.nats_servers.clone(),
         30_000,
         resumed_session,
     ))
     .await
     .unwrap();
-    let resumed_auth = trellis_auth_v1::Client::from_generated(resumed_conn);
+    let resumed_auth = trellis_auth_v1::Client::from_generated(resumed_conn.clone());
     let after_page = resumed_auth
         .audit_query(
             &trellis_runtime_apis::__types::trellis::AuthAuditQueryRequest {
@@ -299,6 +300,48 @@ async fn chunk7_audit_jobs_file_custody_and_online_storage_key_rotation() {
         .await
         .unwrap();
     assert_eq!(after_page.items.len(), 1);
+    drop(resumed_auth);
+    drop(resumed_conn);
+
+    // 6. Restart trellis-server and resume() AGAIN to prove the row written by
+    //    the running server after rotation was sealed under the NEW key (not
+    //    the retired old key) and startup authenticated stored ciphertext.
+    runtime.restart().await.unwrap();
+    let after_restart_client = NativeOAuthClient::open_with_custody(
+        FileNativeOAuthCustody::new(&custody_dir_1),
+        scope_1,
+        server.trust.clone(),
+    )
+    .await
+    .unwrap();
+    let after_restart_session = after_restart_client.resume().await.unwrap();
+    let after_restart_conn = Client::connect_user(UserConnectOptions::new(
+        server.nats_servers,
+        30_000,
+        after_restart_session,
+    ))
+    .await
+    .unwrap();
+    let after_restart_auth = trellis_auth_v1::Client::from_generated(after_restart_conn);
+    let restart_page = after_restart_auth
+        .audit_query(
+            &trellis_runtime_apis::__types::trellis::AuthAuditQueryRequest {
+                page: Some(CursorQuery {
+                    cursor: None,
+                    limit: Some(1),
+                }),
+                actor_principal_id: None,
+                kind: None,
+                target_id: None,
+                since: None,
+                until: None,
+                search: None,
+                extra: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(restart_page.items.len(), 1);
 
     runtime.shutdown().await.unwrap();
 }

@@ -168,9 +168,8 @@ characters, and trusts it for nothing. The entrypoint is Node/npm-only and defau
 memory, with no credential files or SQLite requirement. Retain an explicit
 `MemoryNativeOAuthCustody` object to resume the same family across connections
 within one process. For remembered login across process restarts, pass the
-built-in `FileNativeOAuthCustody` (owner-only `0o700`/`0o600` files, optional
-OS keychain AES-256-GCM wrapping via `backend: "keychain" | "auto"`, or
-`KeychainNativeOAuthCustody`, exported from `@oatscenter/trellis/native`) or a
+built-in `FileNativeOAuthCustody` (owner-only `0o700`/`0o600` Unix files with
+exclusive cross-process locking, exported from `@oatscenter/trellis/native`) or a
 custom `NativeOAuthCustody` provider. Providers must exclusively acquire the exact family, durably mark
 a token spent before returning it for submission, clear that mark in
 `abandonRotation()` (called only when the issuer refused the request unread),

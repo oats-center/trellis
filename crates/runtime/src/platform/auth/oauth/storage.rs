@@ -46,6 +46,7 @@ pub(crate) struct OAuthStorage {
     pub(crate) authority: Arc<SqliteAuthorizationStore>,
     keyring: Arc<std::sync::RwLock<StorageKeyring>>,
     secrets_path: Option<std::path::PathBuf>,
+    secrets_stamp: Arc<std::sync::Mutex<Option<(std::time::SystemTime, u64)>>>,
 }
 
 struct Record<'a, T> {
@@ -71,6 +72,19 @@ struct Sealed {
 pub(crate) fn storage_key_id(key: &[u8; 32]) -> String {
     let digest = Sha256::digest(key);
     URL_SAFE_NO_PAD.encode(&digest[..16])
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let id = meta.len();
+    Some((modified, id))
 }
 
 fn is_sealed_with(sealed: &[u8], expected_key_id: &str) -> bool {
@@ -252,15 +266,20 @@ impl OAuthStorage {
     ) -> Result<Self, AuthError> {
         let storage =
             Self::new(authority, key).map_err(|error| AuthError::Invalid(error.to_string()))?;
+        storage.verify_stored_ciphertext()?;
+        Ok(storage)
+    }
+
+    /// Authenticate real persisted ciphertext before accepting new secrets or
+    /// traffic so a wrong `oauth_storage_key` (for example after a restore)
+    /// fails startup immediately instead of splitting custody across keys.
+    fn verify_stored_ciphertext(&self) -> Result<(), AuthError> {
         let unsealed = |error: StorageError| {
             AuthError::Invalid(format!(
                 "the OAuth storage key does not open stored secrets: {error}"
             ))
         };
-        // Authenticate real persisted ciphertext before accepting new secrets.
-        // A replaced but well-formed key must not silently split installation
-        // custody between two keys. No synthetic key-check record is needed.
-        storage.authority.transaction(|connection| {
+        self.authority.transaction(|connection| {
             let artifact: Option<(String, String, Vec<u8>)> = connection
                 .query_row(
                     "SELECT kind,lookup_hash,sealed_record FROM auth_oauth_artifacts LIMIT 1",
@@ -269,8 +288,7 @@ impl OAuthStorage {
                 )
                 .optional()?;
             if let Some((kind, lookup, bytes)) = artifact {
-                storage
-                    .decode::<serde_json::Value>(&kind, &lookup, &bytes)
+                self.decode::<serde_json::Value>(&kind, &lookup, &bytes)
                     .map_err(unsealed)?;
             } else {
                 let provider: Option<(String, Vec<u8>)> = connection
@@ -284,14 +302,12 @@ impl OAuthStorage {
                     )
                     .optional()?;
                 if let Some((provider, bytes)) = provider {
-                    storage
-                        .decode::<String>("upstreamSecret", &hash(&provider), &bytes)
+                    self.decode::<String>("upstreamSecret", &hash(&provider), &bytes)
                         .map_err(unsealed)?;
                 }
             }
             Ok(())
-        })?;
-        Ok(storage)
+        })
     }
 
     pub(super) fn store_upstream(
@@ -911,11 +927,13 @@ impl OAuthStorage {
                 previous,
             })),
             secrets_path: None,
+            secrets_stamp: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
     /// Open OAuth storage using the primary and any previous sealing keys from
-    /// `config`'s `secrets.toml`, enabling on-demand reload during online key
+    /// `config`'s `secrets.toml`, authenticating stored ciphertext before
+    /// accepting traffic and enabling on-demand reload during online key
     /// rotation.
     pub(crate) fn open_from_config(
         authority: Arc<SqliteAuthorizationStore>,
@@ -936,7 +954,33 @@ impl OAuthStorage {
         let mut storage = Self::with_previous_keys(authority, &primary, &previous)
             .map_err(|error| crate::RuntimeError::Platform(error.to_string()))?;
         storage.secrets_path = config.secrets_path.clone();
+        if let Some(ref path) = storage.secrets_path {
+            if let Ok(mut guard) = storage.secrets_stamp.lock() {
+                *guard = file_stamp(path);
+            }
+        }
+        storage
+            .verify_stored_ciphertext()
+            .map_err(|error| crate::RuntimeError::Platform(error.to_string()))?;
         Ok(storage)
+    }
+
+    /// Reload the in-memory keyring if `secrets.toml` changed on disk so live
+    /// writers switch to the newly rotated primary key before sealing new rows.
+    fn refresh_keyring_if_changed(&self) {
+        let Some(ref path) = self.secrets_path else {
+            return;
+        };
+        let current = file_stamp(path);
+        let changed = match self.secrets_stamp.lock() {
+            Ok(guard) => *guard != current,
+            Err(_) => false,
+        };
+        if changed && self.reload_keyring_from_disk() {
+            if let Ok(mut guard) = self.secrets_stamp.lock() {
+                *guard = current;
+            }
+        }
     }
 
     fn reload_keyring_from_disk(&self) -> bool {
@@ -1460,6 +1504,7 @@ impl OAuthStorage {
         key: &str,
         value: &T,
     ) -> Result<Vec<u8>, StorageError> {
+        self.refresh_keyring_if_changed();
         let mut nonce = [0; 12];
         getrandom::fill(&mut nonce).map_err(failure)?;
         let mut plaintext = serde_json::to_vec(value).map_err(failure)?;
@@ -2238,9 +2283,15 @@ pub fn rotate_oauth_storage_key(
     };
 
     let write_secrets = |s: &crate::config::Secrets| -> Result<(), crate::RuntimeError> {
+        use std::io::Write as _;
         let tmp = secrets_path.with_extension("toml.tmp");
-        std::fs::write(&tmp, s.to_toml())
-            .map_err(|e| crate::RuntimeError::Platform(format!("write secrets.toml: {e}")))?;
+        {
+            let mut file = std::fs::File::create(&tmp)
+                .map_err(|e| crate::RuntimeError::Platform(format!("create secrets.toml: {e}")))?;
+            file.write_all(s.to_toml().as_bytes())
+                .and_then(|_| file.sync_all())
+                .map_err(|e| crate::RuntimeError::Platform(format!("write secrets.toml: {e}")))?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -2249,18 +2300,26 @@ pub fn rotate_oauth_storage_key(
         }
         std::fs::rename(&tmp, &secrets_path)
             .map_err(|e| crate::RuntimeError::Platform(format!("replace secrets.toml: {e}")))?;
+        if let Some(parent) = secrets_path.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     };
 
     // 1. Persist new primary + old key in previous_oauth_storage_keys first so
-    // any concurrent reader or crash recovery can decrypt both old and new blobs.
+    // any concurrent reader or crash recovery can decrypt both old and new blobs
+    // and live writers switch to the new primary key before sealing new rows.
     secrets.oauth_storage_key = Some(new_key_str);
     if !secrets.previous_oauth_storage_keys.contains(&old_key_str) {
         secrets.previous_oauth_storage_keys.push(old_key_str);
     }
     write_secrets(&secrets)?;
 
-    // 2. Open platform SQLite and re-seal all 5 encrypted tables in batches.
+    // 2. Open platform SQLite and re-seal all 5 encrypted tables in batches,
+    // then run a convergence pass so any row written just before step 1 is also
+    // re-sealed under the new primary key before old keys are retired.
     let crate::StorageBackend::Sqlite(storage_cfg) = config.platform_storage_backend()?;
     let sqlite = crate::storage::SqliteStore::new(crate::SubsystemName::Platform, storage_cfg);
     let keys = crate::platform::callout_keys(config)?;
@@ -2271,11 +2330,42 @@ pub fn rotate_oauth_storage_key(
     )?);
     let storage = OAuthStorage::with_previous_keys(authority, &new_key, &previous_keys)
         .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
-    let report = storage
+    let mut report = storage
         .reseal_all_tables()
         .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
+    for _ in 0..3 {
+        let extra = storage
+            .reseal_all_tables()
+            .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
+        let changed = extra.oauth_artifacts
+            + extra.oidc_providers
+            + extra.package_registries
+            + extra.config_revisions
+            + extra.idempotency_results;
+        report.oauth_artifacts += extra.oauth_artifacts;
+        report.oidc_providers += extra.oidc_providers;
+        report.package_registries += extra.package_registries;
+        report.config_revisions += extra.config_revisions;
+        report.idempotency_results += extra.idempotency_results;
+        if changed == 0 {
+            break;
+        }
+    }
 
-    // 3. Retire previous keys once all rows are re-sealed under the new key.
+    // 3. Verify zero non-primary-key rows remain before retiring previous keys.
+    let remaining = storage
+        .reseal_all_tables()
+        .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
+    let still_old = remaining.oauth_artifacts
+        + remaining.oidc_providers
+        + remaining.package_registries
+        + remaining.config_revisions
+        + remaining.idempotency_results;
+    if still_old > 0 {
+        return Err(crate::RuntimeError::Platform(format!(
+            "cannot retire previous_oauth_storage_keys while {still_old} rows are still being written under an old key; re-run rotation once all writers reload secrets.toml"
+        )));
+    }
     secrets.previous_oauth_storage_keys.clear();
     write_secrets(&secrets)?;
 

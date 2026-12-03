@@ -29,8 +29,7 @@ pub use certificate_acceptance::{
 pub use client::session_public_key;
 #[cfg(feature = "native-oauth")]
 pub use custody::{
-    FileNativeOAuthCustody, KeychainNativeOAuthCustody, MemoryNativeOAuthCustody,
-    NativeOAuthCustody, NativeOAuthCustodyLease,
+    FileNativeOAuthCustody, MemoryNativeOAuthCustody, NativeOAuthCustody, NativeOAuthCustodyLease,
 };
 #[cfg(feature = "device")]
 pub use device_activation::{

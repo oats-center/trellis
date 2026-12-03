@@ -330,7 +330,7 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
             }
             if let Some((decided_by, scope)) = enforcement {
                 let deployment = response.update.deployment_id.to_string();
-                super::resources::prepare_for_instance(&store, &operational, &deployment, now)
+                super::resources::materialize_native_kv(&store, &operational, &deployment, now)
                     .await
                     .map_err(rpc_error)?;
                 let update_id = response.update.update_id.to_string();
@@ -487,7 +487,7 @@ pub(super) async fn process_resource_reconcile(
         (Some("principal"), Some(id)) => EnforcementScope::Principal(id.to_owned()),
         _ => return Err(AuthError::Denied),
     };
-    super::resources::prepare_for_instance(store, operational, &deployment_id, now).await?;
+    super::resources::materialize_native_kv(store, operational, &deployment_id, now).await?;
     let store = Arc::clone(store);
     blocking(move || {
         store.transaction(|connection| {
@@ -1363,10 +1363,12 @@ pub(super) fn upgrade_builtin(
         request_digest: digest(&update)?,
         session: None,
     };
-    let scope = apply(
+    let _scope = apply(
         connection, store, &identity, &update, &candidate, &changes, &current, now,
     )?;
-    finalize_reconciled_update(connection, &update, administrator, now, &scope, None, now)
+    // Leave the update pending until `process_resource_reconcile` prepares its
+    // resources and atomically finalizes `applied` + `policy_changed`.
+    Ok(())
 }
 
 /// The capabilities an installed revision of this deployment selects for its

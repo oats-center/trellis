@@ -445,6 +445,17 @@
     mode: "retry" | "replay" | "dismiss",
     job: Job,
   ) {
+    if (mode === "dismiss") {
+      const confirmed = await confirmationModal?.confirm({
+        title: `Dismiss dead-lettered job?`,
+        message:
+          "This dead-lettered job will be permanently dismissed from the dead-letter queue.",
+        confirmLabel: "Dismiss",
+        targetLabel: "Job",
+        targetName: `${job.type} ${job.id}`,
+      });
+      if (!confirmed || disposed) return;
+    }
     bulkBusy = true;
     try {
       if (mode === "retry") {
@@ -460,7 +471,14 @@
           job.id,
         );
       }
+      bulkResult = { succeeded: 1, failed: [] };
       void loadJobs();
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      bulkResult = {
+        succeeded: 0,
+        failed: [`${job.id}: ${message}`],
+      };
     } finally {
       bulkBusy = false;
     }
