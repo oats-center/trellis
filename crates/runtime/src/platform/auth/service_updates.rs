@@ -118,15 +118,15 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                     .await
                     .map_err(rpc_error)?;
                 let update_id = update.update_id.to_string();
-                let finalized_at = crate::clock::unix_now();
                 let notify_store = Arc::clone(&store);
                 update = blocking(move || {
                     notify_store.transaction(|connection| {
+                        let finalized_at = crate::clock::unix_now();
                         finalize_reconciled_update(
                             connection,
                             &update_id,
                             &decider,
-                            finalized_at,
+                            now,
                             &scope,
                             Some(&session),
                             finalized_at,
@@ -337,15 +337,15 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                     .await
                     .map_err(rpc_error)?;
                 let update_id = response.update.update_id.to_string();
-                let finalized_at = crate::clock::unix_now();
                 let notify_store = Arc::clone(&store);
                 response = blocking(move || {
                     notify_store.transaction(|connection| {
+                        let finalized_at = crate::clock::unix_now();
                         finalize_reconciled_update(
                             connection,
                             &update_id,
                             &decided_by,
-                            finalized_at,
+                            now,
                             &scope,
                             None,
                             finalized_at,
@@ -506,10 +506,10 @@ pub(super) async fn process_resource_reconcile(
     )
     .await?
     .ok_or(AuthError::Unavailable)?;
-    let finalized_at = crate::clock::unix_now();
     let store = Arc::clone(store);
     blocking(move || {
         store.transaction(|connection| {
+            let finalized_at = crate::clock::unix_now();
             finalize_reconciled_update(
                 connection,
                 &update_id,

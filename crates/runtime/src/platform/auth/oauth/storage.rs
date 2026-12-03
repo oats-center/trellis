@@ -74,8 +74,7 @@ pub(crate) fn storage_key_id(key: &[u8; 32]) -> String {
     URL_SAFE_NO_PAD.encode(&digest[..16])
 }
 
-fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
+fn file_stamp_from_metadata(meta: &std::fs::Metadata) -> Option<(std::time::SystemTime, u64)> {
     let modified = meta.modified().ok()?;
     #[cfg(unix)]
     let id = {
@@ -85,6 +84,11 @@ fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
     #[cfg(not(unix))]
     let id = meta.len();
     Some((modified, id))
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    file_stamp_from_metadata(&meta)
 }
 
 fn is_sealed_with(sealed: &[u8], expected_key_id: &str) -> bool {
@@ -1072,10 +1076,13 @@ impl OAuthStorage {
         let mut storage = Self::with_previous_keys(authority, &primary, &previous)
             .map_err(|error| crate::RuntimeError::Platform(error.to_string()))?;
         storage.secrets_path = config.secrets_path.clone();
-        if let Some(ref path) = storage.secrets_path {
-            if let Ok(mut guard) = storage.secrets_stamp.lock() {
-                *guard = file_stamp(path);
-            }
+        if storage.secrets_path.is_some() {
+            // Load both key bytes and file fingerprint from the same open file
+            // descriptor so a concurrent rotation cannot pair old key bytes
+            // with the new file's fingerprint.
+            storage
+                .reload_keyring_from_disk()
+                .map_err(|error| crate::RuntimeError::Platform(error.to_string()))?;
         }
         storage
             .verify_stored_ciphertext()
@@ -1102,20 +1109,27 @@ impl OAuthStorage {
             != Some(&current);
         if changed {
             self.reload_keyring_from_disk()?;
-            let mut guard = self
-                .secrets_stamp
-                .lock()
-                .map_err(|_| StorageError::new("OAuth keyring stamp lock unavailable"))?;
-            *guard = Some(current);
         }
         Ok(())
     }
 
     fn reload_keyring_from_disk(&self) -> Result<(), StorageError> {
+        use std::io::Read as _;
         let Some(ref path) = self.secrets_path else {
             return Ok(());
         };
-        let raw = std::fs::read_to_string(path).map_err(|e| {
+        let mut file = std::fs::File::open(path).map_err(|e| {
+            StorageError::new(format!("open OAuth storage secrets file failed: {e}"))
+        })?;
+        let stamp = file
+            .metadata()
+            .ok()
+            .and_then(|meta| file_stamp_from_metadata(&meta))
+            .ok_or_else(|| {
+                StorageError::new("stat OAuth storage secrets file failed during keyring reload")
+            })?;
+        let mut raw = String::new();
+        file.read_to_string(&mut raw).map_err(|e| {
             StorageError::new(format!("read OAuth storage secrets file failed: {e}"))
         })?;
         let secrets = toml::from_str::<crate::config::Secrets>(&raw).map_err(|e| {
@@ -1155,6 +1169,11 @@ impl OAuthStorage {
             primary: LessSafeKey::new(primary_unbound),
             previous,
         };
+        let mut guard = self
+            .secrets_stamp
+            .lock()
+            .map_err(|_| StorageError::new("OAuth keyring stamp lock unavailable"))?;
+        *guard = Some(stamp);
         Ok(())
     }
 
@@ -2426,10 +2445,24 @@ pub fn rotate_oauth_storage_key(
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
                 .map_err(|e| crate::RuntimeError::Platform(format!("chmod secrets.toml: {e}")))?;
             if let Some(meta) = existing_meta.as_ref() {
-                // Preserve ownership when rotation runs as a privileged user
-                // (e.g., root rotating a service-owned secrets.toml) so the
-                // running daemon keeps read access to the replaced file.
-                let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
+                let tmp_meta = std::fs::metadata(&tmp).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    crate::RuntimeError::Platform(format!("stat secrets.toml.tmp: {e}"))
+                })?;
+                if tmp_meta.uid() != meta.uid() || tmp_meta.gid() != meta.gid() {
+                    // Abort replacement if ownership cannot be preserved so we
+                    // never install a secrets.toml the running daemon can't read.
+                    if let Err(e) =
+                        std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()))
+                    {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(crate::RuntimeError::Platform(format!(
+                            "preserve ownership on secrets.toml ({}:{}): {e}",
+                            meta.uid(),
+                            meta.gid()
+                        )));
+                    }
+                }
             }
         }
         std::fs::rename(&tmp, &secrets_path)
