@@ -1,4 +1,4 @@
-/** Native Device Code OAuth with process-local or explicit application-owned custody. @module */
+/** Native Device Code OAuth with process-local, persistent disk, or custom application-owned custody. @module */
 export {
   NativeOAuthClient,
   NativeOAuthSession,
@@ -22,6 +22,10 @@ export {
   type NativeOAuthCustodyLease,
   type NativeOAuthGrant,
 } from "./native/custody.ts";
+export {
+  FileNativeOAuthCustody,
+  type FileNativeOAuthCustodyOptions,
+} from "./native/file_custody.ts";
 export type { RuntimeAuthorizationTrust } from "./auth/authority.ts";
 export {
   connectNativeSession,

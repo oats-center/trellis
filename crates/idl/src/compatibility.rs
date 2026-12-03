@@ -650,6 +650,25 @@ fn expression_mismatch(
     target_graph: &PackageGraph,
     visited: &mut BTreeSet<(TypeRef, TypeRef)>,
 ) -> Option<String> {
+    if let (TypeExpression::Named(s_ref), TypeExpression::Named(t_ref)) = (source, target) {
+        let both_aliases = matches!(
+            (
+                source_graph
+                    .package(&s_ref.package)
+                    .and_then(|package| package.types().get(&s_ref.id)),
+                target_graph
+                    .package(&t_ref.package)
+                    .and_then(|package| package.types().get(&t_ref.id)),
+            ),
+            (
+                Some(TypeDefinition::Alias(_)),
+                Some(TypeDefinition::Alias(_))
+            )
+        );
+        if both_aliases && !visited.insert((s_ref.clone(), t_ref.clone())) {
+            return None;
+        }
+    }
     let Some((source, source_nullable)) = unwrap_nullable(source, source_graph) else {
         return Some(".type".to_owned());
     };

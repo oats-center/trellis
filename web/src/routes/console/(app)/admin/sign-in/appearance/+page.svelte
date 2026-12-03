@@ -492,6 +492,85 @@
           >
           <div class="pt-3">{@render swatches(darkColors, DARK_DEFAULTS)}</div>
         </details>
+        <div class="space-y-2" data-testid="appearance-contrast-preview">
+          <span class="trellis-field-label">Live contrast preview</span>
+          <div class="grid gap-3 sm:grid-cols-2">
+            {#each [{ label: "Light", palette: { ...LIGHT_DEFAULTS, ...colors } }, { label: "Dark", palette: { ...DARK_DEFAULTS, ...darkColors } }] as preview (preview.label)}
+              {@const hexToLum = (hex: string) => {
+                const clean = hex.replace("#", "");
+                if (!/^[0-9a-fA-F]{6}$/.test(clean)) return 0;
+                const [r, g, b] = [0, 2, 4].map((i) => {
+                  const v = parseInt(clean.slice(i, i + 2), 16) / 255;
+                  return v <= 0.03928
+                    ? v / 12.92
+                    : ((v + 0.055) / 1.055) ** 2.4;
+                });
+                return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+              }}
+              {@const ratio = (a: string, b: string) => {
+                const l1 = hexToLum(a);
+                const l2 = hexToLum(b);
+                return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+              }}
+              {@const textRatio = ratio(
+                preview.palette.ink,
+                preview.palette.surface,
+              )}
+              {@const btnRatio = ratio(
+                preview.palette.onPrimary,
+                preview.palette.primary,
+              )}
+              <div
+                class="rounded-box border p-4"
+                style:background-color={preview.palette.page}
+                style:border-color={preview.palette.line}
+              >
+                <div
+                  class="rounded-box border p-4"
+                  style:background-color={preview.palette.surface}
+                  style:border-color={preview.palette.line}
+                  style:color={preview.palette.ink}
+                >
+                  <div
+                    class="text-xs font-semibold uppercase tracking-wide"
+                    style:color={preview.palette.muted}
+                  >
+                    {preview.label}
+                  </div>
+                  <div class="mt-1 text-base font-semibold">
+                    {name.trim() || "Trellis"}
+                  </div>
+                  <p class="mt-1 text-xs" style:color={preview.palette.muted}>
+                    {subtitle.trim() || "Sign in to continue"}
+                  </p>
+                  <div
+                    class="mt-3 inline-block rounded px-3 py-1.5 text-xs font-medium"
+                    style:background-color={preview.palette.primary}
+                    style:color={preview.palette.onPrimary}
+                  >
+                    Sign in
+                  </div>
+                  <div class="mt-3 flex flex-wrap gap-2 text-[11px]">
+                    <span
+                      class="badge badge-xs {textRatio >= 4.5
+                        ? 'badge-success'
+                        : 'badge-warning'}"
+                    >
+                      Text {textRatio.toFixed(1)}:1
+                    </span>
+                    <span
+                      class="badge badge-xs {btnRatio >= 4.5
+                        ? 'badge-success'
+                        : 'badge-warning'}"
+                    >
+                      Button {btnRatio.toFixed(1)}:1
+                    </span>
+                  </div>
+                </div>
+              </div>
+            {/each}
+          </div>
+        </div>
         {#if installation}<details>
             <summary class="cursor-pointer text-sm font-medium"
               >Custom stylesheet</summary

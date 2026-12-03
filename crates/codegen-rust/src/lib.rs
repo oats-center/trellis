@@ -3035,15 +3035,27 @@ fn render_availability_for(
         }
     }
     for (api, kind, name, direction) in optional_action_list {
+        let dir_suffix = match direction {
+            InteractionDirection::Publish => "_publish",
+            InteractionDirection::Subscribe => "_subscribe",
+            _ => "",
+        };
+        let field_name = format!(
+            "action_{}_{}_{}{}",
+            module_name(api),
+            action_module(*kind),
+            name,
+            dir_suffix
+        );
+        let doc_label = match direction {
+            InteractionDirection::Publish => format!("optional action {api} {name} (publish)"),
+            InteractionDirection::Subscribe => format!("optional action {api} {name} (subscribe)"),
+            _ => format!("optional action {api} {name}"),
+        };
         fields.insert(
-            format!(
-                "action_{}_{}_{}",
-                module_name(api),
-                action_module(*kind),
-                name
-            ),
+            field_name,
             (
-                format!("optional action {api} {name}"),
+                doc_label,
                 format!(
                     "snapshot.allows_action({})",
                     optional_action(api, *kind, name, *direction)

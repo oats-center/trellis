@@ -324,6 +324,86 @@
         ],
         ["Set aside", String(report.work.setAside.length)],
       ])}
+      {#if report.work.stuckEnforcement.length > 0}
+        <div class="mt-4 overflow-x-auto">
+          <h3
+            class="mb-2 text-xs font-medium uppercase tracking-wide text-base-content/60"
+          >
+            Unfinished access changes
+          </h3>
+          <table class="table table-xs">
+            <thead>
+              <tr>
+                <th>Work ID</th>
+                <th>Since</th>
+                <th>Error</th>
+                <th>Inspect</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each report.work.stuckEnforcement as item (item.workId)}
+                <tr>
+                  <td class="font-mono text-xs">{item.workId}</td>
+                  <td class="whitespace-nowrap text-xs"
+                    >{formatDate(item.since)}</td
+                  >
+                  <td class="text-xs text-error">{item.error}</td>
+                  <td>
+                    <a
+                      class="link link-primary text-xs"
+                      href="/console/admin/sessions"
+                    >
+                      Sessions
+                    </a>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+      {#if report.work.setAside.length > 0}
+        <div class="mt-4 overflow-x-auto">
+          <h3
+            class="mb-2 text-xs font-medium uppercase tracking-wide text-base-content/60"
+          >
+            Set aside
+          </h3>
+          <table class="table table-xs">
+            <thead>
+              <tr>
+                <th>Kind</th>
+                <th>At</th>
+                <th>Error</th>
+                <th>Inspect</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each report.work.setAside as item, idx (`${item.kind}-${item.at}-${idx}`)}
+                <tr>
+                  <td class="font-mono text-xs">{item.kind}</td>
+                  <td class="whitespace-nowrap text-xs"
+                    >{formatDate(item.at)}</td
+                  >
+                  <td class="text-xs text-error">{item.error}</td>
+                  <td>
+                    <a
+                      class="link link-primary text-xs"
+                      href={item.kind === "healthStatusEvent"
+                        ? "/console/admin/health-events"
+                        : "/console/admin/sessions"}
+                    >
+                      {item.kind === "healthStatusEvent"
+                        ? "Health"
+                        : "Sessions"}
+                    </a>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
     </div>
   {/if}
 </section>

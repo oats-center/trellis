@@ -91,7 +91,6 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
         let operational = submit_operational.clone();
         async move {
             let actor = caller(&context, None).map_err(rpc_error)?;
-            let decider = actor.clone();
             let session = context
                 .request()
                 .verified_request()
@@ -99,10 +98,12 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                 .ok_or_else(|| rpc_error(AuthError::Denied))?;
             let now = crate::clock::unix_now();
             let saved = Arc::clone(&store);
+            let submit_session = session.clone();
             let (mut update, enforcement) = blocking(move || {
                 submit(
                     &saved,
                     &actor,
+                    Some(&submit_session),
                     &input.participant_id,
                     &input.package_evidence,
                     now,
@@ -110,23 +111,24 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
             })
             .await
             .map_err(rpc_error)?;
-            if let Some(scope) = enforcement {
+            if let Some((decided_by, decided_at, scope)) = enforcement {
                 let deployment = update.deployment_id.to_string();
-                super::resources::prepare_for_instance(&store, &operational, &deployment, now)
+                super::resources::materialize_native_kv(&store, &operational, &deployment, now)
                     .await
                     .map_err(rpc_error)?;
                 let update_id = update.update_id.to_string();
                 let notify_store = Arc::clone(&store);
                 update = blocking(move || {
                     notify_store.transaction(|connection| {
+                        let finalized_at = crate::clock::unix_now();
                         finalize_reconciled_update(
                             connection,
                             &update_id,
-                            &decider,
-                            now,
+                            &decided_by,
+                            decided_at,
                             &scope,
                             Some(&session),
-                            now,
+                            finalized_at,
                         )?;
                         read_update(connection, &notify_store, &update_id)
                     })
@@ -328,23 +330,24 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                 response.update = live_update;
                 enforcement = pending;
             }
-            if let Some((decided_by, scope)) = enforcement {
+            if let Some((decided_by, decided_at, scope)) = enforcement {
                 let deployment = response.update.deployment_id.to_string();
-                super::resources::prepare_for_instance(&store, &operational, &deployment, now)
+                super::resources::materialize_native_kv(&store, &operational, &deployment, now)
                     .await
                     .map_err(rpc_error)?;
                 let update_id = response.update.update_id.to_string();
                 let notify_store = Arc::clone(&store);
                 response = blocking(move || {
                     notify_store.transaction(|connection| {
+                        let finalized_at = crate::clock::unix_now();
                         finalize_reconciled_update(
                             connection,
                             &update_id,
                             &decided_by,
-                            now,
+                            decided_at,
                             &scope,
                             None,
-                            now,
+                            finalized_at,
                         )?;
                         let finalized = AuthServiceUpdateResponse {
                             update: read_update(connection, &notify_store, &update_id)?,
@@ -376,6 +379,7 @@ fn enqueue_resource_reconcile(
     deployment_id: &str,
     decided_by: &str,
     scope: &EnforcementScope,
+    defer_session: Option<&str>,
     now: i64,
 ) -> Result<(), AuthError> {
     let (scope_kind, scope_id) = match scope {
@@ -393,6 +397,7 @@ fn enqueue_resource_reconcile(
             "decidedAt": now,
             "scopeKind": scope_kind,
             "scopeId": scope_id,
+            "deferSession": defer_session,
         }),
         None,
         now,
@@ -400,11 +405,16 @@ fn enqueue_resource_reconcile(
     Ok(())
 }
 
-/// Returns any pending `resource_reconcile` post-commit action for `update_id`.
+/// `(decided_by, decided_at, scope)` for a pending service-update resource
+/// reconciliation.
+pub(super) type PendingEnforcement = (String, i64, EnforcementScope);
+
+/// Returns any pending `resource_reconcile` post-commit action for `update_id`
+/// as `(decided_by, decided_at, scope)`.
 fn pending_resource_reconcile(
     connection: &Connection,
     update_id: &str,
-) -> Result<Option<(String, EnforcementScope)>, AuthError> {
+) -> Result<Option<PendingEnforcement>, AuthError> {
     let payload: Option<String> = connection
         .query_row(
             "SELECT payload_json FROM auth_post_commit_actions \
@@ -422,12 +432,15 @@ fn pending_resource_reconcile(
         .as_str()
         .ok_or(AuthError::Unavailable)?
         .to_owned();
+    let decided_at = payload["decidedAt"]
+        .as_i64()
+        .ok_or(AuthError::Unavailable)?;
     let scope = match (payload["scopeKind"].as_str(), payload["scopeId"].as_str()) {
         (Some("deployment"), Some(id)) => EnforcementScope::Deployment(id.to_owned()),
         (Some("principal"), Some(id)) => EnforcementScope::Principal(id.to_owned()),
         _ => return Err(AuthError::Unavailable),
     };
-    Ok(Some((decided_by, scope)))
+    Ok(Some((decided_by, decided_at, scope)))
 }
 
 /// Atomically marks a pending service update `applied`, queues its durable
@@ -482,23 +495,36 @@ pub(super) async fn process_resource_reconcile(
         .unwrap_or("automatic")
         .to_owned();
     let decided_at = payload["decidedAt"].as_i64().unwrap_or(now);
+    let defer_session = payload["deferSession"].as_str().map(str::to_owned);
     let scope = match (payload["scopeKind"].as_str(), payload["scopeId"].as_str()) {
         (Some("deployment"), Some(id)) => EnforcementScope::Deployment(id.to_owned()),
         (Some("principal"), Some(id)) => EnforcementScope::Principal(id.to_owned()),
         _ => return Err(AuthError::Denied),
     };
-    super::resources::prepare_for_instance(store, operational, &deployment_id, now).await?;
+    // If a bundle import is currently restoring this deployment's resources,
+    // treat it as a transient conflict (`Unavailable`) so the background worker
+    // retries once the import completes rather than setting the effect aside.
+    super::resources::materialize(
+        store,
+        operational,
+        &deployment_id,
+        now,
+        super::resources::WhileImporting::Skip,
+    )
+    .await?
+    .ok_or(AuthError::Unavailable)?;
     let store = Arc::clone(store);
     blocking(move || {
         store.transaction(|connection| {
+            let finalized_at = crate::clock::unix_now();
             finalize_reconciled_update(
                 connection,
                 &update_id,
                 &decided_by,
                 decided_at,
                 &scope,
-                None,
-                now,
+                defer_session.as_deref(),
+                finalized_at,
             )
         })
     })
@@ -1070,10 +1096,11 @@ fn requests_access(changes: &AuthServiceUpdateChanges) -> bool {
 pub(super) fn submit(
     store: &SqliteAuthorizationStore,
     principal: &str,
+    session: Option<&str>,
     submitted: &str,
     evidence: &AuthPackageEvidence,
     now: i64,
-) -> Result<(AuthServiceUpdate, Option<EnforcementScope>), AuthError> {
+) -> Result<(AuthServiceUpdate, Option<PendingEnforcement>), AuthError> {
     let evidence: trellis_idl::PackageEvidence =
         serde_json::from_value(serde_json::to_value(evidence)?)?;
     store.transaction(|connection| {
@@ -1120,8 +1147,8 @@ pub(super) fn submit(
             )
             .optional()?;
         if let Some(pending_id) = pending_reconcile {
-            if let Some((_, scope)) = pending_resource_reconcile(connection, &pending_id)? {
-                return Ok((read_update(connection, store, &pending_id)?, Some(scope)));
+            if let Some(pending) = pending_resource_reconcile(connection, &pending_id)? {
+                return Ok((read_update(connection, store, &pending_id)?, Some(pending)));
             }
         }
         let running: String = connection.query_row(
@@ -1199,11 +1226,15 @@ pub(super) fn submit(
                 actor: principal.into(),
                 request_id: trellis_protocol::model::IdKind::Request.generate(),
                 request_digest: digest(&update)?,
-                session: None,
+                session: session.map(str::to_owned),
             };
-            Some(apply(
-                connection, store, &identity, &update, &candidate, &changes, &current, now,
-            )?)
+            Some((
+                principal.to_owned(),
+                now,
+                apply(
+                    connection, store, &identity, &update, &candidate, &changes, &current, now,
+                )?,
+            ))
         } else {
             None
         };
@@ -1315,6 +1346,7 @@ fn apply(
         &deployment,
         &identity.actor,
         &scope,
+        identity.session.as_deref(),
         now,
     )?;
     Ok(scope)
@@ -1363,10 +1395,12 @@ pub(super) fn upgrade_builtin(
         request_digest: digest(&update)?,
         session: None,
     };
-    let scope = apply(
+    let _scope = apply(
         connection, store, &identity, &update, &candidate, &changes, &current, now,
     )?;
-    finalize_reconciled_update(connection, &update, administrator, now, &scope, None, now)
+    // Leave the update pending until `process_resource_reconcile` prepares its
+    // resources and atomically finalizes `applied` + `policy_changed`.
+    Ok(())
 }
 
 /// The capabilities an installed revision of this deployment selects for its
@@ -1423,13 +1457,7 @@ pub(super) fn decide(
     identity: &Mutation,
     input: &AuthServiceUpdateDecideRequest,
     now: i64,
-) -> Result<
-    (
-        AuthServiceUpdateResponse,
-        Option<(String, EnforcementScope)>,
-    ),
-    AuthError,
-> {
+) -> Result<(AuthServiceUpdateResponse, Option<PendingEnforcement>), AuthError> {
     let mut enforcement = None;
     let response = store.mutate(
         identity,
@@ -1481,6 +1509,7 @@ pub(super) fn decide(
                     .optional()?;
                 enforcement = Some((
                     identity.actor.clone(),
+                    now,
                     match claim_principal {
                         Some(principal) => EnforcementScope::Principal(principal),
                         None => EnforcementScope::Deployment(deployment),
@@ -1492,10 +1521,11 @@ pub(super) fn decide(
                 });
             }
             if state == "pending" {
-                if let Some((decided_by, scope)) = pending_resource_reconcile(connection, &update)?
+                if let Some((decided_by, decided_at, scope)) =
+                    pending_resource_reconcile(connection, &update)?
                 {
                     if input.decision == AuthDecision::Approved {
-                        enforcement = Some((decided_by, scope));
+                        enforcement = Some((decided_by, decided_at, scope));
                         return Ok(AuthServiceUpdateResponse {
                             update: read_update(connection, store, &update)?,
                             extra: Default::default(),
@@ -1526,6 +1556,7 @@ pub(super) fn decide(
                 let candidate = Candidate::compile(decode(&evidence)?, &participant)?;
                 enforcement = Some((
                     identity.actor.clone(),
+                    now,
                     approve_claim(
                         connection,
                         store,
@@ -1585,6 +1616,7 @@ pub(super) fn decide(
                 )?;
                 enforcement = Some((
                     identity.actor.clone(),
+                    now,
                     apply(
                         connection, store, identity, &update, &candidate, &changes, &current, now,
                     )?,
@@ -1939,6 +1971,7 @@ fn approve_claim(
         &deployment,
         &identity.actor,
         &scope,
+        identity.session.as_deref(),
         now,
     )?;
     Ok(scope)

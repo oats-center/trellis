@@ -27,10 +27,15 @@
   import { loadJobsMetrics } from "$lib/jobs_metrics.ts";
   import {
     cancelJob,
+    dismissDlqJob,
     loadJobsQueryPage,
     loadJobsServices,
     loadJobsSummary,
+    replayDlqJob,
+    retryJob,
   } from "$lib/jobs_page.ts";
+  import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
+  import { canPerform } from "$lib/console/operations.ts";
   import {
     bulkExpectedCount,
     bulkTargetDetails,
@@ -176,6 +181,15 @@
         )
       : jobs,
   );
+  const authority = getConsoleAuthority();
+  const canCancelJobs = $derived(canPerform(authority.authority, "jobsCancel"));
+  const canRetryJobs = $derived(canPerform(authority.authority, "jobsRetry"));
+  const canReplayDlq = $derived(
+    canPerform(authority.authority, "jobsReplayDLQ"),
+  );
+  const canDismissDlq = $derived(
+    canPerform(authority.authority, "jobsDismissDLQ"),
+  );
   const cancellableJobs = $derived(
     focusedJobs.filter(
       (job) =>
@@ -184,7 +198,17 @@
         job.state === "retry",
     ),
   );
-  const selectableJobIds = $derived(cancellableJobs.map((job) => job.id));
+  const deadJobs = $derived(focusedJobs.filter((job) => job.state === "dead"));
+  const selectableJobIds = $derived([
+    ...(canCancelJobs ? cancellableJobs.map((job) => job.id) : []),
+    ...(canReplayDlq || canDismissDlq ? deadJobs.map((job) => job.id) : []),
+  ]);
+  const selectedCancellableCount = $derived(
+    cancellableJobs.filter((job) => selectedJobs.has(job.id)).length,
+  );
+  const selectedDeadCount = $derived(
+    deadJobs.filter((job) => selectedJobs.has(job.id)).length,
+  );
   const overview = $derived.by(() => {
     const failed = boundedNumber(stats.failed ?? stats.byState.failed ?? 0n);
     const dead = boundedNumber(stats.dead ?? stats.byState.dead ?? 0n);
@@ -330,6 +354,134 @@
     )
       return;
     await cancelJobs(targets, query);
+  }
+
+  async function runBulkDlqAction(
+    mode: "replay" | "dismiss",
+    targets: Job[],
+    query: apis.jobs.QueryInput,
+  ) {
+    bulkBusy = true;
+    bulkResult = null;
+    const outcome = await runBulk(
+      targets,
+      async (job) => {
+        if (
+          disposed ||
+          JSON.stringify(buildQuery()) !== JSON.stringify(query) ||
+          !deadJobs.some(
+            (current) => current.id === job.id && current.state === "dead",
+          )
+        ) {
+          throw new Error(
+            "Target or authority changed before dispatch; no action sent.",
+          );
+        }
+        if (mode === "replay") {
+          await replayDlqJob(
+            { action: (input) => trellis.replayDlq(input) },
+            job.id,
+          );
+        } else {
+          await dismissDlqJob(
+            { action: (input) => trellis.dismissDlq(input) },
+            job.id,
+          );
+        }
+      },
+      (cause) =>
+        classifyMutationError(cause).kind === "unknown" ? "unknown" : "failed",
+    );
+    for (const job of targets) selectedJobs.delete(job.id);
+    bulkResult = {
+      succeeded: outcome.succeeded,
+      failed: outcome.failed.map(
+        (failure) => `${failure.target.id}: ${failure.reason}`,
+      ),
+    };
+    bulkUnknown = [
+      ...new Set([
+        ...bulkUnknown,
+        ...outcome.unknown.map((item) => item.target.id),
+      ]),
+    ];
+    bulkBusy = false;
+    void loadJobs();
+  }
+
+  async function requestBulkDlq(mode: "replay" | "dismiss") {
+    const query = buildQuery();
+    const targets = deadJobs.filter((job) => selectedJobs.has(job.id));
+    if (targets.length === 0) return;
+    const verb = mode === "replay" ? "Replay" : "Dismiss";
+    const confirmed = await confirmationModal?.confirm({
+      title: `${verb} ${targets.length} dead-lettered job${targets.length === 1 ? "" : "s"}?`,
+      message:
+        mode === "replay"
+          ? "Selected dead-lettered jobs will be re-queued for execution."
+          : "Selected dead-lettered jobs will be permanently dismissed from the dead-letter queue.",
+      confirmLabel: `${verb} ${targets.length}`,
+      targetLabel: "Jobs",
+      targetName: `${targets.length} jobs`,
+      expectedValue: bulkExpectedCount(targets.length),
+      details: bulkTargetDetails(targets.map((job) => `${job.type} ${job.id}`)),
+    });
+    if (
+      !confirmed ||
+      disposed ||
+      targets.some(
+        (target) =>
+          !deadJobs.some(
+            (current) => current.id === target.id && current.state === "dead",
+          ),
+      ) ||
+      JSON.stringify(buildQuery()) !== JSON.stringify(query)
+    )
+      return;
+    await runBulkDlqAction(mode, targets, query);
+  }
+
+  async function runSingleJobAction(
+    mode: "retry" | "replay" | "dismiss",
+    job: Job,
+  ) {
+    if (mode === "dismiss") {
+      const confirmed = await confirmationModal?.confirm({
+        title: `Dismiss dead-lettered job?`,
+        message:
+          "This dead-lettered job will be permanently dismissed from the dead-letter queue.",
+        confirmLabel: "Dismiss",
+        targetLabel: "Job",
+        targetName: `${job.type} ${job.id}`,
+      });
+      if (!confirmed || disposed) return;
+    }
+    bulkBusy = true;
+    try {
+      if (mode === "retry") {
+        await retryJob({ action: (input) => trellis.retry(input) }, job.id);
+      } else if (mode === "replay") {
+        await replayDlqJob(
+          { action: (input) => trellis.replayDlq(input) },
+          job.id,
+        );
+      } else {
+        await dismissDlqJob(
+          { action: (input) => trellis.dismissDlq(input) },
+          job.id,
+        );
+      }
+      bulkResult = { succeeded: 1, failed: [] };
+      void loadJobs();
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      bulkResult = {
+        succeeded: 0,
+        failed: [`${job.id}: ${message}`],
+      };
+    } finally {
+      bulkBusy = false;
+    }
   }
 
   function focusStates(value: Focus): JobState[] | undefined {
@@ -1392,13 +1544,33 @@
           onClear={() => selectedJobs.clear()}
         >
           {#snippet actions()}
-            <button
-              class="btn btn-error btn-outline btn-sm"
-              disabled={bulkBusy}
-              onclick={() => void requestBulkCancel()}
-            >
-              {bulkBusy ? "Cancelling…" : "Cancel selected"}
-            </button>
+            {#if canCancelJobs && selectedCancellableCount > 0}
+              <button
+                class="btn btn-error btn-outline btn-sm"
+                disabled={bulkBusy}
+                onclick={() => void requestBulkCancel()}
+              >
+                {bulkBusy ? "Cancelling…" : "Cancel selected"}
+              </button>
+            {/if}
+            {#if canReplayDlq && selectedDeadCount > 0}
+              <button
+                class="btn btn-primary btn-outline btn-sm"
+                disabled={bulkBusy}
+                onclick={() => void requestBulkDlq("replay")}
+              >
+                Replay selected
+              </button>
+            {/if}
+            {#if canDismissDlq && selectedDeadCount > 0}
+              <button
+                class="btn btn-warning btn-outline btn-sm"
+                disabled={bulkBusy}
+                onclick={() => void requestBulkDlq("dismiss")}
+              >
+                Dismiss selected
+              </button>
+            {/if}
           {/snippet}
         </BulkActionBar>
       {/if}
@@ -1431,7 +1603,9 @@
                 ><span class="max-sm:sr-only">Status</span></th
               ><th class="hidden sm:table-cell">What's happening</th><th
                 class="hidden sm:table-cell">Time</th
-              ><th class="hidden text-right sm:table-cell">Tries</th></tr
+              ><th class="hidden text-right sm:table-cell">Tries</th><th
+                class="text-right"><span class="sr-only">Actions</span></th
+              ></tr
             ></thead
           >
           <tbody>
@@ -1440,7 +1614,7 @@
               {@const state = plainJobState(job)}
               <tr>
                 <td>
-                  {#if job.state === "active" || job.state === "pending" || job.state === "retry"}
+                  {#if (canCancelJobs && (job.state === "active" || job.state === "pending" || job.state === "retry")) || ((canReplayDlq || canDismissDlq) && job.state === "dead")}
                     <input
                       type="checkbox"
                       class="checkbox checkbox-xs"
@@ -1501,6 +1675,38 @@
                 <td class="hidden text-right text-sm tabular-nums sm:table-cell"
                   >{job.tries} of {job.maxTries}</td
                 >
+                <td class="whitespace-nowrap text-right">
+                  {#if job.state === "dead" && canReplayDlq}
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-xs"
+                      disabled={bulkBusy}
+                      onclick={() => void runSingleJobAction("replay", job)}
+                    >
+                      Replay
+                    </button>
+                  {/if}
+                  {#if job.state === "dead" && canDismissDlq}
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-xs text-warning"
+                      disabled={bulkBusy}
+                      onclick={() => void runSingleJobAction("dismiss", job)}
+                    >
+                      Dismiss
+                    </button>
+                  {/if}
+                  {#if job.state === "failed" && canRetryJobs}
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-xs"
+                      disabled={bulkBusy}
+                      onclick={() => void runSingleJobAction("retry", job)}
+                    >
+                      Retry
+                    </button>
+                  {/if}
+                </td>
               </tr>
             {/each}
           </tbody>

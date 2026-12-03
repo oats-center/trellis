@@ -7,7 +7,10 @@
   import { canPerform } from "$lib/console/operations.ts";
   import { RequestScope } from "$lib/console/request_scope.ts";
   import { classifyMutationError } from "$lib/console/mutation.ts";
-  import { projectConsoleError } from "$lib/console/display_value.ts";
+  import {
+    displayJson,
+    projectConsoleError,
+  } from "$lib/console/display_value.ts";
   import {
     parseWebhookSetting,
     showWebhookSetting,
@@ -132,6 +135,72 @@
     } catch (cause) {
       if (scope.isCurrent(token))
         loadError = projectConsoleError(cause).message;
+    }
+  }
+
+  let inspectedAttempts = $state<
+    Record<string, { loading: boolean; error?: string; delivery?: unknown }>
+  >({});
+  let reverifyingAttempt = $state<Record<string, boolean>>({});
+
+  async function toggleInspectAttempt(endpointName: string, attemptId: string) {
+    if (inspectedAttempts[attemptId]) {
+      const next = { ...inspectedAttempts };
+      delete next[attemptId];
+      inspectedAttempts = next;
+      return;
+    }
+    inspectedAttempts = {
+      ...inspectedAttempts,
+      [attemptId]: { loading: true },
+    };
+    try {
+      const result = await trellis
+        .attemptsInspect(
+          apis.webhooks.API.actions["rpc:Attempts.Inspect"].input.decode({
+            service: deploymentId,
+            endpoint: endpointName,
+            attemptId,
+          }),
+        )
+        .orThrow();
+      inspectedAttempts = {
+        ...inspectedAttempts,
+        [attemptId]: { loading: false, delivery: result.delivery ?? null },
+      };
+    } catch (cause) {
+      inspectedAttempts = {
+        ...inspectedAttempts,
+        [attemptId]: {
+          loading: false,
+          error: projectConsoleError(cause).message,
+        },
+      };
+    }
+  }
+
+  async function reverifyAttempt(endpointName: string, attemptId: string) {
+    reverifyingAttempt = { ...reverifyingAttempt, [attemptId]: true };
+    try {
+      const result = await trellis
+        .attemptsReverify(
+          apis.webhooks.API.actions["rpc:Attempts.Reverify"].input.decode({
+            service: deploymentId,
+            endpoint: endpointName,
+            attemptId,
+          }),
+        )
+        .orThrow();
+      attempts = {
+        ...attempts,
+        [endpointName]: (attempts[endpointName] ?? []).map((item) =>
+          item.attemptId === attemptId ? result.attempt : item,
+        ),
+      };
+    } catch (cause) {
+      loadError = projectConsoleError(cause).message;
+    } finally {
+      reverifyingAttempt = { ...reverifyingAttempt, [attemptId]: false };
     }
   }
 
@@ -413,7 +482,8 @@
                 <tr
                   ><th class="trellis-primary">Received</th><th>Outcome</th><th
                     class="hidden sm:table-cell">Status</th
-                  ><th class="hidden sm:table-cell">Reason</th></tr
+                  ><th class="hidden sm:table-cell">Reason</th><th>Actions</th
+                  ></tr
                 >
               </thead>
               <tbody>
@@ -425,7 +495,56 @@
                     <td>{attempt.outcome}</td>
                     <td class="hidden sm:table-cell">{attempt.status ?? ""}</td>
                     <td class="hidden sm:table-cell">{attempt.reason ?? ""}</td>
+                    <td class="whitespace-nowrap">
+                      {#if canPerform(authority.authority, "webhooksAttemptsInspect")}
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-xs"
+                          onclick={() =>
+                            void toggleInspectAttempt(
+                              endpoint.endpoint,
+                              attempt.attemptId,
+                            )}
+                        >
+                          {inspectedAttempts[attempt.attemptId]
+                            ? "Hide"
+                            : "Inspect"}
+                        </button>
+                      {/if}
+                      {#if attempt.stored && canPerform(authority.authority, "webhooksAttemptsReverify")}
+                        <button
+                          type="button"
+                          class="btn btn-outline btn-xs ml-1"
+                          disabled={reverifyingAttempt[attempt.attemptId]}
+                          onclick={() =>
+                            void reverifyAttempt(
+                              endpoint.endpoint,
+                              attempt.attemptId,
+                            )}
+                        >
+                          Reverify
+                        </button>
+                      {/if}
+                    </td>
                   </tr>
+                  {#if inspectedAttempts[attempt.attemptId]}
+                    {@const detail = inspectedAttempts[attempt.attemptId]}
+                    <tr class="bg-base-200/40">
+                      <td colspan="5" class="text-xs">
+                        {#if detail.loading}
+                          Loading delivery details...
+                        {:else if detail.error}
+                          <span class="text-error">{detail.error}</span>
+                        {:else if detail.delivery}
+                          <pre class="overflow-x-auto text-xs">{displayJson(
+                              detail.delivery,
+                            )}</pre>
+                        {:else}
+                          No stored delivery payload available.
+                        {/if}
+                      </td>
+                    </tr>
+                  {/if}
                 {/each}
               </tbody>
             </table>

@@ -24,6 +24,8 @@ fn subsystem_config(path: PathBuf) -> crate::SubsystemConfig {
         transport_retention_hours: None,
         transport_max_bytes: None,
         dead_letter_retention_days: None,
+        terminal_operation_retention_seconds: None,
+        audit_retention_days: None,
     }
 }
 
@@ -42,6 +44,8 @@ fn invalid_postgres_subsystem_config() -> crate::SubsystemConfig {
         transport_retention_hours: None,
         transport_max_bytes: None,
         dead_letter_retention_days: None,
+        terminal_operation_retention_seconds: None,
+        audit_retention_days: None,
     }
 }
 
@@ -98,6 +102,7 @@ fn runtime_config() -> RuntimeConfig {
             },
             ..Default::default()
         },
+        secrets_path: None,
     }
 }
 

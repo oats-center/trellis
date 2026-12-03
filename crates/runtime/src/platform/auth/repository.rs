@@ -14,7 +14,6 @@ use trellis_runtime_apis::__types::trellis::{
 };
 
 use super::oauth::storage::OAuthStorage;
-use super::revocation::EnforcementScope;
 use super::{AuthError, AuthorizationTelemetrySnapshot, Mutation, SqliteAuthorizationStore};
 
 /// Boxed future alias for async platform repository methods.
@@ -59,7 +58,7 @@ pub(crate) trait ServiceUpdateRepository: Send + Sync {
         'a,
         (
             AuthServiceUpdateResponse,
-            Option<(String, EnforcementScope)>,
+            Option<super::service_updates::PendingEnforcement>,
         ),
     >;
 }
@@ -139,7 +138,7 @@ impl ServiceUpdateRepository for Arc<SqliteAuthorizationStore> {
         'a,
         (
             AuthServiceUpdateResponse,
-            Option<(String, EnforcementScope)>,
+            Option<super::service_updates::PendingEnforcement>,
         ),
     > {
         let store = Arc::clone(self);

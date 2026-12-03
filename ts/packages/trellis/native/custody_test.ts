@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { test } from "node:test";
 import { createAccount } from "@nats-io/nkeys";
 import { ulid } from "ulid";
 import {
+  FileNativeOAuthCustody,
   MemoryNativeOAuthCustody,
   NativeOAuthClient,
   type NativeCredentialScope,
@@ -260,5 +263,122 @@ test("opening with a malformed scope reports which field is invalid", async () =
     });
     assert.equal(wrongKind.error?.reason, "InvalidScope");
     assert.match(wrongKind.error?.message ?? "", /instanceId/);
+  }
+});
+
+test("FileNativeOAuthCustody enforces exclusive locking, durable spent-token fencing, P-256 signing, and private permissions", async () => {
+  const baseDir = path.resolve(
+    process.env["TMPDIR"] ?? path.join(process.cwd(), "target", "tmp"),
+  );
+  fs.mkdirSync(baseDir, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(baseDir, "file-custody-"));
+  try {
+    const fileScope: NativeCredentialScope = {
+      ...scope,
+      credentialHandle: ulid(),
+    };
+    const custodyA = new FileNativeOAuthCustody({ directory: dir });
+    const custodyB = new FileNativeOAuthCustody({ directory: dir });
+
+    const first = await custodyA.acquire(fileScope, trust);
+    try {
+      // Concurrent acquire for the same scope must fail with CredentialAlreadyConnected.
+      await assert.rejects(
+        async () => await custodyB.acquire(fileScope, trust),
+        { reason: "CredentialAlreadyConnected" },
+      );
+
+      // Public JWK must never expose private scalar `d`.
+      assert.equal(first.publicJwk.d, undefined);
+      assert.equal(first.publicJwk.kty, "EC");
+      assert.equal(first.publicJwk.crv, "P-256");
+
+      // Sign produces a 64-byte IEEE P1363 ECDSA-SHA256 signature verifiable by WebCrypto.
+      const payload = new Uint8Array(
+        new TextEncoder().encode("persistent DPoP signing input"),
+      );
+      const sig = await first.sign(payload);
+      assert.equal(sig.byteLength, 64);
+      const verifyKey = await crypto.subtle.importKey(
+        "jwk",
+        first.publicJwk,
+        { name: "ECDSA", namedCurve: "P-256" },
+        false,
+        ["verify"],
+      );
+      assert.equal(
+        await crypto.subtle.verify(
+          { name: "ECDSA", hash: "SHA-256" },
+          verifyKey,
+          sig,
+          payload,
+        ),
+        true,
+      );
+
+      const principalId = `U${ulid()}`;
+      await first.install({
+        principalId,
+        oauthGrantId: newId("oauthGrant"),
+        loginSessionId: `SE${ulid()}`,
+        refreshToken: "tok-1",
+      });
+      assert.equal(first.principalId, principalId);
+      assert.equal(first.refreshAvailable, true);
+
+      // Installing a different principal on the same bound credential must fail.
+      await assert.rejects(
+        async () =>
+          await first.install({
+            principalId: `U${ulid()}`,
+            oauthGrantId: newId("oauthGrant"),
+            loginSessionId: `SE${ulid()}`,
+            refreshToken: "tok-other",
+          }),
+        { reason: "InvalidCredential" },
+      );
+
+      // Begin rotation durably fences the token on disk before network I/O.
+      assert.equal(await first.beginRotation(), "tok-1");
+      assert.equal(first.refreshAvailable, false);
+    } finally {
+      await first.close();
+    }
+
+    // Reopen after close (simulating crash mid-rotation): spent fence must survive!
+    const reopened = await custodyB.acquire(fileScope, trust);
+    try {
+      assert.equal(reopened.refreshAvailable, false);
+      await assert.rejects(async () => await reopened.beginRotation(), {
+        reason: "OAuthRecoveryRequired",
+      });
+      // Abandoning restores the unsubmitted token; retaining a successor commits it.
+      await reopened.abandonRotation();
+      assert.equal(reopened.refreshAvailable, true);
+      assert.equal(await reopened.beginRotation(), "tok-1");
+      await reopened.retainRotatedToken("tok-2");
+      assert.equal(reopened.refreshAvailable, true);
+      assert.equal(await reopened.beginRotation(), "tok-2");
+      await reopened.abandonRotation();
+    } finally {
+      await reopened.close();
+    }
+
+    // On Unix, world-readable credential files must be refused.
+    if (process.platform !== "win32") {
+      const files = fs
+        .readdirSync(dir)
+        .filter((name) => name.endsWith(".json"));
+      assert.equal(files.length, 1);
+      const recordPath = path.join(dir, files[0]!);
+      fs.chmodSync(recordPath, 0o644);
+      await assert.rejects(
+        async () => await custodyA.acquire(fileScope, trust),
+        { reason: "InvalidCredential" },
+      );
+      fs.chmodSync(recordPath, 0o600);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

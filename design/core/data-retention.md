@@ -293,12 +293,24 @@ that event is gone from the 7-day event stream, the advisory cannot produce
 a dead letter, so it keeps the event stream's retention. An advisory that
 expires unprocessed records missing history, as before.
 
-## Not yet bounded
+## Bounded platform retention
 
-These grow with use and have no policy yet; `Health.Storage` shows their size:
+The `[platform]` maintenance loop bounds long-running platform state without
+evicting live work:
 
-- `trellis_operations_<deployment>` KV: terminal Operation records are deleted
-  only with the deployment.
-- Auth database: `auth_session_authorities` gains a permanent row per issued
-  authorization context, and authorization sessions, login sessions, grants,
-  idempotency results, and resource history have no removal.
+- **Security audit (`auth_security_audit`)**: configured by
+  `[platform] audit_retention_days` (default `90`). Rows older than the
+  retention window are exported in bounded batches to a gzipped JSONL archive
+  with a detached Ed25519-signed manifest (covering the archive's SHA-256
+  digest, row count, and keyset range) before being compacted from SQLite.
+- **Auth session & idempotency tables**: expired `auth_idempotency_results`,
+  `auth_oauth_barriers`, and `auth_portal_sessions` are pruned past expiry;
+  retired `auth_session_authorities` and ended `auth_session_attachments` are
+  pruned once older than `audit_retention_days`.
+- **Terminal Operation records (`KV_trellis_operations_<deployment>`)**:
+  configured by `[platform] terminal_operation_retention_seconds` (default
+  `604800`, 7 days). The platform loop inspects operation buckets and purges
+  only terminal (`completed`, `failed`, `cancelled`) records whose completion
+  timestamp is older than the retention window. Bucket-wide `max_age` is never
+  used, so `pending` and `running` operations are never evicted regardless of
+  age.

@@ -665,20 +665,19 @@ async fn finish_spool_read(
     }
 }
 
-fn remaining_ttl_header(
-    timestamp: OffsetDateTime,
-    ttl_ms: i64,
+/// Compute the NATS `Nats-TTL` header value for an entry expiring at `expires_at`.
+///
+/// Uses whole-second floor so repeated moves strictly never round expiry forward.
+/// Returns `None` when fewer than 1 second remains (NATS JetStream rejects
+/// sub-second `Nats-TTL` headers, and rounding up to `1s` would extend expiry).
+fn remaining_ttl_header_until(
+    expires_at: OffsetDateTime,
     now_utc: OffsetDateTime,
 ) -> Option<String> {
-    if ttl_ms <= 0 {
+    let remaining_secs = (expires_at - now_utc).whole_seconds();
+    if remaining_secs <= 0 {
         return None;
     }
-    let expires_at = timestamp.checked_add(time::Duration::milliseconds(ttl_ms))?;
-    let remaining_ms = (expires_at - now_utc).whole_milliseconds();
-    if remaining_ms <= 0 {
-        return None;
-    }
-    let remaining_secs = ((remaining_ms + 999) / 1000).max(1);
     Some(format!("{remaining_secs}s"))
 }
 
@@ -1125,6 +1124,8 @@ struct KvEntryHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revision: Option<String>,
     created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<String>,
     size: u64,
 }
 
@@ -2091,11 +2092,24 @@ async fn export_kv_stream(
                 } else {
                     &[]
                 };
+                let explicit_ttl_ns = message
+                    .headers
+                    .as_ref()
+                    .and_then(|headers| headers.get("Nats-TTL"))
+                    .and_then(|value| parse_nats_ttl_ns(value.as_str()));
+                let effective_ttl = explicit_ttl_ns
+                    .map(time::Duration::nanoseconds)
+                    .or_else(|| (ttl_ms > 0).then(|| time::Duration::milliseconds(ttl_ms)));
+                let expires_at = effective_ttl
+                    .and_then(|dur| msg_info.published.checked_add(dur))
+                    .map(format_rfc3339)
+                    .transpose()?;
                 let header = KvEntryHeader {
                     key,
                     operation,
                     revision: Some(msg_info.stream_sequence.to_string()),
                     created_at: format_rfc3339(msg_info.published)?,
+                    expires_at,
                     size: payload.len() as u64,
                 };
                 write_record_header(out, &header).await?;
@@ -4125,11 +4139,43 @@ async fn drain_acks(acks: &mut VecDeque<PendingPublishAck>) -> Result<(), AuthEr
     Ok(())
 }
 
-fn is_expired(timestamp: OffsetDateTime, ttl_ms: i64, now_utc: OffsetDateTime) -> bool {
-    ttl_ms > 0
-        && timestamp
-            .checked_add(time::Duration::milliseconds(ttl_ms))
-            .is_some_and(|expires_at| expires_at <= now_utc)
+/// Parse a NATS `Nats-TTL` header value (e.g., `"30s"`, `"500ms"`, `"1000ns"`,
+/// or integer seconds) into nanoseconds.
+fn parse_nats_ttl_ns(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if let Some(v) = s.strip_suffix("ns") {
+        v.parse::<i64>().ok().filter(|&n| n > 0)
+    } else if let Some(v) = s.strip_suffix("us").or_else(|| s.strip_suffix("µs")) {
+        v.parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .and_then(|n| n.checked_mul(1_000))
+    } else if let Some(v) = s.strip_suffix("ms") {
+        v.parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .and_then(|n| n.checked_mul(1_000_000))
+    } else if let Some(v) = s.strip_suffix('s') {
+        v.parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .and_then(|n| n.checked_mul(1_000_000_000))
+    } else if let Some(v) = s.strip_suffix('m') {
+        v.parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .and_then(|n| n.checked_mul(60_000_000_000))
+    } else if let Some(v) = s.strip_suffix('h') {
+        v.parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .and_then(|n| n.checked_mul(3_600_000_000_000))
+    } else {
+        s.parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .and_then(|n| n.checked_mul(1_000_000_000))
+    }
 }
 
 async fn read_record_header_async<R: AsyncRead + Unpin, H: serde::de::DeserializeOwned>(
@@ -4258,7 +4304,7 @@ async fn import_kv_stream(
     jetstream: &async_nats::jetstream::Context,
     resource: &BundledResource,
     spool: Arc<Spool>,
-    now_utc: OffsetDateTime,
+    _now_utc: OffsetDateTime,
 ) -> Result<(), AuthError> {
     let bucket = bucket(resource);
     let ttl_ms = resource.config.ttl_ms.unwrap_or(0);
@@ -4270,12 +4316,21 @@ async fn import_kv_stream(
     while let Some(header) =
         read_record_header_async::<_, KvEntryHeader>(&mut reader, &mut scratch, &context).await?
     {
+        let explicit_expiry = header.expires_at.as_deref().and_then(parse_rfc3339);
         let created = parse_rfc3339(&header.created_at);
-        if created.is_some_and(|ts| is_expired(ts, ttl_ms, now_utc)) {
+        let effective_expiry = explicit_expiry.or_else(|| {
+            if ttl_ms > 0 {
+                created.and_then(|ts| ts.checked_add(time::Duration::milliseconds(ttl_ms)))
+            } else {
+                None
+            }
+        });
+        if effective_expiry
+            .is_some_and(|exp| remaining_ttl_header_until(exp, OffsetDateTime::now_utc()).is_none())
+        {
             drain_exact_async(&mut reader, &mut scratch, header.size, &context).await?;
             continue;
         }
-        let ttl_header = created.and_then(|ts| remaining_ttl_header(ts, ttl_ms, now_utc));
         let subject = format!("$KV.{bucket}.{}", header.key);
         let ack = match header.operation {
             KvEntryOperation::Put => {
@@ -4290,6 +4345,13 @@ async fn import_kv_stream(
                         }
                     })?;
                 }
+                let ttl_header = match effective_expiry {
+                    Some(exp) => match remaining_ttl_header_until(exp, OffsetDateTime::now_utc()) {
+                        Some(ttl) => Some(ttl),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 if let Some(ttl) = ttl_header {
                     let mut headers = async_nats::HeaderMap::new();
                     headers.insert("Nats-TTL", ttl.as_str());
@@ -4305,6 +4367,13 @@ async fn import_kv_stream(
                 }
             }
             KvEntryOperation::Delete => {
+                let ttl_header = match effective_expiry {
+                    Some(exp) => match remaining_ttl_header_until(exp, OffsetDateTime::now_utc()) {
+                        Some(ttl) => Some(ttl),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 let mut headers = async_nats::HeaderMap::new();
                 headers.insert("KV-Operation", "DEL");
                 if let Some(ttl) = ttl_header {
@@ -4316,6 +4385,13 @@ async fn import_kv_stream(
                     .map_err(broker)?
             }
             KvEntryOperation::Purge => {
+                let ttl_header = match effective_expiry {
+                    Some(exp) => match remaining_ttl_header_until(exp, OffsetDateTime::now_utc()) {
+                        Some(ttl) => Some(ttl),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 let mut headers = async_nats::HeaderMap::new();
                 headers.insert("KV-Operation", "PURGE");
                 headers.insert(async_nats::header::NATS_ROLLUP, "sub");
@@ -4353,11 +4429,17 @@ async fn import_store_stream(
             .await?
     {
         let modified = header.modified_at.as_deref().and_then(parse_rfc3339);
-        if modified.is_some_and(|ts| is_expired(ts, ttl_ms, now_utc)) {
+        let effective_expiry = if ttl_ms > 0 {
+            modified.and_then(|ts| ts.checked_add(time::Duration::milliseconds(ttl_ms)))
+        } else {
+            None
+        };
+        if effective_expiry
+            .is_some_and(|exp| remaining_ttl_header_until(exp, OffsetDateTime::now_utc()).is_none())
+        {
             drain_exact_async(&mut reader, &mut scratch, header.size, &context).await?;
             continue;
         }
-        let ttl_header = modified.and_then(|ts| remaining_ttl_header(ts, ttl_ms, now_utc));
         let expected_sha256 = decode_sha256_hex(&header.sha256)
             .ok_or_else(|| damaged(format!("{context}: invalid object SHA-256")))?;
         let size = usize::try_from(header.size).map_err(|_| AuthError::Unavailable)?;
@@ -4366,6 +4448,7 @@ async fn import_store_stream(
         let mut remaining = header.size;
         let mut chunks = 0usize;
         let mut hasher = Sha256::new();
+        let mut expired_mid_stream = false;
         while remaining > 0 {
             let count =
                 usize::try_from(remaining).map_or(STORE_CHUNK_BYTES, |n| n.min(STORE_CHUNK_BYTES));
@@ -4377,8 +4460,23 @@ async fn import_store_stream(
                     io(error)
                 }
             })?;
+            remaining -= count as u64;
             hasher.update(&chunk);
-            let ack = if let Some(ttl) = ttl_header.as_deref() {
+            let chunk_ttl = match effective_expiry {
+                Some(exp) => match remaining_ttl_header_until(exp, OffsetDateTime::now_utc()) {
+                    Some(ttl) => Some(ttl),
+                    None => {
+                        expired_mid_stream = true;
+                        if remaining > 0 {
+                            drain_exact_async(&mut reader, &mut scratch, remaining, &context)
+                                .await?;
+                        }
+                        break;
+                    }
+                },
+                None => None,
+            };
+            let ack = if let Some(ttl) = chunk_ttl.as_deref() {
                 let mut chunk_headers = async_nats::HeaderMap::new();
                 chunk_headers.insert("Nats-TTL", ttl);
                 jetstream
@@ -4392,10 +4490,12 @@ async fn import_store_stream(
                     .map_err(broker)?
             };
             push_ack(&mut acks, ack, INFLIGHT_STORE_CHUNKS).await?;
-            remaining -= count as u64;
             chunks += 1;
         }
         drain_acks(&mut acks).await?;
+        if expired_mid_stream {
+            continue;
+        }
         if hasher.finalize().as_slice() != expected_sha256 {
             return Err(damaged(format!(
                 "{context}: object {:?} failed SHA-256 verification",
@@ -4437,7 +4537,14 @@ async fn import_store_stream(
         let payload = serde_json::to_vec(&info)?;
         let mut meta_headers = async_nats::HeaderMap::new();
         meta_headers.insert(async_nats::header::NATS_ROLLUP, "sub");
-        if let Some(ttl) = ttl_header.as_deref() {
+        let meta_ttl = match effective_expiry {
+            Some(exp) => match remaining_ttl_header_until(exp, OffsetDateTime::now_utc()) {
+                Some(ttl) => Some(ttl),
+                None => continue,
+            },
+            None => None,
+        };
+        if let Some(ttl) = meta_ttl.as_deref() {
             meta_headers.insert("Nats-TTL", ttl);
         }
         jetstream
@@ -4724,22 +4831,31 @@ mod tests {
 
     #[test]
     fn remaining_ttl_header_preserves_whole_second_lifetime_and_omits_expired() {
-        use super::{remaining_ttl_header, OffsetDateTime};
+        use super::{remaining_ttl_header_until, OffsetDateTime};
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap();
         let created = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         // 30s TTL with 10s elapsed -> 20s remaining
         assert_eq!(
-            remaining_ttl_header(created, 30_000, now).as_deref(),
+            remaining_ttl_header_until(created + time::Duration::milliseconds(30_000), now)
+                .as_deref(),
             Some("20s")
         );
-        // Sub-second remaining rounds up to minimum 1s required by NATS Nats-TTL
+        // Fractional remaining floors to whole seconds so repeated moves never extend expiry
         assert_eq!(
-            remaining_ttl_header(created, 10_250, now).as_deref(),
-            Some("1s")
+            remaining_ttl_header_until(created + time::Duration::milliseconds(30_750), now)
+                .as_deref(),
+            Some("20s")
         );
-        // Already expired or disabled TTL returns None
-        assert_eq!(remaining_ttl_header(created, 10_000, now), None);
-        assert_eq!(remaining_ttl_header(created, 0, now), None);
+        // Sub-second remaining omits the entry instead of rounding up to 1s
+        assert_eq!(
+            remaining_ttl_header_until(created + time::Duration::milliseconds(10_250), now),
+            None
+        );
+        // Already expired returns None
+        assert_eq!(
+            remaining_ttl_header_until(created + time::Duration::milliseconds(10_000), now),
+            None
+        );
     }
 
     #[tokio::test]

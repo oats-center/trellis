@@ -12,11 +12,7 @@
 
 /** Retry backoff after a watch closes unexpectedly, in milliseconds. */
 export const LIVE_RETRY_BACKOFF_MS = [
-  1_000,
-  2_000,
-  5_000,
-  10_000,
-  30_000,
+  1_000, 2_000, 5_000, 10_000, 30_000,
 ] as const;
 
 /** Coalescing window between a change notification and the refresh read. */
@@ -24,8 +20,8 @@ export const LIVE_REFRESH_DELAY_MS = 250;
 
 /** Capped backoff delay for a retry attempt (1-based). */
 export function retryBackoffMs(attempt: number): number {
-  const index = Math.min(Math.max(attempt, 1), LIVE_RETRY_BACKOFF_MS.length) -
-    1;
+  const index =
+    Math.min(Math.max(attempt, 1), LIVE_RETRY_BACKOFF_MS.length) - 1;
   return LIVE_RETRY_BACKOFF_MS[index];
 }
 
@@ -152,11 +148,7 @@ export class RefreshScheduler {
 
 /** State of a live subscription independent of the general connection badge. */
 export type LiveStatus =
-  | "idle"
-  | "connecting"
-  | "live"
-  | "reconnecting"
-  | "closed";
+  "idle" | "connecting" | "live" | "reconnecting" | "closed";
 
 /** One SDK watch attempt owned by a page LiveSubscription generation. */
 export type WatchAttempt<T> = {
@@ -248,10 +240,13 @@ export class LiveSubscription {
     return this.#disposed ? "closed" : this.#status;
   }
 
-  #publish(status: LiveStatus, detail?: {
-    attempt: number;
-    retryInMs: number;
-  }): void {
+  #publish(
+    status: LiveStatus,
+    detail?: {
+      attempt: number;
+      retryInMs: number;
+    },
+  ): void {
     this.#status = status;
     this.#options.onStatus?.(status, detail);
   }
@@ -305,6 +300,21 @@ export class LiveSubscription {
       this.#timer = undefined;
       void this.start();
     }, retryInMs);
+  }
+
+  /** Pauses the active watch and resets state to idle so a later `start()` reconnects cleanly. */
+  async pause(): Promise<void> {
+    if (this.#disposed) return;
+    ++this.#generation;
+    this.#opening = false;
+    if (this.#timer !== undefined) {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+    }
+    await this.#options.unsubscribe();
+    if (!this.#disposed) {
+      this.#publish("idle");
+    }
   }
 
   /** Cancels retries and releases the watch; no work runs afterwards. */

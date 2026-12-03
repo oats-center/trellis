@@ -62,7 +62,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         auth::blocking(move || probe.writable())
     })
     .await?;
-    let custody = auth::oauth_storage_key(&context.config)?;
+    let config_for_oauth = context.config.clone();
     let console_origin = context
         .config
         .resolve_console_origin()
@@ -71,10 +71,15 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
     // Each step is its own transaction and safe to run again, so a lock taken
     // part way through only delays startup.
     let (engine, account_url) = until_stored(context.stopping(), "Auth startup", || {
-        let (opened, console_origin) = (store.clone(), console_origin.clone());
+        let (opened, console_origin, cfg) = (
+            store.clone(),
+            console_origin.clone(),
+            config_for_oauth.clone(),
+        );
         auth::blocking(move || {
             opened.initialize_issuer(crate::clock::unix_now())?;
-            let storage = auth::OAuthStorage::open(opened.clone(), &custody)?;
+            let storage = auth::OAuthStorage::open_from_config(opened.clone(), &cfg)
+                .map_err(|error| auth::AuthError::Invalid(error.to_string()))?;
             let account_url = if !opened.has_administrator()? {
                 storage
                     .initialize_local_administrator(
@@ -305,6 +310,8 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         leases: context.leases.clone(),
         started_at: context.started_at,
     };
+    let audit_retention_seconds = i64::from(context.config.audit_retention_days()) * 86_400;
+    let terminal_op_retention_seconds = context.config.terminal_operation_retention_seconds();
     let join = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         let cancel = tokio_util::sync::CancellationToken::new();
         let mut tasks = tokio::task::JoinSet::new();
@@ -334,6 +341,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         }
         let worker_stop = task_stop.clone();
         let provider_oauth = engine.clone();
+        let ops_gc_nats = provider_operational.clone();
         tasks.spawn(async move {
             // Committed work wakes the worker at once; the tick retries backed-off
             // effects and expired claims, and prunes expired artifacts.
@@ -405,11 +413,44 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                             if set_aside > 0 {
                                 tracing::info!(set_aside, "Removed expired set-aside Auth effects");
                             }
+                            let retained_pruned =
+                                pruned.prune_bounded_retention(now, audit_retention_seconds)?;
+                            if retained_pruned > 0 {
+                                tracing::info!(
+                                    pruned = retained_pruned,
+                                    "Pruned expired Auth sessions, authorities, and idempotency rows"
+                                );
+                            }
+                            let archive_dir = pruned.audit_archive_directory();
+                            if let Some((path, manifest)) = auth::audit::archive_and_compact_batch(
+                                &pruned,
+                                &archive_dir,
+                                now,
+                                audit_retention_seconds,
+                            )? {
+                                tracing::info!(
+                                    archive = %path.display(),
+                                    rows = manifest.row_count,
+                                    "Archived and compacted expired security audit rows"
+                                );
+                            }
                         }
                         Ok::<_, auth::AuthError>(())
                     })
                     .await?;
                     if retire {
+                        let purged_ops = prune_terminal_operations(
+                            &ops_gc_nats,
+                            now,
+                            terminal_op_retention_seconds,
+                        )
+                        .await;
+                        if purged_ops > 0 {
+                            tracing::info!(
+                                purged = purged_ops,
+                                "Purged expired terminal operation records"
+                            );
+                        }
                         next_retirement = now + 300;
                     }
                     Ok(())
@@ -758,9 +799,7 @@ fn initialize_admin_credentials_in(
     let now = crate::clock::unix_now();
     auth.initialize_issuer(now)
         .map_err(|error| RuntimeError::Platform(error.to_string()))?;
-    let custody = auth::oauth_storage_key(config)?;
-    let storage = auth::OAuthStorage::open(auth.clone(), &custody)
-        .map_err(|error| RuntimeError::Platform(error.to_string()))?;
+    let storage = auth::OAuthStorage::open_from_config(auth.clone(), config)?;
     let initialized: bool = auth
         .has_administrator()
         .map_err(|error| RuntimeError::Platform(error.to_string()))?;
@@ -831,9 +870,7 @@ fn open_installation(
         }
         None => SqliteAuthorizationStore::open(store, config, keys.target_account())?,
     });
-    let custody = auth::oauth_storage_key(config)?;
-    auth::OAuthStorage::open(auth, &custody)
-        .map_err(|error| RuntimeError::Platform(error.to_string()))
+    auth::OAuthStorage::open_from_config(auth, config)
 }
 
 /// Connects to the NATS of the installation `config` names and confirms it
@@ -1414,4 +1451,74 @@ pub(crate) async fn bind_broker(
         .map_err(|error| RuntimeError::Platform(error.to_string()))??;
     }
     Ok(())
+}
+
+/// Purge terminal (`completed`, `failed`, `cancelled`) operation records older
+/// than `retention_seconds` from every `KV_trellis_operations_<deployment>`
+/// bucket without ever setting bucket-wide `max_age` or touching `pending` /
+/// `running` operations.
+pub(crate) async fn prune_terminal_operations(
+    nats: &async_nats::Client,
+    now_unix: i64,
+    retention_seconds: u64,
+) -> usize {
+    use futures_util::TryStreamExt as _;
+
+    const MAX_PURGES_PER_BUCKET_PASS: usize = 500;
+    let cutoff = now_unix.saturating_sub(i64::try_from(retention_seconds).unwrap_or(i64::MAX));
+    let jetstream = async_nats::jetstream::new(nats.clone());
+    let mut stream_names = jetstream.stream_names();
+    let mut buckets = Vec::new();
+    while let Ok(Some(name)) = stream_names.try_next().await {
+        if let Some(bucket) = name.strip_prefix("KV_") {
+            if bucket.starts_with("trellis_operations_") {
+                buckets.push(bucket.to_owned());
+            }
+        }
+    }
+    let mut purged = 0usize;
+    for bucket in buckets {
+        let Ok(store) = jetstream.get_key_value(&bucket).await else {
+            continue;
+        };
+        let Ok(mut keys) = store.keys().await else {
+            continue;
+        };
+        let mut bucket_purged = 0usize;
+        while bucket_purged < MAX_PURGES_PER_BUCKET_PASS {
+            let Ok(Some(key)) = keys.try_next().await else {
+                break;
+            };
+            let Ok(Some(entry)) = store.entry(&key).await else {
+                continue;
+            };
+            if entry.operation != async_nats::jetstream::kv::Operation::Put {
+                continue;
+            }
+            let Ok(record) =
+                trellis_protocol::operation_record::decode_operation_record(&entry.value)
+            else {
+                continue;
+            };
+            if !record.snapshot.state.is_terminal() {
+                continue;
+            }
+            let finished_unix = record
+                .snapshot
+                .completed_at
+                .as_deref()
+                .or(record.snapshot.updated_at.as_deref())
+                .and_then(|ts| {
+                    time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
+                        .ok()
+                        .map(|dt| dt.unix_timestamp())
+                })
+                .unwrap_or_else(|| entry.created.unix_timestamp());
+            if finished_unix <= cutoff && store.purge(&key).await.is_ok() {
+                purged += 1;
+                bucket_purged += 1;
+            }
+        }
+    }
+    purged
 }

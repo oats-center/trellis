@@ -531,21 +531,21 @@ pub(super) fn put_provider(
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_else(|| IdKind::OidcProvider.generate());
-    let sealed = input
-        .client_secret
-        .as_ref()
-        .map(|secret| {
-            storage
-                .seal_upstream_client_secret(&provider, secret)
-                .map_err(|_| AuthError::Unavailable)
-        })
-        .transpose()?;
     storage.authority.mutate(
         &safe_identity,
         "rpc.oidcProviders.put",
         &audit,
         now,
         |connection| {
+            let sealed = input
+                .client_secret
+                .as_ref()
+                .map(|secret| {
+                    storage
+                        .seal_upstream_client_secret(&provider, secret)
+                        .map_err(|_| AuthError::Unavailable)
+                })
+                .transpose()?;
             let previous = connection
                 .query_row(
                     "SELECT sealed_client_secret,state,issuer_certificate \

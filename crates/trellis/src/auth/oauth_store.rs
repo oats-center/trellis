@@ -54,16 +54,21 @@ pub struct NativeOAuthGrant {
 /// The latest verified admission and the runtime key it is bound to, kept so a
 /// later process can connect without spending the refresh token. It grants
 /// less than the refresh token stored beside it, and expires within minutes.
+/// Intentionally not `Debug` so admission credentials are never logged.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RetainedAdmission {
+pub struct NativeRetainedAdmission {
+    /// Random runtime nonce bound by the admission.
     pub runtime_id: String,
     /// Base64url Ed25519 seed of the session key the admission names.
     pub session_seed: String,
     /// The issuer-signed admission, exactly as received.
     pub admission: String,
+    /// Actual granted RFC 9396 authorization details.
     pub authorization_details: serde_json::Value,
 }
+
+pub(crate) type RetainedAdmission = NativeRetainedAdmission;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -217,9 +222,23 @@ impl NativeCredentialLease {
     /// This blocking filesystem boundary belongs on the client's blocking executor.
     /// Unsupported platforms require an explicitly supplied secure-store adapter.
     pub fn lock(directory: &Path, scope: NativeCredentialScope) -> io::Result<Self> {
+        Self::lock_inner(directory, scope, true)
+    }
+
+    /// Non-blocking variant of [`Self::lock`] used by [`super::FileNativeOAuthCustody`];
+    /// returns [`io::ErrorKind::WouldBlock`] if another holder already owns the family lock.
+    pub(crate) fn try_lock(directory: &Path, scope: NativeCredentialScope) -> io::Result<Self> {
+        Self::lock_inner(directory, scope, false)
+    }
+
+    fn lock_inner(
+        directory: &Path,
+        scope: NativeCredentialScope,
+        blocking: bool,
+    ) -> io::Result<Self> {
         #[cfg(not(unix))]
         {
-            let _ = (directory, scope);
+            let _ = (directory, scope, blocking);
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "an owner-only OAuth store adapter is required on this platform",
@@ -268,7 +287,16 @@ impl NativeCredentialLease {
                 serde_json::to_vec(&scope).map_err(io::Error::other)?,
             ));
             let lock = private_file(&directory.join(format!("{identity}.lock")), true)?;
-            lock.lock()?;
+            if blocking {
+                lock.lock()?;
+            } else {
+                lock.try_lock().map_err(|err| match err {
+                    fs::TryLockError::WouldBlock => {
+                        io::Error::new(io::ErrorKind::WouldBlock, "credential already connected")
+                    }
+                    fs::TryLockError::Error(io_err) => io_err,
+                })?;
+            }
             let lock = CustodyLock(lock);
             let path = directory.join(format!("{identity}.json"));
             let record = match private_file(&path, false) {
@@ -358,18 +386,26 @@ impl NativeCredentialLease {
     }
 
     /// Persist a verified response together with the admission it carried. A
-    /// failed commit marks recovery, which also withholds the admission.
+    /// failed validation leaves existing state untouched; a failed commit marks
+    /// recovery, which also withholds the admission.
     pub(crate) fn install_admitted(
         &mut self,
         grant: NativeOAuthGrant,
         admission: RetainedAdmission,
     ) -> io::Result<()> {
-        self.record.admission = Some(admission);
-        self.install(grant)
+        self.install_with_admission(grant, Some(admission))
     }
 
     /// Persist a successful verified authorization or refresh response atomically.
     pub fn install(&mut self, grant: NativeOAuthGrant) -> io::Result<()> {
+        self.install_with_admission(grant, None)
+    }
+
+    fn install_with_admission(
+        &mut self,
+        grant: NativeOAuthGrant,
+        admission: Option<RetainedAdmission>,
+    ) -> io::Result<()> {
         if grant.refresh_token.is_empty()
             || grant.refresh_token.len() > 16 * 1024
             || [
@@ -390,9 +426,17 @@ impl NativeCredentialLease {
                 "OAuth credential identity mismatch",
             ));
         }
+        let previous_admission = if admission.is_some() {
+            std::mem::replace(&mut self.record.admission, admission)
+        } else {
+            None
+        };
         self.record.grant = Some(grant);
         self.record.recovery_required = false;
         if let Err(error) = self.commit() {
+            if previous_admission.is_some() {
+                self.record.admission = previous_admission;
+            }
             self.record.recovery_required = true;
             return Err(error);
         }

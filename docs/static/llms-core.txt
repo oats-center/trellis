@@ -897,8 +897,10 @@ attempts can restart from the same intent.
 The SDK validates OAuth state, callback, PKCE, and DPoP bindings before
 retaining credentials. Browser custody uses nonextractable keys in IndexedDB and
 cross-tab refresh ownership; Rust native custody uses owner-only files and a
-cross-process family lock; Node custody is process-local memory unless the
-application supplies a provider. Device Code needs a native OAuth client: against
+cross-process family lock (or pluggable `NativeOAuthCustody` including
+`FileNativeOAuthCustody` and `MemoryNativeOAuthCustody`); Node custody defaults
+to process-local memory and ships built-in `FileNativeOAuthCustody` from
+`@oatscenter/trellis/native` alongside the custom `NativeOAuthCustody` contract. Device Code needs a native OAuth client: against
 a browser client, `/device_authorization` answers `unauthorized_client` with an
 `error_description` naming both kinds. A valid login can authenticate new consent
 without another password. Invalid login requires authentication; valid-login

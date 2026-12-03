@@ -1974,3 +1974,27 @@ model AuthWebhooksUpdateRequest {
   idempotencyKey: AuthIdempotencyKey;
 }
 model AuthWebhooksUpdateResponse { endpoint: string; enabled: bool; }
+
+/// One immutable security or administration audit record.
+model AuthAuditEntry {
+  auditId: ulid;
+  actorPrincipalId?: ulid;
+  kind: AuthName;
+  targetId: AuthPath;
+  data: json;
+  createdAt: timestamp;
+}
+
+/// Filter and keyset-pagination parameters for `Auth.Audit.Query`.
+model AuthAuditQueryRequest {
+  page?: CursorQuery;
+  actorPrincipalId?: ulid;
+  kind?: AuthName;
+  targetId?: AuthPath;
+  since?: timestamp;
+  until?: timestamp;
+  search?: AuthSearch;
+}
+
+/// Cursor-paginated security audit entries ordered newest-first.
+type AuthAuditQueryResponse = CursorPage<AuthAuditEntry>;

@@ -7,6 +7,7 @@
 mod access_records;
 mod administration;
 pub(crate) use administration::Administration;
+pub(crate) mod audit;
 mod authorization_sessions;
 mod broker;
 mod catalog;
@@ -22,7 +23,8 @@ mod initialization;
 pub(crate) use initialization::{console_registration, CONSOLE_CLIENT_ID};
 mod lifecycle;
 mod native_projection;
-mod oauth;
+pub(crate) mod oauth;
+pub use oauth::storage::{rotate_oauth_storage_key, ResealReport};
 mod own_context;
 mod packages;
 pub(crate) use own_context::OwnContextService;

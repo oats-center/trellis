@@ -73,6 +73,10 @@ pub struct RuntimeConfig {
     /// back into `config.toml`.
     #[serde(skip)]
     pub secrets: Secrets,
+    /// Path to `secrets.toml` when loaded from disk, used for on-demand key
+    /// rotation reloads.
+    #[serde(skip)]
+    pub secrets_path: Option<PathBuf>,
 }
 
 impl RuntimeConfig {
@@ -120,7 +124,9 @@ impl RuntimeConfig {
         config.fill_defaults();
         config.apply_mutable_path_defaults(&effective);
         config.resolve_relative_paths(base_dir);
-        config.secrets = Secrets::load(&base_dir.join(SECRETS_FILE))?;
+        let secrets_path = base_dir.join(SECRETS_FILE);
+        config.secrets = Secrets::load(&secrets_path)?;
+        config.secrets_path = Some(secrets_path);
         Ok((config, effective))
     }
 
@@ -665,11 +671,11 @@ impl RuntimeConfig {
             field,
             reason,
         };
-        let (history, transport, dead_letters) = match name {
-            SubsystemName::Platform => (false, false, false),
-            SubsystemName::Jobs => (true, false, false),
-            SubsystemName::Health => (true, true, false),
-            SubsystemName::Events => (true, false, true),
+        let (history, transport, dead_letters, platform_retention) = match name {
+            SubsystemName::Platform => (false, false, false, true),
+            SubsystemName::Jobs => (true, false, false, false),
+            SubsystemName::Health => (true, true, false, false),
+            SubsystemName::Events => (true, false, true, false),
         };
         for (field, read, set) in [
             (
@@ -692,6 +698,16 @@ impl RuntimeConfig {
                 dead_letters,
                 subsystem.dead_letter_retention_days.is_some(),
             ),
+            (
+                "terminal_operation_retention_seconds",
+                platform_retention,
+                subsystem.terminal_operation_retention_seconds.is_some(),
+            ),
+            (
+                "audit_retention_days",
+                platform_retention,
+                subsystem.audit_retention_days.is_some(),
+            ),
         ] {
             if set && !read {
                 return Err(invalid(field, "is not read in this section".to_owned()));
@@ -709,6 +725,14 @@ impl RuntimeConfig {
             (
                 "transport_max_bytes",
                 subsystem.transport_max_bytes == Some(0),
+            ),
+            (
+                "terminal_operation_retention_seconds",
+                subsystem.terminal_operation_retention_seconds == Some(0),
+            ),
+            (
+                "audit_retention_days",
+                subsystem.audit_retention_days == Some(0),
             ),
         ] {
             if zero {
@@ -756,6 +780,23 @@ impl RuntimeConfig {
             .as_ref()
             .and_then(|jobs| jobs.history_retention_days)
             .unwrap_or(DEFAULT_JOBS_HISTORY_DAYS)
+    }
+
+    /// Seconds terminal (`completed`, `failed`, `cancelled`) operation records
+    /// are kept in `KV_trellis_operations_<deployment>` before GC purges them.
+    pub fn terminal_operation_retention_seconds(&self) -> u64 {
+        self.platform
+            .as_ref()
+            .and_then(|platform| platform.terminal_operation_retention_seconds)
+            .unwrap_or(7 * 86_400)
+    }
+
+    /// Days security audit rows remain in SQLite before signed archive compaction.
+    pub fn audit_retention_days(&self) -> u32 {
+        self.platform
+            .as_ref()
+            .and_then(|platform| platform.audit_retention_days)
+            .unwrap_or(90)
     }
 
     fn subsystem_storage_backend(
@@ -857,6 +898,8 @@ impl RuntimeConfig {
                     transport_retention_hours: hours,
                     transport_max_bytes: bytes,
                     dead_letter_retention_days: days,
+                    terminal_operation_retention_seconds: None,
+                    audit_retention_days: None,
                 }
             };
         for (section, retention) in [
@@ -1619,6 +1662,15 @@ pub struct SubsystemConfig {
     /// kept. Read by `[events]` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dead_letter_retention_days: Option<u32>,
+    /// Seconds terminal (`completed`, `failed`, `cancelled`) operation records
+    /// are kept in `KV_trellis_operations_<deployment>` before GC purges them.
+    /// Read by `[platform]` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_operation_retention_seconds: Option<u64>,
+    /// Days security audit rows remain in SQLite before signed archive
+    /// compaction. Read by `[platform]` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_retention_days: Option<u32>,
 }
 
 /// Storage configuration for a built-in runtime subsystem.

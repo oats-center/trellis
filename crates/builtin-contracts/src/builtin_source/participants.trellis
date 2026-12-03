@@ -54,6 +54,7 @@ agent cli {
     capability delegations.read;
     capability delegations.revoke;
     capability diagnostics.read;
+    capability audit.read;
   }
   use state { capability values.delete; }
   use core {
@@ -66,7 +67,15 @@ agent cli {
     capability health.observe;
     capability metrics.read;
   }
-  use jobs { capability jobs.query; }
+  use jobs {
+    capability jobs.query;
+    capability jobs.inspect;
+    capability jobs.cancel;
+    capability jobs.retry;
+    capability deadLetters.read;
+    capability deadLetters.replay;
+    capability deadLetters.dismiss;
+  }
   use events {
     capability consumers.inspect;
     capability deadLetters.dismiss;
@@ -106,6 +115,7 @@ app console {
     capability delegations.read;
     capability delegations.revoke;
     capability diagnostics.read;
+    capability audit.read;
   }
   use state {
     capability values.delete;

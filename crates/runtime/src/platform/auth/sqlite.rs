@@ -694,6 +694,10 @@ impl SqliteAuthorizationStore {
         self.current_issuer(Connection::new(&connection))
     }
 
+    pub(crate) fn audit_archive_directory(&self) -> std::path::PathBuf {
+        self.custody_directory.with_extension("audit-archives")
+    }
+
     pub(super) fn current_issuer(
         &self,
         connection: &Connection,
@@ -746,8 +750,19 @@ impl SqliteAuthorizationStore {
     ) -> Result<T, AuthError> {
         let mut connection = self.writer()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = operation(Connection::new(&transaction))?;
-        transaction.commit()?;
+        clear_pending_audit_events();
+        let result = match operation(Connection::new(&transaction)) {
+            Ok(value) => value,
+            Err(error) => {
+                clear_pending_audit_events();
+                return Err(error);
+            }
+        };
+        if let Err(error) = transaction.commit() {
+            clear_pending_audit_events();
+            return Err(error.into());
+        }
+        flush_pending_audit_events();
         self.after_commit(&connection);
         Ok(result)
     }
@@ -769,8 +784,11 @@ impl SqliteAuthorizationStore {
     ) -> Result<T, AuthError> {
         let mut connection = self.writer()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        clear_pending_audit_events();
         // Dropping the transaction rolls it back.
-        operation(Connection::new(&transaction))
+        let result = operation(Connection::new(&transaction));
+        clear_pending_audit_events();
+        result
     }
 
     /// `transaction` for async callers, run on the blocking pool.
@@ -1067,12 +1085,13 @@ impl SqliteAuthorizationStore {
                 now.saturating_add(2_592_000)
             ],
         )?;
+        let audit_id = trellis_protocol::model::IdKind::Audit.generate();
         connection.execute(
             "INSERT INTO auth_security_audit(audit_id,actor_principal_id,kind,\
             target_id,data_json,created_at) \
             VALUES(?1,?2,?3,?4,?5,?6)",
             params![
-                trellis_protocol::model::IdKind::Audit.generate(),
+                audit_id,
                 identity.actor,
                 purpose,
                 identity.request_id,
@@ -1080,6 +1099,13 @@ impl SqliteAuthorizationStore {
                 now
             ],
         )?;
+        queue_pending_audit_event(PendingAuditEvent {
+            audit_id,
+            actor_principal_id: Some(identity.actor.clone()),
+            kind: purpose.to_string(),
+            target_id: identity.request_id.clone(),
+            created_at: now,
+        });
         Ok(result)
     }
 
@@ -1126,5 +1152,39 @@ impl SqliteAuthorizationStore {
         now: i64,
     ) -> Result<String, AuthError> {
         enqueue_scope(connection, scope, now)
+    }
+}
+
+struct PendingAuditEvent {
+    audit_id: String,
+    actor_principal_id: Option<String>,
+    kind: String,
+    target_id: String,
+    created_at: i64,
+}
+
+std::thread_local! {
+    static PENDING_AUDIT_EVENTS: std::cell::RefCell<Vec<PendingAuditEvent>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn queue_pending_audit_event(event: PendingAuditEvent) {
+    PENDING_AUDIT_EVENTS.with(|events| events.borrow_mut().push(event));
+}
+
+fn clear_pending_audit_events() {
+    PENDING_AUDIT_EVENTS.with(|events| events.borrow_mut().clear());
+}
+
+fn flush_pending_audit_events() {
+    let drained = PENDING_AUDIT_EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()));
+    for event in drained {
+        super::audit::emit_post_commit_audit(
+            &event.audit_id,
+            event.actor_principal_id.as_deref(),
+            &event.kind,
+            &event.target_id,
+            event.created_at,
+        );
     }
 }
