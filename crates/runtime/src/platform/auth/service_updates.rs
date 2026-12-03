@@ -387,6 +387,10 @@ fn enqueue_resource_reconcile(
         EnforcementScope::Principal(id) => ("principal", id.as_str()),
         _ => return Err(AuthError::Unavailable),
     };
+    // Delay background pickup by 5 seconds so the foreground RPC's immediate
+    // `materialize_native_kv` finishes without racing the background outbox
+    // worker on the same deployment's resources, while still recovering
+    // durably if the foreground RPC fails or the server restarts.
     super::revocation::enqueue_effect(
         connection,
         "resource_reconcile",
@@ -400,7 +404,7 @@ fn enqueue_resource_reconcile(
             "deferSession": defer_session,
         }),
         None,
-        now,
+        now + 5,
     )?;
     Ok(())
 }

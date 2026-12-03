@@ -817,7 +817,7 @@ fn render_types(
             TypeDefinition::Model(fields) => {
                 if distinct_input {
                     lines.push(format!(
-                        "{doc}export interface {name}Input {}",
+                        "{doc}export type {name}Input = {};",
                         render_model_body(
                             graph,
                             package,

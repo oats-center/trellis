@@ -660,7 +660,7 @@ fn newer_release_migration_is_refused_in_independent_database(
     let connection = store.open()?;
     connection.execute(
         "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
-        VALUES (2, 'future_change', '2026-01-01T00:00:00Z', '12345')",
+        VALUES (999, 'future_change', '2026-01-01T00:00:00Z', '12345')",
         [],
     )?;
     let error = store.check_migrations().unwrap_err();
@@ -672,7 +672,7 @@ fn newer_release_migration_is_refused_in_independent_database(
                 migration,
                 reason,
                 ..
-            } if migration.contains("V2__future_change") && reason.contains("newer release")
+            } if migration.contains("V999__future_change") && reason.contains("newer release")
         ),
         "expected newer-release IncompatibleSchema, got: {error}"
     );
@@ -695,7 +695,7 @@ fn downgrade_refusal_on_newer_migration_leaves_all_databases_untouched(
 
     Connection::open(path("platform.sqlite"))?.execute(
         "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
-        VALUES (2, 'future_change', '2026-01-01T00:00:00Z', '12345')",
+        VALUES (999, 'future_change', '2026-01-01T00:00:00Z', '12345')",
         [],
     )?;
     for name in ["jobs.sqlite", "health.sqlite", "events.sqlite"] {
@@ -720,7 +720,7 @@ fn downgrade_refusal_on_newer_migration_leaves_all_databases_untouched(
                     migration,
                     reason,
                     ..
-                } if migration.contains("V2__future_change") && reason.contains("newer release")
+                } if migration.contains("V999__future_change") && reason.contains("newer release")
             ),
             "expected newer-release IncompatibleSchema, got: {error}"
         );

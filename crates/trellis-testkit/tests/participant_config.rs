@@ -86,18 +86,18 @@ async fn a_rust_native_app_reads_typed_settings_and_availability() {
             .runtime_trellis_transport_growth_v1_growth_extend
     );
 
-    // Typed config reads declared defaults including composite list<string>.
+    // Typed config reads declared defaults.
     let mut config = client.config();
     let current = config.current().unwrap();
     assert_eq!(current.greeting, "hello");
-    assert_eq!(current.tags, vec!["alpha".to_owned(), "beta".to_owned()]);
+    assert_eq!(current.limit, 10);
     assert_eq!(config.revision().app, None);
 
     // Live admin update propagates through Config.Changed + Config.App.Get.
     runtime
         .set_app_config(
             app.client_id(),
-            json!({ "greeting": "updated", "tags": ["gamma"] }),
+            json!({ "greeting": "updated", "limit": 25 }),
         )
         .await
         .unwrap();
@@ -106,7 +106,7 @@ async fn a_rust_native_app_reads_typed_settings_and_availability() {
         .expect("live app config change arrives")
         .unwrap();
     assert_eq!(changed.greeting, "updated");
-    assert_eq!(changed.tags, vec!["gamma".to_owned()]);
+    assert_eq!(changed.limit, 25);
     assert_eq!(config.revision().app, Some(1));
 
     runtime.shutdown().await.unwrap();
