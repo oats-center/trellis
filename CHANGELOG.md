@@ -8,6 +8,28 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.101.0] - 2026-12-03
+
+### Added
+
+- **Audit log, retention & online key rotation:** Platform database migration `V2__platform_audit_and_retention.sql` adding `Auth.Audit.Query`, Ed25519-signed compressed audit archiving (`[platform.audit]`), bounded maintenance retention sweeps for expired revocations, idempotency results, and operations, and online `oauth_storage_key` rotation (`trellis-server rotate-oauth-storage-key`) with SQLite write-fenced re-sealing across all encrypted tables and atomic key retirement.
+- **CLI & Console operator parity:** `trellis audit` and `trellis jobs` CLI commands (`list`, `inspect`, `retry`, `cancel`, `replay`, `dismiss`), Console `/admin/audit` explorer, inline and bulk DLQ Replay/Dismiss on `/admin/jobs`, webhook endpoint inspection/re-verification with formatted JSON display, diagnostics work tables, and appearance contrast previews.
+- **Persistent native OAuth custody:** Hardened owner-only file-backed `NativeOAuthCustody` (`FileNativeOAuthCustody` in `@oatscenter/trellis` and disk custody in `trellis-rs`) with pluggable custom custody interfaces, strict owner-only file permissions, atomic replacement, and explicit rejection of removed OS keychain backend requests.
+- **IDL & codegen:** Inline field constraints, `map<string, T>` shorthand syntax, composite JSON literal config defaults, and recursive alias compatibility checks.
+
+### Changed
+
+- **SDK footprint, codecs & runtime structure:** Tree-shaken generated TypeScript SDK barrels with cross-package `*Input` collision avoidance, faster shared TypeScript codecs, consolidated `data_plane`/`live_state`/`transfer_state` reducers in `protocol-wasm`, extracted `trellis-runtime-support`, per-generation `NatsKeyCoordinator` caching, domain repository/data-plane seams, and live `healthWatch` `LiveSubscription` replacing polling on the Console service detail page (with tab-visibility pause/resume).
+
+### Fixed
+
+- **Service moves & updates:** Prevented incomplete service-bundle restores from reporting success (#208), preserved original KV and Object Store expiry clocks across slow restores and repeated moves without forward rounding (#207), persisted pending service-update resource reconciliation before marking updates `Applied`, classified in-progress import conflicts as transient retries in background reconciliation, preserved the original `decidedAt` timestamp across retries, and started the caller's 5-second reply grace inside the finalization transaction.
+- **Runtime, Console & tooling:** Fixed cancellation deadline propagation (#204), Console retirement polling intervals (#205), benchmark read counts (#206), ARM64 container build caching (#209), staged-upload cleanup (#210), bundled SQLite retention deletion syntax, Rust in-memory OAuth custody account-switch isolation, IDL model field-comparison recursion guard, and issues #201–#203.
+
+### Security
+
+- **Key-rotation & startup integrity:** Fenced all encrypted writers (`auth_oauth_artifacts`, `auth_oidc_providers`, `auth_package_registries`, `auth_config_revisions`, and encrypted `auth_idempotency_results`) under SQLite write transactions, read startup and reloaded `secrets.toml` key bytes and file fingerprints from the same open file descriptor, failed closed on keyring reload errors, aborted `secrets.toml` replacement if Unix ownership cannot be preserved, authenticated stored ciphertext across all five encrypted tables at startup (sampling actual ciphertext rows), and required durable directory sync before deleting archived audit rows.
+
 ## [0.100.0] - 2026-12-02
 
 ### Added
