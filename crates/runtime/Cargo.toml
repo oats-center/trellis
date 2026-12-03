@@ -75,6 +75,7 @@ trellis-events-runtime = { path = "../events-runtime", version = "0.100.0" }
 trellis-idl = { path = "../idl", version = "0.100.0" }
 trellis-jobs-runtime = { path = "../jobs-runtime", version = "0.100.0" }
 trellis-rs = { path = "../trellis", version = "0.100.0" }
+trellis-runtime-support.workspace = true
 trellis-self-update = { path = "../self-update" }
 ulid.workspace = true
 url.workspace = true

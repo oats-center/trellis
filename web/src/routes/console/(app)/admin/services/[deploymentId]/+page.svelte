@@ -15,6 +15,12 @@
   import { projectConsoleError } from "$lib/console/display_value.ts";
   import { instanceIdentities } from "$lib/console/instance_identity.ts";
   import {
+    beginOwnedWatch,
+    LiveSubscription,
+    RefreshScheduler,
+    type WatchAttempt,
+  } from "$lib/console/live_refresh.ts";
+  import {
     instanceStatus,
     type InstanceState,
   } from "$lib/console/instance_status.ts";
@@ -224,14 +230,45 @@
     }
   }
   // Instances, their heartbeats and the installed build change while an
-  // upgrade runs; reread them every two seconds while the page is visible.
+  // upgrade runs; subscribe to healthWatch and coalesce refreshes via RefreshScheduler.
   $effect(() => {
     const key = deployment?.deploymentId;
     if (!key) return;
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void refreshInstances(key);
-    }, 2_000);
-    return () => clearInterval(timer);
+    let active = true;
+    let watchAttempt: WatchAttempt<unknown> | null = null;
+    const scheduler = new RefreshScheduler({
+      delayMs: 1_000,
+      canRefresh: () => document.visibilityState === "visible",
+      onRefresh: () => refreshInstances(key),
+    });
+    const live = new LiveSubscription({
+      subscribe: async () => {
+        const attempt = beginOwnedWatch({
+          open: (signal) => trellis.healthWatch({}, { signal }).orThrow(),
+          onFrame: () => scheduler.notify(),
+          stillOwned: (): boolean => active && watchAttempt === attempt,
+          onUnexpectedEnd: (cause) => live.closed(cause),
+        });
+        watchAttempt = attempt;
+        await attempt.ready;
+      },
+      unsubscribe: async () => {
+        const attempt = watchAttempt;
+        watchAttempt = null;
+        attempt?.controller.abort();
+        attempt?.stream?.close?.();
+      },
+    });
+    live.start();
+    return () => {
+      active = false;
+      scheduler.dispose();
+      const attempt = watchAttempt;
+      watchAttempt = null;
+      attempt?.controller.abort();
+      attempt?.stream?.close?.();
+      void live.dispose();
+    };
   });
   let refreshing = false;
   async function refreshInstances(key: string): Promise<void> {

@@ -18,6 +18,7 @@ members = [
   "crates/self-update",
   "crates/server",
   "crates/runtime",
+  "crates/runtime-support",
   "xtask",
 ]
 default-members = [
@@ -35,6 +36,7 @@ default-members = [
   "crates/self-update",
   "crates/server",
   "crates/runtime",
+  "crates/runtime-support",
   "xtask",
 ]
 resolver = "2"
@@ -147,6 +149,7 @@ x509-parser = "0.18.1"
 rand = "0.10.0"
 tempfile = "3.27.0"
 tokio-util = { version = "0.7.18", features = ["rt"] }
+trellis-runtime-support = { path = "crates/runtime-support" }
 ulid = "3.0.0"
 trellis-protocol = { path = "crates/protocol", version = "0.100.0" }
 trellis-models = { path = "crates/models", version = "0.100.0" }

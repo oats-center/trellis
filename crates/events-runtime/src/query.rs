@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::consumers::{inspect_consumer, query_consumers};
 use crate::dead_letters::ConsumerBindingResolver;
 use crate::projector::EventsRuntime;
-use crate::storage::{EventTypeRef, EventsFilter, EventsStore, EventsStoreError};
+use crate::storage::{EventTypeRef, EventsFilter, EventsRepository, EventsStore, EventsStoreError};
 
 /// Events query adapter backed by SQLite and JetStream consumer info.
 #[derive(Clone)]
@@ -65,7 +65,7 @@ impl EventsQuery {
     /// Run `Events.Query`.
     pub async fn query_events(&self, input: &Value) -> Result<Value, EventsQueryError> {
         let (filter, query_digest) = parse_event_filter(input)?;
-        let (mut events, _) = self.store.query_events(&filter)?;
+        let (mut events, _) = EventsRepository::query_events(&self.store, &filter).await?;
         let next_cursor = if events.len() > filter.limit as usize {
             events.pop();
             let last = events.last().ok_or_else(|| EventsQueryError::Validation {
@@ -145,7 +145,7 @@ impl EventsQuery {
 
     /// Run `Events.Diagnostics` against projection checkpoints.
     pub async fn diagnostics(&self) -> Result<Value, EventsQueryError> {
-        let diagnostics = self.store.diagnostics()?;
+        let diagnostics = EventsRepository::diagnostics(&self.store).await?;
         let (_, last_sequence) = self
             .runtime
             .stream_bounds()
@@ -159,7 +159,7 @@ impl EventsQuery {
         let undelivered = self
             .runtime
             .consumer(&crate::projector::projector_consumer_name(
-                &self.store.projection_id()?,
+                &EventsRepository::projection_id(&self.store).await?,
             ))
             .await
             .map_err(EventsQueryError::Consumer)?
@@ -195,7 +195,7 @@ impl EventsQuery {
                     EventsQueryError::Consumer(error)
                 }
             })?;
-        let dead = self.store.dead_letters_by_resource()?;
+        let dead = EventsRepository::dead_letters_by_resource(&self.store).await?;
         if let Some(items) = page.get_mut("items").and_then(Value::as_array_mut) {
             for row in items {
                 count_dead_letters(row, &dead);
@@ -222,7 +222,10 @@ impl EventsQuery {
                 }
             })?;
         if let Some(row) = output.get_mut("consumer") {
-            count_dead_letters(row, &self.store.dead_letters_by_resource()?);
+            count_dead_letters(
+                row,
+                &EventsRepository::dead_letters_by_resource(&self.store).await?,
+            );
         }
         Ok(output)
     }

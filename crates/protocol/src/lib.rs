@@ -9,10 +9,13 @@ mod admission;
 pub mod authorization;
 mod canonical;
 mod catalog;
+pub mod data_plane;
 mod error;
 mod identifiers;
 mod issuer_metadata;
+pub mod job_key_slot;
 pub mod live;
+pub mod live_state;
 pub mod model;
 
 pub mod operation_record;
@@ -20,9 +23,11 @@ mod pagination;
 mod participant;
 mod permissions;
 mod response;
+pub mod revocation_state;
 mod session_proof;
 mod subjects;
 pub mod transfer;
+pub mod transfer_state;
 pub mod transport_authorization;
 
 pub use admission::{

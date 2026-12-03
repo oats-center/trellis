@@ -18,6 +18,9 @@ pub mod sqlite_migrations {
     embed_migrations!("src/storage/sqlite");
 }
 
+pub mod repository;
+pub use repository::EventsRepository;
+
 #[derive(Debug)]
 struct OffloadConnection(Option<Connection>);
 

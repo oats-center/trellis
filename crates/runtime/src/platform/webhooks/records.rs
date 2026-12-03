@@ -80,6 +80,69 @@ pub(crate) struct Records {
     connection: Arc<Mutex<crate::blocking::OffloadConnection>>,
 }
 
+/// Backend-neutral async repository seam for webhook intake records.
+///
+/// SQLite ([`Records`]) is the sole implementation in this release; future
+/// PostgreSQL backends implement this trait without changing webhook handlers.
+pub(crate) trait WebhookRecordsRepository: Send + Sync {
+    /// Persist a newly received webhook attempt and its initial outcome.
+    fn insert_attempt<'a>(
+        &'a self,
+        attempt: NewAttempt<'a>,
+        outcome: Outcome,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+
+    /// Record the outcome of an existing webhook attempt.
+    fn set_attempt_outcome<'a>(
+        &'a self,
+        attempt_id: &'a str,
+        outcome: Outcome,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+
+    /// Look up one webhook attempt by ID.
+    fn get_attempt<'a>(
+        &'a self,
+        attempt_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Attempt>>> + Send + 'a>>;
+
+    /// Count attempts currently awaiting verification/processing.
+    fn pending_attempts(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + '_>>;
+}
+
+impl WebhookRecordsRepository for Records {
+    fn insert_attempt<'a>(
+        &'a self,
+        attempt: NewAttempt<'a>,
+        outcome: Outcome,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.insert(attempt, outcome))
+    }
+
+    fn set_attempt_outcome<'a>(
+        &'a self,
+        attempt_id: &'a str,
+        outcome: Outcome,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.set_outcome(attempt_id, outcome))
+    }
+
+    fn get_attempt<'a>(
+        &'a self,
+        attempt_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Attempt>>> + Send + 'a>>
+    {
+        Box::pin(self.get(attempt_id))
+    }
+
+    fn pending_attempts(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + '_>> {
+        Box::pin(self.pending())
+    }
+}
+
 type Result<T> = std::result::Result<T, rusqlite::Error>;
 
 fn now_ms() -> i64 {

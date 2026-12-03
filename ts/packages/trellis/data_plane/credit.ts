@@ -1,3 +1,5 @@
+import { protocolBindings } from "../auth/protocol_wasm.ts";
+
 /** Internal policy; undefined byteStep disables the byte threshold for Live. */
 export type CreditPolicy = {
   frameStep: number;
@@ -5,37 +7,68 @@ export type CreditPolicy = {
   maxDelayMs: number;
 };
 
+type WasmCreditScheduler = InstanceType<
+  ReturnType<typeof protocolBindings>["CreditSchedulerHandle"]
+>;
+
+const creditSchedulerFinalizer = new FinalizationRegistry<WasmCreditScheduler>(
+  (handle) => {
+    try {
+      handle.free();
+    } catch {
+      // Already freed explicitly via dispose().
+    }
+  },
+);
+
 /** One pending credit deadline; the endpoint owns its latest cumulative cursor. */
 export class CreditScheduler {
-  readonly #policy: CreditPolicy;
-  #deadline: number | undefined;
+  #handle: WasmCreditScheduler | undefined;
+
   /** Use the owning protocol's unchanged scheduling policy. */
   constructor(policy: CreditPolicy) {
-    this.#policy = { ...policy };
+    const bindings = protocolBindings();
+    const handle = new bindings.CreditSchedulerHandle(
+      policy.frameStep,
+      policy.byteStep ?? -1,
+      policy.maxDelayMs,
+    );
+    this.#handle = handle;
+    creditSchedulerFinalizer.register(this, handle, this);
   }
+
   /** Schedule from cumulative unreported counts, not per-call consumption deltas. */
   notePending(nowMs: number, frames: number, bytes: number): void {
-    if (
-      frames >= this.#policy.frameStep ||
-      (this.#policy.byteStep !== undefined && bytes >= this.#policy.byteStep)
-    )
-      this.force(nowMs);
-    else this.#deadline ??= nowMs + this.#policy.maxDelayMs;
+    this.#handle?.note_pending(nowMs, frames, bytes);
   }
+
   /** Force terminal/context-renewal credit without postponing an earlier deadline. */
   force(nowMs: number): void {
-    this.#deadline = Math.min(this.#deadline ?? nowMs, nowMs);
+    this.#handle?.force(nowMs);
   }
+
   /** Earliest deadline for the owner's timer. */
   nextDue(): number | undefined {
-    return this.#deadline;
+    const due = this.#handle?.next_due_ms();
+    return due === undefined || Number.isNaN(due) ? undefined : due;
   }
+
   /** Whether latest cumulative credit should be handed off now. */
   isDue(nowMs: number): boolean {
-    return this.#deadline !== undefined && nowMs >= this.#deadline;
+    return this.#handle?.is_due(nowMs) ?? false;
   }
+
   /** Clear after handoff or teardown; in-flight coalescing stays endpoint-owned. */
   clear(): void {
-    this.#deadline = undefined;
+    this.#handle?.clear();
+  }
+
+  /** Deterministically release the underlying WASM state handle. */
+  dispose(): void {
+    const handle = this.#handle;
+    if (!handle) return;
+    this.#handle = undefined;
+    creditSchedulerFinalizer.unregister(this);
+    handle.free();
   }
 }

@@ -1,20 +1,10 @@
 // Monotonic deadline owner shared by the live provider and consumer drivers.
 //
-// This is the single source of truth for live-session timing policy in the
-// TypeScript SDK. It is a pure reducer over a monotonically increasing
-// millisecond value, so the same production state machine runs under the
-// production clock or a manual test clock. Durations come from the shared Rust
-// protocol constants (through the WASM bridge), never from TS literals.
-//
-// There is no total ACTIVE age limit. The reservation deadline runs only from
-// allocation to activation. An ACTIVE session uses independent peer,
-// consumption and (provider) challenge deadlines; a healthy idle session never
-// expires.
+// Delegates all phase, deadline, and action evaluation to the shared Rust
+// `LiveDeadlinesHandle` via `protocol-wasm` so Rust and TypeScript SDKs
+// execute the exact same monotonic state machine.
 
-import { liveConstants } from "../auth/protocol_wasm.ts";
-import { CreditScheduler } from "../data_plane/credit.ts";
-
-const C = liveConstants();
+import { protocolBindings } from "../auth/protocol_wasm.ts";
 
 /** Live-session phase tracked by the deadline owner. */
 export type LiveDeadlinePhase =
@@ -37,6 +27,42 @@ export type DeadlineAction =
   | "close_exchange_elapsed"
   | "cleanup_grace_elapsed";
 
+const PHASE_BY_CODE: readonly LiveDeadlinePhase[] = [
+  "offered",
+  "prepared",
+  "activating",
+  "active",
+  "draining",
+  "closing",
+  "closed",
+];
+
+const ACTION_BY_CODE: readonly (DeadlineAction | undefined)[] = [
+  undefined,
+  "reservation_expired",
+  "challenge_due",
+  "challenge_retry",
+  "peer_inactive",
+  "consumer_stalled",
+  "credit_due",
+  "close_exchange_elapsed",
+  "cleanup_grace_elapsed",
+];
+
+type WasmLiveDeadlines = ReturnType<
+  ReturnType<typeof protocolBindings>["LiveDeadlinesHandle"]["reserved"]
+>;
+
+const liveDeadlinesFinalizer = new FinalizationRegistry<WasmLiveDeadlines>(
+  (handle) => {
+    try {
+      handle.free();
+    } catch {
+      // Already freed explicitly via dispose().
+    }
+  },
+);
+
 /**
  * Internal monotonic clock dependency.
  *
@@ -57,38 +83,32 @@ export const productionLiveClock: LiveClock = {
   },
 };
 
-/** Production live-session deadline state. */
+/** Production live-session deadline state backed by shared Rust `protocol-wasm`. */
 export class LiveDeadlines {
-  #phase: LiveDeadlinePhase;
-  #reservationUntil: number | undefined;
-  #lastFreshRoundTripAt: number | undefined;
-  #nextChallengeAt: number | undefined;
-  #challengeRetryAt: number | undefined;
-  #outstandingChallenge: string | undefined;
-  #unconsumedSince: number | undefined;
-  #lastConsumptionAt: number | undefined;
-  readonly #credit = new CreditScheduler({
-    frameStep: C.ackFrameThreshold,
-    maxDelayMs: C.ackMaxDelayMs,
-  });
-  #closeUntil: number | undefined;
-  #cleanupUntil: number | undefined;
-  #tombstoneUntil: number | undefined;
-  #generation = 0;
+  #handle: WasmLiveDeadlines | undefined;
 
-  private constructor(nowMs: number, phase: LiveDeadlinePhase) {
-    this.#phase = phase;
-    this.#reservationUntil = nowMs + C.openReservationMs;
+  private constructor(handle: WasmLiveDeadlines) {
+    this.#handle = handle;
+    liveDeadlinesFinalizer.register(this, handle, this);
+  }
+
+  #requireHandle(): WasmLiveDeadlines {
+    if (!this.#handle) {
+      throw new Error("LiveDeadlines has been disposed");
+    }
+    return this.#handle;
   }
 
   /** Create one offered provider reservation with an absolute deadline. */
   static reserved(nowMs: number): LiveDeadlines {
-    return new LiveDeadlines(nowMs, "offered");
+    const bindings = protocolBindings();
+    return new LiveDeadlines(bindings.LiveDeadlinesHandle.reserved(nowMs));
   }
 
   /** Create one prepared consumer handle with an absolute deadline. */
   static prepared(nowMs: number): LiveDeadlines {
-    return new LiveDeadlines(nowMs, "prepared");
+    const bindings = protocolBindings();
+    return new LiveDeadlines(bindings.LiveDeadlinesHandle.prepared(nowMs));
   }
 
   /**
@@ -98,230 +118,128 @@ export class LiveDeadlines {
    * pump installs the same absolute deadline rather than restarting it.
    */
   static preparedUntil(deadlineMs: number): LiveDeadlines {
-    const deadlines = new LiveDeadlines(deadlineMs, "prepared");
-    deadlines.#reservationUntil = deadlineMs;
-    return deadlines;
+    const bindings = protocolBindings();
+    return new LiveDeadlines(
+      bindings.LiveDeadlinesHandle.prepared_until(deadlineMs),
+    );
   }
 
   get phase(): LiveDeadlinePhase {
-    return this.#phase;
+    return PHASE_BY_CODE[this.#requireHandle().phase()] ?? "closed";
   }
 
   get generation(): number {
-    return this.#generation;
+    return this.#requireHandle().generation();
   }
 
   outstandingChallenge(): string | undefined {
-    return this.#outstandingChallenge;
+    return this.#requireHandle().outstanding_challenge();
   }
 
   /** Enter ACTIVATING and issue one challenge to retry until answered. */
   beginActivating(nowMs: number, challengeId: string): void {
-    this.#phase = "activating";
-    this.#outstandingChallenge = challengeId;
-    this.#challengeRetryAt = nowMs + C.challengeRetryMs;
+    this.#requireHandle().begin_activating(nowMs, challengeId);
   }
 
   /** Commit ACTIVE on the first valid fresh round trip. */
   commitActive(nowMs: number, provider: boolean): void {
-    this.#phase = "active";
-    this.#reservationUntil = undefined;
-    this.#lastFreshRoundTripAt = nowMs;
-    this.#outstandingChallenge = undefined;
-    this.#challengeRetryAt = undefined;
-    this.#nextChallengeAt = provider
-      ? nowMs + C.heartbeatIntervalMs
-      : undefined;
+    this.#requireHandle().commit_active(nowMs, provider);
   }
 
   /** Record one fresh challenge answer / matching acknowledgement. */
   freshRoundTrip(nowMs: number, provider: boolean): void {
-    this.#lastFreshRoundTripAt = nowMs;
-    this.#outstandingChallenge = undefined;
-    this.#challengeRetryAt = undefined;
-    if (provider) {
-      this.#nextChallengeAt = nowMs + C.heartbeatIntervalMs;
-    }
+    this.#requireHandle().fresh_round_trip(nowMs, provider);
   }
 
   /** Install one new challenge nonce and arm its retry. */
   beginChallenge(nowMs: number, challengeId: string): void {
-    this.#outstandingChallenge = challengeId;
-    this.#challengeRetryAt = nowMs + C.challengeRetryMs;
-    this.#nextChallengeAt = undefined;
+    this.#requireHandle().begin_challenge(nowMs, challengeId);
   }
 
   /** Re-arm the retry for the same outstanding challenge. */
   rearmChallengeRetry(nowMs: number): void {
-    if (this.#outstandingChallenge !== undefined) {
-      this.#challengeRetryAt = nowMs + C.challengeRetryMs;
-    }
+    this.#requireHandle().rearm_challenge_retry(nowMs);
   }
 
   /** Record that application data became outstanding after an empty period. */
   dataAdmitted(nowMs: number): void {
-    if (this.#unconsumedSince === undefined) {
-      this.#unconsumedSince = nowMs;
-    }
+    this.#requireHandle().data_admitted(nowMs);
   }
 
   /** Record real consumption progress and arm the credit schedule. */
   noteConsumption(nowMs: number, newlyConsumed: number): void {
-    this.#lastConsumptionAt = nowMs;
-    this.#credit.notePending(nowMs, newlyConsumed, 0);
+    this.#requireHandle().note_consumption(nowMs, newlyConsumed);
   }
 
   /** Reset the consumption-stall clock without scheduling consumer credit. */
   noteStallReset(nowMs: number): void {
-    this.#lastConsumptionAt = nowMs;
+    this.#requireHandle().note_stall_reset(nowMs);
   }
 
   /** Disable the consumption deadline once nothing is outstanding. */
   outstandingCleared(): void {
-    this.#unconsumedSince = undefined;
+    this.#requireHandle().outstanding_cleared();
   }
 
   /** Record that accumulated credit was handed off. */
   creditSent(): void {
-    this.#credit.clear();
+    this.#requireHandle().credit_sent();
   }
 
   /** Wake the existing cumulative control after a local context replacement. */
   promptCredit(nowMs: number): void {
-    if (this.#phase === "active") this.#credit.force(nowMs);
+    this.#requireHandle().prompt_credit(nowMs);
   }
 
   /** Wake the existing challenge (or its retry) after provider renewal. */
   promptChallenge(nowMs: number): void {
-    if (this.#phase !== "active") return;
-    if (this.#outstandingChallenge === undefined) this.#nextChallengeAt = nowMs;
-    else this.#challengeRetryAt = nowMs;
+    this.#requireHandle().prompt_challenge(nowMs);
   }
 
   /** Consume the cleanup-grace deadline once it fired. */
   markCleanupGraceElapsed(): void {
-    this.#cleanupUntil = undefined;
+    this.#requireHandle().mark_cleanup_grace_elapsed();
   }
 
   /** Enter DRAINING after a verified normal end with queued items. */
   beginDraining(): void {
-    this.#phase = "draining";
-    this.#reservationUntil = undefined;
-    this.#nextChallengeAt = undefined;
-    this.#challengeRetryAt = undefined;
-    this.#outstandingChallenge = undefined;
+    this.#requireHandle().begin_draining();
   }
 
   /** Enter CLOSING with one absolute close exchange and one cleanup grace. */
   beginClosing(nowMs: number): void {
-    this.#phase = "closing";
-    this.#credit.clear();
-    this.#nextChallengeAt = undefined;
-    this.#challengeRetryAt = undefined;
-    this.#closeUntil = nowMs + C.closeExchangeMs;
-    this.#cleanupUntil = nowMs + C.cleanupGraceMs;
+    this.#requireHandle().begin_closing(nowMs);
   }
 
   /** Enter CLOSED, bump the generation and retain only the receipt window. */
   closed(nowMs: number): void {
-    this.#phase = "closed";
-    this.#reservationUntil = undefined;
-    this.#lastFreshRoundTripAt = undefined;
-    this.#nextChallengeAt = undefined;
-    this.#challengeRetryAt = undefined;
-    this.#outstandingChallenge = undefined;
-    this.#unconsumedSince = undefined;
-    this.#credit.clear();
-    this.#closeUntil = undefined;
-    this.#cleanupUntil = undefined;
-    this.#tombstoneUntil = nowMs + C.tombstoneMs;
-    this.#generation += 1;
+    this.#requireHandle().closed(nowMs);
   }
 
   /** Return whether the bounded receipt has expired. */
   tombstoneExpired(nowMs: number): boolean {
-    return this.#tombstoneUntil !== undefined && nowMs >= this.#tombstoneUntil;
+    return this.#requireHandle().tombstone_expired(nowMs);
   }
 
   /** Return the earliest pending deadline, if any. */
   nextDue(): number | undefined {
-    let due: number | undefined;
-    const consider = (candidate: number | undefined) => {
-      if (candidate === undefined) return;
-      due = due === undefined ? candidate : Math.min(due, candidate);
-    };
-    switch (this.#phase) {
-      case "offered":
-      case "prepared":
-      case "activating":
-        consider(this.#reservationUntil);
-        consider(this.#challengeRetryAt);
-        break;
-      case "active":
-        consider(this.#challengeRetryAt);
-        consider(this.#nextChallengeAt);
-        consider(this.#peerDeadline());
-        consider(this.#consumptionDeadline());
-        consider(this.#credit.nextDue());
-        break;
-      case "draining":
-        consider(this.#consumptionDeadline());
-        break;
-      case "closing":
-        consider(this.#closeUntil);
-        consider(this.#cleanupUntil);
-        break;
-      case "closed":
-        break;
-    }
-    return due;
+    const due = this.#requireHandle().next_due();
+    return Number.isNaN(due) ? undefined : due;
   }
 
   /** Evaluate the next due action at `nowMs`. */
   evaluate(nowMs: number): DeadlineAction | undefined {
-    switch (this.#phase) {
-      case "offered":
-      case "prepared":
-      case "activating":
-        if (due(this.#reservationUntil, nowMs)) return "reservation_expired";
-        if (due(this.#challengeRetryAt, nowMs)) return "challenge_retry";
-        break;
-      case "active":
-        if (due(this.#peerDeadline(), nowMs)) return "peer_inactive";
-        if (due(this.#consumptionDeadline(), nowMs)) return "consumer_stalled";
-        if (due(this.#challengeRetryAt, nowMs)) return "challenge_retry";
-        if (due(this.#nextChallengeAt, nowMs)) return "challenge_due";
-        if (this.#credit.isDue(nowMs)) return "credit_due";
-        break;
-      case "draining":
-        if (due(this.#consumptionDeadline(), nowMs)) return "consumer_stalled";
-        break;
-      case "closing":
-        if (due(this.#closeUntil, nowMs)) return "close_exchange_elapsed";
-        if (due(this.#cleanupUntil, nowMs)) return "cleanup_grace_elapsed";
-        break;
-      case "closed":
-        break;
-    }
-    return undefined;
+    return ACTION_BY_CODE[this.#requireHandle().evaluate(nowMs)];
   }
 
-  #peerDeadline(): number | undefined {
-    return this.#lastFreshRoundTripAt === undefined
-      ? undefined
-      : this.#lastFreshRoundTripAt + C.peerInactivityMs;
+  /** Deterministically release the underlying WASM state handle. */
+  dispose(): void {
+    const handle = this.#handle;
+    if (!handle) return;
+    this.#handle = undefined;
+    liveDeadlinesFinalizer.unregister(this);
+    handle.free();
   }
-
-  #consumptionDeadline(): number | undefined {
-    if (this.#unconsumedSince === undefined) return undefined;
-    const last = this.#lastConsumptionAt ?? this.#unconsumedSince;
-    const start = Math.max(this.#unconsumedSince, last);
-    return start + C.consumerStallMs;
-  }
-}
-
-function due(deadlineMs: number | undefined, nowMs: number): boolean {
-  return deadlineMs !== undefined && nowMs >= deadlineMs;
 }
 
 /**

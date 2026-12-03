@@ -248,8 +248,7 @@ fn connection_kick_rejects_wrong_id_kind() {
     let input = AuthConnectionsKickRequest {
         attachment_id: trellis_protocol::model::Ulid::generate_for(
             trellis_protocol::model::IdKind::OauthGrant,
-        )
-        .into(),
+        ),
         idempotency_key: trellis_protocol::model::Ulid::generate_for(
             trellis_protocol::model::IdKind::IdempotencyKey,
         )

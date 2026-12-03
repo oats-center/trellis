@@ -197,20 +197,13 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
     provider.register_service_updates_list(move |context, input| {
         let store = Arc::clone(&list_store);
         async move {
+            use super::repository::ServiceUpdateRepository as _;
             let actor =
                 caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
-            blocking(move || {
-                store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManagePrincipals,
-                    )?;
-                    read_updates(connection, &store, &input)
-                })
-            })
-            .await
-            .map_err(rpc_error)
+            store
+                .list_service_updates(&actor, &input)
+                .await
+                .map_err(rpc_error)
         }
     });
     let get_store = Arc::clone(&store);
@@ -1716,7 +1709,7 @@ pub(super) fn read_update(
     })
 }
 
-fn read_updates(
+pub(super) fn read_updates(
     connection: &Connection,
     store: &SqliteAuthorizationStore,
     input: &AuthServiceUpdatesListRequest,

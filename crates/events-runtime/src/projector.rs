@@ -135,7 +135,7 @@ pub async fn start_events_projector(
     let task = tokio::spawn(async move {
         // A database another process holds locked, or a passing I/O error,
         // fails a store step; the step is tried again after a growing wait.
-        let mut backoff = trellis_rs::__internal::Backoff::default();
+        let mut backoff = trellis_runtime_support::Backoff::default();
         loop {
             let mut batch = Vec::new();
             let mut messages = consumer
@@ -203,7 +203,7 @@ pub async fn start_events_projector(
 /// projector when the database itself is unusable.
 async fn retry(
     error: EventsStoreError,
-    backoff: &mut trellis_rs::__internal::Backoff,
+    backoff: &mut trellis_runtime_support::Backoff,
 ) -> Result<(), ServerError> {
     if error.database_unusable() {
         return Err(ServerError::Internal(format!(

@@ -151,16 +151,16 @@ pub async fn start_worker_presence_projector(
             // error, fails the heartbeat; recording it again is harmless. One
             // the store refuses for good is dropped, so the ones after it are
             // recorded.
-            let recorded = trellis_rs::__internal::retry(
-                trellis_rs::__internal::Backoff::default(),
+            let recorded = trellis_runtime_support::retry(
+                trellis_runtime_support::Backoff::default(),
                 || std::future::ready(project_worker_heartbeat(&store, &heartbeat)),
                 |error: &SqliteJobsStoreError| {
                     if error.database_unusable() {
-                        trellis_rs::__internal::Failure::Unusable
+                        trellis_runtime_support::Failure::Unusable
                     } else if error.transient() {
-                        trellis_rs::__internal::Failure::Transient
+                        trellis_runtime_support::Failure::Transient
                     } else {
-                        trellis_rs::__internal::Failure::Permanent
+                        trellis_runtime_support::Failure::Permanent
                     }
                 },
                 |error, delay| {
@@ -178,14 +178,14 @@ pub async fn start_worker_presence_projector(
             .await;
             match recorded {
                 Ok(_) => {}
-                Err(trellis_rs::__internal::Halted::Unusable(error)) => {
+                Err(trellis_runtime_support::Halted::Unusable(error)) => {
                     return Err(ServerError::Internal(format!(
                         "the Jobs database is unusable: {error}"
                     )));
                 }
                 Err(
-                    trellis_rs::__internal::Halted::Permanent(error)
-                    | trellis_rs::__internal::Halted::Stopped(error),
+                    trellis_runtime_support::Halted::Permanent(error)
+                    | trellis_runtime_support::Halted::Stopped(error),
                 ) => {
                     tracing::error!(
                         %error,

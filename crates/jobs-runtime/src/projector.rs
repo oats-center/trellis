@@ -173,7 +173,7 @@ pub async fn start_jobs_projector(
             // A database another process holds locked, or a passing I/O
             // error, fails the batch; projecting it again changes nothing
             // already committed, so the same batch is retried.
-            let mut backoff = trellis_rs::__internal::Backoff::default();
+            let mut backoff = trellis_runtime_support::Backoff::default();
             let projected = loop {
                 let (batch_store, events) = (store.clone(), events.clone());
                 let result = tokio::task::spawn_blocking(move || {
