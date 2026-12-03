@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 miette.workspace = true
-trellis-idl = { path = "../idl", version = "0.101.0" }
+trellis-idl = { path = "../idl", version = "0.101.1" }
 
 [lints]
 workspace = true

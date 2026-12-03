@@ -8,6 +8,14 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.101.1] - 2026-12-03
+
+### Fixed
+
+- **Service-update resource materialization (#211):** Treated an already-`ready` resource allocation matching the exact `(allocation_id, physical_id, binding_revision)` as idempotently completed instead of returning `Conflict` when a slow foreground service update finishes after the background reconciliation worker.
+- **TypeScript strict input codegen (#212):** Allocated a collision-free `*StrictInput` type name instead of falling back to the open output model when a package declares both `Foo` and `FooInput`, preserving compile-time excess-property checks on request literals.
+- **Jobs CLI state filters (#213):** Accepted `skipped`, `stale`, `expired`, and `dismissed` in `trellis jobs list --state`, matching all eleven `Jobs.Query` states supported by the server.
+
 ## [0.101.0] - 2026-12-03
 
 ### Added

@@ -1,6 +1,6 @@
 {
   "name": "@oatscenter/trellis-svelte",
-  "version": "0.101.0",
+  "version": "0.101.1",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
@@ -15,8 +15,8 @@
     "build": "svelte-package --input src --output npm && node scripts/build_npm.ts"
   },
   "dependencies": {
-    "@oatscenter/trellis": "0.101.0",
-    "@oatscenter/result": "0.101.0"
+    "@oatscenter/trellis": "0.101.1",
+    "@oatscenter/result": "0.101.1"
   },
   "peerDependencies": {
     "svelte": "^5.0.0"
