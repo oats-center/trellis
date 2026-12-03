@@ -48,7 +48,7 @@ A script can also send the generated request as JSON. Save it as
   "development": true,
   "redirectUris": ["http://localhost:5173/login"],
   "impliedConsent": [],
-  "idempotencyKey": "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+  "idempotencyKey": "IK01ARZ3NDEKTSV4RRFFQ69G5FAV"
 }
 ```
 

@@ -975,18 +975,24 @@ try {
     let waitingPump: Promise<void> | undefined;
     if (lane === "waiting-operations") {
       waitingObserver = await runtime.connectNats();
-      const directSub = waitingObserver.subscribe("$JS.API.DIRECT.GET.KV_>");
+      const directSub = waitingObserver.subscribe("$JS.API.DIRECT.GET.>");
       const streamMsgSub = waitingObserver.subscribe(
-        "$JS.API.STREAM.MSG.GET.KV_>",
+        "$JS.API.STREAM.MSG.GET.>",
       );
       const kvEventsSub = waitingObserver.subscribe("$KV.>");
       waitingPump = Promise.all([
         (async () => {
-          for await (const _msg of directSub) directGetTimes.push(Date.now());
+          for await (const msg of directSub) {
+            if (msg.subject.split(".")[4]?.startsWith("KV_")) {
+              directGetTimes.push(Date.now());
+            }
+          }
         })(),
         (async () => {
-          for await (const _msg of streamMsgSub) {
-            streamMsgGetTimes.push(Date.now());
+          for await (const msg of streamMsgSub) {
+            if (msg.subject.split(".")[5]?.startsWith("KV_")) {
+              streamMsgGetTimes.push(Date.now());
+            }
           }
         })(),
         (async () => {

@@ -253,4 +253,12 @@ test("opening with a malformed scope reports which field is invalid", async () =
   });
   assert.equal(issuer.error?.reason, "InvalidScope");
   assert.match(issuer.error?.message ?? "", /issuer 'http:\/\/trellis/);
+  for (const wrongInstanceId of [newId("oauthGrant"), ulid()]) {
+    const wrongKind = await NativeOAuthClient.open({
+      scope: { ...scope, instanceId: wrongInstanceId },
+      trust,
+    });
+    assert.equal(wrongKind.error?.reason, "InvalidScope");
+    assert.match(wrongKind.error?.message ?? "", /instanceId/);
+  }
 });

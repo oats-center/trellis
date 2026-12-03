@@ -358,6 +358,15 @@ impl SqliteAuthorizationStore {
                             .ok_or(AuthError::Denied)?;
                         super::framework_storage::delete_operations(self, notices, deployment).await
                     }
+                    "resource_reconcile" => {
+                        super::service_updates::process_resource_reconcile(
+                            self,
+                            notices,
+                            &effect.payload,
+                            now,
+                        )
+                        .await
+                    }
                     _ => Err(AuthError::Invalid("unknown committed effect".into())),
                 }
             }

@@ -1,10 +1,10 @@
 import { isIP } from "node:net";
-import { err, ok, type Result } from "@oatscenter/result";
+import { err, isErr, ok, type Result } from "@oatscenter/result";
 import { z } from "zod";
 import { fromPublic } from "@nats-io/nkeys";
 import type { RuntimeAuthorizationTrust } from "../auth/authority.ts";
 import { base64urlDecode, base64urlEncode, sha256 } from "../auth/utils.ts";
-import { codecs } from "../generated_support.ts";
+import { parseId } from "../values.ts";
 import { AuthError } from "../errors/AuthError.ts";
 import { boundedJson, usableNonce } from "../auth/oauth_core.ts";
 import {
@@ -120,7 +120,8 @@ export async function discoverNativeOAuth(
     const metadata = metadataSchema.parse(await boundedJson(response));
     if (metadata.issuer !== issuer)
       throw new AuthError({ reason: "InvalidIssuer" });
-    codecs.ulid.decode(metadata.trellis.trellisInstanceId);
+    if (isErr(parseId(metadata.trellis.trellisInstanceId, "installation")))
+      throw new AuthError({ reason: "InvalidIssuer" });
     if (
       !metadata.trellis.transportAudience.startsWith("A") ||
       fromPublic(metadata.trellis.transportAudience).getPublicKey() !==

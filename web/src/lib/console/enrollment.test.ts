@@ -40,5 +40,6 @@ test("sub-hour and fractional retirement durations format cleanly and preserve e
   const ninetyMinutes = hoursFromRetirementSeconds(5400);
   assert.equal(ninetyMinutes, 1.5);
   assert.equal(secondsFromRetirementHours(ninetyMinutes, 5400), 5400);
+  assert.equal(secondsFromRetirementHours(0.75, 1800), 2700);
   assert.equal(secondsFromRetirementHours(2, 5400), 7200);
 });

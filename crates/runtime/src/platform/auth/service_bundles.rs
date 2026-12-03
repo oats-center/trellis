@@ -598,7 +598,19 @@ impl Read for SpoolReader {
 
 /// An async reader of a spool's plaintext, decrypted on the blocking pool.
 pub(super) fn spool_reader(spool: Arc<Spool>) -> tokio::io::DuplexStream {
+    checked_spool_reader(spool).0
+}
+
+/// An async reader of a spool's plaintext paired with a completion signal that
+/// reports any producer open/read I/O error instead of letting it look like EOF.
+fn checked_spool_reader(
+    spool: Arc<Spool>,
+) -> (
+    tokio::io::DuplexStream,
+    tokio::sync::oneshot::Receiver<Result<u64, String>>,
+) {
     let (reader, mut writer) = tokio::io::duplex(4 * CHUNK);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         use tokio::io::AsyncWriteExt as _;
@@ -606,28 +618,68 @@ pub(super) fn spool_reader(spool: Arc<Spool>) -> tokio::io::DuplexStream {
             Ok(source) => source,
             Err(error) => {
                 tracing::warn!(%error, "cannot open an export's spool");
+                let _ = done_tx.send(Err(error.to_string()));
                 return;
             }
         };
         let mut buffer = vec![0; CHUNK];
+        let mut total = 0u64;
         loop {
             match source.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(read) => {
+                    total = total.saturating_add(read as u64);
                     if handle.block_on(writer.write_all(&buffer[..read])).is_err() {
+                        let _ = done_tx.send(Err("spool consumer closed early".into()));
                         return;
                     }
                 }
                 Err(error) => {
-                    // The transfer then ends short and the download fails.
                     tracing::warn!(%error, "cannot read an export's spool");
+                    let _ = done_tx.send(Err(error.to_string()));
                     return;
                 }
             }
         }
-        let _ = handle.block_on(writer.shutdown());
+        if let Err(error) = handle.block_on(writer.shutdown()) {
+            let _ = done_tx.send(Err(error.to_string()));
+            return;
+        }
+        let _ = done_tx.send(Ok(total));
     });
-    reader
+    (reader, done_rx)
+}
+
+async fn finish_spool_read(
+    done: tokio::sync::oneshot::Receiver<Result<u64, String>>,
+    context: &str,
+) -> Result<u64, AuthError> {
+    match done.await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(message)) => Err(io(std::io::Error::other(format!(
+            "{context}: spool read failed: {message}"
+        )))),
+        Err(_) => Err(io(std::io::Error::other(format!(
+            "{context}: spool reader terminated unexpectedly"
+        )))),
+    }
+}
+
+fn remaining_ttl_header(
+    timestamp: OffsetDateTime,
+    ttl_ms: i64,
+    now_utc: OffsetDateTime,
+) -> Option<String> {
+    if ttl_ms <= 0 {
+        return None;
+    }
+    let expires_at = timestamp.checked_add(time::Duration::milliseconds(ttl_ms))?;
+    let remaining_ms = (expires_at - now_utc).whole_milliseconds();
+    if remaining_ms <= 0 {
+        return None;
+    }
+    let remaining_secs = ((remaining_ms + 999) / 1000).max(1);
+    Some(format!("{remaining_secs}s"))
 }
 
 enum SpoolWriteMsg {
@@ -4158,6 +4210,7 @@ async fn create_resource_stream(
     let max_age = Duration::from_millis(
         u64::try_from(resource.config.ttl_ms.unwrap_or(0)).map_err(|_| AuthError::Unavailable)?,
     );
+    let allow_message_ttl = resource.config.ttl_ms.unwrap_or(0) > 0;
     let config = if resource.kind == "kv" {
         stream::Config {
             name: stream_name.to_owned(),
@@ -4165,6 +4218,7 @@ async fn create_resource_stream(
             subjects: vec![format!("$KV.{bucket}.>")],
             max_messages_per_subject: resource.config.history.unwrap_or(1),
             max_age,
+            allow_message_ttl,
             storage: stream::StorageType::File,
             allow_rollup: true,
             deny_delete: true,
@@ -4181,6 +4235,7 @@ async fn create_resource_stream(
             description: Some(marker),
             subjects: vec![format!("$O.{bucket}.C.>"), format!("$O.{bucket}.M.>")],
             max_age,
+            allow_message_ttl,
             storage: stream::StorageType::File,
             num_replicas: replicas,
             discard: stream::DiscardPolicy::New,
@@ -4208,16 +4263,19 @@ async fn import_kv_stream(
     let bucket = bucket(resource);
     let ttl_ms = resource.config.ttl_ms.unwrap_or(0);
     let context = format!("kv {}", resource.name);
-    let mut reader = tokio::io::BufReader::new(spool_reader(spool));
+    let (spool_stream, spool_done) = checked_spool_reader(spool);
+    let mut reader = tokio::io::BufReader::new(spool_stream);
     let mut scratch = Vec::with_capacity(CHUNK);
     let mut acks = VecDeque::with_capacity(INFLIGHT_KV);
     while let Some(header) =
         read_record_header_async::<_, KvEntryHeader>(&mut reader, &mut scratch, &context).await?
     {
-        if parse_rfc3339(&header.created_at).is_some_and(|ts| is_expired(ts, ttl_ms, now_utc)) {
+        let created = parse_rfc3339(&header.created_at);
+        if created.is_some_and(|ts| is_expired(ts, ttl_ms, now_utc)) {
             drain_exact_async(&mut reader, &mut scratch, header.size, &context).await?;
             continue;
         }
+        let ttl_header = created.and_then(|ts| remaining_ttl_header(ts, ttl_ms, now_utc));
         let subject = format!("$KV.{bucket}.{}", header.key);
         let ack = match header.operation {
             KvEntryOperation::Put => {
@@ -4232,14 +4290,26 @@ async fn import_kv_stream(
                         }
                     })?;
                 }
-                jetstream
-                    .publish(subject, payload.into())
-                    .await
-                    .map_err(broker)?
+                if let Some(ttl) = ttl_header {
+                    let mut headers = async_nats::HeaderMap::new();
+                    headers.insert("Nats-TTL", ttl.as_str());
+                    jetstream
+                        .publish_with_headers(subject, headers, payload.into())
+                        .await
+                        .map_err(broker)?
+                } else {
+                    jetstream
+                        .publish(subject, payload.into())
+                        .await
+                        .map_err(broker)?
+                }
             }
             KvEntryOperation::Delete => {
                 let mut headers = async_nats::HeaderMap::new();
                 headers.insert("KV-Operation", "DEL");
+                if let Some(ttl) = ttl_header {
+                    headers.insert("Nats-TTL", ttl.as_str());
+                }
                 jetstream
                     .publish_with_headers(subject, headers, Vec::new().into())
                     .await
@@ -4249,6 +4319,9 @@ async fn import_kv_stream(
                 let mut headers = async_nats::HeaderMap::new();
                 headers.insert("KV-Operation", "PURGE");
                 headers.insert(async_nats::header::NATS_ROLLUP, "sub");
+                if let Some(ttl) = ttl_header {
+                    headers.insert("Nats-TTL", ttl.as_str());
+                }
                 jetstream
                     .publish_with_headers(subject, headers, Vec::new().into())
                     .await
@@ -4257,6 +4330,7 @@ async fn import_kv_stream(
         };
         push_ack(&mut acks, ack, INFLIGHT_KV).await?;
     }
+    finish_spool_read(spool_done, &context).await?;
     drain_acks(&mut acks).await
 }
 
@@ -4270,7 +4344,8 @@ async fn import_store_stream(
     let bucket = bucket(resource);
     let ttl_ms = resource.config.ttl_ms.unwrap_or(0);
     let context = format!("store {}", resource.name);
-    let mut reader = tokio::io::BufReader::new(spool_reader(spool));
+    let (spool_stream, spool_done) = checked_spool_reader(spool);
+    let mut reader = tokio::io::BufReader::new(spool_stream);
     let mut scratch = Vec::with_capacity(CHUNK);
     let mut acks = VecDeque::with_capacity(INFLIGHT_STORE_CHUNKS);
     while let Some(header) =
@@ -4282,6 +4357,7 @@ async fn import_store_stream(
             drain_exact_async(&mut reader, &mut scratch, header.size, &context).await?;
             continue;
         }
+        let ttl_header = modified.and_then(|ts| remaining_ttl_header(ts, ttl_ms, now_utc));
         let expected_sha256 = decode_sha256_hex(&header.sha256)
             .ok_or_else(|| damaged(format!("{context}: invalid object SHA-256")))?;
         let size = usize::try_from(header.size).map_err(|_| AuthError::Unavailable)?;
@@ -4302,10 +4378,19 @@ async fn import_store_stream(
                 }
             })?;
             hasher.update(&chunk);
-            let ack = jetstream
-                .publish(chunk_subject.clone(), chunk.freeze())
-                .await
-                .map_err(broker)?;
+            let ack = if let Some(ttl) = ttl_header.as_deref() {
+                let mut chunk_headers = async_nats::HeaderMap::new();
+                chunk_headers.insert("Nats-TTL", ttl);
+                jetstream
+                    .publish_with_headers(chunk_subject.clone(), chunk_headers, chunk.freeze())
+                    .await
+                    .map_err(broker)?
+            } else {
+                jetstream
+                    .publish(chunk_subject.clone(), chunk.freeze())
+                    .await
+                    .map_err(broker)?
+            };
             push_ack(&mut acks, ack, INFLIGHT_STORE_CHUNKS).await?;
             remaining -= count as u64;
             chunks += 1;
@@ -4352,6 +4437,9 @@ async fn import_store_stream(
         let payload = serde_json::to_vec(&info)?;
         let mut meta_headers = async_nats::HeaderMap::new();
         meta_headers.insert(async_nats::header::NATS_ROLLUP, "sub");
+        if let Some(ttl) = ttl_header.as_deref() {
+            meta_headers.insert("Nats-TTL", ttl);
+        }
         jetstream
             .publish_with_headers(
                 format!("$O.{bucket}.M.{}", URL_SAFE.encode(&header.key)),
@@ -4363,6 +4451,7 @@ async fn import_store_stream(
             .await
             .map_err(broker)?;
     }
+    finish_spool_read(spool_done, &context).await?;
     Ok(())
 }
 
@@ -4380,7 +4469,8 @@ async fn import_jobs_stream(
         }
     }
     let replay_id = ulid::Ulid::generate();
-    let mut reader = tokio::io::BufReader::new(spool_reader(spool));
+    let (spool_stream, spool_done) = checked_spool_reader(spool);
+    let mut reader = tokio::io::BufReader::new(spool_stream);
     let mut line = Vec::new();
     let mut acks = VecDeque::with_capacity(INFLIGHT_KV);
     let mut line_index = 0u64;
@@ -4416,6 +4506,7 @@ async fn import_jobs_stream(
             .map_err(broker)?;
         push_ack(&mut acks, ack, INFLIGHT_KV).await?;
     }
+    finish_spool_read(spool_done, JOBS).await?;
     drain_acks(&mut acks).await
 }
 
@@ -4629,5 +4720,46 @@ mod tests {
                 .to_string();
             assert!(refused.contains(says), "{made} into {here}: {refused}");
         }
+    }
+
+    #[test]
+    fn remaining_ttl_header_preserves_whole_second_lifetime_and_omits_expired() {
+        use super::{remaining_ttl_header, OffsetDateTime};
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap();
+        let created = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        // 30s TTL with 10s elapsed -> 20s remaining
+        assert_eq!(
+            remaining_ttl_header(created, 30_000, now).as_deref(),
+            Some("20s")
+        );
+        // Sub-second remaining rounds up to minimum 1s required by NATS Nats-TTL
+        assert_eq!(
+            remaining_ttl_header(created, 10_250, now).as_deref(),
+            Some("1s")
+        );
+        // Already expired or disabled TTL returns None
+        assert_eq!(remaining_ttl_header(created, 10_000, now), None);
+        assert_eq!(remaining_ttl_header(created, 0, now), None);
+    }
+
+    #[tokio::test]
+    async fn checked_spool_reader_reports_io_failure_instead_of_clean_eof() {
+        use super::{checked_spool_reader, finish_spool_read, Spool};
+        use std::io::Write as _;
+        use tokio::io::AsyncReadExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (spool, mut writer) = Spool::create(dir.path()).unwrap();
+        writer.write_all(b"first chunk of data").unwrap();
+        writer.finish().unwrap();
+        // Corrupt the encrypted spool file on disk so decryption fails mid-read.
+        std::fs::write(&spool.path, b"corrupted").unwrap();
+        let (mut reader, done) = checked_spool_reader(spool);
+        let mut out = Vec::new();
+        let _ = reader.read_to_end(&mut out).await;
+        let result = finish_spool_read(done, "test-spool").await;
+        assert!(
+            result.is_err(),
+            "corrupted spool must fail instead of returning clean EOF"
+        );
     }
 }
