@@ -8,6 +8,13 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.101.2] - 2026-12-03
+
+### Fixed
+
+- **Suspended browser tab recovery:** Added 25-second WebSocket keepalive pings (`maxPingOut: 2`) and deduplicated `visibilitychange`, `online`, and `pageshow` wake-up liveness probes (`nc.rtt()` with a 3-second timeout) in `@oatscenter/trellis` so half-open sockets after background tab suspension close and recover immediately instead of hanging RPCs until `trellis.request.timeout`, and triggered authority renewal on wake when near or past expiry.
+- **TypeScript barrel input export stability (#214):** Pre-reserved every non-colliding default `{Name}Input` barrel export before allocating `*StrictInput` fallback names so a fallback for `Foo` cannot steal `FooStrictInput` from `FooStrict`.
+
 ## [0.101.1] - 2026-12-03
 
 ### Fixed
