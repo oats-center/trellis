@@ -8,6 +8,13 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.101.3] - 2026-12-04
+
+### Fixed
+
+- **Browser wake/logout race (#215):** Handled rejections on the detached browser wake liveness probe in `@oatscenter/trellis` so closing or logging out while a wake probe is awaiting attachment classification never emits an unhandled promise rejection.
+- **IDL nullable alias cycle tracking:** Persisted visited alias tracking across the entire `unwrap_nullable` resolution loop in `trellis-idl` compatibility checks so cycles through nullable aliases cannot reset cycle detection.
+
 ## [0.101.2] - 2026-12-03
 
 ### Fixed
