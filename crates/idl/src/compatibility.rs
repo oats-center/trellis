@@ -568,8 +568,8 @@ fn nominal_type_mismatch(
 fn resolve_expression<'a>(
     mut expr: &'a TypeExpression,
     graph: &'a PackageGraph,
+    seen: &mut BTreeSet<TypeRef>,
 ) -> Option<&'a TypeExpression> {
-    let mut seen = BTreeSet::new();
     while let TypeExpression::Named(reference) = expr {
         let definition = graph
             .package(&reference.package)?
@@ -593,8 +593,9 @@ fn unwrap_nullable<'a>(
     graph: &'a PackageGraph,
 ) -> Option<(&'a TypeExpression, bool)> {
     let mut nullable = false;
+    let mut seen = BTreeSet::new();
     loop {
-        expr = resolve_expression(expr, graph)?;
+        expr = resolve_expression(expr, graph, &mut seen)?;
         if let TypeExpression::Nullable(inner) = expr {
             nullable = true;
             expr = inner;

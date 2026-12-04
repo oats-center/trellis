@@ -821,9 +821,13 @@ export async function connectAdmitted(options: {
           if (timer !== undefined) clearTimeout(timer);
           lease.release();
         }
-      })().finally(() => {
-        wakeProbeTask = undefined;
-      });
+      })()
+        .catch(() => {
+          /* expected if the connection closed mid-probe; recovery/closed() owns terminal state */
+        })
+        .finally(() => {
+          wakeProbeTask = undefined;
+        });
     };
     const browserGlobals = globalThis as BrowserWakeGlobals;
     const onVisibilityChange = () => {
