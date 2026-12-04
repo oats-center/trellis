@@ -851,7 +851,7 @@ export function createJobsFacade<
                 : manager;
               const created = await submissionManager.create(
                 queueType,
-                payload,
+                payload === undefined ? {} : payload,
               );
               return Result.ok(
                 createJobRef({
@@ -915,7 +915,7 @@ export function createJobsFacade<
                 : manager;
               const outcome = await submissionManager.submit(
                 queueType,
-                payload,
+                payload === undefined ? {} : payload,
               );
               if (outcome.kind === "accepted") {
                 return Result.ok({
@@ -1139,6 +1139,7 @@ export function createJobsFacade<
                   () => job.isCancelled(),
                   {
                     heartbeat: () => wrapVoidTask(() => job.heartbeat()),
+                    trigger: job.job().trigger,
                     progress: (value: JobProgress) =>
                       wrapVoidTask(() => job.updateProgress(value)),
                     log: (entry: JobLogEntry) =>

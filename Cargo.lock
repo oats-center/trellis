@@ -2421,6 +2421,7 @@ checksum = "175dc66334db3b9ab9985bf8b61cfed50dc16d20964bb47f9e479adcae984a7f"
 dependencies = [
  "jiff-core",
  "jiff-static",
+ "jiff-tzdb",
  "jiff-tzdb-platform",
  "log",
  "portable-atomic",
@@ -6293,6 +6294,7 @@ dependencies = [
  "tar",
  "toml",
  "trellis-protocol",
+ "trellis-runtime-support",
 ]
 
 [[package]]
@@ -6315,6 +6317,7 @@ dependencies = [
  "trellis-rs",
  "trellis-runtime-apis",
  "trellis-runtime-support",
+ "ulid",
 ]
 
 [[package]]
@@ -6507,8 +6510,8 @@ dependencies = [
 name = "trellis-runtime-support"
 version = "0.101.3"
 dependencies = [
+ "jiff",
  "tokio",
- "tracing",
 ]
 
 [[package]]

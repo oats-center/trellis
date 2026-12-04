@@ -15,6 +15,7 @@
   import BulkActionBar from "$lib/components/BulkActionBar.svelte";
   import BulkResult from "$lib/components/BulkResult.svelte";
   import ConfirmationModal from "$lib/components/ConfirmationModal.svelte";
+  import JobsSchedulesPanel from "$lib/components/JobsSchedulesPanel.svelte";
   import DataTable from "$lib/components/DataTable.svelte";
   import ColumnChart from "$lib/components/ColumnChart.svelte";
   import LoadingState from "$lib/components/LoadingState.svelte";
@@ -73,7 +74,7 @@
     | "failed"
     | "dead"
     | "backlog";
-  type View = "overview" | "log";
+  type View = "overview" | "log" | "schedules";
   type Measure = "completed" | "submitted" | "started" | "failed" | "retried";
   type TypeStats = apis.jobs.MetricsOutput["summary"][number];
   type JobPathname = `/admin/jobs/${string}` & {};
@@ -120,6 +121,7 @@
   const views: Array<{ value: View; label: string }> = [
     { value: "overview", label: "Overview" },
     { value: "log", label: "Job list" },
+    { value: "schedules", label: "Schedules" },
   ];
   const measures: Array<{ value: Measure; label: string; unit: string }> = [
     { value: "completed", label: "Finished", unit: "jobs finished" },
@@ -231,8 +233,9 @@
   });
 
   function viewOf(url: URL): View {
-    return url.searchParams.get("view") === "list" ||
-      url.searchParams.has("focus")
+    const param = url.searchParams.get("view");
+    if (param === "schedules") return "schedules";
+    return param === "list" || url.searchParams.has("focus")
       ? "log"
       : "overview";
   }
@@ -241,7 +244,13 @@
     if (next === view) return;
     view = next;
     const base = resolve("/admin/jobs");
-    await goto(next === "log" ? `${base}?view=list` : base, {
+    const target =
+      next === "log"
+        ? `${base}?view=list`
+        : next === "schedules"
+          ? `${base}?view=schedules`
+          : base;
+    await goto(target, {
       noScroll: true,
       keepFocus: true,
     });
@@ -1252,7 +1261,9 @@
     />
   {/if}
 
-  {#if view === "overview" && !loading && !unavailableMessage}
+  {#if view === "schedules" && !unavailableMessage}
+    <JobsSchedulesPanel />
+  {:else if view === "overview" && !loading && !unavailableMessage}
     <div class="jobs-overview">
       <Panel title="Activity">
         {#snippet actions()}<span class="text-sm text-base-content/60"

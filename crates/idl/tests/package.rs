@@ -2119,3 +2119,109 @@ fn error_payloads_require_models_and_reserve_envelope_fields() {
         );
     }
 }
+
+#[test]
+fn job_schedule_compiles_round_trips_and_validates_rules() {
+    let valid_source = r#"
+model CleanupPayload {
+  batchSize: uint32;
+  dryRun?: bool;
+}
+model OptionalPayload {
+  note?: string;
+}
+service Maintenance {
+  job nightlyCleanup {
+    title "Nightly cleanup";
+    description "Purge expired temp records.";
+    payload CleanupPayload;
+    schedule {
+      cron "0 2 * * *";
+      timezone "America/New_York";
+      overlap skip;
+      misfire coalesce;
+      payload { batchSize: 500, dryRun: false };
+    }
+  }
+  job heartbeat {
+    title "Heartbeat";
+    description "Unit-payload scheduled job.";
+    schedule {
+      every 5s;
+      overlap queue;
+    }
+  }
+  job optionalPayloadJob {
+    title "Optional payload";
+    description "All-optional payload without schedule literal.";
+    payload OptionalPayload;
+    schedule {
+      every 1m;
+    }
+  }
+}
+"#;
+    let graph = compile_project(
+        &manifest(&[("main", "main.trellis")]),
+        vec![source("main", "main.trellis", valid_source)],
+        BTreeMap::new(),
+    )
+    .expect("valid scheduled jobs compile");
+
+    let canonical = canonical_package(&graph, graph.root(), CanonicalMode::Presentation).unwrap();
+    let round_tripped = compile_project(
+        &manifest(&[("main", "main.trellis")]),
+        vec![source("main", "main.trellis", &canonical)],
+        BTreeMap::new(),
+    )
+    .expect("canonical scheduled jobs recompile");
+    assert_eq!(graph.root_digest(), round_tripped.root_digest());
+
+    let invalid_cases = [
+        (
+            "service S { job j { title \"J\"; description \"J.\"; } }",
+            "requires a 'payload'",
+        ),
+        (
+            "service S { job j { title \"J\"; description \"J.\"; schedule { every 500ms; } } }",
+            "at least 1s",
+        ),
+        (
+            "service S { job j { title \"J\"; description \"J.\"; schedule { every 5s; timezone \"UTC\"; } } }",
+            "cannot declare 'timezone'",
+        ),
+        (
+            "service S { job j { title \"J\"; description \"J.\"; schedule { cron \"0 2 * * *\"; every 5s; } } }",
+            "both 'cron' and 'every'",
+        ),
+        (
+            "service S { job j { title \"J\"; description \"J.\"; schedule { cron \"99 * * * *\"; } } }",
+            "invalid job schedule cron",
+        ),
+        (
+            "service S { job j { title \"J\"; description \"J.\"; schedule { cron \"0 2 * * *\"; timezone \"Mars/Phobos\"; } } }",
+            "unknown IANA timezone",
+        ),
+        (
+            "model Req { id: string; } service S { job j { title \"J\"; description \"J.\"; payload Req; schedule { every 5s; } } }",
+            "declares a payload type with required fields",
+        ),
+        (
+            "model Req { id: string; } service S { job j { title \"J\"; description \"J.\"; payload Req; schedule { every 5s; payload { id: 123 }; } } }",
+            "does not match its payload type",
+        ),
+    ];
+    for (src, expected_msg) in invalid_cases {
+        let error = compile_project(
+            &manifest(&[("main", "main.trellis")]),
+            vec![source("main", "main.trellis", src)],
+            BTreeMap::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains(expected_msg),
+            "expected error containing '{expected_msg}' for `{src}`, got: {error}"
+        );
+    }
+}

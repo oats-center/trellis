@@ -114,11 +114,27 @@ impl JobsRuntime {
         headers: JobEventHeaders,
         payload: Vec<u8>,
     ) -> Result<(), String> {
+        self.publish_event_payload_with_msg_id(subject, headers, None, payload)
+            .await
+    }
+
+    /// Publish an already encoded job lifecycle event payload with an optional
+    /// deterministic `Nats-Msg-Id` deduplication header.
+    pub async fn publish_event_payload_with_msg_id(
+        &self,
+        subject: String,
+        headers: JobEventHeaders,
+        msg_id: Option<&str>,
+        payload: Vec<u8>,
+    ) -> Result<(), String> {
         let mut nats_headers = async_nats::HeaderMap::new();
         nats_headers.insert("request-id", headers.request_id.as_str());
         nats_headers.insert("traceparent", headers.traceparent.as_str());
         if let Some(tracestate) = headers.tracestate.as_deref() {
             nats_headers.insert("tracestate", tracestate);
+        }
+        if let Some(msg_id) = msg_id {
+            nats_headers.insert("Nats-Msg-Id", msg_id);
         }
         let (nats, _lease) = self.lease_transport().await?;
         jetstream::new(nats)

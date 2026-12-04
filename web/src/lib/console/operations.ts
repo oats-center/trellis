@@ -297,6 +297,13 @@ export const CONSOLE_OPERATIONS = {
   jobsRetry: jobsRpc("Retry"),
   jobsReplayDLQ: jobsRpc("ReplayDLQ"),
   jobsDismissDLQ: jobsRpc("DismissDLQ"),
+  jobsListSchedules: jobsRpc("ListSchedules"),
+  jobsInspectSchedule: jobsRpc("InspectSchedule"),
+  jobsPauseSchedule: jobsRpc("PauseSchedule"),
+  jobsResumeSchedule: jobsRpc("ResumeSchedule"),
+  jobsTriggerSchedule: jobsRpc("TriggerSchedule"),
+  jobsOverrideSchedule: jobsRpc("OverrideSchedule"),
+  jobsResetSchedule: jobsRpc("ResetSchedule"),
   jobsWatch: jobsFeed("Watch"),
 } as const satisfies Record<string, ConsoleOperation>;
 

@@ -8,6 +8,8 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
+pub mod schedule;
+
 /// What a failure of retried work calls for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {

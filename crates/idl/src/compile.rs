@@ -7,7 +7,8 @@ use crate::{
         AppRequestDefinition, AppRequestId, Bounds, CapabilityDefinition,
         CapabilityGroupDefinition, CapabilityId, CompanionDefinition, ConfigFieldDefinition,
         Documentation, HistoricRepresentation, InteractionDirection, InteractionSelection,
-        KeyConcurrency, KeyConcurrencyPolicy, NumericBound, PackageGraph, PackageId, Pagination,
+        JobSchedule, JobScheduleCadence, JobScheduleMisfire, JobScheduleOverlap, KeyConcurrency,
+        KeyConcurrencyPolicy, NumericBound, PackageGraph, PackageId, Pagination,
         ParticipantDefinition, ParticipantId, ParticipantKind, ParticipantNeeds, Primitive, Replay,
         ResolvedDependency, ResourceDefinition, ResourceName, RetryPolicy, SemanticPackage,
         SourceSpan, SourceUnit, TypeDefinition, TypeExpression, TypeId, TypeRef, WebhookDecide,
@@ -243,6 +244,60 @@ pub(crate) fn compile(
                 miette!(
                     "the default of config field '{name}' of '{owner}' does not match its \
                     type: {error}"
+                )
+            })?;
+        }
+    }
+    for participant in root.participants.values() {
+        for (job_name, resource) in &participant.resources {
+            let ResourceDefinition::Job {
+                payload: Some(payload_ref),
+                schedule: Some(schedule),
+                ..
+            } = resource
+            else {
+                continue;
+            };
+            let schema = crate::json_schema(&graph, payload_ref)?;
+            let validator = jsonschema::validator_for(&schema).map_err(|error| {
+                miette!(
+                    "scheduled job '{job_name}' of '{}' has an unusable payload schema: {error}",
+                    participant.identity
+                )
+            })?;
+            let empty_object = serde_json::json!({});
+            let candidate = schedule.payload.as_ref().unwrap_or(&empty_object);
+            if let Err(error) = validator.validate(candidate) {
+                if schedule.payload.is_some() {
+                    return Err(miette!(
+                        "the schedule payload of job '{job_name}' of '{}' does not match its \
+                        payload type: {error}",
+                        participant.identity
+                    ));
+                }
+                return Err(miette!(
+                    "scheduled job '{job_name}' of '{}' declares a payload type with required \
+                    fields; provide a 'payload {{ ... }};' literal inside 'schedule' or make all \
+                    payload fields optional: {error}",
+                    participant.identity
+                ));
+            }
+            trellis_protocol::canonicalize_json(candidate).map_err(|error| {
+                miette!(
+                    "the schedule payload of job '{job_name}' of '{}' is not canonical JSON: {error}",
+                    participant.identity
+                )
+            })?;
+            validate_config_default_value(
+                &graph,
+                &TypeExpression::Named(payload_ref.clone()),
+                candidate,
+            )
+            .map_err(|error| {
+                miette!(
+                    "the schedule payload of job '{job_name}' of '{}' does not match its \
+                    payload type: {error}",
+                    participant.identity
                 )
             })?;
         }
@@ -1873,12 +1928,94 @@ fn resolve_resource(
                     "deadline",
                     "retry",
                     "key_concurrency",
+                    "schedule",
                 ],
             )?;
+            let schedule = match raw.members.get("schedule") {
+                Some(ResourceValue::Schedule(sched)) => {
+                    let cadence = match (&sched.cron, sched.every_ms) {
+                        (Some(expression), None) => {
+                            trellis_runtime_support::schedule::CronSchedule::parse(expression)
+                                .map_err(|error| miette!("invalid job schedule cron: {error}"))?;
+                            let timezone =
+                                sched.timezone.clone().unwrap_or_else(|| "UTC".to_owned());
+                            trellis_runtime_support::schedule::parse_timezone(&timezone).map_err(
+                                |error| miette!("invalid job schedule timezone: {error}"),
+                            )?;
+                            JobScheduleCadence::Cron {
+                                expression: expression.clone(),
+                                timezone,
+                            }
+                        }
+                        (None, Some(interval_ms)) => {
+                            if sched.timezone.is_some() {
+                                return Err(miette!(
+                                    "job schedule with 'every' cannot declare 'timezone' (fixed intervals are UTC-independent)"
+                                ));
+                            }
+                            trellis_runtime_support::schedule::validate_interval_ms(interval_ms)
+                                .map_err(|error| {
+                                    miette!("invalid job schedule interval: {error}")
+                                })?;
+                            JobScheduleCadence::Every { interval_ms }
+                        }
+                        (Some(_), Some(_)) => {
+                            return Err(miette!(
+                                "job schedule cannot declare both 'cron' and 'every'"
+                            ));
+                        }
+                        (None, None) => {
+                            return Err(miette!(
+                                "job schedule must declare either 'cron' or 'every'"
+                            ));
+                        }
+                    };
+                    let overlap = match sched.overlap.as_deref() {
+                        None | Some("skip") => JobScheduleOverlap::Skip,
+                        Some("queue") => JobScheduleOverlap::Queue,
+                        Some(other) => {
+                            return Err(miette!("unknown job schedule overlap policy '{other}'"));
+                        }
+                    };
+                    let misfire = match sched.misfire.as_deref() {
+                        None | Some("skip") => JobScheduleMisfire::Skip,
+                        Some("coalesce") => JobScheduleMisfire::Coalesce,
+                        Some(other) => {
+                            return Err(miette!("unknown job schedule misfire policy '{other}'"));
+                        }
+                    };
+                    Some(Box::new(JobSchedule {
+                        cadence,
+                        overlap,
+                        misfire,
+                        payload: sched.payload.clone(),
+                    }))
+                }
+                None => None,
+                _ => return Err(miette!("invalid schedule")),
+            };
+            let payload = optional_type("payload")?;
+            if payload.is_none() && schedule.is_none() {
+                return Err(miette!(
+                    "job '{}' requires a 'payload' type unless it declares a 'schedule'",
+                    raw.name
+                ));
+            }
+            if payload.is_none() && schedule.as_ref().and_then(|s| s.payload.as_ref()).is_some() {
+                return Err(miette!(
+                    "job '{}' schedule declares a 'payload' literal without declaring a job 'payload' type",
+                    raw.name
+                ));
+            }
             let key_concurrency = match raw.members.get("key_concurrency") {
                 Some(ResourceValue::KeyConcurrency { path, policy }) => {
-                    let payload = type_ref("payload")?;
-                    validate_scalar_path(&payload, path, scope.dependencies, root)?;
+                    let payload_ref = payload.as_ref().ok_or_else(|| {
+                        miette!(
+                            "job '{}' cannot declare 'key_concurrency' without a 'payload' type",
+                            raw.name
+                        )
+                    })?;
+                    validate_scalar_path(payload_ref, path, scope.dependencies, root)?;
                     Some(KeyConcurrency {
                         path: path.clone(),
                         policy: match policy.as_str() {
@@ -1895,7 +2032,7 @@ fn resolve_resource(
             ResourceDefinition::Job {
                 optional: raw.optional,
                 docs,
-                payload: type_ref("payload")?,
+                payload,
                 result: optional_type("result")?,
                 update: optional_type("update")?,
                 deadline_ms: match raw.members.get("deadline") {
@@ -1908,6 +2045,7 @@ fn resolve_resource(
                 },
                 retry: retry(raw)?,
                 key_concurrency,
+                schedule,
             }
         }
         "consumer" => {
@@ -3117,24 +3255,32 @@ fn resource_needs_json(
             deadline_ms,
             retry: retry_value,
             key_concurrency,
+            schedule,
             ..
-        } => serde_json::json!({
-            "kind": "job",
-            "optional": optional,
-            "payload": schema(payload)?,
-            "result": result.as_ref().map(schema).transpose()?,
-            "update": update.as_ref().map(schema).transpose()?,
-            "deadlineMs": deadline_ms,
-            "retry": retry(retry_value),
-            "keyConcurrency": key_concurrency.as_ref().map(|value| serde_json::json!({
-                "path": value.path,
-                "policy": match value.policy {
-                    KeyConcurrencyPolicy::Queue => "queue",
-                    KeyConcurrencyPolicy::Reject => "reject",
-                    KeyConcurrencyPolicy::Supersede => "supersede",
-                },
-            })),
-        }),
+        } => {
+            let mut value = serde_json::json!({
+                "kind": "job",
+                "optional": optional,
+                "payload": payload.as_ref().map(schema).transpose()?,
+                "result": result.as_ref().map(schema).transpose()?,
+                "update": update.as_ref().map(schema).transpose()?,
+                "deadlineMs": deadline_ms,
+                "retry": retry(retry_value),
+                "keyConcurrency": key_concurrency.as_ref().map(|value| serde_json::json!({
+                    "path": value.path,
+                    "policy": match value.policy {
+                        KeyConcurrencyPolicy::Queue => "queue",
+                        KeyConcurrencyPolicy::Reject => "reject",
+                        KeyConcurrencyPolicy::Supersede => "supersede",
+                    },
+                })),
+            });
+            if let Some(sched) = schedule {
+                value["schedule"] = serde_json::to_value(sched)
+                    .map_err(|error| miette!("failed to serialize job schedule: {error}"))?;
+            }
+            value
+        }
         ResourceDefinition::Consumer {
             optional,
             events,

@@ -1,6 +1,16 @@
 import {
   JobsHistoryRequest,
   JobsHistoryResponse,
+  JobScheduleMisfirePolicy,
+  JobScheduleOverlapPolicy,
+  JobScheduleView,
+  JobsListSchedulesRequest,
+  JobsListSchedulesResponse,
+  JobsOverrideScheduleRequest,
+  JobsScheduleKeyRequest,
+  JobsScheduleResponse,
+  JobsTriggerScheduleRequest,
+  JobsTriggerScheduleResponse,
   JobsSummaryRequest,
   JobsSummaryResponse,
   Empty,
@@ -476,6 +486,48 @@ api jobs@v1 {
     output JobsRetryResponse;
     errors [NotFoundError, UnexpectedError, ValidationError];
   }
+  /// List recurring job schedules and their runtime state.
+  rpc ListSchedules {
+    input JobsListSchedulesRequest;
+    output JobsListSchedulesResponse;
+    errors [UnexpectedError, ValidationError];
+  }
+  /// Inspect one recurring job schedule.
+  rpc InspectSchedule {
+    input JobsScheduleKeyRequest;
+    output JobsScheduleResponse;
+    errors [NotFoundError, UnexpectedError, ValidationError];
+  }
+  /// Pause a recurring job schedule so future ticks do not fire.
+  rpc PauseSchedule {
+    input JobsScheduleKeyRequest;
+    output JobsScheduleResponse;
+    errors [NotFoundError, UnexpectedError, ValidationError];
+  }
+  /// Resume a paused recurring job schedule.
+  rpc ResumeSchedule {
+    input JobsScheduleKeyRequest;
+    output JobsScheduleResponse;
+    errors [NotFoundError, UnexpectedError, ValidationError];
+  }
+  /// Enqueue a scheduled job immediately outside its cadence.
+  rpc TriggerSchedule {
+    input JobsTriggerScheduleRequest;
+    output JobsTriggerScheduleResponse;
+    errors [NotFoundError, UnexpectedError, ValidationError];
+  }
+  /// Override the cron, timezone, or interval of a deployment's job schedule.
+  rpc OverrideSchedule {
+    input JobsOverrideScheduleRequest;
+    output JobsScheduleResponse;
+    errors [NotFoundError, UnexpectedError, ValidationError];
+  }
+  /// Clear any runtime schedule override and restore the contract default.
+  rpc ResetSchedule {
+    input JobsScheduleKeyRequest;
+    output JobsScheduleResponse;
+    errors [NotFoundError, UnexpectedError, ValidationError];
+  }
   /// Follow job changes as they happen.
   live Watch {
     input JobsWatchRequest;
@@ -560,6 +612,27 @@ api jobs@v1 {
       grants "Only that service's jobs are returned.";
       allows { rpc History; }
     }
+    capability schedules.read {
+      title "See job schedules";
+      description "See recurring job schedules, next runs, and overrides.";
+      grants "Can see scheduled jobs and their status.";
+      allows {
+        rpc ListSchedules;
+        rpc InspectSchedule;
+      }
+    }
+    capability schedules.manage {
+      title "Manage job schedules";
+      description "Pause, resume, trigger, or override recurring job schedules.";
+      grants "Can change when scheduled jobs run or trigger them now.";
+      allows {
+        rpc PauseSchedule;
+        rpc ResumeSchedule;
+        rpc TriggerSchedule;
+        rpc OverrideSchedule;
+        rpc ResetSchedule;
+      }
+    }
     group operator {
       title "Operate jobs";
       description "Watch jobs and workers, and cancel, retry, replay, or dismiss jobs.";
@@ -577,6 +650,8 @@ api jobs@v1 {
       capability deadLetters.read;
       capability deadLetters.replay;
       capability deadLetters.dismiss;
+      capability schedules.read;
+      capability schedules.manage;
     }
   }
 }

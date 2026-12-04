@@ -1,8 +1,9 @@
 use crate::{
     ast::{
         Action, Alias, Api, ApiUse, Capability, CapabilityGroup, ConfigField, Declaration, Enum,
-        Field, Import, MemberValue, Model, ParsedSource, Participant, Prelude, PreludeDependency,
-        Resource, ResourceValue, Selection, Spanned, TypeExpr, Verifier, VerifierValue,
+        Field, Import, JobScheduleAst, MemberValue, Model, ParsedSource, Participant, Prelude,
+        PreludeDependency, Resource, ResourceValue, Selection, Spanned, TypeExpr, Verifier,
+        VerifierValue,
     },
     lexer::{lex, Token, TokenKind},
     semantic::SourceUnit,
@@ -741,6 +742,7 @@ impl<'a> Parser<'a> {
                 "accepts" => ResourceValue::Accepts(self.accepts()?),
                 "retry" => self.retry()?,
                 "key_concurrency" => self.key_concurrency()?,
+                "schedule" => self.schedule()?,
                 "replay" => ResourceValue::Name(self.name_statement()?),
                 other => {
                     return Err(self
@@ -854,6 +856,68 @@ impl<'a> Parser<'a> {
         let policy = self.name_statement()?;
         self.token(TokenKind::RBrace)?;
         Ok(ResourceValue::KeyConcurrency { path, policy })
+    }
+
+    fn schedule(&mut self) -> miette::Result<ResourceValue> {
+        self.token(TokenKind::LBrace)?;
+        let mut sched = JobScheduleAst {
+            cron: None,
+            every_ms: None,
+            timezone: None,
+            overlap: None,
+            misfire: None,
+            payload: None,
+        };
+        while !self.at(TokenKind::RBrace) {
+            let member = self.word_text()?;
+            match member.as_str() {
+                "cron" => {
+                    if sched.cron.is_some() {
+                        return Err(self.error_previous("duplicate schedule member 'cron'"));
+                    }
+                    sched.cron = Some(self.string_statement()?);
+                }
+                "every" => {
+                    if sched.every_ms.is_some() {
+                        return Err(self.error_previous("duplicate schedule member 'every'"));
+                    }
+                    sched.every_ms = Some(self.duration_statement(false)?);
+                }
+                "timezone" => {
+                    if sched.timezone.is_some() {
+                        return Err(self.error_previous("duplicate schedule member 'timezone'"));
+                    }
+                    sched.timezone = Some(self.string_statement()?);
+                }
+                "overlap" => {
+                    if sched.overlap.is_some() {
+                        return Err(self.error_previous("duplicate schedule member 'overlap'"));
+                    }
+                    sched.overlap = Some(self.name_statement()?);
+                }
+                "misfire" => {
+                    if sched.misfire.is_some() {
+                        return Err(self.error_previous("duplicate schedule member 'misfire'"));
+                    }
+                    sched.misfire = Some(self.name_statement()?);
+                }
+                "payload" => {
+                    if sched.payload.is_some() {
+                        return Err(self.error_previous("duplicate schedule member 'payload'"));
+                    }
+                    let value = self.literal()?;
+                    self.token(TokenKind::Semi)?;
+                    sched.payload = Some(value);
+                }
+                other => {
+                    return Err(
+                        self.error_previous(format!("unsupported schedule member '{other}'"))
+                    );
+                }
+            }
+        }
+        self.token(TokenKind::RBrace)?;
+        Ok(ResourceValue::Schedule(Box::new(sched)))
     }
 
     fn selection_block(&mut self, opened: bool) -> miette::Result<Vec<Selection>> {

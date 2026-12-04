@@ -100,9 +100,9 @@ pub struct JobsRetentionPass {
 
 #[derive(Clone)]
 pub struct JobsQuery {
-    jobs_runtime: JobsRuntime,
-    store: SqliteJobsStore,
-    resource_resolver: Arc<dyn JobResourceResolver>,
+    pub(crate) jobs_runtime: JobsRuntime,
+    pub(crate) store: SqliteJobsStore,
+    pub(crate) resource_resolver: Arc<dyn JobResourceResolver>,
 }
 
 impl JobsQuery {
@@ -934,6 +934,7 @@ impl JobsQuery {
                             .and_then(|lineage| lineage.parent_job_id.clone()),
                         trace_id: Some(job.context.trace_id.clone()),
                         request_id: Some(job.context.request_id.clone()),
+                        scheduled_at: None,
                     });
                     event.lineage = job.lineage.clone();
                     Some(event)

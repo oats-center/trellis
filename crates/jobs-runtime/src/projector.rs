@@ -697,6 +697,7 @@ mod tests {
             parent_job_id: Some("parent-job".to_string()),
             trace_id: Some("0123456789abcdef0123456789abcdef".to_string()),
             request_id: Some("request-job-1".to_string()),
+            scheduled_at: None,
         });
         event.lineage = Some(JobLineage {
             parent_job_id: Some("parent-job".to_string()),

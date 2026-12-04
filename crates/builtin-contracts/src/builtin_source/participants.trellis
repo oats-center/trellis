@@ -75,6 +75,8 @@ agent cli {
     capability deadLetters.read;
     capability deadLetters.replay;
     capability deadLetters.dismiss;
+    capability schedules.read;
+    capability schedules.manage;
   }
   use events {
     capability consumers.inspect;
@@ -146,6 +148,8 @@ app console {
     capability deadLetters.replay;
     capability jobs.retry;
     capability jobs.observe;
+    capability schedules.read;
+    capability schedules.manage;
   }
   use events {
     capability consumers.inspect;

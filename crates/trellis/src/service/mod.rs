@@ -52,8 +52,9 @@ pub use crate::jobs::{ActiveJob, JobDescriptor, JobRef, JobsError};
 pub use authenticated_router::{AuthenticatedRouter, RequestValidation, RequestValidator};
 pub use bindings::{
     BootstrapBinding, EventConsumerReplay, EventConsumerReplayBinding,
-    EventConsumerResourceBinding, JobsQueueResourceBinding, JobsResourceBinding, JobsSchemaRef,
-    KvResourceBinding, ServiceResourceBindings, StoreResourceBinding,
+    EventConsumerResourceBinding, JobScheduleBinding, JobsQueueResourceBinding,
+    JobsResourceBinding, JobsSchemaRef, KvResourceBinding, ServiceResourceBindings,
+    StoreResourceBinding,
 };
 #[doc(hidden)]
 pub use bootstrap_ports::BootstrapBindingInfo;

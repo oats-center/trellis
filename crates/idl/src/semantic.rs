@@ -1,5 +1,6 @@
 //! Native semantic Trellis package model.
 use semver::Version;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -933,6 +934,62 @@ pub enum Replay {
     All,
 }
 
+/// Cadence of a scheduled Job resource.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum JobScheduleCadence {
+    /// Standard 5-field cron expression evaluated in an IANA timezone.
+    Cron {
+        /// 5-field cron expression (`minute hour dom month dow`).
+        expression: String,
+        /// IANA timezone identifier (defaults to `"UTC"`).
+        timezone: String,
+    },
+    /// Fixed interval in milliseconds (minimum `1_000` ms).
+    Every {
+        /// Interval between runs in milliseconds.
+        interval_ms: u64,
+    },
+}
+
+/// Overlap behavior when a scheduled tick arrives while the previous scheduled
+/// run is still pending or running.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobScheduleOverlap {
+    /// Skip the tick if a previous scheduled run is still active.
+    #[default]
+    Skip,
+    /// Enqueue the new scheduled run anyway.
+    Queue,
+}
+
+/// Misfire behavior when ticks were missed while the server or deployment was down.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobScheduleMisfire {
+    /// Skip all missed ticks and advance to the next future tick.
+    #[default]
+    Skip,
+    /// Enqueue at most one catch-up run for the latest missed tick.
+    Coalesce,
+}
+
+/// Authored recurring schedule on a `job` resource.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobSchedule {
+    /// Cron or fixed-interval cadence.
+    pub cadence: JobScheduleCadence,
+    /// Overlap policy (`skip` default or `queue`).
+    pub overlap: JobScheduleOverlap,
+    /// Misfire policy (`skip` default or `coalesce`).
+    pub misfire: JobScheduleMisfire,
+    /// Optional compile-time-validated static payload literal for scheduled ticks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+}
+
 /// Kind-specific participant resource.
 #[derive(Clone, Debug)]
 pub enum ResourceDefinition {
@@ -987,8 +1044,8 @@ pub enum ResourceDefinition {
         optional: bool,
         /// Presentation metadata.
         docs: Documentation,
-        /// Job payload schema.
-        payload: TypeRef,
+        /// Job payload schema (`None` only for scheduled jobs with an empty unit payload).
+        payload: Option<TypeRef>,
         /// Optional completion schema.
         result: Option<TypeRef>,
         /// Optional progress/update schema.
@@ -999,6 +1056,8 @@ pub enum ResourceDefinition {
         retry: Option<RetryPolicy>,
         /// Optional typed key concurrency policy.
         key_concurrency: Option<KeyConcurrency>,
+        /// Optional server-owned recurring schedule.
+        schedule: Option<Box<JobSchedule>>,
     },
     /// Explicit durable Event consumer.
     Consumer {

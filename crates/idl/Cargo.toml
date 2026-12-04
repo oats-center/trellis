@@ -22,6 +22,7 @@ sha2.workspace = true
 tar.workspace = true
 toml.workspace = true
 trellis-protocol.workspace = true
+trellis-runtime-support.workspace = true
 
 [dev-dependencies]
 

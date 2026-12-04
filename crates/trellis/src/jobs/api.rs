@@ -373,7 +373,7 @@ where
     type Error = JobsError;
 
     fn try_from(job: Job) -> Result<Self, Self::Error> {
-        let payload = serde_json::from_value(job.payload).map_err(JobsError::DecodePayload)?;
+        let payload = decode_job_payload(job.payload)?;
         let result = job
             .result
             .map(|value| serde_json::from_value(value).map_err(JobsError::DecodeResult))
@@ -454,6 +454,20 @@ where
     #[doc = concat!("Trellis API operation `", stringify!(context), "`.")]
     pub fn context(&self) -> &JobContext {
         self.runtime.context()
+    }
+
+    /// The trigger metadata describing what created this job, if recorded.
+    pub fn trigger(&self) -> Option<&crate::jobs::types::JobTrigger> {
+        self.runtime.job().trigger.as_ref()
+    }
+
+    /// The RFC 3339 scheduled fire time when this job was triggered by a schedule.
+    pub fn scheduled_at(&self) -> Option<&str> {
+        self.runtime
+            .job()
+            .trigger
+            .as_ref()
+            .and_then(|trigger| trigger.scheduled_at.as_deref())
     }
 
     #[doc = concat!("Trellis API operation `", stringify!(state), "`.")]
@@ -592,6 +606,28 @@ pub trait JobWorkerHost {
 }
 
 /// Convert a typed payload into a JSON value for raw wire-model helpers.
+///
+/// Unit payloads (`()`) normalize from `null` to `{}` so wire `JobEvent.payload`
+/// is always present as a non-null JSON value across Rust and TypeScript.
 pub fn to_value<T: Serialize>(value: T) -> Result<Value, JobsError> {
-    serde_json::to_value(value).map_err(JobsError::EncodePayload)
+    let encoded = serde_json::to_value(value).map_err(JobsError::EncodePayload)?;
+    Ok(match encoded {
+        Value::Null => serde_json::json!({}),
+        other => other,
+    })
+}
+
+/// Decode a wire job payload, allowing `{}` to decode into `()`.
+pub(crate) fn decode_job_payload<T: DeserializeOwned>(value: Value) -> Result<T, JobsError> {
+    match serde_json::from_value(value.clone()) {
+        Ok(decoded) => Ok(decoded),
+        Err(err) => {
+            if matches!(&value, Value::Object(map) if map.is_empty()) {
+                if let Ok(unit) = serde_json::from_value(Value::Null) {
+                    return Ok(unit);
+                }
+            }
+            Err(JobsError::DecodePayload(err))
+        }
+    }
 }

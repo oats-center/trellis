@@ -17,6 +17,7 @@ thiserror.workspace = true
 tokio.workspace = true
 time.workspace = true
 tracing.workspace = true
+ulid.workspace = true
 trellis-rs = { path = "../trellis", version = "0.101.3" }
 trellis-runtime-support.workspace = true
 trellis-protocol.workspace = true

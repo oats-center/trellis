@@ -1667,12 +1667,23 @@ model AuthResourceRemoveRequest { resourceId: AuthDigest; expectedRevision: Auth
 
 enum AuthResourceEvidenceKind { jobQueue; eventConsumer; }
 enum AuthResourceEvidenceState { available; unavailable; stale; }
+model AuthJobScheduleEvidence {
+  cron?: string;
+  timezone?: string;
+  everyMs?: uint64;
+  overlap: string;
+  misfire: string;
+  payload?: json;
+}
 model AuthJobResourceEvidence {
   namespace: string;
   workStream: string;
   consumer: string;
   publishPrefix: string;
   workSubject: string;
+  maxDeliver?: int64;
+  defaultDeadlineMs?: int64;
+  schedule?: AuthJobScheduleEvidence;
 }
 model AuthEventConsumerEvidence {
   stream: string;

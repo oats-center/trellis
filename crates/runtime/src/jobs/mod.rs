@@ -128,6 +128,9 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         resources.jobs_stream.clone(),
     );
     let sampler_store = store.clone();
+    let scheduler_store = Arc::new(store.clone());
+    let scheduler_runtime = jobs_runtime.clone();
+    let scheduler_resolver = Arc::clone(&resolver);
     let history = crate::resources::days(context.config.jobs_history_retention_days());
     let loops = RuntimeLoops::start(jobs_runtime, &resources, store, Arc::clone(&resolver)).await?;
     let sampler_nats = context.trellis_nats.clone();
@@ -186,11 +189,18 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
             }
         };
         tokio::pin!(retention_loop);
+        let scheduler_loop = trellis_jobs_runtime::run_scheduler_loop(
+            scheduler_runtime,
+            scheduler_store,
+            scheduler_resolver,
+        );
+        tokio::pin!(scheduler_loop);
         let result = {
             tokio::select! {
                 biased;
                 () = task_stop.stopped() => Ok(()),
                 () = &mut retention_loop => Ok(()),
+                () = &mut scheduler_loop => Ok(()),
                 result = &mut api_loop => result.map_err(runtime_error),
                 result = loops.wait_for_failure() => result,
             }

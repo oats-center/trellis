@@ -1506,7 +1506,21 @@ invented failure. Genuine cancellation cleanup still renews its lease.
 
 ### Jobs
 
-Jobs are service-private durable queues. Keyed Jobs waiting for an active
+Jobs are service-private durable queues. A `job` may declare an optional
+server-owned `schedule { cron "0 2 * * *"; timezone "America/New_York"; overlap skip; misfire coalesce; payload { ... }; }`
+or `schedule { every 5m; }` block (minimum `every` is `1s`; `timezone` defaults
+to `"UTC"` and is valid only with `cron`; DST spring-forward skips nonexistent
+local times and fall-back fires once on the first occurrence). Scheduled jobs
+may omit `payload` (unit/`{}`) or declare a payload whose fields are optional or
+satisfied by a compile-time-validated literal `payload { ... };` inside
+`schedule`. The leader-elected `trellis-server` scheduler enqueues ticks with
+`trigger.kind = "schedule"`, `trigger.scheduledAt`, and deterministic
+`Nats-Msg-Id` deduplication; services can still enqueue manually. Operators
+inspect, pause, resume, trigger, override (`cron`/`timezone`/`every`), and reset
+schedules via `trellis jobs schedules ...` and the Console Jobs page; explicit
+overrides survive contract upgrades and `trellis svc export` / `import`.
+
+Keyed Jobs waiting for an active
 capacity slot maintain the current delivery and do not consume an attempt before
 handler entry. Job deadlines are creation-relative. Omitted retry means five
 ordinary attempts with delays of 5s, 30s, 2m, and 10m; explicit retry declares

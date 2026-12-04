@@ -479,6 +479,7 @@ mod tests {
                 login_lifetime_seconds: 86400,
                 enforcement_page_size: 128,
                 jetstream_replicas: 1,
+                jobs_db_path: None,
             },
             dir.join("issuer.keys"),
         )

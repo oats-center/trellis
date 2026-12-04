@@ -27,6 +27,7 @@ export const JobTriggerSchema = Type.Object({
   parentJobId: Type.Optional(Type.String({ minLength: 1 })),
   traceId: Type.Optional(Type.String({ pattern: "^[0-9a-f]{32}$" })),
   requestId: Type.Optional(Type.String({ minLength: 1 })),
+  scheduledAt: Type.Optional(Type.String({ minLength: 1 })),
 });
 
 export type JobTrigger = StaticDecode<typeof JobTriggerSchema>;

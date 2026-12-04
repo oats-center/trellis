@@ -2737,7 +2737,7 @@ fn participant_resource_packages(participant: &ParticipantDefinition) -> BTreeSe
                 update,
                 ..
             } => {
-                packages.insert(payload.package.as_str());
+                packages.extend(payload.iter().map(|value| value.package.as_str()));
                 packages.extend(result.iter().map(|value| value.package.as_str()));
                 packages.extend(update.iter().map(|value| value.package.as_str()));
             }
@@ -2817,12 +2817,16 @@ fn render_resource(resource: &ResourceDefinition, modules: &BTreeMap<String, Str
             update,
             deadline_ms,
             retry,
+            schedule,
             ..
         } => format!(
             "{{ kind: \"job\", availability: {}, payload: {}, result: {}, \
-            update: {}, deadlineMs: {}, retry: {} }}",
+            update: {}, deadlineMs: {}, retry: {}, schedule: {} }}",
             availability(*optional),
-            type_codec(payload, "", modules),
+            payload
+                .as_ref()
+                .map(|value| type_codec(value, "", modules))
+                .unwrap_or_else(|| "undefined".into()),
             result
                 .as_ref()
                 .map(|value| type_codec(value, "", modules))
@@ -2838,6 +2842,10 @@ fn render_resource(resource: &ResourceDefinition, modules: &BTreeMap<String, Str
                     serde_json::json!({"attempts":value.attempts,"backoffMs":value.backoff_ms})
                         .to_string()
                 })
+                .unwrap_or_else(|| "undefined".into()),
+            schedule
+                .as_ref()
+                .map(|value| serde_json::to_string(value).expect("schedule serializes to JSON"))
                 .unwrap_or_else(|| "undefined".into())
         ),
         ResourceDefinition::Consumer {
@@ -2942,8 +2950,11 @@ fn render_resource_type(
             ..
         } => {
             fields.push(format!(
-                "readonly payload: typeof {}",
-                type_codec(payload, "", modules)
+                "readonly payload: {}",
+                payload
+                    .as_ref()
+                    .map(|value| format!("typeof {}", type_codec(value, "", modules)))
+                    .unwrap_or_else(|| "undefined".into())
             ));
             fields.push(format!(
                 "readonly result: {}",
@@ -3120,8 +3131,7 @@ fn participant_reachable_types(
                 update,
                 ..
             } => {
-                collect_type(graph, payload, &mut result);
-                for reference in output.iter().chain(update) {
+                for reference in payload.iter().chain(output).chain(update) {
                     collect_type(graph, reference, &mut result);
                 }
             }

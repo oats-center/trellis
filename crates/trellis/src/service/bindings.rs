@@ -205,6 +205,31 @@ pub struct JobsQueueResourceBinding {
     #[doc = concat!("The `", stringify!(queue), "` value.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue: Option<crate::jobs::bindings::JobQueueDepthBinding>,
+    /// Optional server-owned recurring schedule for this queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<JobScheduleBinding>,
+}
+
+/// Recurring schedule binding projected from an authored `job` resource's `schedule` block.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobScheduleBinding {
+    /// 5-field cron expression (mutually exclusive with `every_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    /// IANA timezone identifier for cron evaluation (defaults to `"UTC"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// Fixed interval in milliseconds (mutually exclusive with `cron`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_ms: Option<u64>,
+    /// Overlap policy: `"skip"` or `"queue"`.
+    pub overlap: String,
+    /// Misfire policy: `"skip"` or `"coalesce"`.
+    pub misfire: String,
+    /// Optional static JSON payload literal for scheduled ticks (`{}` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
 }
 
 /// Schema reference attached to a jobs queue binding.

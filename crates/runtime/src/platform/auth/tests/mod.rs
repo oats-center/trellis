@@ -364,6 +364,7 @@ pub(super) fn open_with_replicas(
             login_lifetime_seconds: 86400,
             enforcement_page_size: 2,
             jetstream_replicas,
+            jobs_db_path: None,
         },
         directory.path().join("issuer.keys"),
     )
