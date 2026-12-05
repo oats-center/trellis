@@ -373,7 +373,9 @@ pub(crate) fn delete_tenant(
         )?;
         let existing = load_tenant(connection, id)?
             .ok_or_else(|| AuthError::NotFound(format!("tenant {id}")))?;
-        if existing.kind == AuthTenantKind::System || existing.tenant_id.as_ref() == DEFAULT_TENANT_ID {
+        if existing.kind == AuthTenantKind::System
+            || existing.tenant_id.as_ref() == DEFAULT_TENANT_ID
+        {
             return Err(AuthError::Invalid(
                 "built-in system and default tenants cannot be deleted".into(),
             ));
