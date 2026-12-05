@@ -5,11 +5,13 @@ use trellis_runtime_apis::{
         JobsCancelRequest, JobsCancelRequestId, JobsCancelRequestReason, JobsDismissDLQRequest,
         JobsDismissDLQRequestId, JobsDismissDLQRequestReason, JobsInspectRequest,
         JobsInspectRequestId, JobsListDLQRequest, JobsListDLQRequestService,
-        JobsListDLQRequestType, JobsQueryRequest, JobsQueryRequestService, JobsQueryRequestState,
-        JobsQueryRequestType, JobsReplayDLQRequest, JobsReplayDLQRequestId,
-        JobsReplayDLQRequestReason, JobsRetryRequest, JobsRetryRequestId, JobsRetryRequestReason,
+        JobsListDLQRequestType, JobsListSchedulesRequest, JobsOverrideScheduleRequest,
+        JobsQueryRequest, JobsQueryRequestService, JobsQueryRequestState, JobsQueryRequestType,
+        JobsReplayDLQRequest, JobsReplayDLQRequestId, JobsReplayDLQRequestReason, JobsRetryRequest,
+        JobsRetryRequestId, JobsRetryRequestReason, JobsScheduleKeyRequest,
+        JobsTriggerScheduleRequest,
     },
-    CursorQuery,
+    CursorQuery, Uint64,
 };
 
 use crate::{app::connect_authenticated_cli_client, cli::*, output};
@@ -219,6 +221,145 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
                     .map_err(|error| miette::miette!("{error}"))?;
                 output::emit(format, &response, |_| {
                     output::success(format!("Dismissed dead-lettered job {id}"));
+                    Ok(())
+                })
+            }
+        },
+        JobsCommand::Schedules(sub) => match sub {
+            JobsSchedulesCommand::List(args) => {
+                let response = client
+                    .list_schedules(&JobsListSchedulesRequest {
+                        service: args.service,
+                        job_type: args.job_type,
+                        paused: args.paused,
+                        extra: Default::default(),
+                    })
+                    .await
+                    .map_err(|error| miette::miette!("{error}"))?;
+                output::emit(format, &response, |value| {
+                    let cols = &[
+                        output::col("Service", "service"),
+                        output::col("Job", "jobType"),
+                        output::col("Cron", "cron"),
+                        output::col("EveryMs", "everyMs"),
+                        output::col("Paused", "paused"),
+                        output::col("Overridden", "overridden"),
+                        output::time_col("Next Run", "nextRunAt"),
+                    ];
+                    output::table(output::list(value, "schedules"), cols, "No scheduled jobs.")
+                })
+            }
+            JobsSchedulesCommand::Inspect(args) => {
+                let response = client
+                    .inspect_schedule(&JobsScheduleKeyRequest {
+                        service: args.service,
+                        job_type: args.job_type,
+                        deployment_id: args.deployment,
+                        extra: Default::default(),
+                    })
+                    .await
+                    .map_err(|error| miette::miette!("{error}"))?;
+                output::emit(format, &response, |value| {
+                    let s = value.get("schedule").unwrap_or(value);
+                    output::Details::new(format!(
+                        "{}:{}",
+                        str_field(s, "service"),
+                        str_field(s, "jobType")
+                    ))
+                    .field("Deployment", str_field(s, "deploymentId"))
+                    .field("Cron", str_field(s, "cron"))
+                    .field("Timezone", str_field(s, "timezone"))
+                    .field("Overlap", str_field(s, "overlap"))
+                    .field("Misfire", str_field(s, "misfire"))
+                    .field("Next run", str_field(s, "nextRunAt"))
+                    .field("Last run", str_field(s, "lastRunAt"))
+                    .field("Last job", str_field(s, "lastJobId"))
+                    .print();
+                    Ok(())
+                })
+            }
+            JobsSchedulesCommand::Pause(args) => {
+                let label = format!("{}:{}", args.service, args.job_type);
+                let response = client
+                    .pause_schedule(&JobsScheduleKeyRequest {
+                        service: args.service,
+                        job_type: args.job_type,
+                        deployment_id: args.deployment,
+                        extra: Default::default(),
+                    })
+                    .await
+                    .map_err(|error| miette::miette!("{error}"))?;
+                output::emit(format, &response, |_| {
+                    output::success(format!("Paused schedule {label}"));
+                    Ok(())
+                })
+            }
+            JobsSchedulesCommand::Resume(args) => {
+                let label = format!("{}:{}", args.service, args.job_type);
+                let response = client
+                    .resume_schedule(&JobsScheduleKeyRequest {
+                        service: args.service,
+                        job_type: args.job_type,
+                        deployment_id: args.deployment,
+                        extra: Default::default(),
+                    })
+                    .await
+                    .map_err(|error| miette::miette!("{error}"))?;
+                output::emit(format, &response, |_| {
+                    output::success(format!("Resumed schedule {label}"));
+                    Ok(())
+                })
+            }
+            JobsSchedulesCommand::Trigger(args) => {
+                let label = format!("{}:{}", args.service, args.job_type);
+                let response = client
+                    .trigger_schedule(&JobsTriggerScheduleRequest {
+                        service: args.service,
+                        job_type: args.job_type,
+                        deployment_id: args.deployment,
+                        reason: args.reason,
+                        extra: Default::default(),
+                    })
+                    .await
+                    .map_err(|error| miette::miette!("{error}"))?;
+                let job_id = response.job_id.clone();
+                output::emit(format, &response, |_| {
+                    output::success(format!("Triggered schedule {label} -> job {job_id}"));
+                    Ok(())
+                })
+            }
+            JobsSchedulesCommand::Override(args) => {
+                let label = format!("{}:{}", args.service, args.job_type);
+                let response = client
+                    .override_schedule(&JobsOverrideScheduleRequest {
+                        service: args.service,
+                        job_type: args.job_type,
+                        deployment_id: args.deployment,
+                        cron: args.cron,
+                        timezone: args.timezone,
+                        every_ms: args.every_ms.map(Uint64),
+                        extra: Default::default(),
+                    })
+                    .await
+                    .map_err(|error| miette::miette!("{error}"))?;
+                output::emit(format, &response, |_| {
+                    output::success(format!("Updated schedule override for {label}"));
+                    Ok(())
+                })
+            }
+            JobsSchedulesCommand::Reset(args) => {
+                let label = format!("{}:{}", args.service, args.job_type);
+                let response = client
+                    .reset_schedule(&JobsScheduleKeyRequest {
+                        service: args.service,
+                        job_type: args.job_type,
+                        deployment_id: args.deployment,
+                        extra: Default::default(),
+                    })
+                    .await
+                    .map_err(|error| miette::miette!("{error}"))?;
+                output::emit(format, &response, |_| {
+                    output::success(format!("Reset schedule override for {label}"));
                     Ok(())
                 })
             }

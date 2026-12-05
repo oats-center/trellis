@@ -1686,7 +1686,7 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
     );
     assert_eq!(
         response.headers()["access-control-expose-headers"],
-        "dpop-nonce"
+        "dpop-nonce,date"
     );
     let nonce = response.headers()["dpop-nonce"]
         .to_str()

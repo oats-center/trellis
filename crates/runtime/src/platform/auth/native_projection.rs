@@ -280,8 +280,12 @@ pub(super) fn project_instance(
                             ..
                         },
                     ) => {
-                        trellis_idl::json_schema(&graph, payload).ok()
-                            == trellis_idl::json_schema(&current, new_payload).ok()
+                        payload
+                            .as_ref()
+                            .map(|ty| trellis_idl::json_schema(&graph, ty).ok())
+                            == new_payload
+                                .as_ref()
+                                .map(|ty| trellis_idl::json_schema(&current, ty).ok())
                             && result
                                 .as_ref()
                                 .map(|ty| trellis_idl::json_schema(&graph, ty).ok())

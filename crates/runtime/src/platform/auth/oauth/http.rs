@@ -121,8 +121,8 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
             CorsLayer::new()
                 .allow_origin(tower_http::cors::Any)
                 .allow_methods([axum::http::Method::GET])
-                // A browser app on another origin reads discovery's nonce too.
-                .expose_headers([HeaderName::from_static("dpop-nonce")]),
+                // A browser app on another origin reads discovery's nonce and server Date.
+                .expose_headers([HeaderName::from_static("dpop-nonce"), header::DATE]),
         );
     // Proof-bearing endpoints remain client-origin-bound. Cookie-authenticated
     // portal routes deliberately do not enable CORS.
@@ -152,7 +152,7 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
                 }))
                 .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
                 .allow_headers([header::CONTENT_TYPE, HeaderName::from_static("dpop")])
-                .expose_headers([HeaderName::from_static("dpop-nonce")]),
+                .expose_headers([HeaderName::from_static("dpop-nonce"), header::DATE]),
         );
     Router::new()
         .merge(metadata)
@@ -997,10 +997,10 @@ pub(super) async fn lapsed(engine: &OAuthEngine, transaction: &str, code: ErrorC
 /// without asking already confirmed it. When the person lacks something the
 /// app requires, the page explains. Native and Device Code sign-ins always ask.
 /// With `confirm_account`, set when the sign-in found someone already signed in
-/// to the Portal, it answers with a page asking whether to continue as them,
-/// unless the app is the operator's own registered one and didn't ask to choose
-/// (`prompt=select_account`): a third-party app never learns who is signed in
-/// without the person seeing which account it gets.
+/// to the Portal, it always answers with a page asking whether to continue as
+/// them or switch accounts—matching the device flow so a browser with an active
+/// Portal session never silently re-enters an app without confirming who is
+/// signing in.
 async fn approve_without_asking(
     engine: &OAuthEngine,
     headers: &HeaderMap,
@@ -1063,13 +1063,7 @@ async fn approve_without_asking(
             }
         }
     }
-    let choose = match &flow.request {
-        super::portal::ConsentRequest::Authorization(pairs) => pairs.iter().any(|(key, value)| {
-            key == "prompt" && value.split(' ').any(|prompt| prompt == "select_account")
-        }),
-        super::portal::ConsentRequest::Device { .. } => false,
-    };
-    if confirm_account && (choose || !registered) {
+    if confirm_account {
         return Some(consent_view_page(engine, transaction, view.clone(), true).await);
     }
     let presentation = flow.presentation.clone()?;

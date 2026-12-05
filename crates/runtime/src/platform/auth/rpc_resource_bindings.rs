@@ -193,6 +193,25 @@ pub(super) fn register<P: trellis_rs::generated::ParticipantDescriptor>(
                                      consumer: binding.consumer_name,
                                      publish_prefix: binding.publish_prefix,
                                      work_subject: binding.work_subject,
+                                     max_deliver: Some(
+                                         trellis_runtime_apis::Int64(binding.max_deliver),
+                                     ),
+                                     default_deadline_ms: binding
+                                         .default_deadline_ms
+                                         .map(trellis_runtime_apis::Int64),
+                                     schedule: binding.schedule.map(|sched| {
+                                         trellis_runtime_apis::types::AuthJobScheduleEvidence {
+                                             cron: sched.cron,
+                                             timezone: sched.timezone,
+                                             every_ms: sched
+                                                 .every_ms
+                                                 .map(trellis_runtime_apis::Uint64),
+                                             overlap: sched.overlap,
+                                             misfire: sched.misfire,
+                                             payload: sched.payload,
+                                             extra: Default::default(),
+                                         }
+                                     }),
                                      extra: Default::default(),
                                  }),
                                  None,

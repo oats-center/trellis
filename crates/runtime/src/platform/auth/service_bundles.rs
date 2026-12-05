@@ -982,6 +982,8 @@ struct DeploymentDocument {
     instance_policy: Option<InstancePolicy>,
     webhooks: Vec<WebhookEndpoint>,
     webhook_settings: Vec<WebhookSetting>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    schedules: Vec<trellis_jobs_runtime::ExportedScheduleState>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1404,6 +1406,33 @@ fn read_export(
         [deployment_id],
         |row| row.get(0),
     )?;
+    let schedules = match storage.authority.settings.jobs_db_path.as_ref() {
+        Some(path) => match path.try_exists() {
+            Ok(true) => {
+                let jobs_store =
+                    trellis_jobs_runtime::SqliteJobsStore::open(path, Duration::from_secs(5))
+                        .map_err(|error| {
+                            AuthError::Broker(format!(
+                                "failed to open Jobs schedule store for export: {error}"
+                            ))
+                        })?;
+                jobs_store
+                    .export_deployment_schedules(deployment_id)
+                    .map_err(|error| {
+                        AuthError::Broker(format!(
+                            "failed to export job schedules for deployment {deployment_id}: {error}"
+                        ))
+                    })?
+            }
+            Ok(false) => Vec::new(),
+            Err(error) => {
+                return Err(AuthError::Broker(format!(
+                    "failed to check Jobs schedule store for export: {error}"
+                )));
+            }
+        },
+        None => Vec::new(),
+    };
     Ok(ExportPlan {
         deployment: DeploymentDocument {
             deployment_id: deployment_id.to_owned(),
@@ -1414,6 +1443,7 @@ fn read_export(
             instance_policy,
             webhooks,
             webhook_settings,
+            schedules,
         },
         evidence: decode(&evidence)?,
         instances: InstancesDocument {
@@ -4102,6 +4132,25 @@ where
             Arc::clone(spool),
         ))
         .await?;
+    }
+    if !bundle.deployment.schedules.is_empty() {
+        if let Some(jobs_db_path) = store.settings.jobs_db_path.clone() {
+            let dep_id = deployment_id.clone();
+            let service_id = bundle.deployment.participant_id.clone();
+            let schedules = bundle.deployment.schedules.clone();
+            let now_ms = crate::clock::unix_now() * 1_000;
+            blocking(move || {
+                let jobs_store = trellis_jobs_runtime::SqliteJobsStore::open(
+                    &jobs_db_path,
+                    Duration::from_secs(5),
+                )
+                .map_err(|_| AuthError::Unavailable)?;
+                jobs_store
+                    .import_deployment_schedules(&dep_id, &service_id, &schedules, now_ms)
+                    .map_err(|_| AuthError::Unavailable)
+            })
+            .await?;
+        }
     }
     progress("preparing the service's resources", bundle.received.size).await?;
     super::resources::materialize(

@@ -16,6 +16,9 @@ pub enum JobsCommand {
     /// List, replay, or dismiss dead-lettered jobs.
     #[command(subcommand)]
     Dlq(JobsDlqCommand),
+    /// Inspect, pause, resume, trigger, or override recurring job schedules.
+    #[command(subcommand)]
+    Schedules(JobsSchedulesCommand),
 }
 
 #[derive(Debug, Args)]
@@ -78,4 +81,87 @@ pub struct JobsDlqListArgs {
     pub since: Option<String>,
     #[command(flatten)]
     pub page: PageArgs,
+}
+
+#[derive(Debug, Subcommand)]
+/// Manage recurring job schedules.
+pub enum JobsSchedulesCommand {
+    /// List active recurring job schedules.
+    List(JobsSchedulesListArgs),
+    /// Inspect one recurring job schedule.
+    Inspect(JobsScheduleKeyArgs),
+    /// Pause a recurring job schedule.
+    Pause(JobsScheduleKeyArgs),
+    /// Resume a paused recurring job schedule.
+    Resume(JobsScheduleKeyArgs),
+    /// Trigger a scheduled job immediately.
+    Trigger(JobsScheduleTriggerArgs),
+    /// Override cron, timezone, or interval for a deployment's job schedule.
+    Override(JobsScheduleOverrideArgs),
+    /// Clear any runtime schedule override and restore the contract default.
+    Reset(JobsScheduleKeyArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct JobsSchedulesListArgs {
+    /// Filter by service name.
+    #[arg(long)]
+    pub service: Option<String>,
+    /// Filter by job type.
+    #[arg(long, name = "type")]
+    pub job_type: Option<String>,
+    /// Filter by paused state (`true` or `false`).
+    #[arg(long)]
+    pub paused: Option<bool>,
+}
+
+#[derive(Debug, Args)]
+pub struct JobsScheduleKeyArgs {
+    /// Service participant ID.
+    #[arg(long)]
+    pub service: String,
+    /// Job queue name.
+    #[arg(long, name = "type")]
+    pub job_type: String,
+    /// Optional deployment ULID when multiple deployments exist.
+    #[arg(long)]
+    pub deployment: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct JobsScheduleTriggerArgs {
+    /// Service participant ID.
+    #[arg(long)]
+    pub service: String,
+    /// Job queue name.
+    #[arg(long, name = "type")]
+    pub job_type: String,
+    /// Optional deployment ULID when multiple deployments exist.
+    #[arg(long)]
+    pub deployment: Option<String>,
+    /// Optional operator reason.
+    #[arg(long)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct JobsScheduleOverrideArgs {
+    /// Service participant ID.
+    #[arg(long)]
+    pub service: String,
+    /// Job queue name.
+    #[arg(long, name = "type")]
+    pub job_type: String,
+    /// Optional deployment ULID when multiple deployments exist.
+    #[arg(long)]
+    pub deployment: Option<String>,
+    /// Override 5-field cron expression.
+    #[arg(long)]
+    pub cron: Option<String>,
+    /// Override IANA timezone (cron schedules only).
+    #[arg(long)]
+    pub timezone: Option<String>,
+    /// Override fixed interval in milliseconds (minimum 1000).
+    #[arg(long = "every-ms")]
+    pub every_ms: Option<u64>,
 }

@@ -33,6 +33,12 @@
   } from "$lib/console/live_refresh.ts";
   import { classifyMutationError } from "$lib/console/mutation.ts";
   import {
+    classifyScope,
+    inferWorkspaceLabel,
+    matchesScopeFilter,
+    type ScopeFilter,
+  } from "$lib/console/scope.ts";
+  import {
     decodeKnownJsonBytes,
     projectConsoleError,
   } from "$lib/console/display_value.ts";
@@ -274,6 +280,7 @@
     identity: (deadLetter) => deadLetter.deadLetterId,
   });
   let searchText = $state("");
+  let scopeFilter = $state<ScopeFilter>("all");
   let ownerContractId = $state("");
   let publisherDeploymentId = $state("");
   let windowValue = $state<WindowValue>("1h");
@@ -1060,6 +1067,21 @@
   function eventKey(row: EventRow): string {
     return row.eventId ?? String(row.streamSequence);
   }
+
+  const workspaceLabel = $derived(
+    inferWorkspaceLabel(
+      rows.map((r) => r.ownerContractId ?? r.subject),
+      "Workspace",
+    ),
+  );
+  const visibleRows = $derived(
+    rows.filter((row) =>
+      matchesScopeFilter(
+        classifyScope(row.ownerContractId, row.subject),
+        scopeFilter,
+      ),
+    ),
+  );
 
   /** Opens a row's details beneath it, or closes them when already open. */
   async function toggleEvent(row: EventRow) {
@@ -1962,6 +1984,16 @@
                   >
                 {/each}
               </div>
+              <div class="trellis-segment" role="group" aria-label="Scope">
+                {#each [["all", "All"], ["domain", workspaceLabel], ["system", "System"]] as const as [val, label] (val)}
+                  <button
+                    type="button"
+                    class:active={scopeFilter === val}
+                    aria-pressed={scopeFilter === val}
+                    onclick={() => (scopeFilter = val)}>{label}</button
+                  >
+                {/each}
+              </div>
               {#if eventTypesByCount.length > 0}
                 <label class="select select-sm w-52">
                   <span class="sr-only">Event type</span>
@@ -2051,7 +2083,7 @@
               >
             </div>
           {/if}
-          {#if rows.length === 0}
+          {#if visibleRows.length === 0}
             <EmptyState
               title={focus === "exceptions"
                 ? "Every event was verified"
@@ -2074,7 +2106,7 @@
                 ></thead
               >
               <tbody>
-                {#each rows as row (`${row.streamSequence}:${row.eventId}`)}
+                {#each visibleRows as row (`${row.streamSequence}:${row.eventId}`)}
                   {@const check = eventCheckLabel(
                     row.verificationStatus,
                     row.resolution,

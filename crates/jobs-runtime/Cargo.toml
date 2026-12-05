@@ -13,14 +13,16 @@ rusqlite.workspace = true
 refinery.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 time.workspace = true
 tracing.workspace = true
-trellis-rs = { path = "../trellis", version = "0.101.3" }
+ulid.workspace = true
+trellis-rs = { path = "../trellis", version = "0.102.0" }
 trellis-runtime-support.workspace = true
 trellis-protocol.workspace = true
-trellis-runtime-apis = { path = "../runtime-apis", version = "0.101.3" }
+trellis-runtime-apis = { path = "../runtime-apis", version = "0.102.0" }
 
 [dev-dependencies]
 async-nats.workspace = true

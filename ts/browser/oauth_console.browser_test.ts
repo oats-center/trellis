@@ -125,8 +125,8 @@ test("the Console signs in without asking for access and uses the real authentic
         .getByLabel("Find an action", { exact: true })
         .fill("Users.Create");
       await page
-        .getByRole("list", { name: "Actions" })
-        .getByRole("button", { name: /^Users\.Create\b/ })
+        .getByRole("list", { name: "Actions tree" })
+        .getByRole("button", { name: /^Create\b/ })
         .click();
       await page
         .getByText("Create an account. It gets the roles marked for new users.")

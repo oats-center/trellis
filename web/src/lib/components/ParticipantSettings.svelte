@@ -100,6 +100,19 @@
   let notice = $state<string | null>(null);
   let busy = $state(false);
   let confirmationModal: ConfirmationModal | undefined = $state();
+  // Per-instance override counts loaded for multi-instance services so
+  // deployment-wide settings clearly show which instances have custom values.
+  let instanceOverrides = $state.raw<
+    { instanceId: string; title: string; fields: string[] }[]
+  >([]);
+  let overrideSummaryFailed = $state(0);
+  // Multi-instance save target picker modal state.
+  let applyPrompt = $state<{
+    values: Record<string, JsonValue>;
+    secrets: Record<string, JsonValue>;
+    mode: "all" | "selected";
+    selectedIds: string[];
+  } | null>(null);
 
   const target = $derived(
     claimId
@@ -112,6 +125,11 @@
   // The shown settings belong to what the selector names.
   const ready = $derived(view !== null && loadedKey === key);
   const loadedInstanceId = $derived(view?.target.instanceId);
+  const activeInstanceOverrides = $derived(
+    loadedInstanceId && view
+      ? view.fields.filter((f) => f.source === "instance")
+      : [],
+  );
   const editable = $derived(canPerform(authority.authority, "configSet"));
   // Every settings role reaches the reveal RPC so its refusal can say what is
   // missing; only one that can manage secrets is offered the eye.
@@ -272,6 +290,9 @@
       if (!input.target.instanceId) {
         instances = loaded.instances;
         available = loaded.fields.length > 0 || loaded.unused.length > 0;
+        if (deploymentId) {
+          void loadInstanceOverrideSummary(deploymentId, loaded.instances);
+        }
       }
       revisions = history.items;
       loadError = null;
@@ -420,7 +441,53 @@
     return confirmed === true && key === intentKey;
   }
 
-  async function save(): Promise<void> {
+  async function loadInstanceOverrideSummary(
+    depId: string,
+    instList: View["instances"],
+  ): Promise<void> {
+    if (!depId || instList.length === 0) {
+      instanceOverrides = [];
+      overrideSummaryFailed = 0;
+      return;
+    }
+    const active: { instanceId: string; title: string; fields: string[] }[] =
+      [];
+    let failedCount = 0;
+    const batchSize = 10;
+    for (let i = 0; i < instList.length; i += batchSize) {
+      const batch = instList.slice(i, i + batchSize);
+      const results = await Promise.allSettled(
+        batch.map(async (inst) => {
+          const req = apis.auth.API.actions["rpc:Config.Get"].input.decode({
+            target: { deploymentId: depId, instanceId: inst.instanceId },
+          });
+          const res = await trellis.configGet(req).orThrow();
+          const overridden = res.fields
+            .filter((f) => f.source === "instance")
+            .map((f) => f.title);
+          return {
+            instanceId: String(inst.instanceId),
+            title: nameOf(inst),
+            fields: overridden,
+          };
+        }),
+      );
+      for (const r of results) {
+        if (r.status === "fulfilled") {
+          if (r.value.fields.length > 0) active.push(r.value);
+        } else {
+          failedCount += 1;
+        }
+      }
+    }
+    instanceOverrides = active;
+    overrideSummaryFailed = failedCount;
+  }
+
+  async function save(
+    overrideTargets?:
+      { mode: "all" } | { mode: "selected"; ids: readonly string[] },
+  ): Promise<void> {
     if (!ready || !view || conflicts.length > 0) return;
     const current = view;
     let values: Record<string, JsonValue>;
@@ -451,6 +518,22 @@
       notice = null;
       return;
     }
+    // On multi-instance deployments, ask whether to apply service-wide or only
+    // to selected instance(s) before committing.
+    if (
+      !overrideTargets &&
+      !loadedInstanceId &&
+      deploymentId &&
+      instances.length > 1
+    ) {
+      applyPrompt = {
+        values,
+        secrets,
+        mode: "all",
+        selectedIds: instances.map((i) => i.instanceId),
+      };
+      return;
+    }
     if (
       !(await confirmRestart(
         current.fields.filter(
@@ -459,6 +542,72 @@
       ))
     )
       return;
+    if (overrideTargets?.mode === "selected" && deploymentId) {
+      const ids = overrideTargets.ids;
+      if (ids.length === 0) return;
+      busy = true;
+      error = null;
+      notice = null;
+      const succeeded: string[] = [];
+      const failed: { id: string; title: string; message: string }[] = [];
+      try {
+        for (const instId of ids) {
+          const instRecord = instances.find((i) => i.instanceId === instId);
+          const instLabel = instRecord ? nameOf(instRecord) : instId;
+          try {
+            const getReq = apis.auth.API.actions["rpc:Config.Get"].input.decode(
+              {
+                target: { deploymentId, instanceId: instId },
+              },
+            );
+            const instView = await trellis.configGet(getReq).orThrow();
+            await trellis
+              .configSet({
+                target: getReq.target,
+                values,
+                secrets,
+                ...(instView.revision === undefined
+                  ? {}
+                  : { expectedRevision: instView.revision }),
+                idempotencyKey: newId("idempotencyKey"),
+              })
+              .orThrow();
+            succeeded.push(instLabel);
+          } catch (cause) {
+            failed.push({
+              id: instId,
+              title: instLabel,
+              message: projectConsoleError(cause).message,
+            });
+          }
+        }
+        if (failed.length === 0) {
+          drafts = {};
+          bases = {};
+          added = [];
+          notice = `Settings saved for ${succeeded.length} selected ${succeeded.length === 1 ? "instance" : "instances"}.`;
+        } else {
+          const failedSummary = failed
+            .map((f) => `${f.title} (${f.message})`)
+            .join("; ");
+          if (succeeded.length > 0) {
+            notice = `Saved ${succeeded.length} ${succeeded.length === 1 ? "instance" : "instances"}: ${succeeded.join(", ")}.`;
+          }
+          error = `Failed to save ${failed.length} ${failed.length === 1 ? "instance" : "instances"}: ${failedSummary}`;
+          applyPrompt = {
+            values,
+            secrets,
+            mode: "selected",
+            selectedIds: failed.map((f) => f.id),
+          };
+        }
+        await load();
+        void loadInstanceOverrideSummary(deploymentId, instances);
+      } finally {
+        busy = false;
+      }
+      return;
+    }
     const revision = current.revision;
     await mutate(
       loadedKey,
@@ -474,6 +623,7 @@
           .orThrow(),
       "Settings saved.",
     );
+    if (deploymentId) void loadInstanceOverrideSummary(deploymentId, instances);
   }
 
   // Unset removes the value stored here, so the default or deployment
@@ -628,6 +778,58 @@
     {#if notice}<Notice variant="success">{notice}</Notice>{/if}
     {#if error}<Notice variant="error">{error}</Notice>{/if}
     {#if loadError}<Notice variant="warning">{loadError}</Notice>{/if}
+    {#if !loadedInstanceId && (instanceOverrides.length > 0 || overrideSummaryFailed > 0)}
+      <div
+        class="rounded-box border border-warning/40 bg-warning/8 px-4 py-3 text-sm"
+      >
+        {#if instanceOverrides.length > 0}
+          <p class="font-medium">
+            Per-instance overrides active on {instanceOverrides.length}
+            {instanceOverrides.length === 1 ? "instance" : "instances"}
+          </p>
+          <div class="mt-2 flex flex-wrap gap-1.5">
+            {#each instanceOverrides as entry (entry.instanceId)}
+              <button
+                type="button"
+                class="btn btn-outline btn-xs"
+                onclick={() => (instanceId = entry.instanceId)}
+              >
+                {entry.title} ({entry.fields.length}
+                {entry.fields.length === 1 ? "override" : "overrides"}: {entry.fields
+                  .slice(0, 2)
+                  .join(", ")}{entry.fields.length > 2 ? "…" : ""})
+              </button>
+            {/each}
+          </div>
+        {/if}
+        {#if overrideSummaryFailed > 0}
+          <p class="mt-1 text-xs text-warning-content/80">
+            Could not check {overrideSummaryFailed}
+            {overrideSummaryFailed === 1 ? "instance" : "instances"} for overrides.
+          </p>
+        {/if}
+      </div>
+    {:else if loadedInstanceId && activeInstanceOverrides.length > 0}
+      <div
+        class="flex flex-wrap items-center justify-between gap-2 rounded-box border border-info/40 bg-info/8 px-4 py-2.5 text-sm"
+      >
+        <span>
+          <strong>{activeInstanceOverrides.length}</strong>
+          {activeInstanceOverrides.length === 1
+            ? "setting differs"
+            : "settings differ"}
+          from the service-wide value:
+          <span class="text-base-content/70"
+            >{activeInstanceOverrides.map((f) => f.title).join(", ")}</span
+          >
+        </span>
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs"
+          onclick={() => (instanceId = "")}>View service-wide</button
+        >
+      </div>
+    {/if}
     {#if behind.length > 0}<Notice variant="info"
         >{behind.map(nameOf).join(", ")}
         {behind.length === 1 ? "uses" : "use"} the settings from when
@@ -950,5 +1152,100 @@
       </details>
     {/if}
   </section>
+{/if}
+{#if applyPrompt}
+  <dialog
+    class="modal modal-open"
+    aria-label="Choose instances to apply settings"
+  >
+    <div class="modal-box max-w-lg space-y-4">
+      <h3 class="text-base font-semibold">
+        Apply settings to which instances?
+      </h3>
+      <p class="text-sm text-base-content/70">
+        This service has {instances.length} instances. Choose whether to save these
+        values as the service-wide default or as overrides on specific instances.
+      </p>
+      <div class="space-y-2 text-sm">
+        <label class="flex cursor-pointer items-center gap-2">
+          <input
+            type="radio"
+            class="radio radio-sm"
+            name="apply-mode"
+            checked={applyPrompt.mode === "all"}
+            onchange={() => {
+              if (applyPrompt) applyPrompt = { ...applyPrompt, mode: "all" };
+            }}
+          />
+          <span>Every instance (service-wide default)</span>
+        </label>
+        <label class="flex cursor-pointer items-center gap-2">
+          <input
+            type="radio"
+            class="radio radio-sm"
+            name="apply-mode"
+            checked={applyPrompt.mode === "selected"}
+            onchange={() => {
+              if (applyPrompt)
+                applyPrompt = { ...applyPrompt, mode: "selected" };
+            }}
+          />
+          <span>Only selected instances (per-instance overrides)</span>
+        </label>
+      </div>
+      {#if applyPrompt.mode === "selected"}
+        <div
+          class="max-h-48 space-y-1.5 overflow-y-auto rounded-box border border-base-300 bg-base-200/40 p-3 text-sm"
+        >
+          {#each instances as inst (inst.instanceId)}
+            {@const checked = applyPrompt.selectedIds.includes(inst.instanceId)}
+            <label class="flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                class="checkbox checkbox-sm"
+                {checked}
+                onchange={(event) => {
+                  if (!applyPrompt) return;
+                  const on = event.currentTarget.checked;
+                  const next = on
+                    ? [...applyPrompt.selectedIds, inst.instanceId]
+                    : applyPrompt.selectedIds.filter(
+                        (id) => id !== inst.instanceId,
+                      );
+                  applyPrompt = { ...applyPrompt, selectedIds: next };
+                }}
+              />
+              <span>{nameOf(inst)}</span>
+            </label>
+          {/each}
+        </div>
+      {/if}
+      <div class="modal-action">
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          onclick={() => (applyPrompt = null)}>Cancel</button
+        >
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          disabled={applyPrompt.mode === "selected" &&
+            applyPrompt.selectedIds.length === 0}
+          onclick={() => {
+            if (!applyPrompt) return;
+            const choice =
+              applyPrompt.mode === "all"
+                ? ({ mode: "all" } as const)
+                : ({
+                    mode: "selected",
+                    ids: [...applyPrompt.selectedIds],
+                  } as const);
+            applyPrompt = null;
+            void save(choice);
+          }}>Apply</button
+        >
+      </div>
+    </div>
+  </dialog>
 {/if}
 <ConfirmationModal bind:this={confirmationModal} />

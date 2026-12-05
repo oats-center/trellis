@@ -84,6 +84,7 @@ test("the Console and the CLI show both instances and their states while one bui
         `${runtime.consoleUrl}/console/admin/services/${deploymentId}`,
         { waitUntil: "domcontentloaded" },
       );
+      await page.getByRole("tab", { name: /^Instances/ }).click();
       const row = (instanceId: string) =>
         page.locator(`tr[data-instance-id="${instanceId}"]`);
       const runtimeState = (instanceId: string) =>

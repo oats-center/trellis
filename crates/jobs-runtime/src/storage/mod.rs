@@ -15,6 +15,7 @@ mod projector;
 mod prune;
 mod queries;
 pub mod repository;
+mod schedules;
 pub(crate) use projector::{
     apply_job_metadata_patch_on_connection, get_job_from_connection,
     project_timeline_event_on_connection, project_wait_edge_on_connection,
@@ -22,6 +23,7 @@ pub(crate) use projector::{
     upsert_job_on_connection,
 };
 pub use repository::JobsRepository;
+pub use schedules::{ExportedScheduleState, JobScheduleRecord, ListSchedulesFilter};
 
 /// Canonical SQLite migrations shared with the production runtime's migration runner.
 pub mod sqlite_migrations {
@@ -498,6 +500,7 @@ impl SqliteJobsStore {
             .lock()
             .map_err(|_| SqliteJobsStoreError::Poisoned)?;
         connection.execute_batch(include_str!("sqlite/V1__jobs_projection_init.sql"))?;
+        connection.execute_batch(include_str!("sqlite/V2__jobs_schedules.sql"))?;
         Ok(())
     }
 

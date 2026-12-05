@@ -59,6 +59,7 @@ test("an administrator sees a service's webhook endpoints and their requests, an
         { waitUntil: "domcontentloaded" },
       );
       await completeConsoleEntry(page, BROWSER_ADMIN);
+      await page.getByRole("tab", { name: "Webhooks", exact: true }).click();
       const token = page
         .getByRole("list", { name: "Webhook endpoints" })
         .getByRole("listitem", { name: "Token", exact: true });

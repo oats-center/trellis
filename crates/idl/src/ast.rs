@@ -204,6 +204,16 @@ pub(crate) enum VerifierValue {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct JobScheduleAst {
+    pub cron: Option<String>,
+    pub every_ms: Option<u64>,
+    pub timezone: Option<String>,
+    pub overlap: Option<String>,
+    pub misfire: Option<String>,
+    pub payload: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum ResourceValue {
     Text(String),
     Name(String),
@@ -214,5 +224,6 @@ pub(crate) enum ResourceValue {
     Accepts(Vec<(u32, String)>),
     Retry { attempts: u32, backoff_ms: Vec<u64> },
     KeyConcurrency { path: Vec<String>, policy: String },
+    Schedule(Box<JobScheduleAst>),
     Decide { deadline_ms: Option<u64> },
 }

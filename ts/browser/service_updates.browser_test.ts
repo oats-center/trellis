@@ -85,12 +85,20 @@ test("an administrator approves a waiting service update from its review link", 
           );
           // Only a reread of the service shows the instance serving, so the
           // notice has outlasted at least one.
+          await page.getByRole("tab", { name: /^Instances/ }).click();
           await page
             .locator(`tr[data-instance-id="${instance.instanceId}"]`)
             .locator('[data-runtime-state="serving"]')
             .getByText("Serving", { exact: true })
             .waitFor();
           assert.equal(await approved.isVisible(), true);
+          // Returning to Overview from a ?review= deep link must switch tabs cleanly.
+          const overviewTab = page.getByRole("tab", {
+            name: "Overview",
+            exact: true,
+          });
+          await overviewTab.click();
+          assert.equal(await overviewTab.getAttribute("aria-selected"), "true");
         } finally {
           await service.stop();
           assert.equal(await exit, undefined);
@@ -167,6 +175,7 @@ test("a service's page shows the build applied after an earlier self-update", as
           { waitUntil: "domcontentloaded" },
         );
         await completeConsoleEntry(page, BROWSER_ADMIN);
+        await page.getByRole("tab", { name: /^Instances/ }).click();
         const row = page.locator(`tr[data-instance-id="${second.instanceId}"]`);
         // The page follows the instance until its first heartbeat arrives.
         await row.getByText(/^Last heartbeat /).waitFor();

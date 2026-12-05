@@ -659,9 +659,23 @@
                   : "healthy"}
               /></td
             >
-            <td class="hidden sm:table-cell"
-              >{secret.instances} of {secret.maxInstances}</td
-            >
+            <td class="hidden sm:table-cell">
+              <div class="w-28 space-y-1">
+                <span class="block text-xs tabular-nums"
+                  >{secret.instances} of {secret.maxInstances}</span
+                >
+                <progress
+                  class={[
+                    "progress h-1.5 w-full",
+                    secret.instances >= secret.maxInstances
+                      ? "progress-warning"
+                      : "progress-primary",
+                  ]}
+                  value={Number(secret.instances)}
+                  max={Math.max(1, Number(secret.maxInstances))}
+                ></progress>
+              </div>
+            </td>
             <td class="hidden whitespace-nowrap sm:table-cell"
               >{secret.lastUsedAt ? formatDate(secret.lastUsedAt) : "Never"}</td
             >

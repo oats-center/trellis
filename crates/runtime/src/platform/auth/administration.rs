@@ -17,10 +17,11 @@ pub(crate) enum Administration {
     ReadConfig,
     ManageConfig,
     ManageConfigSecrets,
+    InspectResourceData,
 }
 
 impl Administration {
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::ManageAccounts,
         Self::ManagePrincipals,
         Self::ManageRoles,
@@ -31,6 +32,7 @@ impl Administration {
         Self::ReadConfig,
         Self::ManageConfig,
         Self::ManageConfigSecrets,
+        Self::InspectResourceData,
     ];
 
     pub(crate) fn capability_id(self) -> &'static str {
@@ -45,6 +47,7 @@ impl Administration {
             Self::ReadConfig => "trellis.auth.v1:config.read",
             Self::ManageConfig => "trellis.auth.v1:config.manage",
             Self::ManageConfigSecrets => "trellis.auth.v1:config.manageSecrets",
+            Self::InspectResourceData => "trellis.auth.v1:resources.inspectData",
         }
     }
 }

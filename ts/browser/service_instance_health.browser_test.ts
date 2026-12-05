@@ -301,6 +301,7 @@ test("the CLI and the Console show an unhealthy instance's failing check and not
         `${runtime.consoleUrl}/console/admin/services/${deploymentId}`,
         { waitUntil: "domcontentloaded" },
       );
+      await page.getByRole("tab", { name: /^Instances/ }).click();
       const running = (instanceId: string) =>
         page.locator(
           `tr[data-instance-id="${instanceId}"] [data-runtime-state]`,

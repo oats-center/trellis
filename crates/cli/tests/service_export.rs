@@ -2304,6 +2304,7 @@ fn check_download_denied<T: std::fmt::Debug>(
                 "expected SessionRevoked protocol error, got {rendered}"
             );
         }
+        Err(CallError::AuthorizationUnavailable(_)) if allow_session_revoked => {}
         other => panic!("expected denied download error, got {other:?}"),
     }
 }

@@ -49,6 +49,7 @@ test("replicas titled alike stay distinguishable, and one turned off is turned b
         `${runtime.consoleUrl}/console/admin/services/${seeded.deploymentId}`,
         { waitUntil: "domcontentloaded" },
       );
+      await page.getByRole("tab", { name: /^Instances/ }).click();
       const rows = page
         .getByRole("region", { name: "Instances" })
         .locator("tbody tr");

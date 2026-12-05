@@ -8,6 +8,26 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.102.0] - 2026-12-05
+
+### Added
+
+- **Native IDL `schedule` on `job`:** Declare recurring `cron` (with optional IANA `timezone`) or fixed-interval `every` schedules with `overlap` (`skip`/`queue`), `misfire` (`skip`/`coalesce`), and optional literal `payload` directly in Trellis IDL. Includes `V2__jobs_schedules.sql`, leader-elected idempotent scheduling in `trellis-jobs-runtime`, operator `Jobs.Schedules.*` RPCs (`pause`, `resume`, `trigger`, `override`, `reset`), `trellis jobs schedules` CLI commands, and the Console Schedules panel.
+- **First-class Trellis Tenants:** Platform migration `V3__tenants.sql` seeding the immutable admin-only `system` tenant and renameable `default` workspace tenant, backfilling `trellis.*` / system deployments and APIs into `system`, additive `Tenants.{List,Get,Create,Update,Delete}` RPCs, optional `tenantId` on deployments/APIs/roles, and the Console `/admin/tenants` management page.
+- **Permission-gated Resource Inspector:** Added `trellis.auth.v1:resources.inspectData`, additive `Resources.{ListEntries,GetEntry}` RPCs backed by real JetStream KV, Object Store, and shared `trellis_state` inspection (bounded `64 KiB` JSON/text/binary preview), and the read-only `ResourceInspector` panel on `/admin/resources`.
+- **Per-instance service settings UX:** Added a multi-instance Save target prompt (_Every instance_ vs _Selected instances_) and inline per-instance override diff summaries to `ParticipantSettings`.
+
+### Changed
+
+- **Console & OAuth Portal UX overhaul:** Added System vs. Domain scope filters across Services, Diagnostics, Resources, Health, Jobs, Events, and Roles; folded `Connected apps` into `Apps` (`/admin/clients`) as `Registered apps | Active grants` tabs; converted the Service detail page into horizontal tabs with graphical Overview KPIs, Enrollment capacity bars, and unit-aware byte/duration settings editors (`B/KB/MB/GB`, `ms/s/min/hr`); replaced the flat API action list with a collapsible dotted-namespace tree and action-mix bar; upgraded Diagnostics and Resources with graphical progress bars and grouped owner/type cards; refactored Edit User into horizontal tabs; and updated the normal OAuth Portal flow to consistently show the account confirmation card when a session is active.
+- **TypeScript SDK & Portal modularization:** Split `ts/packages/trellis/service/runtime/core.ts`, `ts/packages/trellis/session.ts`, and `portal/src/App.svelte` into focused internal modules without changing public APIs.
+
+### Fixed
+
+- **OAuth sign-in on skewed client clocks:** Added 5-second clock-skew leeway on `not_before` in `verify_oauth_admission` (`trellis-protocol` + `protocol-wasm`), exposed `Date` in `Access-Control-Expose-Headers` on OAuth discovery and `/token` endpoints, and synced `clockOffsetMs` from discovery and `/token` responses into DPoP proof `iat` generation and `auth.setServerClockOffsetMs(...)` before both browser and native admission verification (#220) so any client whose clock is valid for TLS can sign in.
+- **Server-enriched OAuth `authorization_details` size limit:** Built host-enriched `authorization_details` in `OAuthEngine::approve` and `OAuthEngine::token` via `oauth_as::rar::AuthorizationDetails::from_elements(...)` instead of the 4 KiB wire parser so large capability sets (such as Trellis Console) complete sign-in reliably.
+- **Populated installation upgrades, schedules, tenants, and Console hardening:** Fixed `V3__tenants.sql` for populated SQLite upgrades (#216), refreshed Rust demo lockfiles (#217), rejected combining `schedule` and `key_concurrency` in IDL (#218), hardened scheduled job slot retries, per-row backoff, inactive triggers, override validation, bundle transfer, and payloadless TS handlers (#219, #224–#226, #231, #232), fixed tenant cursor pagination (#227), bounded Resource Inspector state reads and preserved byte-exact JSON downloads (#222, #230, #234), and hardened numeric unit entry, bulk instance saves, and override summaries in `ParticipantSettings` (#228, #229, #233).
+
 ## [0.101.3] - 2026-12-04
 
 ### Fixed

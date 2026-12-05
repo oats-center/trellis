@@ -851,7 +851,7 @@ export function createJobsFacade<
                 : manager;
               const created = await submissionManager.create(
                 queueType,
-                payload,
+                payload === undefined ? {} : payload,
               );
               return Result.ok(
                 createJobRef({
@@ -915,7 +915,7 @@ export function createJobsFacade<
                 : manager;
               const outcome = await submissionManager.submit(
                 queueType,
-                payload,
+                payload === undefined ? {} : payload,
               );
               if (outcome.kind === "accepted") {
                 return Result.ok({
@@ -1117,6 +1117,8 @@ export function createJobsFacade<
                 }
                 let updateSequence = 0;
                 let attemptActive = true;
+                const hasPayloadCodec =
+                  args.contractJobs[queueType]?.payload !== undefined;
                 const publicJob = new PublicActiveJob(
                   createJobRef({
                     readHistory: args.readHistory,
@@ -1134,11 +1136,12 @@ export function createJobsFacade<
                         options,
                       ),
                   }),
-                  job.job().payload,
+                  hasPayloadCodec ? job.job().payload : undefined,
                   job.context(),
                   () => job.isCancelled(),
                   {
                     heartbeat: () => wrapVoidTask(() => job.heartbeat()),
+                    trigger: job.job().trigger,
                     progress: (value: JobProgress) =>
                       wrapVoidTask(() => job.updateProgress(value)),
                     log: (entry: JobLogEntry) =>

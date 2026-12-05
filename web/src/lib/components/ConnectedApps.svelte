@@ -33,7 +33,9 @@
   };
 
   // Own: the signed-in person's apps only, as anyone may see them.
-  let { own = false }: { own?: boolean } = $props();
+  // Embedded: rendered inside a parent tab (e.g. Apps → Active grants) without its own page header.
+  let { own = false, embedded = false }: { own?: boolean; embedded?: boolean } =
+    $props();
   const trellis = getTrellis();
   const authority = getConsoleAuthority();
   const scope = new RequestScope("app-delegations");
@@ -250,12 +252,14 @@
 {/snippet}
 
 <section class="space-y-5">
-  <PageToolbar
-    title={own ? "Your apps" : "Connected apps"}
-    description={own
-      ? "Apps you have allowed to use your account."
-      : "Apps users have allowed to use their account."}
-  />
+  {#if !embedded}
+    <PageToolbar
+      title={own ? "Your apps" : "Connected apps"}
+      description={own
+        ? "Apps you have allowed to use your account."
+        : "Apps users have allowed to use their account."}
+    />
+  {/if}
   {#if error}<Notice variant="warning">{error}</Notice>{/if}
 
   <div class="trellis-section">

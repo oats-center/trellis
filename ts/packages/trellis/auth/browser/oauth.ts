@@ -11,6 +11,7 @@ import {
 } from "../protocol_wasm.ts";
 import {
   boundedJson,
+  clockOffsetFromResponse,
   dpopThumbprint,
   postWithDpop,
   usableNonce,
@@ -109,17 +110,20 @@ export class BrowserOAuthClient {
   // Discovery read while opening. The refresh a page load starts with
   // authenticates it instead of reading the same document again.
   #discovered?: { metadata: BrowserOAuthMetadata; at: number };
+  #clockOffsetMs?: number;
 
   private constructor(
     metadata: BrowserOAuthMetadata,
     scope: BrowserOAuthScope,
     store: BrowserSessionStore,
     nonce: string | undefined,
+    clockOffsetMs: number | undefined,
   ) {
     this.metadata = metadata;
     this.scope = scope;
     this.store = store;
     this.#nonce = nonce;
+    this.#clockOffsetMs = clockOffsetMs;
     this.#discovered = { metadata, at: Date.now() };
   }
 
@@ -144,6 +148,7 @@ export class BrowserOAuthClient {
           !(loopback && issuer.protocol === "http:"))
       )
         return err(new AuthError({ reason: "InvalidIssuer" }));
+      const sentAtMs = Date.now();
       const response = await fetch(
         `${issuer.href.replace(/\/+$/, "")}/.well-known/oauth-authorization-server`,
         {
@@ -152,11 +157,17 @@ export class BrowserOAuthClient {
           signal: AbortSignal.timeout(30_000),
         },
       );
+      const receivedAtMs = Date.now();
       if (!response.ok)
         return err(new AuthError({ reason: "OAuthUnavailable" }));
       // Discovery offers the token endpoint's current DPoP nonce, so the
       // first token request needs no challenge and retry.
       const nonce = usableNonce(response.headers.get("DPoP-Nonce"));
+      const clockOffsetMs = clockOffsetFromResponse(
+        response,
+        sentAtMs,
+        receivedAtMs,
+      );
       const metadata = metadataSchema.parse(await boundedJson(response));
       if (
         new URL(metadata.issuer).href !== issuer.href ||
@@ -191,7 +202,9 @@ export class BrowserOAuthClient {
         })
       ).take();
       if (isErr(opened)) return err(opened.error);
-      return ok(new BrowserOAuthClient(metadata, scope, opened, nonce));
+      return ok(
+        new BrowserOAuthClient(metadata, scope, opened, nonce, clockOffsetMs),
+      );
     } catch {
       return err(new AuthError({ reason: "OAuthUnavailable" }));
     }
@@ -495,9 +508,16 @@ export class BrowserOAuthClient {
         runtimeId,
         sessionPublicKey: auth.sessionKey,
         nonce: this.#nonce,
+        clockOffsetMs: this.#clockOffsetMs,
         signal: AbortSignal.timeout(30_000),
       });
       if (response.nonce) this.#nonce = response.nonce;
+      if (response.clockOffsetMs !== undefined) {
+        this.#clockOffsetMs = response.clockOffsetMs;
+      }
+      if (this.#clockOffsetMs !== undefined) {
+        auth.setServerClockOffsetMs(this.#clockOffsetMs);
+      }
       // Neither unsigned NATS errors nor transient HTTP failures delete the durable grant/key.
       if (!response.ok) {
         const refused = z

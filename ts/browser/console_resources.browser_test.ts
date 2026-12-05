@@ -22,11 +22,9 @@ import { withTrellisRuntime } from "../integration/_support/runtime.ts";
 import { browserRuntimeOptions } from "./browser_test_support.ts";
 import { newId } from "@oatscenter/trellis";
 
-/** Pages through the all-storage table until it shows the exact resource. */
-async function findResource(page: Page, resourceId: string): Promise<void> {
-  const row = allStorage(page)
-    .getByRole("row")
-    .filter({ has: page.getByText(resourceId, { exact: true }) });
+/** Pages through the storage breakdown until it shows the exact resource. */
+async function findResource(page: Page, resourceId: string) {
+  const filter = page.getByLabel("Filter resources", { exact: true });
   for (let index = 0; index < 40; index++) {
     await page.waitForFunction(
       () => {
@@ -38,27 +36,38 @@ async function findResource(page: Page, resourceId: string): Promise<void> {
       undefined,
       { timeout: 10_000 },
     );
-    if (await row.count()) {
-      await row.waitFor();
-      return;
+    await filter.fill(resourceId);
+    const items = allStorage(page).locator("li");
+    if ((await items.count()) > 0) {
+      const item = items.first();
+      const toggle = item.locator("button").first();
+      if ((await toggle.getAttribute("aria-expanded")) !== "true") {
+        await toggle.click();
+      }
+      await item.getByText(resourceId, { exact: true }).waitFor();
+      return item;
     }
+    await filter.fill("");
     const next = page.getByRole("button", { name: "Next page", exact: true });
     ok(
       (await next.count()) && (await next.isEnabled()),
       `Exact resource ${resourceId} absent from the retained catalog`,
     );
-    const previousRows = await allStorage(page)
-      .getByRole("row")
+    const previousItems = await allStorage(page)
+      .locator("li")
       .allTextContents();
     await next.click();
     await page.waitForFunction(
       (previous) => {
-        const rows = [...document.querySelectorAll("tr")].map(
+        const section = document.querySelector(
+          'section[aria-labelledby="all-storage-title"]',
+        );
+        const rows = [...(section?.querySelectorAll("li") ?? [])].map(
           (item) => item.textContent,
         );
         return JSON.stringify(rows) !== previous;
       },
-      JSON.stringify(previousRows),
+      JSON.stringify(previousItems),
       { timeout: 10_000 },
     );
   }
@@ -66,7 +75,7 @@ async function findResource(page: Page, resourceId: string): Promise<void> {
 }
 
 function allStorage(page: Page) {
-  return page.getByRole("region", { name: "All storage" });
+  return page.getByRole("region", { name: "Storage breakdown" });
 }
 
 // Allocate through public deployment/provision/apply APIs. Never pick the first
@@ -231,10 +240,7 @@ test(
         // Seeing the allocation after a real read, not a declaration inventory, is
         // what establishes retention.
         await row.waitFor();
-        await findResource(page, readyId);
-        const ready = allStorage(page)
-          .getByRole("row")
-          .filter({ has: page.getByText(readyId, { exact: true }) });
+        const ready = await findResource(page, readyId);
         strictEqual(
           await ready.getByRole("button", { name: /^Delete / }).count(),
           0,

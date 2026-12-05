@@ -253,7 +253,12 @@ async function signIn(
 ): Promise<{ askedForConsent: boolean }> {
   let askedForConsent = false;
   const watch = (frame: { url(): string }) => {
-    if (new URL(frame.url()).pathname === "/consent") askedForConsent = true;
+    const url = new URL(frame.url());
+    if (
+      url.pathname === "/consent" &&
+      url.searchParams.get("account") !== "confirm"
+    )
+      askedForConsent = true;
   };
   page.on("framenavigated", watch);
   try {
@@ -266,6 +271,16 @@ async function signIn(
         .getByLabel("Password", { exact: true })
         .fill(options.credentials.password);
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    } else if (
+      await page
+        .getByRole("link", { name: /^Continue(\s+as\s+.+)?$/ })
+        .isVisible()
+    ) {
+      await page.getByRole("link", { name: /^Continue(\s+as\s+.+)?$/ }).click();
+    } else if (
+      await page.getByRole("button", { name: "Allow", exact: true }).isVisible()
+    ) {
+      askedForConsent = true;
     }
     if (options.answer) await options.answer(page);
     await page.waitForURL(
@@ -370,9 +385,19 @@ test("consent answers are kept: a decline skips the page at sign-in until the ap
       const opened = use.waitForEvent("popup");
       await use.click("#extra");
       const popup = await opened;
-      await popup
-        .getByRole("button", { name: "Allow", exact: true })
-        .waitFor({ timeout: 15_000 });
+      const confirm = popup.getByRole("link", {
+        name: /^Continue(\s+as\s+.+)?$/,
+      });
+      const allow = popup.getByRole("button", { name: "Allow", exact: true });
+      if (
+        (await Promise.race([
+          confirm.waitFor({ timeout: 15_000 }).then(() => "confirm" as const),
+          allow.waitFor({ timeout: 15_000 }).then(() => "allow" as const),
+        ])) === "confirm"
+      ) {
+        await confirm.click();
+        await allow.waitFor({ timeout: 15_000 });
+      }
       // It starts as the person left it: declined, so unchecked.
       assert.equal(
         await popup

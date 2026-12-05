@@ -127,8 +127,15 @@ test("the consent page offers only what the person can have, names them and each
         // redirects from the consent URL before anything renders there.
         const shown: string[] = [];
         page.on("framenavigated", (frame) => {
-          if (frame === page.mainFrame())
-            shown.push(new URL(frame.url()).pathname);
+          if (frame === page.mainFrame()) {
+            const url = new URL(frame.url());
+            if (
+              url.pathname === "/consent" &&
+              url.searchParams.get("account") === "confirm"
+            )
+              shown.push("/consent?account=confirm");
+            else shown.push(url.pathname);
+          }
         });
         await page.goto(origin);
 
@@ -180,6 +187,12 @@ test("the consent page offers only what the person can have, names them and each
           );
           shown.length = 0;
           await page.goto(url);
+          const continueLink = page.getByRole("link", {
+            name: /^Continue(\s+as\s+.+)?$/,
+          });
+          if (await continueLink.isVisible()) {
+            await continueLink.click();
+          }
         };
         const returnedToApp = async () => {
           await page.waitForURL(
@@ -296,7 +309,10 @@ test("the consent page offers only what the person can have, names them and each
         await consent
           .getByRole("checkbox", { name: /^Change crop plans\b/ })
           .waitFor();
-        assert(shown.includes("/consent"), shown.join(" "));
+        assert(
+          shown.some((entry) => entry.startsWith("/consent")),
+          shown.join(" "),
+        );
         await allow(page);
 
         // Administration starts checked like any other optional access.

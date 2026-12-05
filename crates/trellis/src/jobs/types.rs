@@ -67,6 +67,9 @@ pub struct JobTrigger {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[doc = concat!("The `", stringify!(request_id), "` value.")]
     pub request_id: Option<String>,
+    /// Scheduled fire time (RFC 3339) when `kind == JobTriggerKind::Schedule`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_at: Option<String>,
 }
 
 /// Relates a job to parent/root work and optional operation context.

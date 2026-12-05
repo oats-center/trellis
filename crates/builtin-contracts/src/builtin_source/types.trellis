@@ -1347,6 +1347,7 @@ model JobTrigger {
   operationId?: string;
   parentJobId?: string;
   requestId?: string;
+  scheduledAt?: string;
   subject?: string;
   traceId?: string;
 }
@@ -4057,4 +4058,79 @@ model JobsHistoryResponse {
   entries: list<JobsHistoryEntry>;
   throughSequence: uint64;
   nextSequence?: uint64;
+}
+
+enum JobScheduleOverlapPolicy {
+  skip;
+  queue;
+}
+
+enum JobScheduleMisfirePolicy {
+  skip;
+  coalesce;
+}
+
+model JobScheduleView {
+  deploymentId: string;
+  service: string;
+  jobType: string;
+  resourceId: string;
+  cron?: string;
+  timezone?: string;
+  everyMs?: uint64;
+  defaultCron?: string;
+  defaultTimezone?: string;
+  defaultEveryMs?: uint64;
+  overridden: bool;
+  overlap: JobScheduleOverlapPolicy;
+  misfire: JobScheduleMisfirePolicy;
+  paused: bool;
+  nextRunAt?: string;
+  lastRunAt?: string;
+  lastJobId?: string;
+  totalRuns: uint64;
+  totalSkippedOverlap: uint64;
+  totalSkippedMisfire: uint64;
+  updatedAt: string;
+}
+
+model JobsListSchedulesRequest {
+  service?: string;
+  jobType?: string;
+  paused?: bool;
+}
+
+model JobsListSchedulesResponse {
+  schedules: list<JobScheduleView>;
+}
+
+model JobsScheduleKeyRequest {
+  service: string;
+  jobType: string;
+  deploymentId?: string;
+}
+
+model JobsScheduleResponse {
+  schedule: JobScheduleView;
+}
+
+model JobsTriggerScheduleRequest {
+  service: string;
+  jobType: string;
+  deploymentId?: string;
+  reason?: string;
+}
+
+model JobsTriggerScheduleResponse {
+  jobId: string;
+  schedule: JobScheduleView;
+}
+
+model JobsOverrideScheduleRequest {
+  service: string;
+  jobType: string;
+  deploymentId?: string;
+  cron?: string;
+  timezone?: string;
+  everyMs?: uint64;
 }

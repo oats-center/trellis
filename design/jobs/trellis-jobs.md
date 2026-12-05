@@ -9,11 +9,40 @@ Jobs are service-private queued execution. Operations are the caller-visible
 workflow abstraction; Jobs are not exposed as a public application API and are
 not replaced by the Operation repository.
 
-A `job` resource declares title, description, payload, optional result/update,
-deadline, retry, and optional typed keyed-concurrency policy. Progress,
+A `job` resource declares title, description, payload (optional when a
+`schedule` is declared), optional result/update, deadline, retry, optional typed
+keyed-concurrency policy, and an optional server-owned `schedule`. Progress,
 structured logs, retries, and dead-job lifecycle are always enabled. Authored
 feature switches, heartbeat, ack-wait, max-delivery, and transport knobs do not
 exist.
+
+### Scheduled Jobs
+
+A `job` may declare one `schedule { ... }` block specifying either a 5-field
+cron expression (`cron "0 2 * * *";`) with an optional IANA timezone
+(`timezone "America/New_York";`, defaulting to `"UTC"`) or a fixed interval
+(`every 5m;`, minimum `1s`, UTC-independent). For IANA timezones, spring-forward
+nonexistent local times are skipped and fall-back ambiguous local times fire
+once on the first occurrence.
+
+Scheduled jobs are fired by the leader-elected `trellis-server` jobs scheduler
+(`OwnerGroup::Jobs`), which publishes standard `Created` events with
+`trigger.kind = "schedule"`, `trigger.scheduledAt`, and a deterministic
+`Nats-Msg-Id` slot key into the job's existing queue so failover never
+double-enqueues a tick. Services may still enqueue scheduled jobs manually.
+Scheduled jobs may omit `payload` (serialized as `{}` on the wire and projected
+as unit/`undefined` in SDKs) or declare a `payload` type whose fields are all
+optional/defaulted or satisfied by a compile-time-validated literal
+`payload { ... };` inside `schedule`.
+
+Overlap (`overlap skip;` default, or `overlap queue;`) controls whether a tick
+is skipped while a previous scheduled run is still active. Misfire
+(`misfire skip;` default, or `misfire coalesce;`) controls whether downtime
+across missed ticks advances directly to the next future tick or enqueues at
+most one catch-up run for the latest missed slot. Operators may inspect, pause,
+resume, manually trigger, and override (`cron`/`every`/`timezone`) schedules per
+deployment via CLI, Console, and `trellis.jobs@v1` RPCs; explicit overrides
+survive contract upgrades and carry across `trellis svc export` / `import`.
 
 The default retry policy is five ordinary attempts with delays of 5s, 30s, 2m,
 and 10m. Explicit retry has positive attempts and exactly attempts-minus-one

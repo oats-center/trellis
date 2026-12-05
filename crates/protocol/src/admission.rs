@@ -756,7 +756,7 @@ pub fn verify_oauth_admission(
         || body.trellis_instance_id != instance
         || body.transport_audience != transport_audience
         || body.transport_public_key != *transport_public_key
-        || now < body.not_before
+        || now.saturating_add(5) < body.not_before
         || now >= body.expires_at
         || body.expires_at - body.not_before > i64::from(maximum_lifetime_seconds)
     {

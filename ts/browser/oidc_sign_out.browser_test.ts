@@ -198,9 +198,21 @@ test(
           });
         });
         await submitAtDex();
-        await user
-          .getByText("Sign-in could not be completed", { exact: false })
-          .waitFor();
+        const failed = user.getByText("Sign-in could not be completed", {
+          exact: false,
+        });
+        const confirm = user.getByRole("link", {
+          name: /^Continue(\s+as\s+.+)?$/,
+        });
+        if (
+          (await Promise.race([
+            failed.waitFor().then(() => "failed" as const),
+            confirm.waitFor().then(() => "confirm" as const),
+          ])) === "confirm"
+        ) {
+          await confirm.click();
+          await failed.waitFor();
+        }
         await context.clearCookies({ name: "__Host-trellis-portal" });
         await context.clearCookies({ name: "__Host-trellis-portal-csrf" });
         tamper = false;

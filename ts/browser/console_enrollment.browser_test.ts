@@ -24,6 +24,7 @@ test("an administrator issues an enrollment secret, sees it once, and revokes it
         `${runtime.consoleUrl}/console/admin/services/${seeded.deploymentId}`,
         { waitUntil: "domcontentloaded" },
       );
+      await page.getByRole("tab", { name: "Enrollment", exact: true }).click();
       const section = page.getByRole("region", { name: "Enrollment" });
       await section.getByRole("button", { name: "Issue a secret" }).click();
       const form = section.getByRole("form", { name: "Issue secret" });
@@ -124,6 +125,7 @@ test("an administrator edits and revokes a secret past the first page, and a tit
         `${runtime.consoleUrl}/console/admin/services/${seeded.deploymentId}`,
         { waitUntil: "domcontentloaded" },
       );
+      await page.getByRole("tab", { name: "Enrollment", exact: true }).click();
       const section = page.getByRole("region", { name: "Enrollment" });
       const row = section.locator(`tr[data-secret-id="${secret.secretId}"]`);
       await row

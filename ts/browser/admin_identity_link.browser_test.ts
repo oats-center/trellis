@@ -382,6 +382,7 @@ test(
           `${runtime.consoleUrl}/console/admin/users/edit?userId=${second}`,
         );
         await waitForConsoleConnected(page);
+        await page.getByRole("tab", { name: "Sign-in", exact: true }).click();
         await page
           .getByRole("heading", { name: "OIDC sign-ins", exact: true })
           .waitFor();
@@ -396,6 +397,7 @@ test(
           `${runtime.consoleUrl}/console/admin/users/edit?userId=${second}`,
         );
         await waitForConsoleConnected(page);
+        await page.getByRole("tab", { name: "Sign-in", exact: true }).click();
         const row = (sub: string) =>
           page!.getByRole("listitem").filter({ hasText: sub });
         const unlinkInConsole = async (sub: string) => {
@@ -421,17 +423,23 @@ test(
         // Another administrator changes the account while it is open here,
         // so linking conflicts. The panel's Reload takes the newer account
         // and keeps the unsaved name; linking and unlinking then work.
+        await page.getByRole("tab", { name: /^Profile/ }).click();
         const name = page.getByLabel("Display name", { exact: true });
         await name.fill("Unsaved name");
+        await page.getByRole("tab", { name: "Sign-in", exact: true }).click();
+        const subjectInput = page.getByLabel("Subject", { exact: true });
+        await subjectInput.waitFor();
         await run("users", "edit", second, "--name", "Renamed elsewhere");
-        await page.getByLabel("Subject", { exact: true }).fill("after-reload");
+        await subjectInput.fill("after-reload");
         await page.getByRole("button", { name: "Link sign-in" }).click();
         await page.getByRole("button", { name: "Reload", exact: true }).click();
         await page.getByRole("button", { name: "Link sign-in" }).click();
         await row("after-reload").waitFor();
         await unlinkInConsole("after-reload");
         await row("after-reload").waitFor({ state: "detached" });
+        await page.getByRole("tab", { name: /^Profile/ }).click();
         assert.equal(await name.inputValue(), "Unsaved name");
+        await page.getByRole("tab", { name: "Sign-in", exact: true }).click();
 
         await unlinkInConsole(subject(emails.second));
         await row(subject(emails.second)).waitFor({ state: "detached" });

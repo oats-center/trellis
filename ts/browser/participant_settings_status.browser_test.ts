@@ -56,6 +56,7 @@ test("one save of plain and secret settings is one revision, and an instance tha
           { waitUntil: "domcontentloaded" },
         );
         await completeConsoleEntry(page, BROWSER_ADMIN);
+        await page.getByRole("tab", { name: "Settings", exact: true }).click();
         const settings = page.getByRole("region", { name: "Settings" });
         const instances = settings.getByRole("list", { name: "Instances" });
         await instances.getByText("Uses the latest settings").waitFor();

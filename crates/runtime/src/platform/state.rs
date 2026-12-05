@@ -23,7 +23,7 @@ use trellis_runtime_apis::types::{Bytes as WireBytes, StateDeleteResponse, State
 use super::auth::{SqliteAuthorizationStore, StateDeclaration as Declaration};
 use crate::supervisor::RuntimeError;
 
-const BUCKET: &str = "trellis_state";
+pub(crate) const BUCKET: &str = "trellis_state";
 const STREAM: &str = "KV_trellis_state";
 const SUBJECT_PREFIX: &str = "$KV.trellis_state.";
 pub(crate) const OWNERSHIP_MARKER: &str = "Trellis shared State storage";

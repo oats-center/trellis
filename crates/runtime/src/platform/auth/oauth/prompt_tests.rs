@@ -316,20 +316,29 @@ async fn only_the_operators_own_apps_sign_a_signed_in_person_in_without_showing_
         .unwrap()
         .starts_with("https://public.example/callback?code="));
 
-    // The operator's app signs the same person straight in.
-    let operator = consent(pending(
-        "operator-app",
-        "https://operator.example/callback",
-        None,
-    ))
-    .await
-    .unwrap();
-    assert!(operator.headers()["location"]
+    // The operator's registered app also confirms which account is signed in
+    // when an existing Portal session is present, matching the device flow;
+    // continuing signs the person straight in without asking for consent.
+    let operator_tx = pending("operator-app", "https://operator.example/callback", None);
+    let operator_confirm = consent(operator_tx.clone()).await.unwrap();
+    assert_eq!(operator_confirm.status(), reqwest::StatusCode::OK);
+    assert!(card(&operator_confirm.text().await.unwrap()));
+    let operator_continued = signed
+        .http
+        .get(format!(
+            "{}/consent?transaction={operator_tx}",
+            signed.origin
+        ))
+        .header("Cookie", &signed.cookies)
+        .send()
+        .await
+        .unwrap();
+    assert!(operator_continued.headers()["location"]
         .to_str()
         .unwrap()
         .starts_with("https://operator.example/callback?code="));
 
-    // Unless it asks to choose.
+    // Requesting `select_account` likewise shows the confirmation card.
     let choosing = consent(pending(
         "operator-app",
         "https://operator.example/callback",

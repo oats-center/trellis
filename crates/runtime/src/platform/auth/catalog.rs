@@ -512,9 +512,16 @@ impl SqliteAuthorizationStore {
                 "DELETE FROM auth_api_actions WHERE api_id=?1",
                 [&review.api_id],
             )?;
+            let api_tenant_id = if review.api_id.to_ascii_lowercase().starts_with("trellis.") {
+                super::tenants::SYSTEM_TENANT_ID
+            } else {
+                super::tenants::DEFAULT_TENANT_ID
+            };
             connection.execute(
-                "INSERT INTO auth_accepted_apis \
-                VALUES(?1,?2,?3,?4,?5,?6,?7,1) \
+                "INSERT INTO auth_accepted_apis(\
+                api_id,generation,accepted_revision,definition_digest,definition_json,\
+                accepted_at,accepted_by,revision,tenant_id) \
+                VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8) \
                 ON CONFLICT(api_id) \
                 DO UPDATE SET generation=excluded.generation,\
                 accepted_revision=excluded.accepted_revision,\
@@ -529,7 +536,8 @@ impl SqliteAuthorizationStore {
                     review.definition_digest,
                     json(&review.proposed)?,
                     now,
-                    identity.actor
+                    identity.actor,
+                    api_tenant_id
                 ],
             )?;
             for removed in &review.removed_capabilities {

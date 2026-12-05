@@ -3,7 +3,9 @@
 use std::{future::Future, pin::Pin};
 
 use futures_util::StreamExt;
-use trellis_jobs_runtime::{JobKeySnapshot, JobResourceBinding, JobResourceResolver};
+use trellis_jobs_runtime::{
+    JobKeySnapshot, JobResourceBinding, JobResourceResolver, ScheduledJobBinding,
+};
 use trellis_runtime_apis::types::{
     AuthResourceBindingsQueryRequest, AuthResourceEvidenceKind, AuthResourceEvidenceState,
 };
@@ -153,6 +155,49 @@ impl JobResourceResolver for AuthJobResourceResolver {
                 }
             }
             Ok(None)
+        })
+    }
+
+    fn list_scheduled_bindings<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ScheduledJobBinding>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let rows = self
+                .evidence
+                .query(AuthResourceBindingsQueryRequest {
+                    instance_id: None,
+                    kind: AuthResourceEvidenceKind::JobQueue,
+                    owner_id: None,
+                    participant_id: None,
+                    local_name: None,
+                    resource_id: None,
+                    page: None,
+                    extra: Default::default(),
+                })
+                .await?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|row| {
+                    row.resource_bindings_digest.as_ref()?;
+                    let job = row.job?;
+                    let sched = job.schedule?;
+                    Some(ScheduledJobBinding {
+                        deployment_id: row.owner_id.to_string(),
+                        resource_id: row.resource_id.to_string(),
+                        service: row.participant_id,
+                        job_type: row.local_name,
+                        publish_prefix: job.publish_prefix,
+                        max_deliver: job.max_deliver.map_or(5, |v| v.0),
+                        default_deadline_ms: job.default_deadline_ms.map(|v| v.0),
+                        cron: sched.cron,
+                        timezone: sched.timezone,
+                        every_ms: sched.every_ms.map(|v| v.0),
+                        overlap: sched.overlap,
+                        misfire: sched.misfire,
+                        payload: sched.payload.unwrap_or_else(|| serde_json::json!({})),
+                    })
+                })
+                .collect())
         })
     }
 }

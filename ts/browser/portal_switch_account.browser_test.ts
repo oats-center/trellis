@@ -116,22 +116,29 @@ test("someone already signed in to the Portal sees who, and can sign a CLI in as
       const first = await loginCliAsAdministrator(runtime, page);
       const adminId = (await first.run("whoami")).principal.principalId;
 
-      // A registered app with nothing left to decide signs the signed-in
-      // person straight in: no Portal page shows on the way.
+      // A registered app with nothing left to decide confirms the signed-in
+      // account, then signs the person straight in without showing the login
+      // or approval pages.
       const shown: string[] = [];
       const record = (frame: Frame) => {
         if (frame === page.mainFrame()) shown.push(new URL(frame.url()).href);
       };
       page.on("framenavigated", record);
       await page.goto(`${runtime.consoleUrl}/console`);
+      await page.getByRole("heading", { name: /^Continue to / }).waitFor();
+      await page.getByRole("link", { name: /^Continue as / }).click();
       await waitForConsoleConnected(page);
       page.off("framenavigated", record);
       assert(
-        !shown.some(
-          (url) =>
-            new URL(url).origin === runtime.trellisUrl &&
-            ["/consent", "/login"].includes(new URL(url).pathname),
-        ),
+        !shown.some((raw) => {
+          const url = new URL(raw);
+          return (
+            url.origin === runtime.trellisUrl &&
+            (url.pathname === "/login" ||
+              (url.pathname === "/consent" &&
+                url.searchParams.get("account") !== "confirm"))
+          );
+        }),
         shown.join(" "),
       );
 

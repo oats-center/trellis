@@ -972,9 +972,12 @@ fn render_resource(
             deadline_ms,
             retry,
             key_concurrency,
+            schedule,
             ..
         } => {
-            writeln!(output, "    payload {};", imports.ty(payload)).unwrap();
+            if let Some(value) = payload {
+                writeln!(output, "    payload {};", imports.ty(value)).unwrap();
+            }
             if let Some(value) = result {
                 writeln!(output, "    result {};", imports.ty(value)).unwrap();
             }
@@ -997,6 +1000,35 @@ fn render_resource(
                     }
                 )
                 .unwrap();
+            }
+            if let Some(value) = schedule {
+                writeln!(output, "    schedule {{").unwrap();
+                match &value.cadence {
+                    JobScheduleCadence::Cron {
+                        expression,
+                        timezone,
+                    } => {
+                        writeln!(output, "      cron {};", quote(expression)).unwrap();
+                        if timezone != "UTC" {
+                            writeln!(output, "      timezone {};", quote(timezone)).unwrap();
+                        }
+                    }
+                    JobScheduleCadence::Every { interval_ms } => {
+                        writeln!(output, "      every {interval_ms}ms;").unwrap();
+                    }
+                }
+                if value.overlap != JobScheduleOverlap::Skip {
+                    writeln!(output, "      overlap queue;").unwrap();
+                }
+                if value.misfire != JobScheduleMisfire::Skip {
+                    writeln!(output, "      misfire coalesce;").unwrap();
+                }
+                if let Some(payload_literal) = &value.payload {
+                    let canonical = trellis_protocol::canonicalize_json(payload_literal)
+                        .expect("validated schedule payload is canonical JSON");
+                    writeln!(output, "      payload {canonical};").unwrap();
+                }
+                writeln!(output, "    }}").unwrap();
             }
         }
         ResourceDefinition::Consumer {
@@ -1351,7 +1383,9 @@ fn collect_resource(
             update,
             ..
         } => {
-            collect_ref(payload, root, refs);
+            if let Some(value) = payload {
+                collect_ref(value, root, refs);
+            }
             if let Some(value) = result {
                 collect_ref(value, root, refs);
             }

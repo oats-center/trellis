@@ -84,8 +84,7 @@ pub mod internal {
     where
         D: super::JobDescriptor,
     {
-        let payload = serde_json::from_value(active.job().payload.clone())
-            .map_err(super::JobsError::DecodePayload)?;
+        let payload = super::api::decode_job_payload(active.job().payload.clone())?;
         Ok(super::ActiveJob::from_runtime(
             payload,
             active,

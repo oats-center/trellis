@@ -2480,7 +2480,10 @@ Availability> {{ futures_util::StreamExt::boxed(futures_util::stream::unfold(sel
                     update,
                     ..
                 } => {
-                    let payload = type_path(payload);
+                    let payload = payload
+                        .as_ref()
+                        .map(type_path)
+                        .unwrap_or_else(|| "()".to_owned());
                     let result = result
                         .as_ref()
                         .map(type_path)
@@ -2645,12 +2648,14 @@ fn render_resources(
                 update,
                 deadline_ms,
                 retry,
+                schedule,
                 ..
             } => {
-                out.push_str(&format!(
-                    "pub type {rust_name}Payload = {};\n",
-                    type_path(payload)
-                ));
+                let payload_type = payload
+                    .as_ref()
+                    .map(type_path)
+                    .unwrap_or_else(|| "()".to_owned());
+                out.push_str(&format!("pub type {rust_name}Payload = {payload_type};\n"));
                 if let Some(result) = result {
                     out.push_str(&format!(
                         "pub type {rust_name}Result = {};\n",
@@ -2697,18 +2702,37 @@ fn render_resources(
                         )
                     },
                 );
+                let (sched_cron, sched_tz, sched_every_ms) =
+                    match schedule.as_ref().map(|s| &s.cadence) {
+                        Some(trellis_idl::JobScheduleCadence::Cron {
+                            expression,
+                            timezone,
+                        }) => (
+                            format!("Some({expression:?})"),
+                            format!("Some({timezone:?})"),
+                            "None".to_owned(),
+                        ),
+                        Some(trellis_idl::JobScheduleCadence::Every { interval_ms }) => (
+                            "None".to_owned(),
+                            "None".to_owned(),
+                            format!("Some({interval_ms})"),
+                        ),
+                        None => ("None".to_owned(), "None".to_owned(), "None".to_owned()),
+                    };
                 out.push_str(&format!(
                     "pub struct {rust_name};\nimpl {rust_name} {{ pub const NAME: &'static \
                     str = {:?}; pub const OPTIONAL: bool = {optional}; pub const \
                     DEADLINE_MS: Option<u64> = {deadline_ms:?}; pub const RETRY_ATTEMPTS: \
                     Option<u32> = {attempts}; pub const RETRY_BACKOFF_MS: &'static [u64] = \
-                    &[{backoff}]; }}\nimpl trellis_rs::jobs::JobDescriptor for {rust_name} \
-                    {{ type Payload = {}; type Result = {result_type}; type Update = \
+                    &[{backoff}]; pub const SCHEDULE_CRON: Option<&'static str> = {sched_cron}; \
+                    pub const SCHEDULE_TIMEZONE: Option<&'static str> = {sched_tz}; pub const \
+                    SCHEDULE_EVERY_MS: Option<u64> = {sched_every_ms}; }}\nimpl \
+                    trellis_rs::jobs::JobDescriptor for {rust_name} \
+                    {{ type Payload = {payload_type}; type Result = {result_type}; type Update = \
                     {update_type}; const QUEUE_TYPE: &'static str = {:?}; const \
                     UPDATE_SCHEMA: Option<trellis_rs::jobs::JobUpdateSchema> = \
                     {update_schema}; }}\n",
                     name.as_str(),
-                    type_path(payload),
                     name.as_str()
                 ));
             }
@@ -3245,8 +3269,7 @@ fn participant_reachable_types(
                 update,
                 ..
             } => {
-                collect_type(graph, payload, &mut result);
-                for reference in output.iter().chain(update) {
+                for reference in payload.iter().chain(output).chain(update) {
                     collect_type(graph, reference, &mut result);
                 }
             }

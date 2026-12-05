@@ -172,8 +172,11 @@ test("what an administrator types in the Console survives authority renewal, iss
 
         await open(
           "service settings",
-          `/admin/services/${configured.deploymentId}#settings`,
+          `/admin/services/${configured.deploymentId}?tab=settings`,
           async (page) => {
+            await page
+              .getByRole("tab", { name: "Settings", exact: true })
+              .click();
             const settings = page.getByRole("region", { name: "Settings" });
             const endpoint = settings.getByLabel("Endpoint", { exact: true });
             await endpoint.waitFor();
@@ -187,11 +190,21 @@ test("what an administrator types in the Console survives authority renewal, iss
           },
         );
         await open(
-          "user",
+          "user profile",
           `/admin/users/edit?userId=${userId}`,
           async (page) => {
             const name = page.getByLabel("Display name", { exact: true });
             await name.waitFor();
+            return [typed(name, (step) => `Draft ${step}`)];
+          },
+        );
+        await open(
+          "user access",
+          `/admin/users/edit?userId=${userId}`,
+          async (page) => {
+            await page
+              .getByRole("tab", { name: "Roles & Access", exact: true })
+              .click();
             const role = page.getByLabel("Role to give", { exact: true });
             await role.locator("option").nth(1).waitFor({ state: "attached" });
             const roleId = await role
@@ -200,7 +213,6 @@ test("what an administrator types in the Console survives authority renewal, iss
               .getAttribute("value");
             assert.ok(roleId);
             return [
-              typed(name, (step) => `Draft ${step}`),
               {
                 field: role,
                 enter: async () => {
@@ -276,6 +288,12 @@ test("what an administrator types in the Console survives authority renewal, iss
             for (const draft of open.drafts) await draft.enter("live");
           // The service connects and waits for its settings; the service
           // page rereads its instances and shows that.
+          const instancesPage = await context.newPage();
+          await instancesPage.goto(
+            `${runtime.consoleUrl}/console/admin/services/${configured.deploymentId}?tab=instances`,
+            { waitUntil: "domcontentloaded" },
+          );
+          await waitForConsoleReady(instancesPage);
           services.add(
             TrellisService.connect({
               trellisUrl: runtime.trellisUrl,
@@ -284,10 +302,11 @@ test("what an administrator types in the Console survives authority renewal, iss
               signal: services.signal,
             }).orThrow(),
           );
-          await pages[0].page
+          await instancesPage
             .getByText("Waiting for settings", { exact: true })
             .first()
             .waitFor({ timeout: 30_000 });
+          await instancesPage.close();
           // A service publishes events, which the Events page shows live.
           const name = fixtureName("drafts-provider");
           const key = await runtime.registerService({
@@ -303,7 +322,8 @@ test("what an administrator types in the Console survives authority renewal, iss
             seed: key.seed,
           }).orThrow();
           services.add(Promise.resolve(provider));
-          const events = pages[4].page.locator(
+          const eventsPage = pages.find((open) => open.name === "events")!.page;
+          const events = eventsPage.locator(
             `main tbody tr[data-publisher="${key.deploymentId}"]`,
           );
           let publishing = true;

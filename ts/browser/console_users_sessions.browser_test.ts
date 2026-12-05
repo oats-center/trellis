@@ -229,6 +229,9 @@ test("B25 users list renders and exact edit reloads on query change", async () =
         state: "visible",
         timeout: 30_000,
       });
+      await page
+        .getByRole("tab", { name: "Roles & Access", exact: true })
+        .click();
       // Every user has their own account without being given it, so its
       // group shows as held, along with everything it includes.
       const auth = page.getByRole("group", { name: "Auth", exact: true });
@@ -239,7 +242,9 @@ test("B25 users list renders and exact edit reloads on query change", async () =
       await auth.getByText("Already has this", { exact: true }).waitFor();
       assert.equal(await account.isChecked(), true);
       assert.equal(await account.isDisabled(), true);
-      await auth.getByRole("button", { name: /^More/ }).click();
+      await auth
+        .getByRole("button", { name: /^Show individual permissions/ })
+        .click();
       const profile = auth.getByRole("checkbox", { name: /See your profile/ });
       assert.equal(await profile.isChecked(), true);
       assert.equal(await profile.isDisabled(), true);
@@ -435,6 +440,9 @@ test("an expired role shows when it ended, and Renew gives its access back", asy
       );
       await waitForConsoleShell(page);
       const main = page.locator("main");
+      await main
+        .getByRole("tab", { name: "Roles & Access", exact: true })
+        .click();
       const row = main.getByRole("listitem").filter({ hasText: role.title });
       await row.getByText(/· ended\s/).waitFor({ timeout: 30_000 });
       page.once("dialog", (dialog) => void dialog.accept());
@@ -480,6 +488,9 @@ test("a permission batch that partly fails finishes after Refresh without regran
       await main
         .getByRole("heading", { name: username, exact: true, level: 1 })
         .waitFor({ state: "visible", timeout: 30_000 });
+      await main
+        .getByRole("tab", { name: "Roles & Access", exact: true })
+        .click();
       await main
         .getByRole("button", { name: "Add permissions", exact: true })
         .click();
@@ -599,6 +610,9 @@ test("a permission whose earlier version the user held is still given after Refr
       await main
         .getByRole("heading", { name: username, exact: true, level: 1 })
         .waitFor({ state: "visible", timeout: 30_000 });
+      await main
+        .getByRole("tab", { name: "Roles & Access", exact: true })
+        .click();
       await main
         .getByRole("button", { name: "Add permissions", exact: true })
         .click();
@@ -944,11 +958,18 @@ test("rereads of a user keep unsaved profile edits and never save over a name ch
       await otherAdmin({ displayName: "Theirs", enabled: true });
 
       // Linking a sign-in rereads the account.
+      await main.getByRole("tab", { name: "Sign-in", exact: true }).click();
+      const subjectValue = `subject-${ulid()}`;
       const subject = main.getByLabel("Subject", { exact: true });
-      await subject.fill(`subject-${ulid()}`);
+      await subject.fill(subjectValue);
       await main
         .getByRole("button", { name: "Link sign-in", exact: true })
         .click();
+      await main
+        .getByRole("listitem")
+        .filter({ hasText: subjectValue })
+        .waitFor();
+      await main.getByRole("tab", { name: /^Profile/ }).click();
       const conflict = conflicts.getByRole("listitem", {
         name: "Display name changed meanwhile",
       });
@@ -1099,7 +1120,9 @@ test("N03 query-only client navigation clears session and connection targets", a
         })
         .click();
       await page.locator("dialog[open]").waitFor({ state: "visible" });
-      await navigate(`/admin/sessions/revoke?authorizationSessionId=${newId("session")}`);
+      await navigate(
+        `/admin/sessions/revoke?authorizationSessionId=${newId("session")}`,
+      );
       await page
         .getByText("This session has already ended or doesn't exist.", {
           exact: false,
@@ -1152,7 +1175,9 @@ test("N03 query-only client navigation clears session and connection targets", a
         await page.getByLabel("Connection", { exact: true }).inputValue(),
         connectionId,
       );
-      await navigate(`/admin/sessions/kick?attachmentId=${newId("attachment")}`);
+      await navigate(
+        `/admin/sessions/kick?attachmentId=${newId("attachment")}`,
+      );
       await page
         .getByText("This session has already ended or doesn't exist.", {
           exact: false,

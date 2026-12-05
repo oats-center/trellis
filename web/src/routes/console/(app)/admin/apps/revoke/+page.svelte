@@ -144,7 +144,7 @@
     description="The app loses access to this person's account and is signed out."
     >{#snippet actions()}<a
         class="btn btn-ghost btn-sm"
-        href={resolve("/admin/apps")}>Back to app delegations</a
+        href={resolve("/admin/clients?tab=grants")}>Back to active grants</a
       >{/snippet}</PageToolbar
   >
   {#if actionError}<Notice variant={uncertain ? "warning" : "error"}

@@ -583,7 +583,7 @@ impl OAuthEngine {
                         .map(|capability| capability.capability_id.clone())
                         .collect();
                     // An extended grant holds more than this approval chose.
-                    let details = vec![serde_json::json!({
+                    let details = serde_json::json!([{
                         "type":"trellis_capabilities",
                         "required":current.selection.required,
                         "optional": approved
@@ -591,14 +591,16 @@ impl OAuthEngine {
                                 .filter(|name| !current.selection.required.contains(name))
                                 .collect::<Vec<_>>(),
                         "requested_optional":current.selection.optional
-                    })];
-                    Ok(serde_json::to_string(&details)?)
+                    }]);
+                    let elements: Vec<oauth_as::rar::AuthorizationDetail> =
+                        serde_json::from_value(details)?;
+                    Ok(oauth_as::rar::AuthorizationDetails::from_elements(elements))
                 })
                 .map_err(|_| super::portal::ApprovalError::from(rejected()))?;
             Ok::<_, super::portal::ApprovalError>((grant, actual))
         })
         .await?;
-        validated.authorization_details = oauth_as::rar::AuthorizationDetails::parse(&actual)?;
+        validated.authorization_details = actual;
         self.server
             .issue_authorization_code(UserApproval::granted(&validated, grant))
             .await
@@ -717,7 +719,7 @@ impl OAuthEngine {
                     .iter()
                     .map(|capability| capability.capability_id.clone())
                     .collect();
-                let actual = vec![serde_json::json!({
+                let actual = serde_json::json!([{
                     "type":"trellis_capabilities",
                     "required":current.selection.required,
                     "optional": approved
@@ -727,16 +729,20 @@ impl OAuthEngine {
                     // Declined optional capabilities too, so an app can tell
                     // which of its optional capabilities the user hasn't seen.
                     "requested_optional":current.selection.optional
-                })];
-                let actual = serde_json::Value::Array(actual);
-                Ok((signed, actual, expires))
+                }]);
+                let elements: Vec<oauth_as::rar::AuthorizationDetail> =
+                    serde_json::from_value(actual)?;
+                Ok((
+                    signed,
+                    oauth_as::rar::AuthorizationDetails::from_elements(elements),
+                    expires,
+                ))
             })
         })
         .await
         .map_err(|_| rejected())?;
         response.expires_in = response.expires_in.min((signed.2 - now) as u64);
-        response.authorization_details =
-            oauth_as::rar::AuthorizationDetails::parse(&signed.1.to_string())?;
+        response.authorization_details = signed.1;
         Ok(TrellisTokenResponse {
             oauth: response,
             trellis_admission: serde_json::to_string(&signed.0).map_err(|_| rejected())?,

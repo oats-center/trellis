@@ -1,5 +1,17 @@
 import {
   AuthEmpty,
+  AuthTenantGetRequest,
+  AuthTenantGetResponse,
+  AuthTenantsListRequest,
+  AuthTenantsListResponse,
+  AuthTenantCreateRequest,
+  AuthTenantUpdateRequest,
+  AuthTenantDeleteRequest,
+  AuthTenantMutationResponse,
+  AuthResourceEntriesListRequest,
+  AuthResourceEntriesListResponse,
+  AuthResourceEntryGetRequest,
+  AuthResourceEntryGetResponse,
   AuthAuditQueryRequest,
   AuthAuditQueryResponse,
   AuthWebhooksUpdateRequest,
@@ -474,6 +486,20 @@ api auth@v1 {
   rpc Resources.Get { input AuthResourceGetRequest; output AuthResourceGetResponse; errors [AuthError, UnexpectedError, ValidationError]; }
   /// Remove a resource and what it stores.
   rpc Resources.Remove { input AuthResourceRemoveRequest; output AuthMutationResult; errors [AuthError, UnexpectedError, ValidationError]; }
+  /// List keys or objects stored inside a KV, Store, or State resource (read-only).
+  rpc Resources.ListEntries { input AuthResourceEntriesListRequest; output AuthResourceEntriesListResponse; errors [AuthError, UnexpectedError, ValidationError]; }
+  /// Read one entry's metadata and bounded preview from a KV, Store, or State resource (read-only).
+  rpc Resources.GetEntry { input AuthResourceEntryGetRequest; output AuthResourceEntryGetResponse; errors [AuthError, UnexpectedError, ValidationError]; }
+  /// List tenants configured in this Trellis installation.
+  rpc Tenants.List { input AuthTenantsListRequest; output AuthTenantsListResponse; errors [AuthError, UnexpectedError, ValidationError]; pagination cursor; }
+  /// Get one tenant by ID.
+  rpc Tenants.Get { input AuthTenantGetRequest; output AuthTenantGetResponse; errors [AuthError, UnexpectedError, ValidationError]; }
+  /// Create a workspace tenant.
+  rpc Tenants.Create { input AuthTenantCreateRequest; output AuthTenantMutationResponse; errors [AuthError, UnexpectedError, ValidationError]; }
+  /// Rename or update a workspace tenant's description.
+  rpc Tenants.Update { input AuthTenantUpdateRequest; output AuthTenantMutationResponse; errors [AuthError, UnexpectedError, ValidationError]; }
+  /// Delete an empty workspace tenant.
+  rpc Tenants.Delete { input AuthTenantDeleteRequest; output AuthMutationResult; errors [AuthError, UnexpectedError, ValidationError]; }
   /// Which deployments use which resources.
   rpc ResourceBindings.Query { input AuthResourceBindingsQueryRequest; output AuthResourceBindingsQueryResponse; errors [AuthError, UnexpectedError, ValidationError]; pagination cursor; }
 
@@ -596,7 +622,7 @@ api auth@v1 {
       title "Manage sign-in and services";
       description "Change sign-in providers, services, devices, storage, sessions, and connections.";
       grants "Can change any service or device in this Trellis and sign anyone out.";
-      allows { rpc OIDCProviders.List; rpc OIDCProviders.Get; rpc OIDCProviders.Put; rpc OIDCProviders.Enable; rpc OIDCProviders.Disable; rpc OIDCProviders.Delete; rpc AuthorizationSessions.List; rpc AuthorizationSessions.Revoke; rpc Connections.List; rpc Connections.Kick; rpc Deployments.List; rpc Deployments.Get; rpc Packages.Resolve; rpc Packages.Pull; rpc PackageRegistries.List; rpc PackageRegistries.Put; rpc PackageRegistries.Remove; rpc Deployments.Create; rpc Deployments.Apply; rpc Deployments.Enable; rpc Deployments.Disable; rpc Deployments.Remove; rpc ServiceInstances.List; rpc ServiceInstances.Provision; rpc ServiceUpdates.List; rpc ServiceUpdates.Get; rpc ServiceUpdates.Decide; rpc ServiceClaims.Create; rpc ServiceClaims.List; rpc ServiceClaims.Remove; rpc ServiceInstances.Enable; rpc ServiceInstances.Disable; rpc ServiceInstances.Remove; rpc EnrollmentSecrets.Issue; rpc EnrollmentSecrets.List; rpc EnrollmentSecrets.Update; rpc EnrollmentSecrets.Revoke; rpc InstancePolicy.Get; rpc InstancePolicy.Set; rpc Devices.List; rpc Devices.Provision; rpc Devices.Enable; rpc Devices.Disable; rpc Devices.Remove; rpc Devices.Reviews.List; rpc Devices.Reviews.Get; rpc Devices.Reviews.Decide; rpc Resources.List; rpc Resources.Get; rpc Resources.Remove; rpc Webhooks.Update; operation Deployments.Export; rpc Deployments.Exports.Download; operation Deployments.Import; }
+      allows { rpc OIDCProviders.List; rpc OIDCProviders.Get; rpc OIDCProviders.Put; rpc OIDCProviders.Enable; rpc OIDCProviders.Disable; rpc OIDCProviders.Delete; rpc AuthorizationSessions.List; rpc AuthorizationSessions.Revoke; rpc Connections.List; rpc Connections.Kick; rpc Deployments.List; rpc Deployments.Get; rpc Packages.Resolve; rpc Packages.Pull; rpc PackageRegistries.List; rpc PackageRegistries.Put; rpc PackageRegistries.Remove; rpc Deployments.Create; rpc Deployments.Apply; rpc Deployments.Enable; rpc Deployments.Disable; rpc Deployments.Remove; rpc ServiceInstances.List; rpc ServiceInstances.Provision; rpc ServiceUpdates.List; rpc ServiceUpdates.Get; rpc ServiceUpdates.Decide; rpc ServiceClaims.Create; rpc ServiceClaims.List; rpc ServiceClaims.Remove; rpc ServiceInstances.Enable; rpc ServiceInstances.Disable; rpc ServiceInstances.Remove; rpc EnrollmentSecrets.Issue; rpc EnrollmentSecrets.List; rpc EnrollmentSecrets.Update; rpc EnrollmentSecrets.Revoke; rpc InstancePolicy.Get; rpc InstancePolicy.Set; rpc Devices.List; rpc Devices.Provision; rpc Devices.Enable; rpc Devices.Disable; rpc Devices.Remove; rpc Devices.Reviews.List; rpc Devices.Reviews.Get; rpc Devices.Reviews.Decide; rpc Resources.List; rpc Resources.Get; rpc Resources.Remove; rpc Tenants.List; rpc Tenants.Get; rpc Webhooks.Update; operation Deployments.Export; rpc Deployments.Exports.Download; operation Deployments.Import; }
     }
     capability roles.manage {
       administrative;
@@ -647,9 +673,16 @@ api auth@v1 {
     capability platform.manage {
       administrative;
       title "Manage this Trellis";
-      description "Decide who administers this Trellis and manage its signing keys.";
+      description "Decide who administers this Trellis, manage tenants, and manage signing keys.";
       grants "Full control of this Trellis installation.";
-      allows { rpc Issuers.Rotate; rpc Issuers.Revoke; rpc SignInSettings.Get; rpc SignInSettings.Update; rpc PortalThemes.List; rpc PortalThemes.Get; rpc PortalThemes.Put; rpc PortalThemes.Delete; }
+      allows { rpc Issuers.Rotate; rpc Issuers.Revoke; rpc SignInSettings.Get; rpc SignInSettings.Update; rpc PortalThemes.List; rpc PortalThemes.Get; rpc PortalThemes.Put; rpc PortalThemes.Delete; rpc Tenants.List; rpc Tenants.Get; rpc Tenants.Create; rpc Tenants.Update; rpc Tenants.Delete; }
+    }
+    capability resources.inspectData {
+      administrative;
+      title "Inspect stored resource data";
+      description "Read keys, objects, metadata, and bounded previews from service KV, Store, and State resources.";
+      grants "Can read stored application data inside KV, file store, and state resources.";
+      allows { rpc Resources.ListEntries; rpc Resources.GetEntry; }
     }
     capability config.read {
       administrative;
@@ -738,6 +771,7 @@ api auth@v1 {
       capability config.read;
       capability config.manage;
       capability config.manageSecrets;
+      capability resources.inspectData;
     }
   }
 }

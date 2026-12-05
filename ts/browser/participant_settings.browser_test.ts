@@ -60,6 +60,7 @@ test("an administrator sets a waiting service's settings from the link it printe
           { waitUntil: "domcontentloaded" },
         );
         await completeConsoleEntry(page, BROWSER_ADMIN);
+        await page.getByRole("tab", { name: "Settings", exact: true }).click();
         const settings = page.getByRole("region", { name: "Settings" });
         // The settings its instances wait for are the ones marked required.
         await settings.getByLabel("Endpoint", { exact: true }).waitFor();
@@ -195,6 +196,9 @@ test("an administrator overrides the only instance's settings, null included, wi
             { waitUntil: "domcontentloaded" },
           );
           await completeConsoleEntry(page, BROWSER_ADMIN);
+          await page
+            .getByRole("tab", { name: "Settings", exact: true })
+            .click();
           const settings = page.getByRole("region", { name: "Settings" });
           const region = settings.getByLabel("Region", { exact: true });
           await runtime.waitFor(
@@ -448,6 +452,7 @@ test("a service added without its IDL starts with the settings entered when it w
           { waitUntil: "domcontentloaded" },
         );
         await completeConsoleEntry(page, BROWSER_ADMIN);
+        await page.getByRole("tab", { name: "Settings", exact: true }).click();
         const settings = page.getByRole("region", { name: "Settings" });
         const unused = settings.getByLabel("Settings this build doesn't use");
         await unused.getByText("Not used by this build").waitFor();
@@ -549,6 +554,7 @@ test("a plain value saved under a name the IDL then declares secret is never sho
           { waitUntil: "domcontentloaded" },
         );
         await completeConsoleEntry(page, BROWSER_ADMIN);
+        await page.getByRole("tab", { name: "Settings", exact: true }).click();
         const settings = page.getByRole("region", { name: "Settings" });
         await settings
           .getByText(/Stored as plain text; set it as a secret/)
@@ -655,6 +661,7 @@ test("an administrator edits a list, a switch, a choice, a bounded number, a map
           { waitUntil: "domcontentloaded" },
         );
         await completeConsoleEntry(page, BROWSER_ADMIN);
+        await page.getByRole("tab", { name: "Settings", exact: true }).click();
         const settings = page.getByRole("region", { name: "Settings" });
         const host = (n: number) =>
           settings.getByLabel(`Hosts ${n}`, { exact: true });
@@ -796,6 +803,7 @@ test("a saved secret is shown on request and dropped when hidden, the CLI prints
         { waitUntil: "domcontentloaded" },
       );
       await completeConsoleEntry(page, BROWSER_ADMIN);
+      await page.getByRole("tab", { name: "Settings", exact: true }).click();
       const settings = page.getByRole("region", { name: "Settings" });
 
       // The saved key is masked until asked for, then shown as saved.
@@ -945,6 +953,7 @@ test("a settings draft over values saved meanwhile shows both and saves only wha
           { waitUntil: "domcontentloaded" },
         );
         await completeConsoleEntry(page, BROWSER_ADMIN);
+        await page.getByRole("tab", { name: "Settings", exact: true }).click();
         const settings = page.getByRole("region", { name: "Settings" });
         const endpointInput = settings.getByLabel("Endpoint", { exact: true });
         const region = settings.getByLabel("Region", { exact: true });

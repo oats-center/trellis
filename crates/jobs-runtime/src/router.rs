@@ -2,13 +2,15 @@
 
 use trellis_rs::service::{DeclaredRpcError, Router, ServerError};
 use trellis_runtime_apis::apis::trellis_jobs_v1::rpc::{
-    Cancel, DismissDLQ, GetKey, Inspect, ListDLQ, ListServices, Metrics, Query, ReplayDLQ, Retry,
-    Summary,
+    Cancel, DismissDLQ, GetKey, Inspect, InspectSchedule, ListDLQ, ListSchedules, ListServices,
+    Metrics, OverrideSchedule, PauseSchedule, Query, ReplayDLQ, ResetSchedule, ResumeSchedule,
+    Retry, Summary, TriggerSchedule,
 };
 use trellis_runtime_apis::types::{
     JobsCancelRequest, JobsDismissDLQRequest, JobsGetKeyRequest, JobsInspectRequest,
-    JobsListDLQRequest, JobsListServicesRequest, JobsMetricsRequest, JobsQueryRequest,
-    JobsReplayDLQRequest, JobsRetryRequest, JobsSummaryRequest,
+    JobsListDLQRequest, JobsListSchedulesRequest, JobsListServicesRequest, JobsMetricsRequest,
+    JobsOverrideScheduleRequest, JobsQueryRequest, JobsReplayDLQRequest, JobsRetryRequest,
+    JobsScheduleKeyRequest, JobsSummaryRequest, JobsTriggerScheduleRequest,
 };
 
 use crate::query::{JobsQuery, JobsQueryError};
@@ -92,6 +94,70 @@ pub fn build_router_with_query(query: JobsQuery) -> Router {
         move |_ctx, input: JobsDismissDLQRequest| {
             let query = query.clone();
             async move { query.dismiss_dlq(&input).await.map_err(map_query_error) }
+        }
+    });
+    router.register_rpc::<ListSchedules, _, _>({
+        let query = query.clone();
+        move |_ctx, input: JobsListSchedulesRequest| {
+            let query = query.clone();
+            async move { query.list_schedules(&input).await.map_err(map_query_error) }
+        }
+    });
+    router.register_rpc::<InspectSchedule, _, _>({
+        let query = query.clone();
+        move |_ctx, input: JobsScheduleKeyRequest| {
+            let query = query.clone();
+            async move {
+                query
+                    .inspect_schedule(&input)
+                    .await
+                    .map_err(map_query_error)
+            }
+        }
+    });
+    router.register_rpc::<PauseSchedule, _, _>({
+        let query = query.clone();
+        move |_ctx, input: JobsScheduleKeyRequest| {
+            let query = query.clone();
+            async move { query.pause_schedule(&input).await.map_err(map_query_error) }
+        }
+    });
+    router.register_rpc::<ResumeSchedule, _, _>({
+        let query = query.clone();
+        move |_ctx, input: JobsScheduleKeyRequest| {
+            let query = query.clone();
+            async move { query.resume_schedule(&input).await.map_err(map_query_error) }
+        }
+    });
+    router.register_rpc::<TriggerSchedule, _, _>({
+        let query = query.clone();
+        move |_ctx, input: JobsTriggerScheduleRequest| {
+            let query = query.clone();
+            async move {
+                query
+                    .trigger_schedule(&input)
+                    .await
+                    .map_err(map_query_error)
+            }
+        }
+    });
+    router.register_rpc::<OverrideSchedule, _, _>({
+        let query = query.clone();
+        move |_ctx, input: JobsOverrideScheduleRequest| {
+            let query = query.clone();
+            async move {
+                query
+                    .override_schedule(&input)
+                    .await
+                    .map_err(map_query_error)
+            }
+        }
+    });
+    router.register_rpc::<ResetSchedule, _, _>({
+        let query = query.clone();
+        move |_ctx, input: JobsScheduleKeyRequest| {
+            let query = query.clone();
+            async move { query.reset_schedule(&input).await.map_err(map_query_error) }
         }
     });
     router

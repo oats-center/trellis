@@ -137,8 +137,10 @@ test("Diagnostics shows the installation's state and names what needs attention"
       try {
         const row = (deploymentId: string) =>
           health
-            .locator("dt", { hasText: deploymentId })
-            .locator("xpath=following-sibling::dd[1]");
+            .locator("li", {
+              has: page.locator(`a[href*="${deploymentId}"]`),
+            })
+            .filter({ hasText: deploymentId });
         const idleRow = row(idle.deployment.deploymentId);
         const runningRow = row(running.deploymentId);
         await runtime.waitFor(
@@ -147,7 +149,10 @@ test("Diagnostics shows the installation's state and names what needs attention"
             await page
               .locator("button:not([disabled])", { hasText: "Check again" })
               .waitFor();
-            return (await runningRow.textContent())?.trim() === "Healthy";
+            return (
+              (await runningRow.count()) > 0 &&
+              /1\/1\s+Healthy/.test((await runningRow.textContent()) ?? "")
+            );
           },
           { timeoutMs: 60_000 },
         );
@@ -157,11 +162,18 @@ test("Diagnostics shows the installation's state and names what needs attention"
             .locator("button:not([disabled])", { hasText: "Check again" })
             .waitFor();
           assert.equal(
-            await health.locator("dt", { hasText: shared }).count(),
+            await health
+              .locator("li", {
+                has: page.getByRole("link", { name: shared, exact: true }),
+              })
+              .count(),
             2,
           );
-          assert.equal((await idleRow.textContent())?.trim(), "No instances");
-          assert.equal((await runningRow.textContent())?.trim(), "Healthy");
+          assert.match((await idleRow.textContent()) ?? "", /No instances/);
+          assert.match(
+            (await runningRow.textContent()) ?? "",
+            /1\/1\s+Healthy/,
+          );
         }
       } finally {
         await echo.stop();

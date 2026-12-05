@@ -375,6 +375,7 @@ pub(super) async fn materialize(
                     deadline_ms,
                     retry,
                     key_concurrency,
+                    schedule,
                     ..
                 } = declaration
                 {
@@ -392,7 +393,10 @@ pub(super) async fn materialize(
                         work_subject: format!("trellis.work.{namespace}.{name}"),
                         consumer_name: String::new(),
                         payload: trellis_rs::service::JobsSchemaRef {
-                            schema: payload.id.to_string(),
+                            schema: payload
+                                .as_ref()
+                                .map(|ty| ty.id.to_string())
+                                .unwrap_or_else(|| "unit".to_owned()),
                         },
                         result: result
                             .as_ref()
@@ -443,6 +447,33 @@ pub(super) async fn materialize(
                                 }
                                 _ => JobQueueWhenFull::Reject,
                             },
+                        }),
+                        schedule: schedule.as_ref().map(|sched| {
+                            let (cron, timezone, every_ms) = match &sched.cadence {
+                                trellis_idl::JobScheduleCadence::Cron {
+                                    expression,
+                                    timezone,
+                                } => (Some(expression.clone()), Some(timezone.clone()), None),
+                                trellis_idl::JobScheduleCadence::Every { interval_ms } => {
+                                    (None, None, Some(*interval_ms))
+                                }
+                            };
+                            trellis_rs::service::JobScheduleBinding {
+                                cron,
+                                timezone,
+                                every_ms,
+                                overlap: match sched.overlap {
+                                    trellis_idl::JobScheduleOverlap::Skip => "skip".to_owned(),
+                                    trellis_idl::JobScheduleOverlap::Queue => "queue".to_owned(),
+                                },
+                                misfire: match sched.misfire {
+                                    trellis_idl::JobScheduleMisfire::Skip => "skip".to_owned(),
+                                    trellis_idl::JobScheduleMisfire::Coalesce => {
+                                        "coalesce".to_owned()
+                                    }
+                                },
+                                payload: sched.payload.clone(),
+                            }
                         }),
                     })
                 } else {

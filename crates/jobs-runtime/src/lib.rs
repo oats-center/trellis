@@ -11,18 +11,24 @@
 mod bindings;
 mod projector;
 mod query;
+mod query_schedules;
 mod router;
+pub mod scheduler;
 pub mod storage;
 pub mod telemetry;
 mod watch;
 pub mod worker_presence;
 
-pub use bindings::{JobKeySnapshot, JobResourceBinding, JobResourceResolver};
+pub use bindings::{JobKeySnapshot, JobResourceBinding, JobResourceResolver, ScheduledJobBinding};
 pub use projector::{projector_consumer_name, start_jobs_projector, JobsProjectorHandle};
 pub use query::{
     jobs_admin_resources, JobsAdminResources, JobsQuery, JobsQueryError, JobsRetentionPass,
 };
 pub use router::build_router_with_query;
-pub use storage::{ListJobsFilter, SqliteJobsStore, SqliteJobsStoreError};
+pub use scheduler::run_scheduler_loop;
+pub use storage::{
+    ExportedScheduleState, JobScheduleRecord, ListJobsFilter, ListSchedulesFilter, SqliteJobsStore,
+    SqliteJobsStoreError,
+};
 pub use watch::register_jobs_watch_live;
 pub use worker_presence::{start_worker_presence_projector, WorkerPresenceProjectorHandle};

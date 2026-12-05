@@ -27,7 +27,7 @@ test("an administrator sets sign-in methods, providers, their group roles and th
       await admin.getByLabel("Title", { exact: true }).fill(role);
       await admin
         .getByRole("group", { name: "Auth", exact: true })
-        .getByRole("button", { name: /^More/ })
+        .getByRole("button", { name: /^Show individual permissions/ })
         .click();
       // The role marked for new users gives nothing for their own account:
       // every user has that without one.

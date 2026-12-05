@@ -687,10 +687,16 @@ test("B02 installed service resources render from real evidence", async () => {
           waitUntil: "domcontentloaded",
         });
         await waitForConsoleShell(page);
-        const resourceRows = page
-          .getByRole("region", { name: "All storage" })
-          .locator("tbody tr")
-          .filter({ hasText: seeded.displayName });
+        const ownerCard = page
+          .getByRole("region", { name: "Storage breakdown" })
+          .locator(".trellis-section")
+          .filter({
+            has: page.getByRole("heading", {
+              name: seeded.displayName,
+              exact: true,
+            }),
+          });
+        const resourceRows = ownerCard.locator("li");
         await resourceRows.first().waitFor({
           state: "visible",
           timeout: 30_000,

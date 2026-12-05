@@ -1685,6 +1685,7 @@ where
             parent_job_id: None,
             trace_id: None,
             request_id: None,
+            scheduled_at: None,
         },
         |parent| JobTrigger {
             kind: JobTriggerKind::ParentJob,
@@ -1697,6 +1698,7 @@ where
             parent_job_id: Some(parent.id.clone()),
             trace_id: Some(parent.context.trace_id.clone()),
             request_id: Some(parent.context.request_id.clone()),
+            scheduled_at: None,
         },
     );
     let lineage = parent.as_ref().map(|parent| JobLineage {
@@ -1717,7 +1719,10 @@ where
     Ok(PreparedJobSubmission {
         queue: queue_type.to_owned(),
         job_id: id,
-        payload: serde_json::to_value(payload).map_err(JobManagerError::SerializePayload)?,
+        payload: match serde_json::to_value(payload).map_err(JobManagerError::SerializePayload)? {
+            Value::Null => serde_json::json!({}),
+            other => other,
+        },
         created_at: now,
         context,
         trigger: Some(trigger),

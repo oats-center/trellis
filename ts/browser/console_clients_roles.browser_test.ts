@@ -56,7 +56,9 @@ test("Console creates, reloads, disables and deletes an OAuth client and creates
       const account = auth.getByRole("checkbox", { name: /^Your account/ });
       const profile = auth.getByRole("checkbox", { name: /See your profile/ });
       await account.check();
-      await auth.getByRole("button", { name: /^More/ }).click();
+      await auth
+        .getByRole("button", { name: /^Show individual permissions/ })
+        .click();
       assert.equal(await profile.isChecked(), true);
       assert.equal(await profile.isDisabled(), true);
       await account.uncheck();

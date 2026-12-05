@@ -66,6 +66,7 @@ export const JobTriggerSchema = Type.Object({
   parentJobId: Type.Optional(Type.String({ minLength: 1 })),
   traceId: Type.Optional(Type.String({ pattern: "^[0-9a-f]{32}$" })),
   requestId: Type.Optional(Type.String({ minLength: 1 })),
+  scheduledAt: Type.Optional(Type.String({ minLength: 1 })),
 });
 
 export const JobLineageSchema = Type.Object({
@@ -520,6 +521,8 @@ export class ActiveJob<TPayload, TResult, TUpdate = never> {
   readonly ref: JobRef<TPayload, TResult, TUpdate>;
   readonly payload: TPayload;
   readonly context: Readonly<JobContext>;
+  readonly trigger?: Readonly<JobTrigger>;
+  readonly scheduledAt?: string;
   readonly signal: AbortSignal;
 
   readonly #cancelled: () => boolean;
@@ -548,11 +551,16 @@ export class ActiveJob<TPayload, TResult, TUpdate = never> {
       redeliveryCount?: number;
       signal?: AbortSignal;
       cancellationReason?: () => JobCancellationReason | undefined;
+      trigger?: JobTrigger;
     },
   ) {
     this.ref = ref;
     this.payload = payload;
     this.context = Object.freeze({ ...context });
+    this.trigger = impl.trigger
+      ? Object.freeze({ ...impl.trigger })
+      : undefined;
+    this.scheduledAt = impl.trigger?.scheduledAt;
     this.#cancelled =
       typeof cancelled === "function" ? cancelled : () => cancelled;
     this.#heartbeat = impl.heartbeat;

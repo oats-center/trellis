@@ -57,6 +57,7 @@ export class NativeOAuthClient {
   #anchor: RuntimeAuthorizationTrust;
   /** Token-endpoint nonce learned from discovery, used for the first proof. */
   #dpopNonce?: string;
+  #clockOffsetMs?: number;
 
   private constructor(lease: NativeOAuthCustodyLease, auth: TrellisAuth) {
     this.#lease = lease;
@@ -360,6 +361,7 @@ export class NativeOAuthClient {
       endpoint: `${this.scope.issuer}${endpoint}`,
       form,
       nonce: this.#dpopNonce,
+      clockOffsetMs: this.#clockOffsetMs,
       key: {
         publicJwk: lease.publicJwk,
         sign: async (bytes) => await lease.sign(bytes),
@@ -372,6 +374,12 @@ export class NativeOAuthClient {
         ...(signal ? [signal] : []),
       ]),
     });
+    if (response.clockOffsetMs !== undefined) {
+      this.#clockOffsetMs = response.clockOffsetMs;
+    }
+    if (this.#clockOffsetMs !== undefined) {
+      this.auth.setServerClockOffsetMs(this.#clockOffsetMs);
+    }
     if (response.ok) return response.data;
     if (response.status === 429) throw new AuthError({ reason: "OAuthBusy" });
     const failure = z
@@ -411,6 +419,11 @@ export class NativeOAuthClient {
         ? discovered.error
         : new AuthError({ reason: "OAuthTrustUnavailable" });
     this.#dpopNonce = discovered.orThrow().dpopNonce;
+    const discoveredOffset = discovered.orThrow().clockOffsetMs;
+    if (discoveredOffset !== undefined) {
+      this.#clockOffsetMs = discoveredOffset;
+      this.auth.setServerClockOffsetMs(discoveredOffset);
+    }
     const owner = await authenticateIssuerChain(
       this.scope.issuer,
       this.trust,
@@ -440,7 +453,7 @@ export class NativeOAuthClient {
     const verified = await verifyAdmission({
       admission: response.trellis_admission,
       transportPublicKey: nkeyTransportPublicKey(this.auth.sessionNkey),
-      nowUnixSeconds: () => Math.floor(Date.now() / 1000),
+      nowUnixSeconds: () => this.auth.currentIat(),
       trust: () => this.trust,
       refreshTrust: async () => await this.#prepareTrust(signal),
     });
