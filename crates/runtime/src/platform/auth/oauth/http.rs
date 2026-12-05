@@ -121,8 +121,8 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
             CorsLayer::new()
                 .allow_origin(tower_http::cors::Any)
                 .allow_methods([axum::http::Method::GET])
-                // A browser app on another origin reads discovery's nonce too.
-                .expose_headers([HeaderName::from_static("dpop-nonce")]),
+                // A browser app on another origin reads discovery's nonce and server Date.
+                .expose_headers([HeaderName::from_static("dpop-nonce"), header::DATE]),
         );
     // Proof-bearing endpoints remain client-origin-bound. Cookie-authenticated
     // portal routes deliberately do not enable CORS.
@@ -152,7 +152,7 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
                 }))
                 .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
                 .allow_headers([header::CONTENT_TYPE, HeaderName::from_static("dpop")])
-                .expose_headers([HeaderName::from_static("dpop-nonce")]),
+                .expose_headers([HeaderName::from_static("dpop-nonce"), header::DATE]),
         );
     Router::new()
         .merge(metadata)

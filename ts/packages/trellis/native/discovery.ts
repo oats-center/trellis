@@ -6,7 +6,11 @@ import type { RuntimeAuthorizationTrust } from "../auth/authority.ts";
 import { base64urlDecode, base64urlEncode, sha256 } from "../auth/utils.ts";
 import { parseId } from "../values.ts";
 import { AuthError } from "../errors/AuthError.ts";
-import { boundedJson, usableNonce } from "../auth/oauth_core.ts";
+import {
+  boundedJson,
+  clockOffsetFromResponse,
+  usableNonce,
+} from "../auth/oauth_core.ts";
 import {
   installationFetch,
   trustNamedEndpoints,
@@ -75,6 +79,8 @@ export type NativeOAuthServer = Readonly<{
   natsSentinel: string;
   /** The token endpoint's current DPoP nonce, when the issuer offers it, so the first token request needs no challenge. */
   dpopNonce?: string;
+  /** Estimated `serverTimeMs - localTimeMs` from the discovery response `Date` header. */
+  clockOffsetMs?: number;
 }>;
 
 /** Decode a bounded OAuth response before interpreting its protocol fields. @internal */
@@ -94,9 +100,11 @@ export async function discoverNativeOAuth(
         ]),
       });
     let issuer = issuerOf(origin);
+    let sentAtMs = Date.now();
     let response = await get(
       `${issuer}/.well-known/oauth-authorization-server`,
     );
+    let receivedAtMs = Date.now();
     if (response.status === 429) throw new AuthError({ reason: "OAuthBusy" });
     if (
       !response.ok ||
@@ -112,11 +120,18 @@ export async function discoverNativeOAuth(
       const address = issuer;
       issuer = issuerOf(resource.authorization_servers[0]);
       await trustNamedEndpoints(address, [issuer]);
+      sentAtMs = Date.now();
       response = await get(`${issuer}/.well-known/oauth-authorization-server`);
+      receivedAtMs = Date.now();
       if (response.status === 429) throw new AuthError({ reason: "OAuthBusy" });
       if (!response.ok) throw new AuthError({ reason: "OAuthUnavailable" });
     }
     const dpopNonce = usableNonce(response.headers.get("DPoP-Nonce"));
+    const clockOffsetMs = clockOffsetFromResponse(
+      response,
+      sentAtMs,
+      receivedAtMs,
+    );
     const metadata = metadataSchema.parse(await boundedJson(response));
     if (metadata.issuer !== issuer)
       throw new AuthError({ reason: "InvalidIssuer" });
@@ -183,6 +198,7 @@ export async function discoverNativeOAuth(
       },
       natsSentinel: metadata.trellis.natsSentinel,
       ...(dpopNonce ? { dpopNonce } : {}),
+      ...(clockOffsetMs !== undefined ? { clockOffsetMs } : {}),
     });
   } catch (cause) {
     return err(

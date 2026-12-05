@@ -196,6 +196,15 @@ export const CONSOLE_OPERATIONS = {
   resourcesList: authRpc("Resources.List"),
   resourcesGet: authRpc("Resources.Get"),
   resourcesRemove: authRpc("Resources.Remove"),
+  resourcesListEntries: authRpc("Resources.ListEntries"),
+  resourcesGetEntry: authRpc("Resources.GetEntry"),
+
+  // Auth: first-class tenants.
+  tenantsList: authRpc("Tenants.List"),
+  tenantsGet: authRpc("Tenants.Get"),
+  tenantsCreate: authRpc("Tenants.Create"),
+  tenantsUpdate: authRpc("Tenants.Update"),
+  tenantsDelete: authRpc("Tenants.Delete"),
 
   // Auth: sessions, connections, users, identities.
   sessionsList: authRpc("Sessions.List"),

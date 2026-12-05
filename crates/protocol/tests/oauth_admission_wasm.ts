@@ -43,6 +43,15 @@ for (const schemeCase of [fixture.ed25519, fixture.mtls]) {
   );
 }
 
+// Up to 5 seconds of client clock lag behind `notBefore` (1000) is tolerated.
+for (const skewedNow of [999, 995]) {
+  const skewed = await verify(fixture.signed, {
+    ...fixture.verification,
+    nowUnixSeconds: skewedNow,
+  });
+  assert.equal(skewed.ok, true);
+}
+
 for (const patch of [
   { trellisInstanceId: "IN01JY0000000000000000000009" },
   { transportAudience: "other-account" },
@@ -55,7 +64,7 @@ for (const patch of [
       publicKey: Buffer.alloc(32, 1).toString("base64url"),
     },
   },
-  { nowUnixSeconds: 999 },
+  { nowUnixSeconds: 994 },
   { nowUnixSeconds: 1_060 },
   { maximumLifetimeSeconds: 59 },
   { issuer: { ...fixture.verification.issuer, state: "revoked" } },

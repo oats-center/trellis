@@ -615,9 +615,9 @@ pub(super) fn read_roles(
 }
 
 pub(super) fn read_role(connection: &Connection, role_id: &str) -> Result<AuthRole, AuthError> {
-    let (generation, revision, title, description, assign_to_new_users) = connection
+    let (generation, revision, title, description, assign_to_new_users, tenant_id) = connection
         .query_row(
-            "SELECT identity_generation,revision,title,description,assign_to_new_users \
+            "SELECT identity_generation,revision,title,description,assign_to_new_users,tenant_id \
             FROM auth_roles WHERE role_id=?1 \
             AND state='active'",
             [role_id],
@@ -628,6 +628,7 @@ pub(super) fn read_role(connection: &Connection, role_id: &str) -> Result<AuthRo
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, bool>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             },
         )
@@ -660,6 +661,7 @@ pub(super) fn read_role(connection: &Connection, role_id: &str) -> Result<AuthRo
         description,
         capabilities,
         assign_to_new_users,
+        tenant_id: Some(tenant_id.into()),
         extra: Default::default(),
     })
 }

@@ -342,7 +342,12 @@ pub(super) fn open_with_replicas(
         include_str!("../../../storage/sqlite/platform/V2__platform_audit_and_retention.sql"),
     )
     .unwrap();
-    refinery::Runner::new(&[v1, v2])
+    let v3 = refinery::Migration::unapplied(
+        "V3__tenants",
+        include_str!("../../../storage/sqlite/platform/V3__tenants.sql"),
+    )
+    .unwrap();
+    refinery::Runner::new(&[v1, v2, v3])
         .run(&mut connection)
         .unwrap();
     SqliteAuthorizationStore::from_connection(

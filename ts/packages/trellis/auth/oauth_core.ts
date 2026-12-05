@@ -1,4 +1,5 @@
 import { AuthError } from "../errors/AuthError.ts";
+import { correctedIatSeconds, estimateMidpointClockOffsetMs } from "./time.ts";
 import type { RuntimeAuthorizationTrust } from "./authority.ts";
 import {
   verifyOAuthAdmissionWasm,
@@ -54,6 +55,22 @@ export async function dpopThumbprint(jwk: JsonWebKey): Promise<string> {
   );
 }
 
+/** Estimate `serverTimeMs - localTimeMs` from an HTTP `Date` response header. */
+export function clockOffsetFromResponse(
+  response: Response,
+  sentAtMs: number,
+  receivedAtMs: number,
+): number | undefined {
+  const dateHeader = response.headers.get("date");
+  const serverDateMs = dateHeader ? Date.parse(dateHeader) : Number.NaN;
+  if (!Number.isFinite(serverDateMs)) return undefined;
+  return estimateMidpointClockOffsetMs({
+    requestStartedAtMs: sentAtMs,
+    responseReceivedAtMs: receivedAtMs,
+    serverNowSeconds: serverDateMs / 1000,
+  });
+}
+
 /** RFC 9449 proof carrying the Trellis runtime ID and session NKey thumbprint. */
 export async function createDpopProof(
   key: DpopKey,
@@ -61,6 +78,7 @@ export async function createDpopProof(
   runtimeId: string,
   sessionPublicKey: string,
   nonce?: string,
+  clockOffsetMs = 0,
 ): Promise<string> {
   const htu = new URL(endpoint);
   htu.search = "";
@@ -79,7 +97,7 @@ export async function createDpopProof(
         jti: crypto.randomUUID(),
         htm: "POST",
         htu: htu.href,
-        iat: Math.floor(Date.now() / 1000),
+        iat: correctedIatSeconds(Date.now(), clockOffsetMs),
         trellis_runtime_id: runtimeId,
         trellis_nats_jkt: sessionThumbprint,
         ...(nonce === undefined ? {} : { nonce }),
@@ -100,6 +118,8 @@ export type TokenResponse = Readonly<{
   data: unknown;
   /** The latest server nonce, for the next request to the same endpoint. */
   nonce?: string;
+  /** Estimated `serverTimeMs - localTimeMs` from the response's `Date` header. */
+  clockOffsetMs?: number;
 }>;
 
 /** One bounded `DPoP-Nonce` value, or undefined. @internal */
@@ -137,11 +157,14 @@ export async function postWithDpop(options: {
   runtimeId: string;
   sessionPublicKey: string;
   nonce?: string;
+  /** Optional `serverTimeMs - localTimeMs` offset learned from discovery. */
+  clockOffsetMs?: number;
   signal: AbortSignal;
   /** Defaults to `fetch`. */
   fetch?: HttpFetch;
 }): Promise<TokenResponse> {
   let nonce = options.nonce;
+  let clockOffsetMs = options.clockOffsetMs;
   for (let attempt = 0; attempt < 3; attempt++) {
     const proof = await createDpopProof(
       options.key,
@@ -149,7 +172,9 @@ export async function postWithDpop(options: {
       options.runtimeId,
       options.sessionPublicKey,
       nonce,
+      clockOffsetMs ?? 0,
     );
+    const sentAtMs = Date.now();
     const response = await (options.fetch ?? fetch)(options.endpoint, {
       method: "POST",
       body: options.form,
@@ -158,22 +183,50 @@ export async function postWithDpop(options: {
       redirect: "error",
       signal: options.signal,
     });
+    const receivedAtMs = Date.now();
+    const measuredOffset = clockOffsetFromResponse(
+      response,
+      sentAtMs,
+      receivedAtMs,
+    );
+    const previousOffset = clockOffsetMs;
+    if (measuredOffset !== undefined) clockOffsetMs = measuredOffset;
     // A rate limiter, often a proxy, refuses before reading the request and
     // need not send a JSON body.
     if (response.status === 429)
-      return { status: 429, ok: false, data: undefined };
+      return { status: 429, ok: false, data: undefined, clockOffsetMs };
     const data = await boundedJson(response);
     const challenge = usableNonce(response.headers.get("DPoP-Nonce"));
+    const errorCode =
+      typeof data === "object" && data !== null
+        ? (data as { error?: unknown }).error
+        : undefined;
     const asksForNonce =
-      response.status === 400 &&
-      typeof data === "object" &&
-      data !== null &&
-      (data as { error?: unknown }).error === "use_dpop_nonce";
+      response.status === 400 && errorCode === "use_dpop_nonce";
     if (asksForNonce && challenge && challenge !== nonce) {
       nonce = challenge;
       continue;
     }
-    return { status: response.status, ok: response.ok, data, nonce: challenge };
+    // If DPoP failed before the client knew the server's clock and the server
+    // returned a significantly different Date header, retry once with the
+    // corrected iat (a failed DPoP check never consumes the code/refresh token).
+    const clockCorrected =
+      response.status === 400 &&
+      errorCode === "invalid_dpop_proof" &&
+      measuredOffset !== undefined &&
+      (previousOffset === undefined ||
+        Math.abs(measuredOffset - previousOffset) >= 5_000);
+    if (clockCorrected) {
+      if (challenge) nonce = challenge;
+      continue;
+    }
+    return {
+      status: response.status,
+      ok: response.ok,
+      data,
+      nonce: challenge,
+      clockOffsetMs,
+    };
   }
   throw new AuthError({ reason: "OAuthRecoveryRequired" });
 }

@@ -1337,25 +1337,33 @@ pub(super) fn accepted_api(
     connection: &Connection,
     api_id: &str,
 ) -> Result<AuthAcceptedApi, AuthError> {
-    let (generation, revision, digest, accepted_at, evidence): (u64, u64, String, i64, String) =
-        connection
-            .query_row(
-                "SELECT generation,accepted_revision,definition_digest,accepted_at,definition_json \
-                FROM auth_accepted_apis \
-                WHERE api_id=?1",
-                [api_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or_else(|| AuthError::NotFound(format!("no accepted API {api_id}")))?;
+    let (generation, revision, digest, accepted_at, evidence, tenant_id): (
+        u64,
+        u64,
+        String,
+        i64,
+        String,
+        String,
+    ) = connection
+        .query_row(
+            "SELECT generation,accepted_revision,definition_digest,accepted_at,definition_json,\
+            tenant_id \
+            FROM auth_accepted_apis \
+            WHERE api_id=?1",
+            [api_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| AuthError::NotFound(format!("no accepted API {api_id}")))?;
     let graph = trellis_idl::compile_evidence(super::sqlite::decode(&evidence)?)
         .map_err(|_| AuthError::Unavailable)?;
     let (_, definition) = defined_api(&graph, api_id)?;
@@ -1379,6 +1387,7 @@ pub(super) fn accepted_api(
         canonical_digest: digest.into(),
         accepted_at: timestamp(accepted_at)?,
         capabilities,
+        tenant_id: Some(tenant_id.into()),
         extra: Default::default(),
     })
 }
@@ -1559,7 +1568,18 @@ pub(super) fn read_deployment(
     connection: &Connection,
     deployment_id: &str,
 ) -> Result<AuthDeployment, AuthError> {
-    let (participant, kind, state, revision, digest, required, optional, title, imported_at): (
+    let (
+        participant,
+        kind,
+        state,
+        revision,
+        digest,
+        required,
+        optional,
+        title,
+        imported_at,
+        tenant_id,
+    ): (
         String,
         String,
         String,
@@ -1569,11 +1589,12 @@ pub(super) fn read_deployment(
         String,
         String,
         Option<i64>,
+        String,
     ) = connection
         .query_row(
             "SELECT d.participant_id,d.participant_kind,d.state,b.revision,\
             b.implementation_digest,b.required_capabilities_json,\
-            b.optional_capabilities_json,d.title,d.imported_at \
+            b.optional_capabilities_json,d.title,d.imported_at,d.tenant_id \
             FROM auth_deployments d \
             JOIN auth_deployment_bindings b USING(deployment_id) \
             WHERE deployment_id=?1",
@@ -1589,6 +1610,7 @@ pub(super) fn read_deployment(
                     row.get(6)?,
                     row.get(7)?,
                     row.get(8)?,
+                    row.get(9)?,
                 ))
             },
         )
@@ -1613,6 +1635,7 @@ pub(super) fn read_deployment(
             extra: Default::default(),
         },
         imported_at: imported_at.map(timestamp).transpose()?,
+        tenant_id: Some(tenant_id.into()),
         extra: Default::default(),
     })
 }

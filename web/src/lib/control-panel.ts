@@ -40,6 +40,7 @@ export const routeTitles = {
   "/admin/users/new": "Create User",
   "/admin/sessions": "Sessions",
   "/admin/services": "Services",
+  "/admin/tenants": "Tenants",
   "/admin/devices": "Devices",
   "/admin/resources": "Resources",
   "/admin/diagnostics": "Diagnostics",
@@ -195,6 +196,13 @@ const navSections: NavSection[] = [
   {
     title: "Platform",
     items: [
+      {
+        href: "/admin/tenants",
+        label: "Tenants",
+        icon: "layers",
+        keywords: "tenants workspaces scopes system",
+        requires: ADMIN_ONLY,
+      },
       {
         href: "/admin/services",
         label: "Services",

@@ -59,6 +59,32 @@ fn native_oauth_admission_authenticates_scope_time_and_identity_in_packaged_wasm
         .unwrap(),
         signed
     );
+    // Client clocks up to 5 seconds behind the server's `not_before` still verify.
+    for skewed_now in [999, 995] {
+        assert_eq!(
+            verify_oauth_admission(
+                &bytes,
+                &issuer,
+                instance,
+                &account,
+                &transport_public_key,
+                skewed_now,
+                60,
+            )
+            .unwrap(),
+            signed
+        );
+    }
+    assert!(verify_oauth_admission(
+        &bytes,
+        &issuer,
+        instance,
+        &account,
+        &transport_public_key,
+        994,
+        60,
+    )
+    .is_err());
     let ed25519_key = TransportPublicKey::ed25519(
         URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&[41; 32]).verifying_key().as_bytes()),
     );

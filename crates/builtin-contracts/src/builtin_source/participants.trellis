@@ -55,6 +55,7 @@ agent cli {
     capability delegations.revoke;
     capability diagnostics.read;
     capability audit.read;
+    capability resources.inspectData;
   }
   use state { capability values.delete; }
   use core {
@@ -118,6 +119,7 @@ app console {
     capability delegations.revoke;
     capability diagnostics.read;
     capability audit.read;
+    capability resources.inspectData;
   }
   use state {
     capability values.delete;

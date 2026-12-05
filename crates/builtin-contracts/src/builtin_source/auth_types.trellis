@@ -20,6 +20,44 @@ type AuthPassword = string(min_length=8, max_length=512);
 type AuthExistingPassword = string(max_length=512);
 type AuthPositiveSeconds = uint32(min=1);
 type AuthMachineCode = string(min_length=1, max_length=64);
+type AuthTenantId = string(min_length=1, max_length=64);
+
+enum AuthTenantKind { system; workspace; }
+model AuthTenant {
+  tenantId: AuthTenantId;
+  kind: AuthTenantKind;
+  title: AuthName;
+  description: AuthDescription;
+  revision: AuthRevision;
+  createdAt: timestamp;
+  updatedAt: timestamp;
+}
+model AuthTenantsListRequest {
+  page?: CursorQuery;
+  search?: AuthSearch;
+}
+type AuthTenantsListResponse = CursorPage<AuthTenant>;
+model AuthTenantGetRequest { tenantId: AuthTenantId; }
+model AuthTenantGetResponse { tenant: AuthTenant; }
+model AuthTenantCreateRequest {
+  tenantId: AuthTenantId;
+  title: AuthName;
+  description?: AuthDescription;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthTenantUpdateRequest {
+  tenantId: AuthTenantId;
+  title: AuthName;
+  description?: AuthDescription;
+  expectedRevision: uint64;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthTenantDeleteRequest {
+  tenantId: AuthTenantId;
+  expectedRevision: uint64;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthTenantMutationResponse { tenant: AuthTenant; }
 
 enum AuthPrincipalKind { user; service; device; }
 enum AuthPublicClientKind { browser; native; }
@@ -110,6 +148,8 @@ model AuthRole {
   capabilities: list<AuthCapabilityIdentity>;
   /// Auth assigns this role to every user it creates.
   assignToNewUsers: bool;
+  /// Owning tenant ID (defaults to `default` for workspace roles or `system` for system roles).
+  tenantId?: AuthTenantId;
 }
 model AuthRoleGetRequest { roleId: ulid; }
 model AuthRoleGetResponse { role: AuthRole; }
@@ -231,6 +271,8 @@ model AuthAcceptedApi {
   canonicalDigest: AuthDigest;
   acceptedAt: timestamp;
   capabilities: list<AuthCapabilityDefinition>;
+  /// Owning tenant ID (`system` for built-in Trellis APIs, or the workspace tenant that installed it).
+  tenantId?: AuthTenantId;
 }
 model AuthApiGetRequest { apiId: AuthApiId; }
 /// A domain error an action may return.
@@ -968,6 +1010,8 @@ model AuthDeployment {
   revision: AuthRevision;
   /// When the deployment was imported into this installation from another one with `Deployments.Import`; unset for a deployment created here.
   importedAt?: timestamp;
+  /// Owning tenant ID (`system` for built-in Trellis runtimes, or a workspace tenant).
+  tenantId?: AuthTenantId;
 }
 model AuthDeploymentCreateRequest {
   title: AuthName;
@@ -1664,6 +1708,45 @@ model AuthResourceGetResponse { resource: AuthResourceBinding; }
 model AuthResourcesListRequest { ownerKind?: AuthResourceOwnerKind; ownerId?: ulid; state?: AuthResourceState; page?: CursorQuery; }
 type AuthResourcesListResponse = CursorPage<AuthResourceBinding>;
 model AuthResourceRemoveRequest { resourceId: AuthDigest; expectedRevision: AuthRevision; idempotencyKey: AuthIdempotencyKey; }
+
+enum AuthResourceEntryContentKind { json; text; binary; empty; }
+model AuthResourceEntrySummary {
+  key: string;
+  sizeBytes: uint64;
+  revision?: uint64;
+  updatedAt?: timestamp;
+  digest?: string;
+  description?: string;
+}
+model AuthResourceEntriesListRequest {
+  resourceId: AuthDigest;
+  prefix?: string(max_length=512);
+  cursor?: AuthCursor;
+  limit?: uint32(min=1, max=200);
+}
+model AuthResourceEntriesListResponse {
+  resourceId: AuthDigest;
+  kind: AuthResourceKind;
+  items: list<AuthResourceEntrySummary>;
+  nextCursor?: AuthCursor;
+  totalEstimate?: uint64;
+}
+model AuthResourceEntryGetRequest {
+  resourceId: AuthDigest;
+  key: string(min_length=1, max_length=1024);
+}
+model AuthResourceEntryGetResponse {
+  resourceId: AuthDigest;
+  kind: AuthResourceKind;
+  key: string;
+  sizeBytes: uint64;
+  revision?: uint64;
+  updatedAt?: timestamp;
+  contentKind: AuthResourceEntryContentKind;
+  text?: string;
+  truncated: bool;
+  base64?: string;
+}
 
 enum AuthResourceEvidenceKind { jobQueue; eventConsumer; }
 enum AuthResourceEvidenceState { available; unavailable; stale; }

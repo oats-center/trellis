@@ -66,6 +66,9 @@ pub(crate) fn register_resource_rpc<P: ParticipantDescriptor>(
             .map_err(rpc_error)
         }
     });
+    let inspector_store = store.clone();
+    let inspector_nats = operational.clone();
+    super::resource_inspector::register_inspector_rpc(provider, inspector_store, inspector_nats);
     provider.register_resources_remove(move |context, input| {
         let store = store.clone();
         let operational = operational.clone();

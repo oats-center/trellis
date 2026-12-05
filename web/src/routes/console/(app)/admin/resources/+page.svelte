@@ -26,6 +26,7 @@
   import Notice from "$lib/components/Notice.svelte";
   import PageToolbar from "$lib/components/PageToolbar.svelte";
   import Pager from "$lib/components/Pager.svelte";
+  import ResourceInspector from "$lib/components/ResourceInspector.svelte";
   import StatusBadge from "$lib/components/StatusBadge.svelte";
   import {
     classifyScope,
@@ -63,6 +64,7 @@
   let scopeFilter = $state<ScopeFilter>("all");
   let groupBy = $state<"owner" | "type">("owner");
   let search = $state("");
+  let inspecting = $state.raw<Resource | null>(null);
 
   async function loadOwners(): Promise<void> {
     const listed = await traverseAll(async (page) => {
@@ -91,6 +93,14 @@
   const canRemove = $derived(
     canPerform(authority.authority, "resourcesRemove"),
   );
+  const canInspectData = $derived(
+    canPerform(authority.authority, "resourcesListEntries"),
+  );
+  const isInspectable = (resource: Resource): boolean =>
+    resource.state === "ready" &&
+    (resource.kind === "kv" ||
+      resource.kind === "store" ||
+      resource.kind === "state");
 
   function ownerDisplay(resource: Resource): string {
     return (
@@ -485,6 +495,14 @@
     </section>
   {/if}
 
+  {#if inspecting}
+    <ResourceInspector
+      resource={inspecting}
+      ownerLabel={ownerDisplay(inspecting)}
+      onclose={() => (inspecting = null)}
+    />
+  {/if}
+
   <section class="space-y-4" aria-labelledby="all-storage-title">
     {#if resources.length > 0}
       {@const inUseCount = filteredResources.filter(
@@ -645,6 +663,14 @@
                       </span>
                     </button>
                     <div class="flex shrink-0 items-center gap-2">
+                      {#if canInspectData && isInspectable(resource)}
+                        <button
+                          type="button"
+                          class="btn btn-outline btn-xs text-xs"
+                          onclick={() => (inspecting = resource)}
+                          >Inspect data</button
+                        >
+                      {/if}
                       {#if link}
                         <a href={link.href} class="btn btn-ghost btn-xs text-xs"
                           >{link.label}</a
