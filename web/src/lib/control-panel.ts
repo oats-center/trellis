@@ -175,15 +175,10 @@ const navSections: NavSection[] = [
         requires: ADMIN_ONLY,
       },
       {
-        href: "/admin/apps",
-        label: "Connected apps",
-        icon: "plug",
-        requires: ADMIN_ONLY,
-      },
-      {
         href: "/admin/clients",
         label: "Apps",
         icon: "appWindow",
+        keywords: "apps oauth clients connected grants",
         requires: [
           {
             permission: {

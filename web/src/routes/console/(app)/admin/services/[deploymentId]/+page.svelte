@@ -49,10 +49,50 @@
   type Update = apis.auth.ServiceUpdatesGetOutput["update"];
   type Health = apis.health.InspectOutput;
   type Running = Health["instances"][number];
+  type ServiceTab =
+    | "overview"
+    | "instances"
+    | "settings"
+    | "enrollment"
+    | "webhooks"
+    | "updates";
   const trellis = getTrellis();
   const authority = getConsoleAuthority();
   const scope = new RequestScope("service-deployment");
   const deploymentId = $derived(page.params.deploymentId ?? "");
+  const canInstallBuild = $derived(
+    canPerform(authority.authority, "packagesPull") &&
+      canPerform(authority.authority, "deploymentsApply"),
+  );
+  const canSeeEnrollment = $derived(
+    canPerform(authority.authority, "enrollmentSecretsList"),
+  );
+  const canSeeSettings = $derived(canPerform(authority.authority, "configGet"));
+  const canSeeWebhooks = $derived(
+    canPerform(authority.authority, "webhooksEndpointsList"),
+  );
+  const canSeeUpdates = $derived(
+    canPerform(authority.authority, "serviceUpdatesList"),
+  );
+  const activeTab = $derived.by<ServiceTab>(() => {
+    const raw = page.url.searchParams.get("tab");
+    if (raw === "instances") return "instances";
+    if (raw === "settings" && canSeeSettings) return "settings";
+    if (raw === "enrollment" && canSeeEnrollment) return "enrollment";
+    if (raw === "webhooks" && canSeeWebhooks) return "webhooks";
+    if (raw === "updates" && canSeeUpdates) return "updates";
+    return "overview";
+  });
+  function selectTab(nextTab: ServiceTab): void {
+    const url = new URL(page.url);
+    if (nextTab === "overview") url.searchParams.delete("tab");
+    else url.searchParams.set("tab", nextTab);
+    void goto(url.pathname + url.search, {
+      replaceState: true,
+      noScroll: true,
+      keepFocus: true,
+    });
+  }
   let deployment = $state.raw<Deployment | null>(null);
   // A service added without its IDL, until the service connects and is approved.
   let claim = $state.raw<Claim | null>(null);
@@ -605,10 +645,8 @@
 
   async function openSettings(instance: Instance): Promise<void> {
     settingsInstance = instance.instanceId;
+    selectTab("settings");
     await tick();
-    document
-      .getElementById("settings")
-      ?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   function ago(iso: string): string {
@@ -774,335 +812,521 @@
   {#if loading && !deployment}<LoadingState
       label="Loading service"
     />{:else if deployment}
-    {#if canPerform(authority.authority, "packagesPull") && canPerform(authority.authority, "deploymentsApply")}<InstallPublishedBuild
-        {deployment}
-        onapplied={(applied) => {
-          deployment = applied;
-        }}
-        onrefused={() => void load(deploymentId)}
-      />{/if}
-    <section class="trellis-section" aria-labelledby="instances-title">
-      <div
-        class="flex flex-wrap items-center justify-between gap-3 px-5 pt-5 pb-3"
+    <div
+      role="tablist"
+      aria-label="Service sections"
+      class="tabs tabs-border border-b border-base-300"
+    >
+      <button
+        type="button"
+        role="tab"
+        class={["tab gap-2", activeTab === "overview" && "tab-active"]}
+        aria-selected={activeTab === "overview"}
+        onclick={() => selectTab("overview")}>Overview</button
       >
-        <h2 id="instances-title" class="text-base font-semibold">Instances</h2>
-        {#if deployment.state === "enabled" && canPerform(authority.authority, "serviceInstancesProvision")}<button
-            class="btn btn-outline btn-sm"
-            aria-expanded={adding}
-            onclick={() => {
-              adding = !adding;
-              receipt = null;
-            }}><Icon name="plus" size={16} />Add an instance</button
-          >{/if}
-      </div>
-      {#if instanceError}<Notice variant="warning" class="mx-5 mb-3"
-          >Some instances couldn't be loaded: {instanceError}</Notice
-        >{/if}
-      {#if adding}
-        <form
-          class="trellis-form border-t border-base-300 bg-base-200/40 px-5 py-4"
-          aria-label="Add an instance"
-          onsubmit={(event) => {
-            event.preventDefault();
-            void provision();
-          }}
+      <button
+        type="button"
+        role="tab"
+        class={["tab gap-2", activeTab === "instances" && "tab-active"]}
+        aria-selected={activeTab === "instances"}
+        onclick={() => selectTab("instances")}
+      >
+        <span>Instances</span>
+        <span class="badge badge-sm badge-ghost tabular-nums"
+          >{current.length}</span
         >
-          <label class="trellis-field"
-            ><span class="trellis-field-label">Instance title</span><input
-              class="input w-full"
-              bind:value={title}
-              required
-            /></label
+      </button>
+      {#if canSeeSettings}
+        <button
+          type="button"
+          role="tab"
+          class={["tab gap-2", activeTab === "settings" && "tab-active"]}
+          aria-selected={activeTab === "settings"}
+          onclick={() => selectTab("settings")}>Settings</button
+        >
+      {/if}
+      {#if canSeeEnrollment}
+        <button
+          type="button"
+          role="tab"
+          class={["tab gap-2", activeTab === "enrollment" && "tab-active"]}
+          aria-selected={activeTab === "enrollment"}
+          onclick={() => selectTab("enrollment")}>Enrollment</button
+        >
+      {/if}
+      {#if canSeeWebhooks}
+        <button
+          type="button"
+          role="tab"
+          class={["tab gap-2", activeTab === "webhooks" && "tab-active"]}
+          aria-selected={activeTab === "webhooks"}
+          onclick={() => selectTab("webhooks")}>Webhooks</button
+        >
+      {/if}
+      {#if canSeeUpdates}
+        <button
+          type="button"
+          role="tab"
+          class={["tab gap-2", activeTab === "updates" && "tab-active"]}
+          aria-selected={activeTab === "updates"}
+          onclick={() => selectTab("updates")}
+        >
+          <span>Updates</span>
+          {#if updates.length > 0}
+            <span class="badge badge-sm badge-ghost tabular-nums"
+              >{updates.length}</span
+            >
+          {/if}
+        </button>
+      {/if}
+    </div>
+
+    {#if activeTab === "overview"}
+      {@const connectedPct =
+        current.length > 0 ? Math.round((connected / current.length) * 100) : 0}
+      <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div class="trellis-section p-4">
+          <p class="trellis-eyebrow">Instances online</p>
+          <p class="mt-1 text-2xl font-semibold tabular-nums">
+            {connected}<span class="text-sm font-normal text-base-content/55">
+              / {current.length}</span
+            >
+          </p>
+          <progress
+            class={[
+              "progress mt-2 h-1.5 w-full",
+              connected === current.length && current.length > 0
+                ? "progress-success"
+                : connected > 0
+                  ? "progress-warning"
+                  : "progress-neutral",
+            ]}
+            value={connectedPct}
+            max="100"
+          ></progress>
+          <p class="mt-1 text-xs text-base-content/60">
+            {turnedOn} enabled · {current.length - turnedOn} off
+          </p>
+        </div>
+
+        <div class="trellis-section p-4">
+          <p class="trellis-eyebrow">Health</p>
+          <div class="mt-2">
+            {#if health}
+              <HealthStatus status={health.participant.effectiveStatus} />
+            {:else}
+              <StatusBadge label="No health data" status="offline" />
+            {/if}
+          </div>
+          <p class="mt-2 text-xs text-base-content/60">
+            {deployment.state === "enabled"
+              ? "Service accepting traffic"
+              : "Service disabled"}
+          </p>
+        </div>
+
+        <div class="trellis-section p-4">
+          <p
+            class="trellis-eyebrow"
+            title="The immutable package version and contract digest currently installed for this service."
           >
-          <details class="text-sm">
-            <summary class="cursor-pointer text-base-content/70"
-              >Use the instance's own key</summary
-            >
-            <label class="trellis-field mt-2"
-              ><span class="trellis-field-label">Public key</span><input
-                class="input w-full font-mono"
-                bind:value={identityPublicKey}
-              /><span class="trellis-field-help"
-                >Leave empty to get a one-time setup key instead.</span
-              ></label
-            >
-          </details>
-          <div class="trellis-action-row">
+            Installed package
+          </p>
+          <p
+            class="mt-1 truncate text-base font-semibold"
+            title={installedDigest}
+          >
+            {buildLabel(
+              installedDigest,
+              [...running.values()].find(
+                (item) => item.contractDigest === installedDigest,
+              )?.latestSample.participant.version,
+            )}
+          </p>
+          <p class="mt-1 text-xs text-base-content/60">
+            {#if installed?.decidedAt}
+              Installed {formatDate(installed.decidedAt)}
+            {:else}
+              Revision {deployment.revision}
+            {/if}
+          </p>
+        </div>
+
+        <div class="trellis-section p-4">
+          <p class="trellis-eyebrow">Quick actions</p>
+          <div class="mt-2 flex flex-wrap gap-1.5">
             <button
-              class="btn btn-ghost"
               type="button"
-              onclick={() => (adding = false)}>Cancel</button
+              class="btn btn-outline btn-xs"
+              onclick={() => selectTab("instances")}>Instances</button
             >
-            <button
-              class="btn btn-primary"
-              type="submit"
-              disabled={busy || uncertain || !title.trim()}>Provision</button
+            {#if canSeeSettings}
+              <button
+                type="button"
+                class="btn btn-outline btn-xs"
+                onclick={() => selectTab("settings")}>Settings</button
+              >
+            {/if}
+            {#if canSeeEnrollment}
+              <button
+                type="button"
+                class="btn btn-outline btn-xs"
+                onclick={() => selectTab("enrollment")}>Enrollment</button
+              >
+            {/if}
+            {#if canSeeWebhooks}
+              <button
+                type="button"
+                class="btn btn-outline btn-xs"
+                onclick={() => selectTab("webhooks")}>Webhooks</button
+              >
+            {/if}
+          </div>
+        </div>
+      </div>
+
+      {#if canInstallBuild}<InstallPublishedBuild
+          {deployment}
+          onapplied={(applied) => {
+            deployment = applied;
+          }}
+          onrefused={() => void load(deploymentId)}
+        />{/if}
+    {/if}
+
+    {#if activeTab === "instances"}
+      <section class="trellis-section" aria-labelledby="instances-title">
+        <div
+          class="flex flex-wrap items-center justify-between gap-3 px-5 pt-5 pb-3"
+        >
+          <h2 id="instances-title" class="text-base font-semibold">
+            Instances
+          </h2>
+          {#if deployment.state === "enabled" && canPerform(authority.authority, "serviceInstancesProvision")}<button
+              class="btn btn-outline btn-sm"
+              aria-expanded={adding}
+              onclick={() => {
+                adding = !adding;
+                receipt = null;
+              }}><Icon name="plus" size={16} />Add an instance</button
+            >{/if}
+        </div>
+        {#if instanceError}<Notice variant="warning" class="mx-5 mb-3"
+            >Some instances couldn't be loaded: {instanceError}</Notice
+          >{/if}
+        {#if adding}
+          <form
+            class="trellis-form border-t border-base-300 bg-base-200/40 px-5 py-4"
+            aria-label="Add an instance"
+            onsubmit={(event) => {
+              event.preventDefault();
+              void provision();
+            }}
+          >
+            <label class="trellis-field"
+              ><span class="trellis-field-label">Instance title</span><input
+                class="input w-full"
+                bind:value={title}
+                required
+              /></label
+            >
+            <details class="text-sm">
+              <summary class="cursor-pointer text-base-content/70"
+                >Use the instance's own key</summary
+              >
+              <label class="trellis-field mt-2"
+                ><span class="trellis-field-label">Public key</span><input
+                  class="input w-full font-mono"
+                  bind:value={identityPublicKey}
+                /><span class="trellis-field-help"
+                  >Leave empty to get a one-time setup key instead.</span
+                ></label
+              >
+            </details>
+            <div class="trellis-action-row">
+              <button
+                class="btn btn-ghost"
+                type="button"
+                onclick={() => (adding = false)}>Cancel</button
+              >
+              <button
+                class="btn btn-primary"
+                type="submit"
+                disabled={busy || uncertain || !title.trim()}>Provision</button
+              >
+            </div>
+          </form>
+        {/if}
+        {#if receipt}
+          <div class="border-t border-base-300 bg-base-200/40 px-5 py-4">
+            <Panel title="Provisioning receipt"
+              ><p class="text-sm">
+                Added {receipt.instance.principal.title || "a new instance"}.
+              </p>
+              {#if receipt.provisioningSecret}<p
+                  class="trellis-field-help mt-2"
+                >
+                  Give this one-time setup key to the new instance. You won't
+                  see it again.
+                </p>
+                <code
+                  class="mt-2 block break-all rounded-field bg-base-200 p-3 select-all"
+                  >{receipt.provisioningSecret}</code
+                >{:else}<p class="trellis-field-help mt-2">
+                  It will connect with its own key; no setup key is needed.
+                </p>{/if}</Panel
             >
           </div>
-        </form>
-      {/if}
-      {#if receipt}
-        <div class="border-t border-base-300 bg-base-200/40 px-5 py-4">
-          <Panel title="Provisioning receipt"
-            ><p class="text-sm">
-              Added {receipt.instance.principal.title || "a new instance"}.
-            </p>
-            {#if receipt.provisioningSecret}<p class="trellis-field-help mt-2">
-                Give this one-time setup key to the new instance. You won't see
-                it again.
-              </p>
-              <code
-                class="mt-2 block break-all rounded-field bg-base-200 p-3 select-all"
-                >{receipt.provisioningSecret}</code
-              >{:else}<p class="trellis-field-help mt-2">
-                It will connect with its own key; no setup key is needed.
-              </p>{/if}</Panel
-          >
-        </div>
-      {/if}
-      <DataTable class="border-t border-base-300">
-        <thead>
-          <tr>
-            <th class="trellis-primary">Instance</th>
-            <th><span class="max-sm:sr-only">State</span></th>
-            <th class="hidden sm:table-cell">Running</th>
-            <th class="hidden sm:table-cell">Build</th>
-            <th class="hidden sm:table-cell">Added</th>
-            <th><span class="sr-only">Actions</span></th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each listed as instance (instance.instanceId)}
-            {@const identity = identities.get(instance.instanceId)}
-            {@const report = running.get(instance.instanceId)}
-            {@const status = statuses.get(instance.instanceId)}
-            {@const build = buildLabel(
-              status?.build.digest,
-              status?.build.version,
-            )}
-            <tr
-              data-instance-id={instance.instanceId}
-              class={ended(instance) ? "text-base-content/55" : undefined}
-            >
-              <td class="trellis-primary">
-                <span class="block font-medium">{identity?.name}</span>
-                <span
-                  class="flex flex-wrap gap-x-3 text-xs text-base-content/60"
-                >
-                  <span class="max-sm:hidden"
-                    ><span class="trellis-identifier"
-                      >{instance.instanceId}</span
-                    ></span
-                  >
-                  {#if identity?.key}<span
-                      >Key <span class="trellis-identifier">{identity.key}</span
-                      ></span
-                    >{/if}
-                </span>
-                <span class="block text-xs text-base-content/60 sm:hidden"
-                  >{status ? STATE_LABELS[status.state] : "Not connected"} · {build}</span
-                >
-                {#if instance.origin.kind === "enrolled"}<span
-                    class="block text-xs text-base-content/60"
-                    >Enrolled with {instance.origin.secretTitle ??
-                      "an enrollment secret"}</span
-                  >{/if}
-                {#if instance.state === "retired" && instance.retiredReason}<span
-                    class="block text-xs text-base-content/60"
-                    data-retired-reason={instance.retiredReason}
-                    >{RETIRED_REASONS[
-                      instance.retiredReason
-                    ]}{#if instance.lastSeenAt}
-                      · last seen {formatDate(instance.lastSeenAt)}{/if}</span
-                  >{/if}
-                {#if status && status.state !== "offline" && !status.build.current && status.build.digest}<span
-                    class="mt-0.5 flex items-center gap-1 text-xs text-warning"
-                    ><Icon name="alert" size={12} />Runs an older build</span
-                  >{:else if instance.state === "disabled" && !instance.upToDate}<span
-                    class="mt-0.5 flex items-center gap-1 text-xs text-base-content/60"
-                    >Holds an older build; it can't be turned on</span
-                  >{/if}
-              </td>
-              <td>
-                <StatusBadge
-                  compact
-                  label={instance.state === "active"
-                    ? "On"
-                    : instance.state === "removed"
-                      ? "Removed"
-                      : instance.state === "retired"
-                        ? "Retired"
-                        : "Off"}
-                  status={instance.state === "active" ? "healthy" : "offline"}
-                />
-              </td>
-              <td
+        {/if}
+        <DataTable class="border-t border-base-300">
+          <thead>
+            <tr>
+              <th class="trellis-primary">Instance</th>
+              <th><span class="max-sm:sr-only">State</span></th>
+              <th class="hidden sm:table-cell">Running</th>
+              <th
                 class="hidden sm:table-cell"
-                data-runtime-state={status?.state}
-                data-health-status={status?.health?.status}
+                title="Installed package version or short digest">Version</th
               >
-                {#if status}
-                  <span class="flex flex-col gap-0.5">
-                    <StatusBadge
-                      dot
-                      label={STATE_LABELS[status.state]}
-                      status={stateTone(status.state)}
-                    />
-                    <!-- Running and healthy, or offline, says it all; otherwise name what fails. -->
-                    {#if status.health && status.health.status !== "healthy" && status.health.status !== "offline"}
-                      <span class="text-xs"
-                        ><HealthStatus status={status.health.status} /></span
-                      >
-                      {#each status.health.failingChecks as check (check.name)}<span
-                          class="text-xs text-error"
-                          data-failing-check={check.name}
-                          >{humanizeName(
-                            check.name,
-                          )}{#if check.error ?? check.summary}: {check.error ??
-                              check.summary}{/if}</span
-                        >{/each}
-                    {:else if status.health?.status === "offline" && status.state !== "offline"}
-                      <span
-                        class="flex items-center gap-1 text-xs text-warning"
-                        data-heartbeats-stopped
-                        ><Icon name="alert" size={12} />Heartbeats stopped</span
-                      >
-                    {/if}
-                    {#if status.state === "waitingForApproval"}
-                      {#if status.reviewUrl}<a
-                          class="link text-xs"
-                          href={status.reviewUrl}>Review the update</a
-                        >{:else}<span class="text-xs text-base-content/60"
-                          >Its update waits for approval</span
-                        >{/if}
-                    {:else if status.state === "waitingForSettings"}
-                      <span class="text-xs text-base-content/60"
-                        >Needs {status.missingSettings.join(", ")}</span
-                      >
-                    {/if}
-                    {#if status.connectedAt && status.state !== "offline"}<span
-                        class="text-xs text-base-content/60"
-                        >Connected {ago(status.connectedAt)}</span
-                      >{/if}
-                    {#if status.lastHeartbeat}<span
-                        class="text-xs text-base-content/60"
-                        title={formatDate(status.lastHeartbeat)}
-                        >Last heartbeat {ago(status.lastHeartbeat)}</span
-                      >{:else if !report}<span
-                        class="text-xs text-base-content/55"
-                        >Never reported</span
+              <th class="hidden sm:table-cell">Added</th>
+              <th><span class="sr-only">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each listed as instance (instance.instanceId)}
+              {@const identity = identities.get(instance.instanceId)}
+              {@const report = running.get(instance.instanceId)}
+              {@const status = statuses.get(instance.instanceId)}
+              {@const build = buildLabel(
+                status?.build.digest,
+                status?.build.version,
+              )}
+              <tr
+                data-instance-id={instance.instanceId}
+                class={ended(instance) ? "text-base-content/55" : undefined}
+              >
+                <td class="trellis-primary">
+                  <span class="block font-medium">{identity?.name}</span>
+                  <span
+                    class="flex flex-wrap gap-x-3 text-xs text-base-content/60"
+                  >
+                    <span class="max-sm:hidden"
+                      ><span class="trellis-identifier"
+                        >{instance.instanceId}</span
+                      ></span
+                    >
+                    {#if identity?.key}<span
+                        >Key <span class="trellis-identifier"
+                          >{identity.key}</span
+                        ></span
                       >{/if}
                   </span>
-                {/if}
-              </td>
-              <td class="hidden sm:table-cell">
-                <span class="flex flex-col items-start gap-0.5">
-                  <span
-                    class={status?.build.version
-                      ? undefined
-                      : "trellis-identifier"}
-                    title={status?.build.digest}>{build}</span
+                  <span class="block text-xs text-base-content/60 sm:hidden"
+                    >{status ? STATE_LABELS[status.state] : "Not connected"} · {build}</span
                   >
-                  {#if status?.build.digest}<StatusBadge
-                      label={status.build.current ? "Current" : "Older"}
-                      status={status.build.current ? "healthy" : "degraded"}
-                    />{/if}
-                </span>
-              </td>
-              <td class="hidden whitespace-nowrap sm:table-cell"
-                >{formatDate(instance.principal.createdAt)}</td
+                  {#if instance.origin.kind === "enrolled"}<span
+                      class="block text-xs text-base-content/60"
+                      >Enrolled with {instance.origin.secretTitle ??
+                        "an enrollment secret"}</span
+                    >{/if}
+                  {#if instance.state === "retired" && instance.retiredReason}<span
+                      class="block text-xs text-base-content/60"
+                      data-retired-reason={instance.retiredReason}
+                      >{RETIRED_REASONS[
+                        instance.retiredReason
+                      ]}{#if instance.lastSeenAt}
+                        · last seen {formatDate(instance.lastSeenAt)}{/if}</span
+                    >{/if}
+                  {#if status && status.state !== "offline" && !status.build.current && status.build.digest}<span
+                      class="mt-0.5 flex items-center gap-1 text-xs text-warning"
+                      ><Icon name="alert" size={12} />Runs an older build</span
+                    >{:else if instance.state === "disabled" && !instance.upToDate}<span
+                      class="mt-0.5 flex items-center gap-1 text-xs text-base-content/60"
+                      >Holds an older build; it can't be turned on</span
+                    >{/if}
+                </td>
+                <td>
+                  <StatusBadge
+                    compact
+                    label={instance.state === "active"
+                      ? "On"
+                      : instance.state === "removed"
+                        ? "Removed"
+                        : instance.state === "retired"
+                          ? "Retired"
+                          : "Off"}
+                    status={instance.state === "active" ? "healthy" : "offline"}
+                  />
+                </td>
+                <td
+                  class="hidden sm:table-cell"
+                  data-runtime-state={status?.state}
+                  data-health-status={status?.health?.status}
+                >
+                  {#if status}
+                    <span class="flex flex-col gap-0.5">
+                      <StatusBadge
+                        dot
+                        label={STATE_LABELS[status.state]}
+                        status={stateTone(status.state)}
+                      />
+                      <!-- Running and healthy, or offline, says it all; otherwise name what fails. -->
+                      {#if status.health && status.health.status !== "healthy" && status.health.status !== "offline"}
+                        <span class="text-xs"
+                          ><HealthStatus status={status.health.status} /></span
+                        >
+                        {#each status.health.failingChecks as check (check.name)}<span
+                            class="text-xs text-error"
+                            data-failing-check={check.name}
+                            >{humanizeName(
+                              check.name,
+                            )}{#if check.error ?? check.summary}: {check.error ??
+                                check.summary}{/if}</span
+                          >{/each}
+                      {:else if status.health?.status === "offline" && status.state !== "offline"}
+                        <span
+                          class="flex items-center gap-1 text-xs text-warning"
+                          data-heartbeats-stopped
+                          ><Icon name="alert" size={12} />Heartbeats stopped</span
+                        >
+                      {/if}
+                      {#if status.state === "waitingForApproval"}
+                        {#if status.reviewUrl}<a
+                            class="link text-xs"
+                            href={status.reviewUrl}>Review the update</a
+                          >{:else}<span class="text-xs text-base-content/60"
+                            >Its update waits for approval</span
+                          >{/if}
+                      {:else if status.state === "waitingForSettings"}
+                        <span class="text-xs text-base-content/60"
+                          >Needs {status.missingSettings.join(", ")}</span
+                        >
+                      {/if}
+                      {#if status.connectedAt && status.state !== "offline"}<span
+                          class="text-xs text-base-content/60"
+                          >Connected {ago(status.connectedAt)}</span
+                        >{/if}
+                      {#if status.lastHeartbeat}<span
+                          class="text-xs text-base-content/60"
+                          title={formatDate(status.lastHeartbeat)}
+                          >Last heartbeat {ago(status.lastHeartbeat)}</span
+                        >{:else if !report}<span
+                          class="text-xs text-base-content/55"
+                          >Never reported</span
+                        >{/if}
+                    </span>
+                  {/if}
+                </td>
+                <td class="hidden sm:table-cell">
+                  <span class="flex flex-col items-start gap-0.5">
+                    <span
+                      class={status?.build.version
+                        ? undefined
+                        : "trellis-identifier"}
+                      title={status?.build.digest}>{build}</span
+                    >
+                    {#if status?.build.digest}<StatusBadge
+                        label={status.build.current ? "Current" : "Older"}
+                        status={status.build.current ? "healthy" : "degraded"}
+                      />{/if}
+                  </span>
+                </td>
+                <td class="hidden whitespace-nowrap sm:table-cell"
+                  >{formatDate(instance.principal.createdAt)}</td
+                >
+                <td class="text-right">
+                  {#if !ended(instance)}
+                    <ActionMenu
+                      widthClass="w-48"
+                      ariaLabel={`Actions for ${identity?.name ?? instance.instanceId}`}
+                    >
+                      {#if instance.state === "active"}
+                        <li>
+                          <button
+                            disabled={busy ||
+                              uncertain ||
+                              !canPerform(
+                                authority.authority,
+                                "serviceInstancesDisable",
+                              )}
+                            onclick={() =>
+                              void changeInstance(instance, "disable")}
+                            >Turn off</button
+                          >
+                        </li>
+                      {:else}
+                        <li>
+                          <button
+                            disabled={busy ||
+                              uncertain ||
+                              deployment.state !== "enabled" ||
+                              !instance.upToDate ||
+                              !canPerform(
+                                authority.authority,
+                                "serviceInstancesEnable",
+                              )}
+                            title={!instance.upToDate
+                              ? "It holds an older build than the service's installed one."
+                              : deployment.state !== "enabled"
+                                ? "Enable the service first."
+                                : undefined}
+                            onclick={() =>
+                              void changeInstance(instance, "enable")}
+                            >Turn on</button
+                          >
+                        </li>
+                      {/if}
+                      {#if canSeeSettings}
+                        <li>
+                          <button onclick={() => void openSettings(instance)}
+                            >Settings</button
+                          >
+                        </li>
+                      {/if}
+                      <li>
+                        <button
+                          class="text-error"
+                          disabled={busy ||
+                            uncertain ||
+                            !canPerform(
+                              authority.authority,
+                              "serviceInstancesRemove",
+                            )}
+                          onclick={() =>
+                            void changeInstance(instance, "remove")}
+                          >Remove</button
+                        >
+                      </li>
+                    </ActionMenu>
+                  {/if}
+                </td>
+              </tr>
+            {:else}
+              <tr
+                ><td colspan="6" class="text-base-content/60"
+                  >No instances yet. Add one, or let a service connect with a
+                  key you provisioned.</td
+                ></tr
               >
-              <td class="text-right">
-                {#if !ended(instance)}
-                  <ActionMenu
-                    widthClass="w-48"
-                    ariaLabel={`Actions for ${identity?.name ?? instance.instanceId}`}
-                  >
-                    {#if instance.state === "active"}
-                      <li>
-                        <button
-                          disabled={busy ||
-                            uncertain ||
-                            !canPerform(
-                              authority.authority,
-                              "serviceInstancesDisable",
-                            )}
-                          onclick={() =>
-                            void changeInstance(instance, "disable")}
-                          >Turn off</button
-                        >
-                      </li>
-                    {:else}
-                      <li>
-                        <button
-                          disabled={busy ||
-                            uncertain ||
-                            deployment.state !== "enabled" ||
-                            !instance.upToDate ||
-                            !canPerform(
-                              authority.authority,
-                              "serviceInstancesEnable",
-                            )}
-                          title={!instance.upToDate
-                            ? "It holds an older build than the service's installed one."
-                            : deployment.state !== "enabled"
-                              ? "Enable the service first."
-                              : undefined}
-                          onclick={() =>
-                            void changeInstance(instance, "enable")}
-                          >Turn on</button
-                        >
-                      </li>
-                    {/if}
-                    {#if settingsAvailable}
-                      <li>
-                        <button onclick={() => void openSettings(instance)}
-                          >Settings</button
-                        >
-                      </li>
-                    {/if}
-                    <li>
-                      <button
-                        class="text-error"
-                        disabled={busy ||
-                          uncertain ||
-                          !canPerform(
-                            authority.authority,
-                            "serviceInstancesRemove",
-                          )}
-                        onclick={() => void changeInstance(instance, "remove")}
-                        >Remove</button
-                      >
-                    </li>
-                  </ActionMenu>
-                {/if}
-              </td>
-            </tr>
-          {:else}
-            <tr
-              ><td colspan="6" class="text-base-content/60"
-                >No instances yet. Add one, or let a service connect with a key
-                you provisioned.</td
-              ></tr
+            {/each}
+          </tbody>
+        </DataTable>
+        {#if removed.length}
+          <div class="border-t border-base-300 px-5 py-3">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              onclick={() => (showRemoved = !showRemoved)}
+              >{showRemoved
+                ? "Hide retired and removed instances"
+                : `Show ${removed.length} retired or removed`}</button
             >
-          {/each}
-        </tbody>
-      </DataTable>
-      {#if removed.length}
-        <div class="border-t border-base-300 px-5 py-3">
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm"
-            onclick={() => (showRemoved = !showRemoved)}
-            >{showRemoved
-              ? "Hide retired and removed instances"
-              : `Show ${removed.length} retired or removed`}</button
-          >
-        </div>
-      {/if}
-    </section>
+          </div>
+        {/if}
+      </section>
+    {/if}
 
-    {#if canPerform(authority.authority, "enrollmentSecretsList")}<EnrollmentSecrets
+    {#if activeTab === "enrollment" && canSeeEnrollment}<EnrollmentSecrets
         deploymentId={deployment.deploymentId}
         serviceTitle={humanizeName(deployment.title)}
         enabled={deployment.state === "enabled"}
@@ -1111,18 +1335,18 @@
         }}
       />{/if}
 
-    {#if canPerform(authority.authority, "configGet")}<ParticipantSettings
+    {#if activeTab === "settings" && canSeeSettings}<ParticipantSettings
         deploymentId={deployment.deploymentId}
         {instanceNames}
         bind:instanceId={settingsInstance}
         bind:available={settingsAvailable}
       />{/if}
 
-    {#if canPerform(authority.authority, "webhooksEndpointsList")}<WebhookEndpoints
+    {#if activeTab === "webhooks" && canSeeWebhooks}<WebhookEndpoints
         deploymentId={deployment.deploymentId}
       />{/if}
 
-    {#if canPerform(authority.authority, "serviceUpdatesList")}<ServiceUpdateHistory
+    {#if activeTab === "updates" && canSeeUpdates}<ServiceUpdateHistory
         {updates}
         titles={capabilityTitles}
       />{/if}

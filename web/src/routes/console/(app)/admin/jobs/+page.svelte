@@ -38,6 +38,12 @@
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
   import { canPerform } from "$lib/console/operations.ts";
   import {
+    classifyScope,
+    inferWorkspaceLabel,
+    matchesScopeFilter,
+    type ScopeFilter,
+  } from "$lib/console/scope.ts";
+  import {
     bulkExpectedCount,
     bulkTargetDetails,
     runBulk,
@@ -174,15 +180,25 @@
     windows.find((option) => option.value === metricsWindow)?.title ??
       metricsWindow,
   );
-  const focusedJobs = $derived.by(() =>
-    focus === "running-risk"
-      ? [...jobs].sort(
+  let scopeFilter = $state<ScopeFilter>("all");
+  const workspaceLabel = $derived(
+    inferWorkspaceLabel(
+      jobs.map((j) => j.type),
+      "Workspace",
+    ),
+  );
+  const focusedJobs = $derived.by(() => {
+    const scoped = jobs.filter((job) =>
+      matchesScopeFilter(classifyScope(job.type), scopeFilter),
+    );
+    return focus === "running-risk"
+      ? [...scoped].sort(
           (left, right) =>
             riskPriority(left) - riskPriority(right) ||
             boundedNumber((right.runtimeMs ?? 0n) - (left.runtimeMs ?? 0n)),
         )
-      : jobs,
-  );
+      : scoped;
+  });
   const authority = getConsoleAuthority();
   const canCancelJobs = $derived(canPerform(authority.authority, "jobsCancel"));
   const canRetryJobs = $derived(canPerform(authority.authority, "jobsRetry"));
@@ -1502,6 +1518,16 @@
                   (tab.value === "running-risk" && focus === "running")}
                 aria-pressed={focus === tab.value}
                 onclick={() => selectFocus(tab.value)}>{tab.label}</button
+              >
+            {/each}
+          </div>
+          <div class="trellis-segment" role="group" aria-label="Scope">
+            {#each [["all", "All"], ["domain", workspaceLabel], ["system", "System"]] as const as [val, label] (val)}
+              <button
+                type="button"
+                class:active={scopeFilter === val}
+                aria-pressed={scopeFilter === val}
+                onclick={() => (scopeFilter = val)}>{label}</button
               >
             {/each}
           </div>

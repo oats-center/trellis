@@ -21,6 +21,12 @@
   import { nextCursorPage, previousCursorPage } from "$lib/cursor_history.ts";
   import { TABLE_PAGE_LIMIT } from "$lib/console/paging.ts";
   import {
+    classifyScope,
+    inferWorkspaceLabel,
+    matchesScopeFilter,
+    type ScopeFilter,
+  } from "$lib/console/scope.ts";
+  import {
     beginOwnedWatch,
     LiveSubscription,
     RefreshScheduler,
@@ -109,6 +115,13 @@
       null,
   );
   let statusFilter = $state<"all" | "attention">("all");
+  let scopeFilter = $state<ScopeFilter>("all");
+  const workspaceLabel = $derived(
+    inferWorkspaceLabel(
+      participants.map((p) => p.contractId || p.participantName),
+      "Workspace",
+    ),
+  );
   const singlePage = $derived(cursorBackStack.length === 0 && !nextCursor);
   const statusCounts = $derived(
     HEALTH_STATUSES.map((status) => ({
@@ -124,11 +137,19 @@
     })),
   );
   const visibleParticipants = $derived(
-    statusFilter === "all"
-      ? participants
-      : participants.filter(
-          (participant) => participant.effectiveStatus !== "healthy",
-        ),
+    participants.filter((participant) => {
+      if (
+        statusFilter === "attention" &&
+        participant.effectiveStatus === "healthy"
+      ) {
+        return false;
+      }
+      const pScope = classifyScope(
+        participant.participantName,
+        participant.contractId,
+      );
+      return matchesScopeFilter(pScope, scopeFilter);
+    }),
   );
 
   function participantKey(participant: Participant): string {
@@ -545,6 +566,10 @@
   {#if loading}
     <LoadingState label="Loading health" />
   {:else}
+    {@const totalStatusCount = statusCounts.reduce(
+      (sum, item) => sum + (item.count ?? 0),
+      0,
+    )}
     <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
       {#each statusCounts as item (item.status)}
         <div class="rounded-box border border-base-300 bg-base-100 px-4 py-3">
@@ -557,25 +582,63 @@
         </div>
       {/each}
     </div>
+    {#if totalStatusCount > 0}
+      <div
+        class="flex h-2 w-full overflow-hidden rounded-full bg-base-200"
+        role="img"
+        aria-label="Overall health distribution"
+      >
+        {#each statusCounts as item (item.status)}
+          {#if (item.count ?? 0) > 0}
+            <div
+              class={[
+                "h-full",
+                item.status === "healthy"
+                  ? "bg-success"
+                  : item.status === "degraded"
+                    ? "bg-warning"
+                    : item.status === "unhealthy"
+                      ? "bg-error"
+                      : "bg-base-content/35",
+              ]}
+              style={`width: ${((item.count ?? 0) / totalStatusCount) * 100}%`}
+              title={`${item.status}: ${item.count}`}
+            ></div>
+          {/if}
+        {/each}
+      </div>
+    {/if}
 
     <div class="grid gap-4 xl:grid-cols-[minmax(0,1fr)_28rem]">
       <div class="trellis-section min-w-0">
         <div class="flex flex-wrap items-center justify-between gap-3 p-4">
           <h2 class="text-base font-semibold">Services and devices</h2>
-          <div class="trellis-segment" role="group" aria-label="Filter">
-            <button
-              type="button"
-              class={{ active: statusFilter === "all" }}
-              aria-pressed={statusFilter === "all"}
-              onclick={() => (statusFilter = "all")}>All</button
-            >
-            <button
-              type="button"
-              class={{ active: statusFilter === "attention" }}
-              aria-pressed={statusFilter === "attention"}
-              onclick={() => (statusFilter = "attention")}
-              >Needs attention</button
-            >
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="trellis-segment" role="group" aria-label="Scope">
+              {#each [["all", "All"], ["domain", workspaceLabel], ["system", "System"]] as const as [val, label] (val)}
+                <button
+                  type="button"
+                  class={{ active: scopeFilter === val }}
+                  aria-pressed={scopeFilter === val}
+                  onclick={() => (scopeFilter = val)}>{label}</button
+                >
+              {/each}
+            </div>
+            <div class="trellis-segment" role="group" aria-label="Filter">
+              <button
+                type="button"
+                class={{ active: statusFilter === "all" }}
+                aria-pressed={statusFilter === "all"}
+                onclick={() => (statusFilter = "all")}>All</button
+              >
+              <button
+                type="button"
+                class={{ active: statusFilter === "attention" }}
+                aria-pressed={statusFilter === "attention"}
+                onclick={() => (statusFilter = "attention")}
+                >Needs attention</button
+              >
+            </div>
           </div>
         </div>
         {#if visibleParticipants.length === 0}

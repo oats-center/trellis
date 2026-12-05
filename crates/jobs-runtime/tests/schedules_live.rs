@@ -184,7 +184,8 @@ async fn scheduler_fires_deduplicates_handles_overlap_misfire_and_overrides_over
     assert!(sync_row.last_job_id.is_some());
     assert_eq!(sync_row.total_skipped_misfire, 1);
 
-    // 3. Deterministic Nats-Msg-Id deduplication: re-enqueueing same slot produces no second message.
+    // 3. Deterministic Nats-Msg-Id deduplication: re-enqueueing the same slot produces
+    //    no second message.
     let mut stream = js.get_stream("JOBS").await.unwrap();
     let count_before = stream.info().await.unwrap().state.messages;
     let dup_msg_id = format!("sched:dep_1:sync:{}", sync_row.last_run_at_ms.unwrap());
@@ -249,7 +250,8 @@ async fn scheduler_fires_deduplicates_handles_overlap_misfire_and_overrides_over
     assert_eq!(cleanup_after.total_runs, 0);
     assert_eq!(cleanup_after.total_skipped_overlap, 1);
 
-    // 5. Pause, TriggerSchedule while paused, OverrideSchedule, contract upgrade preservation, ResetSchedule, ResumeSchedule.
+    // 5. Pause, TriggerSchedule while paused, OverrideSchedule, contract upgrade preservation,
+    //    ResetSchedule, and ResumeSchedule.
     let paused = query
         .pause_schedule(&JobsScheduleKeyRequest {
             service: "acme/maintenance.Worker".into(),

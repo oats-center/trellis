@@ -98,6 +98,16 @@ const presetViews: PresetView[] = [
     keywords: "sessions connections live nats clients",
     breadcrumb: "Sessions",
   },
+  {
+    id: "view:apps:grants",
+    label: "Apps: active grants",
+    group: "Views",
+    href: "/admin/clients",
+    parentHref: "/admin/clients",
+    query: "tab=grants",
+    keywords: "apps connected grants delegations revoke oauth",
+    breadcrumb: "Apps",
+  },
 ];
 
 /**

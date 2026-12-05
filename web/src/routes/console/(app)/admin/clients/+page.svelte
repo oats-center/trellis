@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { page } from "$app/state";
+  import { goto } from "$app/navigation";
   import { apis } from "$lib/trellis-apis";
   import { getTrellis } from "$lib/trellis";
   import { resolve } from "$lib/console_paths";
@@ -8,6 +10,7 @@
   import { RequestScope } from "$lib/console/request_scope.ts";
   import { isUncertainError } from "$lib/console/mutation.ts";
   import { projectConsoleError } from "$lib/console/display_value.ts";
+  import ConnectedApps from "$lib/components/ConnectedApps.svelte";
   import DataTable from "$lib/components/DataTable.svelte";
   import EmptyState from "$lib/components/EmptyState.svelte";
   import Icon from "$lib/components/Icon.svelte";
@@ -22,9 +25,28 @@
   import { newId } from "@oatscenter/trellis";
 
   type Client = apis.auth.OAuthClientsGetOutput["client"];
+  type AppsTab = "registered" | "grants";
   const trellis = getTrellis();
   const authority = getConsoleAuthority();
   const scope = new RequestScope("oauth-clients");
+  const canViewGrants = $derived(
+    canPerform(authority.authority, "delegationsList"),
+  );
+  const activeTab = $derived<AppsTab>(
+    page.url.searchParams.get("tab") === "grants" && canViewGrants
+      ? "grants"
+      : "registered",
+  );
+  function selectTab(nextTab: AppsTab): void {
+    const url = new URL(page.url);
+    if (nextTab === "grants") url.searchParams.set("tab", "grants");
+    else url.searchParams.delete("tab");
+    void goto(url.pathname + url.search, {
+      replaceState: true,
+      noScroll: true,
+      keepFocus: true,
+    });
+  }
   let clients = $state.raw<Client[]>([]);
   let cursor = $state<string | undefined>();
   let next = $state<string | undefined>();
@@ -228,10 +250,10 @@
 <section class="space-y-5">
   <PageToolbar
     title="Apps"
-    description="Apps users can sign in to with Trellis."
+    description="Registered OAuth apps and active user grants."
   >
     {#snippet actions()}
-      {#if canPerform(authority.authority, "oAuthClientsPut")}<button
+      {#if activeTab === "registered" && canPerform(authority.authority, "oAuthClientsPut")}<button
           class="btn btn-primary"
           disabled={saving}
           onclick={() => edit(null)}
@@ -239,323 +261,363 @@
         >{/if}
     {/snippet}
   </PageToolbar>
-  {#if error}<Notice variant="error">{error}</Notice>{/if}
-  {#if notice}<Notice variant="success">{notice}</Notice>{/if}
 
-  <div
-    class={[
-      "grid gap-4",
-      editing && "xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]",
-    ]}
-  >
-    <div class="trellis-section min-w-0">
-      {#if loading}<LoadingState
-          label="Loading apps"
-        />{:else if !clients.length}
-        <EmptyState
-          class="m-4"
-          title="No apps yet"
-          description="Register an app so users can sign in to it."
-        />
-      {:else}
-        <DataTable>
-          <thead>
-            <tr>
-              <th class="trellis-primary">App</th>
-              <th class="hidden sm:table-cell">Type</th>
-              <th><span class="max-sm:sr-only">Status</span></th>
-              <th><span class="sr-only">Actions</span></th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each clients as client (client.clientId)}
-              {@const kind = `${client.kind === "native" ? "Native app" : "Web app"}${client.development ? " · local development" : ""}`}
-              <tr
-                class={selected?.clientId === client.clientId && editing
-                  ? "bg-primary/10"
-                  : ""}
-              >
-                <td class="trellis-primary">
-                  <div class="flex items-center gap-3">
-                    <span
-                      class="grid h-9 w-9 shrink-0 max-sm:hidden place-items-center rounded-field bg-primary text-sm font-semibold text-primary-content"
-                      aria-hidden="true"
-                      >{client.title.charAt(0).toUpperCase()}</span
-                    >
-                    <span class="min-w-0">
-                      <span class="block font-medium">{client.title}</span>
-                      <span class="block text-xs text-base-content/60"
-                        >{client.clientId}</span
-                      >
-                      <span class="block text-xs text-base-content/60 sm:hidden"
-                        >{kind}</span
-                      >
-                    </span>
-                  </div>
-                </td>
-                <td class="hidden text-base-content/75 sm:table-cell">{kind}</td
-                >
-                <td>
-                  <StatusBadge
-                    compact
-                    label={client.enabled ? "Active" : "Disabled"}
-                    status={client.enabled ? "healthy" : "offline"}
-                  />
-                </td>
-                <td class="text-right">
-                  <button
-                    class="btn btn-ghost btn-sm"
-                    disabled={saving}
-                    onclick={() => edit(client)}>Edit</button
-                  >
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </DataTable>
-        {#if history.length || next}
-          <Pager
-            summary={`Showing ${clients.length} apps on this page`}
-            canPrevious={history.length > 0}
-            canNext={!!next}
-            busy={loading || saving}
-            onPrevious={() => {
-              cursor = history.at(-1);
-              history = history.slice(0, -1);
-              void load();
-            }}
-            onNext={() => {
-              history = [...history, cursor];
-              cursor = next;
-              void load();
-            }}
-          />
-        {/if}
-      {/if}
-    </div>
-
-    {#if editing}
-      <form
-        class="trellis-section space-y-4 p-5"
-        onsubmit={(event) => {
-          event.preventDefault();
-          void mutate("put");
-        }}
+  {#if canViewGrants}
+    <div
+      role="tablist"
+      aria-label="Apps sections"
+      class="tabs tabs-border border-b border-base-300"
+    >
+      <button
+        type="button"
+        role="tab"
+        class={["tab gap-2", activeTab === "registered" && "tab-active"]}
+        aria-selected={activeTab === "registered"}
+        onclick={() => selectTab("registered")}
       >
-        <div class="flex items-center justify-between">
-          <h2 class="text-lg font-semibold">
-            {selected ? selected.title : "New app"}
-          </h2>
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm btn-square"
-            aria-label="Close"
-            disabled={saving}
-            onclick={() => (editing = false)}
-            ><Icon name="close" size={16} /></button
-          >
-        </div>
-        <fieldset class="space-y-6" disabled={saving}>
-          <div class="space-y-4">
-            <label class="trellis-field"
-              ><span class="trellis-field-label">Name</span><input
-                class="input w-full"
-                bind:value={title}
-                required
-              /></label
-            >
-            <label class="trellis-field"
-              ><span class="trellis-field-label">Description</span><textarea
-                class="textarea w-full"
-                rows="2"
-                bind:value={description}
-              ></textarea></label
-            >
-            {#if selected}
-              <div class="trellis-field">
-                <span class="trellis-field-label">App ID</span>
-                <code class="text-sm">{clientId}</code>
-              </div>
-            {:else}
-              <label class="trellis-field"
-                ><span class="trellis-field-label">App ID</span><input
-                  class="input w-full font-mono"
-                  bind:value={clientId}
-                  required
-                /><span class="trellis-field-help"
-                  >The app uses this to identify itself. It can't change later.</span
-                ></label
-              >
-            {/if}
-          </div>
+        <span>Registered apps</span>
+        {#if !loading}
+          <span class="badge badge-sm badge-ghost">{clients.length}</span>
+        {/if}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class={["tab gap-2", activeTab === "grants" && "tab-active"]}
+        aria-selected={activeTab === "grants"}
+        onclick={() => selectTab("grants")}
+      >
+        <span>Active grants</span>
+      </button>
+    </div>
+  {/if}
 
-          <div class="space-y-3 border-t border-base-300 pt-5">
-            <h3 class="font-semibold">How it signs in</h3>
-            <div class="grid gap-2 sm:grid-cols-2" role="radiogroup">
-              {#each [{ value: "browser", label: "Web app", help: "Runs in a browser and returns to a web address." }, { value: "native", label: "Native app", help: "Runs on a computer or device and signs in with a code." }] as option (option.value)}
-                <label
-                  class={[
-                    "flex cursor-pointer gap-3 rounded-box border p-3",
-                    kind === option.value
-                      ? "border-primary bg-primary/5"
-                      : "border-base-300",
-                  ]}
+  {#if activeTab === "grants"}
+    <ConnectedApps embedded />
+  {:else}
+    {#if error}<Notice variant="error">{error}</Notice>{/if}
+    {#if notice}<Notice variant="success">{notice}</Notice>{/if}
+
+    <div
+      class={[
+        "grid gap-4",
+        editing && "xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]",
+      ]}
+    >
+      <div class="trellis-section min-w-0">
+        {#if loading}<LoadingState
+            label="Loading apps"
+          />{:else if !clients.length}
+          <EmptyState
+            class="m-4"
+            title="No apps yet"
+            description="Register an app so users can sign in to it."
+          />
+        {:else}
+          <DataTable>
+            <thead>
+              <tr>
+                <th class="trellis-primary">App</th>
+                <th class="hidden sm:table-cell">Type</th>
+                <th><span class="max-sm:sr-only">Status</span></th>
+                <th><span class="sr-only">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each clients as client (client.clientId)}
+                {@const kind = `${client.kind === "native" ? "Native app" : "Web app"}${client.development ? " · local development" : ""}`}
+                <tr
+                  class={selected?.clientId === client.clientId && editing
+                    ? "bg-primary/10"
+                    : ""}
+                >
+                  <td class="trellis-primary">
+                    <div class="flex items-center gap-3">
+                      <span
+                        class="grid h-9 w-9 shrink-0 max-sm:hidden place-items-center rounded-field bg-primary text-sm font-semibold text-primary-content"
+                        aria-hidden="true"
+                        >{client.title.charAt(0).toUpperCase()}</span
+                      >
+                      <span class="min-w-0">
+                        <span class="block font-medium">{client.title}</span>
+                        <span class="block text-xs text-base-content/60"
+                          >{client.clientId}</span
+                        >
+                        <span
+                          class="block text-xs text-base-content/60 sm:hidden"
+                          >{kind}</span
+                        >
+                      </span>
+                    </div>
+                  </td>
+                  <td class="hidden text-base-content/75 sm:table-cell"
+                    >{kind}</td
+                  >
+                  <td>
+                    <StatusBadge
+                      compact
+                      label={client.enabled ? "Active" : "Disabled"}
+                      status={client.enabled ? "healthy" : "offline"}
+                    />
+                  </td>
+                  <td class="text-right">
+                    <button
+                      class="btn btn-ghost btn-sm"
+                      disabled={saving}
+                      onclick={() => edit(client)}>Edit</button
+                    >
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </DataTable>
+          {#if history.length || next}
+            <Pager
+              summary={`Showing ${clients.length} apps on this page`}
+              canPrevious={history.length > 0}
+              canNext={!!next}
+              busy={loading || saving}
+              onPrevious={() => {
+                cursor = history.at(-1);
+                history = history.slice(0, -1);
+                void load();
+              }}
+              onNext={() => {
+                history = [...history, cursor];
+                cursor = next;
+                void load();
+              }}
+            />
+          {/if}
+        {/if}
+      </div>
+
+      {#if editing}
+        <form
+          class="trellis-section space-y-4 p-5"
+          onsubmit={(event) => {
+            event.preventDefault();
+            void mutate("put");
+          }}
+        >
+          <div class="flex items-center justify-between">
+            <h2 class="text-lg font-semibold">
+              {selected ? selected.title : "New app"}
+            </h2>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm btn-square"
+              aria-label="Close"
+              disabled={saving}
+              onclick={() => (editing = false)}
+              ><Icon name="close" size={16} /></button
+            >
+          </div>
+          <fieldset class="space-y-6" disabled={saving}>
+            <div class="space-y-4">
+              <label class="trellis-field"
+                ><span class="trellis-field-label">Name</span><input
+                  class="input w-full"
+                  bind:value={title}
+                  required
+                /></label
+              >
+              <label class="trellis-field"
+                ><span class="trellis-field-label">Description</span><textarea
+                  class="textarea w-full"
+                  rows="2"
+                  bind:value={description}
+                ></textarea></label
+              >
+              {#if selected}
+                <div class="trellis-field">
+                  <span class="trellis-field-label">App ID</span>
+                  <code class="text-sm">{clientId}</code>
+                </div>
+              {:else}
+                <label class="trellis-field"
+                  ><span class="trellis-field-label">App ID</span><input
+                    class="input w-full font-mono"
+                    bind:value={clientId}
+                    required
+                  /><span class="trellis-field-help"
+                    >The app uses this to identify itself. It can't change
+                    later.</span
+                  ></label
+                >
+              {/if}
+            </div>
+
+            <div class="space-y-3 border-t border-base-300 pt-5">
+              <h3 class="font-semibold">How it signs in</h3>
+              <div class="grid gap-2 sm:grid-cols-2" role="radiogroup">
+                {#each [{ value: "browser", label: "Web app", help: "Runs in a browser and returns to a web address." }, { value: "native", label: "Native app", help: "Runs on a computer or device and signs in with a code." }] as option (option.value)}
+                  <label
+                    class={[
+                      "flex cursor-pointer gap-3 rounded-box border p-3",
+                      kind === option.value
+                        ? "border-primary bg-primary/5"
+                        : "border-base-300",
+                    ]}
+                    ><input
+                      type="radio"
+                      class="radio radio-sm mt-0.5"
+                      name="kind"
+                      value={option.value}
+                      bind:group={kind}
+                      disabled={selected !== null}
+                    /><span
+                      ><span class="block font-medium">{option.label}</span
+                      ><span class="block text-sm text-base-content/60"
+                        >{option.help}</span
+                      ></span
+                    ></label
+                  >
+                {/each}
+              </div>
+              {#if web}
+                <div class="trellis-field">
+                  <span class="trellis-field-label">Return addresses</span>
+                  <span class="trellis-field-help"
+                    >Where users come back to after signing in.</span
+                  >
+                  {#each redirects as _, index (index)}
+                    <div class="flex gap-2">
+                      <input
+                        class="input w-full font-mono text-sm"
+                        type="url"
+                        aria-label={`Return address ${index + 1}`}
+                        placeholder="https://app.example.com/callback"
+                        bind:value={redirects[index]}
+                      />
+                      {#if redirects.length > 1}<button
+                          type="button"
+                          class="btn btn-ghost btn-square"
+                          aria-label={`Remove return address ${index + 1}`}
+                          onclick={() =>
+                            (redirects = redirects.filter(
+                              (_, i) => i !== index,
+                            ))}><Icon name="close" size={16} /></button
+                        >{/if}
+                    </div>
+                  {/each}
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm self-start"
+                    onclick={() => (redirects = [...redirects, ""])}
+                    ><Icon name="plus" size={16} />Add address</button
+                  >
+                </div>
+                <label class="flex items-start gap-3"
                   ><input
-                    type="radio"
-                    class="radio radio-sm mt-0.5"
-                    name="kind"
-                    value={option.value}
-                    bind:group={kind}
-                    disabled={selected !== null}
+                    class="toggle toggle-sm mt-0.5"
+                    type="checkbox"
+                    bind:checked={development}
                   /><span
-                    ><span class="block font-medium">{option.label}</span><span
+                    ><span class="block">Local development</span><span
                       class="block text-sm text-base-content/60"
-                      >{option.help}</span
+                      >Allows http://localhost return addresses.</span
                     ></span
                   ></label
                 >
-              {/each}
+              {/if}
             </div>
+
             {#if web}
-              <div class="trellis-field">
-                <span class="trellis-field-label">Return addresses</span>
-                <span class="trellis-field-help"
-                  >Where users come back to after signing in.</span
-                >
-                {#each redirects as _, index (index)}
-                  <div class="flex gap-2">
-                    <input
-                      class="input w-full font-mono text-sm"
-                      type="url"
-                      aria-label={`Return address ${index + 1}`}
-                      placeholder="https://app.example.com/callback"
-                      bind:value={redirects[index]}
-                    />
-                    {#if redirects.length > 1}<button
-                        type="button"
-                        class="btn btn-ghost btn-square"
-                        aria-label={`Remove return address ${index + 1}`}
-                        onclick={() =>
-                          (redirects = redirects.filter((_, i) => i !== index))}
-                        ><Icon name="close" size={16} /></button
-                      >{/if}
-                  </div>
-                {/each}
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-sm self-start"
-                  onclick={() => (redirects = [...redirects, ""])}
-                  ><Icon name="plus" size={16} />Add address</button
-                >
+              <div class="space-y-3 border-t border-base-300 pt-5">
+                <div>
+                  <h3 class="font-semibold">Allowed without asking</h3>
+                  <p class="text-sm text-base-content/60">
+                    Users who hold these aren't asked to approve them. When this
+                    covers everything the app asks for, signing in asks nothing.
+                  </p>
+                </div>
+                <PermissionGroups
+                  capabilities={catalog}
+                  bind:selected={implied}
+                />
               </div>
-              <label class="flex items-start gap-3"
-                ><input
-                  class="toggle toggle-sm mt-0.5"
-                  type="checkbox"
-                  bind:checked={development}
-                /><span
-                  ><span class="block">Local development</span><span
-                    class="block text-sm text-base-content/60"
-                    >Allows http://localhost return addresses.</span
-                  ></span
-                ></label
-              >
             {/if}
-          </div>
 
-          {#if web}
-            <div class="space-y-3 border-t border-base-300 pt-5">
-              <div>
-                <h3 class="font-semibold">Allowed without asking</h3>
-                <p class="text-sm text-base-content/60">
-                  Users who hold these aren't asked to approve them. When this
-                  covers everything the app asks for, signing in asks nothing.
-                </p>
+            {#if canPerform(authority.authority, "oAuthClientsSignUpUpdate")}
+              <div class="space-y-3 border-t border-base-300 pt-5">
+                <div>
+                  <h3 class="font-semibold">Creating accounts</h3>
+                  <p class="text-sm text-base-content/60">
+                    New accounts get the roles marked for new users.
+                  </p>
+                </div>
+                {#each [{ label: "With a username and password", allowed: signIn?.localSignUp, off: "Account creation is turned off for this Trellis." }, { label: "With an OIDC sign-in", allowed: oidcOn, off: "No OIDC provider is on for this Trellis." }] as option, index (option.label)}
+                  <label class="flex items-start gap-3"
+                    >{#if index === 0}<input
+                        class="toggle toggle-sm mt-0.5"
+                        type="checkbox"
+                        disabled={option.allowed === false}
+                        bind:checked={passwordSignUp}
+                      />{:else}<input
+                        class="toggle toggle-sm mt-0.5"
+                        type="checkbox"
+                        disabled={option.allowed === false}
+                        bind:checked={providerSignUp}
+                      />{/if}<span
+                      ><span class="block">{option.label}</span
+                      >{#if option.allowed === false}<span
+                          class="block text-sm text-base-content/60"
+                          >{option.off}
+                          <a class="link" href={resolve("/admin/sign-in")}
+                            >Sign-in</a
+                          ></span
+                        >{/if}</span
+                    ></label
+                  >
+                {/each}
               </div>
-              <PermissionGroups
-                capabilities={catalog}
-                bind:selected={implied}
-              />
+            {/if}
+          </fieldset>
+          <div
+            class="flex flex-wrap justify-between gap-2 border-t border-base-300 pt-4"
+          >
+            <div class="flex gap-2">
+              {#if selected?.enabled && canPerform(authority.authority, "oAuthClientsDisable")}<button
+                  type="button"
+                  class="btn btn-outline"
+                  disabled={saving}
+                  onclick={() => void mutate("disable")}>Turn off</button
+                >{/if}
+              {#if selected && !selected.enabled && canPerform(authority.authority, "oAuthClientsEnable")}<button
+                  type="button"
+                  class="btn btn-outline"
+                  disabled={saving}
+                  onclick={() => void mutate("enable")}>Turn on</button
+                >{/if}
+              {#if selected && canPerform(authority.authority, "oAuthClientsDelete")}<button
+                  type="button"
+                  class="btn btn-outline btn-error"
+                  disabled={saving}
+                  onclick={() => void mutate("delete")}>Delete app</button
+                >{/if}
             </div>
-          {/if}
-
-          {#if canPerform(authority.authority, "oAuthClientsSignUpUpdate")}
-            <div class="space-y-3 border-t border-base-300 pt-5">
-              <div>
-                <h3 class="font-semibold">Creating accounts</h3>
-                <p class="text-sm text-base-content/60">
-                  New accounts get the roles marked for new users.
-                </p>
-              </div>
-              {#each [{ label: "With a username and password", allowed: signIn?.localSignUp, off: "Account creation is turned off for this Trellis." }, { label: "With an OIDC sign-in", allowed: oidcOn, off: "No OIDC provider is on for this Trellis." }] as option, index (option.label)}
-                <label class="flex items-start gap-3"
-                  >{#if index === 0}<input
-                      class="toggle toggle-sm mt-0.5"
-                      type="checkbox"
-                      disabled={option.allowed === false}
-                      bind:checked={passwordSignUp}
-                    />{:else}<input
-                      class="toggle toggle-sm mt-0.5"
-                      type="checkbox"
-                      disabled={option.allowed === false}
-                      bind:checked={providerSignUp}
-                    />{/if}<span
-                    ><span class="block">{option.label}</span
-                    >{#if option.allowed === false}<span
-                        class="block text-sm text-base-content/60"
-                        >{option.off}
-                        <a class="link" href={resolve("/admin/sign-in")}
-                          >Sign-in</a
-                        ></span
-                      >{/if}</span
-                  ></label
+            {#if canPerform(authority.authority, "oAuthClientsPut")}<div
+                class="flex items-center gap-3"
+              >
+                <span class="text-sm" role="status"
+                  >{#if saving}Saving…{:else if justSaved && !unsaved}<span
+                      class="inline-flex items-center gap-1 text-success"
+                      ><Icon name="check" size={16} />App saved.</span
+                    >{:else if selected && unsaved}<span
+                      class="text-base-content/60">Unsaved changes</span
+                    >{/if}</span
                 >
-              {/each}
-            </div>
-          {/if}
-        </fieldset>
-        <div
-          class="flex flex-wrap justify-between gap-2 border-t border-base-300 pt-4"
-        >
-          <div class="flex gap-2">
-            {#if selected?.enabled && canPerform(authority.authority, "oAuthClientsDisable")}<button
-                type="button"
-                class="btn btn-outline"
-                disabled={saving}
-                onclick={() => void mutate("disable")}>Turn off</button
-              >{/if}
-            {#if selected && !selected.enabled && canPerform(authority.authority, "oAuthClientsEnable")}<button
-                type="button"
-                class="btn btn-outline"
-                disabled={saving}
-                onclick={() => void mutate("enable")}>Turn on</button
-              >{/if}
-            {#if selected && canPerform(authority.authority, "oAuthClientsDelete")}<button
-                type="button"
-                class="btn btn-outline btn-error"
-                disabled={saving}
-                onclick={() => void mutate("delete")}>Delete app</button
-              >{/if}
+                <button class="btn btn-primary" disabled={saving}
+                  >Save app</button
+                >
+              </div>{/if}
           </div>
-          {#if canPerform(authority.authority, "oAuthClientsPut")}<div
-              class="flex items-center gap-3"
-            >
-              <span class="text-sm" role="status"
-                >{#if saving}Saving…{:else if justSaved && !unsaved}<span
-                    class="inline-flex items-center gap-1 text-success"
-                    ><Icon name="check" size={16} />App saved.</span
-                  >{:else if selected && unsaved}<span
-                    class="text-base-content/60">Unsaved changes</span
-                  >{/if}</span
-              >
-              <button class="btn btn-primary" disabled={saving}>Save app</button
-              >
-            </div>{/if}
-        </div>
-      </form>
-      {#if selected && canPerform(authority.authority, "configGet")}<ParticipantSettings
-          clientId={selected.clientId}
-        />{/if}
-    {/if}
-  </div>
+        </form>
+        {#if selected && canPerform(authority.authority, "configGet")}<ParticipantSettings
+            clientId={selected.clientId}
+          />{/if}
+      {/if}
+    </div>
+  {/if}
 </section>

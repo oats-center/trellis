@@ -143,10 +143,10 @@ impl SqliteJobsStore {
     /// Synchronizes active scheduled job bindings from Auth into `jobs_schedules`.
     ///
     /// - New schedules initialize `next_run_at_ms` from `now_ms`.
-    /// - Existing schedules update contract defaults (`default_*`, `overlap`, `misfire`, `payload_json`,
-    ///   `publish_prefix`, `max_deliver`, `default_deadline_ms`), preserving explicit operator
-    ///   overrides and recomputing `next_run_at_ms` only when not overridden and cadence changed
-    ///   (or when `next_run_at_ms` was unset).
+    /// - Existing schedules update contract defaults (`default_*`, `overlap`, `misfire`,
+    ///   `payload_json`, `publish_prefix`, `max_deliver`, `default_deadline_ms`), preserving
+    ///   explicit operator overrides and recomputing `next_run_at_ms` only when not overridden
+    ///   and cadence changed (or when `next_run_at_ms` was unset).
     /// - Previously active schedules absent from `bindings` are marked `active = 0`.
     pub fn sync_schedules(
         &self,

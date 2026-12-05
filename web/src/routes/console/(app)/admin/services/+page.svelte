@@ -24,6 +24,12 @@
   import StatusBadge from "$lib/components/StatusBadge.svelte";
   import { errorMessage, humanizeName } from "$lib/format";
   import { idLabels } from "$lib/console/ids.ts";
+  import {
+    classifyScope,
+    inferWorkspaceLabel,
+    matchesScopeFilter,
+    type ScopeFilter,
+  } from "$lib/console/scope.ts";
   import { getTrellis } from "$lib/trellis";
   import { codecs } from "@oatscenter/trellis/generated";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
@@ -38,6 +44,7 @@
   const RPC_TIMEOUT_MS = 10_000;
 
   let selectedState = $state<"" | "enabled" | "disabled">("");
+  let scopeFilter = $state<ScopeFilter>("all");
   let cursorHistory = $state(resetCursorHistory());
   const scope = new RequestScope("services");
 
@@ -123,15 +130,28 @@
   );
   const participantName = (id: string) =>
     humanizeName(participantLabels.get(id) ?? id);
+  const workspaceLabel = $derived(
+    inferWorkspaceLabel(
+      deployments.map((d) => d.participantId || d.title),
+      "Workspace",
+    ),
+  );
   const filteredDeployments = $derived.by(() => {
     const term = search.trim().toLowerCase();
-    return deployments.filter(
-      (deployment) =>
-        (selectedState === "" || deployment.state === selectedState) &&
-        (humanizeName(deployment.title).toLowerCase().includes(term) ||
-          deployment.title.toLowerCase().includes(term) ||
-          deployment.deploymentId.toLowerCase().includes(term)),
-    );
+    return deployments.filter((deployment) => {
+      if (selectedState !== "" && deployment.state !== selectedState)
+        return false;
+      const itemScope = classifyScope(
+        deployment.title,
+        deployment.participantId,
+      );
+      if (!matchesScopeFilter(itemScope, scopeFilter)) return false;
+      return (
+        humanizeName(deployment.title).toLowerCase().includes(term) ||
+        deployment.title.toLowerCase().includes(term) ||
+        deployment.deploymentId.toLowerCase().includes(term)
+      );
+    });
   });
 
   async function load(): Promise<void> {
@@ -257,6 +277,16 @@
             class={{ active: selectedState === value }}
             aria-pressed={selectedState === value}
             onclick={() => applyStateFilter(value)}>{label}</button
+          >
+        {/each}
+      </div>
+      <div class="trellis-segment" role="group" aria-label="Filter by scope">
+        {#each [["all", "All scopes"], ["domain", workspaceLabel], ["system", "System"]] as const as [value, label] (value)}
+          <button
+            type="button"
+            class={{ active: scopeFilter === value }}
+            aria-pressed={scopeFilter === value}
+            onclick={() => (scopeFilter = value)}>{label}</button
           >
         {/each}
       </div>

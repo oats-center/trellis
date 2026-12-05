@@ -15,6 +15,12 @@
     type MapEntryDraft,
     type Shape,
   } from "$lib/console/settings.ts";
+  import {
+    detectUnitSpec,
+    fromWireUnit,
+    pickDisplayUnit,
+    toWireUnit,
+  } from "$lib/console/units.ts";
 
   // One value edited in the input its type calls for: a switch, a number
   // within its bounds, a list of typed rows, a model's own fields, and JSON
@@ -38,6 +44,10 @@
     placeholder?: string;
     /** Show the type's bounds beside the input; a list says them once. */
     hinted?: boolean;
+    /** Optional wire field key for unit inference (e.g. `maxUploadBytes`, `timeoutMs`). */
+    fieldName?: string;
+    /** Optional field description for unit inference. */
+    description?: string;
     depth?: number;
   };
   let {
@@ -52,8 +62,24 @@
     clearable = true,
     placeholder = "",
     hinted = true,
+    fieldName,
+    description,
     depth = 0,
   }: Props = $props();
+
+  const unitSpec = $derived(detectUnitSpec(fieldName, label, description));
+  let selectedUnitId = $state<string | null>(null);
+  const activeUnit = $derived.by(() => {
+    if (!unitSpec) return null;
+    if (selectedUnitId) {
+      const match = unitSpec.options.find((opt) => opt.id === selectedUnitId);
+      if (match) return match;
+    }
+    return pickDisplayUnit(
+      typeof value === "number" ? value : undefined,
+      unitSpec,
+    );
+  });
 
   const OTHER = "\u0000other";
   const shape = $derived(shapeOf(schema, defs, depth));
@@ -240,27 +266,92 @@
         />{/if}
     </div>
   {:else if kind.kind === "integer" || kind.kind === "number"}
-    <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-      <input
-        {id}
-        type="number"
-        class={["input w-full tabular-nums sm:w-48", size]}
-        aria-label={label}
-        aria-invalid={problem !== null}
-        aria-describedby={problem ? problemId : undefined}
-        step={kind.kind === "integer" ? 1 : "any"}
-        min={kind.min}
-        max={kind.max}
-        {placeholder}
-        {disabled}
-        value={typeof value === "number" ? value : ""}
-        oninput={(event) => {
-          const text = event.currentTarget.value;
-          onchange(text === "" ? undefined : event.currentTarget.valueAsNumber);
-        }}
-      />
-      {@render hint(bounds(kind))}
-    </div>
+    {#if unitSpec && activeUnit}
+      {@const displayVal =
+        typeof value === "number"
+          ? fromWireUnit(value, unitSpec.wireUnit, activeUnit)
+          : ""}
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <div class="join w-full sm:w-auto">
+          <input
+            {id}
+            type="number"
+            class={["input join-item w-full tabular-nums sm:w-36", size]}
+            aria-label={label}
+            aria-invalid={problem !== null}
+            aria-describedby={problem ? problemId : undefined}
+            step="any"
+            {placeholder}
+            {disabled}
+            value={displayVal}
+            oninput={(event) => {
+              const text = event.currentTarget.value;
+              if (text === "") {
+                onchange(undefined);
+                return;
+              }
+              const parsed = event.currentTarget.valueAsNumber;
+              if (!Number.isFinite(parsed)) return;
+              onchange(
+                toWireUnit(
+                  parsed,
+                  activeUnit,
+                  unitSpec.wireUnit,
+                  kind.kind === "integer",
+                ),
+              );
+            }}
+          />
+          <select
+            class={["select join-item w-24", depth > 0 && "select-sm"]}
+            aria-label={`${label} unit`}
+            {disabled}
+            value={activeUnit.id}
+            onchange={(event) => {
+              selectedUnitId = event.currentTarget.value;
+            }}
+          >
+            {#each unitSpec.options as opt (opt.id)}
+              <option value={opt.id}>{opt.label}</option>
+            {/each}
+          </select>
+        </div>
+        {@render hint(
+          [
+            typeof value === "number" && activeUnit.id !== unitSpec.wireUnit.id
+              ? `${value.toLocaleString()} ${unitSpec.wireUnit.label}`
+              : "",
+            bounds(kind),
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        )}
+      </div>
+    {:else}
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <input
+          {id}
+          type="number"
+          class={["input w-full tabular-nums sm:w-48", size]}
+          aria-label={label}
+          aria-invalid={problem !== null}
+          aria-describedby={problem ? problemId : undefined}
+          step={kind.kind === "integer" ? 1 : "any"}
+          min={kind.min}
+          max={kind.max}
+          {placeholder}
+          {disabled}
+          value={typeof value === "number" ? value : ""}
+          oninput={(event) => {
+            const text = event.currentTarget.value;
+            onchange(
+              text === "" ? undefined : event.currentTarget.valueAsNumber,
+            );
+          }}
+        />
+        {@render hint(bounds(kind))}
+      </div>
+    {/if}
   {:else if kind.kind === "timestamp"}
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
       <input
@@ -565,6 +656,8 @@
                 onchange={(next) => onchange({ ...fields, [child.name]: next })}
                 id={childId}
                 label={childLabel}
+                fieldName={child.name}
+                description={child.description}
                 {disabled}
                 {checked}
                 depth={depth + 1}

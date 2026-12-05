@@ -26,6 +26,7 @@
   import LoadingState from "$lib/components/LoadingState.svelte";
   import Notice from "$lib/components/Notice.svelte";
   import PageToolbar from "$lib/components/PageToolbar.svelte";
+  import StatusBadge from "$lib/components/StatusBadge.svelte";
   import UserSecurity from "$lib/components/UserSecurity.svelte";
   import UserAccess from "$lib/components/UserAccess.svelte";
   import UserIdentities from "$lib/components/UserIdentities.svelte";
@@ -33,6 +34,7 @@
   import { newId } from "@oatscenter/trellis";
 
   type User = apis.auth.UsersGetOutput["user"];
+  type UserTab = "profile" | "access" | "identities" | "security";
   type Profile = { displayName: string; enabled: boolean };
   const profileOf = (user: User): Profile => ({
     displayName: user.displayName,
@@ -47,6 +49,10 @@
     apis.auth.UsersUpdateOutput
   >();
   const requestedUserId = $derived(page.url.searchParams.get("userId") ?? "");
+  let activeTab = $state<UserTab>("profile");
+  const canSeeIdentities = $derived(
+    canPerform(authority.authority, "usersFind"),
+  );
   let user = $state.raw<User | null>(null);
   let loading = $state(true);
   let saving = $state(false);
@@ -287,115 +293,166 @@
       description="Go back to Users and choose someone from the list."
     />
   {:else}
-    <form
-      class="trellis-section divide-y divide-base-300"
-      onsubmit={(event) => {
-        event.preventDefault();
-        void save();
-      }}
-    >
-      <section class="flex items-center gap-4 px-5 py-4">
-        <span
-          class="grid h-12 w-12 place-items-center rounded-full bg-primary text-base font-medium text-primary-content"
-          aria-hidden="true">{getInitials(user)}</span
-        >
-        <div class="min-w-0 flex-1">
+    <div class="trellis-section flex flex-wrap items-center gap-4 px-5 py-4">
+      <span
+        class="grid h-12 w-12 shrink-0 place-items-center rounded-full bg-primary text-base font-medium text-primary-content"
+        aria-hidden="true">{getInitials(user)}</span
+      >
+      <div class="min-w-0 flex-1">
+        <div class="flex flex-wrap items-center gap-2">
           <h2 class="truncate text-base font-semibold">{user.displayName}</h2>
-          <p class="text-sm text-base-content/65">
-            {user.account.username}{user.email ? ` · ${user.email}` : ""}
-          </p>
-        </div>
-        <span class="flex items-center gap-1 text-xs text-base-content/55"
-          >ID <CopyButton value={user.principalId} label="Copy user ID" /></span
-        >
-      </section>
-      <label class="flex items-center justify-between gap-4 px-5 py-3">
-        <span
-          ><span class="block text-sm font-medium">Enabled</span><span
-            class="trellis-field-help block"
-            >Turn off to stop this person from signing in.</span
-          ></span
-        >
-        <input
-          class="toggle toggle-sm"
-          type="checkbox"
-          bind:checked={enabled}
-          disabled={saving}
-        />
-      </label>
-      <section class="grid gap-3 px-5 py-3 md:grid-cols-2">
-        <label class="form-control"
-          ><span class="trellis-field-label">Username</span><input
-            class="input input-bordered input-sm mt-1"
-            value={user.account.username}
-            readonly
-          /></label
-        >
-        <label class="form-control"
-          ><span class="trellis-field-label">Display name</span><input
-            class="input input-bordered input-sm mt-1"
-            bind:value={displayName}
-            required
-            disabled={saving}
-          /></label
-        >
-      </section>
-      {#if conflicts.length > 0}<div class="px-5 py-3">
-          <DraftConflicts
-            conflicts={conflicts.map((field) =>
-              field === "displayName"
-                ? {
-                    field,
-                    label: "Display name",
-                    mine: displayName,
-                    saved: user?.displayName ?? "",
-                  }
-                : {
-                    field,
-                    label: "Enabled",
-                    mine: enabled ? "On" : "Off",
-                    saved: user?.account?.principal.enabled ? "On" : "Off",
-                  },
-            )}
-            disabled={saving}
-            onsettle={settle}
+          <StatusBadge
+            compact
+            label={user.account.principal.enabled ? "Enabled" : "Disabled"}
+            status={user.account.principal.enabled ? "healthy" : "offline"}
           />
-        </div>{/if}
-      <div class="flex justify-between gap-2 px-5 py-3">
-        <div>
-          {#if canPerform(authority.authority, "usersDelete")}<button
-              class="btn btn-error btn-outline"
-              type="button"
-              disabled={saving}
-              onclick={() => void remove()}>Delete account</button
-            >{/if}
         </div>
-        <div class="flex gap-2">
-          <a class="btn btn-ghost" href={resolve("/admin/users")}>Cancel</a
-          ><button
-            class="btn btn-primary"
-            type="submit"
-            disabled={saving ||
-              !!error ||
-              !dirty ||
-              conflicts.length > 0 ||
-              !canPerform(authority.authority, "usersUpdate")}
-            >{saving ? "Saving…" : "Save profile"}</button
-          >
-        </div>
+        <p class="text-sm text-base-content/65">
+          {user.account.username}{user.email ? ` · ${user.email}` : ""}
+        </p>
       </div>
-    </form>
-    <UserAccess principalId={user.principalId} />
-    {#if canPerform(authority.authority, "usersFind")}<UserIdentities
-        {user}
+      <span class="flex items-center gap-1 text-xs text-base-content/55"
+        >ID <CopyButton value={user.principalId} label="Copy user ID" /></span
+      >
+    </div>
+
+    <div
+      role="tablist"
+      aria-label="User sections"
+      class="tabs tabs-border border-b border-base-300"
+    >
+      <button
+        type="button"
+        role="tab"
+        class={["tab gap-2", activeTab === "profile" && "tab-active"]}
+        aria-selected={activeTab === "profile"}
+        onclick={() => (activeTab = "profile")}
+      >
+        <span>Profile</span>
+        {#if dirty}
+          <span class="badge badge-warning badge-xs">Unsaved</span>
+        {/if}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class={["tab", activeTab === "access" && "tab-active"]}
+        aria-selected={activeTab === "access"}
+        onclick={() => (activeTab = "access")}>Roles & Access</button
+      >
+      {#if canSeeIdentities}
+        <button
+          type="button"
+          role="tab"
+          class={["tab", activeTab === "identities" && "tab-active"]}
+          aria-selected={activeTab === "identities"}
+          onclick={() => (activeTab = "identities")}>Sign-in</button
+        >
+      {/if}
+      <button
+        type="button"
+        role="tab"
+        class={["tab", activeTab === "security" && "tab-active"]}
+        aria-selected={activeTab === "security"}
+        onclick={() => (activeTab = "security")}>Sessions & Security</button
+      >
+    </div>
+
+    {#if activeTab === "profile"}
+      <form
+        class="trellis-section divide-y divide-base-300"
+        onsubmit={(event) => {
+          event.preventDefault();
+          void save();
+        }}
+      >
+        <label class="flex items-center justify-between gap-4 px-5 py-3">
+          <span
+            ><span class="block text-sm font-medium">Enabled</span><span
+              class="trellis-field-help block"
+              >Turn off to stop this person from signing in.</span
+            ></span
+          >
+          <input
+            class="toggle toggle-sm"
+            type="checkbox"
+            bind:checked={enabled}
+            disabled={saving}
+          />
+        </label>
+        <section class="grid gap-3 px-5 py-4 md:grid-cols-2">
+          <label class="form-control"
+            ><span class="trellis-field-label">Username</span><input
+              class="input input-bordered input-sm mt-1"
+              value={user.account.username}
+              readonly
+            /></label
+          >
+          <label class="form-control"
+            ><span class="trellis-field-label">Display name</span><input
+              class="input input-bordered input-sm mt-1"
+              bind:value={displayName}
+              required
+              disabled={saving}
+            /></label
+          >
+        </section>
+        {#if conflicts.length > 0}<div class="px-5 py-3">
+            <DraftConflicts
+              conflicts={conflicts.map((field) =>
+                field === "displayName"
+                  ? {
+                      field,
+                      label: "Display name",
+                      mine: displayName,
+                      saved: user?.displayName ?? "",
+                    }
+                  : {
+                      field,
+                      label: "Enabled",
+                      mine: enabled ? "On" : "Off",
+                      saved: user?.account?.principal.enabled ? "On" : "Off",
+                    },
+              )}
+              disabled={saving}
+              onsettle={settle}
+            />
+          </div>{/if}
+        <div class="flex justify-between gap-2 px-5 py-3">
+          <div>
+            {#if canPerform(authority.authority, "usersDelete")}<button
+                class="btn btn-error btn-outline"
+                type="button"
+                disabled={saving}
+                onclick={() => void remove()}>Delete account</button
+              >{/if}
+          </div>
+          <div class="flex gap-2">
+            <a class="btn btn-ghost" href={resolve("/admin/users")}>Cancel</a
+            ><button
+              class="btn btn-primary"
+              type="submit"
+              disabled={saving ||
+                !!error ||
+                !dirty ||
+                conflicts.length > 0 ||
+                !canPerform(authority.authority, "usersUpdate")}
+              >{saving ? "Saving…" : "Save profile"}</button
+            >
+          </div>
+        </div>
+      </form>
+    {:else if activeTab === "access"}
+      <UserAccess principalId={user.principalId} />
+    {:else if activeTab === "identities" && canSeeIdentities}
+      <UserIdentities {user} disabled={saving || loading} onchange={take} />
+    {:else if activeTab === "security"}
+      <UserSecurity
+        userId={user.principalId}
+        userLabel={user.account.username}
         disabled={saving || loading}
-        onchange={take}
-      />{/if}
-    <UserSecurity
-      userId={user.principalId}
-      userLabel={user.account.username}
-      disabled={saving || loading}
-    />
+      />
+    {/if}
   {/if}
 </section>
 <ConfirmationModal bind:this={confirmationModal} />

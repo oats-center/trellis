@@ -7,6 +7,7 @@
   import { RequestScope } from "$lib/console/request_scope.ts";
   import { projectConsoleError } from "$lib/console/display_value.ts";
   import { formatDate } from "$lib/format";
+  import ApiActionTree from "$lib/components/ApiActionTree.svelte";
   import CopyButton from "$lib/components/CopyButton.svelte";
   import EmptyState from "$lib/components/EmptyState.svelte";
   import Icon from "$lib/components/Icon.svelte";
@@ -157,6 +158,15 @@
     <Notice variant="error">{error}</Notice>
   {:else if detail}
     {@const api = detail.api}
+    {@const totalActions = detail.actions.length}
+    {@const rpcCount = detail.actions.filter((a) => a.kind === "rpc").length}
+    {@const opCount = detail.actions.filter(
+      (a) => a.kind === "operation",
+    ).length}
+    {@const eventCount = detail.actions.filter(
+      (a) => a.kind === "event",
+    ).length}
+    {@const liveCount = detail.actions.filter((a) => a.kind === "live").length}
     <PageToolbar title={api.title} description={api.description}>
       {#snippet meta()}
         {#if api.version}<span class="badge badge-neutral">{api.version}</span
@@ -164,34 +174,109 @@
       {/snippet}
     </PageToolbar>
 
-    <dl class="api-facts">
-      <div>
-        <dt>API</dt>
-        <dd class="flex items-center gap-1">
-          <code>{api.apiId}</code><CopyButton
-            value={api.apiId}
-            label="Copy API ID"
-          />
-        </dd>
+    <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div class="trellis-section p-4">
+        <p class="trellis-eyebrow">Total actions</p>
+        <p class="mt-1 text-2xl font-semibold tabular-nums">{totalActions}</p>
+        <p class="mt-1 flex items-center gap-1 text-xs text-base-content/60">
+          <code class="truncate">{api.apiId}</code>
+          <CopyButton value={api.apiId} label="Copy API ID" />
+        </p>
       </div>
-      {#each KINDS as item (item.kind)}
-        {@const total = detail.actions.filter(
-          (action) => action.kind === item.kind,
-        ).length}
-        {#if total}<div>
-            <dt>{item.plural}</dt>
-            <dd>{total}</dd>
-          </div>{/if}
-      {/each}
-      <div>
-        <dt>Permissions</dt>
-        <dd>{capabilities.length}</dd>
+      <div class="trellis-section p-4">
+        <p class="trellis-eyebrow">Requests</p>
+        <p class="mt-1 text-2xl font-semibold tabular-nums">{rpcCount}</p>
+        <p class="mt-1 text-xs text-base-content/60">
+          {opCount}
+          {opCount === 1 ? "operation" : "operations"}
+        </p>
       </div>
-      <div>
-        <dt>Installed</dt>
-        <dd>{formatDate(api.acceptedAt)}</dd>
+      <div class="trellis-section p-4">
+        <p class="trellis-eyebrow">Events & live feeds</p>
+        <p class="mt-1 text-2xl font-semibold tabular-nums">
+          {eventCount + liveCount}
+        </p>
+        <p class="mt-1 text-xs text-base-content/60">
+          {eventCount}
+          {eventCount === 1 ? "event" : "events"} · {liveCount} live
+        </p>
       </div>
-    </dl>
+      <div class="trellis-section p-4">
+        <p class="trellis-eyebrow">Permissions</p>
+        <p class="mt-1 text-2xl font-semibold tabular-nums">
+          {capabilities.length}
+        </p>
+        <p class="mt-1 text-xs text-base-content/60">
+          Installed {formatDate(api.acceptedAt)}
+        </p>
+      </div>
+    </div>
+
+    {#if totalActions > 0}
+      <div class="trellis-section space-y-2 p-4">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span class="font-medium text-base-content/75">Action mix</span>
+          <div
+            class="flex flex-wrap items-center gap-x-4 gap-y-1 text-base-content/65"
+          >
+            {#if rpcCount > 0}
+              <span class="inline-flex items-center gap-1.5">
+                <span class="h-2 w-2 rounded-full bg-primary"></span>
+                Requests ({rpcCount})
+              </span>
+            {/if}
+            {#if eventCount > 0}
+              <span class="inline-flex items-center gap-1.5">
+                <span class="h-2 w-2 rounded-full bg-info"></span>
+                Events ({eventCount})
+              </span>
+            {/if}
+            {#if opCount > 0}
+              <span class="inline-flex items-center gap-1.5">
+                <span class="h-2 w-2 rounded-full bg-warning"></span>
+                Operations ({opCount})
+              </span>
+            {/if}
+            {#if liveCount > 0}
+              <span class="inline-flex items-center gap-1.5">
+                <span class="h-2 w-2 rounded-full bg-success"></span>
+                Live feeds ({liveCount})
+              </span>
+            {/if}
+          </div>
+        </div>
+        <div
+          class="flex h-2 w-full overflow-hidden rounded-full bg-base-200"
+          role="img"
+          aria-label={`Action breakdown: ${rpcCount} requests, ${eventCount} events, ${opCount} operations, ${liveCount} live feeds`}
+        >
+          {#if rpcCount > 0}
+            <div
+              class="h-full bg-primary"
+              style={`width: ${(rpcCount / totalActions) * 100}%`}
+            ></div>
+          {/if}
+          {#if eventCount > 0}
+            <div
+              class="h-full bg-info"
+              style={`width: ${(eventCount / totalActions) * 100}%`}
+            ></div>
+          {/if}
+          {#if opCount > 0}
+            <div
+              class="h-full bg-warning"
+              style={`width: ${(opCount / totalActions) * 100}%`}
+            ></div>
+          {/if}
+          {#if liveCount > 0}
+            <div
+              class="h-full bg-success"
+              style={`width: ${(liveCount / totalActions) * 100}%`}
+            ></div>
+          {/if}
+        </div>
+      </div>
+    {/if}
 
     <div class="trellis-segment" role="tablist" aria-label="Show">
       {#each [["actions", "Actions"], ["permissions", "Permissions"], ["idl", "IDL"]] as const as [value, label] (value)}
@@ -228,38 +313,14 @@
               {/if}
             {/each}
           </div>
-          <ul class="mt-2" aria-label="Actions">
-            {#each shown as action (keyOf(action))}
-              <li>
-                <button
-                  type="button"
-                  class={[
-                    "action-row",
-                    selected && keyOf(selected) === keyOf(action) && "active",
-                  ]}
-                  aria-current={selected && keyOf(selected) === keyOf(action)
-                    ? "true"
-                    : undefined}
-                  onclick={() => (selectedKey = keyOf(action))}
-                >
-                  <span class="flex items-center gap-2">
-                    <code class="truncate font-medium">{action.name}</code>
-                    <span class="badge badge-ghost badge-xs shrink-0"
-                      >{kindTitle(action.kind)}</span
-                    >
-                  </span>
-                  {#if action.description}<span
-                      class="block truncate text-xs text-base-content/60"
-                      >{action.description}</span
-                    >{/if}
-                </button>
-              </li>
-            {:else}
-              <li class="px-2 py-6 text-center text-sm text-base-content/60">
-                No actions match.
-              </li>
-            {/each}
-          </ul>
+          <div class="mt-3 max-h-[38rem] overflow-y-auto pr-1">
+            <ApiActionTree
+              actions={shown}
+              selectedKey={selected ? keyOf(selected) : null}
+              forceExpanded={search.trim().length > 0}
+              onselect={(action) => (selectedKey = keyOf(action))}
+            />
+          </div>
         </div>
 
         <div class="trellis-section min-w-0 space-y-5 p-5">
@@ -444,19 +505,6 @@
     font-weight: 600;
     padding: 0.05rem 0.4rem;
   }
-  .api-facts {
-    display: grid;
-    gap: 0.75rem 1.5rem;
-    grid-template-columns: repeat(auto-fit, minmax(9rem, max-content));
-  }
-  .api-facts dt {
-    color: color-mix(in oklab, var(--color-base-content) 60%, transparent);
-    font-size: 0.8125rem;
-  }
-  .api-facts dd {
-    font-weight: 600;
-    overflow-wrap: anywhere;
-  }
   .api-explorer {
     align-items: start;
     display: grid;
@@ -465,23 +513,7 @@
   }
   @media (min-width: 64rem) {
     .api-explorer {
-      grid-template-columns: minmax(16rem, 22rem) minmax(0, 1fr);
+      grid-template-columns: minmax(17rem, 23rem) minmax(0, 1fr);
     }
-  }
-  .action-row {
-    background: transparent;
-    border: 0;
-    border-radius: 0.5rem;
-    cursor: pointer;
-    display: block;
-    padding: 0.45rem 0.5rem;
-    text-align: left;
-    width: 100%;
-  }
-  .action-row:hover {
-    background: color-mix(in oklab, var(--color-base-200) 70%, transparent);
-  }
-  .action-row.active {
-    background: color-mix(in oklab, var(--color-primary) 10%, transparent);
   }
 </style>

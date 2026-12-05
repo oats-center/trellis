@@ -131,6 +131,8 @@
             {onchange}
             {id}
             label={field.title}
+            fieldName={field.name}
+            description={field.description}
             {disabled}
             checked={edited}
             clearable={false}
