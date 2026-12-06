@@ -19,7 +19,7 @@ use trellis_runtime_apis::{
 
 use super::{
     catalog::{ApiAcceptance, ApiReview},
-    rpc::{caller, mutation, rpc_error},
+    rpc::{caller, mutation, requested_tenant, resolve_operator_tenant, rpc_error},
     AuthError, Mutation, PolicyMutation, SqliteAuthorizationStore,
 };
 
@@ -31,21 +31,29 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
     oauth: Arc<super::OAuthEngine>,
 ) {
     macro_rules! read {
-        ($registration:ident, $privilege:ident, $operation:expr) => {{
+        ($registration:ident, $privilege:ident, $tid_fn:expr, $operation:expr) => {{
             let store = Arc::clone(&store);
+            let oauth = Arc::clone(&oauth);
+            let operational = operational.clone();
             provider.$registration(move |context, input| {
                 let store = Arc::clone(&store);
+                let oauth = Arc::clone(&oauth);
+                let operational = operational.clone();
                 async move {
                     let actor =
                         caller(&context, Some(Administration::$privilege)).map_err(rpc_error)?;
                     blocking(move || {
-                        store.transaction(|connection| {
-                            SqliteAuthorizationStore::require_administration(
-                                connection,
-                                &actor,
-                                Administration::$privilege,
-                            )?;
-                            ($operation)(connection, &input)
+                        let req_tid = ($tid_fn)(&input);
+                        let target = resolve_operator_tenant(
+                            &store,
+                            &oauth,
+                            &operational,
+                            &actor,
+                            req_tid.as_deref(),
+                            Administration::$privilege,
+                        )?;
+                        target.run_sync(|target_store| {
+                            target_store.transaction(|connection| ($operation)(connection, &input))
                         })
                     })
                     .await
@@ -54,16 +62,36 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
             });
         }};
     }
-    read!(register_apis_list, AcceptApis, read_apis);
-    read!(register_apis_get, AcceptApis, read_api);
+    read!(
+        register_apis_list,
+        AcceptApis,
+        |input: &AuthPageRequest| requested_tenant(
+            input.tenant_id.as_ref().map(|t| t.as_str()),
+            &input.extra
+        )
+        .map(str::to_owned),
+        read_apis
+    );
+    read!(
+        register_apis_get,
+        AcceptApis,
+        |input: &AuthApiGetRequest| requested_tenant(None, &input.extra).map(str::to_owned),
+        read_api
+    );
     read!(
         register_deployments_list,
         ManagePrincipals,
+        |input: &AuthPageRequest| requested_tenant(
+            input.tenant_id.as_ref().map(|t| t.as_str()),
+            &input.extra
+        )
+        .map(str::to_owned),
         read_deployments
     );
     read!(
         register_deployments_get,
         ManagePrincipals,
+        |input: &AuthDeploymentGetRequest| requested_tenant(None, &input.extra).map(str::to_owned),
         |connection: &Connection, input: &AuthDeploymentGetRequest| {
             Ok(AuthDeploymentGetResponse {
                 deployment: read_deployment(
@@ -76,26 +104,40 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
     );
     for kind in ["service", "device"] {
         let engine = Arc::clone(&oauth);
+        let root_store = Arc::clone(&store);
+        let root_nats = operational.clone();
         let list = move |context, input: AuthInstancesListRequest| {
             let engine = Arc::clone(&engine);
+            let root_store = Arc::clone(&root_store);
+            let root_nats = root_nats.clone();
             async move {
                 let actor =
                     caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
                 blocking(move || {
-                    let storage = engine.server.store();
-                    storage.authority.transaction(|connection| {
-                        SqliteAuthorizationStore::require_administration(
-                            connection,
-                            &actor,
-                            Administration::ManagePrincipals,
-                        )?;
-                        let mut page = read_instances(connection, &input, kind)?;
-                        for item in &mut page.items {
-                            if item.connected_at.is_some() {
-                                item.waiting = waiting(connection, storage, item)?;
+                    let req_tid = requested_tenant(None, &input.extra);
+                    let target = resolve_operator_tenant(
+                        &root_store,
+                        &engine,
+                        &root_nats,
+                        &actor,
+                        req_tid,
+                        Administration::ManagePrincipals,
+                    )?;
+                    let storage = target
+                        .cell
+                        .as_ref()
+                        .map(|c| c.oauth.server.store())
+                        .unwrap_or_else(|| engine.server.store());
+                    target.run_sync(|target_store| {
+                        target_store.transaction(|connection| {
+                            let mut page = read_instances(connection, &input, kind)?;
+                            for item in &mut page.items {
+                                if item.connected_at.is_some() {
+                                    item.waiting = waiting(connection, storage, item)?;
+                                }
                             }
-                        }
-                        Ok(page)
+                            Ok(page)
+                        })
                     })
                 })
                 .await
@@ -109,20 +151,28 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
         }
     }
     let resolver = Arc::clone(&store);
+    let resolver_oauth = Arc::clone(&oauth);
+    let resolver_nats = operational.clone();
     provider.register_packages_resolve(move |context, input| {
         let store = Arc::clone(&resolver);
+        let oauth = Arc::clone(&resolver_oauth);
+        let operational = resolver_nats.clone();
         async move {
             let actor =
                 caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
             blocking(move || {
+                let req_tid = requested_tenant(None, &input.extra);
+                let target = resolve_operator_tenant(
+                    &store,
+                    &oauth,
+                    &operational,
+                    &actor,
+                    req_tid,
+                    Administration::ManagePrincipals,
+                )?;
                 // Compiling happens outside the transaction; it only reads.
-                let held = store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManagePrincipals,
-                    )?;
-                    super::packages::held_evidence(connection)
+                let held = target.run_sync(|target_store| {
+                    target_store.transaction(super::packages::held_evidence)
                 })?;
                 super::packages::resolve(held, &input)
             })
@@ -131,20 +181,41 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
         }
     });
     let reviews = Arc::clone(&store);
+    let reviews_oauth = Arc::clone(&oauth);
+    let reviews_nats = operational.clone();
     provider.register_apis_review(move |context, input| {
         let store = Arc::clone(&reviews);
+        let oauth = Arc::clone(&reviews_oauth);
+        let operational = reviews_nats.clone();
         async move {
             let actor = caller(&context, Some(Administration::AcceptApis)).map_err(rpc_error)?;
-            blocking(move || review_api(&store, &actor, &input, crate::clock::unix_now()))
-                .await
-                .map_err(rpc_error)
+            blocking(move || {
+                let req_tid = requested_tenant(None, &input.extra);
+                let target = resolve_operator_tenant(
+                    &store,
+                    &oauth,
+                    &operational,
+                    &actor,
+                    req_tid,
+                    Administration::AcceptApis,
+                )?;
+                target.run_sync(|target_store| {
+                    review_api(target_store, &actor, &input, crate::clock::unix_now())
+                })
+            })
+            .await
+            .map_err(rpc_error)
         }
     });
     macro_rules! accept {
         ($registration:ident, $privilege:ident, $operation:ident) => {{
             let store = Arc::clone(&store);
+            let oauth = Arc::clone(&oauth);
+            let operational = operational.clone();
             provider.$registration(move |context, input| {
                 let store = Arc::clone(&store);
+                let oauth = Arc::clone(&oauth);
+                let operational = operational.clone();
                 async move {
                     let identity = mutation(
                         &context,
@@ -154,7 +225,18 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
                     )
                     .map_err(rpc_error)?;
                     blocking(move || {
-                        $operation(&store, &identity, &input, crate::clock::unix_now())
+                        let req_tid = requested_tenant(None, &input.extra);
+                        let target = resolve_operator_tenant(
+                            &store,
+                            &oauth,
+                            &operational,
+                            &identity.actor,
+                            req_tid,
+                            Administration::$privilege,
+                        )?;
+                        target.run_sync(|target_store| {
+                            $operation(target_store, &identity, &input, crate::clock::unix_now())
+                        })
                     })
                     .await
                     .map_err(rpc_error)
@@ -169,10 +251,14 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
         force_replace_api
     );
     macro_rules! provision {
-        ($registration:ident, $operation:expr) => {{
+        ($registration:ident, $tid_fn:expr, $operation:expr) => {{
             let store = Arc::clone(&store);
+            let oauth = Arc::clone(&oauth);
+            let operational = operational.clone();
             provider.$registration(move |context, input| {
                 let store = Arc::clone(&store);
+                let oauth = Arc::clone(&oauth);
+                let operational = operational.clone();
                 async move {
                     let identity = mutation(
                         &context,
@@ -182,7 +268,18 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
                     )
                     .map_err(rpc_error)?;
                     blocking(move || {
-                        ($operation)(&store, &identity, &input, crate::clock::unix_now())
+                        let req_tid = ($tid_fn)(&input);
+                        let target = resolve_operator_tenant(
+                            &store,
+                            &oauth,
+                            &operational,
+                            &identity.actor,
+                            req_tid.as_deref(),
+                            Administration::ManagePrincipals,
+                        )?;
+                        target.run_sync(|target_store| {
+                            ($operation)(target_store, &identity, &input, crate::clock::unix_now())
+                        })
                     })
                     .await
                     .map_err(|error| match error {
@@ -204,25 +301,50 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
             });
         }};
     }
-    provision!(register_deployments_create, create_deployment);
-    provision!(register_webhooks_update, super::webhooks::update);
-    provision!(register_deployments_apply, apply_deployment);
+    provision!(
+        register_deployments_create,
+        |input: &AuthDeploymentCreateRequest| requested_tenant(
+            input.tenant_id.as_ref().map(|t| t.as_str()),
+            &input.extra
+        )
+        .map(str::to_owned),
+        create_deployment
+    );
+    provision!(
+        register_webhooks_update,
+        |input: &AuthWebhooksUpdateRequest| requested_tenant(None, &input.extra).map(str::to_owned),
+        super::webhooks::update
+    );
+    provision!(
+        register_deployments_apply,
+        |input: &AuthDeploymentApplyRequest| requested_tenant(None, &input.extra)
+            .map(str::to_owned),
+        apply_deployment
+    );
     provision!(
         register_deployments_enable,
+        |input: &AuthDeploymentMutationRequest| requested_tenant(None, &input.extra)
+            .map(str::to_owned),
         |store, identity, input, now| change_deployment(store, identity, input, "active", now)
     );
     provision!(
         register_deployments_disable,
+        |input: &AuthDeploymentMutationRequest| requested_tenant(None, &input.extra)
+            .map(str::to_owned),
         |store, identity, input, now| change_deployment(store, identity, input, "disabled", now)
     );
     provision!(
         register_deployments_remove,
+        |input: &AuthDeploymentMutationRequest| requested_tenant(None, &input.extra)
+            .map(str::to_owned),
         |store, identity, input, now| change_deployment(store, identity, input, "revoked", now)
     );
     let instances = Arc::clone(&store);
+    let instances_oauth = Arc::clone(&oauth);
     let service_operational = operational.clone();
     provider.register_service_instances_provision(move |context, input| {
         let store = Arc::clone(&instances);
+        let oauth = Arc::clone(&instances_oauth);
         let operational = service_operational.clone();
         async move {
             let identity = mutation(
@@ -232,12 +354,34 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            provision_service_instance(
-                &store,
-                &operational,
+            let actor = identity.actor.clone();
+            let req_tid = requested_tenant(None, &input.extra).map(str::to_owned);
+            let target = blocking(move || {
+                resolve_operator_tenant(
+                    &store,
+                    &oauth,
+                    &operational,
+                    &actor,
+                    req_tid.as_deref(),
+                    Administration::ManagePrincipals,
+                )
+            })
+            .await
+            .map_err(rpc_error)?;
+            let delegated = target.cell.is_some().then(|| {
+                (
+                    target.actor.clone(),
+                    target.capability.clone(),
+                    target.is_system_admin,
+                )
+            });
+            provision_service_instance_inner(
+                &target.store,
+                &target.nats,
                 &identity,
                 &input,
                 crate::clock::unix_now(),
+                delegated,
             )
             .await
             .map_err(|error| match error {
@@ -256,10 +400,12 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
         }
     });
     let devices = Arc::clone(&store);
+    let devices_oauth = Arc::clone(&oauth);
+    let devices_nats = operational.clone();
     provider.register_devices_provision(move |context, input| {
         let store = devices.clone();
-        let operational = operational.clone();
-        let oauth = oauth.clone();
+        let operational = devices_nats.clone();
+        let oauth = devices_oauth.clone();
         async move {
             let identity = mutation(
                 &context,
@@ -272,8 +418,25 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
                 requested_id(&input.deployment_id, DEPLOYMENT_KINDS).map_err(rpc_error)?;
             let now = crate::clock::unix_now();
             let active = input.identity_public_key.is_some();
-            let response = blocking(move || {
-                super::oauth::enrollment::provision(oauth.server.store(), &identity, &input, now)
+            let req_tid = requested_tenant(None, &input.extra).map(str::to_owned);
+            let (target_store, target_nats, response) = blocking(move || {
+                let target = resolve_operator_tenant(
+                    &store,
+                    &oauth,
+                    &operational,
+                    &identity.actor,
+                    req_tid.as_deref(),
+                    Administration::ManagePrincipals,
+                )?;
+                let storage = target
+                    .cell
+                    .as_ref()
+                    .map(|c| c.oauth.server.store())
+                    .unwrap_or_else(|| oauth.server.store());
+                let resp = target.run_sync(|_| {
+                    super::oauth::enrollment::provision(storage, &identity, &input, now)
+                })?;
+                Ok::<_, AuthError>((target.store, target.nats, resp))
             })
             .await
             .map_err(|error| match error {
@@ -290,40 +453,66 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
                 error => rpc_error(error),
             })?;
             if active {
-                super::resources::prepare_for_instance(&store, &operational, &deployment, now)
-                    .await
-                    .map_err(rpc_error)?;
+                super::resources::prepare_for_instance(
+                    &target_store,
+                    &target_nats,
+                    &deployment,
+                    now,
+                )
+                .await
+                .map_err(rpc_error)?;
             }
             Ok(response)
         }
     });
     provision!(
         register_service_instances_enable,
+        |input: &AuthInstanceMutationRequest| requested_tenant(None, &input.extra)
+            .map(str::to_owned),
         |store, identity, input, now| change_instance(
             store, identity, input, "service", "active", now
         )
     );
     provision!(
         register_service_instances_disable,
+        |input: &AuthInstanceMutationRequest| requested_tenant(None, &input.extra)
+            .map(str::to_owned),
         |store, identity, input, now| change_instance(
             store, identity, input, "service", "disabled", now
         )
     );
     provision!(
         register_service_instances_remove,
+        |input: &AuthInstanceMutationRequest| requested_tenant(None, &input.extra)
+            .map(str::to_owned),
         |store, identity, input, now| change_instance(
             store, identity, input, "service", "revoked", now
         )
     );
-    provision!(register_devices_enable, |store, identity, input, now| {
-        change_instance(store, identity, input, "device", "active", now)
-    });
-    provision!(register_devices_disable, |store, identity, input, now| {
-        change_instance(store, identity, input, "device", "disabled", now)
-    });
-    provision!(register_devices_remove, |store, identity, input, now| {
-        change_instance(store, identity, input, "device", "revoked", now)
-    });
+    provision!(
+        register_devices_enable,
+        |input: &AuthInstanceMutationRequest| requested_tenant(None, &input.extra)
+            .map(str::to_owned),
+        |store, identity, input, now| {
+            change_instance(store, identity, input, "device", "active", now)
+        }
+    );
+    provision!(
+        register_devices_disable,
+        |input: &AuthInstanceMutationRequest| requested_tenant(None, &input.extra)
+            .map(str::to_owned),
+        |store, identity, input, now| {
+            change_instance(store, identity, input, "device", "disabled", now)
+        }
+    );
+    provision!(
+        register_devices_remove,
+        |input: &AuthInstanceMutationRequest| requested_tenant(None, &input.extra)
+            .map(str::to_owned),
+        |store, identity, input, now| {
+            change_instance(store, identity, input, "device", "revoked", now)
+        }
+    );
 }
 
 pub(super) fn create_deployment(
@@ -569,6 +758,7 @@ pub(super) fn apply_deployment(
 /// Complete service provisioning through the same resource owner used at startup.
 /// The original typed provisioning result remains replayable after broker failure;
 /// retrying its request resumes non-destructive materialization before success.
+#[allow(dead_code)]
 pub(super) async fn provision_service_instance(
     store: &Arc<SqliteAuthorizationStore>,
     operational: &async_nats::Client,
@@ -576,11 +766,28 @@ pub(super) async fn provision_service_instance(
     input: &AuthInstanceProvisionRequest,
     now: i64,
 ) -> Result<AuthInstanceProvisionResponse, AuthError> {
+    provision_service_instance_inner(store, operational, identity, input, now, None).await
+}
+
+async fn provision_service_instance_inner(
+    store: &Arc<SqliteAuthorizationStore>,
+    operational: &async_nats::Client,
+    identity: &Mutation,
+    input: &AuthInstanceProvisionRequest,
+    now: i64,
+    delegated: Option<(String, String, bool)>,
+) -> Result<AuthInstanceProvisionResponse, AuthError> {
     let saved_store = store.clone();
     let saved_identity = identity.clone();
     let saved_input = input.clone();
     let response = blocking(move || {
-        provision_instance(&saved_store, &saved_identity, &saved_input, "service", now)
+        if let Some((a, cap, sys)) = delegated {
+            super::administration::with_delegated_tenant_auth(&a, &cap, sys, || {
+                provision_instance(&saved_store, &saved_identity, &saved_input, "service", now)
+            })
+        } else {
+            provision_instance(&saved_store, &saved_identity, &saved_input, "service", now)
+        }
     })
     .await?;
     super::resources::prepare_for_instance(

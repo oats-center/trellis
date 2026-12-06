@@ -92,6 +92,7 @@ pub(crate) async fn connect_platform_provider(
     super::webhooks::register_api(
         &mut trellis_runtime_apis::apis::trellis_webhooks_v1::Provider::new(&mut provider),
         webhooks,
+        oauth.clone(),
     );
     super::auth::register_diagnostics_rpc(
         &mut trellis_auth_v1::Provider::new(&mut provider),

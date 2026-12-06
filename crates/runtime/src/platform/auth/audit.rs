@@ -26,7 +26,10 @@ use trellis_runtime_apis::{
     apis::trellis_auth_v1::Provider,
 };
 
-use super::rpc::{caller, requested_id, rpc_error, PRINCIPAL_KINDS};
+use super::rpc::{
+    caller, requested_id, requested_tenant, resolve_operator_tenant_capability, rpc_error,
+    PRINCIPAL_KINDS,
+};
 use super::sqlite::timestamp;
 use super::{blocking, AuthError, SqliteAuthorizationStore};
 
@@ -43,14 +46,39 @@ const AUDIT_ARCHIVE_SIGNATURE_DOMAIN: &[u8] = b"trellis.auth.audit_archive.v1\0"
 pub(super) fn register_rpc<P: ParticipantDescriptor>(
     provider: &mut Provider<'_, P>,
     store: Arc<SqliteAuthorizationStore>,
+    oauth: Arc<super::OAuthEngine>,
+    operational: async_nats::Client,
 ) {
     provider.register_audit_query(move |context, input| {
         let store = Arc::clone(&store);
+        let oauth = Arc::clone(&oauth);
+        let operational = operational.clone();
         async move {
             let actor = caller(&context, None).map_err(rpc_error)?;
-            blocking(move || query_audit(&store, &actor, &input))
-                .await
-                .map_err(rpc_error)
+            blocking(move || {
+                let req_tid =
+                    requested_tenant(input.tenant_id.as_ref().map(|t| t.as_str()), &input.extra);
+                let explicit_tid = req_tid.is_some();
+                let target = resolve_operator_tenant_capability(
+                    &store,
+                    &oauth,
+                    &operational,
+                    &actor,
+                    req_tid,
+                    AUDIT_CAPABILITY,
+                )?;
+                let tenant_filter =
+                    if target.cell.is_none() && (explicit_tid || !target.is_system_admin) {
+                        Some(target.tenant_id.as_str())
+                    } else {
+                        None
+                    };
+                target.run_sync(|target_store| {
+                    query_audit_filtered(target_store, &actor, &input, tenant_filter)
+                })
+            })
+            .await
+            .map_err(rpc_error)
         }
     });
 }
@@ -87,10 +115,20 @@ fn parse_rfc3339_seconds(value: &Timestamp) -> Result<i64, AuthError> {
         .map_err(|_| AuthError::Invalid("invalid timestamp".into()))
 }
 
+#[allow(dead_code)]
 pub(crate) fn query_audit(
     store: &SqliteAuthorizationStore,
     actor: &str,
     input: &AuthAuditQueryRequest,
+) -> Result<AuthAuditQueryResponse, AuthError> {
+    query_audit_filtered(store, actor, input, None)
+}
+
+pub(crate) fn query_audit_filtered(
+    store: &SqliteAuthorizationStore,
+    actor: &str,
+    input: &AuthAuditQueryRequest,
+    tenant_filter: Option<&str>,
 ) -> Result<AuthAuditQueryResponse, AuthError> {
     let limit = input
         .page
@@ -143,6 +181,7 @@ pub(crate) fn query_audit(
             "since": since_ts,
             "until": until_ts,
             "search": search_filter,
+            "tenantId": tenant_filter,
         }),
     )
     .map_err(|_| AuthError::Invalid("invalid audit query".into()))?;
@@ -162,6 +201,10 @@ pub(crate) fn query_audit(
         let mut clauses: Vec<String> = Vec::new();
         let mut params: Vec<SqlValue> = Vec::new();
 
+        if let Some(tid) = tenant_filter {
+            params.push(SqlValue::Text(tid.to_owned()));
+            clauses.push(format!("COALESCE(tenant_id, 'default') = ?{}", params.len()));
+        }
         if let Some(ref actor_id) = actor_filter {
             params.push(SqlValue::Text(actor_id.clone()));
             clauses.push(format!("actor_principal_id = ?{}", params.len()));
@@ -216,7 +259,7 @@ pub(crate) fn query_audit(
         let limit_idx = params.len();
 
         let sql = format!(
-            "SELECT audit_id, actor_principal_id, kind, target_id, data_json, created_at \
+            "SELECT audit_id, actor_principal_id, kind, target_id, data_json, created_at, COALESCE(tenant_id, 'default') \
              FROM auth_security_audit \
              {where_sql} \
              ORDER BY created_at DESC, audit_id DESC \
@@ -233,6 +276,7 @@ pub(crate) fn query_audit(
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, i64>(5)?,
+                    row.get::<_, String>(6)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -245,9 +289,10 @@ pub(crate) fn query_audit(
         };
 
         let mut items = Vec::with_capacity(page_rows.len());
-        for (audit_id, actor_id, kind, target_id, data_json, created_at) in page_rows {
+        for (audit_id, actor_id, kind, target_id, data_json, created_at, tenant_id) in page_rows {
             let data: Value = serde_json::from_str(data_json).unwrap_or(Value::Null);
             items.push(AuthAuditEntry {
+                tenant_id: Some(AuthTenantId(tenant_id.clone())),
                 audit_id: Ulid::parse(audit_id).map_err(|_| AuthError::Unavailable)?,
                 actor_principal_id: actor_id
                     .as_deref()
@@ -545,6 +590,7 @@ mod tests {
             &store,
             &actor_a,
             &AuthAuditQueryRequest {
+                tenant_id: None,
                 actor_principal_id: None,
                 kind: None,
                 target_id: None,
@@ -568,6 +614,7 @@ mod tests {
             &store,
             &actor_a,
             &AuthAuditQueryRequest {
+                tenant_id: None,
                 actor_principal_id: None,
                 kind: None,
                 target_id: None,
@@ -591,6 +638,7 @@ mod tests {
             &store,
             &actor_a,
             &AuthAuditQueryRequest {
+                tenant_id: None,
                 actor_principal_id: Some(Ulid::parse(&actor_a).unwrap()),
                 kind: Some(AuthName("rpc.users.create".to_owned())),
                 target_id: None,
@@ -664,6 +712,7 @@ mod tests {
             &store,
             &actor_a,
             &AuthAuditQueryRequest {
+                tenant_id: None,
                 actor_principal_id: None,
                 kind: None,
                 target_id: None,

@@ -144,6 +144,7 @@ async fn scheduler_fires_deduplicates_handles_overlap_misfire_and_overrides_over
     // 1. Sync & list schedules via RPC handler.
     let listed = query
         .list_schedules(&JobsListSchedulesRequest {
+            tenant_id: None,
             service: None,
             job_type: None,
             paused: None,

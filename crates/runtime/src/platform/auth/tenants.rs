@@ -69,23 +69,61 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
 ) {
     let engine = Arc::clone(&oauth);
     provider.register_tenants_list(move |context, input| {
+        let engine = Arc::clone(&engine);
         let store = Arc::clone(&engine.server.store().authority);
         async move {
             let actor = caller(&context, None).map_err(rpc_error)?;
-            blocking(move || list_tenants(&store, &actor, &input))
+            let mut page = blocking(move || list_tenants(&store, &actor, &input))
                 .await
-                .map_err(rpc_error)
+                .map_err(rpc_error)?;
+            if let Some(cells) = engine.tenant_cells() {
+                let default_nats = engine.operational();
+                for item in &mut page.items {
+                    let (counts, usage) = cells
+                        .collect_tenant_telemetry(
+                            item.tenant_id.as_ref(),
+                            item.transport_audience.as_deref(),
+                            default_nats,
+                        )
+                        .await;
+                    if let Some(c) = counts {
+                        item.counts = Some(c);
+                    }
+                    if let Some(u) = usage {
+                        item.usage = Some(u);
+                    }
+                }
+            }
+            Ok(page)
         }
     });
 
     let engine = Arc::clone(&oauth);
     provider.register_tenants_get(move |context, input| {
+        let engine = Arc::clone(&engine);
         let store = Arc::clone(&engine.server.store().authority);
         async move {
             let actor = caller(&context, None).map_err(rpc_error)?;
-            blocking(move || get_tenant(&store, &actor, &input))
+            let mut resp = blocking(move || get_tenant(&store, &actor, &input))
                 .await
-                .map_err(rpc_error)
+                .map_err(rpc_error)?;
+            if let Some(cells) = engine.tenant_cells() {
+                let default_nats = engine.operational();
+                let (counts, usage) = cells
+                    .collect_tenant_telemetry(
+                        resp.tenant.tenant_id.as_ref(),
+                        resp.tenant.transport_audience.as_deref(),
+                        default_nats,
+                    )
+                    .await;
+                if let Some(c) = counts {
+                    resp.tenant.counts = Some(c);
+                }
+                if let Some(u) = usage {
+                    resp.tenant.usage = Some(u);
+                }
+            }
+            Ok(resp)
         }
     });
 
@@ -1204,6 +1242,7 @@ mod tests {
         ] {
             let k = key();
             let req = AuthRolePutRequest {
+                tenant_id: None,
                 role_id: None,
                 title: "Bad Workspace Role".to_owned().into(),
                 description: "Must fail".to_owned().into(),

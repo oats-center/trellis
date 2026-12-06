@@ -108,12 +108,20 @@ where
 }
 
 /// A router wrapper that enforces auth validation before handler execution.
+/// Optional callback that resolves an alternate tenant-scoped [`Router`] after
+/// cryptographic authentication and capability verification succeed on the root
+/// router. Returning `Ok(None)` dispatches to the root router.
+pub type TenantRouterResolver = Arc<
+    dyn Fn(&str, &[u8], &RequestContext) -> Result<Option<Arc<Router>>, ServerError> + Send + Sync,
+>;
+
 pub struct AuthenticatedRouter<V>
 where
     V: RequestValidator,
 {
     router: Router,
     validator: Arc<V>,
+    tenant_resolver: Option<TenantRouterResolver>,
 }
 
 impl<V> AuthenticatedRouter<V>
@@ -140,7 +148,14 @@ where
         Self {
             router,
             validator: Arc::new(validator),
+            tenant_resolver: None,
         }
+    }
+
+    /// Attach a tenant router resolver invoked after authentication succeeds.
+    pub fn with_tenant_resolver(mut self, resolver: TenantRouterResolver) -> Self {
+        self.tenant_resolver = Some(resolver);
+        self
     }
 
     #[doc = concat!("Trellis API operation `", stringify!(inner), "`.")]
@@ -194,8 +209,13 @@ where
             caller: validation.caller,
             ..context
         };
-        let result = self
-            .router
+        let target = if let Some(ref resolver) = self.tenant_resolver {
+            resolver(subject, &payload, &context)?
+        } else {
+            None
+        };
+        let router = target.as_deref().unwrap_or(&self.router);
+        let result = router
             .handle_request(subject, payload, context.clone())
             .await;
         require_authorized_opening(subject, &context)?;
@@ -248,8 +268,13 @@ where
             caller: validation.caller,
             ..context
         };
-        let result = self
-            .router
+        let target = if let Some(ref resolver) = self.tenant_resolver {
+            resolver(subject, &payload, &context)?
+        } else {
+            None
+        };
+        let router = target.as_deref().unwrap_or(&self.router);
+        let result = router
             .handle_request_frames(subject, payload, context.clone())
             .await;
         require_authorized_opening(subject, &context)?;
@@ -302,8 +327,13 @@ where
             caller: validation.caller,
             ..context
         };
-        let result = self
-            .router
+        let target = if let Some(ref resolver) = self.tenant_resolver {
+            resolver(subject, &payload, &context)?
+        } else {
+            None
+        };
+        let router = target.as_deref().unwrap_or(&self.router);
+        let result = router
             .handle_request_response(subject, payload, context.clone())
             .await;
         require_authorized_opening(subject, &context)?;

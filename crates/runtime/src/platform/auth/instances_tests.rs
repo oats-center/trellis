@@ -607,6 +607,7 @@ fn a_devices_key_is_unregistered_to_service_status_even_once_its_deployment_is_r
     )
     .unwrap();
     let create = AuthDeploymentCreateRequest {
+        tenant_id: None,
         acknowledge_shared_apis: None,
         acknowledge_unauthenticated_webhooks: None,
         package_evidence: evidence,

@@ -132,7 +132,7 @@ model WebhookEndpoint {
   recent: list<WebhookOutcomeCount>;
 }
 
-model WebhooksEndpointsListRequest { service?: string; }
+model WebhooksEndpointsListRequest { service?: string; tenantId?: string; }
 model WebhooksEndpointsListResponse { endpoints: list<WebhookEndpoint>; }
 
 /// The record Trellis keeps of one request.
@@ -161,6 +161,7 @@ model WebhookAttempt {
 model WebhooksAttemptsQueryRequest {
   service: string;
   endpoint?: string;
+  tenantId?: string;
   outcome?: WebhookOutcome;
   since?: timestamp;
   /// Return records older than this one.

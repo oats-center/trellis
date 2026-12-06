@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 use tokio::sync::broadcast;
-use trellis_rs::__internal::run_builtin_authenticated_router;
 use trellis_rs::client::{EventDescriptor, PreparedTrellisEvent};
 use trellis_rs::service::{DeclaredRpcError, Router, ServerError};
 use trellis_runtime_apis::__types::trellis::HealthHeartbeatSample;
@@ -120,8 +119,10 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
             .live_providers
             .receiver(crate::platform::LiveProviderRole::Health),
         Some(owner),
+        Some(std::sync::Arc::clone(&context.tenant_cells)),
         StopHandle::new(),
     )
+    .map(|(handle, _)| handle)
 }
 
 pub(crate) fn start_for_cell(
@@ -132,7 +133,7 @@ pub(crate) fn start_for_cell(
     shortages: std::sync::Arc<crate::capacity::Shortages>,
     live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
     stop: StopHandle,
-) -> Result<SubsystemHandle, RuntimeError> {
+) -> Result<(SubsystemHandle, std::sync::Arc<Router>), RuntimeError> {
     start_inner(
         store,
         projection_id,
@@ -140,6 +141,7 @@ pub(crate) fn start_for_cell(
         config,
         shortages,
         live_owner,
+        None,
         None,
         stop,
     )
@@ -154,8 +156,11 @@ fn start_inner(
     shortages: std::sync::Arc<crate::capacity::Shortages>,
     live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
     owner: Option<crate::ownership::OwnerContext>,
+    tenant_cells: Option<
+        std::sync::Arc<std::sync::RwLock<Option<crate::tenant_cells::TenantCells>>>,
+    >,
     stop: StopHandle,
-) -> Result<SubsystemHandle, RuntimeError> {
+) -> Result<(SubsystemHandle, std::sync::Arc<Router>), RuntimeError> {
     let jetstream = jetstream::new(nats.clone());
     let invalidation_subject = format!("{INVALIDATION_PREFIX}.{projection_id}");
     let (invalidation_tx, _) = broadcast::channel(256);
@@ -164,8 +169,15 @@ fn start_inner(
         invalidation_tx.clone(),
         runtime_config.clone(),
         nats.clone(),
-        shortages,
+        std::sync::Arc::clone(&shortages),
     );
+    let console_router = std::sync::Arc::new(build_router(
+        store.clone(),
+        invalidation_tx.clone(),
+        runtime_config.clone(),
+        nats.clone(),
+        shortages,
+    ));
     let task_stop = stop.clone();
     let history_days = runtime_config
         .health
@@ -212,7 +224,17 @@ fn start_inner(
             let mut router = router;
             router.set_live_owner(owner.clone());
             let verifier = owner.runtime_validator("trellis.health@v1");
-            run_builtin_authenticated_router(owner, router, verifier).await
+            let resolver = tenant_cells.map(|cells| {
+                crate::tenant_cells::make_builtin_tenant_resolver(
+                    cells,
+                    owner.clone(),
+                    crate::tenant_cells::BuiltinRouterKind::Health,
+                )
+            });
+            trellis_rs::__internal::run_builtin_authenticated_router_with_tenant_resolver(
+                owner, router, verifier, resolver,
+            )
+            .await
         };
         tokio::pin!(invalidation_loop, owner_loop, api_loop);
         let result = {
@@ -228,12 +250,15 @@ fn start_inner(
         result
     }));
 
-    Ok(SubsystemHandle {
-        name: SubsystemName::Health,
-        stop,
-        join,
-        serving: None,
-    })
+    Ok((
+        SubsystemHandle {
+            name: SubsystemName::Health,
+            stop,
+            join,
+            serving: None,
+        },
+        console_router,
+    ))
 }
 
 /// This host's Health database opened read-only, for diagnostics answered by
@@ -938,6 +963,7 @@ async fn current_revision(store: &HealthStore) -> Result<i64, RuntimeError> {
     let response = blocking(move || {
         store.summary(
             &HealthSummaryRequest {
+                tenant_id: None,
                 contract_ids: None,
                 deployment_ids: None,
                 participant_kinds: None,

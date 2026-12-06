@@ -65,6 +65,8 @@ async fn own_policy_reduction_rebinds_the_mirror_without_reviving_the_retired_se
         display_name: "Mirror user".to_string().into(),
         password: Some("ordinary mirror user password".to_string().into()),
         identities: None,
+        initial_role_ids: None,
+        tenant_id: None,
         idempotency_key: trellis_protocol::model::Ulid::generate_for(
             trellis_protocol::model::IdKind::IdempotencyKey,
         )

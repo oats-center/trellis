@@ -16,28 +16,71 @@ use trellis_runtime_apis::{
 };
 
 use super::{
-    rpc::{caller, mutation, rpc_error},
+    rpc::{caller, mutation, requested_tenant, resolve_operator_tenant, rpc_error},
     AuthError, PolicyMutation, SqliteAuthorizationStore,
 };
+
+fn guard_non_system_role(
+    store: &SqliteAuthorizationStore,
+    role_id: &str,
+    is_system_admin: bool,
+) -> Result<(), AuthError> {
+    if is_system_admin {
+        return Ok(());
+    }
+    store.read(|conn| {
+        let tenant_id: Option<String> = conn
+            .query_row(
+                "SELECT tenant_id FROM auth_roles WHERE role_id=?1",
+                [role_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if tenant_id.as_deref() == Some("system") {
+            return Err(AuthError::Denied);
+        }
+        Ok(())
+    })
+}
 
 /// Register native role, assignment, grant, and effective-access policy RPCs.
 pub(crate) fn register_policy_rpc<P: ParticipantDescriptor>(
     provider: &mut Provider<'_, P>,
     store: Arc<SqliteAuthorizationStore>,
+    oauth: Arc<super::OAuthEngine>,
+    operational: async_nats::Client,
 ) {
     let roles = Arc::clone(&store);
+    let roles_oauth = Arc::clone(&oauth);
+    let roles_nats = operational.clone();
     provider.register_roles_list(move |context, input| {
         let store = Arc::clone(&roles);
+        let oauth = Arc::clone(&roles_oauth);
+        let nats = roles_nats.clone();
         async move {
             let actor = caller(&context, Some(Administration::ManageRoles)).map_err(rpc_error)?;
             blocking(move || {
-                store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManageRoles,
-                    )?;
-                    read_roles(connection, &input)
+                let req_tid =
+                    requested_tenant(input.tenant_id.as_ref().map(|t| t.as_str()), &input.extra);
+                let explicit_tid = req_tid.is_some();
+                let target = resolve_operator_tenant(
+                    &store,
+                    &oauth,
+                    &nats,
+                    &actor,
+                    req_tid,
+                    Administration::ManageRoles,
+                )?;
+                let tenant_filter =
+                    if target.cell.is_none() && (explicit_tid || !target.is_system_admin) {
+                        Some(target.tenant_id.as_str())
+                    } else {
+                        None
+                    };
+                target.run_sync(|target_store| {
+                    target_store.transaction(|connection| {
+                        read_roles_filtered(connection, &input, tenant_filter)
+                    })
                 })
             })
             .await
@@ -45,23 +88,34 @@ pub(crate) fn register_policy_rpc<P: ParticipantDescriptor>(
         }
     });
     let roles = Arc::clone(&store);
+    let roles_oauth = Arc::clone(&oauth);
+    let roles_nats = operational.clone();
     provider.register_roles_get(move |context, input| {
         let store = Arc::clone(&roles);
+        let oauth = Arc::clone(&roles_oauth);
+        let nats = roles_nats.clone();
         async move {
             let actor = caller(&context, Some(Administration::ManageRoles)).map_err(rpc_error)?;
             blocking(move || {
-                store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManageRoles,
-                    )?;
-                    Ok(AuthRoleGetResponse {
-                        role: read_role(
-                            connection,
-                            &requested_id(&input.role_id, &[IdKind::Role])?,
-                        )?,
-                        extra: Default::default(),
+                let req_tid = requested_tenant(None, &input.extra);
+                let target = resolve_operator_tenant(
+                    &store,
+                    &oauth,
+                    &nats,
+                    &actor,
+                    req_tid,
+                    Administration::ManageRoles,
+                )?;
+                let role_id = requested_id(&input.role_id, &[IdKind::Role])?;
+                if target.cell.is_none() {
+                    guard_non_system_role(&target.store, &role_id, target.is_system_admin)?;
+                }
+                target.run_sync(|target_store| {
+                    target_store.transaction(|connection| {
+                        Ok(AuthRoleGetResponse {
+                            role: read_role(connection, &role_id)?,
+                            extra: Default::default(),
+                        })
                     })
                 })
             })
@@ -69,47 +123,335 @@ pub(crate) fn register_policy_rpc<P: ParticipantDescriptor>(
             .map_err(rpc_error)
         }
     });
-    macro_rules! register_mutation {
-        ($registration:ident, $aggregate:ident) => {{
+    // Roles.Put
+    {
+        let store = Arc::clone(&store);
+        let oauth = Arc::clone(&oauth);
+        let nats = operational.clone();
+        provider.register_roles_put(move |context, mut input| {
             let store = Arc::clone(&store);
-            provider.$registration(move |context, input| {
-                let store = Arc::clone(&store);
-                async move {
-                    let identity = mutation(
-                        &context,
-                        &input.idempotency_key,
-                        Some(Administration::ManageRoles),
-                        &input,
-                    )
-                    .map_err(rpc_error)?;
-                    blocking(move || {
-                        $aggregate(&store, &identity, &input, crate::clock::unix_now())
-                    })
-                    .await
-                    .map_err(rpc_error)
-                }
-            });
-        }};
+            let oauth = Arc::clone(&oauth);
+            let nats = nats.clone();
+            async move {
+                let identity = mutation(
+                    &context,
+                    &input.idempotency_key,
+                    Some(Administration::ManageRoles),
+                    &input,
+                )
+                .map_err(rpc_error)?;
+                blocking(move || {
+                    let req_tid = requested_tenant(
+                        input.tenant_id.as_ref().map(|t| t.as_str()),
+                        &input.extra,
+                    );
+                    let target = resolve_operator_tenant(
+                        &store,
+                        &oauth,
+                        &nats,
+                        &identity.actor,
+                        req_tid,
+                        Administration::ManageRoles,
+                    )?;
+                    if target.cell.is_some() {
+                        input.tenant_id = Some(AuthTenantId(target.tenant_id.clone()));
+                    } else if !target.is_system_admin {
+                        if let Some(ref role_id) = input.role_id {
+                            guard_non_system_role(&target.store, &role_id.to_string(), false)?;
+                        }
+                        input.tenant_id = Some(AuthTenantId(target.tenant_id.clone()));
+                    }
+                    let now = crate::clock::unix_now();
+                    let res = target
+                        .run_sync(|target_store| put_role(target_store, &identity, &input, now))?;
+                    if target.cell.is_some() {
+                        super::administration::sync_tenant_admin_entitlements(
+                            &target.root_store,
+                            &target.tenant_id,
+                            &target.store,
+                            now,
+                        )?;
+                    }
+                    Ok(res)
+                })
+                .await
+                .map_err(rpc_error)
+            }
+        });
     }
-    register_mutation!(register_roles_put, put_role);
-    register_mutation!(register_roles_delete, delete_role);
-    register_mutation!(register_role_assignments_assign, assign_role);
-    register_mutation!(register_role_assignments_revoke, revoke_assignment);
-    register_mutation!(register_capability_grants_grant, grant_capability);
-    register_mutation!(register_capability_grants_revoke, revoke_grant);
+    // Roles.Delete
+    {
+        let store = Arc::clone(&store);
+        let oauth = Arc::clone(&oauth);
+        let nats = operational.clone();
+        provider.register_roles_delete(move |context, input| {
+            let store = Arc::clone(&store);
+            let oauth = Arc::clone(&oauth);
+            let nats = nats.clone();
+            async move {
+                let identity = mutation(
+                    &context,
+                    &input.idempotency_key,
+                    Some(Administration::ManageRoles),
+                    &input,
+                )
+                .map_err(rpc_error)?;
+                blocking(move || {
+                    let req_tid = requested_tenant(None, &input.extra);
+                    let target = resolve_operator_tenant(
+                        &store,
+                        &oauth,
+                        &nats,
+                        &identity.actor,
+                        req_tid,
+                        Administration::ManageRoles,
+                    )?;
+                    if target.cell.is_none() {
+                        guard_non_system_role(
+                            &target.store,
+                            &requested_id(&input.role_id, &[IdKind::Role])?,
+                            target.is_system_admin,
+                        )?;
+                    }
+                    let now = crate::clock::unix_now();
+                    let res = target.run_sync(|target_store| {
+                        delete_role(target_store, &identity, &input, now)
+                    })?;
+                    if target.cell.is_some() {
+                        super::administration::sync_tenant_admin_entitlements(
+                            &target.root_store,
+                            &target.tenant_id,
+                            &target.store,
+                            now,
+                        )?;
+                    }
+                    Ok(res)
+                })
+                .await
+                .map_err(rpc_error)
+            }
+        });
+    }
+    // RoleAssignments.Assign
+    {
+        let store = Arc::clone(&store);
+        let oauth = Arc::clone(&oauth);
+        let nats = operational.clone();
+        provider.register_role_assignments_assign(move |context, input| {
+            let store = Arc::clone(&store);
+            let oauth = Arc::clone(&oauth);
+            let nats = nats.clone();
+            async move {
+                let identity = mutation(
+                    &context,
+                    &input.idempotency_key,
+                    Some(Administration::ManageRoles),
+                    &input,
+                )
+                .map_err(rpc_error)?;
+                blocking(move || {
+                    let req_tid = requested_tenant(None, &input.extra);
+                    let target = resolve_operator_tenant(
+                        &store,
+                        &oauth,
+                        &nats,
+                        &identity.actor,
+                        req_tid,
+                        Administration::ManageRoles,
+                    )?;
+                    if target.cell.is_none() {
+                        guard_non_system_role(
+                            &target.store,
+                            &requested_id(&input.role_id, &[IdKind::Role])?,
+                            target.is_system_admin,
+                        )?;
+                    } else {
+                        let pid = requested_id(&input.principal_id, PRINCIPAL_KINDS)?;
+                        target
+                            .store
+                            .sync_user_from(&target.root_store, &pid, None)?;
+                    }
+                    let now = crate::clock::unix_now();
+                    let res = target.run_sync(|target_store| {
+                        assign_role(target_store, &identity, &input, now)
+                    })?;
+                    if target.cell.is_some() {
+                        super::administration::sync_tenant_admin_entitlements(
+                            &target.root_store,
+                            &target.tenant_id,
+                            &target.store,
+                            now,
+                        )?;
+                    }
+                    Ok(res)
+                })
+                .await
+                .map_err(rpc_error)
+            }
+        });
+    }
+    // RoleAssignments.Revoke
+    {
+        let store = Arc::clone(&store);
+        let oauth = Arc::clone(&oauth);
+        let nats = operational.clone();
+        provider.register_role_assignments_revoke(move |context, input| {
+            let store = Arc::clone(&store);
+            let oauth = Arc::clone(&oauth);
+            let nats = nats.clone();
+            async move {
+                let identity = mutation(
+                    &context,
+                    &input.idempotency_key,
+                    Some(Administration::ManageRoles),
+                    &input,
+                )
+                .map_err(rpc_error)?;
+                blocking(move || {
+                    let req_tid = requested_tenant(None, &input.extra);
+                    let target = resolve_operator_tenant(
+                        &store,
+                        &oauth,
+                        &nats,
+                        &identity.actor,
+                        req_tid,
+                        Administration::ManageRoles,
+                    )?;
+                    if target.cell.is_none() && !target.is_system_admin {
+                        let assignment_id =
+                            requested_id(&input.assignment_id, &[IdKind::RoleAssignment])?;
+                        let role_id = target.store.read(|conn| {
+                            conn.query_row(
+                                "SELECT role_id FROM auth_role_assignments WHERE assignment_id=?1",
+                                [&assignment_id],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .optional()
+                            .map_err(AuthError::from)
+                        })?;
+                        if let Some(role_id) = role_id {
+                            guard_non_system_role(&target.store, &role_id, false)?;
+                        }
+                    }
+                    let now = crate::clock::unix_now();
+                    let res = target.run_sync(|target_store| {
+                        revoke_assignment(target_store, &identity, &input, now)
+                    })?;
+                    if target.cell.is_some() {
+                        super::administration::sync_tenant_admin_entitlements(
+                            &target.root_store,
+                            &target.tenant_id,
+                            &target.store,
+                            now,
+                        )?;
+                    }
+                    Ok(res)
+                })
+                .await
+                .map_err(rpc_error)
+            }
+        });
+    }
+    // CapabilityGrants.Grant
+    {
+        let store = Arc::clone(&store);
+        let oauth = Arc::clone(&oauth);
+        let nats = operational.clone();
+        provider.register_capability_grants_grant(move |context, input| {
+            let store = Arc::clone(&store);
+            let oauth = Arc::clone(&oauth);
+            let nats = nats.clone();
+            async move {
+                let identity = mutation(
+                    &context,
+                    &input.idempotency_key,
+                    Some(Administration::ManageRoles),
+                    &input,
+                )
+                .map_err(rpc_error)?;
+                blocking(move || {
+                    let req_tid = requested_tenant(None, &input.extra);
+                    let target = resolve_operator_tenant(
+                        &store,
+                        &oauth,
+                        &nats,
+                        &identity.actor,
+                        req_tid,
+                        Administration::ManageRoles,
+                    )?;
+                    if target.cell.is_some() {
+                        let pid = requested_id(&input.principal_id, PRINCIPAL_KINDS)?;
+                        target
+                            .store
+                            .sync_user_from(&target.root_store, &pid, None)?;
+                    }
+                    let now = crate::clock::unix_now();
+                    target.run_sync(|target_store| {
+                        grant_capability(target_store, &identity, &input, now)
+                    })
+                })
+                .await
+                .map_err(rpc_error)
+            }
+        });
+    }
+    // CapabilityGrants.Revoke
+    {
+        let store = Arc::clone(&store);
+        let oauth = Arc::clone(&oauth);
+        let nats = operational.clone();
+        provider.register_capability_grants_revoke(move |context, input| {
+            let store = Arc::clone(&store);
+            let oauth = Arc::clone(&oauth);
+            let nats = nats.clone();
+            async move {
+                let identity = mutation(
+                    &context,
+                    &input.idempotency_key,
+                    Some(Administration::ManageRoles),
+                    &input,
+                )
+                .map_err(rpc_error)?;
+                blocking(move || {
+                    let req_tid = requested_tenant(None, &input.extra);
+                    let target = resolve_operator_tenant(
+                        &store,
+                        &oauth,
+                        &nats,
+                        &identity.actor,
+                        req_tid,
+                        Administration::ManageRoles,
+                    )?;
+                    let now = crate::clock::unix_now();
+                    target
+                        .run_sync(|target_store| revoke_grant(target_store, &identity, &input, now))
+                })
+                .await
+                .map_err(rpc_error)
+            }
+        });
+    }
     let assignments = Arc::clone(&store);
+    let assignments_oauth = Arc::clone(&oauth);
+    let assignments_nats = operational.clone();
     provider.register_role_assignments_list(move |context, input| {
         let store = Arc::clone(&assignments);
+        let oauth = Arc::clone(&assignments_oauth);
+        let nats = assignments_nats.clone();
         async move {
             let actor = caller(&context, Some(Administration::ManageRoles)).map_err(rpc_error)?;
             blocking(move || {
-                store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManageRoles,
-                    )?;
-                    read_assignments(connection, &input)
+                let req_tid = requested_tenant(None, &input.extra);
+                let target = resolve_operator_tenant(
+                    &store,
+                    &oauth,
+                    &nats,
+                    &actor,
+                    req_tid,
+                    Administration::ManageRoles,
+                )?;
+                target.run_sync(|target_store| {
+                    target_store.transaction(|connection| read_assignments(connection, &input))
                 })
             })
             .await
@@ -117,18 +459,26 @@ pub(crate) fn register_policy_rpc<P: ParticipantDescriptor>(
         }
     });
     let grants = Arc::clone(&store);
+    let grants_oauth = Arc::clone(&oauth);
+    let grants_nats = operational.clone();
     provider.register_capability_grants_list(move |context, input| {
         let store = Arc::clone(&grants);
+        let oauth = Arc::clone(&grants_oauth);
+        let nats = grants_nats.clone();
         async move {
             let actor = caller(&context, Some(Administration::ManageRoles)).map_err(rpc_error)?;
             blocking(move || {
-                store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManageRoles,
-                    )?;
-                    read_grants(connection, &input)
+                let req_tid = requested_tenant(None, &input.extra);
+                let target = resolve_operator_tenant(
+                    &store,
+                    &oauth,
+                    &nats,
+                    &actor,
+                    req_tid,
+                    Administration::ManageRoles,
+                )?;
+                target.run_sync(|target_store| {
+                    target_store.transaction(|connection| read_grants(connection, &input))
                 })
             })
             .await
@@ -136,18 +486,26 @@ pub(crate) fn register_policy_rpc<P: ParticipantDescriptor>(
         }
     });
     let capabilities = Arc::clone(&store);
+    let caps_oauth = Arc::clone(&oauth);
+    let caps_nats = operational.clone();
     provider.register_capabilities_list(move |context, input| {
         let store = Arc::clone(&capabilities);
+        let oauth = Arc::clone(&caps_oauth);
+        let nats = caps_nats.clone();
         async move {
             let actor = caller(&context, Some(Administration::ManageRoles)).map_err(rpc_error)?;
             blocking(move || {
-                store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManageRoles,
-                    )?;
-                    read_capabilities(connection, &input)
+                let req_tid = requested_tenant(None, &input.extra);
+                let target = resolve_operator_tenant(
+                    &store,
+                    &oauth,
+                    &nats,
+                    &actor,
+                    req_tid,
+                    Administration::ManageRoles,
+                )?;
+                target.run_sync(|target_store| {
+                    target_store.transaction(|connection| read_capabilities(connection, &input))
                 })
             })
             .await
@@ -156,20 +514,30 @@ pub(crate) fn register_policy_rpc<P: ParticipantDescriptor>(
     });
     provider.register_principals_effective_access(move |context, input| {
         let store = Arc::clone(&store);
+        let oauth = Arc::clone(&oauth);
+        let nats = operational.clone();
         async move {
             let actor = caller(&context, Some(Administration::ManageRoles)).map_err(rpc_error)?;
             blocking(move || {
-                store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManageRoles,
-                    )?;
-                    read_effective_access(
-                        connection,
-                        &requested_id(&input.principal_id, PRINCIPAL_KINDS)?,
-                        crate::clock::unix_now(),
-                    )
+                let req_tid = requested_tenant(None, &input.extra);
+                let target = resolve_operator_tenant(
+                    &store,
+                    &oauth,
+                    &nats,
+                    &actor,
+                    req_tid,
+                    Administration::ManageRoles,
+                )?;
+                let pid = requested_id(&input.principal_id, PRINCIPAL_KINDS)?;
+                if target.cell.is_some() {
+                    target
+                        .store
+                        .sync_user_from(&target.root_store, &pid, None)?;
+                }
+                target.run_sync(|target_store| {
+                    target_store.transaction(|connection| {
+                        read_effective_access(connection, &pid, crate::clock::unix_now())
+                    })
                 })
             })
             .await
@@ -197,7 +565,15 @@ pub(super) fn put_role(
                 |row| row.get(0),
             )
             .optional()?;
-        let effective_tenant = existing_tenant.unwrap_or_else(|| "default".into());
+        let effective_tenant = existing_tenant.unwrap_or_else(|| {
+            input
+                .tenant_id
+                .as_ref()
+                .map(|t| t.as_str().trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default")
+                .to_owned()
+        });
         if effective_tenant != "system" {
             let expanded = super::policy::with_members(
                 connection,
@@ -604,14 +980,24 @@ fn page_bounds(page: Option<&CursorQuery>) -> Result<(&str, usize), AuthError> {
     ))
 }
 
+#[allow(dead_code)]
 pub(super) fn read_roles(
     connection: &Connection,
     input: &AuthPageRequest,
+) -> Result<AuthRolesListResponse, AuthError> {
+    read_roles_filtered(connection, input, None)
+}
+
+pub(super) fn read_roles_filtered(
+    connection: &Connection,
+    input: &AuthPageRequest,
+    tenant_filter: Option<&str>,
 ) -> Result<AuthRolesListResponse, AuthError> {
     let (cursor, limit) = page_bounds(input.page.as_ref())?;
     let mut statement = connection.prepare(
         "SELECT role_id FROM auth_roles \
         WHERE state='active' \
+        AND (?4 IS NULL OR tenant_id=?4) \
         AND role_id>?1 AND (?2 IS NULL \
         OR instr(lower(title),lower(?2))>0 \
         OR instr(lower(description),lower(?2))>0) \
@@ -622,7 +1008,8 @@ pub(super) fn read_roles(
             params![
                 cursor,
                 input.search.as_ref().map(|value| value.as_ref()),
-                limit + 1
+                limit + 1,
+                tenant_filter
             ],
             |row| row.get::<_, String>(0),
         )?
