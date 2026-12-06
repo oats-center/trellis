@@ -324,6 +324,31 @@ pub(super) fn entitlements(
     )?;
     if user {
         sources.push(("trellis.auth.v1:account".into(), None, "account".into()));
+        // Union workspace-scopable administrative capabilities synced from active
+        // tenant cells so a Workspace Admin's single root Console/CLI login can
+        // invoke tenant-scoped control-plane RPCs (while handlers enforce exact
+        // per-tenant scope via `trellis.adminScope.v1` / `require_tenant_administration`).
+        let mut tenant_stmt = connection.prepare(
+            "SELECT e.tenant_id, e.capability_id, e.expires_at \
+             FROM auth_tenant_admin_entitlements e \
+             JOIN auth_capability_identities c ON c.capability_id = e.capability_id \
+             WHERE e.principal_id = ?1 AND c.state = 'active' \
+               AND (e.expires_at IS NULL OR e.expires_at > ?2)",
+        )?;
+        let tenant_rows = tenant_stmt
+            .query_map(params![principal, now], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (tid, cap, expires_at) in tenant_rows {
+            if super::administration::is_workspace_scopable_admin(&cap) {
+                sources.push((cap, expires_at, format!("tenant:{tid}")));
+            }
+        }
     }
     // Holding a group is holding its current members.
     let mut expanded = Vec::new();

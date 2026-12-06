@@ -335,6 +335,22 @@ impl TenantCells {
             }
         }
         self.sync_issuers().await;
+        // Sync workspace-scopable administrative entitlements from active cells into root_store.
+        let root_for_sync = Arc::clone(&self.inner.root_store);
+        let active_cells = self.all();
+        let now = crate::clock::unix_now();
+        let _ = auth::blocking(move || {
+            for cell in active_cells {
+                let _ = auth::administration::sync_tenant_admin_entitlements(
+                    &root_for_sync,
+                    &cell.tenant_id,
+                    &cell.store,
+                    now,
+                );
+            }
+            Ok::<_, AuthError>(())
+        })
+        .await;
         Ok(())
     }
 

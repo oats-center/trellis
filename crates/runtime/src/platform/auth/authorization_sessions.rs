@@ -1125,6 +1125,27 @@ impl SqliteAuthorizationStore {
                     avatar_url,
                 })?,
             );
+            let client_id = match &current.binding {
+                SessionBinding::Browser { client_id, .. }
+                | SessionBinding::Native { client_id, .. } => Some(client_id.as_str()),
+                _ => None,
+            };
+            if matches!(
+                client_id,
+                Some(
+                    super::initialization::CONSOLE_CLIENT_ID | super::initialization::CLI_CLIENT_ID
+                )
+            ) {
+                let admin_scope = super::administration::load_admin_scope(
+                    connection,
+                    &current.principal_id,
+                    now,
+                )?;
+                extensions.insert(
+                    super::administration::ADMIN_SCOPE_EXTENSION.into(),
+                    serde_json::to_value(&admin_scope)?,
+                );
+            }
         }
         let native = current.native;
         let not_after = current.not_after;

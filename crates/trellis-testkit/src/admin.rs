@@ -383,6 +383,8 @@ impl AdminSession {
                 display_name: name.to_owned().into(),
                 password: Some(password.to_owned().into()),
                 identities: None,
+                tenant_id: None,
+                initial_role_ids: None,
                 idempotency_key: wire(trellis_protocol::model::IdKind::IdempotencyKey.generate())?,
                 extra: Default::default(),
             })

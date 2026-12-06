@@ -867,6 +867,12 @@ model AuthUserCreateRequest {
   /// provider must be enabled, and a sign-in another user has fails the whole
   /// creation with `identity_linked_to_another_user`.
   identities?: list<AuthUserFindIdentity>;
+  /// Optional workspace tenant scope when a Workspace Admin creates and
+  /// optionally assigns initial roles to the new user in one transaction.
+  tenantId?: AuthTenantId;
+  /// Optional role IDs within `tenantId` (or `default` if omitted) to assign
+  /// to the newly created user.
+  initialRoleIds?: list<ulid>;
   idempotencyKey: AuthIdempotencyKey;
 }
 model AuthUserUpdateRequest {
@@ -908,8 +914,30 @@ model AuthPasswordChangeRequest {
   newPassword: AuthPassword;
   idempotencyKey: AuthIdempotencyKey;
 }
-model AuthPasswordResetCreateRequest { userId: ulid; idempotencyKey: AuthIdempotencyKey; }
-model AuthPasswordResetCreateResponse { token: string; expiresAt: timestamp; }
+enum AuthPasswordResetDelivery { token; notify; }
+model AuthAccountFlowRequested {
+  eventId: ulid;
+  occurredAt: timestamp;
+  flowId: string;
+  kind: string;
+  principalId: ulid;
+  email?: string;
+  displayName?: string;
+  tenantId?: AuthTenantId;
+  expiresAt: timestamp;
+}
+model AuthPasswordResetCreateRequest {
+  userId: ulid;
+  tenantId?: AuthTenantId;
+  delivery?: AuthPasswordResetDelivery;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthPasswordResetCreateResponse {
+  token: string;
+  expiresAt: timestamp;
+  delivery?: AuthPasswordResetDelivery;
+  flowId?: string;
+}
 model AuthUserIdentity {
   identityId: ulid;
   providerId: ulid;

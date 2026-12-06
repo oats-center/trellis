@@ -199,6 +199,8 @@ pub(super) fn create_user(store: &SqliteAuthorizationStore, actor: &str, now: i6
         family_name: None,
         email: None,
         identities: None,
+        tenant_id: None,
+        initial_role_ids: None,
         idempotency_key: trellis_protocol::model::Ulid::generate_for(
             trellis_protocol::model::IdKind::IdempotencyKey,
         )

@@ -5,7 +5,7 @@
 //! required to verify the resulting authority.
 
 mod access_records;
-mod administration;
+pub(crate) mod administration;
 pub(crate) use administration::Administration;
 pub(crate) mod audit;
 mod authorization_sessions;

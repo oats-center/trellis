@@ -190,6 +190,31 @@ pub(super) fn put_role(
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_else(|| IdKind::Role.generate());
+        let existing_tenant: Option<String> = connection
+            .query_row(
+                "SELECT tenant_id FROM auth_roles WHERE role_id=?1",
+                [&role_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let effective_tenant = existing_tenant.unwrap_or_else(|| "default".into());
+        if effective_tenant != "system" {
+            let expanded = super::policy::with_members(
+                connection,
+                input
+                    .capability_ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            )?;
+            for cap in &expanded {
+                if super::administration::is_system_only_capability(cap) {
+                    return Err(AuthError::Invalid(format!(
+                        "capability '{cap}' is system-only and cannot be granted to a role in workspace tenant '{effective_tenant}'"
+                    )));
+                }
+            }
+        }
         let command = PolicyMutation::RolePut {
             role_id: role_id.clone(),
             expected_revision: input.expected_revision.0,
@@ -203,8 +228,8 @@ pub(super) fn put_role(
         };
         super::policy::apply_policy_in_transaction(connection, identity, &command, now)?;
         connection.execute(
-            "UPDATE auth_roles SET assign_to_new_users=?1 WHERE role_id=?2 AND state='active'",
-            params![input.assign_to_new_users, role_id],
+            "UPDATE auth_roles SET assign_to_new_users=?1, tenant_id=?2 WHERE role_id=?3 AND state='active'",
+            params![input.assign_to_new_users, effective_tenant, role_id],
         )?;
         Ok(AuthRolePutResponse {
             role: read_role(connection, &role_id)?,
