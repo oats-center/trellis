@@ -5,7 +5,7 @@ import type { OwnAuthoritySnapshot } from "@oatscenter/trellis";
 /** Advisory capabilities and actions from the verified promoted installation. */
 export type Authority = Pick<
   OwnAuthoritySnapshot,
-  "authorityDigest" | "capabilities" | "actions"
+  "authorityDigest" | "capabilities" | "actions" | "extensions"
 >;
 
 const HEALTH_API = apis.health.API.identity;

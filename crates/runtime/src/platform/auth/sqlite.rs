@@ -867,8 +867,9 @@ impl SqliteAuthorizationStore {
         principal_id: &str,
         login_session_id: Option<&str>,
     ) -> Result<(), AuthError> {
+        type PrincipalSyncRow = (String, String, i64, i64, i64, Option<i64>, Option<i64>);
         let user = source.read(|conn| {
-            let principal: Option<(String, String, i64, i64, i64, Option<i64>, Option<i64>)> = conn
+            let principal: Option<PrincipalSyncRow> = conn
                 .query_row(
                     "SELECT kind, state, created_at, updated_at, version, disabled_at, revoked_at \
                      FROM auth_principals WHERE principal_id=?1",

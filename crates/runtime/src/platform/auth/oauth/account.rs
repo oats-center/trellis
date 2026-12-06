@@ -324,13 +324,17 @@ pub(crate) fn create_reset(
                     expires_at: expires_at.clone(),
                     extra: Default::default(),
                 };
+                use trellis_rs::client::EventDescriptor as _;
+                type FlowEvent =
+                    trellis_runtime_apis::apis::trellis_auth_v1::events::AccountFlowRequested;
+                let descriptor =
+                    FlowEvent::descriptor_identity().map_err(|_| AuthError::Unavailable)?;
                 super::super::revocation::enqueue_effect(
                     connection,
                     "event",
                     &serde_json::json!({
-                        "subject": <trellis_runtime_apis::apis::trellis_auth_v1::events::AccountFlowRequested as trellis_rs::client::EventDescriptor>::SUBJECT,
-                        "descriptor": <trellis_runtime_apis::apis::trellis_auth_v1::events::AccountFlowRequested as trellis_rs::client::EventDescriptor>::descriptor_identity()
-                            .map_err(|_| AuthError::Unavailable)?,
+                        "subject": FlowEvent::SUBJECT,
+                        "descriptor": descriptor,
                         "event": event,
                     }),
                     None,

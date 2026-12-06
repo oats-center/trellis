@@ -417,7 +417,7 @@ _Goal: Ship first-class Trellis Tenants (shared NATS + DB with tenant-scoped RBA
 
 ---
 
-### Chunk 12: First-Class Multi-Environment Tenants & Workspace Admin RBAC (In Progress — `feat/tenants`)
+### Chunk 12: First-Class Multi-Environment Tenants & Workspace Admin RBAC (Complete — `feat/tenants`)
 
 _Why needed: `v0.102.0` shipped only the Tenants data-model foundation (`auth_tenants`, `tenant_id` columns, `Tenants.*` CRUD RPCs, and `/admin/tenants`). To run isolated environments (e.g., `krishi-prod` and `krishi-dev`) of unmodified compiled Trellis services/apps on one `trellis-server` + `nats-server` with a unified Console, global user directory, and tenant-scoped Workspace Admins, Tenants require NATS Account-per-Tenant isolation, per-tenant runtime cells, scoped admin authority, CLI parity, export/backup v2, and a Console Tenant Switcher._
 
@@ -435,7 +435,7 @@ _Why needed: `v0.102.0` shipped only the Tenants data-model foundation (`auth_te
   - Add optional `tenantId?: AuthTenantId` across built-in `v1` contracts, dispatch in-process to target `TenantCell`s with `trellis.adminScope.v1` enforcement, expose live JetStream account usage & quotas on `Tenants.{List,Get}` and `Runtime.Diagnostics`.
 - [x] **Chunk 12E — CLI Parity (`trellis tenants` & `--tenant`) + Installation Export `v2` & Backup:**
   - Add global `--tenant` (`TRELLIS_TENANT`) and `trellis tenants {list,get,create,update,enable,disable,delete,use}`; support cross-tenant `trellis svc export`/`import --tenant`, `installation_export` format `2` (with automatic `v1` import compatibility), and multi-tenant `backup`/`restore`.
-- [ ] **Chunk 12F — Console Tenant Switcher, Portal Badge & Docs:**
+- [x] **Chunk 12F — Console Tenant Switcher, Portal Badge & Docs:**
   - Add top-bar Tenant Switcher (`web/src/lib/console/tenant.svelte.ts`), upgrade `/admin/tenants` with counts/quotas/URLs/enable-disable, wire `tenantId` across all Console pages, show tenant title badge on Portal consent, and sync `design/`, `docs/`, and `llms-*.txt`.
 
 ---

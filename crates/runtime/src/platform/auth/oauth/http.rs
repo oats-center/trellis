@@ -247,45 +247,47 @@ pub(crate) fn router_with_base_domain(
                 // HTTP/2 supplies :authority through the URI rather than Host.
                 // If both forms are supplied, every one must select this origin
                 // (or an allowed `<tenant>.<tenant_base_domain>` subdomain alias).
-                let accepted = {
-                    let mut authorities = request
-                        .headers()
-                        .get_all(header::HOST)
-                        .iter()
-                        .map(|host| host.to_str().ok())
-                        .chain(
-                            request
-                                .uri()
-                                .authority()
-                                .map(|authority| Some(authority.as_str())),
-                        )
-                        .peekable();
-                    request.headers().get_all(header::HOST).iter().count() <= 1
-                        && authorities.peek().is_some()
-                        && url::Url::parse(&origin).is_ok_and(|selected| {
-                            authorities.all(|host| {
-                                host.is_some_and(|host| {
-                                    !host.contains('@')
-                                        && host.parse::<axum::http::uri::Authority>().is_ok()
-                                        && url::Url::parse(&format!(
-                                            "{}://{host}",
-                                            selected.scheme()
-                                        ))
-                                        .is_ok_and(|actual| {
-                                            actual.origin() == selected.origin()
+                let accepted =
+                    {
+                        let mut authorities = request
+                            .headers()
+                            .get_all(header::HOST)
+                            .iter()
+                            .map(|host| host.to_str().ok())
+                            .chain(
+                                request
+                                    .uri()
+                                    .authority()
+                                    .map(|authority| Some(authority.as_str())),
+                            )
+                            .peekable();
+                        request.headers().get_all(header::HOST).iter().count() <= 1
+                            && authorities.peek().is_some()
+                            && url::Url::parse(&origin).is_ok_and(|selected| {
+                                authorities.all(|host| {
+                                    host.is_some_and(|host| {
+                                        !host.contains('@')
+                                            && host.parse::<axum::http::uri::Authority>().is_ok()
+                                            && url::Url::parse(&format!(
+                                                "{}://{host}",
+                                                selected.scheme()
+                                            ))
+                                            .is_ok_and(|actual| {
+                                                actual.origin() == selected.origin()
                                                 || base_domain.as_deref().is_some_and(|base| {
+                                                    use super::super::tenants::validate_tenant_id;
                                                     actual.host_str().is_some_and(|h| {
                                                         h.strip_suffix(&format!(".{base}"))
-                                                            .is_some_and(|slug| {
-                                                                super::super::tenants::validate_tenant_id(slug).is_ok()
+                                                            .is_some_and(|s| {
+                                                                validate_tenant_id(s).is_ok()
                                                             })
                                                     })
                                                 })
-                                        })
+                                            })
+                                    })
                                 })
                             })
-                        })
-                };
+                    };
                 if !accepted {
                     return error(ErrorCode::InvalidRequest);
                 }
@@ -1241,6 +1243,24 @@ async fn consent_data(
         }
         let signed_in = portal_authority
             .read(|connection| signed_in_as(connection, &login.principal_id))?;
+        let tenant_title: Option<String> = if is_tenant_cell {
+            portal_authority
+                .read(|connection| {
+                    connection
+                        .query_row(
+                            "SELECT title FROM auth_tenants \
+                             WHERE instance_id = ?1 AND kind = 'workspace' AND tenant_id != 'default'",
+                            [&store.authority.settings.instance_id],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()
+                        .map_err(super::super::AuthError::from)
+                })
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         store.authority.transaction(|connection| {
             let entitled = super::super::policy::entitlements(
                 connection,
@@ -1455,7 +1475,8 @@ async fn consent_data(
                 "deviceRequestedFrom":validated.device_requested.as_ref().and_then(|(_, from, _)| from.as_deref()),
                 "browser":browser,
                 "capabilities":capabilities,
-                "confirmAdministration":administration.confirm_on_consent
+                "confirmAdministration":administration.confirm_on_consent,
+                "tenantTitle":tenant_title
             }))
         })
     })

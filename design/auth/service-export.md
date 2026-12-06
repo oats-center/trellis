@@ -88,6 +88,10 @@ trellis --profile old svc orders export --out orders.trellis-service
 
 trellis --profile new svc import orders.trellis-service
 #   asks for the passphrase, prints what moved and what to recreate
+
+# Cross-tenant move within the same installation (container format stays 1):
+trellis --tenant default svc orders export --out orders.trellis-service
+trellis --tenant krishi-dev svc import orders.trellis-service
 ```
 
 Then each of the service's processes is pointed at `https://new.example.org`

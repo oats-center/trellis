@@ -58,6 +58,7 @@ async fn heartbeats_carry_the_services_version_info_and_current_check_results() 
         .unwrap();
     let health = trellis_health_v1::Client::from_generated(client.clone());
     let request = HealthInspectRequest {
+        tenant_id: None,
         contract_id: HealthInspectRequestContractId(identity.participant_id().into()),
         history_limit: None,
         history_since: None,

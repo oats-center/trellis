@@ -190,6 +190,12 @@
         >{appName.charAt(0).toUpperCase()}</span
       >
       <div>
+        {#if view.tenantTitle}<p
+            class="muted"
+            data-testid="portal-tenant-badge"
+          >
+            {view.tenantTitle}
+          </p>{/if}
         <h1>Continue to {appName}</h1>
         {@render signedIn(signedInAs)}
       </div>
@@ -213,6 +219,12 @@
         >{appName.charAt(0).toUpperCase()}</span
       >
       <div>
+        {#if view.tenantTitle}<p
+            class="muted"
+            data-testid="portal-tenant-badge"
+          >
+            {view.tenantTitle}
+          </p>{/if}
         <h1>{appName} wants to use your account</h1>
         {@render signedIn(signedInAs)}
         <SwitchAccountForm {csrf} field="transaction" value={transaction} />

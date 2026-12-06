@@ -1489,7 +1489,8 @@ path = "{data}/health.sqlite"
         assert_ne!(dev_instance, default_instance);
         assert_ne!(dev_account, default_account);
 
-        // Verify subdomain Host dispatch (`krishi-dev.trellis.local`) returns the same tenant discovery.
+        // Verify subdomain Host dispatch (`krishi-dev.trellis.local`) returns
+        // the same tenant discovery.
         let sub_resp = http
             .get(&root_disc_url)
             .header(
