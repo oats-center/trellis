@@ -180,7 +180,9 @@ impl SqliteAuthorizationStore {
             params![principal, now],
         )?;
         connection.execute(
-            "INSERT INTO auth_security_audit VALUES(?1,?2,'administrator.bootstrap',?2,'{}',?3)",
+            "INSERT INTO auth_security_audit(audit_id,actor_principal_id,kind,\
+            target_id,data_json,created_at,tenant_id) \
+            VALUES(?1,?2,'administrator.bootstrap',?2,'{}',?3,'system')",
             params![
                 trellis_protocol::model::IdKind::Audit.generate(),
                 principal,
@@ -341,9 +343,20 @@ impl SqliteAuthorizationStore {
                         "client binding kind cannot change".into(),
                     ));
                 }
+                let client_tenant_id = if matches!(
+                    registration.client_id.as_str(),
+                    super::initialization::CONSOLE_CLIENT_ID | super::initialization::CLI_CLIENT_ID
+                ) {
+                    super::tenants::SYSTEM_TENANT_ID
+                } else {
+                    super::tenants::DEFAULT_TENANT_ID
+                };
                 connection.execute(
-                    "INSERT INTO auth_oauth_clients \
-                VALUES(?1,?2,?3,?4,?5,?6,?7,'active',?8,?9,?9) \
+                    "INSERT INTO auth_oauth_clients(\
+                    client_id,kind,display_name,redirect_uris_json,development,\
+                    implied_capabilities_json,metadata_json,state,revision,\
+                    created_at,updated_at,tenant_id) \
+                VALUES(?1,?2,?3,?4,?5,?6,?7,'active',?8,?9,?9,?10) \
                 ON CONFLICT(client_id) \
                 DO UPDATE SET kind=excluded.kind,display_name=excluded.display_name,\
                 redirect_uris_json=excluded.redirect_uris_json,\
@@ -360,7 +373,8 @@ impl SqliteAuthorizationStore {
                         json(&registration.implied_capabilities)?,
                         json(&metadata)?,
                         registration.expected_revision + 1,
-                        now
+                        now,
+                        client_tenant_id
                     ],
                 )?;
                 enqueue_scope(
