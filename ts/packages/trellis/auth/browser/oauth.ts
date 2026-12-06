@@ -14,6 +14,7 @@ import {
   clockOffsetFromResponse,
   dpopThumbprint,
   postWithDpop,
+  retryAfterMsFromResponse,
   usableNonce,
   verifyAdmission,
 } from "../oauth_core.ts";
@@ -158,8 +159,21 @@ export class BrowserOAuthClient {
         },
       );
       const receivedAtMs = Date.now();
-      if (!response.ok)
-        return err(new AuthError({ reason: "OAuthUnavailable" }));
+      if (!response.ok) {
+        const retryAfterMs =
+          response.status === 429
+            ? retryAfterMsFromResponse(response, receivedAtMs)
+            : undefined;
+        return err(
+          new AuthError({
+            reason: "OAuthUnavailable",
+            context: {
+              status: response.status,
+              ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+            },
+          }),
+        );
+      }
       // Discovery offers the token endpoint's current DPoP nonce, so the
       // first token request needs no challenge and retry.
       const nonce = usableNonce(response.headers.get("DPoP-Nonce"));
@@ -530,7 +544,13 @@ export class BrowserOAuthClient {
           new AuthError({
             // A server failure's description names its reference.
             message: refused?.error_description,
-            context: { status: response.status, error: refused?.error },
+            context: {
+              status: response.status,
+              error: refused?.error,
+              ...(response.retryAfterMs !== undefined
+                ? { retryAfterMs: response.retryAfterMs }
+                : {}),
+            },
             reason:
               response.status >= 500 || response.status === 429
                 ? "OAuthUnavailable"

@@ -21,10 +21,10 @@ thiserror.workspace = true
 tokio.workspace = true
 time.workspace = true
 tracing.workspace = true
-trellis-rs = { path = "../trellis", version = "0.102.0" }
+trellis-rs = { path = "../trellis", version = "0.102.1" }
 trellis-runtime-support.workspace = true
 trellis-protocol.workspace = true
-trellis-runtime-apis = { path = "../runtime-apis", version = "0.102.0" }
+trellis-runtime-apis = { path = "../runtime-apis", version = "0.102.1" }
 
 [dev-dependencies]
 tempfile.workspace = true

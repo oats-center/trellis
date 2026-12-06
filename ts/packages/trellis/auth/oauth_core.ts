@@ -120,7 +120,29 @@ export type TokenResponse = Readonly<{
   nonce?: string;
   /** Estimated `serverTimeMs - localTimeMs` from the response's `Date` header. */
   clockOffsetMs?: number;
+  /** Server-requested retry delay in ms from `Retry-After` on HTTP 429. */
+  retryAfterMs?: number;
 }>;
+
+/** Parse an HTTP `Retry-After` header (seconds or HTTP-date) into bounded ms. */
+export function retryAfterMsFromResponse(
+  response: Response,
+  nowMs = Date.now(),
+): number | undefined {
+  const raw = response.headers.get("Retry-After")?.trim();
+  if (!raw) return undefined;
+  let delayMs: number | undefined;
+  if (/^\d+$/.test(raw)) {
+    delayMs = Number(raw) * 1_000;
+  } else {
+    const parsedDate = Date.parse(raw);
+    if (Number.isFinite(parsedDate)) {
+      delayMs = parsedDate - nowMs;
+    }
+  }
+  if (delayMs === undefined || !Number.isFinite(delayMs)) return undefined;
+  return Math.max(1_000, Math.min(delayMs, 300_000));
+}
 
 /** One bounded `DPoP-Nonce` value, or undefined. @internal */
 export function usableNonce(value: string | null): string | undefined {
@@ -194,7 +216,13 @@ export async function postWithDpop(options: {
     // A rate limiter, often a proxy, refuses before reading the request and
     // need not send a JSON body.
     if (response.status === 429)
-      return { status: 429, ok: false, data: undefined, clockOffsetMs };
+      return {
+        status: 429,
+        ok: false,
+        data: undefined,
+        clockOffsetMs,
+        retryAfterMs: retryAfterMsFromResponse(response, receivedAtMs),
+      };
     const data = await boundedJson(response);
     const challenge = usableNonce(response.headers.get("DPoP-Nonce"));
     const errorCode =

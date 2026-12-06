@@ -9,6 +9,7 @@ import { AuthError } from "../errors/AuthError.ts";
 import {
   boundedJson,
   clockOffsetFromResponse,
+  retryAfterMsFromResponse,
   usableNonce,
 } from "../auth/oauth_core.ts";
 import {
@@ -105,7 +106,16 @@ export async function discoverNativeOAuth(
       `${issuer}/.well-known/oauth-authorization-server`,
     );
     let receivedAtMs = Date.now();
-    if (response.status === 429) throw new AuthError({ reason: "OAuthBusy" });
+    if (response.status === 429) {
+      const retryAfterMs = retryAfterMsFromResponse(response, receivedAtMs);
+      throw new AuthError({
+        reason: "OAuthBusy",
+        context: {
+          status: 429,
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        },
+      });
+    }
     if (
       !response.ok ||
       !response.headers.get("Content-Type")?.startsWith("application/json")
@@ -123,7 +133,16 @@ export async function discoverNativeOAuth(
       sentAtMs = Date.now();
       response = await get(`${issuer}/.well-known/oauth-authorization-server`);
       receivedAtMs = Date.now();
-      if (response.status === 429) throw new AuthError({ reason: "OAuthBusy" });
+      if (response.status === 429) {
+        const retryAfterMs = retryAfterMsFromResponse(response, receivedAtMs);
+        throw new AuthError({
+          reason: "OAuthBusy",
+          context: {
+            status: 429,
+            ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          },
+        });
+      }
       if (!response.ok) throw new AuthError({ reason: "OAuthUnavailable" });
     }
     const dpopNonce = usableNonce(response.headers.get("DPoP-Nonce"));

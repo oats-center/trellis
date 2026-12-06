@@ -168,6 +168,8 @@ export type TrellisTransportProvider = {
    * first, such as verified authority, registers explicitly.
    */
   demandRecovery(): () => void;
+  /** The underlying failure from the latest failed recovery attempt, if any. */
+  lastRecoveryFailure?(): unknown;
   /** Resolves when the logical connection closes. */
   closed(): Promise<void | Error>;
   /** Logical lifecycle event stream (logical disconnect/reconnect/closed). */
@@ -213,6 +215,7 @@ export function fixedTransportProvider(
     acquireCurrent: () => Promise.resolve(lease),
     acquireFor: () => Promise.resolve(lease),
     demandRecovery: () => () => {},
+    lastRecoveryFailure: () => undefined,
     closed: () => nc.closed(),
     status: () => nc.status(),
     close: () => nc.close(),
@@ -431,6 +434,8 @@ export class TransportGenerationManager implements TrellisTransportProvider {
     attempts: number;
     failedAtMs: number;
     nextRetryAtMs: number;
+    minRetryAtMs?: number;
+    cause?: unknown;
   };
   #failureTimer?: ReturnType<typeof setTimeout>;
   /** Callers currently waiting for a usable generation. */
@@ -763,12 +768,17 @@ export class TransportGenerationManager implements TrellisTransportProvider {
   demandRecovery(): () => void {
     this.#recoveryDemand += 1;
     // Pull a pending idle-backoff retry forward to 1 s after the last failed
-    // attempt; every failure restarts that second, which bounds the rate.
+    // attempt (never earlier than a server-mandated rate-limit retry floor);
+    // every failure restarts that second, which bounds the rate.
     const failure = this.#failure;
+    const demandedAtMs = failure
+      ? Math.max(failure.failedAtMs + 1_000, failure.minRetryAtMs ?? 0)
+      : undefined;
     if (
       this.#failureTimer !== undefined &&
       failure &&
-      failure.nextRetryAtMs > failure.failedAtMs + 1_000
+      demandedAtMs !== undefined &&
+      failure.nextRetryAtMs > demandedAtMs
     ) {
       this.#scheduleRetry();
     }
@@ -778,6 +788,11 @@ export class TransportGenerationManager implements TrellisTransportProvider {
       released = true;
       this.#recoveryDemand -= 1;
     };
+  }
+
+  /** See {@link TrellisTransportProvider.lastRecoveryFailure}. @internal */
+  lastRecoveryFailure(): unknown {
+    return this.#failure?.cause;
   }
 
   async acquireFor(
@@ -2020,7 +2035,7 @@ export class TransportGenerationManager implements TrellisTransportProvider {
     try {
       prepared = await this.#options.prepare();
     } catch (error) {
-      this.#recordFailure(desiredDigest);
+      this.#recordFailure(desiredDigest, error);
       this.#log.warn({ error }, "transport generation preparation failed");
       return;
     }
@@ -2045,7 +2060,7 @@ export class TransportGenerationManager implements TrellisTransportProvider {
     try {
       nc = await this.#openCandidateConnection(prepared.connect);
     } catch (error) {
-      this.#recordFailure(prepared.policyDigest);
+      this.#recordFailure(prepared.policyDigest, error);
       this.#emit({
         type: "transport_generation.open_failed",
         generationId: this.#nextId + 1,
@@ -2122,7 +2137,7 @@ export class TransportGenerationManager implements TrellisTransportProvider {
         // out from under accepted work. A local install failure recovers from
         // newest authority; it is not a logical-connection terminal.
         await this.#rejectCandidate(generation, "recovery");
-        this.#recordFailure(prepared.policyDigest);
+        this.#recordFailure(prepared.policyDigest, error);
         this.#emit({
           type: "transport_generation.open_failed",
           generationId: generation.id,
@@ -2162,7 +2177,7 @@ export class TransportGenerationManager implements TrellisTransportProvider {
       this.#activate(generation, this.#lastReason);
     } catch (error) {
       await Promise.resolve(nc.close()).catch(() => undefined);
-      this.#recordFailure(prepared.policyDigest);
+      this.#recordFailure(prepared.policyDigest, error);
       this.#emit({
         type: "transport_generation.open_failed",
         generationId: this.#nextId + 1,
@@ -2254,18 +2269,26 @@ export class TransportGenerationManager implements TrellisTransportProvider {
    * attempt comes at most 1 s after this failure, so a request sent as the
    * broker returns is not left to time out behind the idle schedule.
    */
-  #recordFailure(digest: string): void {
+  #recordFailure(digest: string, cause?: unknown): void {
     const attempts =
       (this.#failure?.digest === digest ? this.#failure.attempts : 0) + 1;
     const now = Date.now();
+    const exponentialDelayMs = Math.min(
+      1_000 * 2 ** Math.min(attempts - 1, 4),
+      8_000,
+    );
+    const rateLimitDelayMs = rateLimitRetryDelayMs(cause, attempts);
+    const minRetryAtMs =
+      rateLimitDelayMs !== undefined ? now + rateLimitDelayMs : undefined;
     // Keep the failure record (so backoff keeps growing) and only push the
     // retry window forward; the open gate skips opens until that time.
     this.#failure = {
       digest,
       attempts,
       failedAtMs: now,
-      nextRetryAtMs:
-        now + Math.min(1_000 * 2 ** Math.min(attempts - 1, 4), 8_000),
+      nextRetryAtMs: Math.max(now + exponentialDelayMs, minRetryAtMs ?? 0),
+      minRetryAtMs,
+      cause,
     };
     this.#scheduleRetry();
   }
@@ -2274,18 +2297,20 @@ export class TransportGenerationManager implements TrellisTransportProvider {
    * Arm the single retry timer for the recorded failure.
    *
    * With a caller waiting, the retry is pulled forward to 1 s after the
-   * last failed attempt (or now, if that has passed). Every attempt that fails
-   * records a new failure time, so waiting callers trigger at most one attempt
-   * per second however many of them there are.
+   * last failed attempt (or now, if that has passed), except when a rate-limit
+   * retry floor is active. Every attempt that fails records a new failure
+   * time, so waiting callers trigger at most one attempt per second however
+   * many of them there are.
    */
   #scheduleRetry(): void {
     const failure = this.#failure;
     if (!failure || this.#closed) return;
     if (this.#recoveryDemand > 0) {
-      failure.nextRetryAtMs = Math.min(
-        failure.nextRetryAtMs,
+      const demandedAtMs = Math.max(
         failure.failedAtMs + 1_000,
+        failure.minRetryAtMs ?? 0,
       );
+      failure.nextRetryAtMs = Math.min(failure.nextRetryAtMs, demandedAtMs);
     }
     if (this.#failureTimer !== undefined) clearTimeout(this.#failureTimer);
     this.#failureTimer = setTimeout(
@@ -2359,7 +2384,7 @@ export class TransportGenerationManager implements TrellisTransportProvider {
         if (settled) return;
         settled = true;
         cleanup();
-        reject(transportTimeoutError());
+        reject(transportTimeoutError(this.#failure?.cause));
       };
       this.#changeWaiters.add(finish);
       if (deadlineMs !== undefined) {
@@ -2472,12 +2497,52 @@ function transportUnavailableError(): TransportError {
   });
 }
 
-function transportTimeoutError(): TransportError {
+/** @internal */
+export function rateLimitRetryDelayMs(
+  cause: unknown,
+  attempts: number,
+): number | undefined {
+  let current: unknown = cause;
+  for (
+    let depth = 0;
+    depth < 4 && current && typeof current === "object";
+    depth++
+  ) {
+    const record = current as {
+      reason?: unknown;
+      getContext?: () => Record<string, unknown>;
+      context?: Record<string, unknown>;
+      cause?: unknown;
+    };
+    const context =
+      typeof record.getContext === "function"
+        ? record.getContext()
+        : record.context;
+    const isRateLimited =
+      record.reason === "OAuthBusy" || context?.status === 429;
+    if (isRateLimited) {
+      const retryAfter = context?.retryAfterMs;
+      if (
+        typeof retryAfter === "number" &&
+        Number.isFinite(retryAfter) &&
+        retryAfter > 0
+      ) {
+        return Math.max(1_000, Math.min(retryAfter, 300_000));
+      }
+      return Math.min(10_000 * 2 ** Math.min(attempts - 1, 3), 60_000);
+    }
+    current = record.cause;
+  }
+  return undefined;
+}
+
+function transportTimeoutError(cause?: unknown): TransportError {
   return new TransportError({
     code: "trellis.transport.timeout",
     message:
       "The Trellis runtime did not establish the required transport authority in time.",
     hint: "Retry the operation. If it keeps failing, check Trellis runtime health.",
+    ...(cause !== undefined ? { cause } : {}),
   });
 }
 

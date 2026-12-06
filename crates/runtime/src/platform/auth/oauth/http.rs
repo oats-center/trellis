@@ -121,8 +121,12 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
             CorsLayer::new()
                 .allow_origin(tower_http::cors::Any)
                 .allow_methods([axum::http::Method::GET])
-                // A browser app on another origin reads discovery's nonce and server Date.
-                .expose_headers([HeaderName::from_static("dpop-nonce"), header::DATE]),
+                // A browser app on another origin reads discovery's nonce, Date, and Retry-After.
+                .expose_headers([
+                    HeaderName::from_static("dpop-nonce"),
+                    header::DATE,
+                    header::RETRY_AFTER,
+                ]),
         );
     // Proof-bearing endpoints remain client-origin-bound. Cookie-authenticated
     // portal routes deliberately do not enable CORS.
@@ -152,7 +156,11 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
                 }))
                 .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
                 .allow_headers([header::CONTENT_TYPE, HeaderName::from_static("dpop")])
-                .expose_headers([HeaderName::from_static("dpop-nonce"), header::DATE]),
+                .expose_headers([
+                    HeaderName::from_static("dpop-nonce"),
+                    header::DATE,
+                    header::RETRY_AFTER,
+                ]),
         );
     Router::new()
         .merge(metadata)
@@ -288,10 +296,19 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
                     if requests.len() >= 4094 {
                         requests.retain(|_, (started, _)| !expired(started));
                     }
-                    let peer = (ip, String::new());
+                    // Token renewals have their own higher budget so multi-tab
+                    // reconnects do not exhaust interactive sign-in or discovery.
+                    let is_token = request.uri().path() == "/token";
+                    let (peer_limit, origin_limit, bucket_prefix) = if is_token {
+                        (300u32, 1200u32, "token:")
+                    } else {
+                        (120u32, 600u32, "")
+                    };
+                    let peer = (ip, bucket_prefix.to_owned());
                     // Navigations and native clients send no Origin. They are
                     // budgeted per peer only, never in one shared origin bucket.
-                    let origin = (!request_origin.is_empty()).then_some((None, request_origin));
+                    let origin = (!request_origin.is_empty())
+                        .then(|| (None, format!("{bucket_prefix}{request_origin}")));
                     if requests.len() >= 4094
                         && (!requests.contains_key(&peer)
                             || origin
@@ -308,11 +325,11 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
                             window.1 = window.1.saturating_add(1);
                             window.1
                         };
-                        let peer_allowed = count(peer) <= 120;
+                        let peer_allowed = count(peer) <= peer_limit;
                         match origin {
                             Some(origin) => {
                                 let count = count(origin);
-                                peer_allowed && count <= 600
+                                peer_allowed && count <= origin_limit
                             }
                             None => peer_allowed,
                         }

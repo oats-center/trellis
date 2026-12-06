@@ -8,6 +8,12 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.102.1] - 2026-12-06
+
+### Fixed
+
+- **Browser/native transport recovery rate-limit backoff and diagnostics (#236):** Exposed `Retry-After` in `Access-Control-Expose-Headers` on OAuth discovery and `/token` endpoints, separated `POST /token` into its own per-IP/per-origin rate-limit bucket (`300 / 60s` per peer, `1200 / 60s` per origin) so multi-tab reconnects do not exhaust interactive sign-in or discovery, propagated `Retry-After` on HTTP `429` into `AuthError` context across browser and native OAuth clients, prevented `GenerationTransportManager.demandRecovery()` from collapsing rate-limit waits back to `1s`, and surfaced `transport.lastRecoveryFailure()` as the `cause` when `acquireRequestTransport()` or `acquireFor()` times out waiting for verified authority.
+
 ## [0.102.0] - 2026-12-05
 
 ### Added

@@ -15,9 +15,9 @@
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.check.json"
   },
   "dependencies": {
-    "@oatscenter/result": "^0.102.0",
-    "@oatscenter/trellis": "^0.102.0",
-    "@oatscenter/trellis-svelte": "^0.102.0",
+    "@oatscenter/result": "^0.102.1",
+    "@oatscenter/trellis": "^0.102.1",
+    "@oatscenter/trellis-svelte": "^0.102.1",
     "typebox": "^1.1.33",
     "ulid": "^3.0.2"
   },

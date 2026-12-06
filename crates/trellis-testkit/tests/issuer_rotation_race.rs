@@ -515,18 +515,28 @@ async fn a_renewal_auth_limits_leaves_the_native_session_working() {
     let (admin, session) = Admin::sign_in(&mut runtime, "budget-admin").await;
     let (_, client) = admin.connect(Some(session)).await;
 
-    // Others behind this address spend the budget.
+    // Others behind this address spend the /token renewal budget.
+    let mut http = reqwest::Client::builder();
+    for root in runtime.trust_roots() {
+        let pem = std::fs::read(&root).unwrap();
+        http = http.add_root_certificate(reqwest::Certificate::from_pem(&pem).unwrap());
+    }
+    let http = http.build().unwrap();
+    let token_url = format!("{}/token", runtime.trellis_url().trim_end_matches('/'));
     let limited = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            match discover_native_oauth(runtime.trellis_url(), &runtime.trust_roots()).await {
-                Ok(_) => {}
-                Err(trellis_rs::auth::NativeOAuthError::Busy) => return,
-                Err(error) => panic!("discovery failed otherwise: {error:?}"),
+            let response = http.post(&token_url).send().await.unwrap();
+            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return;
             }
         }
     })
     .await;
-    assert!(limited.is_ok(), "Auth never limited the address");
+    assert!(limited.is_ok(), "Auth never limited /token for the address");
+    // Spending the /token budget must not exhaust discovery / interactive sign-in.
+    discover_native_oauth(runtime.trellis_url(), &runtime.trust_roots())
+        .await
+        .expect("discovery stays available when /token is rate-limited");
 
     let refused = client.refresh_authorization_context().await.unwrap_err();
     assert!(

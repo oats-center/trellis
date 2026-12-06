@@ -381,7 +381,16 @@ export class NativeOAuthClient {
       this.auth.setServerClockOffsetMs(this.#clockOffsetMs);
     }
     if (response.ok) return response.data;
-    if (response.status === 429) throw new AuthError({ reason: "OAuthBusy" });
+    if (response.status === 429)
+      throw new AuthError({
+        reason: "OAuthBusy",
+        context: {
+          status: 429,
+          ...(response.retryAfterMs !== undefined
+            ? { retryAfterMs: response.retryAfterMs }
+            : {}),
+        },
+      });
     const failure = z
       .object({ error: z.string(), error_description: z.string().optional() })
       .parse(response.data);

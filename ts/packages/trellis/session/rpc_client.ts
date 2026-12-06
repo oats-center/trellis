@@ -391,7 +391,9 @@ export async function acquireRequestTransport<TA extends RuntimeApi, TRequests>(
               hint: "Wait for verified authority before making another request.",
               method: args.method,
               subject: args.subject,
-              cause: signal.reason,
+              cause: args.signal?.aborted
+                ? signal.reason
+                : (ctx.transport.lastRecoveryFailure?.() ?? signal.reason),
             }),
           );
         };
