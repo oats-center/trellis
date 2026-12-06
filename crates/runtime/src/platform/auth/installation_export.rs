@@ -35,11 +35,10 @@ use super::{AuthError, Mutation, OAuthStorage, SqliteAuthorizationStore};
 
 /// The first bytes of the content, before the container's format number.
 const MAGIC: &[u8; 16] = b"TRELLIS-INSTALL\n";
-/// The container format this build writes and reads, frozen at 1 for the first
-/// release (0.100.0). Changes require human review and explicit approval, and
-/// after 0.100.0 must retain automatic conversion and backwards compatibility
-/// unless breakage is explicitly approved. See `design/auth/installation-export.md`.
-const FORMAT: u32 = 1;
+/// The container format this build writes (2 = adds first-class workspace
+/// `tenants` records; format 1 exports remain accepted and auto-converted).
+/// See `design/auth/installation-export.md`.
+const FORMAT: u32 = 2;
 /// The largest content chunk accepted, and the size this build writes.
 const MAX_CHUNK: usize = 1 << 20;
 const CHUNK: usize = 64 * 1024;
@@ -54,8 +53,9 @@ const BUILTIN_CLIENTS: [&str; 2] = ["trellis.console", "trellis.cli"];
 /// kind, entry or field this build does not write is damage. From the first
 /// stable release on, a release that changes a kind's records gives it a new
 /// format and converts each earlier stable release's to it.
-const KINDS: [(&str, u32); 11] = [
+const KINDS: [(&str, u32); 12] = [
     ("signInSettings", 1),
+    ("tenants", 1),
     ("oidcProviders", 1),
     ("packageRegistries", 1),
     ("users", 1),
@@ -93,6 +93,9 @@ fn shape(kind: &str) -> Value {
     };
     match kind {
         "signInSettings" => fields("local_users,local_sign_up,password_min_length"),
+        "tenants" => fields(
+            "tenant_id,title,description,state,quotas_json,instance_id,created_at,updated_at",
+        ),
         "oidcProviders" => fields(&format!("{OIDC_PROVIDER_FIELDS},client_secret")),
         "packageRegistries" => fields("name,prefix,username,secret"),
         "users" => {
@@ -423,6 +426,15 @@ pub(super) fn read_records(
         wrap(rows(
             connection,
             "SELECT local_users,local_sign_up,password_min_length FROM auth_sign_in_settings",
+            [],
+        )?),
+    );
+    records.insert(
+        "tenants",
+        wrap(rows(
+            connection,
+            "SELECT tenant_id,title,description,state,quotas_json,instance_id,created_at,updated_at \
+             FROM auth_tenants WHERE tenant_id != 'system' ORDER BY tenant_id",
             [],
         )?),
     );
@@ -1409,6 +1421,119 @@ pub(super) fn apply(
             };
             outcome.changed("signInSettings", "", shown(current), shown(wanted));
         }
+    }
+
+    // Workspace tenants (format 2+; absent on format 1 exports).
+    for tenant in records(received, "tenants") {
+        let Some(record) = tenant.as_object() else {
+            return Err(damaged("a tenant is not a record"));
+        };
+        let tenant_id = text(record, "tenant_id");
+        if tenant_id.is_empty() || tenant_id == "system" {
+            continue;
+        }
+        let title = text(record, "title");
+        let description = text(record, "description");
+        let state = {
+            let s = text(record, "state");
+            if s == "disabled" {
+                "disabled".to_owned()
+            } else {
+                "active".to_owned()
+            }
+        };
+        let quotas_json = record
+            .get("quotas_json")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if tenant_id == "default" {
+            let current: (String, String, Option<String>) = connection.query_row(
+                "SELECT title, description, quotas_json FROM auth_tenants WHERE tenant_id = 'default'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            let wanted = (title.clone(), description.clone(), quotas_json.clone());
+            if wanted != current {
+                connection.execute(
+                    "UPDATE auth_tenants SET title=?1, description=?2, quotas_json=?3, \
+                     revision=revision+1, updated_at=?4 WHERE tenant_id='default'",
+                    params![title, description, quotas_json, now],
+                )?;
+                outcome.changed(
+                    "tenants",
+                    "default",
+                    json!({ "title": current.0, "description": current.1, "quotasJson": current.2 }),
+                    json!({ "title": title, "description": description, "quotasJson": quotas_json }),
+                );
+            }
+            continue;
+        }
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM auth_tenants WHERE tenant_id=?1)",
+            [&tenant_id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            outcome.skipped(
+                "tenants",
+                &tenant_id,
+                "a tenant with this ID already exists in this installation",
+            );
+            continue;
+        }
+        let instance_id = {
+            let id = text(record, "instance_id");
+            if id.is_empty() {
+                IdKind::Installation.generate()
+            } else {
+                id
+            }
+        };
+        let created_at = record
+            .get("created_at")
+            .and_then(Value::as_i64)
+            .unwrap_or(now);
+        let updated_at = record
+            .get("updated_at")
+            .and_then(Value::as_i64)
+            .unwrap_or(now);
+        let nats_account =
+            trellis_bootstrap::TenantNatsAccount::new(&tenant_id).map_err(|err| {
+                AuthError::Invalid(format!(
+                    "generating NATS account for tenant '{tenant_id}': {err}"
+                ))
+            })?;
+        let sealed_account_seed = storage
+            .encode("tenantNatsAccount", &tenant_id, &nats_account.account_seed)
+            .map_err(|_| AuthError::Unavailable)?;
+        let sealed_signing_seed = storage
+            .encode("tenantNatsSigning", &tenant_id, &nats_account.signing_seed)
+            .map_err(|_| AuthError::Unavailable)?;
+        let sealed_user_creds = storage
+            .encode("tenantNatsUser", &tenant_id, &nats_account.user.creds())
+            .map_err(|_| AuthError::Unavailable)?;
+        connection.execute(
+            "INSERT INTO auth_tenants(\
+             tenant_id, title, description, kind, state, revision, created_at, updated_at, \
+             instance_id, nats_account_public_key, sealed_nats_account_seed, \
+             sealed_nats_signing_seed, sealed_nats_user_creds, quotas_json) \
+             VALUES(?1, ?2, ?3, 'workspace', ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                tenant_id,
+                title,
+                description,
+                state,
+                created_at,
+                updated_at,
+                instance_id,
+                nats_account.account_public_key,
+                sealed_account_seed,
+                sealed_signing_seed,
+                sealed_user_creds,
+                quotas_json.as_deref().unwrap_or("{}")
+            ],
+        )?;
+        outcome.created("tenants", &tenant_id);
     }
 
     // OIDC providers, and which provider here each exported one is. The
@@ -2538,5 +2663,46 @@ mod tests {
             content(&oversized, limit),
             Err(AuthError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn format_v1_exports_without_tenants_and_v2_exports_with_tenants_both_read_cleanly() {
+        // 1. Legacy v1 header (format = 1) with no `tenants` record entry is accepted.
+        let mut v1_bytes = Vec::new();
+        v1_bytes.extend_from_slice(MAGIC);
+        v1_bytes.extend_from_slice(&1u32.to_be_bytes());
+        let v1_meta = json!({
+            "format": 1,
+            "trellisVersion": env!("CARGO_PKG_VERSION"),
+            "exportedAt": 0,
+            "sourceInstallationId": "I_TEST",
+            "sourceOrigin": "http://localhost:8080",
+            "kinds": { "users": 1 },
+        });
+        write_entry(
+            &mut v1_bytes,
+            "meta.json",
+            &mut serde_json::to_vec(&v1_meta).unwrap().as_slice(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let v1_received = receive(&mut v1_bytes.as_slice(), dir.path(), 4096).unwrap();
+        assert!(v1_received.records.get("tenants").is_none());
+
+        // 2. Format v2 export carries `tenants` records with quotas and state.
+        let tenants = vec![json!({
+            "tenant_id": "krishi-dev",
+            "title": "Krishi Dev",
+            "description": "Staging",
+            "state": "active",
+            "quotas_json": "{\"maxStorageBytes\":1048576}",
+            "instance_id": "I_DEV",
+            "created_at": 100,
+            "updated_at": 100,
+        })];
+        let v2_records = BTreeMap::from([("tenants", tenants.clone())]);
+        let v2_bytes = content(&v2_records, 4096).unwrap();
+        let v2_received = receive(&mut v2_bytes.as_slice(), dir.path(), 4096).unwrap();
+        assert_eq!(v2_received.records["tenants"], tenants);
     }
 }

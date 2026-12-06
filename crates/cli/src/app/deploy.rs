@@ -110,7 +110,7 @@ async fn list_service_updates(
                 cursor: None,
                 limit: Some(100),
             }),
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .try_collect::<Vec<_>>()
         .await
@@ -297,7 +297,7 @@ async fn decide_service_update(
             },
             expected_revision: selected.revision,
             idempotency_key: wire(cli_idempotency_key())?,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?;
@@ -399,11 +399,11 @@ pub(super) fn package_evidence(
                         id,
                         CanonicalMode::Presentation,
                     )?,
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
             })
             .collect::<miette::Result<_>>()?,
-        extra: Default::default(),
+        extra: crate::app::native_auth::active_tenant_extra(),
     })
 }
 
@@ -536,7 +536,7 @@ async fn build_input(
             package: wire(name)?,
             version: (!pinned).then(|| wire(release)).transpose()?,
             digest: pinned.then(|| wire(release)).transpose()?,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?;
@@ -585,7 +585,7 @@ pub(super) async fn registries(
         RegistriesCommand::List => {
             let listed = auth
                 .package_registries_list(&auth_types::AuthEmpty {
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
                 .await
                 .into_diagnostic()?;
@@ -626,7 +626,7 @@ pub(super) async fn registries(
                     Some(auth_types::AuthPackageRegistryCredentials {
                         username: wire(username)?,
                         secret: wire(secret)?,
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                 }
             };
@@ -636,7 +636,7 @@ pub(super) async fn registries(
                     prefix: wire(&args.prefix)?,
                     credentials,
                     idempotency_key: wire(cli_idempotency_key())?,
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
                 .await
                 .into_diagnostic()?;
@@ -654,7 +654,7 @@ pub(super) async fn registries(
             auth.package_registries_remove(&auth_types::AuthPackageRegistryRemoveRequest {
                 name: wire(&name)?,
                 idempotency_key: wire(cli_idempotency_key())?,
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .into_diagnostic()?;
@@ -673,13 +673,13 @@ async fn list_services(format: OutputFormat, args: &SvcListArgs) -> miette::Resu
         trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected.clone())
             .trellis_auth_v1()
             .deployments_list_items(auth_types::AuthPageRequest {
-                tenant_id: None,
+                tenant_id: crate::app::native_auth::active_tenant_id(),
                 search: None,
                 page: Some(trellis_runtime_apis::CursorQuery {
                     cursor: None,
                     limit: Some(100),
                 }),
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .try_filter(|item| {
                 std::future::ready(
@@ -700,13 +700,13 @@ async fn list_devices(format: OutputFormat, args: &DevListArgs) -> miette::Resul
         trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected.clone())
             .trellis_auth_v1()
             .deployments_list_items(auth_types::AuthPageRequest {
-                tenant_id: None,
+                tenant_id: crate::app::native_auth::active_tenant_id(),
                 search: None,
                 page: Some(trellis_runtime_apis::CursorQuery {
                     cursor: None,
                     limit: Some(100),
                 }),
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .try_filter(|item| {
                 std::future::ready(
@@ -752,7 +752,7 @@ async fn create_service(
     let response = trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected)
         .trellis_auth_v1()
         .deployments_create(&auth_types::AuthDeploymentCreateRequest {
-            tenant_id: None,
+            tenant_id: crate::app::native_auth::active_tenant_id(),
             kind: auth_types::AuthDeploymentKind::Service,
             title: wire(id)?,
             participant_id,
@@ -762,7 +762,7 @@ async fn create_service(
                 .acknowledge_unauthenticated_webhooks
                 .then_some(true),
             idempotency_key: wire(cli_idempotency_key())?,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .map_err(shared_api_hint)?;
@@ -799,7 +799,7 @@ async fn create_service_claim(
             instance_title: wire(id)?,
             identity_public_key: wire(&key)?,
             idempotency_key: wire(cli_idempotency_key())?,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?;
@@ -873,7 +873,7 @@ async fn create_device(format: OutputFormat, id: &str, args: &DevCreateArgs) -> 
     let response = trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected)
         .trellis_auth_v1()
         .deployments_create(&auth_types::AuthDeploymentCreateRequest {
-            tenant_id: None,
+            tenant_id: crate::app::native_auth::active_tenant_id(),
             kind: auth_types::AuthDeploymentKind::Device,
             title: wire(id)?,
             participant_id,
@@ -883,7 +883,7 @@ async fn create_device(format: OutputFormat, id: &str, args: &DevCreateArgs) -> 
                 .acknowledge_unauthenticated_webhooks
                 .then_some(true),
             idempotency_key: wire(cli_idempotency_key())?,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .map_err(shared_api_hint)?;
@@ -946,7 +946,7 @@ async fn apply_contract(
             acknowledge_unauthenticated_webhooks: args
                 .acknowledge_unauthenticated_webhooks
                 .then_some(true),
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .map_err(shared_api_hint)?;
@@ -1021,7 +1021,7 @@ async fn toggle_deployment(
         deployment_id: wire(&current["deploymentId"])?,
         expected_revision: wire(&current["revision"])?,
         idempotency_key: wire(cli_idempotency_key())?,
-        extra: Default::default(),
+        extra: crate::app::native_auth::active_tenant_extra(),
     };
     let auth = trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected)
         .trellis_auth_v1();
@@ -1071,7 +1071,7 @@ async fn remove_deployment(
                 deployment_id: wire(&current["deploymentId"])?,
                 expected_revision: wire(&current["revision"])?,
                 idempotency_key: wire(cli_idempotency_key())?,
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .into_diagnostic()?;
@@ -1110,7 +1110,7 @@ async fn service_instances(
                 cursor: None,
                 limit: Some(100),
             }),
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .try_filter(|item| {
             let ended = matches!(
@@ -1131,7 +1131,7 @@ async fn service_instances(
     let health = client
         .trellis_health_v1()
         .inspect(&auth_types::HealthInspectRequest {
-            tenant_id: None,
+            tenant_id: crate::app::native_auth::active_tenant(),
             contract_id: auth_types::HealthInspectRequestContractId(output::field(
                 &deployment,
                 "participantId",
@@ -1140,7 +1140,7 @@ async fn service_instances(
             history_since: None,
             instance_id: None,
             participant_kind: auth_types::HealthInspectRequestParticipantKind::Service,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .ok()
@@ -1347,7 +1347,7 @@ async fn device_instances(
                 cursor: None,
                 limit: Some(100),
             }),
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .try_filter(|item| std::future::ready(args.disabled || item.principal.enabled))
         .try_collect::<Vec<_>>()
@@ -1377,7 +1377,7 @@ async fn provision_service(
                 cursor: None,
                 limit: Some(100),
             }),
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .try_filter(|item| std::future::ready(item.principal.enabled))
         .try_collect::<Vec<_>>()
@@ -1423,7 +1423,7 @@ async fn provision_service(
             identity_public_key: Some(wire(key)?),
             title: wire(id)?,
             idempotency_key: wire(cli_idempotency_key())?,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?;
@@ -1447,7 +1447,7 @@ async fn provision_device(
             identity_public_key: Some(wire(identity.public_identity_key)?),
             title: wire(args.name.as_deref().unwrap_or(id))?,
             idempotency_key: wire(cli_idempotency_key())?,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?;
@@ -1728,13 +1728,13 @@ pub(super) async fn lookup_waiting_claim(id: &str) -> miette::Result<Option<Stri
     let claims = trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected)
         .trellis_auth_v1()
         .service_claims_list_items(auth_types::AuthPageRequest {
-            tenant_id: None,
+            tenant_id: crate::app::native_auth::active_tenant_id(),
             search: None,
             page: Some(trellis_runtime_apis::CursorQuery {
                 cursor: None,
                 limit: Some(100),
             }),
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .try_filter(|claim| {
             std::future::ready(claim.state == auth_types::AuthServiceClaimState::Waiting)
@@ -1836,7 +1836,7 @@ async fn list_deployments(
         .trellis_auth_v1()
         .deployments_get(&auth_types::AuthDeploymentGetRequest {
             deployment_id: wire(deployment_id)?,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         {
@@ -1861,13 +1861,13 @@ async fn list_deployments(
         trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected.clone())
             .trellis_auth_v1()
             .deployments_list_items(auth_types::AuthPageRequest {
-                tenant_id: None,
+                tenant_id: crate::app::native_auth::active_tenant_id(),
                 search: None,
                 page: Some(trellis_runtime_apis::CursorQuery {
                     cursor: None,
                     limit: Some(100),
                 }),
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .try_filter(|item| std::future::ready(item.kind == kind))
             .try_collect::<Vec<_>>()
