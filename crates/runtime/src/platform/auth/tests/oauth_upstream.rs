@@ -374,6 +374,8 @@ staticPasswords:
         display_name: "Alice".to_string().into(),
         password: Some("initial alice password".to_string().into()),
         identities: None,
+        tenant_id: None,
+        initial_role_ids: None,
         idempotency_key: trellis_protocol::model::Ulid::generate_for(
             trellis_protocol::model::IdKind::IdempotencyKey,
         )
@@ -398,6 +400,8 @@ staticPasswords:
         email: Some("admin@example.com".into()),
         password: None,
         identities: None,
+        tenant_id: None,
+        initial_role_ids: None,
         idempotency_key: trellis_protocol::model::Ulid::generate_for(
             trellis_protocol::model::IdKind::IdempotencyKey,
         )
@@ -776,6 +780,8 @@ staticPasswords:
             let reset_request =
                 trellis_runtime_apis::__types::trellis::AuthPasswordResetCreateRequest {
                     user_id: f.principal.parse().unwrap(),
+                    tenant_id: None,
+                    delivery: None,
                     idempotency_key: trellis_protocol::model::Ulid::generate_for(
                         trellis_protocol::model::IdKind::IdempotencyKey,
                     )

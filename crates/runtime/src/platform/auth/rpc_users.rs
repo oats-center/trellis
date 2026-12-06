@@ -112,7 +112,17 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
             });
         }};
     }
-    admin_mutation!(register_users_create, create_user, ManageAccounts);
+    let creator = Arc::clone(&store);
+    provider.register_users_create(move |context, input| {
+        let store = Arc::clone(&creator);
+        async move {
+            let identity =
+                mutation(&context, &input.idempotency_key, None, &input).map_err(rpc_error)?;
+            blocking(move || create_user(&store, &identity, &input, crate::clock::unix_now()))
+                .await
+                .map_err(rpc_error)
+        }
+    });
     admin_mutation!(register_users_update, update_user, ManageAccounts);
     admin_mutation!(register_users_delete, delete_user, ManageAccounts);
     admin_mutation!(
@@ -321,13 +331,8 @@ pub(crate) fn register_user_provider_rpc<P: ParticipantDescriptor>(
     provider.register_users_password_reset_create(move |context, input| {
         let engine = Arc::clone(&resets);
         async move {
-            let identity = mutation(
-                &context,
-                &input.idempotency_key,
-                Some(Administration::ManageAccounts),
-                &input,
-            )
-            .map_err(rpc_error)?;
+            let identity =
+                mutation(&context, &input.idempotency_key, None, &input).map_err(rpc_error)?;
             let requester_session = context
                 .request()
                 .verified_request()
@@ -1347,11 +1352,29 @@ pub(super) fn create_user(
         &audit,
         now,
         |connection| {
-            SqliteAuthorizationStore::require_administration(
+            let is_system_account_admin = SqliteAuthorizationStore::holds_system_administration(
                 connection,
                 &identity.actor,
                 Administration::ManageAccounts,
             )?;
+            let allowed_tenants = if is_system_account_admin {
+                std::collections::BTreeSet::new()
+            } else {
+                let tenants = SqliteAuthorizationStore::administered_tenants_for(
+                    connection,
+                    &identity.actor,
+                    Administration::ManagePrincipals,
+                )?;
+                if tenants.is_empty() {
+                    return Err(AuthError::Denied);
+                }
+                if let Some(tid) = input.tenant_id.as_ref() {
+                    if !tenants.contains(tid.as_ref()) {
+                        return Err(AuthError::Denied);
+                    }
+                }
+                tenants
+            };
             // A chosen ID keeps a user's identity from another installation.
             // A revoked principal's row stays as the audit's tombstone, so an
             // ID any principal ever had is refused, never reused.
@@ -1409,8 +1432,46 @@ pub(super) fn create_user(
                     )?;
                 }
             }
+            if let Some(initial_roles) = input.initial_role_ids.as_deref() {
+                if !initial_roles.is_empty() {
+                    let target_tenant = input
+                        .tenant_id
+                        .as_ref()
+                        .map(|t| t.as_ref().to_owned())
+                        .unwrap_or_else(|| "default".into());
+                    if !is_system_account_admin
+                        && (target_tenant == "system" || !allowed_tenants.contains(&target_tenant))
+                    {
+                        return Err(AuthError::Denied);
+                    }
+                    for role_id in initial_roles {
+                        let role_id_str = requested_id(role_id, &[IdKind::Role])?;
+                        let role_tenant: Option<String> = connection
+                            .query_row(
+                                "SELECT tenant_id FROM auth_roles WHERE role_id=?1 AND state='active'",
+                                [&role_id_str],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        let Some(role_tenant) = role_tenant else {
+                            return Err(AuthError::NotFound(format!("no active role {role_id_str}")));
+                        };
+                        if !is_system_account_admin && role_tenant != target_tenant {
+                            return Err(AuthError::Denied);
+                        }
+                        let (gen_id, _): (u64, u64) =
+                            super::policy::role(connection, &role_id_str)?;
+                        connection.execute(
+                            "INSERT OR IGNORE INTO auth_role_assignments(\
+                             principal_id, role_id, role_generation, revision, expires_at, created_at) \
+                             VALUES(?1, ?2, ?3, 1, NULL, ?4)",
+                            params![principal, role_id_str, gen_id, now],
+                        )?;
+                    }
+                }
+            }
             Ok(AuthUserGetResponse {
-                user: read_user(store, connection, &principal, true)?,
+                user: read_user(store, connection, &principal, is_system_account_admin)?,
                 extra: Default::default(),
             })
         },

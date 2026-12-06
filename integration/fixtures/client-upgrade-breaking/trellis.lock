@@ -4,13 +4,13 @@ root = "localhost/client-upgrade-fixture"
 [[packages]]
 id = "localhost/client-upgrade-fixture"
 version = "0.100.0"
-digest = "fJ5nsy3gQNo6YyyoFDcJ71CxLOwQ24zdCEksKUinnmk"
-distribution-digest = "sha256:5ec387331536c31e4e7bfddf0c112135291cf005b82ecedd4747e1040ea05fde"
+digest = "aHp_06sMH9Ctkq8Vy4YRxV34VxmsievJlJiFhWfhga0"
+distribution-digest = "sha256:5fc42633a907315146afd040fc5644bb6fdfca48ccef7d0a37073595d8fa356d"
 
 [[packages.dependencies]]
 id = "trellis"
 version = "0.102.0"
-digest = "bD82-m1gBHlzxO2wFojwzzwifaG0a2o_mkPs3O7Woh8"
+digest = "cfIbWHBsQxq_DCcrmpo8VmhidJb8GZ-13vZclCPqyXQ"
 
 [packages.source]
 kind = "path"
@@ -19,8 +19,8 @@ path = "."
 [[packages]]
 id = "trellis"
 version = "0.102.0"
-digest = "bD82-m1gBHlzxO2wFojwzzwifaG0a2o_mkPs3O7Woh8"
-distribution-digest = "sha256:52b1473f135a38407d962350c0dfe540eb64ca09dde72aa962260209f5a18801"
+digest = "cfIbWHBsQxq_DCcrmpo8VmhidJb8GZ-13vZclCPqyXQ"
+distribution-digest = "sha256:6b11ed28eb7c5ea11f0d434f46b70dc8f41115922ce5c7fb77a8bd68ce14b966"
 dependencies = []
 
 [packages.source]

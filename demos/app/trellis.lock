@@ -4,8 +4,8 @@ root = "localhost/demo-app"
 [[packages]]
 id = "localhost/demo-app"
 version = "1.0.0"
-digest = "L9VI8CQsCa6G0yZqJPAUIrZlajP0vZxsF_WG2YsXbJ8"
-distribution-digest = "sha256:8362e0ea1b6f76c8fab1804bf4d46e913068c79d391acf5c598cc25cbf62355b"
+digest = "XOKLukSWW6yUCwQ8XaKfhsLa6g-RbJuLKYMSIV_WuyI"
+distribution-digest = "sha256:7a370bce957f44ddaeeb630d31f2a980ac71c8693f7e7769ed9ad90a59d6023c"
 
 [[packages.dependencies]]
 id = "localhost/demo-service"
@@ -15,7 +15,7 @@ digest = "5S7RslTMMzoGW3pPH1gd7P6auGREQJeN_Gi0ZSjRda0"
 [[packages.dependencies]]
 id = "trellis"
 version = "0.102.0"
-digest = "bD82-m1gBHlzxO2wFojwzzwifaG0a2o_mkPs3O7Woh8"
+digest = "cfIbWHBsQxq_DCcrmpo8VmhidJb8GZ-13vZclCPqyXQ"
 
 [packages.source]
 kind = "path"
@@ -35,8 +35,8 @@ path = "../ts/service"
 [[packages]]
 id = "trellis"
 version = "0.102.0"
-digest = "bD82-m1gBHlzxO2wFojwzzwifaG0a2o_mkPs3O7Woh8"
-distribution-digest = "sha256:52b1473f135a38407d962350c0dfe540eb64ca09dde72aa962260209f5a18801"
+digest = "cfIbWHBsQxq_DCcrmpo8VmhidJb8GZ-13vZclCPqyXQ"
+distribution-digest = "sha256:6b11ed28eb7c5ea11f0d434f46b70dc8f41115922ce5c7fb77a8bd68ce14b966"
 dependencies = []
 
 [packages.source]

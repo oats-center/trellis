@@ -759,6 +759,8 @@ fn roles_marked_for_new_users_are_given_to_users_created_afterwards() {
             display_name: username.to_string().into(),
             password: None,
             identities: None,
+            tenant_id: None,
+            initial_role_ids: None,
             idempotency_key: trellis_protocol::model::Ulid::generate_for(
                 trellis_protocol::model::IdKind::IdempotencyKey,
             )

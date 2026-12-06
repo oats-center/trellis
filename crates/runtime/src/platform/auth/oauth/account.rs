@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 use trellis_runtime_apis::__types::trellis::{
-    AuthIdentityLinkCreateRequest, AuthIdentityLinkCreateResponse, AuthPasswordResetCreateRequest,
-    AuthPasswordResetCreateResponse,
+    AuthAccountFlowRequested, AuthIdentityLinkCreateRequest, AuthIdentityLinkCreateResponse,
+    AuthPasswordResetCreateRequest, AuthPasswordResetCreateResponse, AuthPasswordResetDelivery,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -47,6 +47,12 @@ enum PasswordResetAuthority {
     /// An administrator who manages accounts made the link. It keeps working
     /// after they sign out, while they still manage the account.
     Administrator,
+    /// A Workspace Admin holding `users.manage` in one or more workspace tenants
+    /// initiated the reset (either direct token for an isolated user, or blind notify).
+    WorkspaceAdministrator {
+        tenant_id: Option<String>,
+        notify: bool,
+    },
     LocalOperator,
 }
 
@@ -82,14 +88,29 @@ fn reset_requester(
     connection: &Connection,
     actor: &str,
     session: &str,
+    is_system_account_admin: bool,
     now: i64,
 ) -> Result<(), AuthError> {
     use super::super::{authorization_sessions::credential_snapshot, Credential};
-    SqliteAuthorizationStore::require_administration(
-        connection,
-        actor,
-        Administration::ManageAccounts,
-    )?;
+    let required_cap = if is_system_account_admin {
+        SqliteAuthorizationStore::require_administration(
+            connection,
+            actor,
+            Administration::ManageAccounts,
+        )?;
+        Administration::ManageAccounts.capability_id()
+    } else {
+        if SqliteAuthorizationStore::administered_tenants_for(
+            connection,
+            actor,
+            Administration::ManagePrincipals,
+        )?
+        .is_empty()
+        {
+            return Err(AuthError::Denied);
+        }
+        Administration::ManagePrincipals.capability_id()
+    };
     let (grant, identity): (Option<String>, Option<String>) = connection
         .query_row(
             "SELECT oauth_grant_id,identity_key_id \
@@ -109,9 +130,11 @@ fn reset_requester(
     };
     let current = credential_snapshot(connection, &credential, now)?;
     if current.principal_id != actor
-        || !current.approved.iter().flatten().any(|capability| {
-            capability.capability_id == Administration::ManageAccounts.capability_id()
-        })
+        || !current
+            .approved
+            .iter()
+            .flatten()
+            .any(|capability| capability.capability_id == required_cap)
     {
         return Err(AuthError::Denied);
     }
@@ -181,7 +204,18 @@ pub(crate) fn create_reset(
         input,
         now,
         |connection| {
-            reset_requester(connection, &identity.actor, requester_session, now)?;
+            let is_system_account_admin = SqliteAuthorizationStore::holds_system_administration(
+                connection,
+                &identity.actor,
+                super::super::Administration::ManageAccounts,
+            )?;
+            reset_requester(
+                connection,
+                &identity.actor,
+                requester_session,
+                is_system_account_admin,
+                now,
+            )?;
             let target = requested_id(&input.user_id, &[trellis_protocol::model::IdKind::User])?;
             let protected: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 \
@@ -193,7 +227,41 @@ pub(crate) fn create_reset(
             if protected {
                 return Err(AuthError::Denied);
             }
-            SqliteAuthorizationStore::require_account_access(connection, &identity.actor, &target)?;
+            let delivery = input
+                .delivery
+                .clone()
+                .unwrap_or(AuthPasswordResetDelivery::Token);
+            if !is_system_account_admin {
+                let allowed_tenants = SqliteAuthorizationStore::administered_tenants_for(
+                    connection,
+                    &identity.actor,
+                    super::super::Administration::ManagePrincipals,
+                )?;
+                if allowed_tenants.is_empty() {
+                    return Err(AuthError::Denied);
+                }
+                if let Some(tid) = input.tenant_id.as_ref() {
+                    if !allowed_tenants.contains(tid.as_ref()) {
+                        return Err(AuthError::Denied);
+                    }
+                }
+                if delivery == AuthPasswordResetDelivery::Token
+                    && SqliteAuthorizationStore::user_has_access_outside_tenants(
+                        connection,
+                        &target,
+                        &allowed_tenants,
+                        now,
+                    )?
+                {
+                    return Err(AuthError::Denied);
+                }
+            } else {
+                SqliteAuthorizationStore::require_account_access(
+                    connection,
+                    &identity.actor,
+                    &target,
+                )?;
+            }
             let (username, version): (Option<String>, Option<u64>) = connection
                 .query_row(
                     "SELECT coalesce(c.normalized_username,(SELECT provider_subject \
@@ -213,7 +281,14 @@ pub(crate) fn create_reset(
             let token = token()?;
             let payload = Payload {
                 actor: identity.actor.clone(),
-                reset_authority: Some(PasswordResetAuthority::Administrator),
+                reset_authority: Some(if is_system_account_admin {
+                    PasswordResetAuthority::Administrator
+                } else {
+                    PasswordResetAuthority::WorkspaceAdministrator {
+                        tenant_id: input.tenant_id.as_ref().map(|t| t.as_ref().to_owned()),
+                        notify: delivery == AuthPasswordResetDelivery::Notify,
+                    }
+                }),
                 username: Some(username),
                 credential_version: version,
                 provider_revision: None,
@@ -221,7 +296,7 @@ pub(crate) fn create_reset(
                 handoff: None,
             };
             let expires = now + ADMINISTRATOR_LINK_SECONDS;
-            insert(
+            let flow_id = insert(
                 connection,
                 &token,
                 "password_reset",
@@ -231,9 +306,45 @@ pub(crate) fn create_reset(
                 now,
                 Some(expires),
             )?;
+            let expires_at = super::super::sqlite::timestamp(expires)?;
+            let response_token = if delivery == AuthPasswordResetDelivery::Notify {
+                let profile = super::super::profiles::read(connection, &target)?;
+                let event = AuthAccountFlowRequested {
+                    event_id: trellis_protocol::model::IdKind::Event
+                        .generate()
+                        .parse()
+                        .map_err(|_| AuthError::Unavailable)?,
+                    occurred_at: super::super::sqlite::timestamp(now)?,
+                    flow_id: flow_id.clone(),
+                    kind: "password_reset".into(),
+                    principal_id: input.user_id,
+                    email: profile.email,
+                    display_name: Some(profile.display_name),
+                    tenant_id: input.tenant_id.clone(),
+                    expires_at: expires_at.clone(),
+                    extra: Default::default(),
+                };
+                super::super::revocation::enqueue_effect(
+                    connection,
+                    "event",
+                    &serde_json::json!({
+                        "subject": <trellis_runtime_apis::apis::trellis_auth_v1::events::AccountFlowRequested as trellis_rs::client::EventDescriptor>::SUBJECT,
+                        "descriptor": <trellis_runtime_apis::apis::trellis_auth_v1::events::AccountFlowRequested as trellis_rs::client::EventDescriptor>::descriptor_identity()
+                            .map_err(|_| AuthError::Unavailable)?,
+                        "event": event,
+                    }),
+                    None,
+                    now,
+                )?;
+                String::new()
+            } else {
+                token
+            };
             let response = AuthPasswordResetCreateResponse {
-                token,
-                expires_at: super::super::sqlite::timestamp(expires)?,
+                token: response_token,
+                expires_at,
+                delivery: Some(delivery),
+                flow_id: Some(flow_id),
                 extra: Default::default(),
             };
             storage
@@ -409,14 +520,15 @@ fn insert(
     payload: &Payload,
     now: i64,
     expires_at: Option<i64>,
-) -> Result<(), AuthError> {
+) -> Result<String, AuthError> {
+    let flow_id = trellis_protocol::model::IdKind::AccountFlow.generate();
     connection.execute(
         "INSERT INTO auth_account_flows(flow_id,kind,token_hash,\
         target_principal_id,target_provider_id,payload_json,state,created_at,\
         expires_at,version) \
         VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?8,1)",
         params![
-            trellis_protocol::model::IdKind::AccountFlow.generate(),
+            flow_id,
             kind,
             hash(token),
             target,
@@ -426,7 +538,7 @@ fn insert(
             expires_at
         ],
     )?;
-    Ok(())
+    Ok(flow_id)
 }
 
 /// Validate exact current portal-user continuity before leaving for upstream reauthentication.
@@ -525,6 +637,33 @@ pub(crate) fn complete_reset(
                     &action.payload.actor,
                     &action.target,
                 )?;
+            }
+            Some(PasswordResetAuthority::WorkspaceAdministrator { tenant_id, notify }) => {
+                if protected {
+                    return Err(AuthError::Denied);
+                }
+                let allowed_tenants = SqliteAuthorizationStore::administered_tenants_for(
+                    connection,
+                    &action.payload.actor,
+                    Administration::ManagePrincipals,
+                )?;
+                if allowed_tenants.is_empty()
+                    || tenant_id
+                        .as_deref()
+                        .is_some_and(|tid| !allowed_tenants.contains(tid))
+                {
+                    return Err(AuthError::Denied);
+                }
+                if !*notify
+                    && SqliteAuthorizationStore::user_has_access_outside_tenants(
+                        connection,
+                        &action.target,
+                        &allowed_tenants,
+                        now,
+                    )?
+                {
+                    return Err(AuthError::Denied);
+                }
             }
             Some(PasswordResetAuthority::LocalOperator)
                 if action.payload.actor == action.target => {}
