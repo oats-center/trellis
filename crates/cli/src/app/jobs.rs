@@ -73,7 +73,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
                 )
             };
             let input = JobsQueryRequest {
-                tenant_id: None,
+                tenant_id: crate::app::native_auth::active_tenant(),
                 group_by: None,
                 page: page(&args.page),
                 queue_key: None,
@@ -85,7 +85,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
                 trigger: None,
                 r#type: args.job_type.map(JobsQueryRequestType),
                 window: None,
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             };
             if args.page.all {
                 let items = client.query_items(input);
@@ -112,9 +112,9 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
         JobsCommand::Inspect(args) => {
             let response = client
                 .inspect(&JobsInspectRequest {
-                    tenant_id: None,
+                    tenant_id: crate::app::native_auth::active_tenant(),
                     id: JobsInspectRequestId(args.id),
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
                 .await
                 .map_err(|error| miette::miette!("{error}"))?;
@@ -137,7 +137,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
                 .retry(&JobsRetryRequest {
                     id: JobsRetryRequestId(args.id),
                     reason: args.reason.map(JobsRetryRequestReason),
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
                 .await
                 .map_err(|error| miette::miette!("{error}"))?;
@@ -152,7 +152,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
                 .cancel(&JobsCancelRequest {
                     id: JobsCancelRequestId(args.id),
                     reason: args.reason.map(JobsCancelRequestReason),
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
                 .await
                 .map_err(|error| miette::miette!("{error}"))?;
@@ -164,12 +164,12 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
         JobsCommand::Dlq(dlq) => match dlq {
             JobsDlqCommand::List(args) => {
                 let input = JobsListDLQRequest {
-                    tenant_id: None,
+                    tenant_id: crate::app::native_auth::active_tenant(),
                     page: page(&args.page),
                     service: args.service.map(JobsListDLQRequestService),
                     since: args.since,
                     r#type: args.job_type.map(JobsListDLQRequestType),
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 };
                 if args.page.all {
                     let items = client.list_dlq_items(input);
@@ -203,7 +203,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
                     .replay_dlq(&JobsReplayDLQRequest {
                         id: JobsReplayDLQRequestId(args.id),
                         reason: args.reason.map(JobsReplayDLQRequestReason),
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .map_err(|error| miette::miette!("{error}"))?;
@@ -218,7 +218,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
                     .dismiss_dlq(&JobsDismissDLQRequest {
                         id: JobsDismissDLQRequestId(args.id),
                         reason: args.reason.map(JobsDismissDLQRequestReason),
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .map_err(|error| miette::miette!("{error}"))?;
@@ -232,11 +232,11 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
             JobsSchedulesCommand::List(args) => {
                 let response = client
                     .list_schedules(&JobsListSchedulesRequest {
-                        tenant_id: None,
+                        tenant_id: crate::app::native_auth::active_tenant(),
                         service: args.service,
                         job_type: args.job_type,
                         paused: args.paused,
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .map_err(|error| miette::miette!("{error}"))?;
@@ -259,7 +259,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
                         service: args.service,
                         job_type: args.job_type,
                         deployment_id: args.deployment,
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .map_err(|error| miette::miette!("{error}"))?;
@@ -289,7 +289,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
                         service: args.service,
                         job_type: args.job_type,
                         deployment_id: args.deployment,
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .map_err(|error| miette::miette!("{error}"))?;
@@ -305,7 +305,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
                         service: args.service,
                         job_type: args.job_type,
                         deployment_id: args.deployment,
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .map_err(|error| miette::miette!("{error}"))?;
@@ -322,7 +322,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
                         job_type: args.job_type,
                         deployment_id: args.deployment,
                         reason: args.reason,
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .map_err(|error| miette::miette!("{error}"))?;
@@ -342,7 +342,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
                         cron: args.cron,
                         timezone: args.timezone,
                         every_ms: args.every_ms.map(Uint64),
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .map_err(|error| miette::miette!("{error}"))?;
@@ -358,7 +358,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
                         service: args.service,
                         job_type: args.job_type,
                         deployment_id: args.deployment,
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .map_err(|error| miette::miette!("{error}"))?;

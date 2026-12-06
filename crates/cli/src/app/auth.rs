@@ -92,13 +92,13 @@ pub(super) async fn clients(format: OutputFormat, command: ClientsCommand) -> mi
         ClientsCommand::List { cursor } => {
             let page = auth
                 .o_auth_clients_list(&auth_types::AuthPageRequest {
-                    tenant_id: None,
+                    tenant_id: crate::app::native_auth::active_tenant_id(),
                     search: None,
                     page: Some(trellis_runtime_apis::CursorQuery {
                         cursor,
                         limit: Some(100),
                     }),
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
                 .await
                 .into_diagnostic()?;
@@ -121,7 +121,7 @@ pub(super) async fn clients(format: OutputFormat, command: ClientsCommand) -> mi
             let response = auth
                 .o_auth_clients_get(&auth_types::AuthOAuthClientGetRequest {
                     client_id: wire(client_id)?,
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
                 .await
                 .into_diagnostic()?;
@@ -185,7 +185,7 @@ pub(super) async fn clients(format: OutputFormat, command: ClientsCommand) -> mi
             let current = auth
                 .o_auth_clients_get(&auth_types::AuthOAuthClientGetRequest {
                     client_id: wire(&client_id)?,
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
                 .await
                 .into_diagnostic()?
@@ -196,7 +196,7 @@ pub(super) async fn clients(format: OutputFormat, command: ClientsCommand) -> mi
             let client = auth
                 .o_auth_clients_get(&auth_types::AuthOAuthClientGetRequest {
                     client_id: wire(&args.client_id)?,
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
                 .await
                 .into_diagnostic()?
@@ -212,11 +212,11 @@ pub(super) async fn clients(format: OutputFormat, command: ClientsCommand) -> mi
                             args.no_providers,
                             client.sign_up.providers,
                         ),
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     },
                     expected_revision: client.revision,
                     idempotency_key: wire(cli_idempotency_key())?,
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
                 .await
                 .into_diagnostic()?;
@@ -236,7 +236,7 @@ pub(super) async fn clients(format: OutputFormat, command: ClientsCommand) -> mi
                 client_id: wire(args.client_id)?,
                 expected_revision: wire(args.expected_revision.to_string())?,
                 idempotency_key: wire(cli_idempotency_key())?,
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             };
             let response = if enable {
                 auth.o_auth_clients_enable(&request)
@@ -263,7 +263,7 @@ pub(super) async fn clients(format: OutputFormat, command: ClientsCommand) -> mi
                     client_id: wire(args.client_id)?,
                     expected_revision: wire(args.expected_revision.to_string())?,
                     idempotency_key: wire(cli_idempotency_key())?,
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
                 .await
                 .into_diagnostic()?;
@@ -717,7 +717,7 @@ async fn save_client(
                 .map_or(0, |client| client.revision.0 .0)
                 .into(),
             idempotency_key: wire(cli_idempotency_key())?,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?
@@ -731,11 +731,11 @@ async fn save_client(
                 sign_up: auth_types::AuthOAuthClientSignUp {
                     password: sign_up_password,
                     providers: sign_up_providers,
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 },
                 expected_revision: client.revision,
                 idempotency_key: wire(cli_idempotency_key())?,
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .map_err(|error| {
@@ -774,13 +774,13 @@ pub(super) async fn apis(format: OutputFormat, command: ApisCommand) -> miette::
         ApisCommand::List { cursor } => {
             let page = auth
                 .apis_list(&auth_types::AuthPageRequest {
-                    tenant_id: None,
+                    tenant_id: crate::app::native_auth::active_tenant_id(),
                     search: None,
                     page: Some(trellis_runtime_apis::CursorQuery {
                         cursor,
                         limit: Some(100),
                     }),
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
                 .await
                 .into_diagnostic()?;
@@ -803,7 +803,7 @@ pub(super) async fn apis(format: OutputFormat, command: ApisCommand) -> miette::
             let response = auth
                 .apis_get(&auth_types::AuthApiGetRequest {
                     api_id: wire(api_id)?,
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
                 .await
                 .into_diagnostic()?;
@@ -869,7 +869,7 @@ pub(super) async fn apis(format: OutputFormat, command: ApisCommand) -> miette::
                     auth.apis_review(&auth_types::AuthApiReviewRequest {
                         api_id: wire(api_id)?,
                         package_evidence: participant.package_evidence.clone(),
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .into_diagnostic()?
@@ -916,7 +916,7 @@ pub(super) async fn apis(format: OutputFormat, command: ApisCommand) -> miette::
                     .apis_review(&auth_types::AuthApiReviewRequest {
                         api_id: wire(api_id)?,
                         package_evidence: participant.package_evidence.clone(),
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .into_diagnostic()?
@@ -925,7 +925,7 @@ pub(super) async fn apis(format: OutputFormat, command: ApisCommand) -> miette::
                     let current = auth
                         .apis_get(&auth_types::AuthApiGetRequest {
                             api_id: wire(api_id)?,
-                            extra: Default::default(),
+                            extra: crate::app::native_auth::active_tenant_extra(),
                         })
                         .await
                         .into_diagnostic()?;
@@ -958,7 +958,7 @@ pub(super) async fn apis(format: OutputFormat, command: ApisCommand) -> miette::
                         role_edits: Vec::new(),
                         mapping_edits: Vec::new(),
                         idempotency_key: wire(cli_idempotency_key())?,
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .into_diagnostic()?;
@@ -1052,7 +1052,7 @@ async fn force_replace_from_source(
             .apis_review(&auth_types::AuthApiReviewRequest {
                 api_id: wire(api_id)?,
                 package_evidence: participant.package_evidence.clone(),
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .into_diagnostic()?
@@ -1068,7 +1068,7 @@ async fn force_replace_from_source(
         let current = auth
             .apis_get(&auth_types::AuthApiGetRequest {
                 api_id: wire(api_id)?,
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .into_diagnostic()?;
@@ -1108,7 +1108,7 @@ async fn force_replace_from_source(
                 role_edits: Vec::new(),
                 mapping_edits: Vec::new(),
                 idempotency_key: wire(cli_idempotency_key())?,
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .into_diagnostic()?,
@@ -1223,7 +1223,7 @@ pub(super) async fn sign_in(format: OutputFormat, command: SignInCommand) -> mie
     }
     let current = auth
         .sign_in_settings_get(&auth_types::AuthEmpty {
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?;
@@ -1247,7 +1247,7 @@ pub(super) async fn sign_in(format: OutputFormat, command: SignInCommand) -> mie
                 ),
                 expected_revision: current.revision,
                 idempotency_key: wire(cli_idempotency_key())?,
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .into_diagnostic()?
@@ -1301,7 +1301,7 @@ async fn providers_command(
             idempotency_key: trellis_protocol::model::Ulid::parse(&cli_idempotency_key())
                 .expect("generated ULIDs are canonical")
                 .into(),
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         };
     let action = match &command {
         ProvidersCommand::Add(_) => "added",
@@ -1317,13 +1317,13 @@ async fn providers_command(
             loop {
                 let page = auth
                     .oidc_providers_list(&auth_types::AuthPageRequest {
-                        tenant_id: None,
+                        tenant_id: crate::app::native_auth::active_tenant_id(),
                         search: None,
                         page: Some(trellis_runtime_apis::CursorQuery {
                             cursor,
                             limit: Some(100),
                         }),
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .into_diagnostic()?;
@@ -1447,7 +1447,7 @@ async fn providers_command(
                 authorization_parameters: Some(authorization_parameters(args.authorization_params)),
                 expected_revision: 0u64.into(),
                 idempotency_key: wire(cli_idempotency_key())?,
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .into_diagnostic()?
@@ -1492,7 +1492,7 @@ async fn providers_command(
                 }),
                 expected_revision: current.revision.0,
                 idempotency_key: wire(cli_idempotency_key())?,
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .into_diagnostic()?
@@ -1608,7 +1608,7 @@ fn authorization_parameters(
         .map(|(name, value)| auth_types::AuthOIDCAuthorizationParameter {
             name,
             value,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .collect()
 }
@@ -1652,7 +1652,7 @@ pub(super) async fn theme(format: OutputFormat, command: ThemeCommand) -> miette
     let current = auth
         .portal_themes_get(&auth_types::AuthPortalThemeGetRequest {
             client_id: client.clone().map(Into::into),
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?;
@@ -1690,7 +1690,7 @@ pub(super) async fn theme(format: OutputFormat, command: ThemeCommand) -> miette
                             .to_string(),
                     )?,
                     idempotency_key: wire(cli_idempotency_key())?,
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
                 .await
                 .into_diagnostic()?;
@@ -1843,13 +1843,13 @@ async fn users_list_command(format: OutputFormat) -> miette::Result<()> {
     loop {
         let page = auth
             .users_list(&auth_types::AuthPageRequest {
-                tenant_id: None,
+                tenant_id: crate::app::native_auth::active_tenant_id(),
                 search: None,
                 page: Some(trellis_runtime_apis::CursorQuery {
                     cursor,
                     limit: Some(100),
                 }),
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .into_diagnostic()?;
@@ -1952,7 +1952,7 @@ async fn oidc_sign_in(
         // authority to manage the providers themselves.
         let choices = auth
             .users_identity_link_providers(&auth_types::AuthEmpty {
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .into_diagnostic()?
@@ -2013,9 +2013,9 @@ async fn users_find_command(format: OutputFormat, args: &UserIdentityArgs) -> mi
             identity: Some(auth_types::AuthUserFindIdentity {
                 provider_id: wire(&provider)?,
                 subject,
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             }),
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?
@@ -2058,7 +2058,7 @@ async fn users_identity_command(
     let identity = auth_types::AuthUserFindIdentity {
         provider_id: wire(&provider)?,
         subject: subject.clone(),
-        extra: Default::default(),
+        extra: crate::app::native_auth::active_tenant_extra(),
     };
     let found = if unlink {
         auth.users_identities_unlink(&auth_types::AuthUserIdentitiesUnlinkRequest {
@@ -2066,7 +2066,7 @@ async fn users_identity_command(
             identity,
             expected_revision: account.principal.revision,
             idempotency_key: wire(cli_idempotency_key())?,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?
@@ -2076,7 +2076,7 @@ async fn users_identity_command(
             identity,
             expected_revision: account.principal.revision,
             idempotency_key: wire(cli_idempotency_key())?,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?
@@ -2180,14 +2180,14 @@ async fn users_create_command(format: OutputFormat, args: &UserCreateArgs) -> mi
                     Ok::<_, miette::Report>(vec![auth_types::AuthUserFindIdentity {
                         provider_id: wire(provider)?,
                         subject: subject.clone(),
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     }])
                 })
                 .transpose()?,
-            tenant_id: None,
+            tenant_id: crate::app::native_auth::active_tenant_id(),
             initial_role_ids: None,
             idempotency_key: wire(cli_idempotency_key())?,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?
@@ -2199,10 +2199,10 @@ async fn users_create_command(format: OutputFormat, args: &UserCreateArgs) -> mi
         let flow = auth
             .users_password_reset_create(&auth_types::AuthPasswordResetCreateRequest {
                 user_id: user.principal_id,
-                tenant_id: None,
+                tenant_id: crate::app::native_auth::active_tenant_id(),
                 delivery: None,
                 idempotency_key: wire(cli_idempotency_key())?,
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .into_diagnostic()?;
@@ -2217,7 +2217,7 @@ async fn users_create_command(format: OutputFormat, args: &UserCreateArgs) -> mi
     let passwords_off = setup_flow.is_some()
         && auth
             .sign_in_settings_get(&auth_types::AuthEmpty {
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .is_ok_and(|response| !response.settings.local_users);
@@ -2287,7 +2287,7 @@ async fn users_edit_command(format: OutputFormat, args: &UserEditArgs) -> miette
             expected_revision: account.principal.revision,
             user_id: current.principal_id,
             idempotency_key: wire(cli_idempotency_key())?,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?
@@ -2318,7 +2318,7 @@ async fn users_delete_command(format: OutputFormat, args: &UserRefArgs) -> miett
         user_id: current.principal_id,
         expected_revision: account.principal.revision,
         idempotency_key: wire(cli_idempotency_key())?,
-        extra: Default::default(),
+        extra: crate::app::native_auth::active_tenant_extra(),
     })
     .await
     .into_diagnostic()?;
@@ -2371,13 +2371,13 @@ async fn all_roles(
     loop {
         let page = auth
             .roles_list(&auth_types::AuthPageRequest {
-                tenant_id: None,
+                tenant_id: crate::app::native_auth::active_tenant_id(),
                 search: None,
                 page: Some(trellis_runtime_apis::CursorQuery {
                     cursor,
                     limit: Some(100),
                 }),
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .into_diagnostic()?;
@@ -2451,7 +2451,7 @@ async fn resolve_user(
         return match auth
             .users_get(&auth_types::AuthUserGetRequest {
                 user_id: wire(typed)?,
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
         {
@@ -2479,13 +2479,13 @@ async fn resolve_user(
         // was typed; only an exact one names a user.
         let page = auth
             .users_list(&auth_types::AuthPageRequest {
-                tenant_id: None,
+                tenant_id: crate::app::native_auth::active_tenant_id(),
                 search: Some(wire(typed)?),
                 page: Some(trellis_runtime_apis::CursorQuery {
                     cursor,
                     limit: Some(100),
                 }),
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .into_diagnostic()?;
@@ -2594,7 +2594,7 @@ async fn current_assignments(
                     cursor,
                     limit: Some(100),
                 }),
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             })
             .await
             .into_diagnostic()?;
@@ -2646,7 +2646,7 @@ async fn full_capability_ids(
             }),
             api_id: None,
             search: None,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .map_ok(|capability| capability.identity.capability_id.to_string())
         .try_collect::<std::collections::BTreeSet<_>>()
@@ -2726,7 +2726,7 @@ async fn roles_create_command(format: OutputFormat, args: &RoleCreateArgs) -> mi
     let capabilities = full_capability_ids(&auth, &capabilities).await?;
     let role = auth
         .roles_put(&auth_types::AuthRolePutRequest {
-            tenant_id: None,
+            tenant_id: crate::app::native_auth::active_tenant_id(),
             role_id: None,
             expected_revision: 0u64.into(),
             idempotency_key: wire(cli_idempotency_key())?,
@@ -2734,7 +2734,7 @@ async fn roles_create_command(format: OutputFormat, args: &RoleCreateArgs) -> mi
             description: wire(&description)?,
             capability_ids: wire(&capabilities)?,
             assign_to_new_users: new_users,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?
@@ -2757,7 +2757,7 @@ async fn roles_edit_command(format: OutputFormat, args: &RoleEditArgs) -> miette
     };
     let role = auth
         .roles_put(&auth_types::AuthRolePutRequest {
-            tenant_id: None,
+            tenant_id: crate::app::native_auth::active_tenant_id(),
             role_id: Some(current.role_id),
             expected_revision: current.revision.0 .0.into(),
             idempotency_key: wire(cli_idempotency_key())?,
@@ -2771,7 +2771,7 @@ async fn roles_edit_command(format: OutputFormat, args: &RoleEditArgs) -> miette
             } else {
                 current.assign_to_new_users
             },
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?
@@ -2788,7 +2788,7 @@ async fn roles_delete_command(format: OutputFormat, args: &RoleRefArgs) -> miett
         role_id: current.role_id,
         expected_revision: current.revision,
         idempotency_key: wire(cli_idempotency_key())?,
-        extra: Default::default(),
+        extra: crate::app::native_auth::active_tenant_extra(),
     })
     .await
     .into_diagnostic()?;
@@ -2823,7 +2823,7 @@ async fn roles_assign_command(format: OutputFormat, args: &RoleAssignArgs) -> mi
             expected_revision: args.revision.unwrap_or(0).into(),
             idempotency_key: wire(cli_idempotency_key())?,
             expires_at: None,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?
@@ -2863,7 +2863,7 @@ async fn roles_revoke_command(format: OutputFormat, args: &RoleMemberArgs) -> mi
         assignment_id: assignment.assignment_id,
         expected_revision: assignment.revision,
         idempotency_key: wire(cli_idempotency_key())?,
-        extra: Default::default(),
+        extra: crate::app::native_auth::active_tenant_extra(),
     })
     .await
     .into_diagnostic()?;
@@ -2923,6 +2923,7 @@ async fn login_command(format: OutputFormat, args: &LoginArgs) -> miette::Result
         rotation_sequence: server.trust.rotation_sequence,
         root_certificates,
         nats_sentinel: server.trust.nats_sentinel,
+        default_tenant: None,
     };
     type Request = trellis_runtime_apis::apps::trellis_cli::Request;
     let mut client = selection.open().await?;
@@ -3025,7 +3026,7 @@ pub(super) async fn current_user(
     trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected.clone())
         .trellis_auth_v1()
         .sessions_me(&auth_types::AuthEmpty {
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()
@@ -3035,7 +3036,7 @@ async fn revoke_current_session(connected: &trellis_rs::generated::Client) -> mi
     let auth = trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected.clone())
         .trellis_auth_v1();
     auth.sessions_logout(&auth_types::AuthEmpty {
-        extra: Default::default(),
+        extra: crate::app::native_auth::active_tenant_extra(),
     })
     .await
     .into_diagnostic()?;
@@ -3079,7 +3080,7 @@ async fn issuers_rotate_command(
         .issuers_rotate(&auth_types::AuthIssuerRotateRequest {
             expected_current_key_id: wire(&args.current_key_id)?,
             idempotency_key: wire(cli_idempotency_key())?,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?;
@@ -3112,7 +3113,7 @@ async fn issuers_revoke_command(
         .issuers_revoke(&auth_types::AuthIssuerRevokeRequest {
             idempotency_key: wire(cli_idempotency_key())?,
             key_id: wire(&args.key_id)?,
-            extra: Default::default(),
+            extra: crate::app::native_auth::active_tenant_extra(),
         })
         .await
         .into_diagnostic()?;
