@@ -886,16 +886,22 @@ impl SqliteAuthorizationStore {
                 kv.retain(|name, _| resource_identities.contains(&("kv".to_owned(), name.clone())));
             }
             if existing.is_none() {
+                let tenant_id = if super::tenants::is_system_participant(&input.participant_id) {
+                    super::tenants::SYSTEM_TENANT_ID
+                } else {
+                    super::tenants::DEFAULT_TENANT_ID
+                };
                 connection.execute(
                     "INSERT INTO auth_deployments(deployment_id,participant_id,participant_kind,\
-                    state,expires_at,title) \
-                    VALUES(?1,?2,?3,'active',?4,?5)",
+                    state,expires_at,title,tenant_id) \
+                    VALUES(?1,?2,?3,'active',?4,?5,?6)",
                     params![
                         deployment_id,
                         input.participant_id,
                         kind,
                         input.expires_at,
-                        title
+                        title,
+                        tenant_id
                     ],
                 )?;
             }

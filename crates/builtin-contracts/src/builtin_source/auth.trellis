@@ -6,6 +6,7 @@ import {
   AuthTenantsListResponse,
   AuthTenantCreateRequest,
   AuthTenantUpdateRequest,
+  AuthTenantStateRequest,
   AuthTenantDeleteRequest,
   AuthTenantMutationResponse,
   AuthResourceEntriesListRequest,
@@ -496,8 +497,12 @@ api auth@v1 {
   rpc Tenants.Get { input AuthTenantGetRequest; output AuthTenantGetResponse; errors [AuthError, UnexpectedError, ValidationError]; }
   /// Create a workspace tenant.
   rpc Tenants.Create { input AuthTenantCreateRequest; output AuthTenantMutationResponse; errors [AuthError, UnexpectedError, ValidationError]; }
-  /// Rename or update a workspace tenant's description.
+  /// Rename or update a workspace tenant's description and quotas.
   rpc Tenants.Update { input AuthTenantUpdateRequest; output AuthTenantMutationResponse; errors [AuthError, UnexpectedError, ValidationError]; }
+  /// Enable a disabled workspace tenant.
+  rpc Tenants.Enable { input AuthTenantStateRequest; output AuthTenantMutationResponse; errors [AuthError, UnexpectedError, ValidationError]; }
+  /// Disable a workspace tenant, rejecting new admissions and kicking active sessions.
+  rpc Tenants.Disable { input AuthTenantStateRequest; output AuthTenantMutationResponse; errors [AuthError, UnexpectedError, ValidationError]; }
   /// Delete an empty workspace tenant.
   rpc Tenants.Delete { input AuthTenantDeleteRequest; output AuthMutationResult; errors [AuthError, UnexpectedError, ValidationError]; }
   /// Which deployments use which resources.
@@ -629,28 +634,28 @@ api auth@v1 {
       title "Manage roles and access";
       description "Change roles, who has them, what each person may do, and roles given by OIDC sign-in.";
       grants "Can give any person or app access to anything in this Trellis.";
-      allows { rpc Roles.List; rpc Roles.Get; rpc Roles.Put; rpc Roles.Delete; rpc RoleAssignments.List; rpc RoleAssignments.Assign; rpc RoleAssignments.Revoke; rpc CapabilityGrants.List; rpc CapabilityGrants.Grant; rpc CapabilityGrants.Revoke; rpc Capabilities.List; rpc OIDCRoleMappings.List; rpc OIDCRoleMappings.Put; rpc OIDCRoleMappings.Delete; rpc Principals.EffectiveAccess; }
+      allows { rpc Roles.List; rpc Roles.Get; rpc Roles.Put; rpc Roles.Delete; rpc RoleAssignments.List; rpc RoleAssignments.Assign; rpc RoleAssignments.Revoke; rpc CapabilityGrants.List; rpc CapabilityGrants.Grant; rpc CapabilityGrants.Revoke; rpc Capabilities.List; rpc OIDCRoleMappings.List; rpc OIDCRoleMappings.Put; rpc OIDCRoleMappings.Delete; rpc Principals.EffectiveAccess; rpc Tenants.List; rpc Tenants.Get; }
     }
     capability apis.accept {
       administrative;
       title "Install API updates";
       description "Review and install compatible API updates.";
       grants "Changes what installed APIs offer to every app.";
-      allows { rpc Apis.List; rpc Apis.Get; rpc Apis.Review; rpc Apis.Accept; }
+      allows { rpc Apis.List; rpc Apis.Get; rpc Apis.Review; rpc Apis.Accept; rpc Tenants.List; rpc Tenants.Get; }
     }
     capability apis.forceReplace {
       administrative;
       title "Force API replacements";
       description "Install API updates that break compatibility.";
       grants "Affected apps lose access and are signed out until users approve them again.";
-      allows { rpc Apis.List; rpc Apis.Get; rpc Apis.Review; rpc Apis.ForceReplace; }
+      allows { rpc Apis.List; rpc Apis.Get; rpc Apis.Review; rpc Apis.ForceReplace; rpc Tenants.List; rpc Tenants.Get; }
     }
     capability clients.manage {
       administrative;
       title "Manage apps";
       description "Register apps and change their sign-in settings.";
       grants "Decides which apps can ask users for access.";
-      allows { rpc OAuthClients.List; rpc OAuthClients.Get; rpc OAuthClients.Put; rpc OAuthClients.SignUp.Update; rpc OAuthClients.Disable; rpc OAuthClients.Enable; rpc OAuthClients.Delete; rpc PortalThemes.List; rpc PortalThemes.Get; rpc PortalThemes.Put; rpc PortalThemes.Delete; }
+      allows { rpc OAuthClients.List; rpc OAuthClients.Get; rpc OAuthClients.Put; rpc OAuthClients.SignUp.Update; rpc OAuthClients.Disable; rpc OAuthClients.Enable; rpc OAuthClients.Delete; rpc PortalThemes.List; rpc PortalThemes.Get; rpc PortalThemes.Put; rpc PortalThemes.Delete; rpc Tenants.List; rpc Tenants.Get; }
     }
     capability security.observe {
       title "Watch security activity";
@@ -675,7 +680,7 @@ api auth@v1 {
       title "Manage this Trellis";
       description "Decide who administers this Trellis, manage tenants, and manage signing keys.";
       grants "Full control of this Trellis installation.";
-      allows { rpc Issuers.Rotate; rpc Issuers.Revoke; rpc SignInSettings.Get; rpc SignInSettings.Update; rpc PortalThemes.List; rpc PortalThemes.Get; rpc PortalThemes.Put; rpc PortalThemes.Delete; rpc Tenants.List; rpc Tenants.Get; rpc Tenants.Create; rpc Tenants.Update; rpc Tenants.Delete; }
+      allows { rpc Issuers.Rotate; rpc Issuers.Revoke; rpc SignInSettings.Get; rpc SignInSettings.Update; rpc PortalThemes.List; rpc PortalThemes.Get; rpc PortalThemes.Put; rpc PortalThemes.Delete; rpc Tenants.List; rpc Tenants.Get; rpc Tenants.Create; rpc Tenants.Update; rpc Tenants.Enable; rpc Tenants.Disable; rpc Tenants.Delete; }
     }
     capability resources.inspectData {
       administrative;
@@ -689,21 +694,21 @@ api auth@v1 {
       title "See settings";
       description "See the settings of services, devices, and apps. Secrets show only whether they are set.";
       grants "Can see every service's, device's, and app's settings, but no secret.";
-      allows { rpc Config.Get; rpc Config.Revisions.List; rpc Config.Secrets.Reveal; }
+      allows { rpc Config.Get; rpc Config.Revisions.List; rpc Config.Secrets.Reveal; rpc Tenants.List; rpc Tenants.Get; }
     }
     capability config.manage {
       administrative;
       title "Change settings";
       description "Change, roll back, and delete the settings of services, devices, and apps, except secrets.";
       grants "Can change how every service, device, and app behaves.";
-      allows { rpc Config.Get; rpc Config.Set; rpc Config.Revisions.List; rpc Config.Revisions.Delete; rpc Config.Rollback; rpc Config.Apps.Declare; rpc Config.Secrets.Reveal; }
+      allows { rpc Config.Get; rpc Config.Set; rpc Config.Revisions.List; rpc Config.Revisions.Delete; rpc Config.Rollback; rpc Config.Apps.Declare; rpc Config.Secrets.Reveal; rpc Tenants.List; rpc Tenants.Get; }
     }
     capability config.manageSecrets {
       administrative;
       title "Manage secrets";
       description "Set, replace, and show the secret settings of services, such as passwords and keys. Each time a secret is shown is recorded.";
       grants "Can read and replace any service's passwords and keys.";
-      allows { rpc Config.Get; rpc Config.Set; rpc Config.Revisions.List; rpc Config.Revisions.Delete; rpc Config.Rollback; rpc Config.Secrets.Reveal; }
+      allows { rpc Config.Get; rpc Config.Set; rpc Config.Revisions.List; rpc Config.Revisions.Delete; rpc Config.Rollback; rpc Config.Secrets.Reveal; rpc Tenants.List; rpc Tenants.Get; }
     }
     capability config.readOwn {
       title "Read its own settings";

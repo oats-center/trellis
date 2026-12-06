@@ -1,6 +1,10 @@
 //! Store-backed NATS admission. Application authority is never a CONNECT token.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use crate::platform::auth::blocking;
 
@@ -61,6 +65,84 @@ struct DisconnectedClient {
     user_nkey: Option<String>,
 }
 
+/// One tenant account registered with [`AuthCallout`].
+#[derive(Clone)]
+pub(crate) struct TenantCalloutTarget {
+    pub(crate) tenant_id: String,
+    pub(crate) account: String,
+    pub(crate) signing_key: Arc<KeyPair>,
+    pub(crate) store: Arc<SqliteAuthorizationStore>,
+    pub(crate) enabled: bool,
+}
+
+impl std::fmt::Debug for TenantCalloutTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantCalloutTarget")
+            .field("tenant_id", &self.tenant_id)
+            .field("account", &self.account)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Live-updated registry mapping NATS account public keys (`transportAudience`)
+/// to their tenant [`SqliteAuthorizationStore`] and signing key.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CalloutRegistry {
+    targets: Arc<RwLock<BTreeMap<String, TenantCalloutTarget>>>,
+}
+
+impl CalloutRegistry {
+    pub(crate) fn new(default_target: TenantCalloutTarget) -> Self {
+        let mut map = BTreeMap::new();
+        map.insert(default_target.account.clone(), default_target);
+        Self {
+            targets: Arc::new(RwLock::new(map)),
+        }
+    }
+
+    pub(crate) fn register(&self, target: TenantCalloutTarget) {
+        let mut guard = self.targets.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(target.account.clone(), target);
+    }
+
+    pub(crate) fn register_from_seed(
+        &self,
+        tenant_id: String,
+        account: String,
+        signing_seed: &str,
+        store: Arc<SqliteAuthorizationStore>,
+        enabled: bool,
+    ) -> Result<(), AuthError> {
+        let signing_key = Arc::new(account_key(signing_seed)?);
+        self.register(TenantCalloutTarget {
+            tenant_id,
+            account,
+            signing_key,
+            store,
+            enabled,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn set_enabled(&self, account: &str, enabled: bool) {
+        let mut guard = self.targets.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(target) = guard.get_mut(account) {
+            target.enabled = enabled;
+        }
+    }
+
+    pub(crate) fn unregister(&self, account: &str) {
+        let mut guard = self.targets.write().unwrap_or_else(|e| e.into_inner());
+        guard.remove(account);
+    }
+
+    pub(crate) fn get(&self, account: &str) -> Option<TenantCalloutTarget> {
+        let guard = self.targets.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(account).cloned()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CalloutKeys {
     auth_signing_key: Arc<KeyPair>,
@@ -100,6 +182,16 @@ impl CalloutKeys {
         &self.target_account
     }
 
+    pub(crate) fn default_registry(&self, store: Arc<SqliteAuthorizationStore>) -> CalloutRegistry {
+        CalloutRegistry::new(TenantCalloutTarget {
+            tenant_id: super::auth::tenants::DEFAULT_TENANT_ID.to_owned(),
+            account: self.target_account.clone(),
+            signing_key: Arc::clone(&self.target_signing_key),
+            store,
+            enabled: true,
+        })
+    }
+
     fn validate_sentinel(&self, jwt: &str) -> Result<(), AuthError> {
         let claims = Claims::<User>::decode(jwt).map_err(|_| AuthError::Denied)?;
         let permissions = &claims.payload().permissions.permissions;
@@ -122,22 +214,23 @@ impl CalloutKeys {
         Ok(())
     }
 
-    fn authorized_user_jwt(
-        &self,
+    fn authorized_user_jwt_for(
+        target_account: &str,
+        target_signing_key: &KeyPair,
         user_nkey: &str,
         policy: &TransportAuthorizationV1,
         attachment: &str,
     ) -> Result<String, AuthError> {
         policy.validate()?;
-        if policy.account != self.target_account {
+        if policy.account != target_account {
             return Err(AuthError::Denied);
         }
         let mut claims =
             User::new_claims(format!("trellis.auth.v1:{attachment}"), user_nkey.into());
-        claims.aud = Some(self.target_account.clone());
+        claims.aud = Some(target_account.to_owned());
         claims.exp = policy.hard_expires_at;
         let payload = claims.payload_mut();
-        payload.issuer_account = Some(self.target_account.clone());
+        payload.issuer_account = Some(target_account.to_owned());
         payload.permissions.permissions = Permissions {
             publish: Permission {
                 allow: policy.publish_allow.clone(),
@@ -160,8 +253,24 @@ impl CalloutKeys {
                 .transpose()?,
         };
         claims
-            .encode(&self.target_signing_key)
+            .encode(target_signing_key)
             .map_err(|_| AuthError::Unavailable)
+    }
+
+    #[cfg(test)]
+    fn authorized_user_jwt(
+        &self,
+        user_nkey: &str,
+        policy: &TransportAuthorizationV1,
+        attachment: &str,
+    ) -> Result<String, AuthError> {
+        Self::authorized_user_jwt_for(
+            &self.target_account,
+            &self.target_signing_key,
+            user_nkey,
+            policy,
+            attachment,
+        )
     }
 
     fn response(
@@ -188,7 +297,7 @@ pub(crate) struct AuthCallout {
     subscriber: async_nats::Subscriber,
     disconnects: async_nats::Subscriber,
     client: async_nats::Client,
-    store: Arc<SqliteAuthorizationStore>,
+    registry: CalloutRegistry,
     keys: CalloutKeys,
 }
 
@@ -197,6 +306,16 @@ impl AuthCallout {
         client: async_nats::Client,
         system: async_nats::Client,
         store: Arc<SqliteAuthorizationStore>,
+        keys: CalloutKeys,
+    ) -> Result<Self, AuthError> {
+        let registry = keys.default_registry(store);
+        Self::start_with_registry(client, system, registry, keys).await
+    }
+
+    pub(crate) async fn start_with_registry(
+        client: async_nats::Client,
+        system: async_nats::Client,
+        registry: CalloutRegistry,
         keys: CalloutKeys,
     ) -> Result<Self, AuthError> {
         let subscriber = client
@@ -213,9 +332,13 @@ impl AuthCallout {
             subscriber,
             disconnects,
             client,
-            store,
+            registry,
             keys,
         })
+    }
+
+    pub(crate) fn registry(&self) -> &CalloutRegistry {
+        &self.registry
     }
 
     pub(crate) async fn run(mut self, stop: StopHandle) -> Result<(), RuntimeError> {
@@ -243,9 +366,9 @@ impl AuthCallout {
                         ));
                     };
                     let client = self.client.clone();
-                    let store = self.store.clone();
+                    let registry = self.registry.clone();
                     let keys = self.keys.clone();
-                    requests.spawn(async move { process(client, store, keys, message).await });
+                    requests.spawn(async move { process(client, registry, keys, message).await });
                 }
                 message=self.disconnects.next()=> {
                     let Some(message) = message else {
@@ -265,12 +388,18 @@ impl AuthCallout {
                         }),
                     ) = (event.server, event.client)
                     {
-                        if message.subject.as_str()
-                            != format!("$SYS.ACCOUNT.{}.DISCONNECT", self.keys.target_account)
-                        {
+                        let Some(account) = message
+                            .subject
+                            .as_str()
+                            .strip_prefix("$SYS.ACCOUNT.")
+                            .and_then(|rest| rest.strip_suffix(".DISCONNECT"))
+                        else {
                             continue;
-                        }
-                        let store = self.store.clone();
+                        };
+                        let Some(target) = self.registry.get(account) else {
+                            continue;
+                        };
+                        let store = target.store;
                         let now = crate::clock::unix_now();
                         disconnecting.spawn(async move {
                             let recorded = trellis_runtime_support::retry(
@@ -342,7 +471,7 @@ impl AuthCallout {
 
 async fn process(
     client: async_nats::Client,
-    store: Arc<SqliteAuthorizationStore>,
+    registry: CalloutRegistry,
     keys: CalloutKeys,
     message: async_nats::Message,
 ) -> Result<(), AuthError> {
@@ -360,12 +489,16 @@ async fn process(
     .map_err(|_| AuthError::Denied)?;
     let request = &claims.payload().request;
     let now = crate::clock::unix_now();
+    let default_skew = registry
+        .get(&keys.target_account)
+        .map(|target| target.store.settings.clock_skew_seconds)
+        .unwrap_or(30);
     if claims.iss != request.server.id
         || claims.sub != keys.auth_account
         || claims.aud.as_deref() != Some("nats-authorization-request")
         || claims.exp.is_none_or(|expiry| expiry <= now)
         || claims.nbf.is_some_and(|time| time > now)
-        || claims.iat > now.saturating_add(i64::from(store.settings.clock_skew_seconds)) as u64
+        || claims.iat > now.saturating_add(i64::from(default_skew)) as u64
         || request.server.xkey.as_deref() != Some(xkey.public_key().as_str())
         || request.client_info.id == 0
         || request.client_info.host.is_empty()
@@ -387,7 +520,12 @@ async fn process(
             connect.sig.as_deref().ok_or(AuthError::Denied)?,
         )?;
         let token = connect.auth_token.as_deref().ok_or(AuthError::Denied)?;
-        let (attachment, policy) = store.admit_connection(
+        let target_account = extract_transport_audience(token.as_bytes())?;
+        let target = registry.get(&target_account).ok_or(AuthError::Denied)?;
+        if !target.enabled {
+            return Err(AuthError::Denied);
+        }
+        let (attachment, policy) = target.store.admit_connection(
             token.as_bytes(),
             ephemeral,
             &request.user_nkey,
@@ -395,7 +533,13 @@ async fn process(
             request.client_info.id,
             crate::clock::unix_now(),
         )?;
-        signing.authorized_user_jwt(&request.user_nkey, &policy, &attachment.attachment_id)
+        CalloutKeys::authorized_user_jwt_for(
+            &target.account,
+            &target.signing_key,
+            &request.user_nkey,
+            &policy,
+            &attachment.attachment_id,
+        )
     });
     let result = match tokio::time::timeout(ADMISSION_TIMEOUT, admission).await {
         Ok(result) => result,
@@ -416,6 +560,20 @@ async fn process(
         .publish(reply, encrypted.into())
         .await
         .map_err(|_| AuthError::Unavailable)
+}
+
+fn extract_transport_audience(credential: &[u8]) -> Result<String, AuthError> {
+    if credential.is_empty() || credential.len() > 64 * 1024 {
+        return Err(AuthError::Denied);
+    }
+    let selector: serde_json::Value =
+        serde_json::from_slice(credential).map_err(|_| AuthError::Denied)?;
+    selector
+        .pointer("/credential/transportAudience")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or(AuthError::Denied)
 }
 
 fn denial_code(error: &AuthError) -> &'static str {

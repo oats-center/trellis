@@ -92,11 +92,35 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
             } else {
                 storage.reset_local_administrator(crate::clock::unix_now(), keep_admin)?
             };
+            auth::tenants::ensure_workspace_tenant_accounts(&storage)?;
             let engine = auth::OAuthEngine::new(storage)?;
             Ok::<_, auth::AuthError>((Arc::new(engine), account_url))
         })
     })
     .await?;
+    {
+        let storage = engine.server.store().clone();
+        let (default_quotas, workspace_tenants) = auth::blocking(move || {
+            Ok::<_, auth::AuthError>((
+                auth::tenants::default_tenant_quotas(&storage.authority)?,
+                auth::tenants::list_workspace_tenant_accounts(&storage)?,
+            ))
+        })
+        .await?;
+        if !workspace_tenants.is_empty()
+            || default_quotas != trellis_bootstrap::TenantNatsQuotas::default()
+        {
+            if let Err(error) = crate::installation::push_tenant_nats_accounts(
+                &context.config,
+                &default_quotas,
+                &workspace_tenants,
+            )
+            .await
+            {
+                tracing::warn!(%error, "could not push workspace tenant NATS accounts at startup");
+            }
+        }
+    }
     if let Some(url) = account_url {
         println!("{}", serde_json::json!({"adminAccountUrl":url}));
     }
@@ -312,6 +336,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
     };
     let audit_retention_seconds = i64::from(context.config.audit_retention_days()) * 86_400;
     let terminal_op_retention_seconds = context.config.terminal_operation_retention_seconds();
+    let tenant_sync_config = context.config.clone();
     let join = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         let cancel = tokio_util::sync::CancellationToken::new();
         let mut tasks = tokio::task::JoinSet::new();
@@ -323,6 +348,45 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         let webhook_changes = store.webhook_signal();
         let webhook_runtime = webhooks.clone();
         tasks.spawn(async move { webhook_runtime.run(webhook_changes, webhook_stop).await });
+        let tenant_sync_stop = task_stop.clone();
+        let mut tenant_changes = store.tenant_signal();
+        let tenant_sync_storage = engine.server.store().clone();
+        tasks.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = tenant_sync_stop.stopped() => return Ok(()),
+                    changed = tenant_changes.changed() => {
+                        if changed.is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+                let storage = tenant_sync_storage.clone();
+                match auth::blocking(move || {
+                    Ok::<_, auth::AuthError>((
+                        auth::tenants::default_tenant_quotas(&storage.authority)?,
+                        auth::tenants::list_workspace_tenant_accounts(&storage)?,
+                    ))
+                })
+                .await
+                {
+                    Ok((default_quotas, workspace_tenants)) => {
+                        if let Err(error) = crate::installation::push_tenant_nats_accounts(
+                            &tenant_sync_config,
+                            &default_quotas,
+                            &workspace_tenants,
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "failed to push updated tenant NATS accounts");
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to load tenant NATS accounts for sync");
+                    }
+                }
+            }
+        });
         let own_stop = task_stop.clone();
         tasks.spawn(async move {
             own_context

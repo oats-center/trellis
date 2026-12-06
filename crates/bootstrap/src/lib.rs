@@ -19,8 +19,8 @@ pub use nats_config::{
     slug_from_name, NatsTlsFiles, NatsWebsocket,
 };
 pub use nats_material::{
-    render_nats_operator, NatsOperator, NatsUserKeys, TrellisAccounts, AUTH_ACCOUNT,
-    SYSTEM_ACCOUNT, TRELLIS_ACCOUNT,
+    render_nats_operator, NatsOperator, NatsUserKeys, TenantNatsAccount, TenantNatsQuotas,
+    TrellisAccounts, AUTH_ACCOUNT, SYSTEM_ACCOUNT, TRELLIS_ACCOUNT,
 };
 pub use standalone::{generate_nats_bootstrap, NatsBootstrapOptions};
 pub use tls::{ensure_generated_tls, issue_certificates, GeneratedTls, IssuedCertificates};

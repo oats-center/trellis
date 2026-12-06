@@ -39,6 +39,8 @@ pub struct ResealReport {
     pub config_revisions: usize,
     /// Re-sealed rows in `auth_idempotency_results`.
     pub idempotency_results: usize,
+    /// Re-sealed NATS key blobs in `auth_tenants`.
+    pub tenants: usize,
 }
 
 #[derive(Clone)]
@@ -337,6 +339,34 @@ impl OAuthStorage {
             if let Some((target_key, bytes)) = config_rev {
                 self.decode::<serde_json::Value>("configSecrets", &target_key, &bytes)
                     .map_err(unsealed)?;
+            }
+            // 4b. auth_tenants (sealed NATS account material)
+            let tenant_nats: Option<(String, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)> =
+                connection
+                    .query_row(
+                        "SELECT tenant_id, sealed_nats_account_seed, sealed_nats_signing_seed, \
+                        sealed_nats_user_creds FROM auth_tenants \
+                        WHERE sealed_nats_account_seed IS NOT NULL \
+                           OR sealed_nats_signing_seed IS NOT NULL \
+                           OR sealed_nats_user_creds IS NOT NULL \
+                        LIMIT 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?;
+            if let Some((tenant_id, account_seed, signing_seed, user_creds)) = tenant_nats {
+                if let Some(bytes) = account_seed {
+                    self.decode::<String>("tenantNatsAccount", &tenant_id, &bytes)
+                        .map_err(unsealed)?;
+                }
+                if let Some(bytes) = signing_seed {
+                    self.decode::<String>("tenantNatsSigning", &tenant_id, &bytes)
+                        .map_err(unsealed)?;
+                }
+                if let Some(bytes) = user_creds {
+                    self.decode::<String>("tenantNatsUser", &tenant_id, &bytes)
+                        .map_err(unsealed)?;
+                }
             }
             // 5. auth_idempotency_results (encrypted purposes): iterate until we
             //    authenticate at least one actual ciphertext sample, skipping
@@ -1329,6 +1359,64 @@ impl OAuthStorage {
                         )
                         .map_err(failure)?;
                     report.config_revisions += 1;
+                }
+                Ok(())
+            })?;
+        }
+
+        // 4b. auth_tenants (AAD: "tenantNats{Account,Signing,User}:{tenant_id}")
+        let tenant_rows: Vec<(String, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)> = self
+            .transaction(|connection| {
+                let mut stmt = connection
+                    .prepare(
+                        "SELECT tenant_id, sealed_nats_account_seed, sealed_nats_signing_seed, \
+                         sealed_nats_user_creds FROM auth_tenants \
+                         WHERE sealed_nats_account_seed IS NOT NULL \
+                            OR sealed_nats_signing_seed IS NOT NULL \
+                            OR sealed_nats_user_creds IS NOT NULL",
+                    )
+                    .map_err(failure)?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })
+                    .map_err(failure)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(failure)?;
+                Ok(rows)
+            })?;
+        for chunk in tenant_rows.chunks(64) {
+            self.transaction(|connection| {
+                for (tenant_id, account_seed, signing_seed, user_creds) in chunk {
+                    for (kind, col, blob) in [
+                        (
+                            "tenantNatsAccount",
+                            "sealed_nats_account_seed",
+                            account_seed,
+                        ),
+                        (
+                            "tenantNatsSigning",
+                            "sealed_nats_signing_seed",
+                            signing_seed,
+                        ),
+                        ("tenantNatsUser", "sealed_nats_user_creds", user_creds),
+                    ] {
+                        let Some(sealed) = blob.as_deref() else {
+                            continue;
+                        };
+                        if is_sealed_with(sealed, &primary_id) {
+                            continue;
+                        }
+                        let value: String = self.decode(kind, tenant_id, sealed)?;
+                        let updated = self.encode(kind, tenant_id, &value)?;
+                        let sql = format!(
+                            "UPDATE auth_tenants SET {col}=?1 WHERE tenant_id=?2 AND {col}=?3"
+                        );
+                        connection
+                            .execute(&sql, params![updated, tenant_id, sealed])
+                            .map_err(failure)?;
+                        report.tenants += 1;
+                    }
                 }
                 Ok(())
             })?;
@@ -2537,6 +2625,9 @@ pub fn rotate_oauth_storage_key(
                 "SELECT sealed_client_secret FROM auth_oidc_providers WHERE sealed_client_secret IS NOT NULL",
                 "SELECT sealed_secret FROM auth_package_registries WHERE sealed_secret IS NOT NULL",
                 "SELECT sealed_secrets FROM auth_config_revisions WHERE sealed_secrets IS NOT NULL",
+                "SELECT sealed_nats_account_seed FROM auth_tenants WHERE sealed_nats_account_seed IS NOT NULL",
+                "SELECT sealed_nats_signing_seed FROM auth_tenants WHERE sealed_nats_signing_seed IS NOT NULL",
+                "SELECT sealed_nats_user_creds FROM auth_tenants WHERE sealed_nats_user_creds IS NOT NULL",
             ] {
                 let mut stmt = connection.prepare(sql)?;
                 let mut rows = stmt.query([])?;
@@ -2626,7 +2717,12 @@ mod tests {
             include_str!("../../../storage/sqlite/platform/V3__tenants.sql"),
         )
         .unwrap();
-        refinery::Runner::new(&[v1, v2, v3])
+        let v4 = refinery::Migration::unapplied(
+            "V4__tenant_cells",
+            include_str!("../../../storage/sqlite/platform/V4__tenant_cells.sql"),
+        )
+        .unwrap();
+        refinery::Runner::new(&[v1, v2, v3, v4])
             .run(&mut connection)
             .unwrap();
         let authority = Arc::new(
@@ -2833,7 +2929,12 @@ mod tests {
             include_str!("../../../storage/sqlite/platform/V3__tenants.sql"),
         )
         .unwrap();
-        refinery::Runner::new(&[v1, v2, v3])
+        let v4 = refinery::Migration::unapplied(
+            "V4__tenant_cells",
+            include_str!("../../../storage/sqlite/platform/V4__tenant_cells.sql"),
+        )
+        .unwrap();
+        refinery::Runner::new(&[v1, v2, v3, v4])
             .run(&mut connection)
             .unwrap();
 
@@ -2895,11 +2996,31 @@ mod tests {
             })
             .unwrap();
 
+        // Also seed a tenant with old-key sealed NATS account material.
+        let old_storage = OAuthStorage::new(authority.clone(), &old_key).unwrap();
+        let old_tenant_seed = old_storage
+            .encode("tenantNatsAccount", "krishi-dev", &"SA_OLD_TEST_SEED")
+            .unwrap();
+        authority
+            .transaction(|conn| {
+                conn.execute(
+                    "INSERT INTO auth_tenants(\
+                     tenant_id,kind,state,title,description,nats_account_public_key,\
+                     sealed_nats_account_seed,quotas_json,revision,created_at,updated_at) \
+                     VALUES('krishi-dev','workspace','active','Krishi Dev','','A_TEST',\
+                     ?1,'{}',1,1000,1000)",
+                    params![old_tenant_seed],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
         // Open with new primary + old previous key and re-seal all tables.
         let rotating =
             OAuthStorage::with_previous_keys(authority.clone(), &new_key, &[old_key]).unwrap();
         let report = rotating.reseal_all_tables().unwrap();
         assert_eq!(report.oauth_artifacts, 1);
+        assert_eq!(report.tenants, 1);
 
         // Reopen with ONLY the new key (old key completely retired) and verify decryption.
         let retired = OAuthStorage::open(authority.clone(), &new_key).unwrap();

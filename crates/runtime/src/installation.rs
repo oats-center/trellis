@@ -217,16 +217,13 @@ fn create_missing_nats_accounts(secrets: &mut Secrets) -> Result<bool, Installat
     Ok(true)
 }
 
-/// Pushes Trellis's two accounts to the NATS servers as the system user.
-async fn push_nats_accounts(
-    config: &RuntimeConfig,
-    provisioning: &NatsProvisioning,
+fn trellis_accounts_from_secrets(
     secrets: &Secrets,
-) -> Result<(), InstallationError> {
+) -> Result<trellis_bootstrap::TrellisAccounts, InstallationError> {
     let missing = |name: &str| InstallationError::Keys(format!("secrets.toml lacks {name}"));
     let nats = &secrets.nats;
     let callout = &nats.auth_callout;
-    let accounts = trellis_bootstrap::TrellisAccounts {
+    Ok(trellis_bootstrap::TrellisAccounts {
         auth_seed: nats
             .accounts
             .auth
@@ -269,10 +266,15 @@ async fn push_nats_accounts(
             .ok_or_else(|| missing("xkey_seed"))?,
         sentinel_public_key: callout.sentinel_public_key.clone().unwrap_or_default(),
         sentinel_jwt: callout.sentinel_jwt.clone().unwrap_or_default(),
-    };
-    let jwts = accounts
-        .account_jwts(&provisioning.operator_signing_seed)
-        .map_err(|error| InstallationError::Keys(error.to_string()))?;
+    })
+}
+
+/// Pushes a list of signed NATS Account JWTs to all cluster servers via `$SYS.REQ.CLAIMS.UPDATE`.
+async fn push_account_jwts(
+    config: &RuntimeConfig,
+    system_creds: &str,
+    jwts: Vec<String>,
+) -> Result<(), InstallationError> {
     let servers = config
         .nats
         .as_ref()
@@ -281,7 +283,7 @@ async fn push_nats_accounts(
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
-    let options = async_nats::ConnectOptions::with_credentials(&provisioning.system_user.creds())
+    let options = async_nats::ConnectOptions::with_credentials(system_creds)
         .map_err(|error| InstallationError::Nats(error.to_string()))?
         .name("trellis-provisioning")
         .connection_timeout(Duration::from_secs(10));
@@ -300,7 +302,7 @@ async fn push_nats_accounts(
     use futures_util::StreamExt as _;
 
     let client = options
-        .connect(urls.clone())
+        .connect(urls)
         .await
         .map_err(|error| InstallationError::Nats(format!("connect as the system user: {error}")))?;
     let expected_servers = tokio::time::timeout(
@@ -380,6 +382,86 @@ async fn push_nats_accounts(
         }
     }
     let _ = client.drain().await;
+    Ok(())
+}
+
+/// Pushes updated `AUTH` (with all workspace tenant accounts in `allowed_accounts`),
+/// `TRELLIS` (`default`), and every workspace tenant's NATS Account JWT live to NATS.
+pub(crate) async fn push_tenant_nats_accounts(
+    config: &RuntimeConfig,
+    default_quotas: &trellis_bootstrap::TenantNatsQuotas,
+    tenants: &[crate::platform::auth::tenants::LoadedTenantNats],
+) -> Result<(), InstallationError> {
+    let Some(provisioning) = nats_provisioning(config)? else {
+        return Ok(());
+    };
+    let accounts = trellis_accounts_from_secrets(&config.secrets)?;
+    let extra_allowed: Vec<String> = tenants
+        .iter()
+        .map(|t| t.account_public_key.clone())
+        .collect();
+    let [auth_jwt, trellis_jwt] = accounts
+        .account_jwts_with_tenants(
+            &provisioning.operator_signing_seed,
+            &extra_allowed,
+            default_quotas,
+        )
+        .map_err(|error| InstallationError::Keys(error.to_string()))?;
+    let mut jwts = Vec::with_capacity(2 + tenants.len());
+    jwts.push(auth_jwt);
+    jwts.push(trellis_jwt);
+    for tenant in tenants {
+        let account = trellis_bootstrap::TenantNatsAccount {
+            account_seed: tenant.account_seed.clone(),
+            account_public_key: tenant.account_public_key.clone(),
+            signing_seed: tenant.signing_seed.clone(),
+            user: trellis_bootstrap::NatsUserKeys {
+                jwt: String::new(),
+                seed: String::new(),
+            },
+        };
+        jwts.push(
+            account
+                .account_jwt(
+                    &tenant.tenant_id,
+                    &provisioning.operator_signing_seed,
+                    &tenant.quotas,
+                )
+                .map_err(|error| InstallationError::Keys(error.to_string()))?,
+        );
+    }
+    push_account_jwts(config, &provisioning.system_user.creds(), jwts).await
+}
+
+/// Pushes Trellis's two accounts to the NATS servers as the system user.
+async fn push_nats_accounts(
+    config: &RuntimeConfig,
+    provisioning: &NatsProvisioning,
+    secrets: &Secrets,
+) -> Result<(), InstallationError> {
+    let accounts = trellis_accounts_from_secrets(secrets)?;
+    let jwts = accounts
+        .account_jwts(&provisioning.operator_signing_seed)
+        .map_err(|error| InstallationError::Keys(error.to_string()))?
+        .into_iter()
+        .collect();
+    push_account_jwts(config, &provisioning.system_user.creds(), jwts).await?;
+
+    let servers = config
+        .nats
+        .as_ref()
+        .and_then(|nats| nats.servers.clone())
+        .unwrap_or_default();
+    let roots: Vec<_> = config
+        .nats
+        .as_ref()
+        .and_then(|nats| nats.ca_certificate.clone())
+        .into_iter()
+        .collect();
+    let urls: Vec<String> = servers
+        .split(',')
+        .map(|server| server.trim().to_owned())
+        .collect();
 
     // Wait until the JetStream meta-leader enables JetStream for the newly pushed
     // `TRELLIS` account so `confirm_broker` does not immediately hit 10039.
