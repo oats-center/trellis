@@ -341,19 +341,19 @@ impl OAuthStorage {
                     .map_err(unsealed)?;
             }
             // 4b. auth_tenants (sealed NATS account material)
-            let tenant_nats: Option<(String, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)> =
-                connection
-                    .query_row(
-                        "SELECT tenant_id, sealed_nats_account_seed, sealed_nats_signing_seed, \
+            type SealedTenantRow = (String, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+            let tenant_nats: Option<SealedTenantRow> = connection
+                .query_row(
+                    "SELECT tenant_id, sealed_nats_account_seed, sealed_nats_signing_seed, \
                         sealed_nats_user_creds FROM auth_tenants \
                         WHERE sealed_nats_account_seed IS NOT NULL \
                            OR sealed_nats_signing_seed IS NOT NULL \
                            OR sealed_nats_user_creds IS NOT NULL \
                         LIMIT 1",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                    )
-                    .optional()?;
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
             if let Some((tenant_id, account_seed, signing_seed, user_creds)) = tenant_nats {
                 if let Some(bytes) = account_seed {
                     self.decode::<String>("tenantNatsAccount", &tenant_id, &bytes)
@@ -1388,26 +1388,26 @@ impl OAuthStorage {
         }
 
         // 4b. auth_tenants (AAD: "tenantNats{Account,Signing,User}:{tenant_id}")
-        let tenant_rows: Vec<(String, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)> = self
-            .transaction(|connection| {
-                let mut stmt = connection
-                    .prepare(
-                        "SELECT tenant_id, sealed_nats_account_seed, sealed_nats_signing_seed, \
+        type SealedTenantRow = (String, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+        let tenant_rows: Vec<SealedTenantRow> = self.transaction(|connection| {
+            let mut stmt = connection
+                .prepare(
+                    "SELECT tenant_id, sealed_nats_account_seed, sealed_nats_signing_seed, \
                          sealed_nats_user_creds FROM auth_tenants \
                          WHERE sealed_nats_account_seed IS NOT NULL \
                             OR sealed_nats_signing_seed IS NOT NULL \
                             OR sealed_nats_user_creds IS NOT NULL",
-                    )
-                    .map_err(failure)?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                    })
-                    .map_err(failure)?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(failure)?;
-                Ok(rows)
-            })?;
+                )
+                .map_err(failure)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .map_err(failure)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(failure)?;
+            Ok(rows)
+        })?;
         for chunk in tenant_rows.chunks(64) {
             self.transaction(|connection| {
                 for (tenant_id, account_seed, signing_seed, user_creds) in chunk {

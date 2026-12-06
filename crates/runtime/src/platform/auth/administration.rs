@@ -498,7 +498,8 @@ fn holds_in_tenant(
         if expanded.iter().any(|c| c == capability) {
             return Ok(true);
         }
-        // Also fall back to OIDC-mapped roles in 'system' (when actor has no non-system role supplying it).
+        // Also fall back to OIDC-mapped roles in 'system' (when actor has no
+        // non-system role supplying it).
         return Ok(held(connection, actor)?.contains(capability)
             && !connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM auth_role_assignments ra \

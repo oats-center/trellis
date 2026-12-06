@@ -57,6 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let health = trellis_health_v1::Client::from_generated(client);
     let mut frames = health
         .watch(&HealthWatchRequest {
+            tenant_id: None,
             contract_ids: None,
             deployment_ids: None,
             instance_ids: None,

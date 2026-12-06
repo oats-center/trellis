@@ -3,11 +3,13 @@
   import type { apis } from "$lib/trellis-apis";
   import { getTrellis } from "$lib/trellis";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
+  import { getTenantController } from "$lib/console/tenant.svelte.ts";
   import { canPerform } from "$lib/console/operations.ts";
   import { RequestScope } from "$lib/console/request_scope.ts";
   import { projectConsoleError } from "$lib/console/display_value.ts";
   import { formatDate } from "$lib/format";
   import ConfirmationModal from "$lib/components/ConfirmationModal.svelte";
+  import CopyButton from "$lib/components/CopyButton.svelte";
   import DataTable from "$lib/components/DataTable.svelte";
   import EmptyState from "$lib/components/EmptyState.svelte";
   import Icon from "$lib/components/Icon.svelte";
@@ -20,7 +22,10 @@
   type Tenant = apis.auth.TenantsListOutput["items"][number];
   const trellis = getTrellis();
   const authority = getConsoleAuthority();
+  const tenantController = getTenantController();
   const scope = new RequestScope("tenants");
+
+  const MIB = 1024n * 1024n;
 
   let tenants = $state.raw<Tenant[]>([]);
   let loading = $state(true);
@@ -32,9 +37,82 @@
   let tenantId = $state("");
   let title = $state("");
   let description = $state("");
+  let maxStorageMiB = $state("");
+  let maxMemoryMiB = $state("");
+  let maxConnections = $state("");
+  let maxStreams = $state("");
+  let maxConsumers = $state("");
   let confirmationModal: ConfirmationModal | undefined = $state();
 
   const canManage = $derived(canPerform(authority.authority, "tenantsCreate"));
+  const origin = $derived(
+    typeof window !== "undefined" ? window.location.origin : "",
+  );
+
+  function endpointUrl(tenant: Tenant): string {
+    if (tenant.tenantId === "default") return origin || "/";
+    return `${origin}/t/${tenant.tenantId}`;
+  }
+
+  function parseOptionalMiB(raw: string): bigint | undefined {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    const num = Number(trimmed);
+    if (!Number.isFinite(num) || num <= 0) return undefined;
+    return BigInt(Math.round(num)) * MIB;
+  }
+
+  function parseOptionalPositive(raw: string): bigint | undefined {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    const num = Number(trimmed);
+    if (!Number.isFinite(num) || num <= 0) return undefined;
+    return BigInt(Math.round(num));
+  }
+
+  function formatBytes(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let value = bytes;
+    let idx = 0;
+    while (value >= 1024 && idx < units.length - 1) {
+      value /= 1024;
+      idx += 1;
+    }
+    return `${value >= 100 || idx === 0 ? Math.round(value) : value.toFixed(1)} ${units[idx]}`;
+  }
+
+  function formatMiB(bytes?: bigint | number | string): string {
+    if (bytes === undefined || bytes === null) return "";
+    try {
+      const value = typeof bytes === "bigint" ? bytes : BigInt(bytes);
+      if (value <= 0n) return "";
+      return String(Math.max(1, Math.round(Number(value) / Number(MIB))));
+    } catch {
+      return "";
+    }
+  }
+
+  function buildQuotas() {
+    const quotas = {
+      ...(parseOptionalMiB(maxStorageMiB) !== undefined
+        ? { maxStorageBytes: parseOptionalMiB(maxStorageMiB) }
+        : {}),
+      ...(parseOptionalMiB(maxMemoryMiB) !== undefined
+        ? { maxMemoryBytes: parseOptionalMiB(maxMemoryMiB) }
+        : {}),
+      ...(parseOptionalPositive(maxConnections) !== undefined
+        ? { maxConnections: parseOptionalPositive(maxConnections) }
+        : {}),
+      ...(parseOptionalPositive(maxStreams) !== undefined
+        ? { maxStreams: parseOptionalPositive(maxStreams) }
+        : {}),
+      ...(parseOptionalPositive(maxConsumers) !== undefined
+        ? { maxConsumers: parseOptionalPositive(maxConsumers) }
+        : {}),
+    };
+    return Object.keys(quotas).length > 0 ? quotas : undefined;
+  }
 
   async function load(): Promise<void> {
     const token = scope.begin();
@@ -66,6 +144,11 @@
     tenantId = "";
     title = "";
     description = "";
+    maxStorageMiB = "";
+    maxMemoryMiB = "";
+    maxConnections = "";
+    maxStreams = "";
+    maxConsumers = "";
     editing = true;
     error = null;
     notice = null;
@@ -76,6 +159,20 @@
     tenantId = tenant.tenantId;
     title = tenant.title;
     description = tenant.description;
+    maxStorageMiB = formatMiB(tenant.quotas?.maxStorageBytes);
+    maxMemoryMiB = formatMiB(tenant.quotas?.maxMemoryBytes);
+    maxConnections =
+      tenant.quotas?.maxConnections !== undefined
+        ? String(tenant.quotas.maxConnections)
+        : "";
+    maxStreams =
+      tenant.quotas?.maxStreams !== undefined
+        ? String(tenant.quotas.maxStreams)
+        : "";
+    maxConsumers =
+      tenant.quotas?.maxConsumers !== undefined
+        ? String(tenant.quotas.maxConsumers)
+        : "";
     editing = true;
     error = null;
     notice = null;
@@ -87,12 +184,14 @@
     error = null;
     notice = null;
     try {
+      const quotas = buildQuotas();
       if (selected) {
         await trellis
           .tenantsUpdate({
             tenantId: selected.tenantId,
             title: title.trim(),
             description: description.trim(),
+            ...(quotas ? { quotas } : {}),
             expectedRevision: selected.revision,
             idempotencyKey: newId("idempotencyKey"),
           })
@@ -104,6 +203,7 @@
             tenantId: tenantId.trim().toLowerCase(),
             title: title.trim(),
             description: description.trim(),
+            ...(quotas ? { quotas } : {}),
             idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
@@ -112,6 +212,54 @@
       editing = false;
       selected = null;
       await load();
+      void tenantController.refresh(trellis);
+    } catch (cause) {
+      error = projectConsoleError(cause).message;
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function toggleState(tenant: Tenant): Promise<void> {
+    if (busy) return;
+    const disabling = tenant.state !== "disabled";
+    if (disabling) {
+      const confirmed = await confirmationModal?.confirm({
+        title: "Disable tenant?",
+        message:
+          "Disabling stops this workspace's runtime cell and blocks new connections until re-enabled.",
+        confirmLabel: "Disable tenant",
+        targetLabel: "Tenant",
+        targetName: tenant.title,
+        expectedValue: tenant.tenantId,
+      });
+      if (!confirmed) return;
+    }
+    busy = true;
+    error = null;
+    notice = null;
+    try {
+      if (disabling) {
+        await trellis
+          .tenantsDisable({
+            tenantId: tenant.tenantId,
+            expectedRevision: tenant.revision,
+            idempotencyKey: newId("idempotencyKey"),
+          })
+          .orThrow();
+        notice = `Disabled ${tenant.title}.`;
+      } else {
+        await trellis
+          .tenantsEnable({
+            tenantId: tenant.tenantId,
+            expectedRevision: tenant.revision,
+            idempotencyKey: newId("idempotencyKey"),
+          })
+          .orThrow();
+        notice = `Enabled ${tenant.title}.`;
+      }
+      await load();
+      void tenantController.refresh(trellis);
     } catch (cause) {
       error = projectConsoleError(cause).message;
     } finally {
@@ -148,6 +296,7 @@
         selected = null;
       }
       await load();
+      void tenantController.refresh(trellis);
     } catch (cause) {
       error = projectConsoleError(cause).message;
     } finally {
@@ -164,7 +313,7 @@
 <section class="space-y-5">
   <PageToolbar
     title="Tenants"
-    description="Workspaces that organize services, APIs, resources, and roles. The built-in System tenant holds Trellis control-plane services."
+    description="Isolated workspaces running independent services, APIs, resources, and roles on this installation."
   >
     {#snippet actions()}
       {#if canManage}
@@ -194,14 +343,15 @@
         <EmptyState
           class="m-4"
           title="No tenants"
-          description="Create a workspace tenant to organize your services."
+          description="Create a workspace tenant to isolate an environment."
         />
       {:else}
         <DataTable>
           <thead>
             <tr>
               <th class="trellis-primary">Tenant</th>
-              <th>Kind</th>
+              <th>State</th>
+              <th class="hidden md:table-cell">Usage</th>
               <th class="hidden sm:table-cell">Updated</th>
               <th><span class="sr-only">Actions</span></th>
             </tr>
@@ -223,13 +373,58 @@
                       >{tenant.description}</span
                     >
                   {/if}
+                  {#if tenant.kind !== "system"}
+                    <div
+                      class="mt-1 flex items-center gap-1.5 text-xs text-base-content/60"
+                    >
+                      <span class="truncate font-mono"
+                        >{endpointUrl(tenant)}</span
+                      >
+                      <CopyButton
+                        value={endpointUrl(tenant)}
+                        label="Copy URL"
+                      />
+                    </div>
+                  {/if}
                 </td>
                 <td>
                   <StatusBadge
                     compact
-                    label={tenant.kind === "system" ? "System" : "Workspace"}
-                    status={tenant.kind === "system" ? "offline" : "healthy"}
+                    label={tenant.kind === "system"
+                      ? "System"
+                      : tenant.state === "disabled"
+                        ? "Disabled"
+                        : "Active"}
+                    status={tenant.kind === "system"
+                      ? "offline"
+                      : tenant.state === "disabled"
+                        ? "degraded"
+                        : "healthy"}
                   />
+                </td>
+                <td class="hidden text-xs text-base-content/70 md:table-cell">
+                  {#if tenant.counts}
+                    <div>
+                      {String(tenant.counts.deployments)} services · {String(
+                        tenant.counts.apis,
+                      )} APIs · {String(tenant.counts.roles)} roles
+                    </div>
+                  {/if}
+                  {#if tenant.usage}
+                    <div class="text-base-content/60">
+                      {formatBytes(
+                        Number(tenant.usage.storageBytes),
+                      )}{#if tenant.quotas?.maxStorageBytes}
+                        / {formatBytes(
+                          Number(tenant.quotas.maxStorageBytes),
+                        )}{/if}
+                      · {String(tenant.usage.streams)} streams · {String(
+                        tenant.usage.connections,
+                      )} conn
+                    </div>
+                  {:else if !tenant.counts}
+                    <span class="text-base-content/45">—</span>
+                  {/if}
                 </td>
                 <td
                   class="hidden whitespace-nowrap text-sm text-base-content/65 sm:table-cell"
@@ -246,6 +441,15 @@
                         onclick={() => startEdit(tenant)}>Edit</button
                       >
                       {#if tenant.tenantId !== "default"}
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-sm"
+                          disabled={busy}
+                          onclick={() => void toggleState(tenant)}
+                          >{tenant.state === "disabled"
+                            ? "Enable"
+                            : "Disable"}</button
+                        >
                         <button
                           type="button"
                           class="btn btn-ghost btn-sm text-error"
@@ -293,7 +497,7 @@
             class="input w-full font-mono"
             bind:value={tenantId}
             disabled={selected !== null || busy}
-            placeholder="krishi"
+            placeholder="krishi-dev"
             required
           />
           <span class="trellis-field-help"
@@ -308,7 +512,7 @@
             class="input w-full"
             bind:value={title}
             disabled={busy}
-            placeholder="Krishi"
+            placeholder="Krishi Dev"
             required
           />
         </label>
@@ -323,6 +527,70 @@
             placeholder="What services and apps belong to this workspace"
           ></textarea>
         </label>
+
+        <fieldset class="space-y-3 rounded-box border border-base-300 p-3.5">
+          <legend
+            class="px-1 text-xs font-semibold uppercase tracking-wide text-base-content/65"
+            >Quotas (optional)</legend
+          >
+          <div class="grid gap-3 sm:grid-cols-2">
+            <label class="trellis-field">
+              <span class="trellis-field-label">Max storage (MiB)</span>
+              <input
+                type="number"
+                min="1"
+                class="input input-sm w-full"
+                bind:value={maxStorageMiB}
+                disabled={busy}
+                placeholder="Unlimited"
+              />
+            </label>
+            <label class="trellis-field">
+              <span class="trellis-field-label">Max memory (MiB)</span>
+              <input
+                type="number"
+                min="1"
+                class="input input-sm w-full"
+                bind:value={maxMemoryMiB}
+                disabled={busy}
+                placeholder="Unlimited"
+              />
+            </label>
+            <label class="trellis-field">
+              <span class="trellis-field-label">Max connections</span>
+              <input
+                type="number"
+                min="1"
+                class="input input-sm w-full"
+                bind:value={maxConnections}
+                disabled={busy}
+                placeholder="Unlimited"
+              />
+            </label>
+            <label class="trellis-field">
+              <span class="trellis-field-label">Max streams</span>
+              <input
+                type="number"
+                min="1"
+                class="input input-sm w-full"
+                bind:value={maxStreams}
+                disabled={busy}
+                placeholder="Unlimited"
+              />
+            </label>
+            <label class="trellis-field">
+              <span class="trellis-field-label">Max consumers</span>
+              <input
+                type="number"
+                min="1"
+                class="input input-sm w-full"
+                bind:value={maxConsumers}
+                disabled={busy}
+                placeholder="Unlimited"
+              />
+            </label>
+          </div>
+        </fieldset>
 
         <div class="trellis-action-row">
           <button

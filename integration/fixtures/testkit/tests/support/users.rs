@@ -58,6 +58,7 @@ async fn generated_native_directory_distinguishes_public_peer_profiles_from_self
         assert!(public.account.is_none());
         let page = auth
             .users_list(&AuthPageRequest {
+                tenant_id: None,
                 search: Some("NATIVE DIRECTORY TWIN".to_owned().into()),
                 page: None,
                 extra: Default::default(),

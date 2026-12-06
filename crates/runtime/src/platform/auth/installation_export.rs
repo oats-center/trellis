@@ -2687,7 +2687,7 @@ mod tests {
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let v1_received = receive(&mut v1_bytes.as_slice(), dir.path(), 4096).unwrap();
-        assert!(v1_received.records.get("tenants").is_none());
+        assert!(!v1_received.records.contains_key("tenants"));
 
         // 2. Format v2 export carries `tenants` records with quotas and state.
         let tenants = vec![json!({

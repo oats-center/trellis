@@ -87,3 +87,25 @@ registered_clients_only = true
 - **Registered clients only.** Only OAuth clients an administrator registered
   may receive administrative capabilities; a client known only from its
   metadata document cannot.
+
+## Workspace-scoped administration
+
+Roles carry `tenant_id` (`system` for installation-wide administration, or a
+workspace tenant ID such as `krishi-dev`).
+
+- **System-Only capabilities** (`trellis.auth.v1:accounts.manage`,
+  `trellis.auth.v1:platform.manage`, `trellis.auth.v1:config.manage`,
+  `trellis.auth.v1:config.manageSecrets`,
+  `trellis.auth.v1:accountFlows.deliver`, `trellis.auth.v1:administration`) are
+  rejected on non-`system` roles.
+- **Workspace-scopable capabilities** (`roles.manage`, `users.manage`,
+  `apis.accept`, `clients.manage`, `audit.read`, `resources.inspectData`, and
+  `jobs`/`events`/`health`/`webhooks` administrative capabilities) may be
+  granted to workspace roles and are synced into `root_store` to populate
+  `trellis.adminScope.v1` on Console and CLI sessions.
+- **Safe Workspace Admin password reset:** When a Workspace Admin calls
+  `Users.PasswordReset.Create`, raw `resetToken` return (`delivery: "token"`) is
+  allowed only if the target user is not the bootstrap administrator and holds
+  zero roles or grants outside the caller's administered workspace(s).
+  Otherwise, `delivery: "notify"` mints the flow without returning the token and
+  emits the blind `AccountFlow.Requested` event (`accountFlows.deliver`).

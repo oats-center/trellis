@@ -8,6 +8,94 @@ import { APP_CONFIG } from "./config.ts";
 export type TrellisConsoleClient = TrellisClientFor<typeof consoleRequest>;
 
 let selectedTrellisUrl: string | undefined = APP_CONFIG.authUrl;
+let activeConsoleTenantId = "default";
+
+/** Sets the active workspace tenant injected into tenant-scoped Console calls. */
+export function setActiveConsoleTenant(tenantId: string): void {
+  activeConsoleTenantId = tenantId.trim() || "default";
+}
+
+/** Returns the active workspace tenant ID (`"default"` for the root workspace). */
+export function getActiveConsoleTenant(): string {
+  return activeConsoleTenantId;
+}
+
+/** Installation-wide methods that must never receive an implicit `tenantId`. */
+const GLOBAL_CLIENT_METHODS = new Set([
+  "tenantsList",
+  "tenantsGet",
+  "tenantsCreate",
+  "tenantsUpdate",
+  "tenantsEnable",
+  "tenantsDisable",
+  "tenantsDelete",
+  "usersResolve",
+  "usersList",
+  "usersGet",
+  "usersUpdate",
+  "usersDisable",
+  "usersEnable",
+  "usersDelete",
+  "sessionsMe",
+  "sessionsList",
+  "sessionsRevoke",
+  "connectionsKick",
+  "issuersList",
+  "issuersRotate",
+  "registriesList",
+  "registriesPut",
+  "registriesDelete",
+  "signInGet",
+  "signInUpdate",
+  "oidcProvidersList",
+  "oidcProvidersPut",
+  "oidcProvidersDelete",
+  "oidcRoleMappingsList",
+  "oidcRoleMappingsPut",
+  "oidcRoleMappingsDelete",
+  "portalThemesGet",
+  "portalThemesPut",
+  "portalThemesDelete",
+  "runtimeVersion",
+  "logout",
+]);
+
+function withActiveTenant(client: TrellisConsoleClient): TrellisConsoleClient {
+  return new Proxy(client, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (
+        typeof prop !== "string" ||
+        typeof value !== "function" ||
+        GLOBAL_CLIENT_METHODS.has(prop)
+      ) {
+        return value;
+      }
+      return (...args: unknown[]) => {
+        const tid = activeConsoleTenantId;
+        if (
+          tid &&
+          tid !== "default" &&
+          args.length > 0 &&
+          args[0] &&
+          typeof args[0] === "object" &&
+          !Array.isArray(args[0]) &&
+          (args[0] as Record<string, unknown>).tenantId === undefined
+        ) {
+          const nextArgs = [
+            { ...(args[0] as Record<string, unknown>), tenantId: tid },
+            ...args.slice(1),
+          ];
+          return (value as (...a: unknown[]) => unknown).apply(
+            target,
+            nextArgs,
+          );
+        }
+        return (value as (...a: unknown[]) => unknown).apply(target, args);
+      };
+    },
+  });
+}
 
 /** Sets the Trellis URL selected for the console's provider connection. */
 export function setSelectedTrellisUrl(trellisUrl: string | undefined): void {
@@ -27,7 +115,7 @@ export const trellisApp = createTrellisApp({
 export const signInHandoff: { client?: TrellisConsoleClient } = {};
 
 export function getTrellis(): TrellisConsoleClient {
-  return trellisApp.getTrellis();
+  return withActiveTenant(trellisApp.getTrellis());
 }
 
 export function getAuthenticatedUser(trellis: TrellisConsoleClient) {

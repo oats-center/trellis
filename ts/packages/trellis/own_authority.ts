@@ -28,6 +28,7 @@ export type OwnAuthoritySnapshot = Readonly<{
     AuthenticatedCaller["capabilities"][number]
   >[];
   actions: readonly OwnAuthorizedAction[];
+  extensions?: Readonly<Record<string, unknown>>;
 }>;
 
 /** Read the current projection and observe replacement or loss of usability. */
@@ -189,6 +190,9 @@ export class PromotedOwnAuthorityView implements OwnAuthorityView {
               .map((capability) => Object.freeze({ ...capability })),
           ),
           actions: Object.freeze(allowed),
+          ...(authority.extensions
+            ? { extensions: Object.freeze({ ...authority.extensions }) }
+            : {}),
         });
       } finally {
         lease.release();
