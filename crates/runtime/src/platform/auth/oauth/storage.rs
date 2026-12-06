@@ -798,6 +798,20 @@ impl OAuthStorage {
         })
     }
 
+    pub(crate) fn has_authorization(&self, id: &str) -> bool {
+        let lookup = hash(id);
+        self.authority
+            .read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM auth_oauth_artifacts \
+                    WHERE kind='authorization' AND lookup_hash=?1)",
+                    [&lookup],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .unwrap_or(false)
+    }
+
     pub(super) fn authorization(
         &self,
         id: &str,
@@ -1208,6 +1222,15 @@ impl OAuthStorage {
     }
 
     /// Return the active primary sealing key ID.
+    pub(crate) fn rebind(&self, authority: Arc<SqliteAuthorizationStore>) -> Self {
+        Self {
+            authority,
+            keyring: Arc::clone(&self.keyring),
+            secrets_path: self.secrets_path.clone(),
+            secrets_stamp: Arc::clone(&self.secrets_stamp),
+        }
+    }
+
     pub(crate) fn primary_key_id(&self) -> Result<String, StorageError> {
         self.keyring
             .read()

@@ -949,6 +949,7 @@ impl RuntimeConfig {
             instance_id: None,
             authorization: None,
             administration: AdministrationConfig::default(),
+            tenant_base_domain: None,
         });
         auth.authorization.get_or_insert(AuthorizationConfig {
             context_lifetime_seconds: 300,
@@ -1433,6 +1434,10 @@ pub struct AuthConfig {
     /// Safeguards on delegating administrative capabilities to apps.
     #[serde(default)]
     pub administration: AdministrationConfig,
+    /// Optional base domain for subdomain tenant routing (e.g., `trellis.example.com`
+    /// allows `krishi-dev.trellis.example.com` as an alias for `/t/krishi-dev`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_base_domain: Option<String>,
 }
 
 /// Safeguards on delegating `trellis.*` administrative capabilities to an app.

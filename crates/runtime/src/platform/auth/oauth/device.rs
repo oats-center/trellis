@@ -176,7 +176,8 @@ pub(super) async fn entry(
             .is_ok() =>
         {
             let account = form.get("account").is_some_and(|ask| ask == "confirm");
-            step(&engine, cookies, transaction, account, now).await
+            let target = engine.resolve_transaction_engine(transaction).await;
+            step(&target, cookies, transaction, account, now).await
         }
         Some(_) => super::http::error(ErrorCode::InvalidRequest),
     }
@@ -190,14 +191,14 @@ async fn start_sign_in(
     now: i64,
 ) -> Response {
     let store = engine.server.store().clone();
+    let portal_authority = Arc::clone(engine.portal_authority());
     let started = blocking(move || {
         let login = cookies
-            .and_then(|(cookie, csrf)| store.authority.portal_login(&cookie, &csrf, now).ok());
+            .and_then(|(cookie, csrf)| portal_authority.portal_login(&cookie, &csrf, now).ok());
         let (session_id, guest) = match &login {
             Some(login) => (login.session_id.clone(), None),
             None => {
-                let guest = store
-                    .authority
+                let guest = portal_authority
                     .create_portal_session(now)
                     .map_err(|cause| {
                         super::http::failed(
@@ -401,6 +402,7 @@ pub(super) async fn begin(
         return super::http::error(ErrorCode::InvalidRequest);
     }
     let now = crate::clock::unix_now();
+    let engine = engine.resolve_transaction_engine(transaction).await;
     let (login, flow) =
         match super::http::login_and_flow(&engine, cookie, csrf.clone(), transaction, now).await {
             Ok(found) => found,
@@ -565,6 +567,7 @@ pub(super) async fn confirm(
         return super::http::error(ErrorCode::InvalidRequest);
     }
     let now = crate::clock::unix_now();
+    let engine = engine.resolve_transaction_engine(transaction).await;
     let flow =
         match super::http::login_and_flow(&engine, cookie, csrf.clone(), transaction, now).await {
             Ok((_, flow)) => flow,

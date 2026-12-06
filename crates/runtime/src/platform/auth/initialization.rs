@@ -140,8 +140,67 @@ impl SqliteAuthorizationStore {
         .map(|result| result.principal_id)
     }
 
+    /// Seeds a newly created workspace tenant cell's `platform.sqlite` with the
+    /// root installation's bootstrap administrator principal ID, all built-in
+    /// APIs, the `Administrator` role, and bundled clients (without minting a
+    /// duplicate setup link).
+    pub(crate) fn initialize_tenant_cell_from_root(
+        &self,
+        root: &SqliteAuthorizationStore,
+        console_origin: Option<&str>,
+        now: i64,
+    ) -> Result<(), AuthError> {
+        if self.has_administrator()? {
+            return Ok(());
+        }
+        let (admin_principal, username): (String, String) = root.read(|conn| {
+            conn.query_row(
+                "SELECT a.principal_id, COALESCE(c.normalized_username, 'admin') \
+                 FROM auth_bootstrap_administrator a \
+                 LEFT JOIN auth_local_credentials c USING(principal_id) \
+                 WHERE a.singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(AuthError::Denied)
+        })?;
+        let mut registrations = vec![cli_registration()];
+        if let Some(origin) = console_origin {
+            registrations.push(console_registration(origin)?);
+        }
+        self.initialize_administrator_with_id(
+            Some(&admin_principal),
+            &username,
+            None,
+            Some(&registrations),
+            None,
+            now,
+        )?;
+        Ok(())
+    }
+
     pub(super) fn initialize_administrator(
         &self,
+        username: &str,
+        password: Option<&str>,
+        registrations: Option<&[ClientRegistration]>,
+        setup_storage: Option<&super::OAuthStorage>,
+        now: i64,
+    ) -> Result<InitializationResult, AuthError> {
+        self.initialize_administrator_with_id(
+            None,
+            username,
+            password,
+            registrations,
+            setup_storage,
+            now,
+        )
+    }
+
+    fn initialize_administrator_with_id(
+        &self,
+        fixed_principal: Option<&str>,
         username: &str,
         password: Option<&str>,
         registrations: Option<&[ClientRegistration]>,
@@ -163,7 +222,9 @@ impl SqliteAuthorizationStore {
                     |row| row.get(0),
                 )
                 .optional()?;
-            let principal = principal.unwrap_or_else(|| IdKind::User.generate());
+            let principal = principal
+                .or_else(|| fixed_principal.map(str::to_owned))
+                .unwrap_or_else(|| IdKind::User.generate());
             let input = (username, registrations);
             let identity = Mutation {
                 actor: principal.clone(),
