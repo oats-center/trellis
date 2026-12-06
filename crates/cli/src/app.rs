@@ -32,6 +32,7 @@ mod resources;
 mod runtime;
 mod self_cmd;
 mod storage;
+mod tenants;
 mod trust;
 mod webhooks;
 
@@ -48,6 +49,7 @@ pub async fn run() -> miette::Result<()> {
     crate::output::init(format);
     crate::prompt::init(cli.no_input);
     native_auth::init_profile(cli.profile.clone())?;
+    native_auth::init_tenant(cli.tenant.clone())?;
     // Completion, version, and help stay offline and never start exporters.
     let command_label = cli.command.telemetry_label();
     let telemetry_guard = if command_label.is_some() {
@@ -107,6 +109,7 @@ async fn dispatch(command: TopLevelCommand, format: OutputFormat) -> miette::Res
         TopLevelCommand::Issuers(command) => auth::issuers(format, command).await?,
         TopLevelCommand::Users(command) => auth::users(format, command).await?,
         TopLevelCommand::Roles(command) => auth::roles(format, command).await?,
+        TopLevelCommand::Tenants(command) => tenants::run(format, command).await?,
         TopLevelCommand::Clients(command) => auth::clients(format, command).await?,
         TopLevelCommand::Apis(command) => auth::apis(format, command).await?,
         TopLevelCommand::Theme(command) => auth::theme(format, command).await?,

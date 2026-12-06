@@ -10,6 +10,7 @@ mod events;
 mod jobs;
 mod resources;
 mod self_cmd;
+mod tenants;
 
 pub use audit::*;
 pub use auth::*;
@@ -18,6 +19,7 @@ pub use events::*;
 pub use jobs::*;
 pub use resources::*;
 pub use self_cmd::*;
+pub use tenants::*;
 
 #[derive(Debug, Parser)]
 #[command(name = "trellis", version = env!("TRELLIS_BUILD_VERSION"), about = "Trellis CLI")]
@@ -41,6 +43,11 @@ pub struct Cli {
     /// --profile NAME login <url>` saves it, so commands for two
     /// installations can each name theirs.
     pub profile: Option<String>,
+
+    #[arg(long, global = true, value_name = "TENANT")]
+    /// Target a specific workspace tenant (for example `krishi-dev`).
+    /// Also reads `TRELLIS_TENANT` and overrides any default saved with `trellis tenants use`.
+    pub tenant: Option<String>,
 
     #[command(subcommand)]
     pub command: TopLevelCommand,
@@ -82,6 +89,9 @@ pub enum TopLevelCommand {
     Users(UsersCommand),
     /// Manage roles, including the roles new users get.
     Roles(RolesCommand),
+    /// Manage workspace tenants and select the active default tenant.
+    #[command(subcommand)]
+    Tenants(TenantsCommand),
     /// Register public OAuth clients, including loopback development clients.
     #[command(subcommand)]
     Clients(ClientsCommand),
@@ -153,6 +163,7 @@ impl TopLevelCommand {
             Self::Issuers(_) => "issuers",
             Self::Users(_) => "users",
             Self::Roles(_) => "roles",
+            Self::Tenants(_) => "tenants",
             Self::Clients(_) => "clients",
             Self::Apis(_) => "apis",
             Self::Theme(_) => "theme",

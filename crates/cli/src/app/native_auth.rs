@@ -21,10 +21,60 @@ pub(super) struct Selection {
     /// The installation's NATS sentinel user JWT, published in its metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nats_sentinel: Option<String>,
+    /// Default workspace tenant selected via `trellis tenants use <id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_tenant: Option<String>,
 }
 
 /// The saved login `--profile` names, for this run.
 static PROFILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+/// Explicit `--tenant` / `TRELLIS_TENANT` override for this run.
+static TENANT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Record the explicit `--tenant` / `TRELLIS_TENANT` override for this run.
+pub(super) fn init_tenant(tenant: Option<String>) -> miette::Result<()> {
+    let cleaned = tenant
+        .or_else(|| std::env::var("TRELLIS_TENANT").ok())
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let _ = TENANT.set(cleaned);
+    Ok(())
+}
+
+/// Returns the active target tenant ID (CLI `--tenant` / `TRELLIS_TENANT`, or
+/// the profile's saved `default_tenant`), or `None` for `"default"`.
+pub(super) fn active_tenant() -> Option<String> {
+    if let Some(explicit) = TENANT.get().and_then(|v| v.as_deref()) {
+        return (explicit != "default").then(|| explicit.to_owned());
+    }
+    Selection::load()
+        .ok()
+        .and_then(|sel| sel.default_tenant)
+        .filter(|tid| !tid.is_empty() && tid != "default")
+}
+
+/// Returns the active target tenant as an `AuthTenantId`, if non-default.
+pub(super) fn active_tenant_id() -> Option<trellis_runtime_apis::__types::trellis::AuthTenantId> {
+    active_tenant().map(trellis_runtime_apis::__types::trellis::AuthTenantId)
+}
+
+/// Returns an `extra` JSON map containing `"tenantId"` when a non-default tenant is active.
+pub(super) fn active_tenant_extra() -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    if let Some(tid) = active_tenant() {
+        map.insert("tenantId".into(), serde_json::Value::String(tid));
+    }
+    map
+}
+
+/// Updates `default_tenant` in the active profile's saved selection file.
+pub(super) fn set_default_tenant(tenant_id: Option<String>) -> miette::Result<()> {
+    let mut selection = Selection::load()?;
+    selection.default_tenant = tenant_id;
+    selection.save()
+}
 
 /// Use the saved login `profile` names for this run, or the default one.
 pub(super) fn init_profile(profile: Option<String>) -> miette::Result<()> {

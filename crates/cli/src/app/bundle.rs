@@ -110,9 +110,13 @@ pub(super) async fn export(
     let (_, connected) = connect_authenticated_cli_client().await?;
     let auth = trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected.clone())
         .trellis_auth_v1();
+    let mut export_req = json!({ "deploymentId": deployment_id });
+    if let Some(tid) = crate::app::native_auth::active_tenant() {
+        export_req["tenantId"] = json!(tid);
+    }
     let operation = auth
         .deployments_export()
-        .start(&wire(json!({ "deploymentId": deployment_id }))?)
+        .start(&wire(export_req)?)
         .await
         .into_diagnostic()?;
     let snapshot = operation.wait().await.into_diagnostic()?;
@@ -312,14 +316,18 @@ async fn send(
     let mut decryptor = Decryptor::open(std::io::BufReader::new(file), SERVICE_BUNDLE, passphrase)?;
     let auth = trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected.clone())
         .trellis_auth_v1();
+    let mut import_req = json!({
+        "check": args.check,
+        "acknowledgeSharedApis": args.acknowledge_shared_apis,
+        "acknowledgeUnauthenticatedWebhooks": args.acknowledge_unauthenticated_webhooks,
+        "replaceExisting": replace,
+    });
+    if let Some(tid) = crate::app::native_auth::active_tenant() {
+        import_req["tenantId"] = json!(tid);
+    }
     let operation = auth
         .deployments_import()
-        .start(&wire(json!({
-            "check": args.check,
-            "acknowledgeSharedApis": args.acknowledge_shared_apis,
-            "acknowledgeUnauthenticatedWebhooks": args.acknowledge_unauthenticated_webhooks,
-            "replaceExisting": replace,
-        }))?)
+        .start(&wire(import_req)?)
         .await
         .into_diagnostic()?;
     let (mut source, mut sink) = tokio::io::duplex(CHUNK);
