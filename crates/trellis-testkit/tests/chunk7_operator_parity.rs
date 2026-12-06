@@ -98,6 +98,7 @@ async fn chunk7_audit_jobs_file_custody_and_online_storage_key_rotation() {
     let page_1 = auth_1
         .audit_query(
             &trellis_runtime_apis::__types::trellis::AuthAuditQueryRequest {
+                tenant_id: None,
                 page: Some(CursorQuery {
                     cursor: None,
                     limit: Some(1),
@@ -121,6 +122,7 @@ async fn chunk7_audit_jobs_file_custody_and_online_storage_key_rotation() {
     let page_2 = auth_1
         .audit_query(
             &trellis_runtime_apis::__types::trellis::AuthAuditQueryRequest {
+                tenant_id: None,
                 page: Some(CursorQuery {
                     cursor: Some(next_cursor),
                     limit: Some(1),
@@ -203,6 +205,7 @@ async fn chunk7_audit_jobs_file_custody_and_online_storage_key_rotation() {
             let res = auth_2
                 .audit_query(
                     &trellis_runtime_apis::__types::trellis::AuthAuditQueryRequest {
+                        tenant_id: None,
                         page: Some(CursorQuery {
                             cursor: None,
                             limit: Some(5),
@@ -284,6 +287,7 @@ async fn chunk7_audit_jobs_file_custody_and_online_storage_key_rotation() {
     let after_page = resumed_auth
         .audit_query(
             &trellis_runtime_apis::__types::trellis::AuthAuditQueryRequest {
+                tenant_id: None,
                 page: Some(CursorQuery {
                     cursor: None,
                     limit: Some(1),
@@ -326,6 +330,7 @@ async fn chunk7_audit_jobs_file_custody_and_online_storage_key_rotation() {
     let restart_page = after_restart_auth
         .audit_query(
             &trellis_runtime_apis::__types::trellis::AuthAuditQueryRequest {
+                tenant_id: None,
                 page: Some(CursorQuery {
                     cursor: None,
                     limit: Some(1),

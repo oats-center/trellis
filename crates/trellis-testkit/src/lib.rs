@@ -343,6 +343,7 @@ mod tests {
             .unwrap();
         let health = trellis_health_v1::Client::from_generated(client.clone());
         let request = HealthQueryRequest {
+            tenant_id: None,
             contract_ids: Some(vec![HealthQueryRequestContractIdsItem(
                 identity.participant_id().into(),
             )]),

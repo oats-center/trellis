@@ -112,6 +112,10 @@
       {
         "title": "Register apps and review APIs",
         "to": "/guides/running-trellis/apps-and-apis"
+      },
+      {
+        "title": "Isolate environments with tenants",
+        "to": "/guides/running-trellis/tenants"
       }
     ]
   },

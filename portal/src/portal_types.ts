@@ -30,6 +30,8 @@ export interface Consent {
   capabilities: Capability[];
   /** Administration needs a separate confirmation step. */
   confirmAdministration: boolean;
+  /** Workspace tenant title when signing into a non-default tenant. */
+  tenantTitle?: string | null;
 }
 
 export interface SignedInAs {

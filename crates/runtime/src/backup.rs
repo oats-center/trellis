@@ -429,11 +429,12 @@ fn load_tenant_accounts_from_platform_db(
                 BackupError::Refused(format!("opening platform database for tenants: {err}"))
             })?,
     );
-    let storage =
-        crate::platform::auth::OAuthStorage::new(std::sync::Arc::clone(&store), &oauth_key)
-            .map_err(|err| {
-                BackupError::Refused(format!("opening OAuth storage for tenants: {err}"))
-            })?;
+    let storage = crate::platform::auth::OAuthStorage::with_previous_keys(
+        std::sync::Arc::clone(&store),
+        &oauth_key,
+        &[],
+    )
+    .map_err(|err| BackupError::Refused(format!("opening OAuth storage for tenants: {err}")))?;
     let default_quotas =
         crate::platform::auth::tenants::default_tenant_quotas(&store).unwrap_or_default();
     let accounts = crate::platform::auth::tenants::list_workspace_tenant_accounts(&storage)
@@ -2084,7 +2085,8 @@ mod tests {
 
     #[test]
     fn multi_tenant_manifest_entries_are_backward_compatible() {
-        // Legacy entry without `tenantId` deserializes with `tenant_id: None` and omits it when re-serialized.
+        // Legacy entry without `tenantId` deserializes with `tenant_id: None`
+        // and omits it when re-serialized.
         let legacy: EntryKind = serde_json::from_value(
             serde_json::json!({ "kind": "database", "subsystem": "platform" }),
         )

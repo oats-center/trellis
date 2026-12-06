@@ -61,9 +61,9 @@ derivation's labels use the same name, so a service bundle never opens as an
 installation export or the other way round. Inside is the content:
 
 ```text
-TRELLIS-INSTALL\n, then a 4-byte container format (1)
+TRELLIS-INSTALL\n, then a 4-byte container format (2; format 1 remains accepted on import)
 meta.json                   container format, Trellis version, source installation and origin, each kind's format
-records/<kind>.json         { "kind", "format", "records": [...] }, one or more per record kind
+records/<kind>.json         { "kind", "format", "records": [...] }, one or more per record kind (including `tenants` in format 2)
 deployments/<id>.bundle     the content of one service bundle per service or device deployment
 ```
 
