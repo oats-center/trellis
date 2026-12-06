@@ -23,11 +23,37 @@ type AuthMachineCode = string(min_length=1, max_length=64);
 type AuthTenantId = string(min_length=1, max_length=64);
 
 enum AuthTenantKind { system; workspace; }
+enum AuthTenantState { active; disabled; }
+model AuthTenantQuotas {
+  maxStorageBytes?: uint64;
+  maxMemoryBytes?: uint64;
+  maxConnections?: uint64;
+  maxStreams?: uint64;
+  maxConsumers?: uint64;
+}
+model AuthTenantUsage {
+  storageBytes: uint64;
+  memoryBytes: uint64;
+  streams: uint64;
+  consumers: uint64;
+  connections: uint64;
+}
+model AuthTenantCounts {
+  deployments: uint64;
+  apis: uint64;
+  roles: uint64;
+  clients: uint64;
+}
 model AuthTenant {
   tenantId: AuthTenantId;
   kind: AuthTenantKind;
+  state?: AuthTenantState;
   title: AuthName;
   description: AuthDescription;
+  transportAudience?: string(min_length=1, max_length=256);
+  quotas?: AuthTenantQuotas;
+  usage?: AuthTenantUsage;
+  counts?: AuthTenantCounts;
   revision: AuthRevision;
   createdAt: timestamp;
   updatedAt: timestamp;
@@ -43,12 +69,19 @@ model AuthTenantCreateRequest {
   tenantId: AuthTenantId;
   title: AuthName;
   description?: AuthDescription;
+  quotas?: AuthTenantQuotas;
   idempotencyKey: AuthIdempotencyKey;
 }
 model AuthTenantUpdateRequest {
   tenantId: AuthTenantId;
   title: AuthName;
   description?: AuthDescription;
+  quotas?: AuthTenantQuotas;
+  expectedRevision: uint64;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthTenantStateRequest {
+  tenantId: AuthTenantId;
   expectedRevision: uint64;
   idempotencyKey: AuthIdempotencyKey;
 }
