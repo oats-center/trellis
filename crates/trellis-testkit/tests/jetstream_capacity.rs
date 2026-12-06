@@ -61,6 +61,7 @@ async fn token_check(
     accept: impl Fn(&Value) -> bool,
 ) -> Value {
     let request = HealthInspectRequest {
+        tenant_id: None,
         contract_id: HealthInspectRequestContractId(identity.participant_id().into()),
         history_limit: None,
         history_since: None,
@@ -99,6 +100,7 @@ async fn token_check(
 async fn jetstream_storage(health: &trellis_health_v1::Client) -> Value {
     let storage = health
         .storage(&HealthStorageRequest {
+            tenant_id: None,
             extra: Default::default(),
         })
         .await

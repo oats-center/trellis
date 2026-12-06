@@ -216,6 +216,7 @@ async fn a_rust_service_receives_webhook_events_and_answers_decide_calls() {
         .unwrap();
     let health = trellis_health_v1::Client::from_generated(client.clone());
     let request = HealthInspectRequest {
+        tenant_id: None,
         contract_id: HealthInspectRequestContractId(identity.participant_id().into()),
         history_limit: None,
         history_since: None,

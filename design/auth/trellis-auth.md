@@ -1742,6 +1742,20 @@ never substituted. The Events journal stores only context-digest references and
 useful projections, resolving immutable context history from Auth when
 validating old events.
 
+### Multi-environment workspace tenants
+
+One `trellis-server` + `nats-server` installation runs isolated workspace
+tenants (`default` on the root databases and `trellis` NATS account for
+zero-downtime upgrade continuity; non-default workspaces as isolated
+`TenantCell`s with dedicated NATS accounts pushed live via
+`$SYS.REQ.CLAIMS.UPDATE` and `<data_dir>/tenants/<tenant_id>/*.sqlite`
+databases). Users and Portal sign-in remain global in `root_store`; services and
+apps address workspaces via `/t/<tenant>` or an optional
+`[auth] tenant_base_domain` subdomain (`<tenant>.<tenant_base_domain>`). Console
+and CLI sessions carry a signed non-critical
+`UnsignedSessionAuthority.extensions["trellis.adminScope.v1"]` summary used by
+root-to-cell operator dispatch (`tenantId`) and the Console Workspace Switcher.
+
 ### Source boundaries
 
 Core implementation: `crates/runtime/src/platform/auth/`. Pure signed-authority

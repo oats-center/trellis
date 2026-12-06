@@ -344,8 +344,8 @@ impl TenantRow {
         };
         let quotas: TenantNatsQuotas = serde_json::from_str(&self.quotas_json).unwrap_or_default();
         let transport_audience = match self.tenant_id.as_str() {
-            DEFAULT_TENANT_ID | SYSTEM_TENANT_ID => Some(default_account.to_owned().into()),
-            _ => self.nats_account_public_key.map(Into::into),
+            DEFAULT_TENANT_ID | SYSTEM_TENANT_ID => Some(default_account.to_owned()),
+            _ => self.nats_account_public_key,
         };
         let counts = load_root_tenant_counts(connection, &self.tenant_id)?;
         Ok(AuthTenant {
@@ -507,7 +507,7 @@ pub(crate) fn ensure_workspace_tenant_accounts(storage: &OAuthStorage) -> Result
 pub(crate) fn list_workspace_tenant_accounts(
     storage: &OAuthStorage,
 ) -> Result<Vec<LoadedTenantNats>, AuthError> {
-    let rows: Vec<(
+    type TenantAccountRow = (
         String,
         Option<String>,
         String,
@@ -516,7 +516,8 @@ pub(crate) fn list_workspace_tenant_accounts(
         Option<Vec<u8>>,
         Option<Vec<u8>>,
         String,
-    )> = storage.authority.read(|connection| {
+    );
+    let rows: Vec<TenantAccountRow> = storage.authority.read(|connection| {
         let mut stmt = connection.prepare(
             "SELECT tenant_id, instance_id, state, nats_account_public_key, \
                     sealed_nats_account_seed, sealed_nats_signing_seed, \
@@ -1075,7 +1076,8 @@ mod tests {
         assert_eq!(listed.items[0].tenant_id.as_ref(), DEFAULT_TENANT_ID);
         assert_eq!(listed.items[1].tenant_id.as_ref(), SYSTEM_TENANT_ID);
 
-        // Create workspace tenant with quotas and verify NATS account material + idempotency + audit.
+        // Create workspace tenant with quotas and verify NATS material,
+        // idempotency, and audit.
         let create_key = key();
         let create_req = AuthTenantCreateRequest {
             tenant_id: "krishi-dev".to_owned().into(),
@@ -1265,8 +1267,8 @@ mod tests {
             );
         }
 
-        // 2. Create users: dev_admin (Workspace Admin of krishi-dev only), dev_user (no other roles),
-        //    and prod_user (holds a role in default/prod).
+        // 2. Create users: dev_admin (Workspace Admin of krishi-dev only),
+        //    dev_user (no other roles), and prod_user (holds a role in default/prod).
         let mk_user = |actor: &str, uname: &str, tid: Option<&str>| -> String {
             let k = key();
             let req = AuthUserCreateRequest {
@@ -1461,7 +1463,8 @@ mod tests {
         );
         let dev_session = issued.authority.unsigned.authorization_session_id;
 
-        // 3a. Workspace Admin requesting raw reset token for dev_user (no access outside krishi-dev) SUCCEEDS.
+        // 3a. Workspace Admin requesting raw reset token for dev_user
+        //     (no access outside krishi-dev) SUCCEEDS.
         let k1 = key();
         let reset_dev = AuthPasswordResetCreateRequest {
             user_id: dev_user.parse().unwrap(),
@@ -1481,7 +1484,8 @@ mod tests {
         assert!(!res_dev.token.is_empty());
         assert_eq!(res_dev.delivery, Some(AuthPasswordResetDelivery::Token));
 
-        // 3b. Anti-takeover: Workspace Admin requesting raw reset token for prod_user (has access in krishi-prod) is DENIED!
+        // 3b. Anti-takeover: Workspace Admin requesting raw reset token for
+        //     prod_user (has access in krishi-prod) is DENIED!
         let k2 = key();
         let reset_prod_token = AuthPasswordResetCreateRequest {
             user_id: prod_user.parse().unwrap(),

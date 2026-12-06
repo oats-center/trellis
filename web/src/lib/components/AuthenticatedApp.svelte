@@ -18,6 +18,12 @@
     provideConsoleAuthority,
   } from "../console/authority.svelte";
   import {
+    TenantController,
+    isSystemOnlyRoute,
+    provideTenantController,
+    routeUsesTenantScope,
+  } from "../console/tenant.svelte";
+  import {
     NotificationsController,
     setNotifications,
   } from "../notifications.svelte";
@@ -44,13 +50,26 @@
   // mounts or whether a request may be sent.
   const authority = new ConsoleAuthority(trellis);
   provideConsoleAuthority(authority);
+  const tenantController = provideTenantController(new TenantController());
 
   const connectionStatus = $derived<ConnectionStatus["phase"]>(
     connection.status.phase,
   );
   const snapshot = $derived(authority.snapshot);
   const navSections = $derived<NavSection[]>(
-    getVisibleNavSections(snapshot.authority),
+    getVisibleNavSections(snapshot.authority)
+      .map((section) => ({
+        ...section,
+        items: tenantController.isSystemAdmin
+          ? section.items
+          : section.items.filter((item) => !isSystemOnlyRoute(item.href)),
+      }))
+      .filter((section) => section.items.length > 0),
+  );
+  const contentScopeKey = $derived(
+    routeUsesTenantScope(page.url.pathname)
+      ? tenantController.activeTenantId
+      : "global",
   );
   let signInStopped = $state(false);
 
@@ -133,6 +152,10 @@
           () => undefined,
         );
     void authority.reload().then((result) => {
+      tenantController.syncAuthority(result.authority);
+      if (result.state === "ready") {
+        void tenantController.refresh(trellis);
+      }
       revealed = true;
       if (result.state === "auth-required") redirectToLogin(true);
       completeNavigation(token, result.state === "ready" ? "ok" : "error");
@@ -179,10 +202,16 @@
       (snapshot.state === "error" && snapshot.failure?.code === "not_allowed")}
     onSignOut={signOut}
     onRetryAuthority={loadAuthority}
+    activeTenant={tenantController.activeTenant}
+    availableTenants={tenantController.availableTenants}
+    isSystemAdmin={tenantController.isSystemAdmin}
+    onSelectTenant={(tid) => tenantController.selectTenant(tid)}
   >
-    <div data-testid="console-ready" class="contents">
-      {@render children()}
-    </div>
+    {#key contentScopeKey}
+      <div data-testid="console-ready" class="contents">
+        {@render children()}
+      </div>
+    {/key}
   </AppShell>
 
   {#if !revealed && connectionStatus === "connected"}

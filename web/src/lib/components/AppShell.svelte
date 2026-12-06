@@ -8,6 +8,7 @@
 
 <script lang="ts">
   import type { AuthorityProfile } from "../console/authority.ts";
+  import type { TenantSummary } from "../console/tenant.svelte.ts";
   import { afterNavigate } from "$app/navigation";
   import { base, resolve } from "$lib/console_paths";
   import { page } from "$app/state";
@@ -42,6 +43,10 @@
     accountNotAllowed: boolean;
     onRetryAuthority?: () => void;
     onSignOut: () => Promise<void> | void;
+    activeTenant?: TenantSummary;
+    availableTenants?: TenantSummary[];
+    isSystemAdmin?: boolean;
+    onSelectTenant?: (tenantId: string) => void;
   };
 
   let {
@@ -55,6 +60,10 @@
     accountNotAllowed,
     onRetryAuthority,
     onSignOut,
+    activeTenant,
+    availableTenants = [],
+    isSystemAdmin = true,
+    onSelectTenant,
   }: Props = $props();
 
   let drawerOpen = $state(false);
@@ -150,6 +159,38 @@
         <kbd class="kbd kbd-xs hidden md:inline-flex">{paletteShortcut}</kbd>
       </button>
       <div class="ml-auto flex items-center gap-2 sm:gap-3">
+        {#if activeTenant && (availableTenants.length > 1 || activeTenant.tenantId !== "default" || !isSystemAdmin)}
+          {#if availableTenants.length > 1 && onSelectTenant}
+            <label
+              class="flex items-center gap-1.5"
+              data-testid="tenant-switcher"
+            >
+              <span class="sr-only">Workspace</span>
+              <select
+                class="select select-sm h-9 min-h-0 max-w-44 rounded-field border-base-300 bg-base-100 text-xs font-medium"
+                aria-label="Workspace"
+                value={activeTenant.tenantId}
+                onchange={(event) => {
+                  onSelectTenant(
+                    (event.currentTarget as HTMLSelectElement).value,
+                  );
+                }}
+              >
+                {#each availableTenants as tenant (tenant.tenantId)}
+                  <option value={tenant.tenantId}>{tenant.title}</option>
+                {/each}
+              </select>
+            </label>
+          {:else}
+            <span
+              class="badge badge-soft badge-sm whitespace-nowrap"
+              data-testid="tenant-badge"
+              title={`Workspace: ${activeTenant.tenantId}`}
+            >
+              {activeTenant.title}
+            </span>
+          {/if}
+        {/if}
         {#if runtimeVersion}
           <div
             class="hidden items-center gap-2 text-xs text-base-content/65 sm:flex"
