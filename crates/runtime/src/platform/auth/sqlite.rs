@@ -159,11 +159,21 @@ impl AuthSettings {
             .unwrap_or_default()
     }
 
-    /// Whether the issuer is exactly an origin, with nothing a client could
+    /// Whether the issuer is either an exact origin or a canonical `/t/<tenant>`
+    /// path-prefixed tenant issuer on that origin, with nothing a client could
     /// read differently.
     pub(crate) fn canonical_issuer(&self) -> bool {
         let origin = self.oauth_origin();
-        !origin.is_empty() && !origin.ends_with("://null") && self.oauth_issuer == origin
+        if origin.is_empty() || origin.ends_with("://null") {
+            return false;
+        }
+        if self.oauth_issuer == origin {
+            return true;
+        }
+        self.oauth_issuer
+            .strip_prefix(&origin)
+            .and_then(|rest| rest.strip_prefix("/t/"))
+            .is_some_and(|slug| super::tenants::validate_tenant_id(slug).is_ok())
     }
 
     /// Whether `origin` is sign-in's own and so can't hold an application's
@@ -196,6 +206,10 @@ pub(crate) struct SqliteAuthorizationStore {
     webhooks_changed: Arc<std::sync::atomic::AtomicBool>,
     /// Bumped after each commit that changed what webhook intake serves.
     webhook_signal: tokio::sync::watch::Sender<u64>,
+    /// Set by SQLite's update hook when a statement writes `auth_tenants`.
+    tenants_changed: Arc<std::sync::atomic::AtomicBool>,
+    /// Bumped after each commit that mutated `auth_tenants`.
+    tenant_signal: tokio::sync::watch::Sender<u64>,
     pub(super) avatar_signer: std::sync::OnceLock<Arc<super::avatars::AvatarSigner>>,
     /// The issuer chain is in the material registry up to this rotation
     /// sequence; see `publish_issuer_chain`.
@@ -643,12 +657,17 @@ impl SqliteAuthorizationStore {
         let clients_changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let work_queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let webhooks_changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tenants_changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (changed, queued) = (Arc::clone(&clients_changed), Arc::clone(&work_queued));
         let webhooks = Arc::clone(&webhooks_changed);
+        let tenants = Arc::clone(&tenants_changed);
         connection.update_hook(Some(
             move |action: rusqlite::hooks::Action, _: &str, table: &str, _: i64| match table {
                 "auth_oauth_clients" | "auth_cimd_clients" => {
                     changed.store(true, std::sync::atomic::Ordering::Release);
+                }
+                "auth_tenants" => {
+                    tenants.store(true, std::sync::atomic::Ordering::Release);
                 }
                 "auth_webhook_endpoints"
                 | "auth_webhook_urls"
@@ -683,6 +702,8 @@ impl SqliteAuthorizationStore {
             work_signal: tokio::sync::watch::Sender::new(0),
             webhooks_changed,
             webhook_signal: tokio::sync::watch::Sender::new(0),
+            tenants_changed,
+            tenant_signal: tokio::sync::watch::Sender::new(0),
             avatar_signer: std::sync::OnceLock::new(),
             published_rotation: std::sync::atomic::AtomicU64::new(0),
             preparing_operations: Mutex::default(),
@@ -817,6 +838,10 @@ impl SqliteAuthorizationStore {
             self.webhook_signal
                 .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
+        if self.tenants_changed.swap(false, Ordering::AcqRel) {
+            self.tenant_signal
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
         if !self.clients_changed.swap(false, Ordering::AcqRel) {
             return;
         }
@@ -836,6 +861,11 @@ impl SqliteAuthorizationStore {
     /// settings webhook verifiers read.
     pub(crate) fn webhook_signal(&self) -> tokio::sync::watch::Receiver<u64> {
         self.webhook_signal.subscribe()
+    }
+
+    /// Changes whenever a commit mutates `auth_tenants`.
+    pub(crate) fn tenant_signal(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.tenant_signal.subscribe()
     }
 
     /// Changes whenever a commit queues enforcement or effect work.
@@ -1091,17 +1121,34 @@ impl SqliteAuthorizationStore {
             ],
         )?;
         let audit_id = trellis_protocol::model::IdKind::Audit.generate();
+        let input_json = json(input)?;
+        let audit_tenant_id: Option<String> =
+            serde_json::from_str::<serde_json::Value>(&input_json)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("tenantId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    self.settings
+                        .oauth_issuer
+                        .rsplit_once("/t/")
+                        .map(|(_, slug)| slug.to_owned())
+                });
         connection.execute(
             "INSERT INTO auth_security_audit(audit_id,actor_principal_id,kind,\
-            target_id,data_json,created_at) \
-            VALUES(?1,?2,?3,?4,?5,?6)",
+            target_id,data_json,created_at,tenant_id) \
+            VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![
                 audit_id,
                 identity.actor,
                 purpose,
                 identity.request_id,
-                json(input)?,
-                now
+                input_json,
+                now,
+                audit_tenant_id
             ],
         )?;
         queue_pending_audit_event(PendingAuditEvent {

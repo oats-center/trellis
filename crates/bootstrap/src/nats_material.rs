@@ -5,13 +5,15 @@
 //! that key and pushes them to the servers whenever it starts.
 
 use indexmap::IndexSet;
-use nats_jwt_rs::account::{Account, ExternalAuthorization, JetStreamLimits, OperatorLimits};
+use nats_jwt_rs::account::{
+    Account, AccountLimits, ExternalAuthorization, JetStreamLimits, OperatorLimits,
+};
 use nats_jwt_rs::operator::Operator;
 use nats_jwt_rs::types::{Permission, Permissions, SigningKey};
 use nats_jwt_rs::user::User;
 use nats_jwt_rs::Claims;
 use nkeys::{KeyPair, XKey};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::BootstrapError;
 
@@ -52,6 +54,89 @@ impl NatsUserKeys {
     #[must_use]
     pub fn creds(&self) -> String {
         render_user_creds(&self.jwt, &self.seed)
+    }
+}
+
+/// Optional NATS/JetStream quotas applied to a workspace tenant's NATS account.
+/// Absent fields remain unlimited (`-1` in NATS `AccountClaims`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TenantNatsQuotas {
+    /// Maximum JetStream disk storage bytes (`disk_storage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_storage_bytes: Option<u64>,
+    /// Maximum JetStream memory storage bytes (`mem_storage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_bytes: Option<u64>,
+    /// Maximum concurrent NATS connections (`conn`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u64>,
+    /// Maximum JetStream streams (`streams`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_streams: Option<u64>,
+    /// Maximum JetStream consumers (`consumer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_consumers: Option<u64>,
+}
+
+/// Key material for one workspace tenant's dedicated NATS account.
+#[derive(Clone)]
+pub struct TenantNatsAccount {
+    /// Tenant account seed (`SA...`).
+    pub account_seed: String,
+    /// Tenant account public key (`A...`, the tenant's `transportAudience`).
+    pub account_public_key: String,
+    /// Tenant account signing key seed (`SA...`), used by AuthCallout to sign admitted users.
+    pub signing_seed: String,
+    /// Operational user inside this tenant account for `trellis-server`'s tenant cell.
+    pub user: NatsUserKeys,
+}
+
+impl TenantNatsAccount {
+    /// Generates a new NATS account, signing key, and operational user for `tenant_id`.
+    pub fn new(tenant_id: &str) -> Result<Self, BootstrapError> {
+        let account = KeyPair::new_account();
+        let signing = KeyPair::new_account();
+        let user = KeyPair::new_user();
+        let account_public_key = account.public_key();
+        Ok(Self {
+            account_seed: account.seed()?,
+            signing_seed: signing.seed()?,
+            user: NatsUserKeys {
+                jwt: encode_claims(
+                    &user_claim(
+                        &format!("trellis-tenant-{tenant_id}"),
+                        user.public_key(),
+                        Some(account_public_key.clone()),
+                        allow_all(),
+                    ),
+                    &signing,
+                )?,
+                seed: user.seed()?,
+            },
+            account_public_key,
+        })
+    }
+
+    /// Signs this tenant's NATS Account JWT with `operator_signing_seed` and `quotas`.
+    pub fn account_jwt(
+        &self,
+        tenant_id: &str,
+        operator_signing_seed: &str,
+        quotas: &TenantNatsQuotas,
+    ) -> Result<String, BootstrapError> {
+        let signer = KeyPair::from_seed(operator_signing_seed)?;
+        let signing_pub = KeyPair::from_seed(&self.signing_seed)?.public_key();
+        encode_claims(
+            &account_claim(
+                &format!("TENANT_{tenant_id}"),
+                self.account_public_key.clone(),
+                signing_pub,
+                None,
+                quotas,
+            ),
+            &signer,
+        )
     }
 }
 
@@ -172,11 +257,29 @@ impl TrellisAccounts {
     /// The auth and Trellis account JWTs, signed with an operator signing key,
     /// as Trellis pushes them to the servers.
     pub fn account_jwts(&self, operator_signing_seed: &str) -> Result<[String; 2], BootstrapError> {
+        self.account_jwts_with_tenants(operator_signing_seed, &[], &TenantNatsQuotas::default())
+    }
+
+    /// The `AUTH` and root `TRELLIS` account JWTs, including `extra_allowed_accounts`
+    /// in `AUTH`'s `ExternalAuthorization.allowed_accounts` and applying `default_quotas`
+    /// to the root `TRELLIS` (`default` tenant) account.
+    pub fn account_jwts_with_tenants(
+        &self,
+        operator_signing_seed: &str,
+        extra_allowed_accounts: &[String],
+        default_quotas: &TenantNatsQuotas,
+    ) -> Result<[String; 2], BootstrapError> {
         let signer = KeyPair::from_seed(operator_signing_seed)?;
         let public = |seed: &str| KeyPair::from_seed(seed).map(|key| key.public_key());
         let trellis = public(&self.trellis_seed)?;
         let auth_user = KeyPair::from_seed(&self.auth_user.seed)?.public_key();
         let xkey = XKey::from_seed(&self.xkey_seed)?.public_key();
+        let mut allowed = std::collections::BTreeSet::from([trellis.clone()]);
+        for account in extra_allowed_accounts {
+            if !account.is_empty() {
+                allowed.insert(account.clone());
+            }
+        }
         Ok([
             encode_claims(
                 &account_claim(
@@ -185,9 +288,10 @@ impl TrellisAccounts {
                     public(&self.auth_signing_seed)?,
                     Some(ExternalAuthorization {
                         auth_users: Some([auth_user].into()),
-                        allowed_accounts: Some([trellis.clone()].into()),
+                        allowed_accounts: Some(allowed),
                         xkey: Some(xkey),
                     }),
+                    &TenantNatsQuotas::default(),
                 ),
                 &signer,
             )?,
@@ -197,10 +301,18 @@ impl TrellisAccounts {
                     trellis,
                     public(&self.trellis_signing_seed)?,
                     None,
+                    default_quotas,
                 ),
                 &signer,
             )?,
         ])
+    }
+}
+
+fn limit_i64(limit: Option<u64>) -> i64 {
+    match limit {
+        Some(value) => i64::try_from(value).unwrap_or(i64::MAX),
+        None => -1,
     }
 }
 
@@ -221,6 +333,7 @@ fn account_claim(
     public_key: String,
     signing_public_key: String,
     authorization: Option<ExternalAuthorization>,
+    quotas: &TenantNatsQuotas,
 ) -> Claims<Account> {
     let mut claim = Account::new_claims(name.to_owned(), public_key);
     let account = claim.payload_mut();
@@ -229,11 +342,15 @@ fn account_claim(
         scope: None,
     }]));
     account.limits = Some(OperatorLimits {
+        account: Some(AccountLimits {
+            conn: Some(limit_i64(quotas.max_connections)),
+            ..AccountLimits::default()
+        }),
         jetstream: Some(JetStreamLimits {
-            memory_storage: Some(-1),
-            disk_storage: Some(-1),
-            streams: Some(-1),
-            consumer: Some(-1),
+            memory_storage: Some(limit_i64(quotas.max_memory_bytes)),
+            disk_storage: Some(limit_i64(quotas.max_storage_bytes)),
+            streams: Some(limit_i64(quotas.max_streams)),
+            consumer: Some(limit_i64(quotas.max_consumers)),
             ..JetStreamLimits::default()
         }),
         ..OperatorLimits::default()

@@ -465,7 +465,14 @@ mod tests {
             include_str!("../../storage/sqlite/platform/V3__tenants.sql"),
         )
         .unwrap();
-        refinery::Runner::new(&[v1, v2, v3]).run(&mut conn).unwrap();
+        let v4 = refinery::Migration::unapplied(
+            "V4__tenant_cells",
+            include_str!("../../storage/sqlite/platform/V4__tenant_cells.sql"),
+        )
+        .unwrap();
+        refinery::Runner::new(&[v1, v2, v3, v4])
+            .run(&mut conn)
+            .unwrap();
         let store = SqliteAuthorizationStore::from_connection(
             conn,
             ed25519_dalek::SigningKey::from_bytes(&[29; 32]),
