@@ -1259,6 +1259,35 @@ impl SqliteAuthorizationStore {
         )
     }
 
+    /// Revokes all active OAuth grants and sessions for `principal_id` inside this
+    /// store (used to propagate global logout / disable / delete into workspace
+    /// tenant cells).
+    pub(crate) fn revoke_principal_sessions(
+        &self,
+        principal_id: &str,
+        now: i64,
+    ) -> Result<(), AuthError> {
+        let principal = principal_id.to_owned();
+        self.transaction(|connection| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM auth_principals WHERE principal_id=?1)",
+                [&principal],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(());
+            }
+            connection.execute(
+                "UPDATE auth_oauth_grants SET revoked_at=coalesce(revoked_at,?2) \
+                WHERE principal_id=?1 AND revoked_at IS NULL",
+                params![principal, now],
+            )?;
+            enqueue_scope(connection, &EnforcementScope::Principal(principal), now)?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Prune expired API reviews, retaining immutable authorization history.
     /// OAuth artifacts belong to OAuthStorage's family-aware cleanup: generic
     /// expiry deletion could erase refresh-reuse evidence for a live family.

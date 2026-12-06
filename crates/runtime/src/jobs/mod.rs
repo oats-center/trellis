@@ -89,8 +89,6 @@ impl RuntimeLoops {
 
 pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, RuntimeError> {
     let owner = context.owner(crate::ownership::OwnerGroup::Jobs)?;
-    let stop = StopHandle::new();
-    let task_stop = stop.clone();
     let StorageBackend::Sqlite(storage) = context
         .config
         .jobs_storage_backend()
@@ -106,17 +104,45 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
             Ok::<_, trellis_jobs_runtime::SqliteJobsStoreError>(store)
         })
         .await?;
-    let jobs_runtime = trellis_rs::jobs::JobsRuntime::from_nats(context.trellis_nats.clone());
-    let resources = jobs_admin_resources();
-    let evidence = crate::resource_evidence::ResourceEvidenceReader::new(
+    start_inner(
+        store,
+        context.trellis_nats.clone(),
+        context.config.clone(),
         context
             .live_providers
             .receiver(crate::platform::LiveProviderRole::Jobs),
-        stop.clone(),
-    );
+        Some(owner),
+        StopHandle::new(),
+    )
+    .await
+}
+
+pub(crate) async fn start_for_cell(
+    store: SqliteJobsStore,
+    nats: async_nats::Client,
+    config: crate::RuntimeConfig,
+    live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
+    stop: StopHandle,
+) -> Result<SubsystemHandle, RuntimeError> {
+    start_inner(store, nats, config, live_owner, None, stop).await
+}
+
+async fn start_inner(
+    store: SqliteJobsStore,
+    nats: async_nats::Client,
+    config: crate::RuntimeConfig,
+    live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
+    owner: Option<crate::ownership::OwnerContext>,
+    stop: StopHandle,
+) -> Result<SubsystemHandle, RuntimeError> {
+    let task_stop = stop.clone();
+    let jobs_runtime = trellis_rs::jobs::JobsRuntime::from_nats(nats.clone());
+    let resources = jobs_admin_resources();
+    let evidence =
+        crate::resource_evidence::ResourceEvidenceReader::new(live_owner.clone(), stop.clone());
     let resolver: Arc<dyn JobResourceResolver> = Arc::new(resolver::AuthJobResourceResolver {
         evidence: evidence.clone(),
-        nats: context.trellis_nats.clone(),
+        nats: nats.clone(),
         jobs_stream: resources.jobs_stream.clone(),
     });
     let query = JobsQuery::with_store(jobs_runtime.clone(), store.clone(), Arc::clone(&resolver));
@@ -131,13 +157,10 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
     let scheduler_store = Arc::new(store.clone());
     let scheduler_runtime = jobs_runtime.clone();
     let scheduler_resolver = Arc::clone(&resolver);
-    let history = crate::resources::days(context.config.jobs_history_retention_days());
+    let history = crate::resources::days(config.jobs_history_retention_days());
     let loops = RuntimeLoops::start(jobs_runtime, &resources, store, Arc::clone(&resolver)).await?;
-    let sampler_nats = context.trellis_nats.clone();
-    let context_nats = context.trellis_nats.clone();
-    let live_owner = context
-        .live_providers
-        .receiver(crate::platform::LiveProviderRole::Jobs);
+    let sampler_nats = nats.clone();
+    let context_nats = nats;
     let join = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         let _owner = owner;
         let mut loops = loops;

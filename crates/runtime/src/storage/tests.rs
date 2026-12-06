@@ -84,6 +84,7 @@ fn runtime_config() -> RuntimeConfig {
                 oauth_admission_lifetime_seconds: 300,
                 issuer_activation_delay_seconds: 60,
             }),
+            tenant_base_domain: None,
         }),
         platform: None,
         jobs: None,

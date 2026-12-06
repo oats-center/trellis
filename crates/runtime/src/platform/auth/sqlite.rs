@@ -281,7 +281,7 @@ pub(super) fn json(value: &impl Serialize) -> Result<String, AuthError> {
     Ok(canonicalize_json(&serde_json::to_value(value)?)?)
 }
 
-pub(super) fn digest(value: &impl Serialize) -> Result<String, AuthError> {
+pub(crate) fn digest(value: &impl Serialize) -> Result<String, AuthError> {
     Ok(text_digest(&json(value)?))
 }
 
@@ -722,6 +722,275 @@ impl SqliteAuthorizationStore {
 
     pub(crate) fn audit_archive_directory(&self) -> std::path::PathBuf {
         self.custody_directory.with_extension("audit-archives")
+    }
+
+    /// Clones the initial Ed25519 issuer signer and custody directory path so
+    /// per-tenant [`SqliteAuthorizationStore`] cells share installation issuer custody.
+    pub(crate) fn clone_signer_and_custody(&self) -> (SigningKey, PathBuf) {
+        (self.signer.clone(), self.custody_directory.clone())
+    }
+
+    /// Mirrors committed issuer and rotation rows from `source` (`root_store`)
+    /// into this tenant cell's `platform.sqlite` so all tenant cells verify and
+    /// sign with the installation's authoritative issuer chain.
+    pub(crate) fn sync_issuers_from(
+        &self,
+        source: &SqliteAuthorizationStore,
+    ) -> Result<(), AuthError> {
+        let (issuers, rotations) = source.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT key_id, public_key, is_current, state, activated_at, retired_at, \
+                        maximum_acceptance_deadline, created_at, revoked_at \
+                 FROM auth_authorization_issuers ORDER BY created_at ASC",
+            )?;
+            let issuers = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, Option<i64>>(8)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut rstmt = conn.prepare(
+                "SELECT sequence, previous_key_id, next_key_id, trellis_instance_id, \
+                        transport_audience, signed_bytes, activated_at \
+                 FROM auth_issuer_rotations ORDER BY sequence ASC",
+            )?;
+            let rotations = rstmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Vec<u8>>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((issuers, rotations))
+        })?;
+        self.transaction(|conn| {
+            // Clear current flag before upserting so unique partial index never conflicts.
+            conn.execute(
+                "UPDATE auth_authorization_issuers SET is_current = 0 WHERE is_current = 1",
+                [],
+            )?;
+            for (
+                key_id,
+                public_key,
+                is_current,
+                state,
+                activated_at,
+                retired_at,
+                max_deadline,
+                created_at,
+                revoked_at,
+            ) in &issuers
+            {
+                let exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM auth_authorization_issuers WHERE key_id=?1)",
+                    [key_id],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    conn.execute(
+                        "INSERT INTO auth_authorization_issuers(\
+                         key_id,public_key,is_current,state,activated_at,retired_at,\
+                         maximum_acceptance_deadline,created_at,revoked_at) \
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                        params![
+                            key_id,
+                            public_key,
+                            is_current,
+                            state,
+                            activated_at,
+                            retired_at,
+                            max_deadline,
+                            created_at,
+                            revoked_at
+                        ],
+                    )?;
+                } else {
+                    conn.execute(
+                        "UPDATE auth_authorization_issuers \
+                         SET is_current=?2, state=?3, retired_at=COALESCE(retired_at,?4), \
+                             maximum_acceptance_deadline=MAX(maximum_acceptance_deadline,?5), \
+                             revoked_at=COALESCE(revoked_at,?6) \
+                         WHERE key_id=?1",
+                        params![
+                            key_id,
+                            is_current,
+                            state,
+                            retired_at,
+                            max_deadline,
+                            revoked_at
+                        ],
+                    )?;
+                }
+            }
+            for (seq, prev, next, instance_id, audience, signed_bytes, activated_at) in &rotations {
+                conn.execute(
+                    "INSERT OR IGNORE INTO auth_issuer_rotations(\
+                     sequence,previous_key_id,next_key_id,trellis_instance_id,\
+                     transport_audience,signed_bytes,activated_at) \
+                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    params![
+                        seq,
+                        prev,
+                        next,
+                        instance_id,
+                        audience,
+                        signed_bytes,
+                        activated_at
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Mirrors a global user principal (and optional active login session) from
+    /// `source` (`root_store`) into this tenant cell's `platform.sqlite` so
+    /// role assignments, grants, and OAuth sessions satisfy local FKs.
+    pub(crate) fn sync_user_from(
+        &self,
+        source: &SqliteAuthorizationStore,
+        principal_id: &str,
+        login_session_id: Option<&str>,
+    ) -> Result<(), AuthError> {
+        let user = source.read(|conn| {
+            let principal: Option<(String, String, i64, i64, i64, Option<i64>, Option<i64>)> = conn
+                .query_row(
+                    "SELECT kind, state, created_at, updated_at, version, disabled_at, revoked_at \
+                     FROM auth_principals WHERE principal_id=?1",
+                    [principal_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let login = if let Some(login_id) = login_session_id {
+                conn.query_row(
+                    "SELECT login_session_id, principal_id, method, provider_id, upstream_issuer, \
+                            upstream_subject, verified_claims_json, verified_roles_json, \
+                            observed_at, observation_order, fresh_until, expires_at, created_at, \
+                            revoked_at, revision \
+                     FROM auth_login_sessions WHERE login_session_id=?1 AND principal_id=?2",
+                    params![login_id, principal_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, Option<String>>(6)?,
+                            row.get::<_, String>(7)?,
+                            row.get::<_, i64>(8)?,
+                            row.get::<_, i64>(9)?,
+                            row.get::<_, Option<i64>>(10)?,
+                            row.get::<_, i64>(11)?,
+                            row.get::<_, i64>(12)?,
+                            row.get::<_, Option<i64>>(13)?,
+                            row.get::<_, i64>(14)?,
+                        ))
+                    },
+                )
+                .optional()?
+            } else {
+                None
+            };
+            Ok((principal, login))
+        })?;
+        let Some((kind, state, created_at, updated_at, version, disabled_at, revoked_at)) = user.0
+        else {
+            return Err(AuthError::NotFound(format!("user {principal_id}")));
+        };
+        self.transaction(|conn| {
+            conn.execute(
+                "INSERT INTO auth_principals(\
+                 principal_id,kind,state,created_at,updated_at,version,disabled_at,revoked_at) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8) \
+                 ON CONFLICT(principal_id) DO UPDATE SET \
+                 state=excluded.state, updated_at=excluded.updated_at, \
+                 version=excluded.version, disabled_at=excluded.disabled_at, \
+                 revoked_at=excluded.revoked_at",
+                params![
+                    principal_id,
+                    kind,
+                    state,
+                    created_at,
+                    updated_at,
+                    version,
+                    disabled_at,
+                    revoked_at
+                ],
+            )?;
+            if let Some((
+                login_id,
+                pid,
+                method,
+                provider_id,
+                upstream_issuer,
+                upstream_subject,
+                verified_claims,
+                verified_roles,
+                observed_at,
+                observation_order,
+                fresh_until,
+                expires_at,
+                l_created_at,
+                l_revoked_at,
+                l_revision,
+            )) = user.1
+            {
+                conn.execute(
+                    "INSERT INTO auth_login_sessions(\
+                     login_session_id,principal_id,method,provider_id,upstream_issuer,\
+                     upstream_subject,verified_claims_json,verified_roles_json,observed_at,\
+                     observation_order,fresh_until,expires_at,created_at,revoked_at,revision) \
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) \
+                     ON CONFLICT(login_session_id) DO UPDATE SET \
+                     revoked_at=excluded.revoked_at, revision=excluded.revision",
+                    params![
+                        login_id,
+                        pid,
+                        method,
+                        provider_id,
+                        upstream_issuer,
+                        upstream_subject,
+                        verified_claims,
+                        verified_roles,
+                        observed_at,
+                        observation_order,
+                        fresh_until,
+                        expires_at,
+                        l_created_at,
+                        l_revoked_at,
+                        l_revision
+                    ],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn current_issuer(

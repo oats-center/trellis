@@ -9,11 +9,11 @@ mod details;
 mod device;
 mod engine;
 pub(super) mod enrollment;
-mod http;
+pub(crate) mod http;
 mod nonce;
 pub(super) mod oidc;
 mod portal;
-pub(super) mod storage;
+pub(crate) mod storage;
 mod theme;
 mod upstream_http;
 
@@ -32,6 +32,7 @@ pub(super) use details::RequestedAuthority;
 pub(crate) use engine::OAuthEngine;
 #[cfg(test)]
 pub(crate) use engine::{TokenError, TrellisTokenResponse};
+#[cfg(test)]
 pub(crate) use http::router;
 pub(super) use portal::ConsentPresentation;
 #[cfg(test)]
