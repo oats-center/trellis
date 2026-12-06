@@ -529,6 +529,7 @@ impl AdminSession {
                 package_evidence: wire(P::package_evidence())?,
                 acknowledge_shared_apis: acknowledge_shared_apis.then_some(true),
                 acknowledge_unauthenticated_webhooks: None,
+                tenant_id: None,
                 idempotency_key: wire(trellis_protocol::model::IdKind::IdempotencyKey.generate())?,
                 extra: Default::default(),
             })

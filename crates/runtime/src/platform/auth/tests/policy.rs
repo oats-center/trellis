@@ -11,6 +11,7 @@ use trellis_runtime_apis::__types::{trellis::*, CursorQuery};
 fn omitted_role_id_is_generated_once_and_replay_does_not_overwrite_an_update() {
     let f = fixture();
     let input = AuthRolePutRequest {
+        tenant_id: None,
         role_id: None,
         expected_revision: 0.into(),
         title: "Reviewers".to_string().into(),
@@ -27,6 +28,7 @@ fn omitted_role_id_is_generated_once_and_replay_does_not_overwrite_an_update() {
     let created = put_role(&f.store, &identity, &input, NOW).unwrap();
     let role_id = created.role.role_id.to_string();
     let update = AuthRolePutRequest {
+        tenant_id: None,
         role_id: Some(role_id.parse().unwrap()),
         expected_revision: 1.into(),
         title: "Editors".to_string().into(),
@@ -56,6 +58,7 @@ fn omitted_role_id_is_generated_once_and_replay_does_not_overwrite_an_update() {
             read_roles(
                 connection,
                 &AuthPageRequest {
+                    tenant_id: None,
                     page: None,
                     search: Some("Editors".to_string().into()),
                     extra: Default::default(),
@@ -94,6 +97,7 @@ fn omitted_role_id_is_generated_once_and_replay_does_not_overwrite_an_update() {
 fn assignment_ids_survive_updates_replay_after_revoke_and_reject_stale_tuple_ids() {
     let f = fixture();
     let role = AuthRolePutRequest {
+        tenant_id: None,
         role_id: None,
         expected_revision: 0.into(),
         title: "Reviewers".to_string().into(),
@@ -299,6 +303,7 @@ fn policy_lists_apply_filters_and_resume_without_duplicating_items() {
     let mut assignments = Vec::new();
     for capability in [&f.read, &f.write] {
         let role = AuthRolePutRequest {
+            tenant_id: None,
             role_id: None,
             expected_revision: 0.into(),
             title: "Team".to_string().into(),
@@ -570,6 +575,7 @@ fn role_queries_follow_updates_paginate_and_hide_deleted_definitions() {
         );
     }
     let input = AuthPageRequest {
+        tenant_id: None,
         page: Some(CursorQuery {
             cursor: None,
             limit: Some(1),
@@ -631,6 +637,7 @@ fn role_queries_follow_updates_paginate_and_hide_deleted_definitions() {
             read_roles(
                 connection,
                 &AuthPageRequest {
+                    tenant_id: None,
                     page: None,
                     search: Some("editors".to_string().into()),
                     extra: Default::default(),
@@ -659,6 +666,7 @@ fn role_queries_follow_updates_paginate_and_hide_deleted_definitions() {
             read_roles(
                 connection,
                 &AuthPageRequest {
+                    tenant_id: None,
                     page: None,
                     search: Some("REVIEW".to_string().into()),
                     extra: Default::default(),
@@ -732,6 +740,7 @@ fn catalog_and_effective_access_project_accepted_actions_and_expiring_paths() {
 fn roles_marked_for_new_users_are_given_to_users_created_afterwards() {
     let f = fixture();
     let role = |title: &str, capability: &str, assign_to_new_users: bool| AuthRolePutRequest {
+        tenant_id: None,
         role_id: None,
         expected_revision: 0.into(),
         title: title.to_string().into(),
@@ -818,6 +827,7 @@ fn expired_assignments_and_grants_say_so_and_renew_at_their_revision() {
     let f = fixture();
     let principal = crate::platform::auth::tests::create_user(&f.store, &f.admin, NOW);
     let role = AuthRolePutRequest {
+        tenant_id: None,
         role_id: None,
         expected_revision: 0.into(),
         title: "Writers".to_string().into(),

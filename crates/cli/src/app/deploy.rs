@@ -673,6 +673,7 @@ async fn list_services(format: OutputFormat, args: &SvcListArgs) -> miette::Resu
         trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected.clone())
             .trellis_auth_v1()
             .deployments_list_items(auth_types::AuthPageRequest {
+                tenant_id: None,
                 search: None,
                 page: Some(trellis_runtime_apis::CursorQuery {
                     cursor: None,
@@ -699,6 +700,7 @@ async fn list_devices(format: OutputFormat, args: &DevListArgs) -> miette::Resul
         trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected.clone())
             .trellis_auth_v1()
             .deployments_list_items(auth_types::AuthPageRequest {
+                tenant_id: None,
                 search: None,
                 page: Some(trellis_runtime_apis::CursorQuery {
                     cursor: None,
@@ -750,6 +752,7 @@ async fn create_service(
     let response = trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected)
         .trellis_auth_v1()
         .deployments_create(&auth_types::AuthDeploymentCreateRequest {
+            tenant_id: None,
             kind: auth_types::AuthDeploymentKind::Service,
             title: wire(id)?,
             participant_id,
@@ -870,6 +873,7 @@ async fn create_device(format: OutputFormat, id: &str, args: &DevCreateArgs) -> 
     let response = trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected)
         .trellis_auth_v1()
         .deployments_create(&auth_types::AuthDeploymentCreateRequest {
+            tenant_id: None,
             kind: auth_types::AuthDeploymentKind::Device,
             title: wire(id)?,
             participant_id,
@@ -1127,6 +1131,7 @@ async fn service_instances(
     let health = client
         .trellis_health_v1()
         .inspect(&auth_types::HealthInspectRequest {
+            tenant_id: None,
             contract_id: auth_types::HealthInspectRequestContractId(output::field(
                 &deployment,
                 "participantId",
@@ -1723,6 +1728,7 @@ pub(super) async fn lookup_waiting_claim(id: &str) -> miette::Result<Option<Stri
     let claims = trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected)
         .trellis_auth_v1()
         .service_claims_list_items(auth_types::AuthPageRequest {
+            tenant_id: None,
             search: None,
             page: Some(trellis_runtime_apis::CursorQuery {
                 cursor: None,
@@ -1855,6 +1861,7 @@ async fn list_deployments(
         trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected.clone())
             .trellis_auth_v1()
             .deployments_list_items(auth_types::AuthPageRequest {
+                tenant_id: None,
                 search: None,
                 page: Some(trellis_runtime_apis::CursorQuery {
                     cursor: None,

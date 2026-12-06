@@ -388,6 +388,7 @@ model HealthHeartbeatSample {
 }
 
 model HealthInspectRequest {
+  tenantId?: string;
   contractId: HealthInspectRequestContractId;
   historyLimit?: HealthInspectRequestHistoryLimit;
   historySince?: string;
@@ -404,6 +405,7 @@ model HealthInspectResponse {
 }
 
 model HealthMetricsRequest {
+  tenantId?: string;
   checkNames?: list<HealthMetricsRequestCheckNamesItem>;
   contractId: HealthMetricsRequestContractId;
   end: string;
@@ -429,6 +431,7 @@ model HealthProjectionDiagnostics {
 }
 
 model HealthStorageRequest {
+  tenantId?: string;
 
 }
 
@@ -515,6 +518,7 @@ enum HealthStorageClassName {
 }
 
 model HealthQueryRequest {
+  tenantId?: string;
   contractIds?: list<HealthQueryRequestContractIdsItem>;
   deploymentIds?: list<HealthQueryRequestDeploymentIdsItem>;
   page?: CursorQuery;
@@ -526,6 +530,7 @@ model HealthQueryRequest {
 type HealthQueryResponse = CursorPage<HealthQueryResponseEntriesItem>;
 
 model HealthSummaryRequest {
+  tenantId?: string;
   contractIds?: list<HealthQueryRequestContractIdsItem>;
   deploymentIds?: list<HealthQueryRequestDeploymentIdsItem>;
   participantKinds?: list<HealthQueryRequestParticipantKinds>;
@@ -552,6 +557,7 @@ model HealthStatusChangedEvent {
 }
 
 model HealthWatchRequest {
+  tenantId?: string;
   contractIds?: list<HealthWatchRequestContractIdsItem>;
   deploymentIds?: list<HealthWatchRequestDeploymentIdsItem>;
   instanceIds?: list<HealthWatchRequestInstanceIdsItem>;
@@ -1408,6 +1414,7 @@ model JobsGetKeyResponse {
 }
 
 model JobsInspectRequest {
+  tenantId?: string;
   id: JobsInspectRequestId;
 }
 
@@ -1422,6 +1429,7 @@ model JobsInspectResponse {
 }
 
 model JobsListDLQRequest {
+  tenantId?: string;
   page?: CursorQuery;
   service?: JobsListDLQRequestService;
   since?: string;
@@ -1431,6 +1439,7 @@ model JobsListDLQRequest {
 type JobsListDLQResponse = CursorPage<JobsListDLQResponseEntriesItem>;
 
 model JobsListServicesRequest {
+  tenantId?: string;
   page?: CursorQuery;
 }
 
@@ -1465,6 +1474,7 @@ model JobsMetricsLatency {
 }
 
 model JobsMetricsRequest {
+  tenantId?: string;
   groupBy: JobsMetricsRequestGroupBy;
   queueKey?: string;
   service?: JobsMetricsRequestService;
@@ -1502,6 +1512,7 @@ model JobsMetricsSummaryGroup {
 }
 
 model JobsQueryRequest {
+  tenantId?: string;
   groupBy?: JobsQueryRequestGroupBy;
   page?: CursorQuery;
   queueKey?: string;
@@ -1518,6 +1529,7 @@ model JobsQueryRequest {
 type JobsQueryResponse = CursorPage<JobsQueryResponseEntriesItem>;
 
 model JobsSummaryRequest {
+  tenantId?: string;
   groupBy?: JobsQueryRequestGroupBy;
   queueKey?: string;
   runtimeBand?: JobsQueryRequestRuntimeBand;
@@ -1554,6 +1566,7 @@ model JobsRetryResponse {
 }
 
 model JobsWatchRequest {
+  tenantId?: string;
   includeInitial?: bool;
   jobId?: JobsWatchRequestJobId;
   query?: JobsWatchRequestQuery;
@@ -3676,6 +3689,7 @@ model EventsConsumersInspectResponse {
 }
 
 model EventsConsumersQueryRequest {
+  tenantId?: string;
   contractId?: string;
   deploymentId?: string;
   order?: EventsConsumersQueryRequestOrder;
@@ -3689,6 +3703,7 @@ model EventsConsumersQueryRequest {
 type EventsConsumersQueryResponse = CursorPage<EventConsumerStatusRow>;
 
 model EventsInspectRequest {
+  tenantId?: string;
   eventId?: string;
   streamSequence?: int64;
 }
@@ -3704,6 +3719,7 @@ model EventsEventDetail {
 }
 
 model EventsMetricsRequest {
+  tenantId?: string;
   resourceId?: string;
   window?: string;
 }
@@ -3714,6 +3730,7 @@ model EventsMetricsResponse {
 }
 
 model EventsQueryRequest {
+  tenantId?: string;
   consumerDeploymentId?: string;
   consumerName?: string;
   excludeEventTypes?: list<EventsQueryRequestExcludeEventTypesItem>;
@@ -3765,6 +3782,7 @@ model EventsConsumersReportDeliveryResponse {
 }
 
 model EventsDeadLettersQueryRequest {
+  tenantId?: string;
   page?: CursorQuery;
   resourceId?: string;
   state?: list<EventsDeadLetterState>;
@@ -3879,6 +3897,7 @@ model EventsWatchFrame {
 }
 
 model EventsWatchRequest {
+  tenantId?: string;
   consumerDeploymentId?: string;
   consumerName?: string;
   excludeEventTypes?: list<EventsQueryRequestExcludeEventTypesItem>;
@@ -4095,6 +4114,7 @@ model JobScheduleView {
 }
 
 model JobsListSchedulesRequest {
+  tenantId?: string;
   service?: string;
   jobType?: string;
   paused?: bool;

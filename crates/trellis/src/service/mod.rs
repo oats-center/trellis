@@ -119,6 +119,7 @@ pub use trellis_protocol::transfer::generate_transfer_id;
 
 /// Runtime-only service support, re-exported through [`crate::__internal`].
 pub(crate) mod internal {
+    pub use super::authenticated_router::TenantRouterResolver;
     pub use super::request_loop::{
         dispatch_one, encode_error_reply, encode_success_reply, sign_verified_reply,
         HandlerResponse, InboundRequest, OutboundReply, RequestHandler, ResponseStream,
@@ -129,8 +130,22 @@ pub(crate) mod internal {
     /// platform mode.
     pub async fn run_builtin_authenticated_router<V>(
         owner: super::LiveProviderOwner,
+        router: super::Router,
+        validator: V,
+    ) -> Result<(), super::ServerError>
+    where
+        V: super::RequestValidator + Send + Sync + 'static,
+    {
+        run_builtin_authenticated_router_with_tenant_resolver(owner, router, validator, None).await
+    }
+
+    /// Run a Trellis-owned built-in router with an optional tenant router resolver
+    /// for root-to-cell control-plane dispatch.
+    pub async fn run_builtin_authenticated_router_with_tenant_resolver<V>(
+        owner: super::LiveProviderOwner,
         mut router: super::Router,
         validator: V,
+        tenant_resolver: Option<TenantRouterResolver>,
     ) -> Result<(), super::ServerError>
     where
         V: super::RequestValidator + Send + Sync + 'static,
@@ -146,7 +161,11 @@ pub(crate) mod internal {
         // before it serves any traffic; fail loudly here instead of surfacing
         // the mistake to the first caller.
         router.require_live_owner()?;
-        let router = std::sync::Arc::new(super::AuthenticatedRouter::new(router, validator));
+        let mut auth_router = super::AuthenticatedRouter::new(router, validator);
+        if let Some(resolver) = tenant_resolver {
+            auth_router = auth_router.with_tenant_resolver(resolver);
+        }
+        let router = std::sync::Arc::new(auth_router);
         // A built-in router runs until its connection ends; it never stops itself.
         let result = super::provider_ingress::run_provider_intake(
             owner.client().transport_generations(),

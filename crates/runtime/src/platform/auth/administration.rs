@@ -32,6 +32,48 @@ pub(crate) const SYSTEM_ONLY_CAPABILITIES: [&str; 6] = [
     "trellis.auth.v1:administration",
 ];
 
+/// Verifies that a verified RPC/Live caller's `trellis.adminScope.v1` session
+/// authority extension authorizes `required_capability` in `tenant_id`.
+#[allow(dead_code)]
+pub(crate) fn verify_caller_tenant_scope(
+    context: &trellis_rs::service::RequestContext,
+    tenant_id: &str,
+    required_capability: &str,
+) -> Result<(), trellis_rs::service::ServerError> {
+    let denied = || {
+        trellis_rs::service::ServerError::DeclaredRpc(trellis_rs::service::DeclaredRpcError::new(
+            "Forbidden",
+            format!("not authorized for tenant '{tenant_id}'"),
+            [("code", serde_json::json!("forbidden"))],
+        ))
+    };
+    let verified = context.verified_request().ok_or_else(denied)?;
+    let authority = verified.authority().authority();
+    let Some(raw) = authority.extensions.get(ADMIN_SCOPE_EXTENSION) else {
+        // Non-Console/CLI sessions only have access to the tenant they connected to.
+        return if tenant_id == "default" {
+            Ok(())
+        } else {
+            Err(denied())
+        };
+    };
+    let scope: AdminScope = serde_json::from_value(raw.clone()).map_err(|_| denied())?;
+    if scope.system {
+        return Ok(());
+    }
+    if is_system_only_capability(required_capability) || tenant_id == "system" {
+        return Err(denied());
+    }
+    if scope
+        .tenants
+        .get(tenant_id)
+        .is_some_and(|caps| caps.iter().any(|c| c == required_capability))
+    {
+        return Ok(());
+    }
+    Err(denied())
+}
+
 /// Returns true if `capability` is strictly installation-wide (`system` tenant only).
 pub(crate) fn is_system_only_capability(capability: &str) -> bool {
     SYSTEM_ONLY_CAPABILITIES.contains(&capability)
@@ -170,6 +212,27 @@ impl SqliteAuthorizationStore {
         holds_in_tenant(connection, actor, "system", administration.capability_id())
     }
 
+    /// Requires that `actor` holds `capability` either at installation (`system`)
+    /// scope OR as a workspace-scoped entitlement in `tenant_id`.
+    /// System-Only capabilities always require `system` scope.
+    pub(crate) fn require_tenant_capability(
+        connection: &Connection,
+        actor: &str,
+        tenant_id: &str,
+        capability: &str,
+    ) -> Result<bool, AuthError> {
+        if holds_in_tenant(connection, actor, "system", capability)? {
+            return Ok(true);
+        }
+        if is_system_only_capability(capability) || tenant_id == "system" {
+            return Err(AuthError::Denied);
+        }
+        if holds_in_tenant(connection, actor, tenant_id, capability)? {
+            return Ok(false);
+        }
+        Err(AuthError::Denied)
+    }
+
     /// Requires that `actor` holds `administration` either at installation (`system`)
     /// scope OR as a workspace-scoped entitlement in `tenant_id`.
     /// System-Only capabilities always require `system` scope.
@@ -180,17 +243,13 @@ impl SqliteAuthorizationStore {
         tenant_id: &str,
         administration: Administration,
     ) -> Result<(), AuthError> {
-        let cap = administration.capability_id();
-        if Self::holds_system_administration(connection, actor, administration)? {
-            return Ok(());
-        }
-        if is_system_only_capability(cap) || tenant_id == "system" {
-            return Err(AuthError::Denied);
-        }
-        if holds_in_tenant(connection, actor, tenant_id, cap)? {
-            return Ok(());
-        }
-        Err(AuthError::Denied)
+        Self::require_tenant_capability(
+            connection,
+            actor,
+            tenant_id,
+            administration.capability_id(),
+        )
+        .map(|_| ())
     }
 
     /// Returns the set of workspace tenant IDs where `actor` holds `administration`
@@ -293,7 +352,55 @@ impl SqliteAuthorizationStore {
     }
 }
 
+#[derive(Clone, Debug)]
+struct DelegatedTenantAuth {
+    actor: String,
+    capability: String,
+    is_system_admin: bool,
+}
+
+std::thread_local! {
+    static DELEGATED_TENANT_AUTH: std::cell::RefCell<Option<DelegatedTenantAuth>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` on the current synchronous blocking thread with a scoped delegated
+/// tenant authorization for `(actor, capability)` that was already verified
+/// against `root_store` via `require_tenant_capability`. Cleared on `Drop`.
+pub(crate) fn with_delegated_tenant_auth<T>(
+    actor: &str,
+    capability: &str,
+    is_system_admin: bool,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Guard(Option<DelegatedTenantAuth>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DELEGATED_TENANT_AUTH.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = DELEGATED_TENANT_AUTH.with(|cell| {
+        cell.borrow_mut().replace(DelegatedTenantAuth {
+            actor: actor.to_owned(),
+            capability: capability.to_owned(),
+            is_system_admin,
+        })
+    });
+    let _guard = Guard(prev);
+    f()
+}
+
 fn holds(connection: &Connection, actor: &str, capability: &str) -> Result<bool, AuthError> {
+    if DELEGATED_TENANT_AUTH.with(|cell| {
+        cell.borrow().as_ref().is_some_and(|delegated| {
+            delegated.actor == actor
+                && (delegated.is_system_admin || delegated.capability == capability)
+        })
+    }) {
+        return Ok(true);
+    }
     use rusqlite::OptionalExtension as _;
     let active: Option<bool> = connection
         .query_row(

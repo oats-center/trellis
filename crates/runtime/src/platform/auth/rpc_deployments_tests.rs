@@ -29,6 +29,7 @@ fn device_aggregate_compatible_apply_preserves_pinned_authority_and_remove_canno
     )
     .unwrap();
     let create = AuthDeploymentCreateRequest {
+        tenant_id: None,
         acknowledge_shared_apis: None,
         acknowledge_unauthenticated_webhooks: None,
         package_evidence: evidence.clone(),
@@ -242,6 +243,7 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
         .unwrap()
         .to_string();
     let create = AuthDeploymentCreateRequest {
+        tenant_id: None,
         acknowledge_shared_apis: None,
         acknowledge_unauthenticated_webhooks: None,
         package_evidence: evidence.clone(),
@@ -326,6 +328,7 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
             let deployments = read_deployments(
                 connection,
                 &AuthPageRequest {
+                    tenant_id: None,
                     search: Some("Reader deployment".to_string().into()),
                     page: None,
                     extra: Default::default(),
@@ -855,6 +858,7 @@ async fn public_provision_materializes_empty_and_kv_declarations_before_signed_s
             .find(|participant| participant.name() == name)
             .unwrap();
         let create = AuthDeploymentCreateRequest {
+            tenant_id: None,
             acknowledge_shared_apis: None,
             acknowledge_unauthenticated_webhooks: None,
             package_evidence: serde_json::from_value(evidence).unwrap(),

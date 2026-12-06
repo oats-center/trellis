@@ -10,7 +10,6 @@ use trellis_events_runtime::{
     EventsStore, ManagementAction, VerifiedEventPublisher,
 };
 use trellis_protocol::{ApiSurfaceKind, PermissionAction};
-use trellis_rs::__internal::run_builtin_authenticated_router;
 use trellis_rs::service::{RequestContext, ServerError};
 use trellis_runtime_apis::apis::trellis_events_v1 as events;
 
@@ -143,9 +142,11 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
             .live_providers
             .receiver(crate::platform::LiveProviderRole::Events),
         Some(owner),
+        Some(Arc::clone(&context.tenant_cells)),
         StopHandle::new(),
     )
     .await
+    .map(|(handle, _)| handle)
 }
 
 pub(crate) async fn start_for_cell(
@@ -154,8 +155,8 @@ pub(crate) async fn start_for_cell(
     config: crate::RuntimeConfig,
     live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
     stop: StopHandle,
-) -> Result<SubsystemHandle, RuntimeError> {
-    start_inner(store, nats, config, live_owner, None, stop).await
+) -> Result<(SubsystemHandle, Arc<trellis_rs::service::Router>), RuntimeError> {
+    start_inner(store, nats, config, live_owner, None, None, stop).await
 }
 
 async fn start_inner(
@@ -164,8 +165,9 @@ async fn start_inner(
     config: crate::RuntimeConfig,
     live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
     owner: Option<crate::ownership::OwnerContext>,
+    tenant_cells: Option<Arc<std::sync::RwLock<Option<crate::tenant_cells::TenantCells>>>>,
     stop: StopHandle,
-) -> Result<SubsystemHandle, RuntimeError> {
+) -> Result<(SubsystemHandle, Arc<trellis_rs::service::Router>), RuntimeError> {
     let task_stop = stop.clone();
     let events_runtime = trellis_rs::service::EventsRuntime::from_nats(nats.clone());
     let evidence =
@@ -474,9 +476,57 @@ async fn start_inner(
                 >
         },
     );
-    secure_consumer_routes(&mut router, query, authorizer.clone());
+    secure_consumer_routes(&mut router, query.clone(), authorizer.clone());
     EventsManagement::new(store.clone(), journal.clone(), delivery.clone(), authorizer)
         .register(&mut router);
+    let mut console_router = trellis_events_runtime::build_router_with_query(query.clone());
+    trellis_events_runtime::register_events_watch_live(
+        &mut console_router,
+        events_runtime.clone(),
+        event_verifier.clone(),
+    );
+    let console_authorizer = Arc::new(
+        move |request: RequestContext,
+              _resource_id: String,
+              action: ManagementAction,
+              method: &'static str| {
+            Box::pin(async move {
+                let verified = request
+                    .verified_request()
+                    .ok_or_else(|| events_forbidden("verified request is missing"))?;
+                if action == ManagementAction::Consume {
+                    return Err(events_forbidden(
+                        "Consumer delivery reporting requires exact Consume authority",
+                    ));
+                }
+                let caps = &verified.authority().authority().capabilities;
+                let required = match method {
+                    "DeadLetters.Inspect" => "trellis.events.v1:deadLetters.inspect",
+                    "DeadLetters.Query"
+                    | "DeadLetters.Summary"
+                    | "Consumers.List"
+                    | "Consumers.Get" => "trellis.events.v1:events.read",
+                    _ => "trellis.events.v1:events.manage",
+                };
+                if !caps.iter().any(|c| c.capability_id == required) {
+                    return Err(events_forbidden("Events management permission denied"));
+                }
+                Ok(())
+            })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Result<(), ServerError>> + Send>,
+                >
+        },
+    );
+    secure_consumer_routes(&mut console_router, query, console_authorizer.clone());
+    EventsManagement::new(
+        store.clone(),
+        journal.clone(),
+        delivery.clone(),
+        console_authorizer,
+    )
+    .register(&mut console_router);
+    let console_router = Arc::new(console_router);
     let consumer_runtime = events_runtime.clone();
     let mut projector = start_events_projector(events_runtime, store.clone(), event_verifier)
         .await
@@ -549,7 +599,17 @@ async fn start_inner(
             let mut router = router;
             router.set_live_owner(owner.clone());
             let validator = owner.runtime_validator(events::API_ID);
-            run_builtin_authenticated_router(owner, router, validator).await
+            let resolver = tenant_cells.map(|cells| {
+                crate::tenant_cells::make_builtin_tenant_resolver(
+                    cells,
+                    owner.clone(),
+                    crate::tenant_cells::BuiltinRouterKind::Events,
+                )
+            });
+            trellis_rs::__internal::run_builtin_authenticated_router_with_tenant_resolver(
+                owner, router, validator, resolver,
+            )
+            .await
         };
         tokio::pin!(api_loop);
         let result = {
@@ -602,10 +662,13 @@ async fn start_inner(
         result
     }));
 
-    Ok(SubsystemHandle {
-        name: SubsystemName::Events,
-        stop,
-        join,
-        serving: None,
-    })
+    Ok((
+        SubsystemHandle {
+            name: SubsystemName::Events,
+            stop,
+            join,
+            serving: None,
+        },
+        console_router,
+    ))
 }

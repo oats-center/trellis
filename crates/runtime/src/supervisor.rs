@@ -736,6 +736,8 @@ pub(crate) struct RuntimeContext {
     /// The running platform's aggregate store; other modes may only read provisioned identity.
     pub(crate) authorization_store:
         std::sync::Mutex<Option<Arc<crate::platform::auth::SqliteAuthorizationStore>>>,
+    /// Running workspace tenant cells coordinator, populated by Platform startup.
+    pub(crate) tenant_cells: Arc<std::sync::RwLock<Option<crate::tenant_cells::TenantCells>>>,
     /// Per-role delivery slots for built-in live provider owners.
     pub(crate) live_providers: crate::platform::LiveProviderSlots,
     /// Where each selected owner group stands.
@@ -1136,6 +1138,7 @@ pub async fn run_with_stop(
         http_ready,
         leases: manager.clone(),
         authorization_store: std::sync::Mutex::default(),
+        tenant_cells: Arc::default(),
         live_providers: crate::platform::LiveProviderSlots::new(),
         shortages,
         started_at: time::OffsetDateTime::now_utc(),

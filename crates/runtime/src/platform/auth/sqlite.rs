@@ -1151,7 +1151,7 @@ impl SqliteAuthorizationStore {
 
     /// A consistent snapshot for work that never writes. It takes no write
     /// lock, so it does not wait for or delay writers.
-    pub(super) fn read<T>(
+    pub(crate) fn read<T>(
         &self,
         operation: impl FnOnce(&Connection) -> Result<T, AuthError>,
     ) -> Result<T, AuthError> {

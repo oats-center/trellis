@@ -404,6 +404,7 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
         .await
         .unwrap();
     let query = AuthResourcesListRequest {
+        tenant_id: None,
         owner_kind: Some(AuthResourceOwnerKind::Deployment),
         owner_id: Some(provider.deployment_id.parse().unwrap()),
         state: None,
