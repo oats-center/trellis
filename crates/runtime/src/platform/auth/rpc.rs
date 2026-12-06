@@ -20,20 +20,35 @@ pub(crate) fn register_rpc<P: trellis_rs::generated::ParticipantDescriptor>(
     oauth: Arc<super::OAuthEngine>,
     operational: async_nats::Client,
 ) {
-    super::rpc_policy::register_policy_rpc(provider, store.clone());
+    super::rpc_policy::register_policy_rpc(
+        provider,
+        store.clone(),
+        oauth.clone(),
+        operational.clone(),
+    );
     super::rpc_policy_aggregates::register_policy_aggregate_rpc(provider, store.clone());
-    super::rpc_resources::register_resource_rpc(provider, store.clone(), operational.clone());
+    super::rpc_resources::register_resource_rpc(
+        provider,
+        store.clone(),
+        oauth.clone(),
+        operational.clone(),
+    );
     super::rpc_resource_bindings::register(provider, store.clone());
     super::rpc_users::register_user_rpc(provider, store.clone());
     super::rpc_users::register_user_provider_rpc(provider, oauth.clone());
     super::config::register_rpc(provider, oauth.clone());
-    super::rpc_credentials::register_credential_rpc(provider, store.clone());
+    super::rpc_credentials::register_credential_rpc(
+        provider,
+        store.clone(),
+        oauth.clone(),
+        operational.clone(),
+    );
     super::oauth::enrollment::register_rpc(provider, store.clone(), operational.clone());
     super::portal_themes::register_rpc(provider, store.clone());
     super::instances::register_rpc(provider, store.clone());
     super::registries::register_rpc(provider, oauth.clone());
     super::sign_in::register_rpc(provider, store.clone());
-    super::audit::register_rpc(provider, store.clone());
+    super::audit::register_rpc(provider, store.clone(), oauth.clone(), operational.clone());
     super::tenants::register_rpc(provider, oauth.clone());
     super::release_check::register_rpc(provider);
     super::service_updates::register_service_update_rpc(
@@ -344,5 +359,119 @@ pub(super) fn rpc_error(error: AuthError) -> ServerError {
             [("code", serde_json::Value::String(code.to_owned()))],
         )
         .with_cause(&error),
+    )
+}
+
+/// Resolved target store & NATS account for an operator control-plane call.
+pub(crate) struct OperatorTenantTarget {
+    pub(crate) tenant_id: String,
+    pub(crate) actor: String,
+    pub(crate) capability: String,
+    pub(crate) is_system_admin: bool,
+    pub(crate) root_store: Arc<SqliteAuthorizationStore>,
+    pub(crate) store: Arc<SqliteAuthorizationStore>,
+    pub(crate) nats: async_nats::Client,
+    pub(crate) cell: Option<Arc<crate::tenant_cells::TenantCell>>,
+}
+
+impl OperatorTenantTarget {
+    /// Runs a synchronous operation against the resolved target store, applying
+    /// the scoped delegated tenant authorization guard when targeting a `TenantCell`.
+    pub(crate) fn run_sync<T>(
+        &self,
+        f: impl FnOnce(&Arc<SqliteAuthorizationStore>) -> Result<T, AuthError>,
+    ) -> Result<T, AuthError> {
+        if self.cell.is_some() {
+            super::administration::with_delegated_tenant_auth(
+                &self.actor,
+                &self.capability,
+                self.is_system_admin,
+                || f(&self.store),
+            )
+        } else {
+            f(&self.store)
+        }
+    }
+}
+
+/// Extracts `tenantId` from either an explicit typed field or `extra["tenantId"]`.
+pub(crate) fn requested_tenant<'a>(
+    explicit: Option<&'a str>,
+    extra: &'a serde_json::Map<String, serde_json::Value>,
+) -> Option<&'a str> {
+    explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            extra
+                .get("tenantId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Authorizes `actor` for `capability` in `requested_tenant` (defaulting to
+/// `"default"`) and returns either the root target or the active `TenantCell`.
+pub(crate) fn resolve_operator_tenant_capability(
+    root_store: &Arc<SqliteAuthorizationStore>,
+    oauth: &super::OAuthEngine,
+    root_nats: &async_nats::Client,
+    actor: &str,
+    requested_tenant: Option<&str>,
+    capability: &str,
+) -> Result<OperatorTenantTarget, AuthError> {
+    let tid = requested_tenant
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let is_system_admin = root_store.read(|conn| {
+        SqliteAuthorizationStore::require_tenant_capability(conn, actor, tid, capability)
+    })?;
+    if tid == "default" || tid == "system" {
+        return Ok(OperatorTenantTarget {
+            tenant_id: tid.to_owned(),
+            actor: actor.to_owned(),
+            capability: capability.to_owned(),
+            is_system_admin,
+            root_store: Arc::clone(root_store),
+            store: Arc::clone(root_store),
+            nats: root_nats.clone(),
+            cell: None,
+        });
+    }
+    let Some(cell) = oauth.tenant_cells().and_then(|cells| cells.get(tid)) else {
+        return Err(AuthError::NotFound(format!("tenant '{tid}' is not active")));
+    };
+    cell.store.sync_user_from(root_store, actor, None)?;
+    Ok(OperatorTenantTarget {
+        tenant_id: tid.to_owned(),
+        actor: actor.to_owned(),
+        capability: capability.to_owned(),
+        is_system_admin,
+        root_store: Arc::clone(root_store),
+        store: Arc::clone(&cell.store),
+        nats: cell.nats.clone(),
+        cell: Some(cell),
+    })
+}
+
+/// Authorizes `actor` for `administration` in `requested_tenant` (defaulting to
+/// `"default"`) and returns either the root target or the active `TenantCell`.
+pub(crate) fn resolve_operator_tenant(
+    root_store: &Arc<SqliteAuthorizationStore>,
+    oauth: &super::OAuthEngine,
+    root_nats: &async_nats::Client,
+    actor: &str,
+    requested_tenant: Option<&str>,
+    administration: Administration,
+) -> Result<OperatorTenantTarget, AuthError> {
+    resolve_operator_tenant_capability(
+        root_store,
+        oauth,
+        root_nats,
+        actor,
+        requested_tenant,
+        administration.capability_id(),
     )
 }

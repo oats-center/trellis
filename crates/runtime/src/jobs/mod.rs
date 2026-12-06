@@ -8,7 +8,6 @@ use trellis_jobs_runtime::{
     JobResourceResolver, JobsAdminResources, JobsProjectorHandle, JobsQuery, SqliteJobsStore,
     WorkerPresenceProjectorHandle,
 };
-use trellis_rs::__internal::run_builtin_authenticated_router;
 use trellis_rs::service::ServerError;
 
 use crate::shutdown::StopHandle;
@@ -112,9 +111,11 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
             .live_providers
             .receiver(crate::platform::LiveProviderRole::Jobs),
         Some(owner),
+        Some(Arc::clone(&context.tenant_cells)),
         StopHandle::new(),
     )
     .await
+    .map(|(handle, _)| handle)
 }
 
 pub(crate) async fn start_for_cell(
@@ -123,8 +124,8 @@ pub(crate) async fn start_for_cell(
     config: crate::RuntimeConfig,
     live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
     stop: StopHandle,
-) -> Result<SubsystemHandle, RuntimeError> {
-    start_inner(store, nats, config, live_owner, None, stop).await
+) -> Result<(SubsystemHandle, Arc<trellis_rs::service::Router>), RuntimeError> {
+    start_inner(store, nats, config, live_owner, None, None, stop).await
 }
 
 async fn start_inner(
@@ -133,8 +134,9 @@ async fn start_inner(
     config: crate::RuntimeConfig,
     live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
     owner: Option<crate::ownership::OwnerContext>,
+    tenant_cells: Option<Arc<std::sync::RwLock<Option<crate::tenant_cells::TenantCells>>>>,
     stop: StopHandle,
-) -> Result<SubsystemHandle, RuntimeError> {
+) -> Result<(SubsystemHandle, Arc<trellis_rs::service::Router>), RuntimeError> {
     let task_stop = stop.clone();
     let jobs_runtime = trellis_rs::jobs::JobsRuntime::from_nats(nats.clone());
     let resources = jobs_admin_resources();
@@ -147,12 +149,19 @@ async fn start_inner(
     });
     let query = JobsQuery::with_store(jobs_runtime.clone(), store.clone(), Arc::clone(&resolver));
     let retention_query = query.clone();
-    let mut router = trellis_jobs_runtime::build_router_with_query(query);
+    let mut router = trellis_jobs_runtime::build_router_with_query(query.clone());
     trellis_jobs_runtime::register_jobs_watch_live(
         &mut router,
         jobs_runtime.clone(),
         resources.jobs_stream.clone(),
     );
+    let mut console_router = trellis_jobs_runtime::build_router_with_query(query);
+    trellis_jobs_runtime::register_jobs_watch_live(
+        &mut console_router,
+        jobs_runtime.clone(),
+        resources.jobs_stream.clone(),
+    );
+    let console_router = Arc::new(console_router);
     let sampler_store = store.clone();
     let scheduler_store = Arc::new(store.clone());
     let scheduler_runtime = jobs_runtime.clone();
@@ -183,7 +192,17 @@ async fn start_inner(
             history::register(&mut router, evidence, context_nats, owner.clone());
             router.set_live_owner(owner.clone());
             let validator = owner.runtime_validator(JOBS_API_ID);
-            run_builtin_authenticated_router(owner, router, validator).await
+            let resolver = tenant_cells.map(|cells| {
+                crate::tenant_cells::make_builtin_tenant_resolver(
+                    cells,
+                    owner.clone(),
+                    crate::tenant_cells::BuiltinRouterKind::Jobs,
+                )
+            });
+            trellis_rs::__internal::run_builtin_authenticated_router_with_tenant_resolver(
+                owner, router, validator, resolver,
+            )
+            .await
         };
         tokio::pin!(api_loop);
         // Retention failures are retried on the next pass; they never stop
@@ -235,11 +254,14 @@ async fn start_inner(
         result
     }));
 
-    Ok(SubsystemHandle {
-        name: SubsystemName::Jobs,
-        stop,
-        join,
-        serving: None,
-    })
+    Ok((
+        SubsystemHandle {
+            name: SubsystemName::Jobs,
+            stop,
+            join,
+            serving: None,
+        },
+        console_router,
+    ))
 }
 mod history;

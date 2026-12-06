@@ -431,7 +431,7 @@ _Why needed: `v0.102.0` shipped only the Tenants data-model foundation (`auth_te
   - Bridge global users, Portal cookies, issuers, and package registries from `root_store`, mount `/t/{tenant}/...` (and optional `<tenant>.<tenant_base_domain>`), and route both root and tenant `/auth/service/{enroll,identity}` paths.
 - [x] **Chunk 12C — Workspace Admin RBAC, Scoped Session Authority & Safe User Onboarding:**
   - Scope workspace roles to `role.tenant_id` (`system` roles remain installation-wide), emit signed `extensions["trellis.adminScope.v1"]` for `trellis.console`/`trellis.cli` sessions, and enforce anti-takeover rules + blind `AccountFlow.Requested` notification events for Workspace Admin password resets.
-- [ ] **Chunk 12D — Control-Plane Subsystems (`Jobs`, `Events`, `Health`, `Resources`, `Webhooks`, `Audit`) & Quotas:**
+- [x] **Chunk 12D — Control-Plane Subsystems (`Jobs`, `Events`, `Health`, `Resources`, `Webhooks`, `Audit`) & Quotas:**
   - Add optional `tenantId?: AuthTenantId` across built-in `v1` contracts, dispatch in-process to target `TenantCell`s with `trellis.adminScope.v1` enforcement, expose live JetStream account usage & quotas on `Tenants.{List,Get}` and `Runtime.Diagnostics`.
 - [ ] **Chunk 12E — CLI Parity (`trellis tenants` & `--tenant`) + Installation Export `v2` & Backup:**
   - Add global `--tenant` (`TRELLIS_TENANT`) and `trellis tenants {list,get,create,update,enable,disable,delete,use}`; support cross-tenant `trellis svc export`/`import --tenant`, `installation_export` format `2` (with automatic `v1` import compatibility), and multi-tenant `backup`/`restore`.

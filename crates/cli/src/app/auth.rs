@@ -92,6 +92,7 @@ pub(super) async fn clients(format: OutputFormat, command: ClientsCommand) -> mi
         ClientsCommand::List { cursor } => {
             let page = auth
                 .o_auth_clients_list(&auth_types::AuthPageRequest {
+                    tenant_id: None,
                     search: None,
                     page: Some(trellis_runtime_apis::CursorQuery {
                         cursor,
@@ -773,6 +774,7 @@ pub(super) async fn apis(format: OutputFormat, command: ApisCommand) -> miette::
         ApisCommand::List { cursor } => {
             let page = auth
                 .apis_list(&auth_types::AuthPageRequest {
+                    tenant_id: None,
                     search: None,
                     page: Some(trellis_runtime_apis::CursorQuery {
                         cursor,
@@ -1315,6 +1317,7 @@ async fn providers_command(
             loop {
                 let page = auth
                     .oidc_providers_list(&auth_types::AuthPageRequest {
+                        tenant_id: None,
                         search: None,
                         page: Some(trellis_runtime_apis::CursorQuery {
                             cursor,
@@ -1840,6 +1843,7 @@ async fn users_list_command(format: OutputFormat) -> miette::Result<()> {
     loop {
         let page = auth
             .users_list(&auth_types::AuthPageRequest {
+                tenant_id: None,
                 search: None,
                 page: Some(trellis_runtime_apis::CursorQuery {
                     cursor,
@@ -2367,6 +2371,7 @@ async fn all_roles(
     loop {
         let page = auth
             .roles_list(&auth_types::AuthPageRequest {
+                tenant_id: None,
                 search: None,
                 page: Some(trellis_runtime_apis::CursorQuery {
                     cursor,
@@ -2474,6 +2479,7 @@ async fn resolve_user(
         // was typed; only an exact one names a user.
         let page = auth
             .users_list(&auth_types::AuthPageRequest {
+                tenant_id: None,
                 search: Some(wire(typed)?),
                 page: Some(trellis_runtime_apis::CursorQuery {
                     cursor,
@@ -2720,6 +2726,7 @@ async fn roles_create_command(format: OutputFormat, args: &RoleCreateArgs) -> mi
     let capabilities = full_capability_ids(&auth, &capabilities).await?;
     let role = auth
         .roles_put(&auth_types::AuthRolePutRequest {
+            tenant_id: None,
             role_id: None,
             expected_revision: 0u64.into(),
             idempotency_key: wire(cli_idempotency_key())?,
@@ -2750,6 +2757,7 @@ async fn roles_edit_command(format: OutputFormat, args: &RoleEditArgs) -> miette
     };
     let role = auth
         .roles_put(&auth_types::AuthRolePutRequest {
+            tenant_id: None,
             role_id: Some(current.role_id),
             expected_revision: current.revision.0 .0.into(),
             idempotency_key: wire(cli_idempotency_key())?,

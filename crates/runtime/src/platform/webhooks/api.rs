@@ -198,15 +198,61 @@ impl Webhooks {
     }
 }
 
+fn resolve_webhooks_target(
+    context: &trellis_rs::service::ServiceHandlerContext,
+    root: &Webhooks,
+    oauth: &crate::platform::auth::OAuthEngine,
+    requested_tenant: Option<&str>,
+    extra: &serde_json::Map<String, serde_json::Value>,
+    capability: &str,
+) -> Result<Webhooks, ServerError> {
+    let tid = requested_tenant
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            extra
+                .get("tenantId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("default");
+    crate::platform::auth::administration::verify_caller_tenant_scope(
+        context.request(),
+        tid,
+        capability,
+    )?;
+    if tid == "default" || tid == "system" {
+        return Ok(root.clone());
+    }
+    let Some(cell) = oauth.tenant_cells().and_then(|cells| cells.get(tid)) else {
+        return Err(not_found(&format!("tenant '{tid}' is not active")));
+    };
+    Ok(cell.webhooks.clone())
+}
+
 /// Register the `trellis.webhooks@v1` handlers on the platform's provider.
-pub(crate) fn register<P>(provider: &mut Provider<'_, P>, webhooks: Webhooks)
-where
+pub(crate) fn register<P>(
+    provider: &mut Provider<'_, P>,
+    webhooks: Webhooks,
+    oauth: std::sync::Arc<crate::platform::auth::OAuthEngine>,
+) where
     P: trellis_rs::generated::ParticipantDescriptor,
 {
     let shared = webhooks.clone();
-    provider.register_endpoints_list(move |_context, input| {
+    let list_oauth = std::sync::Arc::clone(&oauth);
+    provider.register_endpoints_list(move |context, input| {
         let webhooks = shared.clone();
+        let oauth = std::sync::Arc::clone(&list_oauth);
         async move {
+            let webhooks = resolve_webhooks_target(
+                &context,
+                &webhooks,
+                &oauth,
+                input.tenant_id.as_deref(),
+                &input.extra,
+                "trellis.webhooks.v1:webhooks.read",
+            )?;
             let directory = webhooks.directory();
             let mut endpoints = Vec::new();
             for endpoint in directory.by_name.values() {
@@ -223,9 +269,19 @@ where
         }
     });
     let shared = webhooks.clone();
-    provider.register_attempts_query(move |_context, input| {
+    let query_oauth = std::sync::Arc::clone(&oauth);
+    provider.register_attempts_query(move |context, input| {
         let webhooks = shared.clone();
+        let oauth = std::sync::Arc::clone(&query_oauth);
         async move {
+            let webhooks = resolve_webhooks_target(
+                &context,
+                &webhooks,
+                &oauth,
+                input.tenant_id.as_deref(),
+                &input.extra,
+                "trellis.webhooks.v1:webhooks.read",
+            )?;
             let limit = input.limit.unwrap_or(50).clamp(1, 500);
             let since = match &input.since {
                 Some(since) => Some(
@@ -271,9 +327,19 @@ where
         }
     });
     let shared = webhooks.clone();
-    provider.register_attempts_inspect(move |_context, input| {
+    let inspect_oauth = std::sync::Arc::clone(&oauth);
+    provider.register_attempts_inspect(move |context, input| {
         let webhooks = shared.clone();
+        let oauth = std::sync::Arc::clone(&inspect_oauth);
         async move {
+            let webhooks = resolve_webhooks_target(
+                &context,
+                &webhooks,
+                &oauth,
+                None,
+                &input.extra,
+                "trellis.webhooks.v1:webhooks.inspect",
+            )?;
             if !input.attempt_id.is_one_of(&[IdKind::WebhookAttempt]) {
                 return Err(invalid("not a webhook attempt ID"));
             }
@@ -302,9 +368,18 @@ where
         }
     });
     let shared = webhooks;
-    provider.register_attempts_reverify(move |_context, input| {
+    provider.register_attempts_reverify(move |context, input| {
         let webhooks = shared.clone();
+        let oauth = std::sync::Arc::clone(&oauth);
         async move {
+            let webhooks = resolve_webhooks_target(
+                &context,
+                &webhooks,
+                &oauth,
+                None,
+                &input.extra,
+                "trellis.webhooks.v1:webhooks.reverify",
+            )?;
             if !input.attempt_id.is_one_of(&[IdKind::WebhookAttempt]) {
                 return Err(invalid("not a webhook attempt ID"));
             }

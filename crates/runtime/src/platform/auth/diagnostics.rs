@@ -282,6 +282,7 @@ fn health(oauth: &OAuthEngine, store: &HealthReader, now: OffsetDateTime) -> (St
         // failed; an empty list when it read no report.
         let reports = store.and_then(|store| {
             let request = HealthInspectRequest {
+                tenant_id: None,
                 contract_id: HealthInspectRequestContractId(participant_id.clone()),
                 history_limit: Some(HealthInspectRequestHistoryLimit(1.into())),
                 history_since: None,
@@ -357,6 +358,7 @@ fn health(oauth: &OAuthEngine, store: &HealthReader, now: OffsetDateTime) -> (St
         // Every page: they come in contract order, so an unhealthy device can
         // sit on any of them.
         let mut request = HealthQueryRequest {
+            tenant_id: None,
             contract_ids: None,
             deployment_ids: None,
             page: Some(CursorQuery {

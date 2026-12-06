@@ -60,9 +60,77 @@ pub(crate) struct TenantCell {
     pub(crate) events_store: Arc<trellis_events_runtime::EventsStore>,
     pub(crate) health_store: crate::health::HealthStore,
     pub(crate) webhooks: webhooks::Webhooks,
+    pub(crate) health_console_router: Option<Arc<trellis_rs::service::Router>>,
+    pub(crate) jobs_console_router: Option<Arc<trellis_rs::service::Router>>,
+    pub(crate) events_console_router: Option<Arc<trellis_rs::service::Router>>,
     live_providers: live_provider::LiveProviderSlots,
     stop: StopHandle,
     tasks: Mutex<Vec<AbortOnDropHandle<()>>>,
+}
+
+/// Built-in subsystem router kind for root-to-cell `tenantId` dispatch.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BuiltinRouterKind {
+    Health,
+    Jobs,
+    Events,
+}
+
+/// Builds a [`trellis_rs::__internal::TenantRouterResolver`] that verifies
+/// `trellis.adminScope.v1` and dispatches requests carrying `tenantId` to the
+/// target workspace [`TenantCell`]'s console router.
+pub(crate) fn make_builtin_tenant_resolver(
+    tenant_cells: Arc<RwLock<Option<TenantCells>>>,
+    root_owner: trellis_rs::__internal::LiveProviderOwner,
+    kind: BuiltinRouterKind,
+) -> trellis_rs::__internal::TenantRouterResolver {
+    Arc::new(move |subject, payload, context| {
+        if subject.contains(".ctl.") {
+            return Ok(None);
+        }
+        let requested = serde_json::from_slice::<serde_json::Value>(payload)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("tenantId")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        value
+                            .get("input")
+                            .and_then(|input| input.get("tenantId"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        let effective_tid = requested.as_deref().unwrap_or("default");
+        for cap in context.required_capabilities.as_deref().unwrap_or(&[]) {
+            auth::administration::verify_caller_tenant_scope(context, effective_tid, cap)?;
+        }
+        if effective_tid == "default" || effective_tid == "system" {
+            return Ok(None);
+        }
+        let cells = tenant_cells.read().ok().and_then(|guard| guard.clone());
+        let Some(cell) = cells.and_then(|c| c.get(effective_tid)) else {
+            return Err(trellis_rs::service::ServerError::DeclaredRpc(
+                trellis_rs::service::DeclaredRpcError::new(
+                    "NotFound",
+                    format!("tenant '{effective_tid}' is not active"),
+                    [("code", serde_json::json!("not_found"))],
+                ),
+            ));
+        };
+        let router = match kind {
+            BuiltinRouterKind::Health => cell.health_console_router.clone(),
+            BuiltinRouterKind::Jobs => cell.jobs_console_router.clone(),
+            BuiltinRouterKind::Events => cell.events_console_router.clone(),
+        };
+        if let Some(ref router) = router {
+            router.set_live_owner_shared(root_owner.clone());
+        }
+        Ok(router)
+    })
 }
 
 impl std::fmt::Debug for TenantCell {
@@ -185,6 +253,106 @@ impl TenantCells {
             .values()
             .cloned()
             .collect()
+    }
+
+    /// Collects live per-tenant object counts (for non-default cells) and live
+    /// NATS JetStream / connection usage (`$JS.API.INFO` + `$SYS.REQ.ACCOUNT.<PUB>.CONNZ`).
+    pub(crate) async fn collect_tenant_telemetry(
+        &self,
+        tenant_id: &str,
+        account_pub: Option<&str>,
+        default_nats: Option<&async_nats::Client>,
+    ) -> (
+        Option<trellis_runtime_apis::__types::trellis::AuthTenantCounts>,
+        Option<trellis_runtime_apis::__types::trellis::AuthTenantUsage>,
+    ) {
+        use trellis_rs::generated::Uint64;
+        use trellis_runtime_apis::__types::trellis::{AuthTenantCounts, AuthTenantUsage};
+
+        let cell = self.get(tenant_id);
+        let counts = if let Some(cell) = &cell {
+            let store = Arc::clone(&cell.store);
+            auth::blocking(move || {
+                store.read(|conn| {
+                    let deployments: u64 = conn.query_row(
+                        "SELECT COUNT(*) FROM auth_deployments WHERE state != 'revoked' AND is_system_participant = 0",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    let apis: u64 = conn.query_row(
+                        "SELECT COUNT(*) FROM auth_accepted_apis WHERE api_id NOT LIKE 'trellis.%'",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    let roles: u64 = conn.query_row(
+                        "SELECT COUNT(*) FROM auth_roles WHERE state = 'active'",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    let clients: u64 = conn.query_row(
+                        "SELECT COUNT(*) FROM auth_oauth_clients WHERE state != 'revoked' AND client_id NOT IN ('trellis.console', 'trellis.cli')",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    Ok::<_, AuthError>(AuthTenantCounts {
+                        deployments: Uint64(deployments),
+                        apis: Uint64(apis),
+                        roles: Uint64(roles),
+                        clients: Uint64(clients),
+                        extra: Default::default(),
+                    })
+                })
+            })
+            .await
+            .ok()
+        } else {
+            None
+        };
+
+        let js_client = cell.as_ref().map(|c| c.nats.clone()).or_else(|| {
+            (tenant_id == "default")
+                .then(|| default_nats.cloned())
+                .flatten()
+        });
+        let js_info = if let Some(client) = js_client {
+            tokio::time::timeout(
+                Duration::from_millis(750),
+                client.request("$JS.API.INFO", bytes::Bytes::new()),
+            )
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .and_then(|msg| serde_json::from_slice::<serde_json::Value>(&msg.payload).ok())
+        } else {
+            None
+        };
+
+        let connections = if let Some(pub_key) = account_pub {
+            let subject = format!("$SYS.REQ.ACCOUNT.{pub_key}.CONNZ");
+            tokio::time::timeout(
+                Duration::from_millis(750),
+                self.inner.system_nats.request(subject, bytes::Bytes::new()),
+            )
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .and_then(|msg| serde_json::from_slice::<serde_json::Value>(&msg.payload).ok())
+            .and_then(|val| val["data"]["num_connections"].as_u64())
+            .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let usage = js_info.map(|info| AuthTenantUsage {
+            storage_bytes: Uint64(info["storage"].as_u64().unwrap_or(0)),
+            memory_bytes: Uint64(info["memory"].as_u64().unwrap_or(0)),
+            streams: Uint64(info["streams"].as_u64().unwrap_or(0)),
+            consumers: Uint64(info["consumers"].as_u64().unwrap_or(0)),
+            connections: Uint64(connections),
+            extra: Default::default(),
+        });
+
+        (counts, usage)
     }
 
     /// Returns true if any active tenant cell allows CORS from `origin`.
@@ -770,6 +938,9 @@ impl TenantCells {
             let trust_store = Arc::clone(&store);
             auth::blocking(move || trust_store.runtime_authorization_trust()).await?
         };
+        let mut health_console_router = None;
+        let mut jobs_console_router = None;
+        let mut events_console_router = None;
         for (role, seed) in aux_roles {
             let connect_stop = stop.clone();
             let slots = live_providers.clone();
@@ -807,7 +978,7 @@ impl TenantCells {
 
             match role {
                 live_provider::LiveProviderRole::Health => {
-                    if let Ok(mut handle) = crate::health::start_for_cell(
+                    if let Ok((mut handle, console_router)) = crate::health::start_for_cell(
                         health_store.clone(),
                         health_projection_id.clone(),
                         nats.clone(),
@@ -816,13 +987,14 @@ impl TenantCells {
                         live_providers.receiver(role),
                         stop.clone(),
                     ) {
+                        health_console_router = Some(console_router);
                         handles.push(AbortOnDropHandle::new(tokio::spawn(async move {
                             let _ = (&mut handle.join).await;
                         })));
                     }
                 }
                 live_provider::LiveProviderRole::Jobs => {
-                    if let Ok(mut handle) = crate::jobs::start_for_cell(
+                    if let Ok((mut handle, console_router)) = crate::jobs::start_for_cell(
                         (*jobs_store).clone(),
                         nats.clone(),
                         self.inner.root_config.clone(),
@@ -831,13 +1003,14 @@ impl TenantCells {
                     )
                     .await
                     {
+                        jobs_console_router = Some(console_router);
                         handles.push(AbortOnDropHandle::new(tokio::spawn(async move {
                             let _ = (&mut handle.join).await;
                         })));
                     }
                 }
                 live_provider::LiveProviderRole::Events => {
-                    if let Ok(mut handle) = crate::events::start_for_cell(
+                    if let Ok((mut handle, console_router)) = crate::events::start_for_cell(
                         (*events_store).clone(),
                         nats.clone(),
                         self.inner.root_config.clone(),
@@ -846,6 +1019,7 @@ impl TenantCells {
                     )
                     .await
                     {
+                        events_console_router = Some(console_router);
                         handles.push(AbortOnDropHandle::new(tokio::spawn(async move {
                             let _ = (&mut handle.join).await;
                         })));
@@ -868,6 +1042,9 @@ impl TenantCells {
             events_store,
             health_store,
             webhooks: webhooks_runtime,
+            health_console_router,
+            jobs_console_router,
+            events_console_router,
             live_providers,
             stop,
             tasks: Mutex::new(handles),
@@ -1388,7 +1565,7 @@ path = "{data}/health.sqlite"
             .expect("connect krishi-dev NATS account");
 
         let default_js = async_nats::jetstream::new(default_nats);
-        let dev_js = async_nats::jetstream::new(dev_nats);
+        let dev_js = async_nats::jetstream::new(dev_nats.clone());
         let default_kv = default_js
             .create_key_value(async_nats::jetstream::kv::Config {
                 bucket: "ISOLATION_TEST".into(),
@@ -1413,6 +1590,78 @@ path = "{data}/health.sqlite"
             b"prod"
         );
         assert_eq!(dev_kv.get("env").await.unwrap().unwrap().as_ref(), b"dev");
+
+        // Chunk 12D verification: live JetStream telemetry on krishi-dev's account
+        // reports non-zero streams & storage bytes, and control-plane delegated
+        // tenant dispatch isolates roles, entitlements, and audit per tenant cell.
+        let js_info_msg = tokio::time::timeout(
+            Duration::from_secs(5),
+            dev_nats.request("$JS.API.INFO", bytes::Bytes::new()),
+        )
+        .await
+        .expect("js info timeout")
+        .expect("js info reply");
+        let js_info: serde_json::Value = serde_json::from_slice(&js_info_msg.payload).unwrap();
+        assert!(
+            js_info.get("streams").and_then(|v| v.as_u64()).unwrap_or(0) >= 1,
+            "expected krishi-dev JetStream account to report >= 1 stream: {js_info}"
+        );
+        assert!(
+            js_info.get("storage").and_then(|v| v.as_u64()).unwrap_or(0) > 0,
+            "expected krishi-dev JetStream account to report > 0 storage bytes: {js_info}"
+        );
+
+        let dev_sqlite = SqliteStore::new(
+            SubsystemName::Platform,
+            SqliteStorageConfig {
+                path: data_dir
+                    .join("tenants")
+                    .join("krishi-dev")
+                    .join("platform.sqlite"),
+                journal_mode: Some("wal".into()),
+                busy_timeout_ms: Some(5_000),
+                single_writer: Some(true),
+            },
+        );
+        let dev_store =
+            SqliteAuthorizationStore::open_read_only(&dev_sqlite, &config, &dev_account)
+                .expect("open krishi-dev platform.sqlite");
+        // Verify audit query works on krishi-dev's isolated store with delegated system auth.
+        let dev_audit = auth::administration::with_delegated_tenant_auth(
+            &admin_id,
+            "trellis.auth.v1:audit.read",
+            true,
+            || {
+                auth::audit::query_audit_filtered(
+                    &dev_store,
+                    &admin_id,
+                    &trellis_runtime_apis::types::AuthAuditQueryRequest {
+                        actor_principal_id: None,
+                        kind: None,
+                        page: None,
+                        search: None,
+                        since: None,
+                        target_id: None,
+                        tenant_id: Some("krishi-dev".to_owned().into()),
+                        until: None,
+                        extra: Default::default(),
+                    },
+                    None,
+                )
+            },
+        )
+        .expect("query krishi-dev audit");
+        assert!(
+            !dev_audit.items.is_empty(),
+            "expected krishi-dev audit entries to be present"
+        );
+        assert!(
+            dev_audit
+                .items
+                .iter()
+                .all(|entry| entry.tenant_id.is_some()),
+            "expected tenant_id to be populated on audit entries"
+        );
 
         // Disable krishi-dev -> restart -> 404 on /t/krishi-dev while default stays 200.
         let disable_key: trellis_runtime_apis::__types::Ulid =

@@ -32,6 +32,7 @@ pub(super) async fn run(format: OutputFormat, command: EventsCommand) -> miette:
     match command {
         EventsCommand::Query(args) => {
             let input = EventsQueryRequest {
+                tenant_id: None,
                 consumer_deployment_id: None,
                 consumer_name: None,
                 exclude_event_types: None,
@@ -60,6 +61,7 @@ pub(super) async fn run(format: OutputFormat, command: EventsCommand) -> miette:
         EventsCommand::Inspect(args) => {
             let response = client
                 .inspect(&EventsInspectRequest {
+                    tenant_id: None,
                     event_id: args.event_id,
                     stream_sequence: args
                         .stream_sequence
@@ -93,6 +95,7 @@ pub(super) async fn run(format: OutputFormat, command: EventsCommand) -> miette:
         EventsCommand::Consumers(command) => match command {
             ConsumersCommand::Query(args) => {
                 let input = EventsConsumersQueryRequest {
+                    tenant_id: None,
                     contract_id: None,
                     deployment_id: None,
                     order: None,
@@ -163,6 +166,7 @@ pub(super) async fn run(format: OutputFormat, command: EventsCommand) -> miette:
         EventsCommand::DeadLetters(command) => match command {
             DeadLettersCommand::Query(args) => {
                 let input = EventsDeadLettersQueryRequest {
+                    tenant_id: None,
                     page: page(&args.page),
                     resource_id: args.resource_id,
                     state: None,

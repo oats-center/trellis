@@ -395,6 +395,7 @@ fn provider_disable_blocks_verified_login_and_stale_delete_cannot_remove_it() {
             read_providers(
                 connection,
                 &AuthPageRequest {
+                    tenant_id: None,
                     page: None,
                     search: Some("Company".to_string().into()),
                     extra: Default::default(),
@@ -842,6 +843,7 @@ fn identity_unlink_uses_persistent_owner_scoped_id_and_preserves_last_sign_in() 
             .unwrap();
     }
     let page = AuthPageRequest {
+        tenant_id: None,
         page: None,
         search: None,
         extra: Default::default(),

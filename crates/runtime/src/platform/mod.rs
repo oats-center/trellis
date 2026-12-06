@@ -333,6 +333,9 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         &platform_db_path,
     );
     engine.set_tenant_cells(tenant_cells.clone());
+    if let Ok(mut guard) = context.tenant_cells.write() {
+        *guard = Some(tenant_cells.clone());
+    }
     if let Err(error) = tenant_cells.reconcile().await {
         tracing::warn!(%error, "initial workspace tenant cell reconciliation failed");
     }

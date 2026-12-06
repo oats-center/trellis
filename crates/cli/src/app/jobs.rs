@@ -73,6 +73,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
                 )
             };
             let input = JobsQueryRequest {
+                tenant_id: None,
                 group_by: None,
                 page: page(&args.page),
                 queue_key: None,
@@ -111,6 +112,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
         JobsCommand::Inspect(args) => {
             let response = client
                 .inspect(&JobsInspectRequest {
+                    tenant_id: None,
                     id: JobsInspectRequestId(args.id),
                     extra: Default::default(),
                 })
@@ -162,6 +164,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
         JobsCommand::Dlq(dlq) => match dlq {
             JobsDlqCommand::List(args) => {
                 let input = JobsListDLQRequest {
+                    tenant_id: None,
                     page: page(&args.page),
                     service: args.service.map(JobsListDLQRequestService),
                     since: args.since,
@@ -229,6 +232,7 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
             JobsSchedulesCommand::List(args) => {
                 let response = client
                     .list_schedules(&JobsListSchedulesRequest {
+                        tenant_id: None,
                         service: args.service,
                         job_type: args.job_type,
                         paused: args.paused,
