@@ -98,6 +98,8 @@ import {
   AuthUserUpdateRequest,
   AuthUserDeleteRequest,
   AuthPasswordChangeRequest,
+  AuthPasswordResetDelivery,
+  AuthAccountFlowRequested,
   AuthPasswordResetCreateRequest,
   AuthPasswordResetCreateResponse,
   AuthUserIdentitiesListResponse,
@@ -547,6 +549,9 @@ api auth@v1 {
   event Issuers.Rotated { payload AuthSecurityEvent; }
   /// Trellis stopped trusting an issuer key.
   event Issuers.Revoked { payload AuthSecurityEvent; }
+  /// Blind notification that an account flow (such as a password reset) was
+  /// requested. Carries metadata only, never the bearer reset token.
+  event AccountFlow.Requested { payload AuthAccountFlowRequested; }
 
   capabilities {
     capability account.linkDevice {
@@ -627,7 +632,7 @@ api auth@v1 {
       title "Manage sign-in and services";
       description "Change sign-in providers, services, devices, storage, sessions, and connections.";
       grants "Can change any service or device in this Trellis and sign anyone out.";
-      allows { rpc OIDCProviders.List; rpc OIDCProviders.Get; rpc OIDCProviders.Put; rpc OIDCProviders.Enable; rpc OIDCProviders.Disable; rpc OIDCProviders.Delete; rpc AuthorizationSessions.List; rpc AuthorizationSessions.Revoke; rpc Connections.List; rpc Connections.Kick; rpc Deployments.List; rpc Deployments.Get; rpc Packages.Resolve; rpc Packages.Pull; rpc PackageRegistries.List; rpc PackageRegistries.Put; rpc PackageRegistries.Remove; rpc Deployments.Create; rpc Deployments.Apply; rpc Deployments.Enable; rpc Deployments.Disable; rpc Deployments.Remove; rpc ServiceInstances.List; rpc ServiceInstances.Provision; rpc ServiceUpdates.List; rpc ServiceUpdates.Get; rpc ServiceUpdates.Decide; rpc ServiceClaims.Create; rpc ServiceClaims.List; rpc ServiceClaims.Remove; rpc ServiceInstances.Enable; rpc ServiceInstances.Disable; rpc ServiceInstances.Remove; rpc EnrollmentSecrets.Issue; rpc EnrollmentSecrets.List; rpc EnrollmentSecrets.Update; rpc EnrollmentSecrets.Revoke; rpc InstancePolicy.Get; rpc InstancePolicy.Set; rpc Devices.List; rpc Devices.Provision; rpc Devices.Enable; rpc Devices.Disable; rpc Devices.Remove; rpc Devices.Reviews.List; rpc Devices.Reviews.Get; rpc Devices.Reviews.Decide; rpc Resources.List; rpc Resources.Get; rpc Resources.Remove; rpc Tenants.List; rpc Tenants.Get; rpc Webhooks.Update; operation Deployments.Export; rpc Deployments.Exports.Download; operation Deployments.Import; }
+      allows { rpc OIDCProviders.List; rpc OIDCProviders.Get; rpc OIDCProviders.Put; rpc OIDCProviders.Enable; rpc OIDCProviders.Disable; rpc OIDCProviders.Delete; rpc AuthorizationSessions.List; rpc AuthorizationSessions.Revoke; rpc Connections.List; rpc Connections.Kick; rpc Deployments.List; rpc Deployments.Get; rpc Packages.Resolve; rpc Packages.Pull; rpc PackageRegistries.List; rpc PackageRegistries.Put; rpc PackageRegistries.Remove; rpc Deployments.Create; rpc Deployments.Apply; rpc Deployments.Enable; rpc Deployments.Disable; rpc Deployments.Remove; rpc ServiceInstances.List; rpc ServiceInstances.Provision; rpc ServiceUpdates.List; rpc ServiceUpdates.Get; rpc ServiceUpdates.Decide; rpc ServiceClaims.Create; rpc ServiceClaims.List; rpc ServiceClaims.Remove; rpc ServiceInstances.Enable; rpc ServiceInstances.Disable; rpc ServiceInstances.Remove; rpc EnrollmentSecrets.Issue; rpc EnrollmentSecrets.List; rpc EnrollmentSecrets.Update; rpc EnrollmentSecrets.Revoke; rpc InstancePolicy.Get; rpc InstancePolicy.Set; rpc Devices.List; rpc Devices.Provision; rpc Devices.Enable; rpc Devices.Disable; rpc Devices.Remove; rpc Devices.Reviews.List; rpc Devices.Reviews.Get; rpc Devices.Reviews.Decide; rpc Resources.List; rpc Resources.Get; rpc Resources.Remove; rpc Tenants.List; rpc Tenants.Get; rpc Users.List; rpc Users.Get; rpc Users.Create; rpc Users.PasswordReset.Create; rpc Webhooks.Update; operation Deployments.Export; rpc Deployments.Exports.Download; operation Deployments.Import; }
     }
     capability roles.manage {
       administrative;
@@ -656,6 +661,13 @@ api auth@v1 {
       description "Register apps and change their sign-in settings.";
       grants "Decides which apps can ask users for access.";
       allows { rpc OAuthClients.List; rpc OAuthClients.Get; rpc OAuthClients.Put; rpc OAuthClients.SignUp.Update; rpc OAuthClients.Disable; rpc OAuthClients.Enable; rpc OAuthClients.Delete; rpc PortalThemes.List; rpc PortalThemes.Get; rpc PortalThemes.Put; rpc PortalThemes.Delete; rpc Tenants.List; rpc Tenants.Get; }
+    }
+    capability accountFlows.deliver {
+      administrative;
+      title "Deliver account flows";
+      description "Receive blind notifications when an account reset or invite flow is requested.";
+      grants "Receives non-secret account flow metadata to deliver email notifications.";
+      allows { subscribe event AccountFlow.Requested; }
     }
     capability security.observe {
       title "Watch security activity";

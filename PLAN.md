@@ -429,7 +429,7 @@ _Why needed: `v0.102.0` shipped only the Tenants data-model foundation (`auth_te
 - [x] **Chunk 12B — `TenantCell` Runtime Coordinator & `/t/<tenant>` HTTP / Subdomain Routing:**
   - Run isolated `<data_dir>/tenants/<tenant_id>/{platform,jobs,events,health,webhooks}.sqlite` cells + NATS accounts (`A_<TENANT>`) for non-default workspace tenants (keeping `default` on `secrets.nats.accounts.trellis` + root DBs for zero-downtime `v0.100.0`–`v0.102.1` upgrade continuity).
   - Bridge global users, Portal cookies, issuers, and package registries from `root_store`, mount `/t/{tenant}/...` (and optional `<tenant>.<tenant_base_domain>`), and route both root and tenant `/auth/service/{enroll,identity}` paths.
-- [ ] **Chunk 12C — Workspace Admin RBAC, Scoped Session Authority & Safe User Onboarding:**
+- [x] **Chunk 12C — Workspace Admin RBAC, Scoped Session Authority & Safe User Onboarding:**
   - Scope workspace roles to `role.tenant_id` (`system` roles remain installation-wide), emit signed `extensions["trellis.adminScope.v1"]` for `trellis.console`/`trellis.cli` sessions, and enforce anti-takeover rules + blind `AccountFlow.Requested` notification events for Workspace Admin password resets.
 - [ ] **Chunk 12D — Control-Plane Subsystems (`Jobs`, `Events`, `Health`, `Resources`, `Webhooks`, `Audit`) & Quotas:**
   - Add optional `tenantId?: AuthTenantId` across built-in `v1` contracts, dispatch in-process to target `TenantCell`s with `trellis.adminScope.v1` enforcement, expose live JetStream account usage & quotas on `Tenants.{List,Get}` and `Runtime.Diagnostics`.

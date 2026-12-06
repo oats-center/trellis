@@ -1163,4 +1163,344 @@ mod tests {
             .unwrap();
         assert_eq!(audit_count, 4);
     }
+
+    #[test]
+    fn workspace_admin_rbac_admin_scope_and_safe_password_reset_anti_takeover() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, admin) = open_v4_storage(dir.path());
+        let store = &storage.authority;
+        let now = 1_800_000_000;
+        let key = || -> AuthIdempotencyKey {
+            IdKind::IdempotencyKey
+                .generate()
+                .parse::<trellis_runtime_apis::__types::Ulid>()
+                .unwrap()
+                .into()
+        };
+
+        // Create two workspace tenants: krishi-dev and krishi-prod.
+        for (slug, title) in [("krishi-dev", "Krishi Dev"), ("krishi-prod", "Krishi Prod")] {
+            let k = key();
+            let req = AuthTenantCreateRequest {
+                tenant_id: slug.to_owned().into(),
+                title: title.to_owned().into(),
+                description: None,
+                quotas: None,
+                idempotency_key: k.clone(),
+                extra: Default::default(),
+            };
+            create_tenant(&storage, &make_mutation(&admin, &k, &req), &req, now).unwrap();
+        }
+
+        // 1. Non-system roles must reject System-Only capabilities in put_role.
+        for forbidden in [
+            "trellis.auth.v1:accounts.manage",
+            "trellis.auth.v1:platform.manage",
+            "trellis.auth.v1:config.manage",
+            "trellis.auth.v1:config.manageSecrets",
+            "trellis.auth.v1:accountFlows.deliver",
+            "trellis.auth.v1:administration",
+        ] {
+            let k = key();
+            let req = AuthRolePutRequest {
+                role_id: None,
+                title: "Bad Workspace Role".to_owned().into(),
+                description: "Must fail".to_owned().into(),
+                capability_ids: vec![forbidden.to_owned().into()],
+                assign_to_new_users: false,
+                expected_revision: Uint64(0),
+                idempotency_key: k.clone(),
+                extra: Default::default(),
+            };
+            let err = super::super::rpc_policy::put_role(
+                store,
+                &make_mutation(&admin, &k, &req),
+                &req,
+                now,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, AuthError::Invalid(_)),
+                "system-only capability {forbidden} must be rejected on workspace role, got {err:?}"
+            );
+        }
+
+        // 2. Create users: dev_admin (Workspace Admin of krishi-dev only), dev_user (no other roles),
+        //    and prod_user (holds a role in default/prod).
+        let mk_user = |actor: &str, uname: &str, tid: Option<&str>| -> String {
+            let k = key();
+            let req = AuthUserCreateRequest {
+                user_id: None,
+                username: uname.to_owned().into(),
+                display_name: uname.to_owned().into(),
+                password: None,
+                given_name: None,
+                family_name: None,
+                email: Some(format!("{uname}@example.com")),
+                identities: None,
+                tenant_id: tid.map(|s| s.to_owned().into()),
+                initial_role_ids: None,
+                idempotency_key: k.clone(),
+                extra: Default::default(),
+            };
+            super::super::rpc_users::create_user(store, &make_mutation(actor, &k, &req), &req, now)
+                .unwrap()
+                .user
+                .principal_id
+                .to_string()
+        };
+        let dev_admin = {
+            let k = key();
+            let req = AuthUserCreateRequest {
+                user_id: None,
+                username: "devadmin".to_owned().into(),
+                display_name: "Dev Admin".to_owned().into(),
+                password: Some("a very strong dev admin password".to_owned().into()),
+                given_name: None,
+                family_name: None,
+                email: Some("devadmin@example.com".into()),
+                identities: None,
+                tenant_id: None,
+                initial_role_ids: None,
+                idempotency_key: k.clone(),
+                extra: Default::default(),
+            };
+            super::super::rpc_users::create_user(store, &make_mutation(&admin, &k, &req), &req, now)
+                .unwrap()
+                .user
+                .principal_id
+                .to_string()
+        };
+        let prod_user = mk_user(&admin, "produser", None);
+
+        // Give dev_admin workspace-scopable `users.manage` & `roles.manage` ONLY in `krishi-dev`
+        // via auth_tenant_admin_entitlements (simulating synced krishi-dev cell entitlements).
+        store
+            .transaction(|conn| {
+                conn.execute(
+                    "INSERT INTO auth_tenant_admin_entitlements \
+                     (tenant_id, principal_id, capability_id, expires_at) \
+                     VALUES ('krishi-dev', ?1, 'trellis.auth.v1:users.manage', NULL), \
+                            ('krishi-dev', ?1, 'trellis.auth.v1:roles.manage', NULL)",
+                    params![dev_admin],
+                )?;
+                conn.execute(
+                    "INSERT INTO auth_tenant_admin_entitlements \
+                     (tenant_id, principal_id, capability_id, expires_at) \
+                     VALUES ('krishi-prod', ?1, 'trellis.auth.v1:users.manage', NULL)",
+                    params![prod_user],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Verify AdminScope and strict isolation: dev_admin is NOT a system admin,
+        // is allowed in krishi-dev, and is denied in system & krishi-prod.
+        store
+            .read(|conn| {
+                let scope = super::super::administration::load_admin_scope(conn, &dev_admin, now)?;
+                assert!(!scope.system);
+                assert!(scope.tenants.contains_key("krishi-dev"));
+                assert!(!scope.tenants.contains_key("krishi-prod"));
+                assert!(SqliteAuthorizationStore::require_tenant_administration(
+                    conn,
+                    &dev_admin,
+                    "krishi-dev",
+                    Administration::ManagePrincipals,
+                )
+                .is_ok());
+                assert!(matches!(
+                    SqliteAuthorizationStore::require_tenant_administration(
+                        conn,
+                        &dev_admin,
+                        "krishi-prod",
+                        Administration::ManagePrincipals,
+                    ),
+                    Err(AuthError::Denied)
+                ));
+                assert!(matches!(
+                    SqliteAuthorizationStore::require_administration(
+                        conn,
+                        &dev_admin,
+                        Administration::ManagePrincipals,
+                    ),
+                    Err(AuthError::Denied)
+                ));
+                Ok(())
+            })
+            .unwrap();
+
+        // 3. Workspace Admin can create a new user in krishi-dev.
+        let dev_user = mk_user(&dev_admin, "devuser", Some("krishi-dev"));
+
+        // Create a real Console OAuth login + grant + signed SessionAuthority for dev_admin
+        // and verify signed `extensions["trellis.adminScope.v1"]` with empty `critical`.
+        let guest = store.create_portal_session(now).unwrap();
+        let login = store
+            .portal_local_login(
+                &guest.cookie,
+                &guest.csrf,
+                &"d".repeat(43),
+                ("devadmin", "a very strong dev admin password"),
+                &IdKind::Request.generate(),
+                now,
+            )
+            .unwrap();
+        let manage_principals = Administration::ManagePrincipals.capability_id().to_string();
+        let dpop_key = oauth_as::jwt::EcdsaP256Key::generate("dev-admin");
+        let public_jwk = dpop_key.public_jwk();
+        let approval = super::super::GrantApproval {
+            presentation: None,
+            principal_id: dev_admin.clone(),
+            login_session_id: login.login_session_id,
+            client_id: super::super::initialization::CONSOLE_CLIENT_ID.into(),
+            binding_kind: "browser".into(),
+            binding_value: "https://trellis.example".into(),
+            durable_dpop_jkt: public_jwk.thumbprint(),
+            public_jwk: serde_json::to_value(&public_jwk).unwrap(),
+            selection: super::super::CapabilitySelection {
+                required: vec![manage_principals.clone()],
+                optional: Vec::new(),
+            },
+            approved: vec![manage_principals],
+            reused_remembered: Vec::new(),
+            declined: Vec::new(),
+            administration_confirmed: true,
+            remember: false,
+            remember_until: None,
+            expires_at: now + 3600,
+            extends: None,
+        };
+        let grant = store
+            .approve_grant(
+                &make_mutation(&dev_admin, &key(), &approval),
+                &approval,
+                now,
+            )
+            .unwrap();
+        let admission = super::super::AdmissionIdentity {
+            refresh_family_id: Some(super::super::tests::oauth_family(
+                store,
+                &grant,
+                now,
+                now + 3600,
+            )),
+            credential: super::super::Credential::OAuthGrant(grant),
+            runtime_id: URL_SAFE_NO_PAD.encode([7u8; 16]),
+            session_public_key: URL_SAFE_NO_PAD.encode(
+                ed25519_dalek::SigningKey::from_bytes(&[9u8; 32])
+                    .verifying_key()
+                    .as_bytes(),
+            ),
+            inbox_prefix: "_INBOX.devAdmin".into(),
+        };
+        let issued = super::super::tests::issue_authority(store, &admission, None, now).unwrap();
+        assert!(
+            issued.authority.unsigned.critical.is_empty(),
+            "critical extensions must remain empty for 0.100.0 wire compatibility"
+        );
+        let scope_ext: super::super::administration::AdminScope = serde_json::from_value(
+            issued
+                .authority
+                .unsigned
+                .extensions
+                .get(super::super::administration::ADMIN_SCOPE_EXTENSION)
+                .expect("trellis.adminScope.v1 extension must be emitted on Console session")
+                .clone(),
+        )
+        .unwrap();
+        assert!(!scope_ext.system);
+        assert_eq!(
+            scope_ext.tenants.get("krishi-dev").map(Vec::as_slice),
+            Some(
+                &[
+                    "trellis.auth.v1:roles.manage".to_string(),
+                    "trellis.auth.v1:users.manage".to_string()
+                ][..]
+            )
+        );
+        let dev_session = issued.authority.unsigned.authorization_session_id;
+
+        // 3a. Workspace Admin requesting raw reset token for dev_user (no access outside krishi-dev) SUCCEEDS.
+        let k1 = key();
+        let reset_dev = AuthPasswordResetCreateRequest {
+            user_id: dev_user.parse().unwrap(),
+            tenant_id: Some("krishi-dev".to_owned().into()),
+            delivery: Some(AuthPasswordResetDelivery::Token),
+            idempotency_key: k1.clone(),
+            extra: Default::default(),
+        };
+        let res_dev = super::super::oauth::account::create_reset(
+            &storage,
+            &make_mutation(&dev_admin, &k1, &reset_dev),
+            &reset_dev,
+            &dev_session,
+            now,
+        )
+        .unwrap();
+        assert!(!res_dev.token.is_empty());
+        assert_eq!(res_dev.delivery, Some(AuthPasswordResetDelivery::Token));
+
+        // 3b. Anti-takeover: Workspace Admin requesting raw reset token for prod_user (has access in krishi-prod) is DENIED!
+        let k2 = key();
+        let reset_prod_token = AuthPasswordResetCreateRequest {
+            user_id: prod_user.parse().unwrap(),
+            tenant_id: Some("krishi-dev".to_owned().into()),
+            delivery: Some(AuthPasswordResetDelivery::Token),
+            idempotency_key: k2.clone(),
+            extra: Default::default(),
+        };
+        let err_prod = super::super::oauth::account::create_reset(
+            &storage,
+            &make_mutation(&dev_admin, &k2, &reset_prod_token),
+            &reset_prod_token,
+            &dev_session,
+            now,
+        )
+        .unwrap_err();
+        assert!(matches!(err_prod, AuthError::Denied));
+
+        // 3c. Blind notify: Workspace Admin requesting `delivery: Notify` for prod_user SUCCEEDS
+        //     without returning the raw token AND queues `AccountFlow.Requested`!
+        let k3 = key();
+        let reset_prod_notify = AuthPasswordResetCreateRequest {
+            user_id: prod_user.parse().unwrap(),
+            tenant_id: Some("krishi-dev".to_owned().into()),
+            delivery: Some(AuthPasswordResetDelivery::Notify),
+            idempotency_key: k3.clone(),
+            extra: Default::default(),
+        };
+        let res_notify = super::super::oauth::account::create_reset(
+            &storage,
+            &make_mutation(&dev_admin, &k3, &reset_prod_notify),
+            &reset_prod_notify,
+            &dev_session,
+            now,
+        )
+        .unwrap();
+        assert!(
+            res_notify.token.is_empty(),
+            "notify delivery must never return raw reset token"
+        );
+        assert_eq!(res_notify.delivery, Some(AuthPasswordResetDelivery::Notify));
+        assert!(res_notify.flow_id.is_some());
+
+        // Verify AccountFlow.Requested post-commit event was enqueued without any secret token.
+        let event_payload: String = store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT payload_json FROM auth_post_commit_actions \
+                     WHERE kind = 'event' AND payload_json LIKE '%AccountFlow.Requested%' \
+                     ORDER BY action_id DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&event_payload).unwrap();
+        assert_eq!(val["event"]["kind"], "password_reset");
+        assert_eq!(val["event"]["principalId"], prod_user);
+        assert!(val["event"].get("token").is_none());
+    }
 }

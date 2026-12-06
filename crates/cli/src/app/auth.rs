@@ -2180,6 +2180,8 @@ async fn users_create_command(format: OutputFormat, args: &UserCreateArgs) -> mi
                     }])
                 })
                 .transpose()?,
+            tenant_id: None,
+            initial_role_ids: None,
             idempotency_key: wire(cli_idempotency_key())?,
             extra: Default::default(),
         })
@@ -2193,6 +2195,8 @@ async fn users_create_command(format: OutputFormat, args: &UserCreateArgs) -> mi
         let flow = auth
             .users_password_reset_create(&auth_types::AuthPasswordResetCreateRequest {
                 user_id: user.principal_id,
+                tenant_id: None,
+                delivery: None,
                 idempotency_key: wire(cli_idempotency_key())?,
                 extra: Default::default(),
             })
