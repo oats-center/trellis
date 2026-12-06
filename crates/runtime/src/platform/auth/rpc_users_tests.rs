@@ -97,6 +97,8 @@ fn created_account_authenticates_and_profile_cas_preserves_protected_admin() {
             trellis_protocol::model::IdKind::IdempotencyKey,
         )
         .into(),
+        tenant_id: None,
+        initial_role_ids: None,
         extra: Default::default(),
     };
     let identity = mutation(&admin, &input);
@@ -426,6 +428,8 @@ fn passwordless_account_reserves_username_without_creating_a_sign_in_credential(
             trellis_protocol::model::IdKind::IdempotencyKey,
         )
         .into(),
+        tenant_id: None,
+        initial_role_ids: None,
         extra: Default::default(),
     };
     let created = create_user(&store, &mutation(&admin, &input), &input, NOW).unwrap();
@@ -819,6 +823,8 @@ fn identity_unlink_uses_persistent_owner_scoped_id_and_preserves_last_sign_in() 
             trellis_protocol::model::IdKind::IdempotencyKey,
         )
         .into(),
+        tenant_id: None,
+        initial_role_ids: None,
         extra: Default::default(),
     };
     let alice = create_user(&store, &mutation(&admin, &account), &account, NOW)
@@ -956,6 +962,8 @@ fn account_reset_is_one_use_expires_and_revokes_existing_real_local_logins() {
             trellis_protocol::model::IdKind::IdempotencyKey,
         )
         .into(),
+        tenant_id: None,
+        initial_role_ids: None,
         extra: Default::default(),
     };
     let alice = create_user(&store, &mutation(&admin, &account), &account, NOW)
@@ -979,6 +987,8 @@ fn account_reset_is_one_use_expires_and_revokes_existing_real_local_logins() {
             trellis_protocol::model::IdKind::IdempotencyKey,
         )
         .into(),
+        tenant_id: None,
+        delivery: None,
         extra: Default::default(),
     };
     let identity = mutation(&admin, &request);
@@ -1068,6 +1078,8 @@ fn account_reset_is_one_use_expires_and_revokes_existing_real_local_logins() {
             trellis_protocol::model::IdKind::IdempotencyKey,
         )
         .into(),
+        tenant_id: None,
+        delivery: None,
         extra: Default::default(),
     };
     assert!(matches!(
@@ -1108,6 +1120,8 @@ fn reset_redemption_rechecks_requester_privileges_and_conflicts_roll_back_consum
                 trellis_protocol::model::IdKind::IdempotencyKey,
             )
             .into(),
+            tenant_id: None,
+            initial_role_ids: None,
             extra: Default::default(),
         };
         principals.push(
@@ -1141,6 +1155,8 @@ fn reset_redemption_rechecks_requester_privileges_and_conflicts_roll_back_consum
             trellis_protocol::model::IdKind::IdempotencyKey,
         )
         .into(),
+        tenant_id: None,
+        delivery: None,
         extra: Default::default(),
     };
     let reset = create_reset(
@@ -1276,6 +1292,8 @@ fn competing_reset_redemptions_commit_exactly_one_password() {
             trellis_protocol::model::IdKind::IdempotencyKey,
         )
         .into(),
+        tenant_id: None,
+        initial_role_ids: None,
         extra: Default::default(),
     };
     let alice = create_user(&store, &mutation(&admin, &account), &account, NOW)
@@ -1288,6 +1306,8 @@ fn competing_reset_redemptions_commit_exactly_one_password() {
             trellis_protocol::model::IdKind::IdempotencyKey,
         )
         .into(),
+        tenant_id: None,
+        delivery: None,
         extra: Default::default(),
     };
     let reset = create_reset(
@@ -1379,6 +1399,8 @@ fn the_sign_in_settings_minimum_governs_created_changed_and_signed_up_passwords(
             trellis_protocol::model::IdKind::IdempotencyKey,
         )
         .into(),
+        tenant_id: None,
+        initial_role_ids: None,
         extra: Default::default(),
     };
     // The default minimum of 12 lets the shorter password in.
@@ -1488,6 +1510,8 @@ fn the_password_minimum_counts_characters_not_bytes() {
             trellis_protocol::model::IdKind::IdempotencyKey,
         )
         .into(),
+        tenant_id: None,
+        initial_role_ids: None,
         extra: Default::default(),
     };
     let refused = account("short", &short);
@@ -1656,6 +1680,8 @@ fn account_managers_find_reset_disable_and_delete_any_account_but_the_default_ad
                 trellis_protocol::model::IdKind::IdempotencyKey,
             )
             .into(),
+            tenant_id: None,
+            initial_role_ids: None,
             extra: Default::default(),
         };
         create_user(&store, &mutation(actor, &input), &input, NOW).map(|created| created.user)
@@ -1784,6 +1810,8 @@ fn account_managers_find_reset_disable_and_delete_any_account_but_the_default_ad
                 trellis_protocol::model::IdKind::IdempotencyKey,
             )
             .into(),
+            tenant_id: None,
+            delivery: None,
             extra: Default::default(),
         };
         create_reset(
@@ -1955,6 +1983,8 @@ fn linking_and_unlinking_another_persons_sign_ins_needs_accounts_manage() {
                 trellis_protocol::model::IdKind::IdempotencyKey,
             )
             .into(),
+            tenant_id: None,
+            initial_role_ids: None,
             extra: Default::default(),
         };
         create_user(&store, &mutation(&admin, &input), &input, NOW)
@@ -2075,6 +2105,8 @@ fn a_creation_recorded_before_linked_sign_ins_replays_its_result() {
             trellis_protocol::model::IdKind::IdempotencyKey,
         )
         .into(),
+        tenant_id: None,
+        initial_role_ids: None,
         extra: Default::default(),
     };
     let identity = mutation(&admin, &input);
