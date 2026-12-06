@@ -37,7 +37,11 @@ pub(super) async fn view(
     State(engine): State<std::sync::Arc<super::OAuthEngine>>,
     Query(query): Query<ThemeQuery>,
 ) -> Response {
-    let Some(theme) = portal_theme(&engine, query.transaction).await else {
+    let target = match query.transaction.as_deref() {
+        Some(tx) => engine.resolve_transaction_engine(tx).await,
+        None => engine,
+    };
+    let Some(theme) = portal_theme(&target, query.transaction).await else {
         crate::http_failure::reference("unavailable");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };

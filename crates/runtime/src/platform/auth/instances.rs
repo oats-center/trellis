@@ -833,10 +833,29 @@ pub(super) async fn http_enroll(
     axum::Json(body): axum::Json<Value>,
 ) -> axum::response::Response {
     use axum::{http::StatusCode, response::IntoResponse};
-    let store = Arc::clone(&engine.server.store().authority);
+    let mut target_engine = Arc::clone(&engine);
+    let mut store = Arc::clone(&engine.server.store().authority);
     let saved = Arc::clone(&store);
     let now = crate::clock::unix_now();
-    let enrolled = blocking(move || Ok::<_, AuthError>(enroll(&saved, body, now))).await;
+    let fallback_body = engine.tenant_cells().map(|_| body.clone());
+    let mut enrolled = blocking(move || Ok::<_, AuthError>(enroll(&saved, body, now))).await;
+    if matches!(enrolled, Ok(Ok(Err(Refusal::Invalid | Refusal::Unknown)))) {
+        if let (Some(cells), Some(body)) = (engine.tenant_cells(), fallback_body) {
+            for cell in cells.all() {
+                let cell_store = Arc::clone(&cell.store);
+                let attempt_body = body.clone();
+                let attempt =
+                    blocking(move || Ok::<_, AuthError>(enroll(&cell_store, attempt_body, now)))
+                        .await;
+                if !matches!(attempt, Ok(Ok(Err(Refusal::Invalid | Refusal::Unknown)))) {
+                    enrolled = attempt;
+                    target_engine = Arc::clone(&cell.oauth);
+                    store = Arc::clone(&cell.store);
+                    break;
+                }
+            }
+        }
+    }
     let refuse = |status: StatusCode, code: &str| {
         (status, axum::Json(json!({"error": {"code": code}}))).into_response()
     };
@@ -871,7 +890,7 @@ pub(super) async fn http_enroll(
     };
     // The instance's resources are ready before it connects, as for a
     // provisioned one. A retry of a lost response resumes this.
-    let Some(operational) = engine.operational() else {
+    let Some(operational) = target_engine.operational() else {
         return unavailable(
             "could not prepare the enrolled instance's resources",
             &"Trellis is not connected to NATS",
@@ -1192,7 +1211,31 @@ pub(super) async fn http_identity_status(
     use axum::{http::StatusCode, response::IntoResponse};
     let store = Arc::clone(&engine.server.store().authority);
     let now = crate::clock::unix_now();
-    let status = blocking(move || Ok::<_, AuthError>(identity_status(&store, body, now))).await;
+    let fallback_body = engine.tenant_cells().map(|_| body.clone());
+    let mut status = blocking(move || Ok::<_, AuthError>(identity_status(&store, body, now))).await;
+    if matches!(
+        status,
+        Ok(Ok(Ok(AuthServiceIdentityState::Unregistered))) | Ok(Ok(Err(Refusal::Invalid)))
+    ) {
+        if let (Some(cells), Some(body)) = (engine.tenant_cells(), fallback_body) {
+            for cell in cells.all() {
+                let cell_store = Arc::clone(&cell.store);
+                let attempt_body = body.clone();
+                let attempt = blocking(move || {
+                    Ok::<_, AuthError>(identity_status(&cell_store, attempt_body, now))
+                })
+                .await;
+                if !matches!(
+                    attempt,
+                    Ok(Ok(Ok(AuthServiceIdentityState::Unregistered)))
+                        | Ok(Ok(Err(Refusal::Invalid)))
+                ) {
+                    status = attempt;
+                    break;
+                }
+            }
+        }
+    }
     let refuse = |status: StatusCode, code: &str| {
         (status, axum::Json(json!({"error": {"code": code}}))).into_response()
     };

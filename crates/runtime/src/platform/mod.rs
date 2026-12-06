@@ -8,9 +8,9 @@ pub mod auth_callout;
 pub mod bootstrap;
 mod builtin_live_provider;
 mod console;
-mod live_provider;
+pub(crate) mod live_provider;
 mod state;
-mod webhooks;
+pub(crate) mod webhooks;
 
 pub(crate) use builtin_live_provider::{
     connect_builtin_live_provider, prepare_builtin_live_provider, request_builtin_preparation,
@@ -126,16 +126,22 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
     }
     let (native, websocket) =
         advertised_endpoints(&context.config, &nats, context.nats_override.as_ref());
+    let advertised: Vec<String> = native.into_iter().chain(websocket).collect();
+    let generated_tls =
+        crate::tls::serves_generated_certificate(&context.config, context.config.http_transport());
     // Every Login Portal page shows the generated-CA notice for the
     // certificate the Trellis listener serves.
-    engine.serve_generated_tls(crate::tls::serves_generated_certificate(
-        &context.config,
-        context.config.http_transport(),
-    ));
+    engine.serve_generated_tls(generated_tls);
     engine.serve_operational(context.trellis_nats.clone());
-    let router = auth::oauth_router(
+    let tenant_base_domain = context
+        .config
+        .auth
+        .as_ref()
+        .and_then(|a| a.tenant_base_domain.clone());
+    let router = auth::oauth::http::router_with_base_domain(
         engine.clone(),
-        native.into_iter().chain(websocket).collect(),
+        advertised.clone(),
+        tenant_base_domain,
     );
     let jetstream = async_nats::jetstream::new(context.trellis_nats.clone());
     let replicas = context.config.jetstream_replicas();
@@ -310,12 +316,38 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         Arc::clone(&context.shortages),
     ))
     .await?;
-    // Sign-in, the Console, and webhook intake share the Trellis listener.
-    context.register_http_router(
-        router
-            .merge(console::router(&context.config)?)
-            .merge(webhooks.router()),
-    )?;
+    let platform_db_path = context.stores.platform()?.path().to_path_buf();
+    let tenant_cells = crate::tenant_cells::TenantCells::new(
+        store.clone(),
+        engine.server.store().clone(),
+        context.config.clone(),
+        nats.clone(),
+        system.clone(),
+        callout.registry().clone(),
+        advertised,
+        generated_tls,
+        Arc::clone(&context.shortages),
+        context.leases.clone(),
+        context.started_at,
+        context.mode,
+        &platform_db_path,
+    );
+    engine.set_tenant_cells(tenant_cells.clone());
+    if let Err(error) = tenant_cells.reconcile().await {
+        tracing::warn!(%error, "initial workspace tenant cell reconciliation failed");
+    }
+    let tenant_base_domain = context
+        .config
+        .auth
+        .as_ref()
+        .and_then(|auth| auth.tenant_base_domain.clone());
+    // Sign-in, the Console, workspace tenant routes, and webhook intake share the Trellis listener.
+    let combined = router
+        .merge(tenant_cells.router())
+        .merge(console::router(&context.config)?)
+        .merge(webhooks.router());
+    let combined = tenant_cells.wrap_subdomain_dispatch(combined, tenant_base_domain);
+    context.register_http_router(combined)?;
     let stop = StopHandle::new();
     let task_stop = stop.clone();
     // The platform serves once its service runtime does: until then nothing
@@ -336,7 +368,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
     };
     let audit_retention_seconds = i64::from(context.config.audit_retention_days()) * 86_400;
     let terminal_op_retention_seconds = context.config.terminal_operation_retention_seconds();
-    let tenant_sync_config = context.config.clone();
+    let tenant_cells_runner = tenant_cells.clone();
     let join = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         let cancel = tokio_util::sync::CancellationToken::new();
         let mut tasks = tokio::task::JoinSet::new();
@@ -350,40 +382,22 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         tasks.spawn(async move { webhook_runtime.run(webhook_changes, webhook_stop).await });
         let tenant_sync_stop = task_stop.clone();
         let mut tenant_changes = store.tenant_signal();
-        let tenant_sync_storage = engine.server.store().clone();
         tasks.spawn(async move {
             loop {
                 tokio::select! {
-                    () = tenant_sync_stop.stopped() => return Ok(()),
+                    () = tenant_sync_stop.stopped() => {
+                        tenant_cells_runner.stop_all();
+                        return Ok(());
+                    }
                     changed = tenant_changes.changed() => {
                         if changed.is_err() {
+                            tenant_cells_runner.stop_all();
                             return Ok(());
                         }
                     }
                 }
-                let storage = tenant_sync_storage.clone();
-                match auth::blocking(move || {
-                    Ok::<_, auth::AuthError>((
-                        auth::tenants::default_tenant_quotas(&storage.authority)?,
-                        auth::tenants::list_workspace_tenant_accounts(&storage)?,
-                    ))
-                })
-                .await
-                {
-                    Ok((default_quotas, workspace_tenants)) => {
-                        if let Err(error) = crate::installation::push_tenant_nats_accounts(
-                            &tenant_sync_config,
-                            &default_quotas,
-                            &workspace_tenants,
-                        )
-                        .await
-                        {
-                            tracing::warn!(%error, "failed to push updated tenant NATS accounts");
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "failed to load tenant NATS accounts for sync");
-                    }
+                if let Err(error) = tenant_cells_runner.reconcile().await {
+                    tracing::warn!(%error, "workspace tenant cell reconciliation failed");
                 }
             }
         });

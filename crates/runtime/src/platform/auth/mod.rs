@@ -70,13 +70,12 @@ pub(crate) use installation_export::{
     export as export_installation, import as import_installation,
 };
 pub(crate) use lifecycle::{ClientRegistration, GrantApproval, VerifiedLogin};
-pub(crate) use oauth::router as oauth_router;
 pub(crate) use oauth::{OAuthEngine, OAuthStorage};
 pub(crate) use policy::{CapabilitySelection, PolicyMutation};
 pub(crate) use revocation::EnforcementScope;
-#[cfg(test)]
-use sqlite::AuthSettings;
 pub(crate) use sqlite::{blocking, issuer_signing_key, oauth_storage_key};
+#[cfg(test)]
+pub(crate) use sqlite::{digest, AuthSettings};
 pub(crate) use sqlite::{AuthError, Mutation, SqliteAuthorizationStore};
 
 use crate::config::warn_oauth_cookie_isolation;

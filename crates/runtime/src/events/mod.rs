@@ -122,8 +122,6 @@ fn events_forbidden(message: impl Into<String>) -> ServerError {
 
 pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, RuntimeError> {
     let owner = context.owner(crate::ownership::OwnerGroup::Events)?;
-    let stop = StopHandle::new();
-    let task_stop = stop.clone();
     let StorageBackend::Sqlite(storage) = context
         .config
         .events_storage_backend()
@@ -137,23 +135,48 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
             EventsStore::open(&events_path, events_busy_timeout)
         })
         .await?;
-    let events_runtime =
-        trellis_rs::service::EventsRuntime::from_nats(context.trellis_nats.clone());
-    let evidence = crate::resource_evidence::ResourceEvidenceReader::new(
+    start_inner(
+        store,
+        context.trellis_nats.clone(),
+        context.config.clone(),
         context
             .live_providers
             .receiver(crate::platform::LiveProviderRole::Events),
-        stop.clone(),
-    );
+        Some(owner),
+        StopHandle::new(),
+    )
+    .await
+}
+
+pub(crate) async fn start_for_cell(
+    store: EventsStore,
+    nats: async_nats::Client,
+    config: crate::RuntimeConfig,
+    live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
+    stop: StopHandle,
+) -> Result<SubsystemHandle, RuntimeError> {
+    start_inner(store, nats, config, live_owner, None, stop).await
+}
+
+async fn start_inner(
+    store: EventsStore,
+    nats: async_nats::Client,
+    config: crate::RuntimeConfig,
+    live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
+    owner: Option<crate::ownership::OwnerContext>,
+    stop: StopHandle,
+) -> Result<SubsystemHandle, RuntimeError> {
+    let task_stop = stop.clone();
+    let events_runtime = trellis_rs::service::EventsRuntime::from_nats(nats.clone());
+    let evidence =
+        crate::resource_evidence::ResourceEvidenceReader::new(live_owner.clone(), stop.clone());
     let consumer_telemetry = ConsumerBindingReader {
         evidence: evidence.clone(),
     };
     let resolver: Arc<dyn ConsumerBindingResolver> = Arc::new(consumer_telemetry.clone());
     let query = EventsQuery::new(store.clone(), events_runtime.clone(), Arc::clone(&resolver));
     let mut router = trellis_events_runtime::build_router_with_query(query.clone());
-    let event_owner = context
-        .live_providers
-        .receiver(crate::platform::LiveProviderRole::Events);
+    let event_owner = live_owner.clone();
     let event_stop = task_stop.clone();
     let event_verifier = Arc::new(
         move |input: trellis_events_runtime::EventAuthorizationInput| {
@@ -303,18 +326,16 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         events_runtime.clone(),
         event_verifier.clone(),
     );
-    let journal = DeadLetterJournal::open(context.trellis_nats.clone())
+    let journal = DeadLetterJournal::open(nats.clone())
         .await
         .map_err(|error| RuntimeError::Nats(error.to_string()))?;
     let delivery = DeliveryReporter::new(
-        context.trellis_nats.clone(),
+        nats.clone(),
         journal.clone(),
         Arc::clone(&resolver),
         event_verifier.clone(),
     );
-    let management_owner = context
-        .live_providers
-        .receiver(crate::platform::LiveProviderRole::Events);
+    let management_owner = live_owner.clone();
     let management_stop = task_stop.clone();
     let management_evidence = evidence;
     let management_resolver = Arc::clone(&resolver);
@@ -460,29 +481,25 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
     let mut projector = start_events_projector(events_runtime, store.clone(), event_verifier)
         .await
         .map_err(runtime_error)?;
-    let mut dead_letter_projector =
-        start_dead_letter_projector(context.trellis_nats.clone(), store.clone())
-            .await
-            .map_err(runtime_error)?;
+    let mut dead_letter_projector = start_dead_letter_projector(nats.clone(), store.clone())
+        .await
+        .map_err(runtime_error)?;
     let retention_store = store.clone();
     let retention_journal = journal.clone();
-    let history = crate::resources::days(context.config.events_history_retention_days());
-    let dead_letter_days = crate::resources::days(context.config.dead_letter_retention_days());
-    let mut replay_dispatcher = start_replay_dispatcher(context.trellis_nats.clone(), journal)
+    let history = crate::resources::days(config.events_history_retention_days());
+    let dead_letter_days = crate::resources::days(config.dead_letter_retention_days());
+    let mut replay_dispatcher = start_replay_dispatcher(nats.clone(), journal)
         .await
         .map_err(runtime_error)?;
     let sampler_store = store.clone();
     let mut advisories = start_exhaustion_advisory_loop(
-        context.trellis_nats.clone(),
+        nats,
         crate::resources::JOBS_ADVISORIES_STREAM,
         delivery,
         store,
     )
     .await
     .map_err(runtime_error)?;
-    let live_owner = context
-        .live_providers
-        .receiver(crate::platform::LiveProviderRole::Events);
     let join = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         let _owner = owner;
         let _samplers = crate::telemetry::snapshots::SamplerOwner::start(vec![

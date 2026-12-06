@@ -64,6 +64,8 @@ pub mod storage;
 /// Runtime supervisor startup and subsystem lifecycle orchestration.
 pub mod supervisor;
 mod telemetry;
+#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+pub(crate) mod tenant_cells;
 
 pub use config::{
     AdministrationConfig, AuthCalloutSecrets, AuthConfig, AuthorizationConfig, AvatarConfig,
