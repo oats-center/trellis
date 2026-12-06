@@ -53,6 +53,11 @@ pub(crate) struct OAuthEngine {
     generated_tls: std::sync::OnceLock<bool>,
     /// Runtime connection used when a Portal approval provisions device storage.
     operational: std::sync::OnceLock<async_nats::Client>,
+    /// Root authority store owning global users and Portal sessions when this
+    /// engine serves a non-default workspace tenant cell.
+    portal_authority: std::sync::OnceLock<Arc<SqliteAuthorizationStore>>,
+    /// Active workspace tenant cells attached to the root OAuth engine.
+    tenant_cells: std::sync::OnceLock<crate::tenant_cells::TenantCells>,
 }
 
 /// Host nonce challenges are distinct from the library's protocol failures.
@@ -408,6 +413,83 @@ impl OAuthEngine {
         self.operational.get()
     }
 
+    /// Attaches the root authority store for global Portal sessions and users
+    /// when this engine belongs to a non-default workspace tenant cell.
+    pub(crate) fn set_portal_authority(&self, root: Arc<SqliteAuthorizationStore>) {
+        let _ = self.portal_authority.set(root);
+    }
+
+    /// Returns the authority store that owns Portal sessions and global users.
+    pub(crate) fn portal_authority(&self) -> &Arc<SqliteAuthorizationStore> {
+        self.portal_authority
+            .get()
+            .unwrap_or(&self.server.store().authority)
+    }
+
+    /// Returns true if this engine serves a non-default workspace tenant cell.
+    pub(crate) fn is_tenant_cell(&self) -> bool {
+        self.portal_authority.get().is_some()
+    }
+
+    /// Attaches the workspace tenant cells coordinator to the root OAuth engine.
+    pub(crate) fn set_tenant_cells(&self, cells: crate::tenant_cells::TenantCells) {
+        let _ = self.tenant_cells.set(cells);
+    }
+
+    /// Returns the workspace tenant cells coordinator if attached (root engine).
+    pub(crate) fn tenant_cells(&self) -> Option<&crate::tenant_cells::TenantCells> {
+        self.tenant_cells.get()
+    }
+
+    /// Resolves which `OAuthEngine` (root or an active tenant cell) owns `transaction`.
+    pub(super) async fn resolve_transaction_engine(
+        self: &Arc<Self>,
+        transaction: &str,
+    ) -> Arc<Self> {
+        let Some(cells) = self.tenant_cells() else {
+            return Arc::clone(self);
+        };
+        let storage = self.server.store().clone();
+        let tx = transaction.to_owned();
+        if blocking(move || Ok::<_, AuthError>(storage.has_authorization(&tx)))
+            .await
+            .unwrap_or(false)
+        {
+            return Arc::clone(self);
+        }
+        let all = cells.all();
+        let tx = transaction.to_owned();
+        blocking(move || {
+            for cell in all {
+                if cell.storage.has_authorization(&tx) {
+                    return Ok::<_, AuthError>(Some(Arc::clone(&cell.oauth)));
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Arc::clone(self))
+    }
+
+    /// Ensures `principal_id` from `portal_authority` exists in this tenant cell's
+    /// local `auth_users` / `auth_user_profiles` tables before issuing grants.
+    #[allow(dead_code)]
+    pub(super) fn sync_portal_user(
+        &self,
+        principal_id: &str,
+        login_session_id: Option<&str>,
+    ) -> Result<(), AuthError> {
+        if let Some(root) = self.portal_authority.get() {
+            self.server
+                .store()
+                .authority
+                .sync_user_from(root, principal_id, login_session_id)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(storage: OAuthStorage) -> Result<Self, AuthError> {
         let origin = url::Url::parse(&storage.authority.settings.oauth_issuer)
             .map_err(|_| AuthError::Denied)?;
@@ -472,6 +554,8 @@ impl OAuthEngine {
             upstream_refusals: Mutex::default(),
             generated_tls: std::sync::OnceLock::new(),
             operational: std::sync::OnceLock::new(),
+            portal_authority: std::sync::OnceLock::new(),
+            tenant_cells: std::sync::OnceLock::new(),
             nonces: Mutex::new(
                 super::nonce::DpopNonces::new(Instant::now())
                     .map_err(|_| AuthError::Unavailable)?,

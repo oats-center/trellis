@@ -109,31 +109,70 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
             Ok::<_, store::HealthStoreError>((store, projection_id))
         })
         .await?;
-    let jetstream = jetstream::new(context.trellis_nats.clone());
     let owner = context.owner(OwnerGroup::Health)?;
+    start_inner(
+        store,
+        projection_id,
+        context.trellis_nats.clone(),
+        context.config.clone(),
+        std::sync::Arc::clone(&context.shortages),
+        context
+            .live_providers
+            .receiver(crate::platform::LiveProviderRole::Health),
+        Some(owner),
+        StopHandle::new(),
+    )
+}
+
+pub(crate) fn start_for_cell(
+    store: HealthStore,
+    projection_id: String,
+    nats: async_nats::Client,
+    config: crate::RuntimeConfig,
+    shortages: std::sync::Arc<crate::capacity::Shortages>,
+    live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
+    stop: StopHandle,
+) -> Result<SubsystemHandle, RuntimeError> {
+    start_inner(
+        store,
+        projection_id,
+        nats,
+        config,
+        shortages,
+        live_owner,
+        None,
+        stop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_inner(
+    store: HealthStore,
+    projection_id: String,
+    nats: async_nats::Client,
+    runtime_config: crate::RuntimeConfig,
+    shortages: std::sync::Arc<crate::capacity::Shortages>,
+    live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
+    owner: Option<crate::ownership::OwnerContext>,
+    stop: StopHandle,
+) -> Result<SubsystemHandle, RuntimeError> {
+    let jetstream = jetstream::new(nats.clone());
     let invalidation_subject = format!("{INVALIDATION_PREFIX}.{projection_id}");
     let (invalidation_tx, _) = broadcast::channel(256);
     let router = build_router(
         store.clone(),
         invalidation_tx.clone(),
-        context.config.clone(),
-        context.trellis_nats.clone(),
-        std::sync::Arc::clone(&context.shortages),
+        runtime_config.clone(),
+        nats.clone(),
+        shortages,
     );
-    let stop = StopHandle::new();
     let task_stop = stop.clone();
-    let nats = context.trellis_nats.clone();
-    let runtime_config = context.config.clone();
-    let history_days = context
-        .config
+    let history_days = runtime_config
         .health
         .as_ref()
         .and_then(|health| health.history_retention_days)
         .map(i64::from)
         .unwrap_or(DEFAULT_HISTORY_RETENTION_DAYS);
-    let live_owner = context
-        .live_providers
-        .receiver(crate::platform::LiveProviderRole::Health);
     let mut event_owner = live_owner.clone();
     let join = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         let invalidation_loop = run_invalidation_subscriber(
@@ -415,18 +454,20 @@ async fn run_invalidation_subscriber(
 async fn run_owner(
     nats: async_nats::Client,
     jetstream: jetstream::Context,
-    owner: crate::ownership::OwnerContext,
+    owner: Option<crate::ownership::OwnerContext>,
     store: HealthStore,
     config: OwnerConfig,
     event_owner: trellis_rs::__internal::LiveProviderOwner,
     stop: StopHandle,
 ) -> Result<(), RuntimeError> {
-    tracing::debug!(
-        owner_group = ?owner.group,
-        lease_key = owner.key.as_str(),
-        fence = owner.fence.acquisition_revision(),
-        "starting health owner loop"
-    );
+    if let Some(owner) = &owner {
+        tracing::debug!(
+            owner_group = ?owner.group,
+            lease_key = owner.key.as_str(),
+            fence = owner.fence.acquisition_revision(),
+            "starting health owner loop"
+        );
+    }
     // Telemetry samplers own their tasks and never own business lifetime.
     let _samplers = crate::telemetry::snapshots::SamplerOwner::start(vec![
         Box::pin(crate::telemetry::snapshots::run_health_sampler(

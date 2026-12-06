@@ -30,7 +30,16 @@ use rusqlite::OptionalExtension;
 use serde_json::Value;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
+#[cfg(test)]
 pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> Router {
+    router_with_base_domain(engine, nats_endpoints, None)
+}
+
+pub(crate) fn router_with_base_domain(
+    engine: Arc<OAuthEngine>,
+    nats_endpoints: Vec<String>,
+    tenant_base_domain: Option<String>,
+) -> Router {
     let origin = engine.server.config().issuer.clone();
     let cors_engine = engine.clone();
     // Single platform owner: bounded fixed-window request admission, not a
@@ -152,6 +161,9 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
                             .store()
                             .authority
                             .allows_client_origin(origin)
+                            || cors_engine
+                                .tenant_cells()
+                                .is_some_and(|cells| cells.allows_client_origin(origin))
                     })
                 }))
                 .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
@@ -223,6 +235,7 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn(move |request: Request, next: Next| {
             let origin = origin.clone();
+            let base_domain = tenant_base_domain.clone();
             let requests = if request.uri().path().starts_with("/profile/avatars/") {
                 image_requests.clone()
             } else {
@@ -232,7 +245,8 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
             let maintenance_engine = maintenance_engine.clone();
             async move {
                 // HTTP/2 supplies :authority through the URI rather than Host.
-                // If both forms are supplied, every one must select this origin.
+                // If both forms are supplied, every one must select this origin
+                // (or an allowed `<tenant>.<tenant_base_domain>` subdomain alias).
                 let accepted = {
                     let mut authorities = request
                         .headers()
@@ -257,7 +271,17 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
                                             "{}://{host}",
                                             selected.scheme()
                                         ))
-                                        .is_ok_and(|actual| actual.origin() == selected.origin())
+                                        .is_ok_and(|actual| {
+                                            actual.origin() == selected.origin()
+                                                || base_domain.as_deref().is_some_and(|base| {
+                                                    actual.host_str().is_some_and(|h| {
+                                                        h.strip_suffix(&format!(".{base}"))
+                                                            .is_some_and(|slug| {
+                                                                super::super::tenants::validate_tenant_id(slug).is_ok()
+                                                            })
+                                                    })
+                                                })
+                                        })
                                 })
                             })
                         })
@@ -713,6 +737,7 @@ async fn authorize(
     }
     let now = crate::clock::unix_now();
     let store = engine.server.store().clone();
+    let portal_authority = Arc::clone(engine.portal_authority());
     let cookies = portal_cookie(&headers, "__Host-trellis-portal")
         .zip(portal_cookie(&headers, "__Host-trellis-portal-csrf"));
     let client_id = validated.client_id.as_str().to_owned();
@@ -723,15 +748,14 @@ async fn authorize(
         .iter()
         .any(|(key, value)| key == "prompt" && value.split(' ').any(|prompt| prompt == "login"));
     let started = blocking(move || {
-        let authority = &store.authority;
         // A fresh sign-in starts this browser on a new Portal session; the
         // earlier login stays, like after "Use a different account".
         let authenticated = cookies
             .filter(|_| !fresh)
-            .and_then(|(cookie, csrf)| authority.portal_login(&cookie, &csrf, now).ok());
+            .and_then(|(cookie, csrf)| portal_authority.portal_login(&cookie, &csrf, now).ok());
         let guest = if authenticated.is_none() {
             Some(
-                authority
+                portal_authority
                     .create_portal_session(now)
                     .map_err(|cause| failed("could not open a Portal session", cause))?,
             )
@@ -819,10 +843,11 @@ async fn login_page(
     };
     let now = crate::clock::unix_now();
     let transaction = transaction.clone();
+    let target = engine.resolve_transaction_engine(&transaction).await;
+    let portal_authority = Arc::clone(target.portal_authority());
     let pending_transaction = transaction.clone();
-    let pending = super::with_store(&engine, move |store| {
-        let session = store
-            .authority
+    let pending = super::with_store(&target, move |store| {
+        let session = portal_authority
             .portal_session_identity(&cookie, &csrf, now)
             .map_err(|cause| denied_or_failed("could not read the Portal session", cause))?;
         let flow = store
@@ -840,16 +865,16 @@ async fn login_page(
     .await;
     let callback = match pending {
         Ok(callback) => callback,
-        Err(code) => return lapsed(&engine, &transaction, code).await,
+        Err(code) => return lapsed(&target, &transaction, code).await,
     };
     // The page arrives with its sign-in methods and theme, so its form never
     // shifts when they load. Without them it still offers what it can.
     let (sign_in, theme) = tokio::join!(
-        super::upstream_http::sign_in(&engine, &headers, Some(transaction.clone()), None),
-        super::theme::portal_theme(&engine, Some(transaction)),
+        super::upstream_http::sign_in(&target, &headers, Some(transaction.clone()), None),
+        super::theme::portal_theme(&target, Some(transaction)),
     );
     super::assets::page(
-        &engine,
+        &target,
         callback.as_deref(),
         Some(serde_json::json!({ "signIn": sign_in, "theme": theme })),
     )
@@ -875,10 +900,32 @@ async fn logout_page(
         return error(ErrorCode::InvalidRequest);
     };
     let client = ClientId::new(client);
-    if let Err(response) = engine.prepare_client(&client).await {
-        return error(response.error);
+    if engine.is_tenant_cell() {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_id", client.as_str())
+            .append_pair("post_logout_redirect_uri", target.as_str())
+            .finish();
+        return Redirect::to(&format!("/logout?{query}")).into_response();
     }
-    let Ok(Some(client)) = engine.server.store().get_client(&client).await else {
+    let mut found_client = None;
+    if engine.prepare_client(&client).await.is_ok() {
+        if let Ok(Some(record)) = engine.server.store().get_client(&client).await {
+            found_client = Some(record);
+        }
+    }
+    if found_client.is_none() {
+        if let Some(cells) = engine.tenant_cells() {
+            for cell in cells.all() {
+                if cell.oauth.prepare_client(&client).await.is_ok() {
+                    if let Ok(Some(record)) = cell.oauth.server.store().get_client(&client).await {
+                        found_client = Some(record);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let Some(client) = found_client else {
         return error(ErrorCode::InvalidClient);
     };
     let origin = target.origin();
@@ -924,29 +971,30 @@ async fn consent_page(
     }) else {
         return error(ErrorCode::InvalidRequest);
     };
+    let target = engine.resolve_transaction_engine(transaction).await;
     // A device sign-in reaches its consent only through its earlier steps,
     // which the device page shows. Signing in for one returns here.
     if let Some((cookie, csrf)) = portal_cookie(&headers, "__Host-trellis-portal")
         .zip(portal_cookie(&headers, "__Host-trellis-portal-csrf"))
     {
         let now = crate::clock::unix_now();
-        if let Ok((_, flow)) = login_and_flow(&engine, cookie, csrf, transaction, now).await {
+        if let Ok((_, flow)) = login_and_flow(&target, cookie, csrf, transaction, now).await {
             if !flow.request.consentable() {
                 return Redirect::to(&format!("/device?transaction={transaction}")).into_response();
             }
         }
     }
-    let view = match consent_data(&engine, &headers, transaction).await {
+    let view = match consent_data(&target, &headers, transaction).await {
         Ok(view) => view,
-        Err(code) => return lapsed(&engine, transaction, code).await,
+        Err(code) => return lapsed(&target, transaction, code).await,
     };
     let confirm_account = form.get("account").is_some_and(|ask| ask == "confirm");
     if let Some(response) =
-        approve_without_asking(&engine, &headers, transaction, &view, confirm_account).await
+        approve_without_asking(&target, &headers, transaction, &view, confirm_account).await
     {
         return response;
     }
-    consent_view_page(&engine, transaction, view, false).await
+    consent_view_page(&target, transaction, view, false).await
 }
 
 /// The consent page, arriving with what it asks about and its theme. With
@@ -1109,7 +1157,8 @@ async fn consent(
     headers: HeaderMap,
     Path(transaction): Path<String>,
 ) -> Response {
-    match consent_data(&engine, &headers, &transaction).await {
+    let target = engine.resolve_transaction_engine(&transaction).await;
+    match consent_data(&target, &headers, &transaction).await {
         Ok(body) => {
             let mut response = Json(body).into_response();
             response
@@ -1136,10 +1185,10 @@ pub(super) async fn login_and_flow(
     ErrorCode,
 > {
     let store = engine.server.store().clone();
+    let portal_authority = Arc::clone(engine.portal_authority());
     let transaction = transaction.to_owned();
     blocking(move || {
-        let login = store
-            .authority
+        let login = portal_authority
             .portal_login(&cookie, &csrf, now)
             .map_err(|cause| denied_or_failed("could not read the Portal login", cause))?;
         let flow = store
@@ -1167,6 +1216,8 @@ async fn consent_data(
         return Err(ErrorCode::InvalidRequest);
     }
     let store = engine.server.store().clone();
+    let portal_authority = Arc::clone(engine.portal_authority());
+    let is_tenant_cell = engine.is_tenant_cell();
     let transaction = transaction.to_owned();
     let validated = match engine.consent_intent(&flow.request).await {
         Ok(request) => request,
@@ -1181,6 +1232,15 @@ async fn consent_data(
         _ => return Err(ErrorCode::InvalidClient),
     };
     let result = blocking(move || {
+        if is_tenant_cell {
+            store.authority.sync_user_from(
+                &portal_authority,
+                &login.principal_id,
+                Some(&login.login_session_id),
+            )?;
+        }
+        let signed_in = portal_authority
+            .read(|connection| signed_in_as(connection, &login.principal_id))?;
         store.authority.transaction(|connection| {
             let entitled = super::super::policy::entitlements(
                 connection,
@@ -1220,7 +1280,6 @@ async fn consent_data(
                 .origin()
                 .ascii_serialization()
             };
-            let signed_in = signed_in_as(connection, &login.principal_id)?;
             let mut api_titles = std::collections::BTreeMap::new();
             let mut capabilities = Vec::new();
             let mut meanings = std::collections::BTreeMap::new();
@@ -1469,6 +1528,7 @@ async fn approve(
         return error(ErrorCode::InvalidRequest);
     }
     let now = crate::clock::unix_now();
+    let engine = engine.resolve_transaction_engine(transaction).await;
     let (login, flow) =
         match login_and_flow(&engine, cookie.clone(), csrf.clone(), transaction, now).await {
             Ok(found) => found,
@@ -1922,7 +1982,9 @@ async fn portal_sign_up(
         .settings
         .login_lifetime_seconds;
     let (login_csrf, login_transaction) = (csrf.clone(), transaction.clone());
-    let result = super::with_store(&engine, move |store| {
+    let target = engine.resolve_transaction_engine(&transaction).await;
+    let portal_authority = Arc::clone(target.portal_authority());
+    let result = super::with_store(&target, move |store| {
         let now = crate::clock::unix_now();
         if !store
             .authorization_sign_up(&login_transaction, now)?
@@ -1934,9 +1996,7 @@ async fn portal_sign_up(
         // records the account it is creating before creating it, for the
         // code step to check.
         let principal = IdKind::User.generate();
-        let session = store
-            .authority
-            .portal_session_identity(&cookie, &login_csrf, now)?;
+        let session = portal_authority.portal_session_identity(&cookie, &login_csrf, now)?;
         store
             .note_device_sign_up(
                 &login_transaction,
@@ -1948,10 +2008,8 @@ async fn portal_sign_up(
                 now,
             )
             .map_err(|_| super::super::AuthError::Unavailable)?;
-        store
-            .authority
-            .portal_local_sign_up(&cookie, &login_csrf, &account, &principal, now)?;
-        store.authority.portal_local_login(
+        portal_authority.portal_local_sign_up(&cookie, &login_csrf, &account, &principal, now)?;
+        portal_authority.portal_local_login(
             &cookie,
             &login_csrf,
             &new_cookie,
@@ -2046,11 +2104,17 @@ async fn portal_logout(
                 super::super::AuthError::Denied => ErrorCode::AccessDenied,
                 super::super::AuthError::Conflict(_) => ErrorCode::InvalidRequest,
                 cause => failed("could not end the Portal login", cause),
-            })
+            })?;
+        Ok(login.principal_id)
     })
     .await;
     match logged_out {
-        Ok(()) => cookie_response("", Some(""), 0, Json(serde_json::json!({})).into_response()),
+        Ok(principal_id) => {
+            if let Some(cells) = engine.tenant_cells() {
+                cells.revoke_principal(&principal_id).await;
+            }
+            cookie_response("", Some(""), 0, Json(serde_json::json!({})).into_response())
+        }
         Err(code) => error(code),
     }
 }
