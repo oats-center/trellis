@@ -1497,8 +1497,38 @@ async fn export(
         AuthError::RateLimited("too many concurrent service exports; try again shortly".into())
     })?;
     let deployment_id = requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?;
-    let storage = engine.server.store().clone();
+    let root_storage = engine.server.store().clone();
+    let root_store = Arc::clone(&root_storage.authority);
+    let req_tid = super::rpc::requested_tenant(None, &input.extra).map(str::to_owned);
+    let target = {
+        let root_store = Arc::clone(&root_store);
+        let engine = Arc::clone(engine);
+        let nats = nats.clone();
+        let actor = actor.clone();
+        blocking(move || {
+            root_store.transaction(|conn| require_operator(conn, &actor))?;
+            super::rpc::resolve_operator_tenant(
+                &root_store,
+                &engine,
+                &nats,
+                &actor,
+                req_tid.as_deref(),
+                Administration::ManagePrincipals,
+            )
+        })
+        .await?
+    };
+    let storage = target
+        .cell
+        .as_ref()
+        .map(|cell| cell.storage.clone())
+        .unwrap_or(root_storage);
     let store = Arc::clone(&storage.authority);
+    let target_nats = &target.nats;
+    let delegated = target
+        .cell
+        .is_some()
+        .then(|| (actor.clone(), target.is_system_admin));
     let exported_at = crate::clock::unix_now();
     let session_holds_platform = context
         .caller
@@ -1518,12 +1548,13 @@ async fn export(
     };
     let exported = export_content_inner(
         &storage,
-        nats,
+        target_nats,
         &exports.directory,
         &actor,
         &deployment_id,
         false,
         Some(session_holds_platform),
+        delegated,
         &progress,
     )
     .await?;
@@ -1620,6 +1651,7 @@ where
         deployment_id,
         devices,
         None,
+        None,
         progress,
     )
     .await
@@ -1634,6 +1666,7 @@ async fn export_content_inner<F, Fut>(
     deployment_id: &str,
     devices: bool,
     session_holds_platform: Option<bool>,
+    delegated: Option<(String, bool)>,
     progress: &F,
 ) -> Result<ExportedContent, AuthError>
 where
@@ -1647,9 +1680,21 @@ where
         let (storage, actor, deployment_id) =
             (storage.clone(), actor.to_owned(), deployment_id.clone());
         blocking(move || {
-            storage.authority.transaction(|connection| {
-                read_export(connection, &storage, &actor, &deployment_id, devices)
-            })
+            let run = || {
+                storage.authority.transaction(|connection| {
+                    read_export(connection, &storage, &actor, &deployment_id, devices)
+                })
+            };
+            if let Some((a, sys)) = delegated {
+                super::administration::with_delegated_tenant_auth(
+                    &a,
+                    Administration::ManagePrincipals.capability_id(),
+                    sys,
+                    run,
+                )
+            } else {
+                run()
+            }
         })
         .await?
     };
@@ -3708,15 +3753,27 @@ async fn import(
     >,
 ) -> Result<operations::DeploymentsImportOutput, AuthError> {
     let actor = operator(context)?;
-    {
+    let root_storage = engine.server.store().clone();
+    let root_store = Arc::clone(&root_storage.authority);
+    let req_tid = super::rpc::requested_tenant(None, &input.extra).map(str::to_owned);
+    let target = {
+        let root_store = Arc::clone(&root_store);
+        let engine = Arc::clone(engine);
+        let nats = nats.clone();
         let actor = actor.clone();
-        engine
-            .server
-            .store()
-            .authority
-            .transaction_blocking(move |connection| require_operator(connection, &actor))
-            .await?;
-    }
+        blocking(move || {
+            root_store.transaction(|connection| require_operator(connection, &actor))?;
+            super::rpc::resolve_operator_tenant(
+                &root_store,
+                &engine,
+                &nats,
+                &actor,
+                req_tid.as_deref(),
+                Administration::ManagePrincipals,
+            )
+        })
+        .await?
+    };
     let _slot = exports.import_slots.try_acquire().map_err(|_| {
         AuthError::RateLimited("too many concurrent service imports; try again shortly".into())
     })?;
@@ -3748,8 +3805,17 @@ async fn import(
         .await
         .map_err(|error| AuthError::Invalid(format!("the bundle did not arrive: {error}")))?;
     let bundle = parse(received)?;
-    let storage = engine.server.store().clone();
+    let storage = target
+        .cell
+        .as_ref()
+        .map(|cell| cell.storage.clone())
+        .unwrap_or(root_storage);
     let store = Arc::clone(&storage.authority);
+    let nats = &target.nats;
+    let delegated = target
+        .cell
+        .is_some()
+        .then(|| (actor.clone(), target.is_system_admin));
     let origin = store.settings.oauth_origin();
     let mut report = bundle.report.clone();
     report["contentDigest"] = Value::String(bundle.received.digest.clone());
@@ -3783,25 +3849,40 @@ async fn import(
     };
     let needs_platform = {
         let check_actor = actor.clone();
-        let attempt = store
-            .transaction_blocking(move |connection| {
-                let mut needs_platform = false;
-                for capability in &used_capabilities {
-                    if super::administration::administrative(connection, capability)? {
-                        needs_platform = true;
-                        break;
+        let delegated_check = delegated.clone();
+        let store_check = Arc::clone(&store);
+        let attempt = blocking(move || {
+            let run = || {
+                store_check.transaction(|connection| {
+                    let mut needs_platform = false;
+                    for capability in &used_capabilities {
+                        if super::administration::administrative(connection, capability)? {
+                            needs_platform = true;
+                            break;
+                        }
                     }
-                }
-                if needs_platform {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &check_actor,
-                        Administration::ManagePlatform,
-                    )?;
-                }
-                Ok(needs_platform)
-            })
-            .await;
+                    if needs_platform {
+                        SqliteAuthorizationStore::require_administration(
+                            connection,
+                            &check_actor,
+                            Administration::ManagePlatform,
+                        )?;
+                    }
+                    Ok(needs_platform)
+                })
+            };
+            if let Some((a, sys)) = delegated_check {
+                super::administration::with_delegated_tenant_auth(
+                    &a,
+                    Administration::ManagePrincipals.capability_id(),
+                    sys,
+                    run,
+                )
+            } else {
+                run()
+            }
+        })
+        .await;
         match attempt {
             Ok(needs) => needs,
             Err(error) => {
@@ -3860,20 +3941,33 @@ async fn import(
     if !resuming {
         let now = crate::clock::unix_now();
         let attempt = {
-            let (storage, bundle, input, actor) = (
+            let (storage, bundle, input, actor, delegated_apply) = (
                 storage.clone(),
                 Arc::clone(&bundle),
                 input.clone(),
                 actor.clone(),
+                delegated.clone(),
             );
             blocking(move || {
-                let run = |connection: &Connection| {
-                    apply(connection, &storage, &bundle, &input, &actor, now, false)
+                let run = || {
+                    let tx = |connection: &Connection| {
+                        apply(connection, &storage, &bundle, &input, &actor, now, false)
+                    };
+                    if check {
+                        storage.authority.rehearse(tx)
+                    } else {
+                        storage.authority.transaction(tx)
+                    }
                 };
-                if check {
-                    storage.authority.rehearse(run)
+                if let Some((a, sys)) = delegated_apply {
+                    super::administration::with_delegated_tenant_auth(
+                        &a,
+                        Administration::ManagePrincipals.capability_id(),
+                        sys,
+                        run,
+                    )
                 } else {
-                    storage.authority.transaction(run)
+                    run()
                 }
             })
             .await

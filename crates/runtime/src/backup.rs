@@ -114,10 +114,14 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// The streams in this backup.
+    /// The root-account streams in this backup.
     pub fn streams(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().filter_map(|entry| match &entry.kind {
-            EntryKind::Stream { name, .. } => Some(name.as_str()),
+            EntryKind::Stream {
+                name,
+                tenant_id: None,
+                ..
+            } => Some(name.as_str()),
             _ => None,
         })
     }
@@ -163,8 +167,11 @@ pub enum EntryKind {
     },
     /// A subsystem's SQLite database.
     Database {
-        /// `platform`, `jobs`, `health` or `events`.
+        /// `platform`, `jobs`, `health`, `events`, or `webhooks`.
         subsystem: String,
+        /// Workspace tenant ID when this database belongs to a non-default tenant cell.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant_id: Option<String>,
     },
     /// A sign-in signing key beside the platform database.
     IssuerKey {
@@ -184,6 +191,9 @@ pub enum EntryKind {
         config: serde_json::Value,
         /// Its state when the snapshot began.
         state: serde_json::Value,
+        /// Workspace tenant ID when this stream belongs to a non-default tenant's NATS account.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant_id: Option<String>,
     },
 }
 
@@ -357,7 +367,15 @@ fn files_in(folder: &Path) -> Result<Vec<String>, BackupError> {
 /// Connects to the installation's NATS as Trellis's own user.
 pub(crate) async fn connect(config: &RuntimeConfig) -> Result<async_nats::Client, BackupError> {
     let nats = config.resolve_nats_runtime()?;
-    let options = crate::supervisor::nats_connect_options(&nats, &nats.trellis_creds)
+    connect_with_creds(config, &nats.trellis_creds).await
+}
+
+async fn connect_with_creds(
+    config: &RuntimeConfig,
+    creds: &str,
+) -> Result<async_nats::Client, BackupError> {
+    let nats = config.resolve_nats_runtime()?;
+    let options = crate::supervisor::nats_connect_options(&nats, creds)
         .map_err(|error| BackupError::Nats(error.to_string()))?
         .name("trellis-backup")
         .connection_timeout(Duration::from_secs(10));
@@ -368,6 +386,59 @@ pub(crate) async fn connect(config: &RuntimeConfig) -> Result<async_nats::Client
             nats.servers
         ))
     })
+}
+
+fn is_safe_tenant_id(tenant_id: &str) -> bool {
+    !tenant_id.is_empty()
+        && tenant_id != "."
+        && tenant_id != ".."
+        && !tenant_id.contains('/')
+        && !tenant_id.contains('\\')
+}
+
+/// Reads workspace tenant NATS accounts (and default quotas) from `platform_db`
+/// by unsealing their stored credentials with the installation's OAuth storage key.
+fn load_tenant_accounts_from_platform_db(
+    config: &RuntimeConfig,
+    platform_db: &Path,
+) -> Result<
+    (
+        trellis_bootstrap::TenantNatsQuotas,
+        Vec<crate::platform::auth::tenants::LoadedTenantNats>,
+    ),
+    BackupError,
+> {
+    if !platform_db.is_file() {
+        return Ok((Default::default(), Vec::new()));
+    }
+    let Ok(oauth_key) = crate::platform::auth::oauth_storage_key(config) else {
+        return Ok((Default::default(), Vec::new()));
+    };
+    let sqlite = crate::storage::SqliteStore::new(
+        crate::SubsystemName::Platform,
+        crate::config::SqliteStorageConfig {
+            path: platform_db.to_path_buf(),
+            journal_mode: Some("wal".into()),
+            busy_timeout_ms: Some(5_000),
+            single_writer: Some(true),
+        },
+    );
+    let store = std::sync::Arc::new(
+        crate::platform::auth::SqliteAuthorizationStore::open_read_only(&sqlite, config, "trellis")
+            .map_err(|err| {
+                BackupError::Refused(format!("opening platform database for tenants: {err}"))
+            })?,
+    );
+    let storage =
+        crate::platform::auth::OAuthStorage::new(std::sync::Arc::clone(&store), &oauth_key)
+            .map_err(|err| {
+                BackupError::Refused(format!("opening OAuth storage for tenants: {err}"))
+            })?;
+    let default_quotas =
+        crate::platform::auth::tenants::default_tenant_quotas(&store).unwrap_or_default();
+    let accounts = crate::platform::auth::tenants::list_workspace_tenant_accounts(&storage)
+        .map_err(|err| BackupError::Refused(format!("reading tenant accounts: {err}")))?;
+    Ok((default_quotas, accounts))
 }
 
 /// Sends one JetStream API request and returns its JSON answer, refusing an
@@ -825,10 +896,53 @@ pub async fn backup(
         add(
             EntryKind::Database {
                 subsystem: (*subsystem).to_owned(),
+                tenant_id: None,
             },
             relative,
             None,
         )?;
+    }
+    // Workspace tenant SQLite databases under `<data_dir>/tenants/<tenant_id>/`.
+    let tenants_dir = data_dir.join("tenants");
+    if tenants_dir.is_dir() {
+        let mut tenant_ids = Vec::new();
+        for entry in fs::read_dir(&tenants_dir).map_err(file_error("read", &tenants_dir))? {
+            let entry = entry.map_err(file_error("read", &tenants_dir))?;
+            if entry.path().is_dir() {
+                if let Some(tid) = entry.file_name().to_str() {
+                    if is_safe_tenant_id(tid) {
+                        tenant_ids.push(tid.to_owned());
+                    }
+                }
+            }
+        }
+        tenant_ids.sort();
+        for tid in tenant_ids {
+            let dir = tenants_dir.join(&tid);
+            for subsystem in ["platform", "jobs", "health", "events", "webhooks"] {
+                let db_path = dir.join(format!("{subsystem}.sqlite"));
+                if !db_path.is_file() {
+                    continue;
+                }
+                let relative = PathBuf::from(format!("databases/tenants/{tid}/{subsystem}.sqlite"));
+                if let Some(parent) = destination.join(&relative).parent() {
+                    private_directory(parent)?;
+                }
+                copy_database(
+                    &db_path,
+                    &destination.join(&relative),
+                    Duration::from_secs(5),
+                )?;
+                add(
+                    EntryKind::Database {
+                        subsystem: subsystem.to_owned(),
+                        tenant_id: Some(tid.clone()),
+                    },
+                    relative,
+                    None,
+                )?;
+            }
+        }
     }
     if let Some((_, platform, _)) = databases.iter().find(|(name, ..)| *name == "platform") {
         let keys = issuer_keys(platform);
@@ -879,12 +993,65 @@ pub async fn backup(
                 name,
                 config,
                 state,
+                tenant_id: None,
             },
             relative,
             None,
         )?;
     }
     let _ = client.drain().await;
+
+    // Snapshot JetStream streams for each active workspace tenant's NATS account.
+    let copied_platform = destination.join("databases/platform.sqlite");
+    let tenant_cfg = config.clone();
+    let tenant_accounts_res = crate::blocking::spawn(move || {
+        load_tenant_accounts_from_platform_db(&tenant_cfg, &copied_platform)
+    })
+    .await
+    .map_err(|err| BackupError::Refused(format!("reading tenant accounts: {err}")))?;
+    if let Ok((_, tenant_accounts)) = tenant_accounts_res {
+        for account in tenant_accounts {
+            if !account.enabled {
+                continue;
+            }
+            let Ok(tenant_client) = connect_with_creds(config, &account.user_creds).await else {
+                continue;
+            };
+            let tenant_js = async_nats::jetstream::new(tenant_client.clone());
+            let mut tenant_streams = Vec::new();
+            let mut listing = tenant_js.stream_names();
+            while let Some(name) = listing.next().await {
+                if let Ok(name) = name {
+                    if name != leases {
+                        tenant_streams.push(name);
+                    }
+                }
+            }
+            tenant_streams.sort();
+            for name in tenant_streams {
+                let relative = PathBuf::from(format!(
+                    "jetstream/tenants/{}/{name}.tar.s2",
+                    account.tenant_id
+                ));
+                if let Some(parent) = destination.join(&relative).parent() {
+                    private_directory(parent)?;
+                }
+                let (stream_cfg, state) =
+                    snapshot_stream(&tenant_client, &name, &destination.join(&relative)).await?;
+                add(
+                    EntryKind::Stream {
+                        name,
+                        config: stream_cfg,
+                        state,
+                        tenant_id: Some(account.tenant_id.clone()),
+                    },
+                    relative,
+                    None,
+                )?;
+            }
+            let _ = tenant_client.drain().await;
+        }
+    }
 
     let manifest = Manifest {
         format: FORMAT,
@@ -1039,13 +1206,42 @@ pub fn restore(
     let restored_config = config.clone();
     let databases = databases(&config)?;
     for entry in &manifest.entries {
-        let EntryKind::Database { subsystem } = &entry.kind else {
+        let EntryKind::Database {
+            subsystem,
+            tenant_id,
+        } = &entry.kind
+        else {
             continue;
         };
-        let Some((_, target, _)) = databases.iter().find(|(name, ..)| name == subsystem) else {
-            return Err(BackupError::Damaged(format!(
-                "unknown database {subsystem}"
-            )));
+        let owned_target;
+        let target: &Path = match tenant_id.as_deref() {
+            None => {
+                let Some((_, target, _)) = databases.iter().find(|(name, ..)| name == subsystem)
+                else {
+                    return Err(BackupError::Damaged(format!(
+                        "unknown database {subsystem}"
+                    )));
+                };
+                target.as_path()
+            }
+            Some(tid) => {
+                if !is_safe_tenant_id(tid)
+                    || !matches!(
+                        subsystem.as_str(),
+                        "platform" | "jobs" | "health" | "events" | "webhooks"
+                    )
+                {
+                    return Err(BackupError::Damaged(format!(
+                        "invalid tenant database {tid}/{subsystem}"
+                    )));
+                }
+                owned_target = paths
+                    .data
+                    .join("tenants")
+                    .join(tid)
+                    .join(format!("{subsystem}.sqlite"));
+                &owned_target
+            }
         };
         // A journal left by the database this replaces would be applied to
         // the restored one.
@@ -1272,6 +1468,7 @@ pub async fn apply_staged_restore(
             name,
             config: stream_config,
             state,
+            tenant_id: None,
         } = &entry.kind
         else {
             continue;
@@ -1348,6 +1545,107 @@ pub async fn apply_staged_restore(
         }
     }
     let _ = client.drain().await;
+
+    // Restore staged workspace tenant streams (if any) into their respective NATS accounts.
+    let has_tenant_streams = manifest.entries.iter().any(|entry| {
+        matches!(
+            entry.kind,
+            EntryKind::Stream {
+                tenant_id: Some(_),
+                ..
+            }
+        )
+    });
+    if has_tenant_streams {
+        let platform_db = data_dir.join("platform.sqlite");
+        let tenant_cfg = config.clone();
+        let (default_quotas, tenant_accounts) = crate::blocking::spawn(move || {
+            load_tenant_accounts_from_platform_db(&tenant_cfg, &platform_db)
+        })
+        .await
+        .map_err(|err| BackupError::Refused(format!("reading tenant accounts: {err}")))??;
+        if !tenant_accounts.is_empty() {
+            crate::installation::push_tenant_nats_accounts(
+                config,
+                &default_quotas,
+                &tenant_accounts,
+            )
+            .await
+            .map_err(|err| BackupError::Nats(format!("pushing tenant accounts: {err}")))?;
+        }
+        let creds_by_tenant: std::collections::BTreeMap<String, String> = tenant_accounts
+            .into_iter()
+            .map(|a| (a.tenant_id, a.user_creds))
+            .collect();
+        let mut restored_by_tenant: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for entry in &manifest.entries {
+            let EntryKind::Stream {
+                name,
+                config: stream_config,
+                state,
+                tenant_id: Some(tid),
+            } = &entry.kind
+            else {
+                continue;
+            };
+            let Some(creds) = creds_by_tenant.get(tid) else {
+                continue;
+            };
+            let file = staged.join(&entry.path);
+            if !file.exists() {
+                continue;
+            }
+            let (sha256, _) = digest(&file)?;
+            if sha256 != entry.sha256 {
+                return Err(BackupError::Damaged(format!(
+                    "the staged snapshot of tenant {tid} stream {name} does not match its checksum"
+                )));
+            }
+            let tenant_client = connect_with_creds(config, creds).await?;
+            let mut restore_config = stream_config.clone();
+            if let Some(object) = restore_config.as_object_mut() {
+                object.insert(
+                    "num_replicas".to_owned(),
+                    serde_json::json!(config.jetstream_replicas()),
+                );
+            }
+            restore_stream(&tenant_client, name, &restore_config, state, &file).await?;
+            fs::remove_file(&file).map_err(file_error("remove", &file))?;
+            restored_by_tenant
+                .entry(tid.clone())
+                .or_default()
+                .push(name.clone());
+            let _ = tenant_client.drain().await;
+        }
+        for (tid, names) in restored_by_tenant {
+            let Some(creds) = creds_by_tenant.get(&tid) else {
+                continue;
+            };
+            let tenant_client = connect_with_creds(config, creds).await?;
+            let tenant_js = async_nats::jetstream::new(tenant_client.clone());
+            for name in names {
+                if let Ok(stream) = tenant_js.get_stream(&name).await {
+                    let mut consumers = Vec::new();
+                    let mut listing = stream.consumer_names();
+                    while let Some(consumer) = listing.next().await {
+                        if let Ok(c) = consumer {
+                            consumers.push(c);
+                        }
+                    }
+                    for consumer in consumers.iter().filter(|consumer| {
+                        PROJECTOR_CONSUMERS
+                            .iter()
+                            .any(|prefix| consumer.starts_with(prefix))
+                    }) {
+                        let _ = stream.delete_consumer(consumer).await;
+                    }
+                }
+            }
+            let _ = tenant_client.drain().await;
+        }
+    }
+
     fs::remove_dir_all(&staged).map_err(file_error("remove", &staged))?;
     Ok(true)
 }
@@ -1703,6 +2001,7 @@ mod tests {
                     name,
                     config,
                     state,
+                    ..
                 } => Some((name, config, state, staged.join(&entry.path))),
                 _ => None,
             })
@@ -1781,5 +2080,34 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn multi_tenant_manifest_entries_are_backward_compatible() {
+        // Legacy entry without `tenantId` deserializes with `tenant_id: None` and omits it when re-serialized.
+        let legacy: EntryKind = serde_json::from_value(
+            serde_json::json!({ "kind": "database", "subsystem": "platform" }),
+        )
+        .expect("legacy database entry");
+        assert!(matches!(
+            legacy,
+            EntryKind::Database {
+                ref subsystem,
+                tenant_id: None
+            } if subsystem == "platform"
+        ));
+        let reencoded = serde_json::to_value(&legacy).unwrap();
+        assert!(reencoded.get("tenantId").is_none());
+
+        // Multi-tenant database and stream entries round-trip `tenantId`.
+        let tenant_db = EntryKind::Database {
+            subsystem: "platform".into(),
+            tenant_id: Some("krishi-dev".into()),
+        };
+        let db_json = serde_json::to_value(&tenant_db).unwrap();
+        assert_eq!(db_json["tenantId"], "krishi-dev");
+        assert!(is_safe_tenant_id("krishi-dev"));
+        assert!(!is_safe_tenant_id("../escape"));
+        assert!(!is_safe_tenant_id("a/b"));
     }
 }

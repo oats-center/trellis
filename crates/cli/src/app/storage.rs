@@ -56,7 +56,7 @@ pub(super) async fn run(format: OutputFormat) -> miette::Result<()> {
     let response = trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected)
         .trellis_health_v1()
         .storage(&HealthStorageRequest {
-            tenant_id: None,
+            tenant_id: crate::app::native_auth::active_tenant(),
             extra: Default::default(),
         })
         .await

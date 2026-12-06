@@ -32,7 +32,7 @@ pub(super) async fn run(format: OutputFormat, command: EventsCommand) -> miette:
     match command {
         EventsCommand::Query(args) => {
             let input = EventsQueryRequest {
-                tenant_id: None,
+                tenant_id: crate::app::native_auth::active_tenant(),
                 consumer_deployment_id: None,
                 consumer_name: None,
                 exclude_event_types: None,
@@ -49,7 +49,7 @@ pub(super) async fn run(format: OutputFormat, command: EventsCommand) -> miette:
                 subject: None,
                 verification_status: None,
                 window: None,
-                extra: Default::default(),
+                extra: crate::app::native_auth::active_tenant_extra(),
             };
             if args.all {
                 listed_all(format, client.query_items(input), &EVENTS, NO_EVENTS).await
@@ -61,13 +61,13 @@ pub(super) async fn run(format: OutputFormat, command: EventsCommand) -> miette:
         EventsCommand::Inspect(args) => {
             let response = client
                 .inspect(&EventsInspectRequest {
-                    tenant_id: None,
+                    tenant_id: crate::app::native_auth::active_tenant(),
                     event_id: args.event_id,
                     stream_sequence: args
                         .stream_sequence
                         .map(|sequence| wire(sequence.to_string()))
                         .transpose()?,
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 })
                 .await
                 .into_diagnostic()?;
@@ -95,7 +95,7 @@ pub(super) async fn run(format: OutputFormat, command: EventsCommand) -> miette:
         EventsCommand::Consumers(command) => match command {
             ConsumersCommand::Query(args) => {
                 let input = EventsConsumersQueryRequest {
-                    tenant_id: None,
+                    tenant_id: crate::app::native_auth::active_tenant(),
                     contract_id: None,
                     deployment_id: None,
                     order: None,
@@ -104,7 +104,7 @@ pub(super) async fn run(format: OutputFormat, command: EventsCommand) -> miette:
                     resource_id: args.resource_id,
                     status: None,
                     subject: None,
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 };
                 if args.page.all {
                     listed_all(
@@ -123,7 +123,7 @@ pub(super) async fn run(format: OutputFormat, command: EventsCommand) -> miette:
                 let response = client
                     .consumers_inspect(&EventsConsumersInspectRequest {
                         resource_id: args.resource_id,
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .into_diagnostic()?;
@@ -166,11 +166,11 @@ pub(super) async fn run(format: OutputFormat, command: EventsCommand) -> miette:
         EventsCommand::DeadLetters(command) => match command {
             DeadLettersCommand::Query(args) => {
                 let input = EventsDeadLettersQueryRequest {
-                    tenant_id: None,
+                    tenant_id: crate::app::native_auth::active_tenant(),
                     page: page(&args.page),
                     resource_id: args.resource_id,
                     state: None,
-                    extra: Default::default(),
+                    extra: crate::app::native_auth::active_tenant_extra(),
                 };
                 if args.page.all {
                     listed_all(
@@ -190,7 +190,7 @@ pub(super) async fn run(format: OutputFormat, command: EventsCommand) -> miette:
                     .dead_letters_inspect(&EventsDeadLettersInspectRequest {
                         resource_id: args.resource_id,
                         dead_letter_id: args.dead_letter_id,
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .into_diagnostic()?;
@@ -234,7 +234,7 @@ pub(super) async fn run(format: OutputFormat, command: EventsCommand) -> miette:
                         dead_letter_id: args.dead_letter_id,
                         expected_revision: wire(args.expected_revision.to_string())?,
                         request_id: args.request_id,
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .into_diagnostic()?,
@@ -248,7 +248,7 @@ pub(super) async fn run(format: OutputFormat, command: EventsCommand) -> miette:
                         dead_letter_id: args.dead_letter_id,
                         expected_revision: wire(args.expected_revision.to_string())?,
                         request_id: args.request_id,
-                        extra: Default::default(),
+                        extra: crate::app::native_auth::active_tenant_extra(),
                     })
                     .await
                     .into_diagnostic()?,

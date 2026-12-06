@@ -30,7 +30,7 @@ pub(super) async fn run(format: OutputFormat, command: AuditCommand) -> miette::
     match command {
         AuditCommand::List(args) => {
             let input = AuthAuditQueryRequest {
-                tenant_id: None,
+                tenant_id: crate::app::native_auth::active_tenant_id(),
                 page: page(&args.page),
                 actor_principal_id: args
                     .actor
