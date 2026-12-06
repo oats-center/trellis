@@ -24,7 +24,7 @@ use super::{
     authorization_sessions::{session_credential, AdmissionIdentity},
     lifecycle::ClientRegistration,
     revocation::{enqueue_effect, enqueue_scope, EnforcementScope},
-    rpc::{caller, mutation, rpc_error},
+    rpc::{caller, mutation, requested_tenant, resolve_operator_tenant, rpc_error},
     sqlite::{changed_since, decode, digest, json as canonical_json},
     AuthError, Mutation, SqliteAuthorizationStore,
 };
@@ -33,12 +33,18 @@ use super::{
 pub(crate) fn register_credential_rpc<P: ParticipantDescriptor>(
     provider: &mut Provider<'_, P>,
     store: Arc<SqliteAuthorizationStore>,
+    oauth: Arc<super::OAuthEngine>,
+    operational: async_nats::Client,
 ) {
     macro_rules! query {
         ($route:ident, $privilege:expr, $operation:expr) => {{
             let store = store.clone();
+            let oauth = oauth.clone();
+            let operational = operational.clone();
             provider.$route(move |context, input| {
                 let store = store.clone();
+                let oauth = oauth.clone();
+                let operational = operational.clone();
                 async move {
                     let actor = caller(&context, $privilege).map_err(rpc_error)?;
                     let verified = context
@@ -47,9 +53,26 @@ pub(crate) fn register_credential_rpc<P: ParticipantDescriptor>(
                         .ok_or_else(|| rpc_error(AuthError::Denied))?
                         .caller()
                         .clone();
-                    blocking(move || ($operation)(&store, &actor, &verified, &input))
-                        .await
-                        .map_err(rpc_error)
+                    blocking(move || {
+                        let req_tid = requested_tenant(None, &input.extra);
+                        if let (Some(admin), Some(tid)) = ($privilege, req_tid) {
+                            let target = resolve_operator_tenant(
+                                &store,
+                                &oauth,
+                                &operational,
+                                &actor,
+                                Some(tid),
+                                admin,
+                            )?;
+                            target.run_sync(|target_store| {
+                                ($operation)(target_store, &actor, &verified, &input)
+                            })
+                        } else {
+                            ($operation)(&store, &actor, &verified, &input)
+                        }
+                    })
+                    .await
+                    .map_err(rpc_error)
                 }
             });
         }};
@@ -57,8 +80,12 @@ pub(crate) fn register_credential_rpc<P: ParticipantDescriptor>(
     macro_rules! mutate {
         ($route:ident, $privilege:expr, $operation:expr) => {{
             let store = store.clone();
+            let oauth = oauth.clone();
+            let operational = operational.clone();
             provider.$route(move |context, input| {
                 let store = store.clone();
+                let oauth = oauth.clone();
+                let operational = operational.clone();
                 async move {
                     let identity = mutation(&context, &input.idempotency_key, $privilege, &input)
                         .map_err(rpc_error)?;
@@ -69,13 +96,34 @@ pub(crate) fn register_credential_rpc<P: ParticipantDescriptor>(
                         .caller()
                         .clone();
                     blocking(move || {
-                        ($operation)(
-                            &store,
-                            &identity,
-                            &verified,
-                            &input,
-                            crate::clock::unix_now(),
-                        )
+                        let req_tid = requested_tenant(None, &input.extra);
+                        if let (Some(admin), Some(tid)) = ($privilege, req_tid) {
+                            let target = resolve_operator_tenant(
+                                &store,
+                                &oauth,
+                                &operational,
+                                &identity.actor,
+                                Some(tid),
+                                admin,
+                            )?;
+                            target.run_sync(|target_store| {
+                                ($operation)(
+                                    target_store,
+                                    &identity,
+                                    &verified,
+                                    &input,
+                                    crate::clock::unix_now(),
+                                )
+                            })
+                        } else {
+                            ($operation)(
+                                &store,
+                                &identity,
+                                &verified,
+                                &input,
+                                crate::clock::unix_now(),
+                            )
+                        }
                     })
                     .await
                     .map_err(rpc_error)
@@ -83,42 +131,60 @@ pub(crate) fn register_credential_rpc<P: ParticipantDescriptor>(
             });
         }};
     }
-    query!(
-        register_o_auth_clients_list,
-        Some(Administration::ManageClients),
-        |store: &SqliteAuthorizationStore,
-         actor: &str,
-         _: &AuthenticatedCaller,
-         input: &AuthPageRequest| {
-            store.transaction(|connection| {
-                SqliteAuthorizationStore::require_administration(
-                    connection,
-                    actor,
-                    Administration::ManageClients,
-                )?;
-                let (cursor, limit) = page_bounds(input.page.as_ref())?;
-                let mut statement = connection.prepare(
-                    "SELECT client_id FROM auth_oauth_clients \
-                    WHERE state!='deleted' \
-                    AND client_id>?1 AND (?2 IS NULL \
-                    OR instr(lower(client_id),lower(?2))>0 \
-                    OR instr(lower(display_name),lower(?2))>0) \
-                    ORDER BY client_id LIMIT ?3",
-                )?;
-                let ids = statement
-                    .query_map(
-                        params![
-                            cursor,
-                            input.search.as_ref().map(|value| value.as_ref()),
-                            limit + 1
-                        ],
-                        |row| row.get::<_, String>(0),
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                page(ids, limit, |id| read_client(connection, id))
-            })
-        }
-    );
+    {
+        let store = store.clone();
+        let oauth = oauth.clone();
+        let operational = operational.clone();
+        provider.register_o_auth_clients_list(move |context, input| {
+            let store = store.clone();
+            let oauth = oauth.clone();
+            let operational = operational.clone();
+            async move {
+                let actor =
+                    caller(&context, Some(Administration::ManageClients)).map_err(rpc_error)?;
+                blocking(move || {
+                    let req_tid = requested_tenant(
+                        input.tenant_id.as_ref().map(|t| t.as_str()),
+                        &input.extra,
+                    );
+                    let target = resolve_operator_tenant(
+                        &store,
+                        &oauth,
+                        &operational,
+                        &actor,
+                        req_tid,
+                        Administration::ManageClients,
+                    )?;
+                    target.run_sync(|target_store| {
+                        target_store.transaction(|connection| {
+                            let (cursor, limit) = page_bounds(input.page.as_ref())?;
+                            let mut statement = connection.prepare(
+                                "SELECT client_id FROM auth_oauth_clients \
+                                WHERE state!='deleted' \
+                                AND client_id>?1 AND (?2 IS NULL \
+                                OR instr(lower(client_id),lower(?2))>0 \
+                                OR instr(lower(display_name),lower(?2))>0) \
+                                ORDER BY client_id LIMIT ?3",
+                            )?;
+                            let ids = statement
+                                .query_map(
+                                    params![
+                                        cursor,
+                                        input.search.as_ref().map(|value| value.as_ref()),
+                                        limit + 1
+                                    ],
+                                    |row| row.get::<_, String>(0),
+                                )?
+                                .collect::<rusqlite::Result<Vec<_>>>()?;
+                            page(ids, limit, |id| read_client(connection, id))
+                        })
+                    })
+                })
+                .await
+                .map_err(rpc_error)
+            }
+        });
+    }
     query!(
         register_o_auth_clients_get,
         Some(Administration::ManageClients),

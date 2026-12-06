@@ -2,7 +2,7 @@
 
 use super::Administration;
 use super::{
-    rpc::{caller, mutation, rpc_error},
+    rpc::{caller, mutation, requested_tenant, resolve_operator_tenant, rpc_error},
     sqlite::{changed_since, AuthError, Mutation, SqliteAuthorizationStore},
 };
 use crate::platform::auth::blocking;
@@ -21,22 +21,32 @@ use trellis_runtime_apis::{
 pub(crate) fn register_resource_rpc<P: ParticipantDescriptor>(
     provider: &mut trellis_auth_v1::Provider<'_, P>,
     store: Arc<SqliteAuthorizationStore>,
+    oauth: Arc<super::OAuthEngine>,
     operational: async_nats::Client,
 ) {
     let list_store = store.clone();
+    let list_oauth = oauth.clone();
+    let list_nats = operational.clone();
     provider.register_resources_list(move |context, input| {
         let store = list_store.clone();
+        let oauth = list_oauth.clone();
+        let nats = list_nats.clone();
         async move {
             let actor =
                 caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
             blocking(move || {
-                store.transaction(move |connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManagePrincipals,
-                    )?;
-                    list_resources(connection, &input)
+                let req_tid =
+                    requested_tenant(input.tenant_id.as_ref().map(|t| t.as_str()), &input.extra);
+                let target = resolve_operator_tenant(
+                    &store,
+                    &oauth,
+                    &nats,
+                    &actor,
+                    req_tid,
+                    Administration::ManagePrincipals,
+                )?;
+                target.run_sync(|target_store| {
+                    target_store.transaction(move |connection| list_resources(connection, &input))
                 })
             })
             .await
@@ -44,21 +54,31 @@ pub(crate) fn register_resource_rpc<P: ParticipantDescriptor>(
         }
     });
     let get_store = store.clone();
+    let get_oauth = oauth.clone();
+    let get_nats = operational.clone();
     provider.register_resources_get(move |context, input| {
         let store = get_store.clone();
+        let oauth = get_oauth.clone();
+        let nats = get_nats.clone();
         async move {
             let actor =
                 caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
             blocking(move || {
-                store.transaction(move |connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManagePrincipals,
-                    )?;
-                    Ok(AuthResourceGetResponse {
-                        resource: read_resource(connection, input.resource_id.as_ref())?,
-                        extra: Default::default(),
+                let req_tid = requested_tenant(None, &input.extra);
+                let target = resolve_operator_tenant(
+                    &store,
+                    &oauth,
+                    &nats,
+                    &actor,
+                    req_tid,
+                    Administration::ManagePrincipals,
+                )?;
+                target.run_sync(|target_store| {
+                    target_store.transaction(move |connection| {
+                        Ok(AuthResourceGetResponse {
+                            resource: read_resource(connection, input.resource_id.as_ref())?,
+                            extra: Default::default(),
+                        })
                     })
                 })
             })
@@ -67,10 +87,17 @@ pub(crate) fn register_resource_rpc<P: ParticipantDescriptor>(
         }
     });
     let inspector_store = store.clone();
+    let inspector_oauth = oauth.clone();
     let inspector_nats = operational.clone();
-    super::resource_inspector::register_inspector_rpc(provider, inspector_store, inspector_nats);
+    super::resource_inspector::register_inspector_rpc(
+        provider,
+        inspector_store,
+        inspector_oauth,
+        inspector_nats,
+    );
     provider.register_resources_remove(move |context, input| {
         let store = store.clone();
+        let oauth = oauth.clone();
         let operational = operational.clone();
         async move {
             let identity = mutation(
@@ -80,15 +107,23 @@ pub(crate) fn register_resource_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            remove_resource(
-                &store,
-                &operational,
-                &identity,
-                &input,
-                crate::clock::unix_now(),
-            )
+            let actor = identity.actor.clone();
+            let req_tid = requested_tenant(None, &input.extra).map(str::to_owned);
+            let target = blocking(move || {
+                resolve_operator_tenant(
+                    &store,
+                    &oauth,
+                    &operational,
+                    &actor,
+                    req_tid.as_deref(),
+                    Administration::ManagePrincipals,
+                )
+            })
             .await
-            .map_err(rpc_error)
+            .map_err(rpc_error)?;
+            remove_resource_in_target(&target, &identity, &input, crate::clock::unix_now())
+                .await
+                .map_err(rpc_error)
         }
     });
 }
@@ -203,6 +238,23 @@ pub(super) fn list_resources(
 /// Permanently delete only a detached owned allocation selected by an administrator.
 /// Broker failure leaves a durable manual intent; only retrying that same request
 /// resumes it. Deployment changes and startup never create or resume removals.
+async fn remove_resource_in_target(
+    target: &super::rpc::OperatorTenantTarget,
+    identity: &Mutation,
+    input: &AuthResourceRemoveRequest,
+    now: i64,
+) -> Result<AuthMutationResult, AuthError> {
+    let delegated = target.cell.is_some().then(|| {
+        (
+            target.actor.clone(),
+            target.capability.clone(),
+            target.is_system_admin,
+        )
+    });
+    remove_resource_inner(&target.store, &target.nats, identity, input, now, delegated).await
+}
+
+#[allow(dead_code)]
 pub(super) async fn remove_resource(
     store: &Arc<SqliteAuthorizationStore>,
     operational: &async_nats::Client,
@@ -210,54 +262,66 @@ pub(super) async fn remove_resource(
     input: &AuthResourceRemoveRequest,
     now: i64,
 ) -> Result<AuthMutationResult, AuthError> {
+    remove_resource_inner(store, operational, identity, input, now, None).await
+}
+
+async fn remove_resource_inner(
+    store: &Arc<SqliteAuthorizationStore>,
+    operational: &async_nats::Client,
+    identity: &Mutation,
+    input: &AuthResourceRemoveRequest,
+    now: i64,
+    delegated: Option<(String, String, bool)>,
+) -> Result<AuthMutationResult, AuthError> {
     let store_copy = store.clone();
     let identity_copy = identity.clone();
     let input_copy = input.clone();
     let execution_owner = trellis_protocol::model::IdKind::Owner.generate();
     let claim_owner = execution_owner.clone();
     let (result, command) = blocking(move || {
-        store_copy.transaction(|connection| {
-            SqliteAuthorizationStore::require_administration(
-                connection,
-                &identity_copy.actor,
-                Administration::ManagePrincipals,
-            )?;
-            let result = store_copy.mutate_in_transaction(
-                connection,
-                &identity_copy,
-                "rpc.resources.remove",
-                &input_copy,
-                now,
-                |connection| {
-                    let id = input_copy.resource_id.to_string();
-                    let resource = read_resource(connection, &id)?;
-                    if resource.state == AuthResourceState::Destroying {
-                        return Err(AuthError::Invalid(format!(
-                            "resource {id} is already being removed"
-                        )));
-                    }
-                    if resource.state != AuthResourceState::Detached {
-                        return Err(AuthError::Invalid(format!(
-                            "resource {id} is {}; only a detached resource can be removed",
-                            resource.state.as_str()
-                        )));
-                    }
-                    if resource.revision != input_copy.expected_revision {
-                        return Err(changed_since(
-                            &format!("resource {id}"),
-                            input_copy.expected_revision.0 .0,
-                        ));
-                    }
-                    if resource.owner_kind.as_str() != "deployment"
-                        && !(resource.owner_kind.as_str() == "user"
-                            && resource.kind == AuthResourceKind::State)
-                    {
-                        return Err(AuthError::Invalid(format!(
-                            "resource {id} can't be removed here; only deployment resources and \
-                            user state can"
-                        )));
-                    }
-                    let (physical, allocation): (String, String) = connection.query_row(
+        let run = || {
+            store_copy.transaction(|connection| {
+                SqliteAuthorizationStore::require_administration(
+                    connection,
+                    &identity_copy.actor,
+                    Administration::ManagePrincipals,
+                )?;
+                let result = store_copy.mutate_in_transaction(
+                    connection,
+                    &identity_copy,
+                    "rpc.resources.remove",
+                    &input_copy,
+                    now,
+                    |connection| {
+                        let id = input_copy.resource_id.to_string();
+                        let resource = read_resource(connection, &id)?;
+                        if resource.state == AuthResourceState::Destroying {
+                            return Err(AuthError::Invalid(format!(
+                                "resource {id} is already being removed"
+                            )));
+                        }
+                        if resource.state != AuthResourceState::Detached {
+                            return Err(AuthError::Invalid(format!(
+                                "resource {id} is {}; only a detached resource can be removed",
+                                resource.state.as_str()
+                            )));
+                        }
+                        if resource.revision != input_copy.expected_revision {
+                            return Err(changed_since(
+                                &format!("resource {id}"),
+                                input_copy.expected_revision.0 .0,
+                            ));
+                        }
+                        if resource.owner_kind.as_str() != "deployment"
+                            && !(resource.owner_kind.as_str() == "user"
+                                && resource.kind == AuthResourceKind::State)
+                        {
+                            return Err(AuthError::Invalid(format!(
+                                "resource {id} can't be removed here; only deployment resources and \
+                                user state can"
+                            )));
+                        }
+                        let (physical, allocation): (String, String) = connection.query_row(
                         "SELECT physical_id,allocation_id \
                         FROM auth_resources \
                         WHERE resource_id=?1",
@@ -362,6 +426,12 @@ pub(super) async fn remove_resource(
             }
             Ok((result, command))
         })
+        };
+        if let Some((a, cap, sys)) = delegated {
+            super::administration::with_delegated_tenant_auth(&a, &cap, sys, run)
+        } else {
+            run()
+        }
     })
     .await?;
     let (id, revision, physical, state, allocation) = command;

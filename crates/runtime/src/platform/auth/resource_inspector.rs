@@ -12,7 +12,7 @@ use trellis_runtime_apis::{apis::trellis_auth_v1, types::*};
 
 use super::{
     blocking,
-    rpc::{caller, rpc_error},
+    rpc::{caller, requested_tenant, resolve_operator_tenant, rpc_error},
     sqlite::{AuthError, SqliteAuthorizationStore},
     Administration,
 };
@@ -31,17 +31,43 @@ struct ResourceTarget {
 pub(super) fn register_inspector_rpc<P: ParticipantDescriptor>(
     provider: &mut trellis_auth_v1::Provider<'_, P>,
     store: Arc<SqliteAuthorizationStore>,
+    oauth: Arc<super::OAuthEngine>,
     operational: async_nats::Client,
 ) {
     let list_store = store.clone();
+    let list_oauth = oauth.clone();
     let list_nats = operational.clone();
     provider.register_resources_list_entries(move |context, input| {
         let store = list_store.clone();
+        let oauth = list_oauth.clone();
         let operational = list_nats.clone();
         async move {
             let actor =
                 caller(&context, Some(Administration::InspectResourceData)).map_err(rpc_error)?;
-            list_entries(&store, &operational, &actor, &input)
+            let actor_clone = actor.clone();
+            let req_tid =
+                requested_tenant(input.tenant_id.as_ref().map(|t| t.as_str()), &input.extra)
+                    .map(str::to_owned);
+            let target = blocking(move || {
+                resolve_operator_tenant(
+                    &store,
+                    &oauth,
+                    &operational,
+                    &actor_clone,
+                    req_tid.as_deref(),
+                    Administration::InspectResourceData,
+                )
+            })
+            .await
+            .map_err(rpc_error)?;
+            let delegated = target.cell.is_some().then(|| {
+                (
+                    target.actor.clone(),
+                    target.capability.clone(),
+                    target.is_system_admin,
+                )
+            });
+            list_entries_inner(&target.store, &target.nats, &actor, &input, delegated)
                 .await
                 .map_err(rpc_error)
         }
@@ -49,11 +75,35 @@ pub(super) fn register_inspector_rpc<P: ParticipantDescriptor>(
 
     provider.register_resources_get_entry(move |context, input| {
         let store = store.clone();
+        let oauth = oauth.clone();
         let operational = operational.clone();
         async move {
             let actor =
                 caller(&context, Some(Administration::InspectResourceData)).map_err(rpc_error)?;
-            get_entry(&store, &operational, &actor, &input)
+            let actor_clone = actor.clone();
+            let req_tid =
+                requested_tenant(input.tenant_id.as_ref().map(|t| t.as_str()), &input.extra)
+                    .map(str::to_owned);
+            let target = blocking(move || {
+                resolve_operator_tenant(
+                    &store,
+                    &oauth,
+                    &operational,
+                    &actor_clone,
+                    req_tid.as_deref(),
+                    Administration::InspectResourceData,
+                )
+            })
+            .await
+            .map_err(rpc_error)?;
+            let delegated = target.cell.is_some().then(|| {
+                (
+                    target.actor.clone(),
+                    target.capability.clone(),
+                    target.is_system_admin,
+                )
+            });
+            get_entry_inner(&target.store, &target.nats, &actor, &input, delegated)
                 .await
                 .map_err(rpc_error)
         }
@@ -106,18 +156,36 @@ fn format_offset_time(dt: time::OffsetDateTime) -> Option<Timestamp> {
         .and_then(|s| s.parse().ok())
 }
 
+#[allow(dead_code)]
 pub(crate) async fn list_entries(
     store: &Arc<SqliteAuthorizationStore>,
     operational: &async_nats::Client,
     actor: &str,
     input: &AuthResourceEntriesListRequest,
 ) -> Result<AuthResourceEntriesListResponse, AuthError> {
+    list_entries_inner(store, operational, actor, input, None).await
+}
+
+async fn list_entries_inner(
+    store: &Arc<SqliteAuthorizationStore>,
+    operational: &async_nats::Client,
+    actor: &str,
+    input: &AuthResourceEntriesListRequest,
+    delegated: Option<(String, String, bool)>,
+) -> Result<AuthResourceEntriesListResponse, AuthError> {
     let resource_id = input.resource_id.as_ref().to_owned();
     let actor_owned = actor.to_owned();
     let store_clone = Arc::clone(store);
-    let target =
-        blocking(move || load_inspectable_resource(&store_clone, &actor_owned, &resource_id))
-            .await?;
+    let target = blocking(move || {
+        if let Some((a, cap, sys)) = delegated {
+            super::administration::with_delegated_tenant_auth(&a, &cap, sys, || {
+                load_inspectable_resource(&store_clone, &actor_owned, &resource_id)
+            })
+        } else {
+            load_inspectable_resource(&store_clone, &actor_owned, &resource_id)
+        }
+    })
+    .await?;
 
     let prefix = input.prefix.as_deref().unwrap_or("").trim().to_owned();
     let cursor = input
@@ -333,18 +401,36 @@ pub(crate) async fn list_entries(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) async fn get_entry(
     store: &Arc<SqliteAuthorizationStore>,
     operational: &async_nats::Client,
     actor: &str,
     input: &AuthResourceEntryGetRequest,
 ) -> Result<AuthResourceEntryGetResponse, AuthError> {
+    get_entry_inner(store, operational, actor, input, None).await
+}
+
+async fn get_entry_inner(
+    store: &Arc<SqliteAuthorizationStore>,
+    operational: &async_nats::Client,
+    actor: &str,
+    input: &AuthResourceEntryGetRequest,
+    delegated: Option<(String, String, bool)>,
+) -> Result<AuthResourceEntryGetResponse, AuthError> {
     let resource_id = input.resource_id.as_ref().to_owned();
     let actor_owned = actor.to_owned();
     let store_clone = Arc::clone(store);
-    let target =
-        blocking(move || load_inspectable_resource(&store_clone, &actor_owned, &resource_id))
-            .await?;
+    let target = blocking(move || {
+        if let Some((a, cap, sys)) = delegated {
+            super::administration::with_delegated_tenant_auth(&a, &cap, sys, || {
+                load_inspectable_resource(&store_clone, &actor_owned, &resource_id)
+            })
+        } else {
+            load_inspectable_resource(&store_clone, &actor_owned, &resource_id)
+        }
+    })
+    .await?;
 
     let js = jetstream::new(operational.clone());
     let (raw_bytes, total_size, revision, updated_at) = match target.kind {

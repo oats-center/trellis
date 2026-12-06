@@ -29,6 +29,7 @@ fn create(
     evidence: AuthPackageEvidence,
 ) -> AuthDeploymentMutationResponse {
     let input = AuthDeploymentCreateRequest {
+        tenant_id: None,
         acknowledge_shared_apis: None,
         acknowledge_unauthenticated_webhooks: None,
         package_evidence: evidence,

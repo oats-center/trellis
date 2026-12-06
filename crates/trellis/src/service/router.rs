@@ -492,6 +492,11 @@ impl Router {
 
     /// Bind live Live/Operation observation routes to one connected owner.
     pub fn set_live_owner(&mut self, owner: super::live_router::LiveProviderOwner) {
+        self.set_live_owner_shared(owner);
+    }
+
+    /// Install the Live provider owner through a shared router reference.
+    pub fn set_live_owner_shared(&self, owner: super::live_router::LiveProviderOwner) {
         if let Ok(mut live_owner) = self.live_owner.write() {
             *live_owner = Some(owner);
         }

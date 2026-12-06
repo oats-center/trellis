@@ -2526,6 +2526,7 @@ async fn people_create_their_own_account_only_where_the_installation_and_the_app
             .unwrap()
             .as_secs() as i64;
         let members = AuthRolePutRequest {
+            tenant_id: None,
             role_id: None,
             expected_revision: 0.into(),
             title: "Members".to_string().into(),

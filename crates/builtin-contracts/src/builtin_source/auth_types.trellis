@@ -123,6 +123,7 @@ model AuthErrorDetails { code: AuthMachineCode; }
 model AuthPageRequest {
   page?: CursorQuery;
   search?: AuthSearch;
+  tenantId?: AuthTenantId;
 }
 model AuthEnforcementProgress {
   workId: ulid;
@@ -196,6 +197,7 @@ model AuthRolePutRequest {
   capabilityIds: list<AuthCapabilityId>;
   /// Assign to every user created from now on; existing users keep their roles.
   assignToNewUsers: bool;
+  tenantId?: AuthTenantId;
 }
 model AuthRolePutResponse { role: AuthRole; enforcement?: AuthEnforcementProgress; }
 model AuthRoleDeleteRequest {
@@ -1082,6 +1084,7 @@ model AuthDeploymentCreateRequest {
   acknowledgeSharedApis?: bool;
   /// Confirms approving webhook endpoints that check nothing (`verify none`).
   acknowledgeUnauthenticatedWebhooks?: bool;
+  tenantId?: AuthTenantId;
   idempotencyKey: AuthIdempotencyKey;
 }
 /// One IDL file of a package.
@@ -1766,7 +1769,7 @@ model AuthResourceBinding {
 }
 model AuthResourceGetRequest { resourceId: AuthDigest; }
 model AuthResourceGetResponse { resource: AuthResourceBinding; }
-model AuthResourcesListRequest { ownerKind?: AuthResourceOwnerKind; ownerId?: ulid; state?: AuthResourceState; page?: CursorQuery; }
+model AuthResourcesListRequest { ownerKind?: AuthResourceOwnerKind; ownerId?: ulid; state?: AuthResourceState; tenantId?: AuthTenantId; page?: CursorQuery; }
 type AuthResourcesListResponse = CursorPage<AuthResourceBinding>;
 model AuthResourceRemoveRequest { resourceId: AuthDigest; expectedRevision: AuthRevision; idempotencyKey: AuthIdempotencyKey; }
 
@@ -1781,6 +1784,7 @@ model AuthResourceEntrySummary {
 }
 model AuthResourceEntriesListRequest {
   resourceId: AuthDigest;
+  tenantId?: AuthTenantId;
   prefix?: string(max_length=512);
   cursor?: AuthCursor;
   limit?: uint32(min=1, max=200);
@@ -1794,6 +1798,7 @@ model AuthResourceEntriesListResponse {
 }
 model AuthResourceEntryGetRequest {
   resourceId: AuthDigest;
+  tenantId?: AuthTenantId;
   key: string(min_length=1, max_length=1024);
 }
 model AuthResourceEntryGetResponse {
@@ -2134,6 +2139,7 @@ model AuthWebhooksUpdateResponse { endpoint: string; enabled: bool; }
 model AuthAuditEntry {
   auditId: ulid;
   actorPrincipalId?: ulid;
+  tenantId?: AuthTenantId;
   kind: AuthName;
   targetId: AuthPath;
   data: json;
@@ -2143,6 +2149,7 @@ model AuthAuditEntry {
 /// Filter and keyset-pagination parameters for `Auth.Audit.Query`.
 model AuthAuditQueryRequest {
   page?: CursorQuery;
+  tenantId?: AuthTenantId;
   actorPrincipalId?: ulid;
   kind?: AuthName;
   targetId?: AuthPath;

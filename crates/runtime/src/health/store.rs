@@ -1036,6 +1036,7 @@ mod tests {
         let query = store
             .query(
                 &HealthQueryRequest {
+                    tenant_id: None,
                     contract_ids: None,
                     deployment_ids: None,
                     page: Some(CursorQuery {
@@ -1056,6 +1057,7 @@ mod tests {
         let inspect = store
             .inspect(
                 &HealthInspectRequest {
+                    tenant_id: None,
                     contract_id: "example.worker@v1".to_string().into(),
                     history_limit: None,
                     history_since: None,
@@ -1072,6 +1074,7 @@ mod tests {
         let metrics = store
             .metrics(
                 &HealthMetricsRequest {
+                    tenant_id: None,
                     check_names: None,
                     contract_id: "example.worker@v1".to_string().into(),
                     end: rfc3339(observed + 120_000_000_000).expect("format end"),
