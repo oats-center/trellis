@@ -214,6 +214,7 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
     let engine = Arc::clone(&oauth);
     provider.register_tenants_delete(move |context, input| {
         let store = Arc::clone(&engine.server.store().authority);
+        let engine = Arc::clone(&engine);
         async move {
             let identity = mutation(
                 &context,
@@ -222,9 +223,24 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            blocking(move || delete_tenant(&store, &identity, &input, crate::clock::unix_now()))
-                .await
-                .map_err(rpc_error)
+            let cells = engine.tenant_cells().cloned();
+            let result = blocking(move || {
+                delete_tenant_with_cells(
+                    &store,
+                    cells.as_ref(),
+                    &identity,
+                    &input,
+                    crate::clock::unix_now(),
+                )
+            })
+            .await
+            .map_err(rpc_error)?;
+            if let Some(cells) = engine.tenant_cells() {
+                if let Err(error) = cells.reconcile().await {
+                    tracing::warn!(%error, "failed to reconcile tenant cells after delete");
+                }
+            }
+            Ok(result)
         }
     });
 }
@@ -903,8 +919,19 @@ pub(crate) fn set_tenant_state(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn delete_tenant(
     store: &SqliteAuthorizationStore,
+    identity: &Mutation,
+    input: &AuthTenantDeleteRequest,
+    now: i64,
+) -> Result<AuthMutationResult, AuthError> {
+    delete_tenant_with_cells(store, None, identity, input, now)
+}
+
+pub(crate) fn delete_tenant_with_cells(
+    store: &SqliteAuthorizationStore,
+    cells: Option<&crate::tenant_cells::TenantCells>,
     identity: &Mutation,
     input: &AuthTenantDeleteRequest,
     now: i64,
@@ -931,31 +958,40 @@ pub(crate) fn delete_tenant(
         if existing_rev != expected_rev {
             return Err(AuthError::Conflict("tenant revision mismatch".into()));
         }
-        let dep_count: i64 = connection.query_row(
+        let mut dep_count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM auth_deployments WHERE tenant_id = ?1 AND state != 'revoked'",
             [id],
             |row| row.get(0),
         )?;
-        let claim_count: i64 = connection.query_row(
+        let mut claim_count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM auth_service_claims WHERE tenant_id = ?1 AND state = 'waiting'",
             [id],
             |row| row.get(0),
         )?;
-        let api_count: i64 = connection.query_row(
+        let mut api_count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM auth_accepted_apis WHERE tenant_id = ?1",
             [id],
             |row| row.get(0),
         )?;
-        let role_count: i64 = connection.query_row(
+        let mut role_count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM auth_roles WHERE tenant_id = ?1 AND state = 'active'",
             [id],
             |row| row.get(0),
         )?;
-        let client_count: i64 = connection.query_row(
+        let mut client_count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM auth_oauth_clients WHERE tenant_id = ?1 AND state != 'deleted'",
             [id],
             |row| row.get(0),
         )?;
+        if let Some(cells) = cells {
+            let (c_deps, c_claims, c_apis, c_roles, c_clients) =
+                cells.count_cell_owned_records(id)?;
+            dep_count += c_deps;
+            claim_count += c_claims;
+            api_count += c_apis;
+            role_count += c_roles;
+            client_count += c_clients;
+        }
         if dep_count > 0 || claim_count > 0 || api_count > 0 || role_count > 0 || client_count > 0 {
             return Err(AuthError::Conflict(format!(
                 "tenant '{id}' still owns {dep_count} deployments, {claim_count} pending claims, \

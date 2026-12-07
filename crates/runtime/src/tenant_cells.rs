@@ -126,10 +126,17 @@ pub(crate) fn make_builtin_tenant_resolver(
             BuiltinRouterKind::Jobs => cell.jobs_console_router.clone(),
             BuiltinRouterKind::Events => cell.events_console_router.clone(),
         };
-        if let Some(ref router) = router {
-            router.set_live_owner_shared(root_owner.clone());
-        }
-        Ok(router)
+        let Some(router) = router else {
+            return Err(trellis_rs::service::ServerError::DeclaredRpc(
+                trellis_rs::service::DeclaredRpcError::new(
+                    "Unavailable",
+                    format!("tenant '{effective_tid}' {kind:?} router is unavailable"),
+                    [("code", serde_json::json!("unavailable"))],
+                ),
+            ));
+        };
+        router.set_live_owner_shared(root_owner.clone());
+        Ok(Some(router))
     })
 }
 
@@ -440,7 +447,8 @@ impl TenantCells {
             .cloned()
             .collect();
 
-        // Stop and clean up deleted tenants.
+        // Stop and clean up deleted tenants (both currently running cells and
+        // previously disabled tenants whose directories still exist on disk).
         for id in existing_ids {
             if !desired_ids.contains(&id) {
                 if let Some(cell) = self
@@ -452,8 +460,27 @@ impl TenantCells {
                 {
                     self.inner.callout_registry.unregister(&cell.account);
                     cell.stop();
-                    let dir = self.inner.tenants_root_dir.join(&id);
-                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&self.inner.tenants_root_dir) {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if name == "default" || name == "system" || desired_ids.contains(&name) {
+                    continue;
+                }
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Err(error) = std::fs::remove_dir_all(&path) {
+                        tracing::warn!(
+                            tenant_id = %name,
+                            path = %path.display(),
+                            %error,
+                            "failed to remove deleted tenant cell directory; will retry on next reconcile"
+                        );
+                    }
                 }
             }
         }
@@ -1056,6 +1083,131 @@ impl TenantCells {
             stop,
             tasks: Mutex::new(handles),
         }))
+    }
+
+    /// Counts non-system deployments, pending claims, accepted APIs, active roles,
+    /// and non-built-in OAuth clients stored in `tenant_id`'s cell database
+    /// (whether currently running in memory or disabled on disk).
+    pub(crate) fn count_cell_owned_records(
+        &self,
+        tenant_id: &str,
+    ) -> Result<(i64, i64, i64, i64, i64), AuthError> {
+        let count_conn =
+            |conn: &rusqlite::Connection| -> Result<(i64, i64, i64, i64, i64), AuthError> {
+                let deps: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM auth_deployments \
+                     WHERE state != 'revoked' AND tenant_id != 'system' \
+                       AND participant_id NOT LIKE 'trellis.%'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let claims: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM auth_service_claims WHERE state = 'waiting'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let apis: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM auth_accepted_apis \
+                     WHERE tenant_id != 'system' AND api_id NOT LIKE 'trellis.%'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let roles: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM auth_roles \
+                     WHERE state = 'active' AND tenant_id != 'system'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let clients: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM auth_oauth_clients \
+                     WHERE state != 'deleted' AND tenant_id != 'system' \
+                       AND client_id NOT IN ('trellis-cli', 'trellis-console')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((deps, claims, apis, roles, clients))
+            };
+        if let Some(cell) = self.get(tenant_id) {
+            return cell.store.read(|conn| count_conn(conn));
+        }
+        let platform_db = self
+            .inner
+            .tenants_root_dir
+            .join(tenant_id)
+            .join("platform.sqlite");
+        if !platform_db.is_file() {
+            return Ok((0, 0, 0, 0, 0));
+        }
+        let conn = rusqlite::Connection::open_with_flags(
+            &platform_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        count_conn(&conn)
+    }
+
+    /// Returns true if `principal_id` holds any active role assignment or active
+    /// direct capability grant in any workspace tenant cell NOT in `allowed_tenants`
+    /// (checking both running cells and disabled cell databases on disk).
+    pub(crate) fn principal_has_access_outside_tenants(
+        &self,
+        principal_id: &str,
+        allowed_tenants: &BTreeSet<String>,
+        all_workspace_tenants: &[String],
+        now: i64,
+    ) -> Result<bool, AuthError> {
+        let check_conn = |conn: &rusqlite::Connection| -> Result<bool, AuthError> {
+            let has_role: bool = conn.query_row(
+                "SELECT EXISTS( \
+                   SELECT 1 FROM auth_role_assignments ra \
+                   JOIN auth_roles r ON r.role_id = ra.role_id \
+                     AND r.identity_generation = ra.role_generation \
+                   WHERE ra.principal_id = ?1 AND r.state = 'active' \
+                     AND (ra.expires_at IS NULL OR ra.expires_at > ?2) \
+                 )",
+                rusqlite::params![principal_id, now],
+                |row| row.get(0),
+            )?;
+            if has_role {
+                return Ok(true);
+            }
+            let has_direct: bool = conn.query_row(
+                "SELECT EXISTS( \
+                   SELECT 1 FROM auth_direct_capabilities \
+                   WHERE principal_id = ?1 AND (expires_at IS NULL OR expires_at > ?2) \
+                 )",
+                rusqlite::params![principal_id, now],
+                |row| row.get(0),
+            )?;
+            Ok(has_direct)
+        };
+        for tid in all_workspace_tenants {
+            if tid == "system" || tid == "default" || allowed_tenants.contains(tid) {
+                continue;
+            }
+            if let Some(cell) = self.get(tid) {
+                if cell.store.read(|conn| check_conn(conn))? {
+                    return Ok(true);
+                }
+                continue;
+            }
+            let platform_db = self
+                .inner
+                .tenants_root_dir
+                .join(tid)
+                .join("platform.sqlite");
+            if !platform_db.is_file() {
+                continue;
+            }
+            let conn = rusqlite::Connection::open_with_flags(
+                &platform_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            if check_conn(&conn)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Stops all active tenant cells cleanly.
@@ -1706,13 +1858,14 @@ path = "{data}/health.sqlite"
         stop2.stop();
         let _ = tokio::time::timeout(Duration::from_secs(15), server_task2).await;
 
+        let config3 = config.clone();
         let stop3 = StopHandle::new();
         let run_stop3 = stop3.clone();
         let server_task3 = tokio::spawn(async move {
             crate::supervisor::run_with_stop(
                 crate::supervisor::RuntimeOptions {
                     mode: RuntimeMode::All,
-                    config,
+                    config: config3,
                     reset_admin: false,
                     nats_override: None,
                 },
@@ -1737,7 +1890,89 @@ path = "{data}/health.sqlite"
         let disabled_resp = http.get(&dev_disc_url).send().await.unwrap();
         assert_eq!(disabled_resp.status(), reqwest::StatusCode::NOT_FOUND);
 
+        // Disabled tenant backup must still capture its JetStream streams and
+        // cell databases (never silently omit disabled tenants).
+        let backup_dir = data_dir.parent().unwrap().join("backup-disabled-tenant");
+        let config_file = data_dir.parent().unwrap().join("trellis.toml");
+        std::fs::write(&config_file, "").expect("write dummy config file for backup");
+        let backup_manifest = crate::backup::backup(&config, &config_file, &data_dir, &backup_dir)
+            .await
+            .expect("backup while krishi-dev is disabled");
+        assert!(
+            !backup_manifest.entries.is_empty(),
+            "expected backup manifest entries"
+        );
+        let manifest_raw = std::fs::read_to_string(backup_dir.join("manifest.json"))
+            .expect("read backup manifest");
+        let manifest_json: serde_json::Value =
+            serde_json::from_str(&manifest_raw).expect("parse backup manifest");
+        let entries = manifest_json["entries"].as_array().expect("entries array");
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["kind"] == "stream" && e["tenantId"] == "krishi-dev"),
+            "expected disabled tenant JetStream streams in backup manifest: {manifest_raw}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["kind"] == "database" && e["tenantId"] == "krishi-dev"),
+            "expected disabled tenant databases in backup manifest: {manifest_raw}"
+        );
+
         stop3.stop();
         let _ = tokio::time::timeout(Duration::from_secs(15), server_task3).await;
+
+        // Verify durable cleanup: delete disabled krishi-dev from root_store,
+        // restart, and confirm tenants/krishi-dev directory is removed from disk.
+        let dev_dir = data_dir.join("tenants").join("krishi-dev");
+        assert!(dev_dir.is_dir(), "expected krishi-dev dir before delete");
+        let del_key: trellis_runtime_apis::__types::Ulid = trellis_protocol::model::IdKind::Request
+            .generate()
+            .parse()
+            .unwrap();
+        let del_req = trellis_runtime_apis::types::AuthTenantDeleteRequest {
+            idempotency_key: del_key.into(),
+            tenant_id: "krishi-dev".to_owned().into(),
+            expected_revision: (u64::from(*created.tenant.revision) + 1).into(),
+            extra: Default::default(),
+        };
+        let del_id = auth::Mutation {
+            actor: admin_id.clone(),
+            request_id: del_req.idempotency_key.to_string(),
+            request_digest: auth::digest(&del_req).unwrap(),
+            session: None,
+        };
+        auth::tenants::delete_tenant(&root_store, &del_id, &del_req, now + 2)
+            .expect("delete disabled empty krishi-dev");
+
+        let config4 = config.clone();
+        let stop4 = StopHandle::new();
+        let run_stop4 = stop4.clone();
+        let server_task4 = tokio::spawn(async move {
+            crate::supervisor::run_with_stop(
+                crate::supervisor::RuntimeOptions {
+                    mode: RuntimeMode::All,
+                    config: config4,
+                    reset_admin: false,
+                    nats_override: None,
+                },
+                Some(run_stop4),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if !dev_dir.exists() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("reconcile durably removed disabled-then-deleted krishi-dev directory");
+
+        stop4.stop();
+        let _ = tokio::time::timeout(Duration::from_secs(15), server_task4).await;
     }
 }
