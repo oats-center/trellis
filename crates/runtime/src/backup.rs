@@ -401,7 +401,6 @@ fn is_safe_tenant_id(tenant_id: &str) -> bool {
 fn load_tenant_accounts_from_platform_db(
     config: &RuntimeConfig,
     platform_db: &Path,
-    custody_platform_db: Option<&Path>,
 ) -> Result<
     (
         trellis_bootstrap::TenantNatsQuotas,
@@ -415,45 +414,13 @@ fn load_tenant_accounts_from_platform_db(
     let Ok(oauth_key) = crate::platform::auth::oauth_storage_key(config) else {
         return Ok((Default::default(), Vec::new()));
     };
-    let make_sqlite = |path: &Path| {
-        crate::storage::SqliteStore::new(
-            crate::SubsystemName::Platform,
-            crate::config::SqliteStorageConfig {
-                path: path.to_path_buf(),
-                journal_mode: Some("wal".into()),
-                busy_timeout_ms: Some(5_000),
-                single_writer: Some(true),
-            },
-        )
-    };
-    let sqlite = make_sqlite(platform_db);
-    let auth_store = match custody_platform_db {
-        Some(live_path) => {
-            let live_sqlite = make_sqlite(live_path);
-            crate::platform::auth::SqliteAuthorizationStore::open_copy(
-                &sqlite,
-                &live_sqlite,
-                config,
-                "trellis",
-            )
-        }
-        None => crate::platform::auth::SqliteAuthorizationStore::open_read_only(
-            &sqlite, config, "trellis",
-        ),
-    }
-    .map_err(|err| BackupError::Refused(format!("opening platform database for tenants: {err}")))?;
-    let store = std::sync::Arc::new(auth_store);
-    let storage = crate::platform::auth::OAuthStorage::with_previous_keys(
-        std::sync::Arc::clone(&store),
-        &oauth_key,
-        &[],
+    let conn = rusqlite::Connection::open_with_flags(
+        platform_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|err| BackupError::Refused(format!("opening OAuth storage for tenants: {err}")))?;
-    let default_quotas =
-        crate::platform::auth::tenants::default_tenant_quotas(&store).unwrap_or_default();
-    let accounts = crate::platform::auth::tenants::list_workspace_tenant_accounts(&storage)
-        .map_err(|err| BackupError::Refused(format!("reading tenant accounts: {err}")))?;
-    Ok((default_quotas, accounts))
+    .map_err(|err| BackupError::Refused(format!("opening platform database for tenants: {err}")))?;
+    crate::platform::auth::tenants::load_tenant_accounts_from_conn(&conn, &oauth_key, &[])
+        .map_err(|err| BackupError::Refused(format!("reading tenant accounts: {err}")))
 }
 
 /// Sends one JetStream API request and returns its JSON answer, refusing an
@@ -1019,10 +986,9 @@ pub async fn backup(
     // Snapshot JetStream streams for every workspace tenant's NATS account
     // (including disabled tenants, whose accounts and streams remain in NATS).
     let copied_platform = destination.join("databases/platform.sqlite");
-    let live_platform = data_dir.join("platform.sqlite");
     let tenant_cfg = config.clone();
     let (_, tenant_accounts) = crate::blocking::spawn(move || {
-        load_tenant_accounts_from_platform_db(&tenant_cfg, &copied_platform, Some(&live_platform))
+        load_tenant_accounts_from_platform_db(&tenant_cfg, &copied_platform)
     })
     .await
     .map_err(|err| BackupError::Refused(format!("reading tenant accounts: {err}")))??;
@@ -1578,10 +1544,13 @@ pub async fn apply_staged_restore(
         )
     });
     if has_tenant_streams {
-        let platform_db = data_dir.join("platform.sqlite");
+        let platform_db = config
+            .platform_storage_backend()
+            .map(|crate::StorageBackend::Sqlite(cfg)| cfg.path)
+            .unwrap_or_else(|_| data_dir.join("platform.sqlite"));
         let tenant_cfg = config.clone();
         let (default_quotas, tenant_accounts) = crate::blocking::spawn(move || {
-            load_tenant_accounts_from_platform_db(&tenant_cfg, &platform_db, None)
+            load_tenant_accounts_from_platform_db(&tenant_cfg, &platform_db)
         })
         .await
         .map_err(|err| BackupError::Refused(format!("reading tenant accounts: {err}")))??;
@@ -1639,7 +1608,8 @@ pub async fn apply_staged_restore(
                 );
             }
             restore_stream(&tenant_client, name, &restore_config, state, &file).await?;
-            fs::remove_file(&file).map_err(file_error("remove", &file))?;
+            // Keep staged snapshot files until the entire staged restore
+            // finishes so an interrupted restore can resume cleanly.
             restored_by_tenant
                 .entry(tid.clone())
                 .or_default()
