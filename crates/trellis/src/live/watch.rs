@@ -188,7 +188,7 @@ where
             }
         };
 
-        let reconnect = has_opened_once;
+        let reconnect = has_opened_once || reconnect_attempt > 0;
         has_opened_once = true;
         reconnect_attempt = 0;
         backoff.succeeded();

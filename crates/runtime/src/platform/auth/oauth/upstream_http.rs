@@ -112,14 +112,11 @@ pub(super) async fn sign_in(
     let page = transaction.clone().or(review);
     let cookies = portal_cookie(headers, "__Host-trellis-portal")
         .zip(portal_cookie(headers, "__Host-trellis-portal-csrf"));
+    let portal = engine.portal_authority().clone();
     let result = with_store(engine, move |store| {
         let now = crate::clock::unix_now();
-        let session = cookies.and_then(|(cookie, csrf)| {
-            store
-                .authority
-                .portal_session_identity(&cookie, &csrf, now)
-                .ok()
-        });
+        let session = cookies
+            .and_then(|(cookie, csrf)| portal.portal_session_identity(&cookie, &csrf, now).ok());
         let sign_up = match &transaction {
             Some(transaction) => Some(store.authorization_sign_up(transaction, now)?),
             None => None,
@@ -212,11 +209,11 @@ pub(super) async fn start(
     };
     let now = crate::clock::unix_now();
     let authority = engine.server.store().authority.clone();
+    let portal = engine.portal_authority().clone();
     let (session_cookie, session_csrf) = (cookie.clone(), csrf.clone());
-    let session = match with_store(&engine, move |store| {
-        store
-            .authority
-            .portal_session_identity(&session_cookie, &session_csrf, now)
+    let session = match super::super::blocking({
+        let portal = Arc::clone(&portal);
+        move || portal.portal_session_identity(&session_cookie, &session_csrf, now)
     })
     .await
     {
@@ -235,7 +232,7 @@ pub(super) async fn start(
         {
             return error(ErrorCode::InvalidRequest);
         }
-        if authority.portal_login(&cookie, &csrf, now).is_ok() {
+        if portal.portal_login(&cookie, &csrf, now).is_ok() {
             return Redirect::to(&format!("/device-enrollment?reviewId={review}")).into_response();
         }
         (review.clone(), now + 300, "device-review".to_owned(), None)
@@ -286,12 +283,12 @@ pub(super) async fn start(
         };
         let (flow_transaction, flow_session) = (transaction.clone(), session.clone());
         let (login_cookie, login_csrf) = (cookie.clone(), csrf.clone());
+        let portal_login = Arc::clone(&portal);
         let found = with_store(&engine, move |store| {
             let authorization = store
                 .authorization(&flow_transaction, &flow_session, now)
                 .map_err(|_| ErrorCode::InvalidRequest)?;
-            let signed_in = store
-                .authority
+            let signed_in = portal_login
                 .portal_login(&login_cookie, &login_csrf, now)
                 .is_ok();
             Ok((authorization, signed_in))
@@ -526,10 +523,10 @@ pub(super) async fn callback(
     };
     let now = crate::clock::unix_now();
     let authority = engine.server.store().authority.clone();
+    let portal = engine.portal_authority().clone();
     let (session_cookie, session_csrf, state) = (cookie.clone(), csrf.clone(), state.clone());
     let flow = match with_store(&engine, move |store| {
-        let session = store
-            .authority
+        let session = portal
             .portal_session_identity(&session_cookie, &session_csrf, now)
             .map_err(|cause| {
                 super::http::denied_or_failed("could not read the Portal session", cause)

@@ -389,7 +389,7 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
         }
 
         activeStream = stream;
-        const isReconnect = hasOpenedOnce;
+        const isReconnect = hasOpenedOnce || reconnectAttempt > 0;
         hasOpenedOnce = true;
         reconnectAttempt = 0;
         backoff.succeeded();
