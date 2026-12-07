@@ -284,13 +284,14 @@
       ]);
       secrets = listed;
       policy = read;
+      let revocationNotice: string | null = null;
       if (editingId !== null) {
         const activeSecret = listed.find(
           (item) => item.secretId === editingId && !item.revokedAt,
         );
         if (!activeSecret) {
           editingId = null;
-          error = `${editingTitle || "That secret"} was revoked or removed.`;
+          revocationNotice = `${editingTitle || "That secret"} was revoked or removed.`;
         } else {
           const merged = rebaseDraft(
             { draft: form, base: editBase },
@@ -316,7 +317,7 @@
         applyPolicyDraft(merged.draft);
         policyBase = merged.base;
       }
-      error = null;
+      error = revocationNotice;
     } catch (cause) {
       error = projectConsoleError(cause).message;
     }

@@ -317,3 +317,210 @@ test("watchLive external AbortSignal aborts an in-flight open cleanly", async ()
   assert.equal(watch.status, "closed");
   assert.deepEqual(errors, []);
 });
+
+test("watchLive reconnects after graceful provider local_shutdown EOF (#239)", async () => {
+  const items: string[] = [];
+  const opens: boolean[] = [];
+  const errors: unknown[] = [];
+  let completed = false;
+  let openCount = 0;
+  let firstCore: ConsumerCore<string> | undefined;
+
+  const watch = watchLive<string>({
+    initialBackoffMs: 5,
+    maxBackoffMs: 20,
+    pauseWhenHidden: false,
+    open: () => {
+      openCount += 1;
+      const { core, sub } = makeSubscription<string>();
+      if (openCount === 1) {
+        firstCore = core;
+        core.admit({ value: "before-restart", encodedLen: 14 });
+      } else {
+        core.admit({ value: "after-restart", encodedLen: 13 });
+        core.setPhase("draining");
+        core.setPendingEnd(new LiveEnd("complete"));
+      }
+      return AsyncResult.ok(sub);
+    },
+    onOpen: ({ reconnect }) => opens.push(reconnect),
+    onItem: (item) => {
+      items.push(item);
+      if (item === "before-restart") {
+        // Error-free graceful provider shutdown produces ordinary EOF with reason "local_shutdown".
+        firstCore?.commitEnd(new LiveEnd("local_shutdown"));
+      }
+    },
+    onError: (cause) => errors.push(cause),
+    onComplete: () => {
+      completed = true;
+    },
+  });
+
+  await watch.done;
+
+  assert.deepEqual(items, ["before-restart", "after-restart"]);
+  assert.deepEqual(opens, [false, true]);
+  assert.deepEqual(errors, []);
+  assert.equal(completed, true);
+  assert.equal(watch.status, "closed");
+});
+
+test("watchLive reports reconnect=true on first successful open after initial failure (#240)", async () => {
+  const opens: boolean[] = [];
+  let attempts = 0;
+
+  const watch = watchLive<string>({
+    initialBackoffMs: 5,
+    pauseWhenHidden: false,
+    open: () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return AsyncResult.err(
+          new TransportError({
+            code: "trellis.transport.unavailable",
+            message: "starting",
+            hint: "retry",
+          }),
+        );
+      }
+      const { core, sub } = makeSubscription<string>();
+      core.setPhase("draining");
+      core.setPendingEnd(new LiveEnd("complete"));
+      return AsyncResult.ok(sub);
+    },
+    onOpen: ({ reconnect }) => opens.push(reconnect),
+    onItem: () => {},
+  });
+
+  await watch.done;
+  assert.deepEqual(opens, [true]);
+});
+
+test("watchLive keeps increasing backoff across immediate activation failures (#243)", async () => {
+  const retryDelays: number[] = [];
+  let attempts = 0;
+
+  const watch = watchLive<string>({
+    initialBackoffMs: 5,
+    maxBackoffMs: 40,
+    pauseWhenHidden: false,
+    open: () => {
+      attempts += 1;
+      const { core, sub } = makeSubscription<string>();
+      if (attempts <= 3) {
+        core.commitEnd(
+          new LiveEnd(
+            "setup_timeout",
+            new LiveStreamError("setup_timeout", "activation timed out"),
+          ),
+        );
+      } else {
+        core.admit({ value: "ok", encodedLen: 2 });
+        core.setPhase("draining");
+        core.setPendingEnd(new LiveEnd("complete"));
+      }
+      return AsyncResult.ok(sub);
+    },
+    onItem: () => {},
+    onStatus: (status, detail) => {
+      if (status === "reconnecting" && detail) {
+        retryDelays.push(detail.retryInMs);
+      }
+    },
+  });
+
+  await watch.done;
+  assert.deepEqual(retryDelays, [5, 10, 20]);
+});
+
+test("watchLive refreshes done promise after manual retry (#245)", async () => {
+  let attempts = 0;
+  const items: string[] = [];
+
+  const watch = watchLive<string>({
+    initialBackoffMs: 5,
+    pauseWhenHidden: false,
+    open: () => {
+      attempts += 1;
+      const { core, sub } = makeSubscription<string>();
+      if (attempts === 1) {
+        core.commitEnd(
+          new LiveEnd(
+            "authorization_lost",
+            new LiveStreamError("permission_denied", "forbidden"),
+          ),
+        );
+      } else {
+        setTimeout(() => {
+          core.admit({ value: "retried", encodedLen: 7 });
+          core.setPhase("draining");
+          core.setPendingEnd(new LiveEnd("complete"));
+        }, 15);
+      }
+      return AsyncResult.ok(sub);
+    },
+    onItem: (item) => {
+      items.push(item);
+    },
+  });
+
+  await watch.done;
+  assert.equal(watch.status, "error");
+  assert.deepEqual(items, []);
+
+  watch.retry();
+  await watch.done;
+  assert.equal(watch.status, "closed");
+  assert.deepEqual(items, ["retried"]);
+});
+
+test("watchLive notifies closed immediately when started with pre-aborted signal (#246)", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  let opened = 0;
+  const statuses: LiveWatchStatus[] = [];
+
+  const watch = watchLive<string>({
+    signal: controller.signal,
+    pauseWhenHidden: false,
+    open: () => {
+      opened += 1;
+      const { sub } = makeSubscription<string>();
+      return AsyncResult.ok(sub);
+    },
+    onItem: () => {},
+    onStatus: (s) => statuses.push(s),
+  });
+
+  await watch.done;
+  assert.equal(opened, 0);
+  assert.equal(watch.status, "closed");
+  assert.deepEqual(statuses, ["closed"]);
+});
+
+test("watchLive closes the opened subscription if onOpen throws (#247)", async () => {
+  let closedCount = 0;
+  const errors: unknown[] = [];
+
+  const watch = watchLive<string>({
+    pauseWhenHidden: false,
+    open: () => {
+      const { sub } = makeSubscription<string>(() => {
+        closedCount += 1;
+      });
+      return AsyncResult.ok(sub);
+    },
+    onOpen: () => {
+      throw new Error("onOpen boom");
+    },
+    onItem: () => {},
+    onError: (cause) => errors.push(cause),
+  });
+
+  await watch.done;
+  assert.equal(closedCount, 1);
+  assert.equal(watch.status, "error");
+  assert.equal(errors.length, 1);
+  assert.match(String(errors[0]), /onOpen boom/);
+});

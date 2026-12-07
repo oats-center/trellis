@@ -111,6 +111,9 @@ export class LiveWatchController<T> {
         options.onError?.(cause);
       },
     });
+    if (generation === this.#generation) {
+      this.#status = this.#watch.status;
+    }
   }
 
   /** Wakes a pending reconnect immediately, or retries an errored watch. */

@@ -475,10 +475,15 @@
       onItem: () => refreshScheduler.notify(),
       onStatus: (status, detail) => {
         if (disposed) return;
-        watchError =
-          status === "reconnecting"
-            ? `Health watch disconnected; retry ${detail?.attempt ?? 1} in ${((detail?.retryInMs ?? 1_000) / 1_000).toFixed(0)}s. Manual refresh remains available.`
-            : null;
+        if (status === "reconnecting") {
+          watchError = `Health watch disconnected; retry ${detail?.attempt ?? 1} in ${((detail?.retryInMs ?? 1_000) / 1_000).toFixed(0)}s. Manual refresh remains available.`;
+        } else if (status !== "error") {
+          watchError = null;
+        }
+      },
+      onError: (cause) => {
+        if (disposed) return;
+        watchError = `Health watch stopped: ${errorMessage(cause)}. Manual refresh remains available.`;
       },
     });
   }

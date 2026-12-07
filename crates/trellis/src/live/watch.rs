@@ -13,11 +13,13 @@ use std::time::Duration;
 
 use futures_util::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
+use trellis_protocol::{LiveEndReason, LiveErrorCode};
 
 use crate::client::TrellisClientError;
 use crate::retry::Backoff;
 
 use super::subscription::LiveSubscription;
+use super::types::{LiveEnd, LiveStreamError};
 
 /// Configuration for [`watch_live`].
 #[derive(Clone, Debug)]
@@ -123,15 +125,32 @@ where
         |mut sub| async move {
             let _ = sub.close().await;
         },
+        |sub| async move { sub.closed().await },
         on_event,
     )
     .await
 }
 
-async fn watch_live_stream<S, T, Open, OpenFut, Close, CloseFut, OnEvent, OnEventFut>(
+#[expect(
+    clippy::too_many_lines,
+    reason = "single linear state machine for open, stream, EOF classification, and backoff"
+)]
+async fn watch_live_stream<
+    S,
+    T,
+    Open,
+    OpenFut,
+    Close,
+    CloseFut,
+    Closed,
+    ClosedFut,
+    OnEvent,
+    OnEventFut,
+>(
     config: LiveWatchConfig,
     mut open: Open,
     mut close: Close,
+    mut closed: Closed,
     mut on_event: OnEvent,
 ) -> Result<LiveWatchOutcome, TrellisClientError>
 where
@@ -140,11 +159,14 @@ where
     OpenFut: Future<Output = Result<S, TrellisClientError>>,
     Close: FnMut(S) -> CloseFut,
     CloseFut: Future<Output = ()>,
+    Closed: FnMut(S) -> ClosedFut,
+    ClosedFut: Future<Output = LiveEnd>,
     OnEvent: FnMut(LiveWatchEvent<T>) -> OnEventFut,
     OnEventFut: Future<Output = ()>,
 {
     let mut backoff = Backoff::new(config.initial_backoff, config.max_backoff);
-    let mut has_opened_once = false;
+    let stability_window = config.initial_backoff.max(Duration::from_millis(50));
+    let mut has_attempted = false;
     let mut reconnect_attempt: u32 = 0;
 
     loop {
@@ -169,6 +191,7 @@ where
                 if !cause.is_recoverable_live() {
                     return Err(cause);
                 }
+                has_attempted = true;
                 reconnect_attempt = reconnect_attempt.saturating_add(1);
                 let retry_in = backoff.failed();
                 on_event(LiveWatchEvent::Reconnecting {
@@ -188,10 +211,10 @@ where
             }
         };
 
-        let reconnect = has_opened_once;
-        has_opened_once = true;
-        reconnect_attempt = 0;
-        backoff.succeeded();
+        let reconnect = has_attempted;
+        has_attempted = true;
+        let opened_at = tokio::time::Instant::now();
+        let mut backoff_reset = false;
         on_event(LiveWatchEvent::Opened { reconnect }).await;
 
         let reconnect_cause = loop {
@@ -206,6 +229,11 @@ where
 
             match next_item {
                 Some(Ok(item)) => {
+                    if !backoff_reset {
+                        backoff_reset = true;
+                        reconnect_attempt = 0;
+                        backoff.succeeded();
+                    }
                     on_event(LiveWatchEvent::Item(item)).await;
                 }
                 Some(Err(cause)) => {
@@ -216,10 +244,56 @@ where
                     if !cause.is_recoverable_live() {
                         return Err(cause);
                     }
+                    if !backoff_reset && opened_at.elapsed() >= stability_window {
+                        reconnect_attempt = 0;
+                        backoff.succeeded();
+                    }
                     break cause;
                 }
                 None => {
-                    return Ok(LiveWatchOutcome::Complete);
+                    let end = closed(stream).await;
+                    if config.cancellation.is_cancelled() {
+                        return Ok(LiveWatchOutcome::Cancelled);
+                    }
+                    match end.reason() {
+                        LiveEndReason::Complete => return Ok(LiveWatchOutcome::Complete),
+                        LiveEndReason::Cancelled => return Ok(LiveWatchOutcome::Cancelled),
+                        LiveEndReason::LocalShutdown => {
+                            if !backoff_reset && opened_at.elapsed() >= stability_window {
+                                reconnect_attempt = 0;
+                                backoff.succeeded();
+                            }
+                            let cause = end.error().cloned().unwrap_or_else(|| {
+                                LiveStreamError::new(
+                                    LiveErrorCode::LocalShutdown,
+                                    "live provider shut down",
+                                )
+                            });
+                            break TrellisClientError::Live(cause);
+                        }
+                        _ if end.is_recoverable() => {
+                            if !backoff_reset && opened_at.elapsed() >= stability_window {
+                                reconnect_attempt = 0;
+                                backoff.succeeded();
+                            }
+                            let cause = end.error().cloned().unwrap_or_else(|| {
+                                LiveStreamError::new(
+                                    LiveErrorCode::Disconnected,
+                                    format!("live stream ended: {}", end.reason().as_str()),
+                                )
+                            });
+                            break TrellisClientError::Live(cause);
+                        }
+                        _ => {
+                            let cause = end.error().cloned().unwrap_or_else(|| {
+                                LiveStreamError::new(
+                                    LiveErrorCode::ProtocolError,
+                                    format!("live stream ended: {}", end.reason().as_str()),
+                                )
+                            });
+                            return Err(TrellisClientError::Live(cause));
+                        }
+                    }
                 }
             }
         };
@@ -346,6 +420,7 @@ mod tests {
                 }
             },
             |_stream| async {},
+            |_stream| async { LiveEnd::complete() },
             |event| {
                 match event {
                     LiveWatchEvent::Opened { reconnect } => opens.push(reconnect),
@@ -383,6 +458,7 @@ mod tests {
                 }
             },
             |_stream| async {},
+            |_stream| async { LiveEnd::complete() },
             |_event| async {},
         )
         .await
@@ -408,6 +484,7 @@ mod tests {
                 closed_ref.fetch_add(1, Ordering::SeqCst);
                 async {}
             },
+            |_stream| async { LiveEnd::new(LiveEndReason::Cancelled, None) },
             move |event| {
                 if matches!(event, LiveWatchEvent::Opened { .. }) {
                     cancel_on_open.cancel();
@@ -420,5 +497,109 @@ mod tests {
 
         assert_eq!(outcome, LiveWatchOutcome::Cancelled);
         assert_eq!(closed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn watch_live_reconnects_after_graceful_provider_local_shutdown_eof() {
+        let open_count = Arc::new(AtomicUsize::new(0));
+        let closed_count = Arc::new(AtomicUsize::new(0));
+        let mut items = Vec::new();
+        let mut opens = Vec::new();
+
+        let open_ref = Arc::clone(&open_count);
+        let closed_ref = Arc::clone(&closed_count);
+        let outcome = watch_live_stream(
+            LiveWatchConfig::new()
+                .with_initial_backoff(Duration::from_millis(2))
+                .with_max_backoff(Duration::from_millis(10)),
+            move || {
+                let attempt = open_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if attempt == 1 {
+                        Ok(stream::iter(vec![Ok("before-restart".to_owned())]))
+                    } else {
+                        Ok(stream::iter(vec![Ok("after-restart".to_owned())]))
+                    }
+                }
+            },
+            |_stream| async {},
+            move |_stream| {
+                let attempt = closed_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    if attempt == 1 {
+                        LiveEnd::new(LiveEndReason::LocalShutdown, None)
+                    } else {
+                        LiveEnd::complete()
+                    }
+                }
+            },
+            |event| {
+                match event {
+                    LiveWatchEvent::Opened { reconnect } => opens.push(reconnect),
+                    LiveWatchEvent::Item(item) => items.push(item),
+                    LiveWatchEvent::Reconnecting { .. } => {}
+                }
+                async {}
+            },
+        )
+        .await
+        .expect("graceful provider local_shutdown should reconnect");
+
+        assert_eq!(outcome, LiveWatchOutcome::Complete);
+        assert_eq!(
+            items,
+            vec!["before-restart".to_owned(), "after-restart".to_owned()]
+        );
+        assert_eq!(opens, vec![false, true]);
+    }
+
+    #[tokio::test]
+    async fn watch_live_retries_resource_exhausted_and_backs_off_across_immediate_failures() {
+        let open_count = Arc::new(AtomicUsize::new(0));
+        let mut opens = Vec::new();
+        let mut delays = Vec::new();
+
+        let open_ref = Arc::clone(&open_count);
+        let outcome = watch_live_stream(
+            LiveWatchConfig::new()
+                .with_initial_backoff(Duration::from_millis(5))
+                .with_max_backoff(Duration::from_millis(40)),
+            move || {
+                let attempt = open_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    match attempt {
+                        1 => Err(TrellisClientError::Live(LiveStreamError::new(
+                            LiveErrorCode::ResourceExhausted,
+                            "local live admission rejected: resource_exhausted",
+                        ))),
+                        2 | 3 => Ok(stream::iter(vec![Err(TrellisClientError::Live(
+                            LiveStreamError::new(
+                                LiveErrorCode::SetupTimeout,
+                                "activation timed out",
+                            ),
+                        ))])),
+                        _ => Ok(stream::iter(vec![Ok("ok".to_owned())])),
+                    }
+                }
+            },
+            |_stream| async {},
+            |_stream| async { LiveEnd::complete() },
+            |event| {
+                match event {
+                    LiveWatchEvent::Opened { reconnect } => opens.push(reconnect),
+                    LiveWatchEvent::Reconnecting { retry_in, .. } => {
+                        delays.push(retry_in.as_millis());
+                    }
+                    LiveWatchEvent::Item(_) => {}
+                }
+                async {}
+            },
+        )
+        .await
+        .expect("resource_exhausted and setup_timeout should recover");
+
+        assert_eq!(outcome, LiveWatchOutcome::Complete);
+        assert_eq!(opens, vec![true, true, true]);
+        assert_eq!(delays, vec![5, 10, 20]);
     }
 }

@@ -94,6 +94,7 @@ export type LiveWatchOpenContext = {
 /** Minimal stream shape accepted by `watchLive` (satisfied by `LiveSubscription<T>`). */
 export type LiveWatchStream<T> = AsyncIterable<T> & {
   close?: () => unknown;
+  readonly closed?: Promise<LiveEnd>;
 };
 
 /** Return shapes accepted by `LiveWatchOptions.open`. */
@@ -202,8 +203,9 @@ function isDocumentHidden(): boolean {
 export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
   const shouldReconnect = options.shouldReconnect ?? isRecoverableLiveError;
   const pauseWhenHidden = options.pauseWhenHidden ?? true;
+  const initialBackoffMs = Math.max(0, options.initialBackoffMs ?? 500);
   const backoff = new Backoff(
-    Math.max(0, options.initialBackoffMs ?? 500),
+    initialBackoffMs,
     Math.max(0, options.maxBackoffMs ?? 30_000),
   );
 
@@ -211,13 +213,14 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
   let terminalError: unknown = undefined;
   let stopped = false;
   let hasOpenedOnce = false;
+  let hadFailure = false;
   let reconnectAttempt = 0;
   let attemptController: AbortController | undefined;
   let activeStream: LiveWatchStream<T> | undefined;
   let activeIterator: AsyncIterator<T> | undefined;
   let wakeWaiter: (() => void) | undefined;
 
-  const done = Promise.withResolvers<void>();
+  let done = Promise.withResolvers<void>();
 
   function setStatus(
     next: LiveWatchStatus,
@@ -338,7 +341,7 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
   if (options.signal) {
     if (options.signal.aborted) {
       stopped = true;
-      status = "closed";
+      setStatus("closed");
     } else {
       options.signal.addEventListener("abort", onExternalAbort, { once: true });
     }
@@ -371,6 +374,7 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
             options.onError?.(openError);
             break;
           }
+          hadFailure = true;
           reconnectAttempt += 1;
           const retryInMs = backoff.failed();
           setStatus("reconnecting", {
@@ -389,41 +393,65 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
         }
 
         activeStream = stream;
-        const isReconnect = hasOpenedOnce;
+        const isReconnect = hasOpenedOnce || hadFailure;
         hasOpenedOnce = true;
-        reconnectAttempt = 0;
-        backoff.succeeded();
-        setStatus("live");
-        options.onOpen?.({ reconnect: isReconnect });
+        hadFailure = false;
 
-        const iterator = stream[Symbol.asyncIterator]();
-        activeIterator = iterator;
         let streamError: unknown = undefined;
         let hasStreamError = false;
         let callbackError: unknown = undefined;
         let hasCallbackError = false;
+        let backoffReset = false;
+        const resetBackoff = () => {
+          if (backoffReset) return;
+          backoffReset = true;
+          reconnectAttempt = 0;
+          backoff.succeeded();
+        };
+        let stabilityTimer: ReturnType<typeof setTimeout> | undefined;
 
         try {
-          while (!stopped && !controller.signal.aborted) {
-            let step: IteratorResult<T>;
-            try {
-              step = await iterator.next();
-            } catch (err) {
-              streamError = err;
-              hasStreamError = true;
-              break;
-            }
-            if (step.done) break;
-            if (stopped || controller.signal.aborted) break;
-            try {
-              await options.onItem(step.value);
-            } catch (err) {
-              callbackError = err;
-              hasCallbackError = true;
-              break;
+          try {
+            setStatus("live");
+            options.onOpen?.({ reconnect: isReconnect });
+          } catch (err) {
+            callbackError = err;
+            hasCallbackError = true;
+          }
+
+          if (!hasCallbackError && !stopped && !controller.signal.aborted) {
+            const iterator = stream[Symbol.asyncIterator]();
+            activeIterator = iterator;
+            stabilityTimer = setTimeout(
+              resetBackoff,
+              Math.max(initialBackoffMs, 50),
+            );
+            while (!stopped && !controller.signal.aborted) {
+              let step: IteratorResult<T>;
+              try {
+                step = await iterator.next();
+              } catch (err) {
+                streamError = err;
+                hasStreamError = true;
+                break;
+              }
+              if (step.done) break;
+              resetBackoff();
+              if (stopped || controller.signal.aborted) break;
+              try {
+                await options.onItem(step.value);
+              } catch (err) {
+                callbackError = err;
+                hasCallbackError = true;
+                break;
+              }
             }
           }
         } finally {
+          if (stabilityTimer !== undefined) {
+            clearTimeout(stabilityTimer);
+            stabilityTimer = undefined;
+          }
           if (attemptController === controller) {
             attemptController = undefined;
           }
@@ -448,6 +476,7 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
             options.onError?.(streamError);
             break;
           }
+          hadFailure = true;
           reconnectAttempt += 1;
           const retryInMs = backoff.failed();
           setStatus("reconnecting", {
@@ -459,10 +488,37 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
           continue;
         }
 
-        // Stream ended cleanly (`complete`) without an error.
+        // Stream reached EOF without throwing: inspect committed LiveEnd when available.
+        const end = stream.closed ? await stream.closed : undefined;
+        if (stopped || controller.signal.aborted) break;
+        if (!end || end.isComplete()) {
+          stopped = true;
+          setStatus("closed");
+          options.onComplete?.();
+          break;
+        }
+        if (end.reason === "cancelled") {
+          stopped = true;
+          setStatus("closed");
+          break;
+        }
+        const eofCause: unknown = end.error ?? end;
+        if (end.reason === "local_shutdown" || shouldReconnect(eofCause)) {
+          hadFailure = true;
+          reconnectAttempt += 1;
+          const retryInMs = backoff.failed();
+          setStatus("reconnecting", {
+            attempt: reconnectAttempt,
+            retryInMs,
+            cause: eofCause,
+          });
+          await waitUntilReconnect(retryInMs);
+          continue;
+        }
+        terminalError = eofCause;
         stopped = true;
-        setStatus("closed");
-        options.onComplete?.();
+        setStatus("error");
+        options.onError?.(eofCause);
         break;
       }
     } finally {
@@ -493,6 +549,7 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
       terminalError = undefined;
       reconnectAttempt = 0;
       backoff.succeeded();
+      done = Promise.withResolvers<void>();
       if (options.signal) {
         options.signal.addEventListener("abort", onExternalAbort, {
           once: true,
@@ -513,7 +570,9 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
     },
     retry,
     stop,
-    done: done.promise,
+    get done() {
+      return done.promise;
+    },
     [Symbol.dispose]() {
       stop();
     },

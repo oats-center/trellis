@@ -443,7 +443,10 @@ where
         TrellisClientError::Bootstrap("live manager is unavailable for this connection".into())
     })?;
     let permit = manager.clone().admit_consumer().map_err(|code| {
-        TrellisClientError::LiveProtocol(format!("admission rejected: {code:?}"))
+        TrellisClientError::Live(super::types::LiveStreamError::new(
+            code,
+            format!("local live admission rejected: {}", code.as_str()),
+        ))
     })?;
     // The observation pins the generation the opening exchange already acquired;
     // its control and data pump use that exact physical attachment, so a loss of

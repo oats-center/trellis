@@ -119,24 +119,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           SHA: ${{ github.sha }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           runs="$(gh api -X GET "repos/$REPOSITORY/actions/workflows/release.yml/runs" \
             -f head_sha="$SHA" -f event=push -f per_page=100 \
             --jq '.workflow_runs[] | select(.head_branch | startswith("release/v")) | [.id,.status,.head_branch] | @tsv')"
+          active_release=""
           while IFS=$'\t' read -r id status branch; do
             [[ -n "$id" ]] || continue
-            if [[ "$status" == "queued" || "$status" == "in_progress" ]]; then
-              echo "branch=$branch" >> "$GITHUB_OUTPUT"
-              break
-            fi
             gate="$(gh api "repos/$REPOSITORY/actions/runs/$id/jobs?per_page=100" \
               --jq 'any(.jobs[]; .name == "Acceptance gate" and .conclusion == "success")')"
             if [[ "$gate" == true ]]; then
               echo "branch=$branch" >> "$GITHUB_OUTPUT"
-              break
+              exit 0
+            fi
+            if [[ "$status" == "queued" || "$status" == "in_progress" ]]; then
+              active_release="$id"
             fi
           done <<< "$runs"
+          if [[ -n "$active_release" ]]; then
+            # A release run for this exact commit is in flight; cancel this
+            # redundant main run rather than reporting green before release
+            # verification finishes.
+            gh api -X POST "repos/$REPOSITORY/actions/runs/$CURRENT_RUN_ID/cancel" || true
+          fi
 
       # Markdown and the other prose skip the code graph; site code does not.
       - name: Classify changed paths
