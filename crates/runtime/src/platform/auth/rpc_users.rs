@@ -341,8 +341,9 @@ pub(crate) fn register_user_provider_rpc<P: ParticipantDescriptor>(
                 .authorization_session_id
                 .clone();
             blocking(move || {
-                super::oauth::account::create_reset(
+                super::oauth::account::create_reset_with_cells(
                     engine.server.store(),
+                    engine.tenant_cells(),
                     &identity,
                     &input,
                     &requester_session,
