@@ -470,7 +470,7 @@ impl Webhooks {
         shortages: Arc<crate::capacity::Shortages>,
     ) -> Result<Self, RuntimeError> {
         let platform = |error: &dyn std::fmt::Display| RuntimeError::Platform(error.to_string());
-        let origin = config.public_origin();
+        let origin = storage.authority.settings.oauth_issuer.clone();
         let console_origin = config
             .resolve_console_origin()
             .map_err(|error| platform(&error))?;
