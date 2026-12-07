@@ -3,13 +3,13 @@ root = "localhost/trellis-test-generated"
 
 [[packages]]
 id = "localhost/trellis-test-generated"
-version = "0.102.1"
-digest = "8JY_nDq1JWLzX4yE0KaC7p-P6PzoneRjUbPTEyvZFtI"
-distribution-digest = "sha256:793400323ba54a248b1a2259f9166dd283a3529f86af3a75651296fc53f02c58"
+version = "0.103.0-rc.2"
+digest = "v1D9glNMNPmi_yh-p05qLfmNXnxUaAU7R5BPxl3JTSs"
+distribution-digest = "sha256:d8e37dbee90549f45e7035fa1dc8536922f20481bf34a6c1498d2970eac00e07"
 
 [[packages.dependencies]]
 id = "trellis"
-version = "0.102.0"
+version = "0.103.0-rc.2"
 digest = "hc4Ozl1uk5S_3pi529Ln9nu6PRzRXVR-g5wM6sxB9cY"
 
 [packages.source]
@@ -18,9 +18,9 @@ path = "."
 
 [[packages]]
 id = "trellis"
-version = "0.102.0"
+version = "0.103.0-rc.2"
 digest = "hc4Ozl1uk5S_3pi529Ln9nu6PRzRXVR-g5wM6sxB9cY"
-distribution-digest = "sha256:4b2f33897d094ba795496529058de59cf6ecd5a4cb310238b78e36e8725ad858"
+distribution-digest = "sha256:e8d44202835af3d277bf1fcb5d4dd2ae6f36063944a5c8ef8cde915264144cdb"
 dependencies = []
 
 [packages.source]
