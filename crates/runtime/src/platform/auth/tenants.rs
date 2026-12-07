@@ -1244,7 +1244,7 @@ mod tests {
         ] {
             let k = key();
             let req = AuthRolePutRequest {
-                tenant_id: None,
+                tenant_id: Some("krishi-dev".to_owned().into()),
                 role_id: None,
                 title: "Bad Workspace Role".to_owned().into(),
                 description: "Must fail".to_owned().into(),

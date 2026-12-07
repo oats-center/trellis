@@ -321,7 +321,7 @@ fn nats_new(args: &NatsNewArgs) -> miette::Result<()> {
         };
         let config = format!(
             "# NATS server {number} of {count}, made by `trellis-server nats new`.\n\
-            server_name: {name}\n\nlisten: {host}:{client}\nhttp: {host}:{monitor}\n\n\
+            server_name: {name}\n\nlisten: {host}:{client}\nhttp: {host}:{monitor}\nmax_payload: 8MB\n\n\
             {native_tls}jetstream {{\n  store_dir: {store}\n}}\n\n\
             # Browsers and clients connect here, or a proxy in front of it.\n\
             websocket {{\n  listen: {host}:{websocket}\n{websocket_tls}\n}}\n{cluster_block}\n{operator}",
