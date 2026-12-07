@@ -61,6 +61,9 @@ pub(crate) fn verify_caller_tenant_scope(
     if scope.system {
         return Ok(());
     }
+    if tenant_id == "default" && scope.tenants.is_empty() {
+        return Ok(());
+    }
     if is_system_only_capability(required_capability) || tenant_id == "system" {
         return Err(denied());
     }
@@ -589,6 +592,28 @@ pub(crate) fn load_admin_scope(
     for (tid, cap) in rrows {
         let expanded = super::policy::with_members(connection, vec![cap])?;
         let entry = tenant_sets.entry(tid).or_default();
+        for c in expanded {
+            if is_workspace_scopable_admin(&c) {
+                entry.insert(c);
+            }
+        }
+    }
+    // 3. Direct capability grants stored in root_store (scoped to `default`)
+    let mut gstmt = connection.prepare(
+        "SELECT c.capability_id FROM auth_direct_capabilities d \
+         JOIN auth_capability_identities c \
+           ON c.capability_id = d.capability_id AND c.identity_generation = d.capability_generation \
+         WHERE d.principal_id = ?1 AND c.state = 'active' \
+           AND (d.expires_at IS NULL OR d.expires_at > ?2)",
+    )?;
+    let grows = gstmt
+        .query_map(rusqlite::params![principal_id, now], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !grows.is_empty() {
+        let expanded = super::policy::with_members(connection, grows)?;
+        let entry = tenant_sets.entry("default".to_owned()).or_default();
         for c in expanded {
             if is_workspace_scopable_admin(&c) {
                 entry.insert(c);
