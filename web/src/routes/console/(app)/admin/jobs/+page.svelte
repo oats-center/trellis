@@ -1103,8 +1103,8 @@
     liveWatch = watchLive({
       open: (signal) =>
         trellis.jobsWatch({ includeInitial: false }, { signal }),
-      onOpen: ({ reconnect }) => {
-        if (reconnect && !disposed) refreshScheduler.notify();
+      onOpen: () => {
+        if (!disposed) refreshScheduler.notify();
       },
       onItem: () => refreshScheduler.notify(),
       onStatus: (status) => {

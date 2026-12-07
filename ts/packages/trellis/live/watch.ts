@@ -11,6 +11,13 @@ import type { LiveEndReasonWire } from "../auth/protocol_wasm.ts";
 import { LiveUsageError } from "./subscription.ts";
 import { LiveEnd, LiveStreamError } from "./types.ts";
 
+/**
+ * Minimum time an idle stream must remain open before resetting reconnect
+ * backoff. Matches `OPEN_RESERVATION_MS` (15s) in `trellis-protocol` so slow
+ * lazy-activation failures (`setup_timeout`) cannot reset backoff.
+ */
+const IDLE_STABILITY_MS = 15_000;
+
 /** Recoverable `LiveStreamError.code` values that warrant automatic reconnect. */
 const RECOVERABLE_LIVE_ERROR_CODES = new Set<string>([
   "peer_lost",
@@ -219,6 +226,7 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
   let activeStream: LiveWatchStream<T> | undefined;
   let activeIterator: AsyncIterator<T> | undefined;
   let wakeWaiter: (() => void) | undefined;
+  let currentRunId = 0;
 
   let done = Promise.withResolvers<void>();
 
@@ -347,12 +355,15 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
     }
   }
 
-  async function run(): Promise<void> {
+  async function run(
+    runId: number,
+    runDone: PromiseWithResolvers<void>,
+  ): Promise<void> {
     try {
-      while (!stopped) {
+      while (!stopped && runId === currentRunId) {
         if (pauseWhenHidden && isDocumentHidden()) {
           await waitUntilReconnect(0);
-          if (stopped) break;
+          if (stopped || runId !== currentRunId) break;
         }
 
         setStatus("connecting");
@@ -366,7 +377,8 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
           if (attemptController === controller) {
             attemptController = undefined;
           }
-          if (stopped || controller.signal.aborted) break;
+          if (stopped || controller.signal.aborted || runId !== currentRunId)
+            break;
           if (!shouldReconnect(openError)) {
             terminalError = openError;
             stopped = true;
@@ -386,7 +398,7 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
           continue;
         }
 
-        if (stopped || controller.signal.aborted) {
+        if (stopped || controller.signal.aborted || runId !== currentRunId) {
           activeStream = stream;
           closeActiveStream();
           break;
@@ -411,6 +423,9 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
         let stabilityTimer: ReturnType<typeof setTimeout> | undefined;
 
         try {
+          const iterator = stream[Symbol.asyncIterator]();
+          activeIterator = iterator;
+
           try {
             setStatus("live");
             options.onOpen?.({ reconnect: isReconnect });
@@ -419,14 +434,18 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
             hasCallbackError = true;
           }
 
-          if (!hasCallbackError && !stopped && !controller.signal.aborted) {
-            const iterator = stream[Symbol.asyncIterator]();
-            activeIterator = iterator;
-            stabilityTimer = setTimeout(
-              resetBackoff,
-              Math.max(initialBackoffMs, 50),
-            );
-            while (!stopped && !controller.signal.aborted) {
+          if (
+            !hasCallbackError &&
+            !stopped &&
+            !controller.signal.aborted &&
+            runId === currentRunId
+          ) {
+            stabilityTimer = setTimeout(resetBackoff, IDLE_STABILITY_MS);
+            while (
+              !stopped &&
+              !controller.signal.aborted &&
+              runId === currentRunId
+            ) {
               let step: IteratorResult<T>;
               try {
                 step = await iterator.next();
@@ -437,7 +456,12 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
               }
               if (step.done) break;
               resetBackoff();
-              if (stopped || controller.signal.aborted) break;
+              if (
+                stopped ||
+                controller.signal.aborted ||
+                runId !== currentRunId
+              )
+                break;
               try {
                 await options.onItem(step.value);
               } catch (err) {
@@ -458,7 +482,8 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
           closeActiveStream();
         }
 
-        if (stopped || controller.signal.aborted) break;
+        if (stopped || controller.signal.aborted || runId !== currentRunId)
+          break;
 
         if (hasCallbackError) {
           terminalError = callbackError;
@@ -490,7 +515,8 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
 
         // Stream reached EOF without throwing: inspect committed LiveEnd when available.
         const end = stream.closed ? await stream.closed : undefined;
-        if (stopped || controller.signal.aborted) break;
+        if (stopped || controller.signal.aborted || runId !== currentRunId)
+          break;
         if (!end || end.isComplete()) {
           stopped = true;
           setStatus("closed");
@@ -522,17 +548,22 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
         break;
       }
     } finally {
-      if (options.signal) {
-        options.signal.removeEventListener("abort", onExternalAbort);
+      if (runId === currentRunId) {
+        if (options.signal) {
+          options.signal.removeEventListener("abort", onExternalAbort);
+        }
+        if (status !== "closed" && status !== "error") {
+          setStatus("closed");
+        }
       }
-      if (status !== "closed" && status !== "error") {
-        setStatus("closed");
-      }
-      done.resolve();
+      runDone.resolve();
     }
   }
 
-  let runPromise: Promise<void> = stopped ? Promise.resolve() : run();
+  const initialRunId = ++currentRunId;
+  let runPromise: Promise<void> = stopped
+    ? Promise.resolve()
+    : run(initialRunId, done);
   if (stopped) {
     done.resolve();
   }
@@ -550,12 +581,13 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
       reconnectAttempt = 0;
       backoff.succeeded();
       done = Promise.withResolvers<void>();
+      const nextRunId = ++currentRunId;
       if (options.signal) {
         options.signal.addEventListener("abort", onExternalAbort, {
           once: true,
         });
       }
-      runPromise = run();
+      runPromise = run(nextRunId, done);
     }
   }
 

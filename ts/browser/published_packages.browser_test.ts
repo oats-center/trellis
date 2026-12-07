@@ -497,12 +497,16 @@ test("the Console adds a service from a published package and installs its next 
             signal: services.signal,
           }).orThrow(),
         );
+        await (await running).stop();
+        assert.deepEqual(await updates(runtime, deploymentId), []);
+
         // The service page installs the next release ahead of its rollout,
         // while a refresh that read the service before it is still running.
         const get = authApi.actions["rpc:Deployments.Get"].subject;
         const pendingRefresh = wired.gate.armNextReply(get);
-        await (await running).stop();
-        assert.deepEqual(await updates(runtime, deploymentId), []);
+        await page.evaluate(() => {
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
         await pendingRefresh;
         await page
           .getByRole("button", {

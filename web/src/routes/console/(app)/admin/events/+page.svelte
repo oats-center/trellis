@@ -1318,8 +1318,8 @@
     stopWatch();
     liveWatch = watchLive({
       open: (signal) => trellis.eventsWatch({}, { signal }),
-      onOpen: ({ reconnect }) => {
-        if (reconnect && !disposed) refreshScheduler.notify();
+      onOpen: () => {
+        if (!disposed) refreshScheduler.notify();
       },
       onItem: (frame) => {
         if (objectRecord(frame).kind !== "ready") refreshScheduler.notify();

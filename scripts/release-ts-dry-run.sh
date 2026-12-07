@@ -25,6 +25,11 @@ mkdir -p "$dest"
 for package in result trellis trellis-svelte trellis-testkit; do
   npm pack --json --pack-destination "$dest" "ts/packages/$package/npm"
 done | jq -s '[.[][] | {name, version, filename, integrity}]' > "$dest/packages.json"
-for tarball in $(jq -r '.[].filename' "$dest/packages.json"); do
-  npm publish --dry-run --access public --tag "$npm_tag" "./$dest/$tarball"
-done
+# Live-registry npm publish dry-run only runs when preparing an unpublished
+# release (or explicitly requested); PRs and post-release runs still pack and
+# install the exact tarballs without tripping over already-published versions.
+if [[ -n "${RELEASE_TAG:-}" || "${GITHUB_REF:-}" == refs/heads/release/v* || "${TRELLIS_PUBLISH_DRY_RUN:-}" == 1 ]]; then
+  for tarball in $(jq -r '.[].filename' "$dest/packages.json"); do
+    npm publish --dry-run --access public --tag "$npm_tag" "./$dest/$tarball"
+  done
+fi

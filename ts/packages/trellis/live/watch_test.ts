@@ -524,3 +524,117 @@ test("watchLive closes the opened subscription if onOpen throws (#247)", async (
   assert.equal(errors.length, 1);
   assert.match(String(errors[0]), /onOpen boom/);
 });
+
+test("watchLive closes return()-only async iterators when onOpen throws (#247)", async () => {
+  let returnCalled = 0;
+  const errors: unknown[] = [];
+
+  const watch = watchLive<string>({
+    pauseWhenHidden: false,
+    open: () => ({
+      [Symbol.asyncIterator]() {
+        return {
+          next: () => new Promise<IteratorResult<string>>(() => {}),
+          return: () => {
+            returnCalled += 1;
+            return Promise.resolve({ done: true, value: undefined });
+          },
+        };
+      },
+    }),
+    onOpen: () => {
+      throw new Error("iterator onOpen boom");
+    },
+    onItem: () => {},
+    onError: (cause) => errors.push(cause),
+  });
+
+  await watch.done;
+  assert.equal(returnCalled, 1);
+  assert.equal(watch.status, "error");
+  assert.equal(errors.length, 1);
+});
+
+test("watchLive retry() called synchronously inside onError keeps new done pending (#245)", async () => {
+  let attempts = 0;
+  const items: string[] = [];
+  let retriedDone: Promise<void> | undefined;
+
+  const watch = watchLive<string>({
+    initialBackoffMs: 5,
+    pauseWhenHidden: false,
+    open: () => {
+      attempts += 1;
+      const { core, sub } = makeSubscription<string>();
+      if (attempts === 1) {
+        core.commitEnd(
+          new LiveEnd(
+            "authorization_lost",
+            new LiveStreamError("permission_denied", "forbidden"),
+          ),
+        );
+      } else {
+        setTimeout(() => {
+          core.admit({ value: "from-onError-retry", encodedLen: 18 });
+          core.setPhase("draining");
+          core.setPendingEnd(new LiveEnd("complete"));
+        }, 25);
+      }
+      return AsyncResult.ok(sub);
+    },
+    onItem: (item) => {
+      items.push(item);
+    },
+    onError: () => {
+      watch.retry();
+      retriedDone = watch.done;
+    },
+  });
+
+  // Wait for the first error + synchronous retry inside onError, then await the retried run's done.
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(retriedDone, "onError should have triggered retry()");
+  assert.deepEqual(items, [], "retried run should still be active");
+  await retriedDone;
+  assert.deepEqual(items, ["from-onError-retry"]);
+  assert.equal(watch.status, "closed");
+});
+
+test("watchLive does not reset backoff on slow activation failures before OPEN_RESERVATION_MS (#243)", async () => {
+  const retryDelays: number[] = [];
+  let attempts = 0;
+
+  const watch = watchLive<string>({
+    initialBackoffMs: 5,
+    maxBackoffMs: 40,
+    pauseWhenHidden: false,
+    open: () => {
+      attempts += 1;
+      const { core, sub } = makeSubscription<string>();
+      if (attempts <= 2) {
+        setTimeout(() => {
+          core.commitEnd(
+            new LiveEnd(
+              "setup_timeout",
+              new LiveStreamError("setup_timeout", "slow activation failed"),
+            ),
+          );
+        }, 60);
+      } else {
+        core.admit({ value: "ok", encodedLen: 2 });
+        core.setPhase("draining");
+        core.setPendingEnd(new LiveEnd("complete"));
+      }
+      return AsyncResult.ok(sub);
+    },
+    onItem: () => {},
+    onStatus: (status, detail) => {
+      if (status === "reconnecting" && detail) {
+        retryDelays.push(detail.retryInMs);
+      }
+    },
+  });
+
+  await watch.done;
+  assert.deepEqual(retryDelays, [5, 10]);
+});
