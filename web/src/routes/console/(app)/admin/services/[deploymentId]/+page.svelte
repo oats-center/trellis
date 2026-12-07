@@ -102,6 +102,7 @@
     });
   }
   let deployment = $state.raw<Deployment | null>(null);
+  const loadedDeploymentId = $derived(deployment?.deploymentId ?? null);
   // A service added without its IDL, until the service connects and is approved.
   let claim = $state.raw<Claim | null>(null);
   let instances = $state.raw<Instance[]>([]);
@@ -281,7 +282,7 @@
   // upgrade runs; subscribe to healthWatch when visible and permitted, and
   // coalesce refreshes via RefreshScheduler.
   $effect(() => {
-    const key = deployment?.deploymentId;
+    const key = loadedDeploymentId;
     if (!key || !canPerform(authority.authority, "healthWatch")) return;
     const scheduler = new RefreshScheduler({
       delayMs: 1_000,
@@ -1305,8 +1306,8 @@
       </section>
     {/if}
 
-    {#if activeTab === "enrollment" && canSeeEnrollment}<EnrollmentSecrets
-        deploymentId={deployment.deploymentId}
+    {#if activeTab === "enrollment" && canSeeEnrollment && loadedDeploymentId}<EnrollmentSecrets
+        deploymentId={loadedDeploymentId}
         serviceTitle={humanizeName(deployment.title)}
         enabled={deployment.state === "enabled"}
         onchange={() => {
@@ -1314,15 +1315,15 @@
         }}
       />{/if}
 
-    {#if activeTab === "settings" && canSeeSettings}<ParticipantSettings
-        deploymentId={deployment.deploymentId}
+    {#if activeTab === "settings" && canSeeSettings && loadedDeploymentId}<ParticipantSettings
+        deploymentId={loadedDeploymentId}
         {instanceNames}
         bind:instanceId={settingsInstance}
         bind:available={settingsAvailable}
       />{/if}
 
-    {#if activeTab === "webhooks" && canSeeWebhooks}<WebhookEndpoints
-        deploymentId={deployment.deploymentId}
+    {#if activeTab === "webhooks" && canSeeWebhooks && loadedDeploymentId}<WebhookEndpoints
+        deploymentId={loadedDeploymentId}
       />{/if}
 
     {#if activeTab === "updates" && canSeeUpdates}<ServiceUpdateHistory

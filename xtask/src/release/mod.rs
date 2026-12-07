@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use clap::Parser;
 use clap::Subcommand;
-use miette::{miette, Result};
+use miette::{miette, Context, IntoDiagnostic, Result};
 
 mod changelog;
 mod components;
@@ -165,6 +165,7 @@ pub(crate) fn run_release(repo_root: &Path, command: ReleaseCommand) -> Result<(
             let stable_release = release.version == release.base_version;
             let components = components::changed_components(repo_root, stable_release)?;
             let mut changed = prepare_with_components(repo_root, &release, &components)?;
+            changed.extend(refresh_rust_demo_lockfiles(repo_root)?);
             if changelog {
                 changed.push(repo_root.join("CHANGELOG.md"));
             }
@@ -253,6 +254,47 @@ fn prepare_with_components(
         )?);
     }
     Ok(changed)
+}
+
+/// Refresh the standalone Rust demo lockfiles against `.cargo/publication.toml`
+/// so `cargo check --locked --config .cargo/publication.toml` matches the
+/// newly prepared workspace crate versions.
+fn refresh_rust_demo_lockfiles(repo_root: &Path) -> Result<Vec<PathBuf>> {
+    let publication_config = repo_root.join(".cargo/publication.toml");
+    if !publication_config.is_file() {
+        return Ok(Vec::new());
+    }
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut updated = Vec::new();
+    for demo in ["demos/rust/service", "demos/rust/device"] {
+        let dir = repo_root.join(demo);
+        let manifest = dir.join("Cargo.toml");
+        if !manifest.is_file() {
+            continue;
+        }
+        let lockfile = dir.join("Cargo.lock");
+        let before = std::fs::read(&lockfile).ok();
+        let status = std::process::Command::new(&cargo)
+            .current_dir(&dir)
+            .arg("generate-lockfile")
+            .arg("--config")
+            .arg(&publication_config)
+            .status()
+            .into_diagnostic()
+            .wrap_err_with(|| format!("running cargo generate-lockfile in {}", dir.display()))?;
+        if !status.success() {
+            return Err(miette!(
+                "cargo generate-lockfile --config {} failed in {} with status {status}",
+                publication_config.display(),
+                dir.display()
+            ));
+        }
+        let after = std::fs::read(&lockfile).ok();
+        if before != after {
+            updated.push(lockfile);
+        }
+    }
+    Ok(updated)
 }
 
 #[cfg(test)]

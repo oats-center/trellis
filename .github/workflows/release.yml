@@ -78,15 +78,17 @@ jobs:
 
   # A pull request that touches only prose skips the build and test graph; the
   # docs job builds the site whenever the docs or design docs change, and the
-  # acceptance gate still reports. A main push of a commit a `release/v*` run
-  # already verified skips both after that run's acceptance gate succeeds. Otherwise, and for every other push or
+  # acceptance gate still reports. A main push of a commit covered by an active
+  # or already-verified `release/v*` run skips both, and a `release/v*` push
+  # cancels any in-flight `main` run for the exact same commit so both never
+  # compete for self-hosted runners. Otherwise, and for every other push or
   # manual run, verification runs in full.
   changes:
     name: Detect code changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      actions: read
+      actions: write
       contents: read
       pull-requests: read
     outputs:
@@ -94,7 +96,23 @@ jobs:
       docs: ${{ steps.release.outputs.branch == '' && (github.event_name != 'pull_request' || steps.filter.outputs.docs == 'true') }}
       release: ${{ steps.release.outputs.branch }}
     steps:
-      - name: Find a release run that verified this commit
+      - name: Cancel duplicate main run for this commit
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ids="$(gh api -X GET "repos/$REPOSITORY/actions/workflows/release.yml/runs" \
+            -f head_sha="$SHA" -f branch=main -f event=push -f per_page=100 \
+            --jq '.workflow_runs[] | select(.status == "queued" or .status == "in_progress") | .id')"
+          while IFS= read -r id; do
+            [[ -n "$id" ]] || continue
+            gh api -X POST "repos/$REPOSITORY/actions/runs/$id/cancel" || true
+          done <<< "$ids"
+
+      - name: Find a release run covering this commit
         id: release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
@@ -105,9 +123,13 @@ jobs:
           set -euo pipefail
           runs="$(gh api -X GET "repos/$REPOSITORY/actions/workflows/release.yml/runs" \
             -f head_sha="$SHA" -f event=push -f per_page=100 \
-            --jq '.workflow_runs[] | select(.head_branch | startswith("release/v")) | [.id,.head_branch] | @tsv')"
-          while IFS=$'\t' read -r id branch; do
+            --jq '.workflow_runs[] | select(.head_branch | startswith("release/v")) | [.id,.status,.head_branch] | @tsv')"
+          while IFS=$'\t' read -r id status branch; do
             [[ -n "$id" ]] || continue
+            if [[ "$status" == "queued" || "$status" == "in_progress" ]]; then
+              echo "branch=$branch" >> "$GITHUB_OUTPUT"
+              break
+            fi
             gate="$(gh api "repos/$REPOSITORY/actions/runs/$id/jobs?per_page=100" \
               --jq 'any(.jobs[]; .name == "Acceptance gate" and .conclusion == "success")')"
             if [[ "$gate" == true ]]; then
