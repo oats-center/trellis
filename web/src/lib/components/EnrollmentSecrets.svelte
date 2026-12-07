@@ -322,11 +322,15 @@
     }
   }
 
+  let loadedForDeploymentId = "";
   $effect(() => {
-    void deploymentId;
-    editingId = null;
-    editingTitle = "";
-    policyLoaded = false;
+    const id = deploymentId;
+    if (id !== loadedForDeploymentId) {
+      loadedForDeploymentId = id;
+      editingId = null;
+      editingTitle = "";
+      policyLoaded = false;
+    }
     void load();
   });
 
