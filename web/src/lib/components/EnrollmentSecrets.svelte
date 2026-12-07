@@ -322,8 +322,10 @@
     }
   }
 
+  const activeDeploymentId = $derived(deploymentId);
+
   $effect(() => {
-    void deploymentId;
+    void activeDeploymentId;
     editingId = null;
     editingTitle = "";
     policyLoaded = false;
