@@ -1,11 +1,7 @@
 import { deepEqual, equal } from "node:assert/strict";
 import { test } from "node:test";
 
-import {
-  IntervalTimer,
-  LiveSubscription,
-  RefreshScheduler,
-} from "./live_refresh.ts";
+import { IntervalTimer, RefreshScheduler } from "./live_refresh.ts";
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -99,96 +95,6 @@ test("U11 a suspended scope cancels its pending refresh", async () => {
   scheduler.dispose();
 });
 
-test("a failed subscription reports pending recovery", async () => {
-  const attempts: number[] = [];
-  let opens = 0;
-  const subscription = new LiveSubscription({
-    subscribe: () => {
-      opens += 1;
-      if (opens < 3) return Promise.reject(new Error("closed"));
-      return Promise.resolve();
-    },
-    unsubscribe: () => {},
-    onStatus: (status, detail) => {
-      if (status === "reconnecting" && detail !== undefined) {
-        attempts.push(detail.retryInMs);
-      }
-    },
-  });
-
-  await subscription.start();
-  equal(
-    subscription.status,
-    "reconnecting",
-    "a failed open reports reconnecting, not a derived connecting",
-  );
-  await subscription.dispose();
-  equal(attempts.length, 1, "one failed open schedules one retry");
-  equal(attempts[0] > 0, true, "a failed open must not retry in a busy loop");
-});
-
-test("V13 repeated close and start never creates a second retry timer", async () => {
-  let opens = 0;
-  let unsubscribe = 0;
-  const subscription = new LiveSubscription({
-    subscribe: () => {
-      opens += 1;
-      return Promise.resolve();
-    },
-    unsubscribe: () => {
-      unsubscribe += 1;
-    },
-  });
-
-  await subscription.start();
-  equal(subscription.status, "live");
-  // Repeated start calls while live must not open another watch.
-  await subscription.start();
-  await subscription.start();
-  equal(opens, 1, "a live subscription is single-flight");
-
-  // Repeated closure must schedule exactly one retry, not one per call.
-  subscription.closed();
-  subscription.closed();
-  subscription.closed();
-  equal(
-    subscription.status,
-    "reconnecting",
-    "a closed watch reports reconnecting immediately",
-  );
-  // Give the first backoff window a chance to fire exactly one retry.
-  await delay(1_100);
-  equal(opens, 2, "repeated closures schedule one retry, not one per call");
-
-  await subscription.dispose();
-  equal(subscription.status, "closed");
-  equal(unsubscribe, 1, "disposal releases exactly the owned watch");
-});
-
-test("V13 a late open completion cannot revive a disposed subscription", async () => {
-  let release = () => {};
-  const subscription = new LiveSubscription({
-    subscribe: async () => {
-      await new Promise<void>((resolve) => {
-        release = resolve;
-      });
-    },
-    unsubscribe: () => {},
-  });
-
-  const starting = subscription.start();
-  await delay(5);
-  const disposing = subscription.dispose();
-  release();
-  await starting;
-  await disposing;
-  equal(
-    subscription.status,
-    "closed",
-    "a late open must not restore live after disposal",
-  );
-});
-
 test("Z07 one in-flight read plus one trailing refresh uses the newest query", async () => {
   const seen: string[] = [];
   let query = "old";
@@ -263,23 +169,6 @@ test("V12 a hidden notification refreshes once on resume without a new event", a
   await delay(20);
   equal(refreshes, 1, "repeated resumes do not duplicate a satisfied refresh");
   scheduler.dispose();
-});
-
-test("U11 disposal is final: no retry opens after it", async () => {
-  let opens = 0;
-  const subscription = new LiveSubscription({
-    subscribe: () => {
-      opens += 1;
-      return Promise.reject(new Error("closed"));
-    },
-    unsubscribe: () => {},
-  });
-  await subscription.start();
-  await subscription.dispose();
-  const afterDispose = opens;
-  await delay(20);
-  equal(opens, afterDispose);
-  equal(subscription.status, "closed");
 });
 
 test("U15 interval timer does not stack its reads and pauses while blocked", async () => {

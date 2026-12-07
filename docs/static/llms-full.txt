@@ -2294,6 +2294,18 @@ aborts, and close or abort a caller subscription when no longer needed. A caller
 subscription is an owned async iterator: call `return()`/`throw()` or abort its
 signal to release it; disposal is idempotent even before the first `next()`.
 
+A raw `LiveSubscription` is single-shot and ends on transient failures such as
+`peer_lost` (e.g. after browser tab sleep or service restart), `disconnected`,
+`setup_timeout`, or `binding_changed`. For long-lived UI or client streams, use
+`watchLive({ open, onItem, onOpen, onError, onStatus })` from
+`@oatscenter/trellis` instead of iterating a raw subscription directly. It
+automatically reconnects with exponential backoff on recoverable failures
+(`isRecoverableLiveError` / `isRecoverableLiveEnd`), pauses reconnects while a
+browser tab is hidden and wakes on `visibilitychange` or `online`, closes
+cleanly on normal provider completion, and surfaces only non-recoverable errors
+(such as `permission_denied`, `authorization_revoked`, or `invalid_request`) to
+`onError`.
+
 ### Operations
 
 For operation `Reports.Generate`:
@@ -2902,6 +2914,18 @@ dropping or aborting it removes that registration without stopping the others
 in its group. Shared pull-loop failures are reported by the service lifecycle,
 and unmatched messages are not acknowledged as completed work.
 
+#### Live
+
+A raw `LiveSubscription<T>` is single-shot and ends on transient failures such
+as `PeerLost`, `Disconnected`, `SetupTimeout`, or `BindingChanged`. For
+long-lived Rust consumers, use `trellis_rs::watch_live(config, open, on_event)`
+with `LiveWatchConfig` (exponential backoff + `CancellationToken`) instead of
+iterating a raw subscription directly. It recovers automatically on
+`is_recoverable()` / `TrellisClientError::is_recoverable_live()` failures,
+returns `Ok(LiveWatchOutcome::Complete)` on normal provider completion, closes
+cleanly on cancellation, and returns `Err(...)` immediately on permanent errors
+such as `PermissionDenied`, `AuthorizationRevoked`, or `InvalidRequest`.
+
 #### Operations
 
 Operations expose generated invokers and typed references for start, wait,
@@ -3234,6 +3258,13 @@ with `TrellisClient.connect` and then opens the app in the same document
 `TrellisProvider` takes it through the `connected` prop, which uses it instead
 of connecting again. A page load makes a new runtime key and spends a refresh
 token, so loading the app again after the callback doubles the work.
+
+Use `LiveWatchController` from `@oatscenter/trellis-svelte` for long-lived Live
+subscriptions in Svelte components. Start it in an `$effect` and return
+`() => watch.stop()`. It wraps `watchLive` with Svelte 5 runes (`status`,
+`latest`, `error`, `isLive`, `isReconnecting`, `reconnectAttempt`, `retry()`),
+recovering automatically from `peer_lost` (tab sleep, service restart) and
+transport drops so transient disconnects never surface as fatal page errors.
 
 ### Cross-participant clients
 

@@ -1,0 +1,319 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { AsyncResult } from "@oatscenter/result";
+
+import { TransportError } from "../errors/index.ts";
+import {
+  ConsumerCore,
+  LiveSubscription,
+  LiveUsageError,
+} from "./subscription.ts";
+import {
+  LiveCancellation,
+  type LiveCloseReceipt,
+  LiveEnd,
+  LiveStreamError,
+} from "./types.ts";
+import {
+  isRecoverableLiveEnd,
+  isRecoverableLiveError,
+  watchLive,
+  type LiveWatchStatus,
+} from "./watch.ts";
+
+function makeSubscription<T>(onClose?: () => void): {
+  core: ConsumerCore<T>;
+  sub: LiveSubscription<T>;
+} {
+  const core = new ConsumerCore<T>("session", "standalone");
+  core.setPhase("active");
+  const sub = new LiveSubscription(core, new LiveCancellation(), () => {
+    onClose?.();
+    const receipt: LiveCloseReceipt = {
+      end: core.committedEnd() ?? new LiveEnd("cancelled"),
+      remote: "not-required",
+      cleanup: "complete",
+    };
+    return Promise.resolve(receipt);
+  });
+  return { core, sub };
+}
+
+test("isRecoverableLiveError and isRecoverableLiveEnd distinguish transient from permanent failures", () => {
+  for (const code of [
+    "peer_lost",
+    "disconnected",
+    "setup_timeout",
+    "binding_changed",
+    "session_not_found",
+    "delivery_gap",
+    "consumer_slow",
+    "resource_exhausted",
+    "authorization_unavailable",
+    "authorization_expired",
+  ]) {
+    assert.equal(
+      isRecoverableLiveError(new LiveStreamError(code, code)),
+      true,
+      `expected ${code} to be recoverable`,
+    );
+  }
+
+  assert.equal(
+    isRecoverableLiveError(
+      new TransportError({
+        code: "trellis.transport.disconnected",
+        message: "nats disconnected",
+        hint: "wait for reconnect",
+      }),
+    ),
+    true,
+  );
+  assert.equal(isRecoverableLiveEnd(new LiveEnd("peer_lost")), true);
+  assert.equal(isRecoverableLiveEnd(new LiveEnd("complete")), false);
+  assert.equal(
+    isRecoverableLiveEnd(
+      new LiveEnd(
+        "authorization_lost",
+        new LiveStreamError("permission_denied", "forbidden"),
+      ),
+    ),
+    false,
+  );
+
+  for (const code of [
+    "permission_denied",
+    "authorization_revoked",
+    "invalid_request",
+    "unsupported_protocol",
+    "payload_too_large",
+    "protocol_error",
+  ]) {
+    assert.equal(
+      isRecoverableLiveError(new LiveStreamError(code, code)),
+      false,
+      `expected ${code} to be non-recoverable`,
+    );
+  }
+  assert.equal(isRecoverableLiveError(new LiveUsageError("bad call")), false);
+  assert.equal(isRecoverableLiveError(new Error("boom")), false);
+});
+
+test("watchLive recovers from peer_lost without surfacing an error and resumes on a fresh subscription", async () => {
+  const items: string[] = [];
+  const opens: boolean[] = [];
+  const statuses: LiveWatchStatus[] = [];
+  const errors: unknown[] = [];
+  let completed = false;
+  let openCount = 0;
+
+  let firstCore: ConsumerCore<string> | undefined;
+
+  const watch = watchLive<string>({
+    initialBackoffMs: 5,
+    maxBackoffMs: 20,
+    pauseWhenHidden: false,
+    open: () => {
+      openCount += 1;
+      const { core, sub } = makeSubscription<string>();
+      if (openCount === 1) {
+        firstCore = core;
+        core.admit({ value: "first", encodedLen: 5 });
+      } else {
+        core.admit({ value: "recovered", encodedLen: 9 });
+        core.setPhase("draining");
+        core.setPendingEnd(new LiveEnd("complete"));
+      }
+      return AsyncResult.ok(sub);
+    },
+    onOpen: ({ reconnect }) => opens.push(reconnect),
+    onItem: (item) => {
+      items.push(item);
+      if (item === "first") {
+        firstCore?.commitEnd(
+          new LiveEnd(
+            "peer_lost",
+            new LiveStreamError(
+              "peer_lost",
+              "live provider silent past the inactivity bound",
+            ),
+          ),
+        );
+      }
+    },
+    onStatus: (s) => statuses.push(s),
+    onError: (e) => errors.push(e),
+    onComplete: () => {
+      completed = true;
+    },
+  });
+
+  await watch.done;
+
+  assert.deepEqual(items, ["first", "recovered"]);
+  assert.deepEqual(opens, [false, true]);
+  assert.deepEqual(errors, []);
+  assert.equal(completed, true);
+  assert.equal(watch.status, "closed");
+  assert.equal(watch.error, undefined);
+  assert.ok(statuses.includes("reconnecting"));
+});
+
+test("watchLive retries recoverable AsyncResult open errors with backoff and succeeds once available", async () => {
+  const retryDelays: number[] = [];
+  const items: number[] = [];
+  let attempts = 0;
+
+  const watch = watchLive<number>({
+    initialBackoffMs: 5,
+    maxBackoffMs: 20,
+    pauseWhenHidden: false,
+    open: () => {
+      attempts += 1;
+      if (attempts < 3) {
+        return AsyncResult.err(
+          new TransportError({
+            code: "trellis.transport.unavailable",
+            message: "service restarting",
+            hint: "retry",
+          }),
+        );
+      }
+      const { core, sub } = makeSubscription<number>();
+      core.admit({ value: 42, encodedLen: 2 });
+      core.setPhase("draining");
+      core.setPendingEnd(new LiveEnd("complete"));
+      return AsyncResult.ok(sub);
+    },
+    onItem: (item) => {
+      items.push(item);
+    },
+    onStatus: (status, detail) => {
+      if (status === "reconnecting" && detail) {
+        retryDelays.push(detail.retryInMs);
+      }
+    },
+  });
+
+  await watch.done;
+
+  assert.equal(attempts, 3);
+  assert.deepEqual(retryDelays, [5, 10]);
+  assert.deepEqual(items, [42]);
+  assert.equal(watch.status, "closed");
+});
+
+test("watchLive stops on non-recoverable permission_denied and allows manual retry", async () => {
+  const errors: unknown[] = [];
+  const items: string[] = [];
+  let attempts = 0;
+
+  const watch = watchLive<string>({
+    initialBackoffMs: 5,
+    pauseWhenHidden: false,
+    open: () => {
+      attempts += 1;
+      if (attempts === 1) {
+        const { core, sub } = makeSubscription<string>();
+        core.commitEnd(
+          new LiveEnd(
+            "authorization_lost",
+            new LiveStreamError("permission_denied", "not allowed"),
+          ),
+        );
+        return AsyncResult.ok(sub);
+      }
+      const { core, sub } = makeSubscription<string>();
+      core.admit({ value: "after-retry", encodedLen: 11 });
+      core.setPhase("draining");
+      core.setPendingEnd(new LiveEnd("complete"));
+      return AsyncResult.ok(sub);
+    },
+    onItem: (item) => {
+      items.push(item);
+    },
+    onError: (cause) => {
+      errors.push(cause);
+    },
+  });
+
+  await watch.done;
+
+  assert.equal(attempts, 1);
+  assert.equal(watch.status, "error");
+  assert.equal(errors.length, 1);
+  assert.ok(watch.error instanceof LiveStreamError);
+  assert.equal(watch.error.code, "permission_denied");
+
+  // Manual retry restarts cleanly.
+  const finished = Promise.withResolvers<void>();
+  watch.retry();
+  const poll = setInterval(() => {
+    if (watch.status === "closed") {
+      clearInterval(poll);
+      finished.resolve();
+    }
+  }, 5);
+  await finished.promise;
+
+  assert.equal(attempts, 2);
+  assert.deepEqual(items, ["after-retry"]);
+  assert.equal(watch.error, undefined);
+});
+
+test("watchLive stop() closes the active subscription and cancels reconnect without error", async () => {
+  let closedCount = 0;
+  const errors: unknown[] = [];
+  const opened = Promise.withResolvers<void>();
+
+  const watch = watchLive<string>({
+    initialBackoffMs: 5_000,
+    pauseWhenHidden: false,
+    open: () => {
+      const { sub } = makeSubscription<string>(() => {
+        closedCount += 1;
+      });
+      return AsyncResult.ok(sub);
+    },
+    onOpen: () => opened.resolve(),
+    onItem: () => {},
+    onError: (cause) => errors.push(cause),
+  });
+
+  await opened.promise;
+  assert.equal(watch.status, "live");
+
+  watch.stop();
+  await watch.done;
+
+  assert.equal(watch.status, "closed");
+  assert.equal(closedCount, 1);
+  assert.deepEqual(errors, []);
+});
+
+test("watchLive external AbortSignal aborts an in-flight open cleanly", async () => {
+  const controller = new AbortController();
+  const errors: unknown[] = [];
+  let sawAbort = false;
+
+  const watch = watchLive<string>({
+    signal: controller.signal,
+    pauseWhenHidden: false,
+    open: (signal) =>
+      new Promise((_, reject) => {
+        signal.addEventListener("abort", () => {
+          sawAbort = true;
+          reject(new Error("aborted"));
+        });
+      }),
+    onItem: () => {},
+    onError: (cause) => errors.push(cause),
+  });
+
+  controller.abort();
+  await watch.done;
+
+  assert.equal(sawAbort, true);
+  assert.equal(watch.status, "closed");
+  assert.deepEqual(errors, []);
+});

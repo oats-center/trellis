@@ -1,14 +1,10 @@
 <script lang="ts">
+  import { watchLive, type LiveWatch } from "@oatscenter/trellis";
   import { resolve } from "$lib/console_paths";
   import { afterNavigate, goto } from "$app/navigation";
   import { page } from "$app/state";
   import { onDestroy, tick, untrack } from "svelte";
-  import {
-    beginOwnedWatch,
-    LiveSubscription,
-    RefreshScheduler,
-    type WatchAttempt,
-  } from "$lib/console/live_refresh.ts";
+  import { RefreshScheduler } from "$lib/console/live_refresh.ts";
   import { classifyMutationError } from "$lib/console/mutation.ts";
   import { type apis } from "$lib/trellis-apis";
   import EmptyState from "$lib/components/EmptyState.svelte";
@@ -158,8 +154,7 @@
   let jobsSequence = 0;
   let metricsSequence = 0;
   let disposed = false;
-  let watchAttempt: WatchAttempt<unknown> | null = null;
-  let subscription: LiveSubscription | null = null;
+  let liveWatch: LiveWatch | null = null;
   const refreshScheduler = new RefreshScheduler({
     canRefresh: () => !disposed && document.visibilityState === "visible",
     onRefresh: () => refresh(false),
@@ -1098,36 +1093,20 @@
   }
 
   function stopWatch() {
-    const attempt = watchAttempt;
-    watchAttempt = null;
-    attempt?.controller.abort();
-    attempt?.stream?.close?.();
-    void subscription?.dispose();
-    subscription = null;
+    liveWatch?.stop();
+    liveWatch = null;
     watchStatus = "Unavailable";
   }
 
   function startWatch() {
     stopWatch();
-    const live = new LiveSubscription({
-      subscribe: async () => {
-        const attempt = beginOwnedWatch({
-          open: (signal) =>
-            trellis.jobsWatch({ includeInitial: false }, { signal }).orThrow(),
-          onFrame: () => refreshScheduler.notify(),
-          stillOwned: (): boolean => !disposed && watchAttempt === attempt,
-          onUnexpectedEnd: (cause) => live.closed(cause),
-        });
-        watchAttempt = attempt;
-        await attempt.ready;
+    liveWatch = watchLive({
+      open: (signal) =>
+        trellis.jobsWatch({ includeInitial: false }, { signal }),
+      onOpen: ({ reconnect }) => {
+        if (reconnect && !disposed) refreshScheduler.notify();
       },
-      unsubscribe: async () => {
-        const attempt = watchAttempt;
-        watchAttempt = null;
-        attempt?.controller.abort();
-        attempt?.stream?.close?.();
-        await attempt?.pump;
-      },
+      onItem: () => refreshScheduler.notify(),
       onStatus: (status) => {
         if (!disposed)
           watchStatus =
@@ -1140,8 +1119,6 @@
                   : "Offline";
       },
     });
-    subscription = live;
-    void live.start();
   }
 
   $effect(() => {

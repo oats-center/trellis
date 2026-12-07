@@ -58,8 +58,9 @@ pub(crate) mod retry;
 pub use live::subscription::LiveSubscription;
 pub use live::LiveSessionManager;
 pub use live::{
-    CloseCleanupState, CloseRemoteState, LiveCancellation, LiveCloseReceipt, LiveEnd,
-    LiveEndReason, LiveErrorCode, LiveStreamError,
+    watch_live, CloseCleanupState, CloseRemoteState, LiveCancellation, LiveCloseReceipt, LiveEnd,
+    LiveEndReason, LiveErrorCode, LiveStreamError, LiveWatchConfig, LiveWatchEvent,
+    LiveWatchOutcome,
 };
 
 #[doc(hidden)]

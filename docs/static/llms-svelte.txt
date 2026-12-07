@@ -90,6 +90,13 @@ with `TrellisClient.connect` and then opens the app in the same document
 of connecting again. A page load makes a new runtime key and spends a refresh
 token, so loading the app again after the callback doubles the work.
 
+Use `LiveWatchController` from `@oatscenter/trellis-svelte` for long-lived Live
+subscriptions in Svelte components. Start it in an `$effect` and return
+`() => watch.stop()`. It wraps `watchLive` with Svelte 5 runes (`status`,
+`latest`, `error`, `isLive`, `isReconnecting`, `reconnectAttempt`, `retry()`),
+recovering automatically from `peer_lost` (tab sleep, service restart) and
+transport drops so transient disconnects never surface as fatal page errors.
+
 ## Cross-participant clients
 
 For calls to another API, declare the narrow required or optional `use`

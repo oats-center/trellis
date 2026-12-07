@@ -75,6 +75,13 @@ impl LiveStreamError {
     pub fn code_string(&self) -> String {
         format!("trellis.live.{}", self.code.as_str())
     }
+
+    /// Return whether this error is transient and can be recovered by opening
+    /// a fresh subscription with backoff.
+    #[must_use]
+    pub const fn is_recoverable(&self) -> bool {
+        self.code.is_recoverable()
+    }
 }
 
 impl std::fmt::Display for LiveStreamError {
@@ -124,6 +131,16 @@ impl LiveEnd {
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         matches!(self.reason, LiveEndReason::Complete)
+    }
+
+    /// Return whether this terminal outcome is transient and can be recovered
+    /// by opening a fresh subscription with backoff.
+    #[must_use]
+    pub fn is_recoverable(&self) -> bool {
+        match &self.error {
+            Some(error) => error.is_recoverable(),
+            None => self.reason.is_recoverable(),
+        }
     }
 }
 

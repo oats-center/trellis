@@ -391,6 +391,24 @@ pub enum TrellisClientError {
     Live(crate::live::LiveStreamError),
 }
 
+impl TrellisClientError {
+    /// Return whether this error is transient for a live observation and can
+    /// be recovered by opening a fresh subscription with backoff.
+    #[must_use]
+    pub const fn is_recoverable_live(&self) -> bool {
+        match self {
+            Self::Live(error) => error.is_recoverable(),
+            Self::Timeout
+            | Self::ServiceUnavailable(_)
+            | Self::TransportUnavailable(_)
+            | Self::AuthorizationUnavailable(_)
+            | Self::NatsRequest(_)
+            | Self::ResourceExhausted(_) => true,
+            _ => false,
+        }
+    }
+}
+
 impl From<async_nats::RequestError> for TrellisClientError {
     fn from(error: async_nats::RequestError) -> Self {
         match error.kind() {

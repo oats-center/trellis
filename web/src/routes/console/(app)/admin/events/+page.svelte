@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { watchLive, type LiveWatch } from "@oatscenter/trellis";
   import { onDestroy, tick, untrack } from "svelte";
   import { afterNavigate, goto } from "$app/navigation";
   import { resolve } from "$lib/console_paths";
@@ -25,12 +26,7 @@
     projectEventsHealthLedger,
     runDeadLetterMutation,
   } from "$lib/console/events_detail.ts";
-  import {
-    beginOwnedWatch,
-    LiveSubscription,
-    RefreshScheduler,
-    type WatchAttempt,
-  } from "$lib/console/live_refresh.ts";
+  import { RefreshScheduler } from "$lib/console/live_refresh.ts";
   import { classifyMutationError } from "$lib/console/mutation.ts";
   import {
     classifyScope,
@@ -314,8 +310,7 @@
     window: "1h",
   };
   const detailOwnership = new DetailOwnership();
-  let watchAttempt: WatchAttempt<unknown> | null = null;
-  let subscription: LiveSubscription | null = null;
+  let liveWatch: LiveWatch | null = null;
   let metricsError = $state<string | null>(null);
   let diagnosticsError = $state<string | null>(null);
   let snapshotShowsLoading = true;
@@ -1321,25 +1316,13 @@
 
   function startWatch() {
     stopWatch();
-    const live = new LiveSubscription({
-      subscribe: async () => {
-        const attempt = beginOwnedWatch({
-          open: (signal) => trellis.eventsWatch({}, { signal }).orThrow(),
-          onFrame: (frame) => {
-            if (objectRecord(frame).kind !== "ready") refreshScheduler.notify();
-          },
-          stillOwned: (): boolean => !disposed && watchAttempt === attempt,
-          onUnexpectedEnd: (cause) => live.closed(cause),
-        });
-        watchAttempt = attempt;
-        await attempt.ready;
+    liveWatch = watchLive({
+      open: (signal) => trellis.eventsWatch({}, { signal }),
+      onOpen: ({ reconnect }) => {
+        if (reconnect && !disposed) refreshScheduler.notify();
       },
-      unsubscribe: async () => {
-        const attempt = watchAttempt;
-        watchAttempt = null;
-        attempt?.controller.abort();
-        attempt?.stream?.close?.();
-        await attempt?.pump;
+      onItem: (frame) => {
+        if (objectRecord(frame).kind !== "ready") refreshScheduler.notify();
       },
       onStatus: (status, detail) => {
         if (disposed) return;
@@ -1350,17 +1333,11 @@
             : null;
       },
     });
-    subscription = live;
-    void live.start();
   }
 
   function stopWatch() {
-    const attempt = watchAttempt;
-    watchAttempt = null;
-    attempt?.controller.abort();
-    attempt?.stream?.close?.();
-    void subscription?.dispose();
-    subscription = null;
+    liveWatch?.stop();
+    liveWatch = null;
     feedOnline = false;
   }
 

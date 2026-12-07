@@ -289,6 +289,18 @@ dropping or aborting it removes that registration without stopping the others
 in its group. Shared pull-loop failures are reported by the service lifecycle,
 and unmatched messages are not acknowledged as completed work.
 
+### Live
+
+A raw `LiveSubscription<T>` is single-shot and ends on transient failures such
+as `PeerLost`, `Disconnected`, `SetupTimeout`, or `BindingChanged`. For
+long-lived Rust consumers, use `trellis_rs::watch_live(config, open, on_event)`
+with `LiveWatchConfig` (exponential backoff + `CancellationToken`) instead of
+iterating a raw subscription directly. It recovers automatically on
+`is_recoverable()` / `TrellisClientError::is_recoverable_live()` failures,
+returns `Ok(LiveWatchOutcome::Complete)` on normal provider completion, closes
+cleanly on cancellation, and returns `Err(...)` immediately on permanent errors
+such as `PermissionDenied`, `AuthorizationRevoked`, or `InvalidRequest`.
+
 ### Operations
 
 Operations expose generated invokers and typed references for start, wait,

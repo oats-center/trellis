@@ -246,6 +246,26 @@ impl LiveErrorCode {
             Self::CleanupIncomplete => "cleanup_incomplete",
         }
     }
+
+    /// Return whether this live error code is transient and can be recovered
+    /// by opening a fresh subscription with backoff.
+    #[must_use]
+    pub const fn is_recoverable(self) -> bool {
+        matches!(
+            self,
+            Self::PeerLost
+                | Self::Disconnected
+                | Self::SetupTimeout
+                | Self::BindingChanged
+                | Self::SessionNotFound
+                | Self::Closed
+                | Self::DeliveryGap
+                | Self::ConsumerSlow
+                | Self::ResourceExhausted
+                | Self::AuthorizationUnavailable
+                | Self::AuthorizationExpired
+        )
+    }
 }
 
 /// Committed local terminal reason for one live session.
@@ -299,6 +319,22 @@ impl LiveEndReason {
             Self::ProtocolError => "protocol_error",
             Self::ResourceExhausted => "resource_exhausted",
         }
+    }
+
+    /// Return whether this live terminal reason is transient and can be
+    /// recovered by opening a fresh subscription with backoff.
+    #[must_use]
+    pub const fn is_recoverable(self) -> bool {
+        matches!(
+            self,
+            Self::PeerLost
+                | Self::Disconnected
+                | Self::SetupTimeout
+                | Self::BindingChanged
+                | Self::ConsumerSlow
+                | Self::DeliveryGap
+                | Self::ResourceExhausted
+        )
     }
 }
 

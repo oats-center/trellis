@@ -13,3 +13,7 @@ export type {
 } from "./context.svelte.ts";
 export { createTrellisApp, resolveTrellisAppUrl } from "./context.svelte.ts";
 export { OwnAuthorityController } from "./own_authority.svelte.ts";
+export {
+  LiveWatchController,
+  type LiveWatchControllerOptions,
+} from "./live_watch.svelte.ts";

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { isErr } from "@oatscenter/result";
+  import { watchLive, type LiveWatch } from "@oatscenter/trellis";
   import { type apis } from "$lib/trellis-apis";
   import { onDestroy, untrack } from "svelte";
   import DataTable from "$lib/components/DataTable.svelte";
@@ -26,12 +27,7 @@
     matchesScopeFilter,
     type ScopeFilter,
   } from "$lib/console/scope.ts";
-  import {
-    beginOwnedWatch,
-    LiveSubscription,
-    RefreshScheduler,
-    type WatchAttempt,
-  } from "$lib/console/live_refresh.ts";
+  import { RefreshScheduler } from "$lib/console/live_refresh.ts";
 
   type Participant = apis.health.QueryOutput["items"][number];
 
@@ -51,8 +47,7 @@
   let detailSequence = 0;
   let loadSequence = 0;
   let disposed = false;
-  let watchAttempt: WatchAttempt<unknown> | null = null;
-  let subscription: LiveSubscription | null = null;
+  let liveWatch: LiveWatch | null = null;
   const refreshScheduler = new RefreshScheduler({
     delayMs: 250,
     canRefresh: () => !disposed && document.visibilityState === "visible",
@@ -466,34 +461,18 @@
   }
 
   function stopWatch() {
-    const attempt = watchAttempt;
-    watchAttempt = null;
-    attempt?.controller.abort();
-    attempt?.stream?.close?.();
-    void subscription?.dispose();
-    subscription = null;
+    liveWatch?.stop();
+    liveWatch = null;
   }
 
   function startWatch() {
     stopWatch();
-    const live = new LiveSubscription({
-      subscribe: async () => {
-        const attempt = beginOwnedWatch({
-          open: (signal) => trellis.healthWatch({}, { signal }).orThrow(),
-          onFrame: () => refreshScheduler.notify(),
-          stillOwned: (): boolean => !disposed && watchAttempt === attempt,
-          onUnexpectedEnd: (cause) => live.closed(cause),
-        });
-        watchAttempt = attempt;
-        await attempt.ready;
+    liveWatch = watchLive({
+      open: (signal) => trellis.healthWatch({}, { signal }),
+      onOpen: ({ reconnect }) => {
+        if (reconnect && !disposed) refreshScheduler.notify();
       },
-      unsubscribe: async () => {
-        const attempt = watchAttempt;
-        watchAttempt = null;
-        attempt?.controller.abort();
-        attempt?.stream?.close?.();
-        await attempt?.pump;
-      },
+      onItem: () => refreshScheduler.notify(),
       onStatus: (status, detail) => {
         if (disposed) return;
         watchError =
@@ -502,8 +481,6 @@
             : null;
       },
     });
-    subscription = live;
-    void live.start();
   }
 
   $effect(() => {

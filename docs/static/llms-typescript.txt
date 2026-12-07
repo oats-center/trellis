@@ -297,6 +297,18 @@ aborts, and close or abort a caller subscription when no longer needed. A caller
 subscription is an owned async iterator: call `return()`/`throw()` or abort its
 signal to release it; disposal is idempotent even before the first `next()`.
 
+A raw `LiveSubscription` is single-shot and ends on transient failures such as
+`peer_lost` (e.g. after browser tab sleep or service restart), `disconnected`,
+`setup_timeout`, or `binding_changed`. For long-lived UI or client streams, use
+`watchLive({ open, onItem, onOpen, onError, onStatus })` from
+`@oatscenter/trellis` instead of iterating a raw subscription directly. It
+automatically reconnects with exponential backoff on recoverable failures
+(`isRecoverableLiveError` / `isRecoverableLiveEnd`), pauses reconnects while a
+browser tab is hidden and wakes on `visibilitychange` or `online`, closes
+cleanly on normal provider completion, and surfaces only non-recoverable errors
+(such as `permission_denied`, `authorization_revoked`, or `invalid_request`) to
+`onError`.
+
 ## Operations
 
 For operation `Reports.Generate`:

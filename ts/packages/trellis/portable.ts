@@ -164,8 +164,22 @@ export type {
   UpdateOperationEvent,
 } from "./operations.ts";
 export { controlSubject, OperationInvoker } from "./operations.ts";
-export { LiveSubscription } from "./live/subscription.ts";
+export { LiveSubscription, LiveUsageError } from "./live/subscription.ts";
 export { LiveEnd, LiveStreamError } from "./live/types.ts";
+export {
+  isRecoverableLiveEnd,
+  isRecoverableLiveError,
+  watchLive,
+} from "./live/watch.ts";
+export type {
+  LiveWatch,
+  LiveWatchOpenContext,
+  LiveWatchOpenResult,
+  LiveWatchOptions,
+  LiveWatchStatus,
+  LiveWatchStatusDetail,
+  LiveWatchStream,
+} from "./live/watch.ts";
 export type {
   AcceptedOperation,
   EventListenerContext,

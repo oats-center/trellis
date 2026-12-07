@@ -1,5 +1,6 @@
 <script lang="ts">
   import { isErr } from "@oatscenter/result";
+  import { watchLive } from "@oatscenter/trellis";
   import { formatDate, humanizeName } from "$lib/format";
   import { goto } from "$app/navigation";
   import { page } from "$app/state";
@@ -14,12 +15,7 @@
   import { classifyMutationError } from "$lib/console/mutation.ts";
   import { projectConsoleError } from "$lib/console/display_value.ts";
   import { instanceIdentities } from "$lib/console/instance_identity.ts";
-  import {
-    beginOwnedWatch,
-    LiveSubscription,
-    RefreshScheduler,
-    type WatchAttempt,
-  } from "$lib/console/live_refresh.ts";
+  import { RefreshScheduler } from "$lib/console/live_refresh.ts";
   import {
     instanceStatus,
     type InstanceState,
@@ -287,57 +283,28 @@
   $effect(() => {
     const key = deployment?.deploymentId;
     if (!key || !canPerform(authority.authority, "healthWatch")) return;
-    let active = true;
-    let watchAttempt: WatchAttempt<unknown> | null = null;
     const scheduler = new RefreshScheduler({
       delayMs: 1_000,
       canRefresh: () => document.visibilityState === "visible",
       onRefresh: () => refreshInstances(key),
     });
-    const live = new LiveSubscription({
-      subscribe: async () => {
-        if (document.visibilityState !== "visible") return;
-        const attempt = beginOwnedWatch({
-          open: (signal) => trellis.healthWatch({}, { signal }).orThrow(),
-          onFrame: () => scheduler.notify(),
-          stillOwned: (): boolean => active && watchAttempt === attempt,
-          onUnexpectedEnd: (cause) => {
-            if (document.visibilityState === "visible") {
-              live.closed(cause);
-            }
-          },
-        });
-        watchAttempt = attempt;
-        await attempt.ready;
+    const live = watchLive({
+      open: (signal) => trellis.healthWatch({}, { signal }),
+      onOpen: ({ reconnect }) => {
+        if (reconnect) scheduler.notify();
       },
-      unsubscribe: async () => {
-        const attempt = watchAttempt;
-        watchAttempt = null;
-        attempt?.controller.abort();
-        attempt?.stream?.close?.();
-      },
+      onItem: () => scheduler.notify(),
     });
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
-        void live.start();
         scheduler.notify();
-      } else {
-        void live.pause();
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
-    if (document.visibilityState === "visible") {
-      void live.start();
-    }
     return () => {
-      active = false;
       document.removeEventListener("visibilitychange", onVisibilityChange);
       scheduler.dispose();
-      const attempt = watchAttempt;
-      watchAttempt = null;
-      attempt?.controller.abort();
-      attempt?.stream?.close?.();
-      void live.dispose();
+      live.stop();
     };
   });
   let refreshing = false;

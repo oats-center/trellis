@@ -21,8 +21,10 @@ pub(crate) mod provider_engine;
 pub(crate) mod subscription;
 pub(crate) mod telemetry;
 pub(crate) mod types;
+pub(crate) mod watch;
 
 pub use types::{
     CloseCleanupState, CloseRemoteState, LiveCancellation, LiveCloseReceipt, LiveEnd,
     LiveEndReason, LiveErrorCode, LiveStreamError,
 };
+pub use watch::{watch_live, LiveWatchConfig, LiveWatchEvent, LiveWatchOutcome};
