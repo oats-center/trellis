@@ -28,8 +28,14 @@ done | jq -s '[.[][] | {name, version, filename, integrity}]' > "$dest/packages.
 # Live-registry npm publish dry-run only runs when preparing an unpublished
 # release (or explicitly requested); PRs and post-release runs still pack and
 # install the exact tarballs without tripping over already-published versions.
+# Packages already present on npm (e.g. from a partial release rerun) are
+# skipped here and verified by integrity in the publish job's resume check.
 if [[ -n "${RELEASE_TAG:-}" || "${GITHUB_REF:-}" == refs/heads/release/v* || "${TRELLIS_PUBLISH_DRY_RUN:-}" == 1 ]]; then
-  for tarball in $(jq -r '.[].filename' "$dest/packages.json"); do
+  while IFS=$'\t' read -r name version tarball; do
+    if npm view "${name}@${version}" version >/dev/null 2>&1; then
+      echo "Skipping npm publish --dry-run for already-published ${name}@${version}"
+      continue
+    fi
     npm publish --dry-run --access public --tag "$npm_tag" "./$dest/$tarball"
-  done
+  done < <(jq -r '.[] | [.name, .version, .filename] | @tsv' "$dest/packages.json")
 fi

@@ -13,10 +13,11 @@ import { LiveEnd, LiveStreamError } from "./types.ts";
 
 /**
  * Minimum time an idle stream must remain open before resetting reconnect
- * backoff. Matches `OPEN_RESERVATION_MS` (15s) in `trellis-protocol` so slow
- * lazy-activation failures (`setup_timeout`) cannot reset backoff.
+ * backoff. Exceeds `OPEN_RESERVATION_MS` (15s) in `trellis-protocol` by a 5s
+ * jitter margin so slow lazy-activation failures (`setup_timeout`) cannot
+ * reset backoff.
  */
-const IDLE_STABILITY_MS = 15_000;
+const IDLE_STABILITY_MS = 20_000;
 
 /** Recoverable `LiveStreamError.code` values that warrant automatic reconnect. */
 const RECOVERABLE_LIVE_ERROR_CODES = new Set<string>([
@@ -238,12 +239,11 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
     options.onStatus?.(next, detail);
   }
 
-  function closeActiveStream(): void {
-    const stream = activeStream;
-    const iterator = activeIterator;
-    activeStream = undefined;
-    activeIterator = undefined;
-    if (stream?.close) {
+  function disposeStream(
+    stream: LiveWatchStream<T>,
+    iterator?: AsyncIterator<T>,
+  ): void {
+    if (stream.close) {
       try {
         const result = stream.close();
         if (
@@ -259,7 +259,26 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
       }
       return;
     }
-    if (iterator?.return) {
+    try {
+      const target = iterator ?? stream[Symbol.asyncIterator]();
+      if (target.return) {
+        void Promise.resolve(target.return()).catch(() => {
+          // Best-effort iterator return on teardown.
+        });
+      }
+    } catch {
+      // Best-effort iterator return on teardown.
+    }
+  }
+
+  function closeActiveStream(): void {
+    const stream = activeStream;
+    const iterator = activeIterator;
+    activeStream = undefined;
+    activeIterator = undefined;
+    if (stream) {
+      disposeStream(stream, iterator);
+    } else if (iterator?.return) {
       try {
         void Promise.resolve(iterator.return()).catch(() => {
           // Best-effort iterator return on teardown.
@@ -399,8 +418,7 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
         }
 
         if (stopped || controller.signal.aborted || runId !== currentRunId) {
-          activeStream = stream;
-          closeActiveStream();
+          disposeStream(stream);
           break;
         }
 

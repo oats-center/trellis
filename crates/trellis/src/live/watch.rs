@@ -165,7 +165,7 @@ where
     OnEventFut: Future<Output = ()>,
 {
     let mut backoff = Backoff::new(config.initial_backoff, config.max_backoff);
-    let stability_window = Duration::from_millis(trellis_protocol::OPEN_RESERVATION_MS);
+    let stability_window = Duration::from_millis(trellis_protocol::OPEN_RESERVATION_MS + 5_000);
     let mut has_attempted = false;
     let mut reconnect_attempt: u32 = 0;
 

@@ -638,3 +638,33 @@ test("watchLive does not reset backoff on slow activation failures before OPEN_R
   await watch.done;
   assert.deepEqual(retryDelays, [5, 10]);
 });
+
+test("watchLive disposes a late-resolving return()-only stream after stop() (#251)", async () => {
+  let returnCalled = 0;
+  const openGate = Promise.withResolvers<void>();
+
+  const watch = watchLive<string>({
+    pauseWhenHidden: false,
+    open: async () => {
+      await openGate.promise;
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            next: () => new Promise<IteratorResult<string>>(() => {}),
+            return: () => {
+              returnCalled += 1;
+              return Promise.resolve({ done: true, value: undefined });
+            },
+          };
+        },
+      };
+    },
+    onItem: () => {},
+  });
+
+  watch.stop();
+  openGate.resolve();
+  await watch.done;
+  assert.equal(returnCalled, 1);
+  assert.equal(watch.status, "closed");
+});

@@ -1321,9 +1321,7 @@
       onOpen: () => {
         if (!disposed) refreshScheduler.notify();
       },
-      onItem: (frame) => {
-        if (objectRecord(frame).kind !== "ready") refreshScheduler.notify();
-      },
+      onItem: () => refreshScheduler.notify(),
       onStatus: (status, detail) => {
         if (disposed) return;
         feedOnline = status === "live";
