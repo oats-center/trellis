@@ -405,9 +405,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.8"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
  "subtle",
@@ -2050,9 +2050,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -2606,7 +2606,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-models"
-version = "0.102.0"
+version = "0.102.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2615,7 +2615,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-protocol"
-version = "0.102.0"
+version = "0.102.2"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
@@ -2634,7 +2634,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-rs"
-version = "0.102.1"
+version = "0.102.2"
 dependencies = [
  "async-nats",
  "base64 0.23.1",
@@ -3162,4 +3162,4 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[patch.unused]]
 name = "trellis-testkit"
-version = "0.102.1"
+version = "0.102.2"
