@@ -934,10 +934,17 @@ impl TenantCells {
         let live_providers = live_provider::LiveProviderSlots::new();
 
         // 5. Per-tenant Health, Jobs, and Events built-in live providers + subsystems
-        let cell_trust = {
+        let mut cell_trust = {
             let trust_store = Arc::clone(&store);
             auth::blocking(move || trust_store.runtime_authorization_trust()).await?
         };
+        cell_trust.root_certificates = self
+            .inner
+            .root_nats
+            .ca_certificate
+            .iter()
+            .cloned()
+            .collect();
         let mut health_console_router = None;
         let mut jobs_console_router = None;
         let mut events_console_router = None;
@@ -1161,7 +1168,12 @@ async fn dispatch_tenant(
     } else {
         format!("/{rest}{query}")
     };
-    let Ok(uri) = new_path.parse::<Uri>() else {
+    let mut parts = request.uri().clone().into_parts();
+    let Ok(path_and_query) = new_path.parse::<axum::http::uri::PathAndQuery>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    parts.path_and_query = Some(path_and_query);
+    let Ok(uri) = Uri::from_parts(parts) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     *request.uri_mut() = uri;
