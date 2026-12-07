@@ -402,8 +402,10 @@ impl TrellisClientError {
             | Self::ServiceUnavailable(_)
             | Self::TransportUnavailable(_)
             | Self::AuthorizationUnavailable(_)
+            | Self::NatsConnect(_)
             | Self::NatsRequest(_)
             | Self::ResourceExhausted(_) => true,
+            Self::BootstrapHttp { status, .. } if *status == 429 || *status >= 500 => true,
             _ => false,
         }
     }

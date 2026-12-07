@@ -520,6 +520,123 @@ pub(crate) fn ensure_workspace_tenant_accounts(storage: &OAuthStorage) -> Result
 }
 
 /// Returns all non-default workspace tenants with their unsealed NATS account material.
+/// Loads default tenant quotas and workspace tenant NATS accounts directly from
+/// a read-only SQLite connection without requiring a full `SqliteAuthorizationStore`
+/// (used by online backup and offline restore).
+pub(crate) fn load_tenant_accounts_from_conn(
+    connection: &rusqlite::Connection,
+    primary_key: &[u8; 32],
+    previous_keys: &[[u8; 32]],
+) -> Result<(TenantNatsQuotas, Vec<LoadedTenantNats>), AuthError> {
+    let has_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_tenants')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok((TenantNatsQuotas::default(), Vec::new()));
+    }
+    let default_quotas: TenantNatsQuotas = connection
+        .query_row(
+            "SELECT quotas_json FROM auth_tenants WHERE tenant_id = ?1",
+            [DEFAULT_TENANT_ID],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    type TenantAccountRow = (
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        String,
+    );
+    let mut stmt = connection.prepare(
+        "SELECT tenant_id, instance_id, state, nats_account_public_key, \
+                sealed_nats_account_seed, sealed_nats_signing_seed, \
+                sealed_nats_user_creds, quotas_json \
+         FROM auth_tenants \
+         WHERE kind = 'workspace' AND tenant_id != ?1 \
+         ORDER BY tenant_id ASC",
+    )?;
+    let rows: Vec<TenantAccountRow> = stmt
+        .query_map([DEFAULT_TENANT_ID], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut loaded = Vec::with_capacity(rows.len());
+    for (
+        tenant_id,
+        instance_id,
+        state,
+        pubkey,
+        sealed_account,
+        sealed_signing,
+        sealed_user,
+        quotas_json,
+    ) in rows
+    {
+        let (Some(instance_id), Some(account_public_key), Some(sa), Some(ss), Some(su)) = (
+            instance_id,
+            pubkey,
+            sealed_account,
+            sealed_signing,
+            sealed_user,
+        ) else {
+            continue;
+        };
+        let account_seed: String = OAuthStorage::decode_with_raw_keys(
+            SEAL_NATS_ACCOUNT,
+            &tenant_id,
+            &sa,
+            primary_key,
+            previous_keys,
+        )
+        .map_err(|_| AuthError::Unavailable)?;
+        let signing_seed: String = OAuthStorage::decode_with_raw_keys(
+            SEAL_NATS_SIGNING,
+            &tenant_id,
+            &ss,
+            primary_key,
+            previous_keys,
+        )
+        .map_err(|_| AuthError::Unavailable)?;
+        let user_creds: String = OAuthStorage::decode_with_raw_keys(
+            SEAL_NATS_USER,
+            &tenant_id,
+            &su,
+            primary_key,
+            previous_keys,
+        )
+        .map_err(|_| AuthError::Unavailable)?;
+        let quotas: TenantNatsQuotas = serde_json::from_str(&quotas_json).unwrap_or_default();
+        loaded.push(LoadedTenantNats {
+            tenant_id,
+            instance_id,
+            enabled: state == "active",
+            account_public_key,
+            account_seed,
+            signing_seed,
+            user_creds,
+            quotas,
+        });
+    }
+    Ok((default_quotas, loaded))
+}
+
 pub(crate) fn list_workspace_tenant_accounts(
     storage: &OAuthStorage,
 ) -> Result<Vec<LoadedTenantNats>, AuthError> {

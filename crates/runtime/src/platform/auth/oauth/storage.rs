@@ -1590,6 +1590,40 @@ impl OAuthStorage {
         Ok(result)
     }
 
+    /// Decodes a sealed record using raw keys without requiring an open
+    /// `SqliteAuthorizationStore` (used by offline backup/restore).
+    pub(crate) fn decode_with_raw_keys<T: DeserializeOwned>(
+        kind: &str,
+        key: &str,
+        sealed: &[u8],
+        primary: &[u8; 32],
+        previous: &[[u8; 32]],
+    ) -> Result<T, StorageError> {
+        let sealed: Sealed = serde_json::from_slice(sealed).map_err(failure)?;
+        let nonce: [u8; 12] = URL_SAFE_NO_PAD
+            .decode(sealed.nonce)
+            .map_err(failure)?
+            .try_into()
+            .map_err(|_| StorageError::new("invalid OAuth record nonce"))?;
+        let ciphertext_bytes = URL_SAFE_NO_PAD.decode(sealed.ciphertext).map_err(failure)?;
+        let associated = format!("{kind}:{key}");
+        for candidate in std::iter::once(primary).chain(previous.iter()) {
+            let Ok(unbound) = UnboundKey::new(&AES_256_GCM, candidate) else {
+                continue;
+            };
+            let sealing_key = LessSafeKey::new(unbound);
+            let mut buf = ciphertext_bytes.clone();
+            if let Ok(plain) = sealing_key.open_in_place(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(associated.as_bytes()),
+                &mut buf,
+            ) {
+                return serde_json::from_slice(plain).map_err(failure);
+            }
+        }
+        Err(StorageError::new("could not decrypt sealed record"))
+    }
+
     pub(crate) fn decode<T: DeserializeOwned>(
         &self,
         kind: &str,
@@ -2630,13 +2664,96 @@ pub fn rotate_oauth_storage_key(
         }
     }
 
+    // 2b. Re-seal every workspace tenant cell's platform.sqlite under the new
+    //     primary key so retiring `previous_oauth_storage_keys` never strands
+    //     tenant-local encrypted records.
+    let mut tenant_storages = Vec::new();
+    if let Some(tenants_dir) = sqlite.path().parent().map(|p| p.join("tenants")) {
+        if let Ok(entries) = std::fs::read_dir(&tenants_dir) {
+            for entry in entries.flatten() {
+                let cell_db = entry.path().join("platform.sqlite");
+                if !cell_db.is_file() {
+                    continue;
+                }
+                let cell_sqlite = crate::storage::SqliteStore::new(
+                    crate::SubsystemName::Platform,
+                    crate::config::SqliteStorageConfig {
+                        path: cell_db,
+                        journal_mode: Some("wal".into()),
+                        busy_timeout_ms: Some(5_000),
+                        single_writer: Some(true),
+                    },
+                );
+                let cell_authority = Arc::new(SqliteAuthorizationStore::open_copy(
+                    &cell_sqlite,
+                    &sqlite,
+                    config,
+                    keys.target_account(),
+                )?);
+                let cell_storage =
+                    OAuthStorage::with_previous_keys(cell_authority, &new_key, &previous_keys)
+                        .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
+                for _ in 0..4 {
+                    let extra = cell_storage
+                        .reseal_all_tables()
+                        .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
+                    let changed = extra.oauth_artifacts
+                        + extra.oidc_providers
+                        + extra.package_registries
+                        + extra.config_revisions
+                        + extra.idempotency_results
+                        + extra.tenants;
+                    report.oauth_artifacts += extra.oauth_artifacts;
+                    report.oidc_providers += extra.oidc_providers;
+                    report.package_registries += extra.package_registries;
+                    report.config_revisions += extra.config_revisions;
+                    report.idempotency_results += extra.idempotency_results;
+                    report.tenants += extra.tenants;
+                    if changed == 0 {
+                        break;
+                    }
+                }
+                tenant_storages.push(cell_storage);
+            }
+        }
+    }
+
     // 3. Fence all SQLite writers with a single IMMEDIATE write transaction
-    //    that verifies zero non-primary-key rows remain across all 5 encrypted
-    //    tables AND retires `previous_oauth_storage_keys` while holding the
-    //    write fence so no concurrent writer can commit old-key ciphertext.
+    //    that verifies zero non-primary-key rows remain across all encrypted
+    //    tables (root and every tenant cell) AND retires
+    //    `previous_oauth_storage_keys` while holding the write fence.
     let primary_id = storage
         .primary_key_id()
         .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
+    for cell_storage in &tenant_storages {
+        cell_storage
+            .authority
+            .transaction(|connection| {
+                let mut cell_old = 0usize;
+                for sql in [
+                    "SELECT sealed_record FROM auth_oauth_artifacts",
+                    "SELECT sealed_client_secret FROM auth_oidc_providers WHERE sealed_client_secret IS NOT NULL",
+                    "SELECT sealed_secret FROM auth_package_registries WHERE sealed_secret IS NOT NULL",
+                    "SELECT sealed_secrets FROM auth_config_revisions WHERE sealed_secrets IS NOT NULL",
+                ] {
+                    let mut stmt = connection.prepare(sql)?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let bytes: Vec<u8> = row.get(0)?;
+                        if !is_sealed_with(&bytes, &primary_id) {
+                            cell_old += 1;
+                        }
+                    }
+                }
+                if cell_old > 0 {
+                    return Err(AuthError::Invalid(format!(
+                        "cannot retire previous_oauth_storage_keys while {cell_old} tenant cell rows are still sealed under an old key"
+                    )));
+                }
+                Ok(())
+            })
+            .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
+    }
     let mut secrets_for_retire = secrets;
     let secrets_path_for_retire = secrets_path.clone();
     storage
