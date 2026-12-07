@@ -401,6 +401,7 @@ fn is_safe_tenant_id(tenant_id: &str) -> bool {
 fn load_tenant_accounts_from_platform_db(
     config: &RuntimeConfig,
     platform_db: &Path,
+    custody_platform_db: Option<&Path>,
 ) -> Result<
     (
         trellis_bootstrap::TenantNatsQuotas,
@@ -414,21 +415,34 @@ fn load_tenant_accounts_from_platform_db(
     let Ok(oauth_key) = crate::platform::auth::oauth_storage_key(config) else {
         return Ok((Default::default(), Vec::new()));
     };
-    let sqlite = crate::storage::SqliteStore::new(
-        crate::SubsystemName::Platform,
-        crate::config::SqliteStorageConfig {
-            path: platform_db.to_path_buf(),
-            journal_mode: Some("wal".into()),
-            busy_timeout_ms: Some(5_000),
-            single_writer: Some(true),
-        },
-    );
-    let store = std::sync::Arc::new(
-        crate::platform::auth::SqliteAuthorizationStore::open_read_only(&sqlite, config, "trellis")
-            .map_err(|err| {
-                BackupError::Refused(format!("opening platform database for tenants: {err}"))
-            })?,
-    );
+    let make_sqlite = |path: &Path| {
+        crate::storage::SqliteStore::new(
+            crate::SubsystemName::Platform,
+            crate::config::SqliteStorageConfig {
+                path: path.to_path_buf(),
+                journal_mode: Some("wal".into()),
+                busy_timeout_ms: Some(5_000),
+                single_writer: Some(true),
+            },
+        )
+    };
+    let sqlite = make_sqlite(platform_db);
+    let auth_store = match custody_platform_db {
+        Some(live_path) => {
+            let live_sqlite = make_sqlite(live_path);
+            crate::platform::auth::SqliteAuthorizationStore::open_copy(
+                &sqlite,
+                &live_sqlite,
+                config,
+                "trellis",
+            )
+        }
+        None => crate::platform::auth::SqliteAuthorizationStore::open_read_only(
+            &sqlite, config, "trellis",
+        ),
+    }
+    .map_err(|err| BackupError::Refused(format!("opening platform database for tenants: {err}")))?;
+    let store = std::sync::Arc::new(auth_store);
     let storage = crate::platform::auth::OAuthStorage::with_previous_keys(
         std::sync::Arc::clone(&store),
         &oauth_key,
@@ -1005,9 +1019,10 @@ pub async fn backup(
     // Snapshot JetStream streams for every workspace tenant's NATS account
     // (including disabled tenants, whose accounts and streams remain in NATS).
     let copied_platform = destination.join("databases/platform.sqlite");
+    let live_platform = data_dir.join("platform.sqlite");
     let tenant_cfg = config.clone();
     let (_, tenant_accounts) = crate::blocking::spawn(move || {
-        load_tenant_accounts_from_platform_db(&tenant_cfg, &copied_platform)
+        load_tenant_accounts_from_platform_db(&tenant_cfg, &copied_platform, Some(&live_platform))
     })
     .await
     .map_err(|err| BackupError::Refused(format!("reading tenant accounts: {err}")))??;
@@ -1566,7 +1581,7 @@ pub async fn apply_staged_restore(
         let platform_db = data_dir.join("platform.sqlite");
         let tenant_cfg = config.clone();
         let (default_quotas, tenant_accounts) = crate::blocking::spawn(move || {
-            load_tenant_accounts_from_platform_db(&tenant_cfg, &platform_db)
+            load_tenant_accounts_from_platform_db(&tenant_cfg, &platform_db, None)
         })
         .await
         .map_err(|err| BackupError::Refused(format!("reading tenant accounts: {err}")))??;
