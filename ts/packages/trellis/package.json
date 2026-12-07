@@ -1,6 +1,6 @@
 {
   "name": "@oatscenter/trellis",
-  "version": "0.102.2",
+  "version": "0.103.0-rc.1",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
@@ -21,6 +21,6 @@
     "build": "node scripts/build_npm.ts"
   },
   "dependencies": {
-    "@oatscenter/result": "0.102.2"
+    "@oatscenter/result": "0.103.0-rc.1"
   }
 }
