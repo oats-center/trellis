@@ -1,6 +1,6 @@
 [package]
 name = "trellis-protocol"
-version = "0.102.0"
+version = "0.102.2"
 publish = ["crates-io"]
 edition.workspace = true
 license.workspace = true

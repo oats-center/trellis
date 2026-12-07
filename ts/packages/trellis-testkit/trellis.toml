@@ -1,6 +1,6 @@
 [package]
 name = "trellis-test-generated"
-version = "0.102.1"
+version = "0.102.2"
 
 [sources]
 admin = "contract.trellis"

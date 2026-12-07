@@ -8,6 +8,16 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.102.2] - 2026-12-07
+
+### Added
+
+- **Reconnecting Live watch helpers for TypeScript, Svelte, and Rust:** Added `isRecoverableLiveError`, `isRecoverableLiveEnd`, `watchLive`, and exported `LiveUsageError` in `@oatscenter/trellis`; added the Svelte 5 `LiveWatchController` rune wrapper in `@oatscenter/trellis-svelte`; and added `is_recoverable()` on `LiveErrorCode`, `LiveEndReason`, `LiveStreamError`, and `LiveEnd`, `TrellisClientError::is_recoverable_live()`, and `watch_live` (`LiveWatchConfig`, `LiveWatchEvent`, `LiveWatchOutcome`) in `trellis-rs`. Transient Live terminations such as `peer_lost` (e.g. after browser tab sleep or service restart), `disconnected`, `setup_timeout`, and `binding_changed` now recover automatically with bounded exponential backoff and tab-visibility/`online` awareness without surfacing fatal errors to end users.
+
+### Changed
+
+- **Console live watchers:** Migrated Console's Events, Health, Jobs, and Service Detail live watchers from hand-rolled `beginOwnedWatch`/`LiveSubscription` loops onto `@oatscenter/trellis`'s `watchLive`.
+
 ## [0.102.1] - 2026-12-06
 
 ### Fixed
