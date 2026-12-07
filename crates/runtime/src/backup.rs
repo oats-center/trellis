@@ -1002,56 +1002,61 @@ pub async fn backup(
     }
     let _ = client.drain().await;
 
-    // Snapshot JetStream streams for each active workspace tenant's NATS account.
+    // Snapshot JetStream streams for every workspace tenant's NATS account
+    // (including disabled tenants, whose accounts and streams remain in NATS).
     let copied_platform = destination.join("databases/platform.sqlite");
     let tenant_cfg = config.clone();
-    let tenant_accounts_res = crate::blocking::spawn(move || {
+    let (_, tenant_accounts) = crate::blocking::spawn(move || {
         load_tenant_accounts_from_platform_db(&tenant_cfg, &copied_platform)
     })
     .await
-    .map_err(|err| BackupError::Refused(format!("reading tenant accounts: {err}")))?;
-    if let Ok((_, tenant_accounts)) = tenant_accounts_res {
-        for account in tenant_accounts {
-            if !account.enabled {
-                continue;
-            }
-            let Ok(tenant_client) = connect_with_creds(config, &account.user_creds).await else {
-                continue;
-            };
-            let tenant_js = async_nats::jetstream::new(tenant_client.clone());
-            let mut tenant_streams = Vec::new();
-            let mut listing = tenant_js.stream_names();
-            while let Some(name) = listing.next().await {
-                if let Ok(name) = name {
-                    if name != leases {
-                        tenant_streams.push(name);
-                    }
-                }
-            }
-            tenant_streams.sort();
-            for name in tenant_streams {
-                let relative = PathBuf::from(format!(
-                    "jetstream/tenants/{}/{name}.tar.s2",
+    .map_err(|err| BackupError::Refused(format!("reading tenant accounts: {err}")))??;
+    for account in tenant_accounts {
+        let tenant_client = connect_with_creds(config, &account.user_creds)
+            .await
+            .map_err(|err| {
+                BackupError::Refused(format!(
+                    "connecting to tenant '{}' NATS account for backup: {err}",
                     account.tenant_id
-                ));
-                if let Some(parent) = destination.join(&relative).parent() {
-                    private_directory(parent)?;
-                }
-                let (stream_cfg, state) =
-                    snapshot_stream(&tenant_client, &name, &destination.join(&relative)).await?;
-                add(
-                    EntryKind::Stream {
-                        name,
-                        config: stream_cfg,
-                        state,
-                        tenant_id: Some(account.tenant_id.clone()),
-                    },
-                    relative,
-                    None,
-                )?;
+                ))
+            })?;
+        let tenant_js = async_nats::jetstream::new(tenant_client.clone());
+        let mut tenant_streams = Vec::new();
+        let mut listing = tenant_js.stream_names();
+        while let Some(name) = listing.next().await {
+            let name = name.map_err(|err| {
+                BackupError::Refused(format!(
+                    "listing JetStream streams for tenant '{}': {err}",
+                    account.tenant_id
+                ))
+            })?;
+            if name != leases {
+                tenant_streams.push(name);
             }
-            let _ = tenant_client.drain().await;
         }
+        tenant_streams.sort();
+        for name in tenant_streams {
+            let relative = PathBuf::from(format!(
+                "jetstream/tenants/{}/{name}.tar.s2",
+                account.tenant_id
+            ));
+            if let Some(parent) = destination.join(&relative).parent() {
+                private_directory(parent)?;
+            }
+            let (stream_cfg, state) =
+                snapshot_stream(&tenant_client, &name, &destination.join(&relative)).await?;
+            add(
+                EntryKind::Stream {
+                    name,
+                    config: stream_cfg,
+                    state,
+                    tenant_id: Some(account.tenant_id.clone()),
+                },
+                relative,
+                None,
+            )?;
+        }
+        let _ = tenant_client.drain().await;
     }
 
     let manifest = Manifest {
@@ -1591,11 +1596,18 @@ pub async fn apply_staged_restore(
                 continue;
             };
             let Some(creds) = creds_by_tenant.get(tid) else {
-                continue;
+                return Err(BackupError::Damaged(format!(
+                    "backup contains stream '{name}' for tenant '{tid}', \
+                     but that tenant has no credentials in the restored platform database"
+                )));
             };
             let file = staged.join(&entry.path);
             if !file.exists() {
-                continue;
+                return Err(BackupError::Damaged(format!(
+                    "backup manifest lists stream '{name}' for tenant '{tid}', \
+                     but snapshot '{}' is missing",
+                    entry.path.display()
+                )));
             }
             let (sha256, _) = digest(&file)?;
             if sha256 != entry.sha256 {
