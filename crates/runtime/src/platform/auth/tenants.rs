@@ -129,6 +129,7 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
 
     let engine = Arc::clone(&oauth);
     provider.register_tenants_create(move |context, input| {
+        let engine = Arc::clone(&engine);
         let storage = engine.server.store().clone();
         async move {
             let identity = mutation(
@@ -138,14 +139,23 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            blocking(move || create_tenant(&storage, &identity, &input, crate::clock::unix_now()))
-                .await
-                .map_err(rpc_error)
+            let result = blocking(move || {
+                create_tenant(&storage, &identity, &input, crate::clock::unix_now())
+            })
+            .await
+            .map_err(rpc_error)?;
+            if let Some(cells) = engine.tenant_cells() {
+                if let Err(error) = cells.reconcile().await {
+                    tracing::warn!(%error, "failed to reconcile tenant cells after create");
+                }
+            }
+            Ok(result)
         }
     });
 
     let engine = Arc::clone(&oauth);
     provider.register_tenants_update(move |context, input| {
+        let engine = Arc::clone(&engine);
         let store = Arc::clone(&engine.server.store().authority);
         async move {
             let identity = mutation(
@@ -155,14 +165,23 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            blocking(move || update_tenant(&store, &identity, &input, crate::clock::unix_now()))
-                .await
-                .map_err(rpc_error)
+            let result = blocking(move || {
+                update_tenant(&store, &identity, &input, crate::clock::unix_now())
+            })
+            .await
+            .map_err(rpc_error)?;
+            if let Some(cells) = engine.tenant_cells() {
+                if let Err(error) = cells.reconcile().await {
+                    tracing::warn!(%error, "failed to reconcile tenant cells after update");
+                }
+            }
+            Ok(result)
         }
     });
 
     let engine = Arc::clone(&oauth);
     provider.register_tenants_enable(move |context, input| {
+        let engine = Arc::clone(&engine);
         let store = Arc::clone(&engine.server.store().authority);
         async move {
             let identity = mutation(
@@ -172,7 +191,7 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            blocking(move || {
+            let result = blocking(move || {
                 set_tenant_state(
                     &store,
                     &identity,
@@ -182,12 +201,19 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 )
             })
             .await
-            .map_err(rpc_error)
+            .map_err(rpc_error)?;
+            if let Some(cells) = engine.tenant_cells() {
+                if let Err(error) = cells.reconcile().await {
+                    tracing::warn!(%error, "failed to reconcile tenant cells after enable");
+                }
+            }
+            Ok(result)
         }
     });
 
     let engine = Arc::clone(&oauth);
     provider.register_tenants_disable(move |context, input| {
+        let engine = Arc::clone(&engine);
         let store = Arc::clone(&engine.server.store().authority);
         async move {
             let identity = mutation(
@@ -197,7 +223,7 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            blocking(move || {
+            let result = blocking(move || {
                 set_tenant_state(
                     &store,
                     &identity,
@@ -207,7 +233,13 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 )
             })
             .await
-            .map_err(rpc_error)
+            .map_err(rpc_error)?;
+            if let Some(cells) = engine.tenant_cells() {
+                if let Err(error) = cells.reconcile().await {
+                    tracing::warn!(%error, "failed to reconcile tenant cells after disable");
+                }
+            }
+            Ok(result)
         }
     });
 
