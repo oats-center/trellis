@@ -186,8 +186,20 @@ fn action(connection: &Connection, token: &str, kind: &str, now: i64) -> Result<
 }
 
 /// Issue a replayable reset response without persisting its bearer token in plaintext.
+#[cfg(test)]
 pub(crate) fn create_reset(
     storage: &OAuthStorage,
+    identity: &Mutation,
+    input: &AuthPasswordResetCreateRequest,
+    requester_session: &str,
+    now: i64,
+) -> Result<AuthPasswordResetCreateResponse, AuthError> {
+    create_reset_with_cells(storage, None, identity, input, requester_session, now)
+}
+
+pub(crate) fn create_reset_with_cells(
+    storage: &OAuthStorage,
+    cells: Option<&crate::tenant_cells::TenantCells>,
     identity: &Mutation,
     input: &AuthPasswordResetCreateRequest,
     requester_session: &str,
@@ -245,15 +257,34 @@ pub(crate) fn create_reset(
                         return Err(AuthError::Denied);
                     }
                 }
-                if delivery == AuthPasswordResetDelivery::Token
-                    && SqliteAuthorizationStore::user_has_access_outside_tenants(
-                        connection,
-                        &target,
-                        &allowed_tenants,
-                        now,
-                    )?
-                {
-                    return Err(AuthError::Denied);
+                if delivery == AuthPasswordResetDelivery::Token {
+                    let has_root_outside =
+                        SqliteAuthorizationStore::user_has_access_outside_tenants(
+                            connection,
+                            &target,
+                            &allowed_tenants,
+                            now,
+                        )?;
+                    if has_root_outside {
+                        return Err(AuthError::Denied);
+                    }
+                    if let Some(cells) = cells {
+                        let mut stmt = connection.prepare(
+                            "SELECT tenant_id FROM auth_tenants \
+                             WHERE tenant_id NOT IN ('system', 'default')",
+                        )?;
+                        let all_tenants = stmt
+                            .query_map([], |row| row.get::<_, String>(0))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        if cells.principal_has_access_outside_tenants(
+                            &target,
+                            &allowed_tenants,
+                            &all_tenants,
+                            now,
+                        )? {
+                            return Err(AuthError::Denied);
+                        }
+                    }
                 }
             } else {
                 SqliteAuthorizationStore::require_account_access(
@@ -587,8 +618,21 @@ pub(super) fn link_session(
 }
 
 /// Redeem a reset in one transaction after the expensive password hash was computed off-lock.
+#[cfg(test)]
 pub(crate) fn complete_reset(
     storage: &OAuthStorage,
+    token: &str,
+    cookie: &str,
+    csrf: &str,
+    replacement: &str,
+    now: i64,
+) -> Result<(), AuthError> {
+    complete_reset_with_cells(storage, None, token, cookie, csrf, replacement, now)
+}
+
+pub(crate) fn complete_reset_with_cells(
+    storage: &OAuthStorage,
+    cells: Option<&crate::tenant_cells::TenantCells>,
     token: &str,
     cookie: &str,
     csrf: &str,
@@ -658,15 +702,34 @@ pub(crate) fn complete_reset(
                 {
                     return Err(AuthError::Denied);
                 }
-                if !*notify
-                    && SqliteAuthorizationStore::user_has_access_outside_tenants(
-                        connection,
-                        &action.target,
-                        &allowed_tenants,
-                        now,
-                    )?
-                {
-                    return Err(AuthError::Denied);
+                if !*notify {
+                    let has_root_outside =
+                        SqliteAuthorizationStore::user_has_access_outside_tenants(
+                            connection,
+                            &action.target,
+                            &allowed_tenants,
+                            now,
+                        )?;
+                    if has_root_outside {
+                        return Err(AuthError::Denied);
+                    }
+                    if let Some(cells) = cells {
+                        let mut stmt = connection.prepare(
+                            "SELECT tenant_id FROM auth_tenants \
+                             WHERE tenant_id NOT IN ('system', 'default')",
+                        )?;
+                        let all_tenants = stmt
+                            .query_map([], |row| row.get::<_, String>(0))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        if cells.principal_has_access_outside_tenants(
+                            &action.target,
+                            &allowed_tenants,
+                            &all_tenants,
+                            now,
+                        )? {
+                            return Err(AuthError::Denied);
+                        }
+                    }
                 }
             }
             Some(PasswordResetAuthority::LocalOperator)
@@ -1176,8 +1239,9 @@ pub(super) async fn submit(
                 }
                 Err(other) => return Err(other),
             };
-            complete_reset(
+            complete_reset_with_cells(
                 engine.server.store(),
+                engine.tenant_cells(),
                 &token,
                 &cookie,
                 &csrf,
