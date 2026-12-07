@@ -618,7 +618,11 @@ impl BoundStoreResourceClient {
                     store,
                     context,
                     bucket: bucket.clone(),
-                    read_batch_bytes: client.server_info().max_payload.saturating_add(8192),
+                    read_batch_bytes: client
+                        .server_info()
+                        .max_payload
+                        .min(1024 * 1024)
+                        .saturating_add(8192),
                 })
             }
             StoreBackend::Managed(transport) => {
@@ -636,7 +640,12 @@ impl BoundStoreResourceClient {
                 Ok(StoreGuard {
                     context: async_nats::jetstream::new(lease.nats().clone()),
                     bucket: transport.binding.name.clone(),
-                    read_batch_bytes: lease.nats().server_info().max_payload.saturating_add(8192),
+                    read_batch_bytes: lease
+                        .nats()
+                        .server_info()
+                        .max_payload
+                        .min(1024 * 1024)
+                        .saturating_add(8192),
                     _lease: Some(lease),
                     store,
                 })
