@@ -88,6 +88,7 @@ pub fn render_nats_config(
 
 listen: {bind}:{nats_port}
 http: {bind}:{monitor_port}
+max_payload: 8MB
 
 {native_tls}authorization {{
   # Also bounds an auth callout. Right after a restart, a client can reach the
@@ -489,6 +490,7 @@ pub fn render_local_nats_config(
 
 listen: {native_bind}:{nats_port}
 http: 127.0.0.1:{monitor_port}
+max_payload: 8MB
 
 {native_tls}authorization {{
   # Also bounds an auth callout. Right after a restart, a client can reach the

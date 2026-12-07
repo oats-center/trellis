@@ -153,13 +153,20 @@ pub(crate) fn register_policy_rpc<P: ParticipantDescriptor>(
                         req_tid,
                         Administration::ManageRoles,
                     )?;
+                    let mut identity = identity;
                     if target.cell.is_some() {
                         input.tenant_id = Some(AuthTenantId(target.tenant_id.clone()));
+                        identity.request_digest = super::sqlite::digest(&input)?;
                     } else if !target.is_system_admin {
                         if let Some(ref role_id) = input.role_id {
                             guard_non_system_role(&target.store, &role_id.to_string(), false)?;
                         }
-                        input.tenant_id = Some(AuthTenantId(target.tenant_id.clone()));
+                        if input.tenant_id.as_ref().map(|t| t.as_str())
+                            != Some(target.tenant_id.as_str())
+                        {
+                            input.tenant_id = Some(AuthTenantId(target.tenant_id.clone()));
+                            identity.request_digest = super::sqlite::digest(&input)?;
+                        }
                     }
                     let now = crate::clock::unix_now();
                     let res = target
@@ -574,7 +581,8 @@ pub(super) fn put_role(
                 .unwrap_or("default")
                 .to_owned()
         });
-        if effective_tenant != "system" {
+        let is_child_cell = store.settings.oauth_issuer.contains("/t/");
+        if is_child_cell || (effective_tenant != "system" && effective_tenant != "default") {
             let expanded = super::policy::with_members(
                 connection,
                 input
