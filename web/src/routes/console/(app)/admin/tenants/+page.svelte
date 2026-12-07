@@ -54,16 +54,20 @@
     return `${origin}/t/${tenant.tenantId}`;
   }
 
-  function parseOptionalMiB(raw: string): bigint | undefined {
-    const trimmed = raw.trim();
+  function parseOptionalMiB(
+    raw: string | number | null | undefined,
+  ): bigint | undefined {
+    const trimmed = String(raw ?? "").trim();
     if (!trimmed) return undefined;
     const num = Number(trimmed);
     if (!Number.isFinite(num) || num <= 0) return undefined;
     return BigInt(Math.round(num)) * MIB;
   }
 
-  function parseOptionalPositive(raw: string): bigint | undefined {
-    const trimmed = raw.trim();
+  function parseOptionalPositive(
+    raw: string | number | null | undefined,
+  ): bigint | undefined {
+    const trimmed = String(raw ?? "").trim();
     if (!trimmed) return undefined;
     const num = Number(trimmed);
     if (!Number.isFinite(num) || num <= 0) return undefined;
