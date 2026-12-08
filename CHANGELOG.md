@@ -8,6 +8,16 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.102.4] - 2026-12-08
+
+### Changed
+
+- **Non-monotonic `trellis publish` across release lines:** Removed the global `package.version > previous` restriction in `trellis publish` so patch releases and backports on older version lines (e.g., `1.6.3` after `1.7.0-admin.1`) can be published freely while preserving tag immutability (idempotent on identical digests, refused if an existing tag's content differs).
+
+### Fixed
+
+- **Stable `:latest` GHCR image channel promotion:** Compare stable releases only against stable tags when advancing the `:latest` image tag in the release pipeline, so stable patch releases still move `:latest` forward when a newer `-rc.*` prerelease exists.
+
 ## [0.102.3] - 2026-12-08
 
 ### Fixed
