@@ -361,13 +361,6 @@ pub async fn publish(format: OutputFormat, args: &PublishArgs) -> Result<()> {
         );
         Some(remote.manifest_digest)
     } else {
-        if let Some(previous) = versions.last() {
-            miette::ensure!(
-                package.version > *previous,
-                "release {} must be newer than {previous}",
-                package.version
-            );
-        }
         None
     };
     let changed = existing.is_none();

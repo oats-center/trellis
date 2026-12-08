@@ -8,12 +8,15 @@ import { once } from "node:events";
 import {
   cp,
   mkdir,
+  mkdtemp,
   readdir,
   readFile,
+  rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
@@ -647,4 +650,81 @@ test("Auth signs in to a private registry with the sealed secret an administrato
       await stopRegistry();
     }
   }, browserRuntimeOptions());
+});
+
+test("trellis publish allows publishing an older version line after a newer prerelease while keeping published versions immutable", async () => {
+  const workdir = await mkdtemp(join(tmpdir(), "trellis-publish-order-"));
+  const registry = await startRegistry(join(workdir, "registry"));
+  try {
+    const binary =
+      process.env.TRELLIS_CLI_BIN ?? join(repo, "target/debug/trellis");
+    const env = {
+      ...process.env,
+      TRELLIS_CACHE: join(workdir, "cache"),
+      DOCKER_CONFIG: join(workdir, "docker"),
+    };
+    const workspace = `${registry.host}/packages`;
+
+    const writePkg = async (
+      dir: string,
+      version: string,
+      modelBody: string,
+    ) => {
+      await mkdir(dir, { recursive: true });
+      await writeFile(
+        join(dir, "trellis.toml"),
+        `[package]\nname = "order-test"\nworkspace = "${workspace}"\nversion = "${version}"\n\n[sources]\nmain = "main.trellis"\n`,
+      );
+      await writeFile(join(dir, "main.trellis"), modelBody);
+      await run(binary, ["update", "--root", dir], { env });
+    };
+
+    const newerDir = join(workdir, "v1.7.0-admin.1");
+    await writePkg(newerDir, "1.7.0-admin.1", "model Item { id: string; }\n");
+    const newer = JSON.parse(
+      (
+        await run(binary, ["--format", "json", "publish", "--root", newerDir], {
+          env,
+        })
+      ).stdout,
+    );
+    assert.equal(newer.version, "1.7.0-admin.1");
+    assert.equal(newer.changed, true);
+
+    const olderDir = join(workdir, "v1.6.3");
+    await writePkg(olderDir, "1.6.3", "model Item { id: string; }\n");
+    const older = JSON.parse(
+      (
+        await run(binary, ["--format", "json", "publish", "--root", olderDir], {
+          env,
+        })
+      ).stdout,
+    );
+    assert.equal(older.version, "1.6.3");
+    assert.equal(older.changed, true);
+
+    // Republishing the same version with identical bytes is idempotent.
+    const same = JSON.parse(
+      (
+        await run(binary, ["--format", "json", "publish", "--root", olderDir], {
+          env,
+        })
+      ).stdout,
+    );
+    assert.equal(same.changed, false);
+
+    // Republishing the same version with different content is still refused.
+    await writePkg(
+      olderDir,
+      "1.6.3",
+      "model Item { id: string; extra: string; }\n",
+    );
+    await assert.rejects(
+      run(binary, ["--format", "json", "publish", "--root", olderDir], { env }),
+      /already exists with[\s\S]*different content/,
+    );
+  } finally {
+    await registry.stop();
+    await rm(workdir, { recursive: true, force: true });
+  }
 });
