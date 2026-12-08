@@ -677,3 +677,30 @@ test("watchLive disposes a late-resolving return()-only stream after stop() (#25
   assert.equal(returnCalled, 1);
   assert.equal(watch.status, "closed");
 });
+
+test("watchLive ignores rejections on a custom stream active promise (#252)", async () => {
+  let unhandled = false;
+  const onUnhandled = () => {
+    unhandled = true;
+  };
+  process.once("unhandledRejection", onUnhandled);
+  try {
+    const watch = watchLive<string>({
+      pauseWhenHidden: false,
+      open: () => ({
+        active: Promise.reject(new Error("custom activation rejected")),
+        async *[Symbol.asyncIterator]() {
+          yield "ok";
+        },
+      }),
+      onItem: () => {},
+    });
+
+    await watch.done;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(unhandled, false);
+    assert.equal(watch.status, "closed");
+  } finally {
+    process.removeListener("unhandledRejection", onUnhandled);
+  }
+});

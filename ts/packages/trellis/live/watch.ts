@@ -437,16 +437,20 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
           activeIterator = iterator;
 
           if (stream.active) {
-            void stream.active.then(() => {
-              if (
-                activeStream === stream &&
-                !stopped &&
-                !controller.signal.aborted &&
-                runId === currentRunId
-              ) {
-                resetBackoff();
-              }
-            });
+            void stream.active
+              .then(() => {
+                if (
+                  activeStream === stream &&
+                  !stopped &&
+                  !controller.signal.aborted &&
+                  runId === currentRunId
+                ) {
+                  resetBackoff();
+                }
+              })
+              .catch(() => {
+                // Activation failures are surfaced through stream iteration.
+              });
           }
 
           try {
