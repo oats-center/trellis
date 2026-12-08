@@ -8,6 +8,18 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.102.3] - 2026-12-08
+
+### Fixed
+
+- **Live watch recovery, activation backoff, and teardown (#239, #240, #243, #245–#247, #251, #252):** Reconnect after graceful provider `local_shutdown` EOF in `@oatscenter/trellis` and `trellis-rs`, report `reconnect: true` on the first successful open after an initial failure, reset retry backoff strictly on confirmed Live activation (`LiveSubscription.active` in TypeScript, `LiveSubscription::is_active()` in Rust) or first item rather than elapsed time, refresh `watch.done` synchronously on `retry()` (including inside `onError`), notify `closed` immediately on pre-aborted signals, close opened streams (including `return()`-only async iterators) when `onOpen` throws or `stop()` races with a pending open, and suppress unhandled rejections on custom stream `active`/`closed` promises.
+- **Console live feeds and `Events.Watch` ready frame (#237, #238, #241, #244, #249):** Emit an initial empty `EventsWatchFrame` from `Events.Watch` once the live subscription is active so Console reconciles changes written between the initial query and subscription, avoid reopening the Service Detail `healthWatch` on every data refresh while preserving enrollment secret editor state and concurrent-revocation notices, and reconcile Console Events, Health Events, and Jobs feeds reliably across reconnects.
+- **Release CI and npm dry-run retries (#248, #250):** Run `Pipeline` on pull requests, `release/v*` branches, and manual dispatches instead of every `main` push, and skip already-published `name@version` tarballs during `npm publish --dry-run` so partial release retries succeed cleanly.
+
+### Security
+
+- **Rust dependency advisory (`RUSTSEC-2026-0649`):** Updated `serde_json` from `1.0.154` to `1.0.157`.
+
 ## [0.102.2] - 2026-12-07
 
 ### Added
