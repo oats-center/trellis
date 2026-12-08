@@ -871,12 +871,22 @@ test("Z07 deferred page refresh stays single-flight under live invalidation", as
               state: "visible",
               timeout: 30_000,
             });
+          // Let the initial Live-watch onOpen coalesced refresh (250ms) finish
+          // so it cannot fire mid-click, claim the armed gate, and disable the
+          // Refresh button until rpcTimeout expires.
+          await sleep(400);
+          const refreshButton = main.getByRole("button", {
+            name: "Refresh",
+            exact: true,
+          });
+          await runtime.waitFor(
+            async () => ((await refreshButton.isEnabled()) ? true : undefined),
+            { timeoutMs: 15_000 },
+          );
 
           const mark = wired.gate.requestMark();
           const held = wired.gate.armNextReply(EVENTS_QUERY);
-          await main
-            .getByRole("button", { name: "Refresh", exact: true })
-            .click();
+          await refreshButton.click();
           await held;
           await wired.gate.waitHeld();
           for (let index = 0; index < 3; index++) {
