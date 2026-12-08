@@ -8,6 +8,22 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.103.0-rc.4] - 2026-12-08
+
+### Added
+
+- **Multi-environment Trellis Tenants (isolated NATS account & SQLite cells):**
+  - **Runtime & Storage (`V4__tenant_cells.sql`, `TenantCells`):** Each workspace tenant runs an isolated cell with its own NATS account (signed by the installation operator key, live-pushed via `$SYS.REQ.CLAIMS.UPDATE` with JetStream/connection/leaf/subscription quotas and per-account auth callout routing), per-tenant SQLite stores (`platform`, `jobs`, `events`, `health`, `webhooks`), per-tenant `OAuthEngine`, and live built-in `Platform`, `Health`, `Jobs`, and `Events` providers.
+  - **Routing & Portal SSO:** Added `/t/<tenant>` path-prefix dispatch and optional `[auth] tenant_base_domain` subdomain dispatch (`<tenant>.<base_domain>`) with merged CORS, HTTP/2 `:authority` preservation, root `/auth/service/{enroll,identity}` fallback, shared Portal login/logout across cells, and workspace badges on the Portal consent screen.
+  - **Delegated Workspace Admin RBAC:** Partitioned built-in administrative capabilities into System-Only vs. Workspace-Scopable, added signed non-critical `trellis.adminScope.v1` session authority extensions (surfaced on `OwnAuthoritySnapshot.extensions`), workspace-scoped `Users.Create` (`initialRoleIds`), safe `Users.PasswordReset.Create` (`delivery: token | notify` with anti-takeover protection across all workspace cells and blind `AccountFlow.Requested` events), and automatic tenant admin entitlement sync.
+  - **Control-plane `tenantId` dispatch & live quota telemetry:** Added optional `tenantId` across built-in `v1` contracts (`Auth`, `Webhooks`, `Health`, `Jobs`, `Events`) with fail-closed root-to-cell operator dispatch and live JetStream storage/stream/connection usage on `Tenants.{List,Get}`.
+  - **CLI, Portability & Backups:** Added global `--tenant` (`TRELLIS_TENANT`) and `trellis tenants {list,get,create,update,enable,disable,delete,use}`, cross-tenant `trellis svc export`/`import` bundle transfer, multi-tenant installation export format `2` (with `v1` backward compatibility), and fail-closed multi-tenant online SQLite + JetStream backup/restore (including disabled tenants).
+  - **Console Workspace Switcher & Docs:** Added the Top-Bar Workspace Switcher with automatic tenant-scoped RPC and `watchLive` injection, upgraded `/admin/tenants` with quota/usage/lifecycle controls and Playwright E2E coverage, and added the Multi-Environment Tenants operator guide and updated design/LLM docs.
+
+### Fixed
+
+- **Rebased onto `v0.102.4` (`ce2757ea1`):** Integrated non-monotonic `trellis publish` across release lines and stable-only `:latest` GHCR channel promotion alongside all `v0.102.3` fixes and synchronous tenant cell reconciliation on `Tenants.{Create,Update,Enable,Disable}`.
+
 ## [0.102.4] - 2026-12-08
 
 ### Changed
