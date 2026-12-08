@@ -11,14 +11,6 @@ import type { LiveEndReasonWire } from "../auth/protocol_wasm.ts";
 import { LiveUsageError } from "./subscription.ts";
 import { LiveEnd, LiveStreamError } from "./types.ts";
 
-/**
- * Minimum time an idle stream must remain open before resetting reconnect
- * backoff. Exceeds `OPEN_RESERVATION_MS` (15s) in `trellis-protocol` by a 5s
- * jitter margin so slow lazy-activation failures (`setup_timeout`) cannot
- * reset backoff.
- */
-const IDLE_STABILITY_MS = 20_000;
-
 /** Recoverable `LiveStreamError.code` values that warrant automatic reconnect. */
 const RECOVERABLE_LIVE_ERROR_CODES = new Set<string>([
   "peer_lost",
@@ -103,6 +95,7 @@ export type LiveWatchOpenContext = {
 export type LiveWatchStream<T> = AsyncIterable<T> & {
   close?: () => unknown;
   readonly closed?: Promise<LiveEnd>;
+  readonly active?: Promise<void>;
 };
 
 /** Return shapes accepted by `LiveWatchOptions.open`. */
@@ -438,11 +431,23 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
           reconnectAttempt = 0;
           backoff.succeeded();
         };
-        let stabilityTimer: ReturnType<typeof setTimeout> | undefined;
 
         try {
           const iterator = stream[Symbol.asyncIterator]();
           activeIterator = iterator;
+
+          if (stream.active) {
+            void stream.active.then(() => {
+              if (
+                activeStream === stream &&
+                !stopped &&
+                !controller.signal.aborted &&
+                runId === currentRunId
+              ) {
+                resetBackoff();
+              }
+            });
+          }
 
           try {
             setStatus("live");
@@ -458,7 +463,6 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
             !controller.signal.aborted &&
             runId === currentRunId
           ) {
-            stabilityTimer = setTimeout(resetBackoff, IDLE_STABILITY_MS);
             while (
               !stopped &&
               !controller.signal.aborted &&
@@ -490,10 +494,6 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
             }
           }
         } finally {
-          if (stabilityTimer !== undefined) {
-            clearTimeout(stabilityTimer);
-            stabilityTimer = undefined;
-          }
           if (attemptController === controller) {
             attemptController = undefined;
           }

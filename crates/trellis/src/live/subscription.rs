@@ -61,6 +61,8 @@ pub(crate) struct ConsumerCore<T> {
     pub(crate) received_seq: AtomicU64,
     pub(crate) consumed_seq: AtomicU64,
     pub(crate) cancelled: AtomicBool,
+    /// Set once when the delivery path is confirmed active.
+    pub(crate) ever_active: AtomicBool,
     pub(crate) end: Mutex<Option<LiveEnd>>,
     pub(crate) end_notify: tokio::sync::Notify,
     /// One pending item already admitted to the application.
@@ -92,6 +94,7 @@ impl<T> ConsumerCore<T> {
             received_seq: AtomicU64::new(0),
             consumed_seq: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
+            ever_active: AtomicBool::new(false),
             end: Mutex::new(None),
             end_notify: tokio::sync::Notify::new(),
             pending: Mutex::new(None),
@@ -195,6 +198,9 @@ impl<T> ConsumerCore<T> {
             }
             *current = phase;
             drop(current);
+            if matches!(phase, ConsumerPhase::Active) {
+                self.ever_active.store(true, Ordering::Release);
+            }
             // A phase change can make queued items deliverable (Activating to
             // Active) or settle the session, so a pending poll re-evaluates.
             self.wake();
@@ -461,6 +467,12 @@ impl<T> LiveSubscription<T> {
             }
             notified.await;
         }
+    }
+
+    /// Return whether the delivery path has ever reached confirmed activation.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.core.ever_active.load(Ordering::Acquire)
     }
 
     /// Return whether the subscription has completed.

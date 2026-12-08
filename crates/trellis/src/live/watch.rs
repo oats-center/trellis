@@ -126,6 +126,7 @@ where
             let _ = sub.close().await;
         },
         |sub| async move { sub.closed().await },
+        LiveSubscription::is_active,
         on_event,
     )
     .await
@@ -144,6 +145,7 @@ async fn watch_live_stream<
     CloseFut,
     Closed,
     ClosedFut,
+    IsActive,
     OnEvent,
     OnEventFut,
 >(
@@ -151,6 +153,7 @@ async fn watch_live_stream<
     mut open: Open,
     mut close: Close,
     mut closed: Closed,
+    mut is_active: IsActive,
     mut on_event: OnEvent,
 ) -> Result<LiveWatchOutcome, TrellisClientError>
 where
@@ -161,11 +164,11 @@ where
     CloseFut: Future<Output = ()>,
     Closed: FnMut(S) -> ClosedFut,
     ClosedFut: Future<Output = LiveEnd>,
+    IsActive: FnMut(&S) -> bool,
     OnEvent: FnMut(LiveWatchEvent<T>) -> OnEventFut,
     OnEventFut: Future<Output = ()>,
 {
     let mut backoff = Backoff::new(config.initial_backoff, config.max_backoff);
-    let stability_window = Duration::from_millis(trellis_protocol::OPEN_RESERVATION_MS + 5_000);
     let mut has_attempted = false;
     let mut reconnect_attempt: u32 = 0;
 
@@ -213,7 +216,6 @@ where
 
         let reconnect = has_attempted;
         has_attempted = true;
-        let opened_at = tokio::time::Instant::now();
         let mut backoff_reset = false;
         on_event(LiveWatchEvent::Opened { reconnect }).await;
 
@@ -237,6 +239,7 @@ where
                     on_event(LiveWatchEvent::Item(item)).await;
                 }
                 Some(Err(cause)) => {
+                    let was_active = is_active(&stream);
                     close(stream).await;
                     if config.cancellation.is_cancelled() {
                         return Ok(LiveWatchOutcome::Cancelled);
@@ -244,13 +247,14 @@ where
                     if !cause.is_recoverable_live() {
                         return Err(cause);
                     }
-                    if !backoff_reset && opened_at.elapsed() >= stability_window {
+                    if !backoff_reset && was_active {
                         reconnect_attempt = 0;
                         backoff.succeeded();
                     }
                     break cause;
                 }
                 None => {
+                    let was_active = is_active(&stream);
                     let end = closed(stream).await;
                     if config.cancellation.is_cancelled() {
                         return Ok(LiveWatchOutcome::Cancelled);
@@ -259,7 +263,7 @@ where
                         LiveEndReason::Complete => return Ok(LiveWatchOutcome::Complete),
                         LiveEndReason::Cancelled => return Ok(LiveWatchOutcome::Cancelled),
                         LiveEndReason::LocalShutdown => {
-                            if !backoff_reset && opened_at.elapsed() >= stability_window {
+                            if !backoff_reset && was_active {
                                 reconnect_attempt = 0;
                                 backoff.succeeded();
                             }
@@ -272,7 +276,7 @@ where
                             break TrellisClientError::Live(cause);
                         }
                         _ if end.is_recoverable() => {
-                            if !backoff_reset && opened_at.elapsed() >= stability_window {
+                            if !backoff_reset && was_active {
                                 reconnect_attempt = 0;
                                 backoff.succeeded();
                             }
@@ -421,6 +425,7 @@ mod tests {
             },
             |_stream| async {},
             |_stream| async { LiveEnd::complete() },
+            |_stream| true,
             |event| {
                 match event {
                     LiveWatchEvent::Opened { reconnect } => opens.push(reconnect),
@@ -459,6 +464,7 @@ mod tests {
             },
             |_stream| async {},
             |_stream| async { LiveEnd::complete() },
+            |_stream| false,
             |_event| async {},
         )
         .await
@@ -485,6 +491,7 @@ mod tests {
                 async {}
             },
             |_stream| async { LiveEnd::new(LiveEndReason::Cancelled, None) },
+            |_stream| true,
             move |event| {
                 if matches!(event, LiveWatchEvent::Opened { .. }) {
                     cancel_on_open.cancel();
@@ -533,6 +540,7 @@ mod tests {
                     }
                 }
             },
+            |_stream| true,
             |event| {
                 match event {
                     LiveWatchEvent::Opened { reconnect } => opens.push(reconnect),
@@ -584,6 +592,7 @@ mod tests {
             },
             |_stream| async {},
             |_stream| async { LiveEnd::complete() },
+            |_stream| false,
             |event| {
                 match event {
                     LiveWatchEvent::Opened { reconnect } => opens.push(reconnect),

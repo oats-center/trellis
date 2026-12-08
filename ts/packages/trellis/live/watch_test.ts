@@ -21,12 +21,15 @@ import {
   type LiveWatchStatus,
 } from "./watch.ts";
 
-function makeSubscription<T>(onClose?: () => void): {
+function makeSubscription<T>(
+  onClose?: () => void,
+  initialPhase: "active" | "activating" = "active",
+): {
   core: ConsumerCore<T>;
   sub: LiveSubscription<T>;
 } {
   const core = new ConsumerCore<T>("session", "standalone");
-  core.setPhase("active");
+  core.setPhase(initialPhase);
   const sub = new LiveSubscription(core, new LiveCancellation(), () => {
     onClose?.();
     const receipt: LiveCloseReceipt = {
@@ -407,7 +410,10 @@ test("watchLive keeps increasing backoff across immediate activation failures (#
     pauseWhenHidden: false,
     open: () => {
       attempts += 1;
-      const { core, sub } = makeSubscription<string>();
+      const { core, sub } = makeSubscription<string>(
+        undefined,
+        attempts <= 3 ? "activating" : "active",
+      );
       if (attempts <= 3) {
         core.commitEnd(
           new LiveEnd(
@@ -600,7 +606,7 @@ test("watchLive retry() called synchronously inside onError keeps new done pendi
   assert.equal(watch.status, "closed");
 });
 
-test("watchLive does not reset backoff on slow activation failures before OPEN_RESERVATION_MS (#243)", async () => {
+test("watchLive does not reset backoff on late activation failures before active phase (#243)", async () => {
   const retryDelays: number[] = [];
   let attempts = 0;
 
@@ -610,7 +616,10 @@ test("watchLive does not reset backoff on slow activation failures before OPEN_R
     pauseWhenHidden: false,
     open: () => {
       attempts += 1;
-      const { core, sub } = makeSubscription<string>();
+      const { core, sub } = makeSubscription<string>(
+        undefined,
+        attempts <= 2 ? "activating" : "active",
+      );
       if (attempts <= 2) {
         setTimeout(() => {
           core.commitEnd(

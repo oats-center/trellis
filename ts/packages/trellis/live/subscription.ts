@@ -77,10 +77,17 @@ export class ConsumerCore<T> {
   }
 
   #startedResolved = false;
+  readonly #active = Promise.withResolvers<void>();
+  #activeResolved = false;
 
   /** Wait until the first iteration installs the activation path. */
   waitStart(): Promise<void> {
     return this.#started.promise;
+  }
+
+  /** Wait until the delivery path is confirmed active. */
+  waitActive(): Promise<void> {
+    return this.#active.promise;
   }
 
   get phase(): ConsumerPhase {
@@ -99,6 +106,10 @@ export class ConsumerCore<T> {
         break;
       case "active":
         this.#telemetry.active();
+        if (!this.#activeResolved) {
+          this.#activeResolved = true;
+          this.#active.resolve();
+        }
         break;
       case "draining":
         this.#telemetry.draining();
@@ -352,6 +363,11 @@ export class LiveSubscription<T> implements AsyncIterableIterator<T> {
   /** The terminal outcome; resolves once and never rejects. */
   get closed(): Promise<LiveEnd> {
     return this.#closed.promise;
+  }
+
+  /** Resolves once the delivery path is confirmed active. */
+  get active(): Promise<void> {
+    return this.#core.waitActive();
   }
 
   get activated(): boolean {

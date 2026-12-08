@@ -72,7 +72,27 @@ async fn next_watch_frame(
                     ));
                 }
             };
-            (messages, input, verifier)
+            // Emit one empty initial frame once the live JetStream subscription
+            // is active so observers can reconcile any events written between
+            // their initial query and subscription admission.
+            let ready_frame = match generated_output(
+                json!({
+                    "events": [],
+                    "lastStreamSequence": 0,
+                }),
+                &["lastStreamSequence"],
+            ) {
+                Ok(frame) => frame,
+                Err(error) => return Some((Err(error), WatchState::Done)),
+            };
+            return Some((
+                Ok(ready_frame),
+                WatchState::Open {
+                    messages,
+                    input,
+                    verifier,
+                },
+            ));
         }
         WatchState::Open {
             messages,
