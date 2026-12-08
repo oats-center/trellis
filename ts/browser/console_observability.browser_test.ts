@@ -1260,6 +1260,10 @@ test("Z09 Events page disposes an in-flight dead-letter dismissal without follow
             { timeoutMs: 60_000 },
           );
           await assertNoBrowserErrors(errors);
+          // Hold live data frames (including the initial Events.Watch ready
+          // frame) before navigating so the quiet window isolates the
+          // continuation of the dismissal itself.
+          wired.gate.pauseLive();
           await page.goto(`${runtime.consoleUrl}/console/admin/events`, {
             waitUntil: "domcontentloaded",
           });
@@ -1278,10 +1282,6 @@ test("Z09 Events page disposes an in-flight dead-letter dismissal without follow
           const heldSecond = wired.gate.armNextReply(
             EVENTS_DEAD_LETTERS_DISMISS,
           );
-          // The dismissal's own changes arrive on the live feed and refresh the
-          // page normally; hold them so the quiet window isolates the
-          // continuation of the dismissal itself.
-          wired.gate.pauseLive();
           await secondRow
             .getByRole("button", { name: "Dismiss", exact: true })
             .click();
@@ -1444,6 +1444,10 @@ test("dismissing a delivery another administrator retried meanwhile is refused a
         const wired = await wireNatsGate(page);
         try {
           await openConsoleAsRuntimeAdmin(page, runtime);
+          // Hold live data frames (including the initial Events.Watch ready
+          // frame) before navigating so only the page's own refusal-triggered
+          // reread can show that another administrator retried the delivery.
+          wired.gate.pauseLive();
           await page.goto(`${runtime.consoleUrl}/console/admin/events`, {
             waitUntil: "domcontentloaded",
           });
@@ -1456,9 +1460,7 @@ test("dismissing a delivery another administrator retried meanwhile is refused a
             .getByRole("button", { name: "Dismiss", exact: true })
             .waitFor({ state: "visible", timeout: 30_000 });
           // A second administrator retries the delivery, which succeeds,
-          // while this page still shows it failed. Live updates are held, so
-          // only the page's own reread can show what changed.
-          wired.gate.pauseLive();
+          // while this page still shows it failed.
           failing = false;
           await runtime.events.deadLettersReplay({
             resourceId: deadLetter.resourceId,
