@@ -534,6 +534,9 @@ test("the Console adds a service from a published package and installs its next 
         // shows the build just installed, not the one it read.
         const next = wired.gate.armNextReply(get);
         wired.releaseToPage();
+        await page.evaluate(() => {
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
         await next;
         assert.equal(
           await page.locator("dd", { hasText: EXTENDED.digest }).count(),
