@@ -704,3 +704,36 @@ test("watchLive ignores rejections on a custom stream active promise (#252)", as
     process.removeListener("unhandledRejection", onUnhandled);
   }
 });
+
+test("watchLive ignores rejected active promise on a late-arriving stream after stop() (#252)", async () => {
+  let unhandled = false;
+  const onUnhandled = () => {
+    unhandled = true;
+  };
+  const openGate = Promise.withResolvers<void>();
+  process.once("unhandledRejection", onUnhandled);
+  try {
+    const watch = watchLive<string>({
+      pauseWhenHidden: false,
+      open: async () => {
+        await openGate.promise;
+        return {
+          active: Promise.reject(new Error("late activation rejected")),
+          async *[Symbol.asyncIterator]() {
+            yield "never";
+          },
+        };
+      },
+      onItem: () => {},
+    });
+
+    watch.stop();
+    openGate.resolve();
+    await watch.done;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(unhandled, false);
+    assert.equal(watch.status, "closed");
+  } finally {
+    process.removeListener("unhandledRejection", onUnhandled);
+  }
+});

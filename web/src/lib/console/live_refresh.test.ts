@@ -1,5 +1,6 @@
 import { deepEqual, equal } from "node:assert/strict";
 import { test } from "node:test";
+import { watchLive } from "@oatscenter/trellis";
 
 import { IntervalTimer, RefreshScheduler } from "./live_refresh.ts";
 
@@ -233,4 +234,55 @@ test("U15 a manual refresh cannot overlap the interval read", async () => {
   await delay(20);
   timer.dispose();
   equal(peak, 1);
+});
+
+test("Events watch ready frame reconciles a change written between initial read and subscription (#249)", async () => {
+  const serverEvents = ["initial"];
+  let rendered: string[] = [];
+  const refreshedWithGap = Promise.withResolvers<void>();
+  const subscribeGate = Promise.withResolvers<void>();
+
+  const scheduler = new RefreshScheduler({
+    delayMs: 5,
+    onRefresh: async () => {
+      rendered = [...serverEvents];
+      if (rendered.includes("during-gap")) {
+        refreshedWithGap.resolve();
+      }
+    },
+  });
+
+  // 1. Initial page read completes before the live subscription opens.
+  await scheduler.refreshNow();
+  deepEqual(rendered, ["initial"]);
+
+  // 2. Start the live watch (slow first open) and mutate server state during the gap.
+  const watch = watchLive<{ events: unknown[]; lastStreamSequence: number }>({
+    pauseWhenHidden: false,
+    open: async (signal) => {
+      await subscribeGate.promise;
+      const closed = Promise.withResolvers<void>();
+      signal.addEventListener("abort", () => closed.resolve(), { once: true });
+      return {
+        close: () => closed.resolve(),
+        async *[Symbol.asyncIterator]() {
+          // Provider emits the empty ready frame once subscribed, then no further events.
+          yield { events: [], lastStreamSequence: 0 };
+          await closed.promise;
+        },
+      };
+    },
+    onItem: () => scheduler.notify(),
+  });
+
+  serverEvents.push("during-gap");
+  subscribeGate.resolve();
+
+  // 3. The ready frame alone must trigger a refresh that picks up the gap change.
+  await refreshedWithGap.promise;
+  deepEqual(rendered, ["initial", "during-gap"]);
+
+  watch.stop();
+  await watch.done;
+  scheduler.dispose();
 });

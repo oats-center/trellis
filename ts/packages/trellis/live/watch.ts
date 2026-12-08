@@ -236,6 +236,8 @@ export function watchLive<T>(options: LiveWatchOptions<T>): LiveWatch {
     stream: LiveWatchStream<T>,
     iterator?: AsyncIterator<T>,
   ): void {
+    void stream.active?.catch(() => {});
+    void stream.closed?.catch(() => {});
     if (stream.close) {
       try {
         const result = stream.close();
