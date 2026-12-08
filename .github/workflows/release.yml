@@ -1772,15 +1772,20 @@ jobs:
           # release".
           listed="$(skopeo list-tags --authfile "$auth" "docker://$REGISTRY/$owner/trellis-server")"
           versions="$(jq -er '.Tags[]' <<<"$listed")"
-          newest="$( { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' <<<"$versions" || [ $? -eq 1 ]
-            echo "$RELEASE_TAG"; } | sed 's/-/~/' | sort -V | tail -n 1 | sed 's/~/-/')"
-          if [[ "$newest" != "$RELEASE_TAG" ]]; then
-            echo "::notice::$newest is newer than $RELEASE_TAG, so the image channels stay where they are."
-            exit 0
-          fi
-          for image in trellis-server console; do
-            digest="$(cat "$RUNNER_TEMP/digests/$image.digest")"
-            for tag in "${tags[@]}"; do
+          for tag in "${tags[@]}"; do
+            if [[ "$tag" == latest && "$RELEASE_TAG" != *-* ]]; then
+              pattern='^v[0-9]+\.[0-9]+\.[0-9]+$'
+            else
+              pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+            fi
+            newest="$( { grep -E "$pattern" <<<"$versions" || [ $? -eq 1 ]
+              echo "$RELEASE_TAG"; } | sed 's/-/~/' | sort -V | tail -n 1 | sed 's/~/-/')"
+            if [[ "$newest" != "$RELEASE_TAG" ]]; then
+              echo "::notice::$newest is newer than $RELEASE_TAG for :$tag, so :$tag stays where it is."
+              continue
+            fi
+            for image in trellis-server console; do
+              digest="$(cat "$RUNNER_TEMP/digests/$image.digest")"
               skopeo copy --all --preserve-digests --src-authfile "$auth" --dest-authfile "$auth" \
                 "docker://$REGISTRY/$owner/$image@$digest" "docker://$REGISTRY/$owner/$image:$tag"
             done
