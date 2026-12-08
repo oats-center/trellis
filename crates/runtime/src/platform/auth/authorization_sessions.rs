@@ -978,9 +978,11 @@ impl SqliteAuthorizationStore {
         )?;
         // When a provisioned service or device establishes a new authorization
         // session (e.g. after a restart), supersede older active sessions for
-        // the same binding that no longer have any open attachments so active
-        // sessions do not accumulate unboundedly.
+        // the same binding that are past the initial connection handshake
+        // window and no longer have any open attachments so active sessions do
+        // not accumulate unboundedly.
         if kind == "provisionedIdentity" {
+            let handshake_grace_cutoff = now.saturating_sub(300);
             connection.execute(
                 "UPDATE auth_authorization_sessions \
                  SET state = 'superseded', \
@@ -991,12 +993,20 @@ impl SqliteAuthorizationStore {
                    AND principal_id = ?4 \
                    AND authorization_session_id != ?5 \
                    AND state = 'active' \
+                   AND issued_at <= ?6 \
                    AND NOT EXISTS (\
                        SELECT 1 FROM auth_attachments a \
                        WHERE a.authorization_session_id = auth_authorization_sessions.authorization_session_id \
                          AND a.state != 'closed'\
                    )",
-                params![now, binding_kind, binding_key, current.principal_id, session],
+                params![
+                    now,
+                    binding_kind,
+                    binding_key,
+                    current.principal_id,
+                    session,
+                    handshake_grace_cutoff
+                ],
             )?;
         }
         let mut providers = current.providers.clone();
