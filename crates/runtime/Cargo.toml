@@ -69,12 +69,12 @@ tower-http = { workspace = true, features = ["cors"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 trellis-protocol.workspace = true
-trellis-bootstrap = { path = "../bootstrap", version = "0.102.3" }
-trellis-runtime-apis = { path = "../runtime-apis", version = "0.102.3" }
-trellis-events-runtime = { path = "../events-runtime", version = "0.102.3" }
-trellis-idl = { path = "../idl", version = "0.102.3" }
-trellis-jobs-runtime = { path = "../jobs-runtime", version = "0.102.3" }
-trellis-rs = { path = "../trellis", version = "0.102.3" }
+trellis-bootstrap = { path = "../bootstrap", version = "0.103.0-rc.3" }
+trellis-runtime-apis = { path = "../runtime-apis", version = "0.103.0-rc.3" }
+trellis-events-runtime = { path = "../events-runtime", version = "0.103.0-rc.3" }
+trellis-idl = { path = "../idl", version = "0.103.0-rc.3" }
+trellis-jobs-runtime = { path = "../jobs-runtime", version = "0.103.0-rc.3" }
+trellis-rs = { path = "../trellis", version = "0.103.0-rc.3" }
 trellis-runtime-support.workspace = true
 trellis-self-update = { path = "../self-update" }
 ulid.workspace = true
