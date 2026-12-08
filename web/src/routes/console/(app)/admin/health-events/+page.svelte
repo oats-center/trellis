@@ -110,7 +110,7 @@
       null,
   );
   let statusFilter = $state<"all" | "attention">("all");
-  let scopeFilter = $state<ScopeFilter>("all");
+  let scopeFilter = $state<ScopeFilter>("domain");
   const workspaceLabel = $derived(
     inferWorkspaceLabel(
       participants.map((p) => p.contractId || p.participantName),
@@ -597,7 +597,7 @@
           <h2 class="text-base font-semibold">Services and devices</h2>
           <div class="flex flex-wrap items-center gap-2">
             <div class="trellis-segment" role="group" aria-label="Scope">
-              {#each [["all", "All"], ["domain", workspaceLabel], ["system", "System"]] as const as [val, label] (val)}
+              {#each [["domain", workspaceLabel], ["all", "All"], ["system", "System"]] as const as [val, label] (val)}
                 <button
                   type="button"
                   class={{ active: scopeFilter === val }}

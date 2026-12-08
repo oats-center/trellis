@@ -403,6 +403,36 @@ impl EventsStore {
         Ok(removed)
     }
 
+    /// Remove projected events matching `subject` in bounded batches (used to
+    /// drain legacy `trellis.health@v1.Heartbeat` rows owned by `health.sqlite`).
+    pub fn prune_subject_events(&self, subject: &str, batch: u64) -> Result<u64, EventsStoreError> {
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| EventsStoreError::Poisoned)?;
+        let transaction = connection.transaction()?;
+        let removed = transaction.execute(
+            "DELETE FROM events WHERE stream_sequence IN (\
+                SELECT stream_sequence FROM events WHERE subject = ?1 LIMIT ?2\
+            )",
+            params![subject, sql_sequence(batch)?],
+        )? as u64;
+        transaction.commit()?;
+        Ok(removed)
+    }
+
+    /// Run passive WAL checkpoint and incremental vacuum after retention pruning.
+    pub fn maintain_after_prune(&self) -> Result<(), EventsStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| EventsStoreError::Poisoned)?;
+        let _ = connection.execute_batch(
+            "PRAGMA incremental_vacuum(2000); PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;",
+        );
+        Ok(())
+    }
+
     /// List up to `batch` resolved or dismissed dead letters last changed
     /// before `cutoff`, with the journal sequence of their latest transition.
     ///

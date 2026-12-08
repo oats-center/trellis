@@ -478,6 +478,22 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                     }
                     let now = crate::clock::unix_now();
                     let (pruned, cleaned) = (store.clone(), engine.server.store().clone());
+                    let tenant_stores: Vec<(
+                        String,
+                        Arc<auth::SqliteAuthorizationStore>,
+                        auth::OAuthStorage,
+                    )> = engine
+                        .tenant_cells()
+                        .map(|cells| {
+                            cells
+                                .all()
+                                .into_iter()
+                                .map(|cell| {
+                                    (cell.tenant_id.clone(), cell.store.clone(), cell.storage.clone())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     let retire = now >= next_retirement;
                     auth::blocking(move || {
                         pruned.prune_expired_artifacts(now)?;
@@ -514,6 +530,29 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                                     rows = manifest.row_count,
                                     "Archived and compacted expired security audit rows"
                                 );
+                            }
+                        }
+                        for (tenant_id, cell_store, cell_storage) in tenant_stores {
+                            if let Err(error) = cell_store.prune_expired_artifacts(now) {
+                                tracing::warn!(%tenant_id, %error, "Tenant artifact cleanup failed");
+                            }
+                            if let Err(error) = cell_storage.cleanup_expired(now) {
+                                tracing::warn!(%tenant_id, %error, "Tenant OAuth artifact cleanup failed");
+                            }
+                            if retire {
+                                match cell_store.prune_bounded_retention(now, audit_retention_seconds) {
+                                    Ok(count) if count > 0 => {
+                                        tracing::info!(
+                                            %tenant_id,
+                                            pruned = count,
+                                            "Pruned expired tenant Auth sessions, authorities, and certificates"
+                                        );
+                                    }
+                                    Ok(_) => {}
+                                    Err(error) => {
+                                        tracing::warn!(%tenant_id, %error, "Tenant bounded retention failed");
+                                    }
+                                }
                             }
                         }
                         Ok::<_, auth::AuthError>(())

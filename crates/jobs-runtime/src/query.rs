@@ -201,9 +201,19 @@ impl JobsQuery {
                 .await?;
             pass.removed += removed;
             if removed < RETENTION_BATCH {
-                return Ok(pass);
+                break;
             }
         }
+        // Trim superseded worker-presence heartbeats from the JOBS JetStream
+        // stream so continuous heartbeats do not accumulate unboundedly.
+        if let Err(error) = self
+            .jobs_runtime
+            .purge_subject_keep_latest("JOBS", trellis_rs::jobs::WORKER_HEARTBEATS_WILDCARD, 64)
+            .await
+        {
+            tracing::warn!(%error, "failed to trim superseded worker heartbeats from JOBS stream");
+        }
+        Ok(pass)
     }
 
     async fn with_projection<T, F>(&self, f: F) -> Result<T, JobsQueryError>

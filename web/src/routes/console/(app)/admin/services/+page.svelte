@@ -44,7 +44,7 @@
   const RPC_TIMEOUT_MS = 10_000;
 
   let selectedState = $state<"" | "enabled" | "disabled">("");
-  let scopeFilter = $state<ScopeFilter>("all");
+  let scopeFilter = $state<ScopeFilter>("domain");
   let cursorHistory = $state(resetCursorHistory());
   const scope = new RequestScope("services");
 
@@ -281,7 +281,7 @@
         {/each}
       </div>
       <div class="trellis-segment" role="group" aria-label="Filter by scope">
-        {#each [["all", "All scopes"], ["domain", workspaceLabel], ["system", "System"]] as const as [value, label] (value)}
+        {#each [["domain", workspaceLabel], ["all", "All scopes"], ["system", "System"]] as const as [value, label] (value)}
           <button
             type="button"
             class={{ active: scopeFilter === value }}

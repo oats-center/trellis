@@ -146,6 +146,28 @@ impl JobsRuntime {
             .map_err(|error| error.to_string())
     }
 
+    /// Purge older messages matching `filter_subject` from `stream_name`,
+    /// keeping at most the latest `keep` messages.
+    pub async fn purge_subject_keep_latest(
+        &self,
+        stream_name: &str,
+        filter_subject: &str,
+        keep: u64,
+    ) -> Result<u64, String> {
+        let (nats, _lease) = self.lease_transport().await?;
+        let stream = jetstream::new(nats)
+            .get_stream(stream_name)
+            .await
+            .map_err(|error| error.to_string())?;
+        let response = stream
+            .purge()
+            .filter(filter_subject)
+            .keep(keep)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(response.purged)
+    }
+
     /// Open a pull consumer over a Jobs-owned stream/filter pair.
     ///
     /// The stream reopens its durable consumer after transient pull failures. If recovery cannot

@@ -1183,7 +1183,12 @@ mod tests {
             include_str!("../../storage/sqlite/platform/V4__tenant_cells.sql"),
         )
         .unwrap();
-        refinery::Runner::new(&[v1, v2, v3, v4])
+        let v5 = refinery::Migration::unapplied(
+            "V5__platform_ephemeral_retention",
+            include_str!("../../storage/sqlite/platform/V5__platform_ephemeral_retention.sql"),
+        )
+        .unwrap();
+        refinery::Runner::new(&[v1, v2, v3, v4, v5])
             .run(&mut conn)
             .unwrap();
         let store = Arc::new(

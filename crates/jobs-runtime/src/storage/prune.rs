@@ -81,6 +81,7 @@ impl SqliteJobsStore {
                 })?],
         )?;
         transaction.commit()?;
+        let _ = connection.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;");
         Ok(settled.len() as u64)
     }
 }

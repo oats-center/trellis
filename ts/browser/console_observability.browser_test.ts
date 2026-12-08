@@ -272,6 +272,7 @@ test("B41 Events renders its primary query table", async () => {
   await withTrellisRuntime(async (runtime) => {
     const seeded = await seedProvider(runtime, "b41-provider");
     try {
+      await seeded.service.publishChanged({ value: "b41-event" }).orThrow();
       const context = await launchProfile(runtime);
       try {
         const page = await context.newPage();

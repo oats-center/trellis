@@ -51,6 +51,20 @@ pub async fn apply_retention(
             break;
         }
     }
+    // Drain any legacy health heartbeat rows projected into events.sqlite
+    // before heartbeats were excluded from the Events projection.
+    for _ in 0..20 {
+        let batch_store = store.clone();
+        let removed = blocking(move || {
+            batch_store
+                .prune_subject_events(crate::projector::HEALTH_HEARTBEAT_SUBJECT, RETENTION_BATCH)
+        })
+        .await?;
+        pass.events += removed;
+        if removed < RETENTION_BATCH {
+            break;
+        }
+    }
     let dead_letter_cutoff = now - dead_letters;
     loop {
         let batch_store = store.clone();
@@ -86,6 +100,10 @@ pub async fn apply_retention(
         if (settled.len() as u64) < RETENTION_BATCH || removed == 0 {
             break;
         }
+    }
+    if pass.events > 0 || pass.dead_letters > 0 {
+        let maintain_store = store.clone();
+        let _ = blocking(move || maintain_store.maintain_after_prune()).await;
     }
     Ok(pass)
 }

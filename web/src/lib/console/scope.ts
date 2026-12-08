@@ -46,13 +46,9 @@ export function isSystemIdentifier(value: string | null | undefined): boolean {
     return true;
   }
   if (
-    raw.includes("trellis.platform") ||
-    raw.includes("trellis.auth") ||
-    raw.includes("trellis.jobs") ||
-    raw.includes("trellis.events") ||
-    raw.includes("trellis.health") ||
-    raw.includes("trellis.state") ||
-    raw.includes("trellis.files")
+    /(?:^|[\s/:])trellis\.(platform|auth|jobs|events|health|state|files)(?:[@:/.\s]|$)/.test(
+      raw,
+    )
   ) {
     return true;
   }

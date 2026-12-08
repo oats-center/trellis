@@ -276,7 +276,7 @@
     identity: (deadLetter) => deadLetter.deadLetterId,
   });
   let searchText = $state("");
-  let scopeFilter = $state<ScopeFilter>("all");
+  let scopeFilter = $state<ScopeFilter>("domain");
   let ownerContractId = $state("");
   let publisherDeploymentId = $state("");
   let windowValue = $state<WindowValue>("1h");
@@ -707,6 +707,9 @@
     // Metrics rows carry bigint counts; the filter keeps only the identity.
     const { ownerContractId, ownerEventName } = eventType;
     selectedEventType = { ownerContractId, ownerEventName };
+    if (!matchesScopeFilter(classifyScope(ownerContractId), scopeFilter)) {
+      scopeFilter = "all";
+    }
     if (focus !== "all" && focus !== "largest") focus = "all";
     resetAndLoad();
     void showView("log");
@@ -1960,7 +1963,7 @@
                 {/each}
               </div>
               <div class="trellis-segment" role="group" aria-label="Scope">
-                {#each [["all", "All"], ["domain", workspaceLabel], ["system", "System"]] as const as [val, label] (val)}
+                {#each [["domain", workspaceLabel], ["all", "All"], ["system", "System"]] as const as [val, label] (val)}
                   <button
                     type="button"
                     class:active={scopeFilter === val}

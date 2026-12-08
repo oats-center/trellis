@@ -976,6 +976,29 @@ impl SqliteAuthorizationStore {
                 family_hash
             ],
         )?;
+        // When a provisioned service or device establishes a new authorization
+        // session (e.g. after a restart), supersede older active sessions for
+        // the same binding that no longer have any open attachments so active
+        // sessions do not accumulate unboundedly.
+        if kind == "provisionedIdentity" {
+            connection.execute(
+                "UPDATE auth_authorization_sessions \
+                 SET state = 'superseded', \
+                     retired_at = COALESCE(retired_at, ?1), \
+                     revision = revision + 1 \
+                 WHERE binding_kind = ?2 \
+                   AND binding_key = ?3 \
+                   AND principal_id = ?4 \
+                   AND authorization_session_id != ?5 \
+                   AND state = 'active' \
+                   AND NOT EXISTS (\
+                       SELECT 1 FROM auth_attachments a \
+                       WHERE a.authorization_session_id = auth_authorization_sessions.authorization_session_id \
+                         AND a.state != 'closed'\
+                   )",
+                params![now, binding_kind, binding_key, current.principal_id, session],
+            )?;
+        }
         let mut providers = current.providers.clone();
         if let SessionBinding::Service {
             deployment_id,

@@ -175,7 +175,7 @@
     windows.find((option) => option.value === metricsWindow)?.title ??
       metricsWindow,
   );
-  let scopeFilter = $state<ScopeFilter>("all");
+  let scopeFilter = $state<ScopeFilter>("domain");
   const workspaceLabel = $derived(
     inferWorkspaceLabel(
       jobs.map((j) => j.type),
@@ -1499,7 +1499,7 @@
             {/each}
           </div>
           <div class="trellis-segment" role="group" aria-label="Scope">
-            {#each [["all", "All"], ["domain", workspaceLabel], ["system", "System"]] as const as [val, label] (val)}
+            {#each [["domain", workspaceLabel], ["all", "All"], ["system", "System"]] as const as [val, label] (val)}
               <button
                 type="button"
                 class:active={scopeFilter === val}

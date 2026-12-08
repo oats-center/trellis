@@ -61,7 +61,7 @@
   };
   // Owner names make "used by" readable; IDs are the fallback.
   let ownerNames = $state.raw<Map<string, string>>(new Map());
-  let scopeFilter = $state<ScopeFilter>("all");
+  let scopeFilter = $state<ScopeFilter>("domain");
   let groupBy = $state<"owner" | "type">("owner");
   let search = $state("");
   let inspecting = $state.raw<Resource | null>(null);
@@ -523,7 +523,7 @@
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <div class="trellis-segment" role="group" aria-label="Scope filter">
-              {#each [["all", "All"], ["domain", workspaceLabel], ["system", "System"]] as const as [val, label] (val)}
+              {#each [["domain", workspaceLabel], ["all", "All"], ["system", "System"]] as const as [val, label] (val)}
                 <button
                   type="button"
                   class={scopeFilter === val ? "active" : ""}

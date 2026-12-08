@@ -243,20 +243,39 @@ impl OAuthStorage {
                     .map_err(failure)?;
             }
         }
+        for _ in 0..20 {
+            let deleted = connection
+                .execute(
+                    "DELETE FROM auth_oauth_artifacts \
+                    WHERE rowid IN (SELECT a.rowid \
+                    FROM auth_oauth_artifacts a \
+                    WHERE a.kind!='client' \
+                    AND a.expires_at<=?1 \
+                    AND (a.kind!='refresh' \
+                    OR NOT EXISTS(SELECT 1 \
+                    FROM auth_oauth_families f \
+                    WHERE f.family_lookup_hash=a.family_lookup_hash \
+                    AND f.expires_at>?1)) \
+                    ORDER BY a.expires_at,a.rowid \
+                    LIMIT 500)",
+                    [now],
+                )
+                .map_err(failure)?;
+            removed += deleted;
+            if deleted < 500 {
+                break;
+            }
+        }
         removed += connection
             .execute(
-                "DELETE FROM auth_oauth_artifacts \
-                WHERE rowid IN (SELECT a.rowid \
-                FROM auth_oauth_artifacts a \
-                WHERE a.kind!='client' \
-                AND a.expires_at<=?1 \
-                AND (a.kind!='refresh' \
-                OR NOT EXISTS(SELECT 1 \
+                "DELETE FROM auth_oauth_families \
+                WHERE family_lookup_hash IN (SELECT f.family_lookup_hash \
                 FROM auth_oauth_families f \
-                WHERE f.family_lookup_hash=a.family_lookup_hash \
-                AND f.expires_at>?1)) \
-                ORDER BY a.expires_at,a.rowid \
-                LIMIT 256)",
+                WHERE f.expires_at<=?1 \
+                AND NOT EXISTS(SELECT 1 \
+                FROM auth_oauth_artifacts a \
+                WHERE a.family_lookup_hash=f.family_lookup_hash) \
+                LIMIT 500)",
                 [now],
             )
             .map_err(failure)?;
@@ -2862,7 +2881,12 @@ mod tests {
             include_str!("../../../storage/sqlite/platform/V4__tenant_cells.sql"),
         )
         .unwrap();
-        refinery::Runner::new(&[v1, v2, v3, v4])
+        let v5 = refinery::Migration::unapplied(
+            "V5__platform_ephemeral_retention",
+            include_str!("../../../storage/sqlite/platform/V5__platform_ephemeral_retention.sql"),
+        )
+        .unwrap();
+        refinery::Runner::new(&[v1, v2, v3, v4, v5])
             .run(&mut connection)
             .unwrap();
         let authority = Arc::new(
@@ -3074,7 +3098,12 @@ mod tests {
             include_str!("../../../storage/sqlite/platform/V4__tenant_cells.sql"),
         )
         .unwrap();
-        refinery::Runner::new(&[v1, v2, v3, v4])
+        let v5 = refinery::Migration::unapplied(
+            "V5__platform_ephemeral_retention",
+            include_str!("../../../storage/sqlite/platform/V5__platform_ephemeral_retention.sql"),
+        )
+        .unwrap();
+        refinery::Runner::new(&[v1, v2, v3, v4, v5])
             .run(&mut connection)
             .unwrap();
 

@@ -15,6 +15,10 @@ pub(crate) type EventMessageStream = trellis_rs::service::EventsMessageStream;
 
 const EVENT_STREAM: &str = "trellis";
 const EVENT_SUBJECT_WILDCARD: &str = "events.v1.>";
+/// Health heartbeats are owned by `TRELLIS_HEALTH` / `health.sqlite`; projecting
+/// every high-frequency heartbeat into `events.sqlite` would dominate event storage.
+pub(crate) const HEALTH_HEARTBEAT_SUBJECT: &str =
+    trellis_runtime_apis::apis::trellis_health_v1::events::Heartbeat::SUBJECT;
 const PROJECTOR_BATCH_SIZE: usize = 100;
 const PROJECTOR_CONCURRENCY: usize = 32;
 const EVENT_ID_HEADER: &str = "Nats-Msg-Id";
@@ -239,7 +243,10 @@ async fn reconcile_unprojected(
 ) -> Result<(), EventsStoreError> {
     while let Some(sequence) = store.next_unprojected_sequence()? {
         match runtime.stream_message_subject(sequence).await {
-            Ok(Some(subject)) if nats_subject_matches(EVENT_SUBJECT_WILDCARD, &subject) => {
+            Ok(Some(subject))
+                if nats_subject_matches(EVENT_SUBJECT_WILDCARD, &subject)
+                    && subject != HEALTH_HEARTBEAT_SUBJECT =>
+            {
                 return Ok(());
             }
             Ok(Some(_)) => store.skip_sequence(sequence)?,
@@ -293,6 +300,26 @@ async fn verify_message(
             return Ok(None);
         }
     };
+    if message.subject.as_str() == HEALTH_HEARTBEAT_SUBJECT {
+        let skip_store = store.clone();
+        match tokio::task::spawn_blocking(move || skip_store.skip_sequence(stream_sequence)).await {
+            Ok(Ok(())) => {
+                let _ = message.ack().await;
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, subject = %message.subject, "retrying Events heartbeat skip");
+                let _ = message
+                    .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
+                    .await;
+            }
+            Err(error) => {
+                return Err(ServerError::Internal(format!(
+                    "Events heartbeat skip task failed: {error}"
+                )));
+            }
+        }
+        return Ok(None);
+    }
     let existing_store = store.clone();
     let already_projected = match tokio::task::spawn_blocking(move || {
         existing_store.contains_stream_sequence(stream_sequence)

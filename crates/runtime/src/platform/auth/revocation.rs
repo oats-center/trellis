@@ -1297,53 +1297,156 @@ impl SqliteAuthorizationStore {
         })
     }
 
-    /// Prune expired login/portal/idempotency rows and retired session authorities
-    /// older than the event-verification retention window in bounded batches.
+    /// Prune expired login/portal/idempotency rows, expired provider
+    /// certificates, closed attachments, retired session authorities, and
+    /// stale/orphaned authorization sessions in bounded batches.
     pub(crate) fn prune_bounded_retention(
         &self,
         now: i64,
         retention_seconds: i64,
     ) -> Result<usize, AuthError> {
-        let cutoff = now.saturating_sub(retention_seconds.max(7 * 86_400));
-        self.transaction(|connection| {
-            let mut total = 0usize;
-            total += connection.execute(
+        const MAX_BATCHES: usize = 20;
+        const BATCH_LIMIT: i64 = 500;
+        const EPHEMERAL_GRACE_SECONDS: i64 = 86_400;
+        const MAX_EPHEMERAL_RETENTION_SECONDS: i64 = 7 * 86_400;
+
+        let authority_cutoff = now.saturating_sub(
+            retention_seconds.clamp(EPHEMERAL_GRACE_SECONDS, MAX_EPHEMERAL_RETENTION_SECONDS),
+        );
+        let cert_cutoff = now.saturating_sub(EPHEMERAL_GRACE_SECONDS);
+        let stale_service_cutoff = now.saturating_sub(EPHEMERAL_GRACE_SECONDS);
+
+        let mut total = self.transaction(|connection| {
+            let mut removed = 0usize;
+            removed += connection.execute(
                 "DELETE FROM auth_portal_sessions WHERE expires_at <= ?1",
                 [now],
             )?;
-            total += connection.execute(
+            removed += connection.execute(
                 "DELETE FROM auth_oauth_barriers WHERE expires_at <= ?1",
                 [now],
             )?;
-            total += connection.execute(
+            removed += connection.execute(
                 "DELETE FROM auth_idempotency_results \
                  WHERE purpose != 'administrator.initialize' AND expires_at <= ?1",
                 [now],
             )?;
-            // Leaf-to-root pruning of closed attachments and expired authorities
-            // past the event-verification retention window.
-            total += connection.execute(
-                "DELETE FROM auth_attachments \
-                 WHERE state = 'closed' AND context_digest IN (\
-                     SELECT context_digest FROM auth_session_authorities \
-                     WHERE maximum_acceptance_deadline <= ?1 LIMIT 256\
-                 )",
-                [cutoff],
-            )?;
-            total += connection.execute(
-                "DELETE FROM auth_session_authorities \
-                 WHERE context_digest IN (\
-                     SELECT context_digest FROM auth_session_authorities \
-                     WHERE maximum_acceptance_deadline <= ?1 \
-                       AND NOT EXISTS (\
-                           SELECT 1 FROM auth_attachments a \
-                           WHERE a.context_digest = auth_session_authorities.context_digest\
-                       ) \
-                     LIMIT 256\
-                 )",
-                [cutoff],
-            )?;
-            Ok(total)
-        })
+            Ok(removed)
+        })?;
+
+        // Drain expired attachments, authorities, provider certificates, and
+        // stale/orphaned authorization sessions in small per-batch transactions
+        // so backlogs clear quickly without holding long write locks.
+        for _ in 0..MAX_BATCHES {
+            let batch = self.transaction(|connection| {
+                let mut removed = 0usize;
+                removed += connection.execute(
+                    "DELETE FROM auth_attachments \
+                     WHERE attachment_id IN (\
+                         SELECT a.attachment_id FROM auth_attachments a \
+                         JOIN auth_session_authorities s USING(context_digest) \
+                         WHERE a.state = 'closed' \
+                           AND s.maximum_acceptance_deadline <= ?1 \
+                         LIMIT ?2\
+                     )",
+                    params![authority_cutoff, BATCH_LIMIT],
+                )?;
+                removed += connection.execute(
+                    "DELETE FROM auth_session_authorities \
+                     WHERE context_digest IN (\
+                         SELECT context_digest FROM auth_session_authorities \
+                         WHERE maximum_acceptance_deadline <= ?1 \
+                           AND NOT EXISTS (\
+                               SELECT 1 FROM auth_attachments a \
+                               WHERE a.context_digest = auth_session_authorities.context_digest\
+                           ) \
+                         LIMIT ?2\
+                     )",
+                    params![authority_cutoff, BATCH_LIMIT],
+                )?;
+                removed += connection.execute(
+                    "DELETE FROM auth_provider_certificates \
+                     WHERE certificate_digest IN (\
+                         SELECT certificate_digest FROM auth_provider_certificates \
+                         WHERE expires_at <= ?1 \
+                         LIMIT ?2\
+                     )",
+                    params![cert_cutoff, BATCH_LIMIT],
+                )?;
+                // Retire provisioned service/device sessions whose latest
+                // authority expired over 24h ago and that have no open
+                // attachments (e.g. left behind after restarts).
+                removed += connection.execute(
+                    "UPDATE auth_authorization_sessions \
+                     SET state = 'superseded', \
+                         retired_at = COALESCE(retired_at, ?1), \
+                         revision = revision + 1 \
+                     WHERE authorization_session_id IN (\
+                         SELECT s.authorization_session_id \
+                         FROM auth_authorization_sessions s \
+                         WHERE s.state = 'active' \
+                           AND s.credential_kind = 'provisionedIdentity' \
+                           AND s.latest_context_expiry <= ?2 \
+                           AND NOT EXISTS (\
+                               SELECT 1 FROM auth_attachments a \
+                               WHERE a.authorization_session_id = s.authorization_session_id \
+                                 AND a.state != 'closed'\
+                           ) \
+                         LIMIT ?3\
+                     )",
+                    params![now, stale_service_cutoff, BATCH_LIMIT],
+                )?;
+                // Prune retired/revoked sessions once their authorities,
+                // attachments, and revocations have aged out.
+                removed += connection.execute(
+                    "DELETE FROM auth_authorization_revocations \
+                     WHERE authorization_session_id IN (\
+                         SELECT authorization_session_id \
+                         FROM auth_authorization_revocations \
+                         WHERE latest_context_expiry <= ?1 \
+                         LIMIT ?2\
+                     )",
+                    params![authority_cutoff, BATCH_LIMIT],
+                )?;
+                removed += connection.execute(
+                    "DELETE FROM auth_authorization_sessions \
+                     WHERE authorization_session_id IN (\
+                         SELECT s.authorization_session_id \
+                         FROM auth_authorization_sessions s \
+                         WHERE s.state != 'active' \
+                           AND COALESCE(s.retired_at, s.latest_context_expiry) <= ?1 \
+                           AND NOT EXISTS (\
+                               SELECT 1 FROM auth_session_authorities a \
+                               WHERE a.authorization_session_id = s.authorization_session_id\
+                           ) \
+                           AND NOT EXISTS (\
+                               SELECT 1 FROM auth_attachments a \
+                               WHERE a.authorization_session_id = s.authorization_session_id\
+                           ) \
+                           AND NOT EXISTS (\
+                               SELECT 1 FROM auth_authorization_revocations r \
+                               WHERE r.authorization_session_id = s.authorization_session_id\
+                           ) \
+                         LIMIT ?2\
+                     )",
+                    params![authority_cutoff, BATCH_LIMIT],
+                )?;
+                Ok(removed)
+            })?;
+            total += batch;
+            if batch == 0 {
+                break;
+            }
+        }
+
+        if total > 0 {
+            let _ = self.read(|connection| {
+                let _ = connection.execute_batch(
+                    "PRAGMA incremental_vacuum(2000); PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;",
+                );
+                Ok(())
+            });
+        }
+        Ok(total)
     }
 }
