@@ -489,7 +489,11 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                                 .all()
                                 .into_iter()
                                 .map(|cell| {
-                                    (cell.tenant_id.clone(), cell.store.clone(), cell.storage.clone())
+                                    (
+                                        cell.tenant_id.clone(),
+                                        cell.store.clone(),
+                                        cell.storage.clone(),
+                                    )
                                 })
                                 .collect()
                         })
@@ -540,7 +544,9 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                                 tracing::warn!(%tenant_id, %error, "Tenant OAuth artifact cleanup failed");
                             }
                             if retire {
-                                match cell_store.prune_bounded_retention(now, audit_retention_seconds) {
+                                let res = cell_store
+                                    .prune_bounded_retention(now, audit_retention_seconds);
+                                match res {
                                     Ok(count) if count > 0 => {
                                         tracing::info!(
                                             %tenant_id,

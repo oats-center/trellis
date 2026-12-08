@@ -8,7 +8,7 @@ and this project adheres to
 
 ## [Unreleased]
 
-## [0.103.0-rc.4] - 2026-12-08
+## [0.103.0] - 2026-12-08
 
 ### Added
 
@@ -20,9 +20,18 @@ and this project adheres to
   - **CLI, Portability & Backups:** Added global `--tenant` (`TRELLIS_TENANT`) and `trellis tenants {list,get,create,update,enable,disable,delete,use}`, cross-tenant `trellis svc export`/`import` bundle transfer, multi-tenant installation export format `2` (with `v1` backward compatibility), and fail-closed multi-tenant online SQLite + JetStream backup/restore (including disabled tenants).
   - **Console Workspace Switcher & Docs:** Added the Top-Bar Workspace Switcher with automatic tenant-scoped RPC and `watchLive` injection, upgraded `/admin/tenants` with quota/usage/lifecycle controls and Playwright E2E coverage, and added the Multi-Environment Tenants operator guide and updated design/LLM docs.
 
+### Changed
+
+- **Console default scope filter:** Defaulted the scope filter on Console's Events, Health, Jobs, Resources, and Services views to the active workspace (`"domain"`) instead of `"all"`, keeping `"All"` and `"System"` one click away and widening scope automatically when drilling into a system event type from the Overview.
+
 ### Fixed
 
-- **Rebased onto `v0.102.4` (`ce2757ea1`):** Integrated non-monotonic `trellis publish` across release lines and stable-only `:latest` GHCR channel promotion alongside all `v0.102.3` fixes and synchronous tenant cell reconciliation on `Tenants.{Create,Update,Enable,Disable}`.
+- **Platform, Events, and Jobs retention & service session lifecycle (`V5__platform_ephemeral_retention.sql`):**
+  - Dropped the `auth_provider_certificate_retained` trigger, capped ephemeral authority/attachment retention to ≤7 days, added 24h expired provider-certificate pruning, batched expired `auth_oauth_artifacts` and `auth_oauth_families` cleanup, passive WAL checkpointing and incremental vacuuming, and tenant-cell retention sweeps.
+  - Automatically supersede prior attachment-less active `auth_authorization_sessions` when a provisioned service/device opens a new session (and retire stale service sessions >24h past expiry) so restarted services do not accumulate unbounded active sessions.
+  - Excluded `trellis.health@v1.Heartbeat` from `events.sqlite` (already owned by `TRELLIS_HEALTH` / `health.sqlite`) and drained legacy heartbeat rows during Events retention.
+  - Trimmed superseded `trellis.jobs.workers.>` heartbeat messages on `JOBS` during Jobs retention and checkpointed `jobs.sqlite` after pruning.
+- **Tenant lifecycle reconciliation & scope classification:** Ensured `Tenants.{Create,Update,Enable,Disable}` await cell reconciliation before returning, and fixed token-boundary matching in `isSystemIdentifier` so domain APIs ending in `-trellis.*` are not misclassified as system scope.
 
 ## [0.102.4] - 2026-12-08
 

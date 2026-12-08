@@ -2383,12 +2383,9 @@ dependencies = [
 
 [[package]]
 name = "schannel"
-version = "0.1.30"
+version = "0.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
-dependencies = [
- "windows-sys 0.61.2",
-]
+checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
 name = "scopeguard"
@@ -3160,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-builtin-contracts"
-version = "0.103.0-rc.4"
+version = "0.103.0"
 dependencies = [
  "miette",
  "trellis-idl",
@@ -3168,7 +3165,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-codegen-rust"
-version = "0.103.0-rc.4"
+version = "0.103.0"
 dependencies = [
  "prettyplease",
  "semver",
@@ -3183,7 +3180,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-idl"
-version = "0.103.0-rc.4"
+version = "0.103.0"
 dependencies = [
  "base64 0.23.1",
  "jsonschema",
@@ -3201,7 +3198,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-models"
-version = "0.103.0-rc.4"
+version = "0.103.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3229,7 +3226,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-rs"
-version = "0.103.0-rc.4"
+version = "0.103.0"
 dependencies = [
  "async-nats",
  "base64 0.23.1",
@@ -3267,7 +3264,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-runtime-apis"
-version = "0.103.0-rc.4"
+version = "0.103.0"
 dependencies = [
  "futures-util",
  "serde",
@@ -3279,7 +3276,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-runtime-support"
-version = "0.103.0-rc.4"
+version = "0.103.0"
 dependencies = [
  "jiff",
  "tokio",
@@ -3287,7 +3284,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-test-fixture"
-version = "0.103.0-rc.4"
+version = "0.103.0"
 dependencies = [
  "futures-util",
  "serde",
@@ -3297,7 +3294,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-test-fixture-live"
-version = "0.103.0-rc.4"
+version = "0.103.0"
 dependencies = [
  "async-nats",
  "futures-util",
@@ -3321,7 +3318,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-testkit"
-version = "0.103.0-rc.4"
+version = "0.103.0"
 dependencies = [
  "base64 0.23.1",
  "flate2",
