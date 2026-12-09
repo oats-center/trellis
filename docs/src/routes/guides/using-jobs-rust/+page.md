@@ -125,14 +125,20 @@ separate and fences/cancels work after ownership loss.
 For keyed work, the handler starts only after the active key slot is acquired.
 Capacity waits maintain broker delivery progress without consuming an attempt or
 causing max-delivery exhaustion. `JobProcessError::retryable(error)` from
-handler execution consumes the configured attempts and backoff schedule.
+handler execution consumes the configured attempts and backoff schedule;
+exhausting the configured attempts (including across repeated worker crashes)
+transitions the job to `Dead` in the dead-letter queue, where an administrator
+can replay it with a fresh attempt budget or dismiss it.
 
-Broker redelivery is unlimited so previously started work can finish cleanup
-after its creation-relative deadline or ordinary retry budget is exhausted.
+Broker redelivery is unlimited so keyed capacity waits, shutdown handoffs,
+terminal settlement, and deadline cleanup for previously started work are never
+silently dropped by the broker.
 Before business work, inspect `job.cancellation_token().reason()`: an
-already-cancelled invocation must reconcile earlier side effects and return
-success only when cleanup is complete. Cleanup errors keep the job redeliverable
-rather than terminalizing it. Never-started expired jobs confirm terminal
+already-cancelled invocation (for example after a creation-relative deadline or
+`StaleAttempt` displacement) must reconcile earlier side effects and return
+success only when cleanup is complete. Retryable cleanup errors keep the job
+redeliverable, while `JobProcessError::failed(error)` ends the job and records
+why. Never-started expired jobs confirm terminal
 publication before releasing their recovered key slot, without running the
 handler. Publication failure preserves the reservation for redelivery; terminal
 redelivery reconciles any remaining slot.

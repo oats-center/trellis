@@ -791,11 +791,10 @@ where
         let queue = self.queue_binding_for_job(&job)?;
 
         let stale_attempt = cancellation.reason() == Some(JobCancellationReason::StaleAttempt);
-        if (self
+        let initial_deadline_expired = self
             .deadline_delay(&job)?
-            .is_some_and(|delay| delay.is_zero())
-            && !cancellation.is_cancelled()
-            || stale_attempt)
+            .is_some_and(|delay| delay.is_zero());
+        if (initial_deadline_expired && !cancellation.is_cancelled() || stale_attempt)
             && job.tries == 0
         {
             let terminal_at = self.now_iso();
@@ -847,6 +846,48 @@ where
             });
         }
 
+        let max_tries = job.max_tries.max(1);
+        if job.tries >= max_tries && !stale_attempt && !initial_deadline_expired {
+            if cancellation.is_host_shutdown() || cancellation.is_lease_lost() {
+                self.run_terminal_cleanup(&terminal_cleanup, &job.updated_at)
+                    .await?;
+                return Ok(JobProcessOutcome::Interrupted { tries: job.tries });
+            }
+            if cancellation.is_job_cancelled() {
+                self.run_terminal_cleanup(&terminal_cleanup, &job.updated_at)
+                    .await?;
+                return Ok(JobProcessOutcome::Cancelled { tries: job.tries });
+            }
+            let terminal_at = self.now_iso();
+            if self
+                .guard_terminal_publish(&job, queue, job.tries, &terminal_at, &terminal_guard)
+                .await?
+                == TerminalPublishDecision::StaleCompletionIgnored
+            {
+                return Ok(JobProcessOutcome::StaleCompletionIgnored { tries: job.tries });
+            }
+            let error = job
+                .last_error
+                .as_deref()
+                .unwrap_or("ordinary job attempts exhausted");
+            let dead = events::dead(
+                EventMeta {
+                    service: &job.service,
+                    job_type: &job.job_type,
+                    job_id: &job.id,
+                    context: &job.context,
+                    timestamp: &terminal_at,
+                },
+                job.tries,
+                job.state,
+                error,
+            );
+            self.publish_queue_event(queue, &job.id, &dead).await?;
+            self.run_terminal_cleanup(&terminal_cleanup, &terminal_at)
+                .await?;
+            return Ok(JobProcessOutcome::Dead { tries: job.tries });
+        }
+
         let tries = job.tries.saturating_add(1);
         let started_at = self.now_iso();
         let started = match job.concurrency.clone() {
@@ -879,8 +920,6 @@ where
         let deadline_delay = self.deadline_delay(&job)?;
         if deadline_delay.is_some_and(|delay| delay.is_zero()) {
             cancellation.cancel_for_deadline();
-        } else if job.tries >= job.max_tries {
-            cancellation.cancel_for_retry_exhaustion();
         }
 
         let active_job = self.make_active_job(
@@ -1062,6 +1101,24 @@ where
                     == TerminalPublishDecision::StaleCompletionIgnored
                 {
                     return Ok(JobProcessOutcome::StaleCompletionIgnored { tries });
+                }
+                if tries >= max_tries {
+                    let dead = events::dead(
+                        EventMeta {
+                            service: &job.service,
+                            job_type: &job.job_type,
+                            job_id: &job.id,
+                            context: &job.context,
+                            timestamp: &terminal_at,
+                        },
+                        tries,
+                        JobState::Active,
+                        &error,
+                    );
+                    self.publish_queue_event(queue, &job.id, &dead).await?;
+                    self.run_terminal_cleanup(&terminal_cleanup, &terminal_at)
+                        .await?;
+                    return Ok(JobProcessOutcome::Dead { tries });
                 }
                 let retry = events::retry(
                     EventMeta {

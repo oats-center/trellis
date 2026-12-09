@@ -147,6 +147,7 @@ impl JobCancellationToken {
         self.signal.cancel();
     }
 
+    #[cfg(test)]
     pub(crate) fn cancel_for_retry_exhaustion(&self) {
         let _ = self.cancelled.compare_exchange(
             CANCELLATION_NONE,

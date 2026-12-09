@@ -45,6 +45,7 @@ export type JobTimelineEvent = {
   waitEdge?: JobTimelineWaitEdge;
   workerInstanceId?: string;
   tries?: Numeric;
+  projected?: boolean;
 };
 
 /** A paired dependency interval within an execution attempt. */
@@ -396,6 +397,71 @@ function runtimeEvent(
     logs: event.logs,
     rawEvents: [event],
   };
+}
+
+/**
+ * Initial queue wait in milliseconds before the current run's first attempt was
+ * picked up by a worker, or `null` when the run has not started yet.
+ */
+export function initialJobQueueWaitMs(args: {
+  job?: {
+    createdAt: string;
+    startedAt?: string;
+    tries?: Numeric;
+  } | null;
+  timeline?: readonly Pick<
+    JobTimelineEvent,
+    "projected" | "sequence" | "timestamp" | "tries" | "type"
+  >[];
+  attempts?: readonly {
+    startedAt: string;
+    try: Numeric;
+  }[];
+}): number | null {
+  const { job, timeline = [], attempts = [] } = args;
+  if (!job || !job.startedAt) return null;
+
+  const sorted = [...timeline]
+    .filter((event) => event.projected !== false)
+    .sort((a, b) => boundedNumber(a.sequence) - boundedNumber(b.sequence));
+
+  let queuedAt = job.createdAt;
+  let firstStartedAt: string | undefined;
+
+  for (const event of sorted) {
+    const type = event.type.toLowerCase();
+    if (type === "created" || type === "retried") {
+      queuedAt = event.timestamp;
+      firstStartedAt = undefined;
+      continue;
+    }
+    if (type === "started" && firstStartedAt === undefined) {
+      firstStartedAt = event.timestamp;
+    }
+  }
+
+  if (firstStartedAt === undefined) {
+    const firstAttempt = [...attempts]
+      .sort((a, b) => boundedNumber(a.try) - boundedNumber(b.try))
+      .find((attempt) => boundedNumber(attempt.try) >= 1);
+    if (firstAttempt) {
+      firstStartedAt = firstAttempt.startedAt;
+    } else if (job.tries === undefined || boundedNumber(job.tries) <= 1) {
+      firstStartedAt = job.startedAt;
+    }
+  }
+
+  if (!firstStartedAt) return null;
+  const queuedMs = new Date(queuedAt).getTime();
+  const startedMs = new Date(firstStartedAt).getTime();
+  if (
+    Number.isNaN(queuedMs) ||
+    Number.isNaN(startedMs) ||
+    startedMs < queuedMs
+  ) {
+    return null;
+  }
+  return startedMs - queuedMs;
 }
 
 /** Selects one attempt plus the queue boundary that immediately preceded it. */

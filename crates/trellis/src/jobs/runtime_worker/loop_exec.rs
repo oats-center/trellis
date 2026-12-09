@@ -153,6 +153,15 @@ where
             error,
             "job failed",
         ),
+        Ok(JobProcessOutcome::Dead { tries }) => tracing::error!(
+            job_id,
+            service,
+            job_type,
+            request_id,
+            trace_id,
+            tries,
+            "job exhausted attempts and moved to dead-letter queue",
+        ),
         Err(error) => tracing::error!(
             job_id,
             service,

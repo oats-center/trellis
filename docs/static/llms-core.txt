@@ -1524,12 +1524,15 @@ Keyed Jobs waiting for an active
 capacity slot maintain the current delivery and do not consume an attempt before
 handler entry. Job deadlines are creation-relative. Omitted retry means five
 ordinary attempts with delays of 5s, 30s, 2m, and 10m; explicit retry declares
-total attempts and exactly attempts-minus-one positive ordered backoffs. Broker
-redelivery is unlimited so execution owners can finish cleanup before Expired or
-Dead. Check cancellation before business work: already-cancelled handlers
-reconcile earlier side effects. A retryable cleanup error redelivers after a
-growing delay capped at five minutes; a `failed` one ends the job and records
-why.
+total attempts and exactly attempts-minus-one positive ordered backoffs.
+Exhausting configured attempts (via retryable handler errors or repeated worker
+crashes) transitions the job directly to Dead and acknowledges the source work.
+Broker redelivery is unlimited so keyed capacity waits, shutdown handoffs,
+terminal settlement, and deadline/stale cleanup are never dropped by the broker.
+Check cancellation before business work: already-cancelled handlers (for
+started-job deadline expiry or stale-attempt displacement) reconcile earlier
+side effects. A retryable cleanup error redelivers after a growing delay capped
+at five minutes; a `failed` one ends the job and records why.
 
 Workers ride out a NATS restart, including restarting a `trellis-server --dev`
 installation, and resume on the new connection without restarting the service.

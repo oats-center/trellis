@@ -1366,8 +1366,12 @@ test("parallel client and service shutdown is repeatable", async () => {
   });
 });
 
-test("ordinary attempts stay bounded while failed cleanup redelivers beyond that budget", async () => {
+test("retryable handler failures stop at configured attempts, enter dead-letter state, and get a fresh budget on replay", async () => {
   await withTrellisRuntime(async (runtime) => {
+    const admin = await runtime.connectClient({
+      name: "retry-attempts-admin",
+      contract: apps.JobsAdmin.request,
+    });
     const identity = await runtime.registerService({
       name: "retry-reconciliation-provider",
       contract: participants.Provider.participant,
@@ -1377,32 +1381,49 @@ test("ordinary attempts stay bounded while failed cleanup redelivers beyond that
       participant: participants.Provider.participant,
       seed: identity.seed,
     }).orThrow();
-    let ordinary = 0;
-    let cleanup = 0;
+    let executions = 0;
+    let replayed = false;
     service.jobs.work.handle(({ job }) => {
-      if (job.cancellationReason === "retry-exhausted") {
-        cleanup += 1;
-        return Promise.resolve(
-          cleanup < 3
-            ? Result.err(new RetryJobError())
-            : Result.ok(job.payload),
-        );
+      executions += 1;
+      if (replayed && executions === 4) {
+        return Promise.resolve(Result.ok(job.payload));
       }
-      assert.deepEqual(job.cancelled, false);
-      ordinary += 1;
-      return Promise.resolve(Result.err(new RetryJobError()));
+      return Promise.resolve(
+        Result.err(
+          new RetryJobError({ message: `attempt ${executions} unavailable` }),
+        ),
+      );
     });
     const exit = service.wait();
     try {
       const job = await service.jobs.work
         .create({
-          value: "bounded work, durable cleanup",
+          value: "bounded retries, fresh replay budget",
         })
         .orThrow();
       const terminal = await job.wait().orThrow();
       assert.deepEqual(terminal.state, "dead");
-      assert.deepEqual(ordinary, 2);
-      assert.deepEqual(cleanup, 3);
+      assert.deepEqual(terminal.tries, 2);
+      assert.deepEqual(executions, 2);
+      assert.match(terminal.lastError ?? "", /attempt 2 unavailable/);
+
+      await runtime.waitFor(
+        async () =>
+          (await admin.inspect({ id: job.id }).orThrow()).job.state === "dead",
+      );
+      const deadInspection = await admin.inspect({ id: job.id }).orThrow();
+      assert.deepEqual(deadInspection.job.tries, 2n);
+
+      replayed = true;
+      await admin.replayDlq({ id: job.id }).orThrow();
+      await runtime.waitFor(
+        async () =>
+          (await admin.inspect({ id: job.id }).orThrow()).job.state ===
+          "completed",
+      );
+      const replayedInspection = await admin.inspect({ id: job.id }).orThrow();
+      assert.deepEqual(replayedInspection.job.tries, 2n);
+      assert.deepEqual(executions, 4);
     } finally {
       await service.stop();
       await exit;

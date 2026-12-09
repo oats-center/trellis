@@ -712,6 +712,7 @@ export class JobManager<TPayload = unknown, TResult = unknown> {
     metadata: ActiveJobRuntimeMetadata,
     validation: JobProcessValidation<TPayload, TResult>,
   ): Promise<JobProcessOutcome<TResult>> {
+    const maxTries = Math.max(1, job.maxTries);
     const tries = job.tries + 1;
     const queue = this.#getQueueBinding(job.type);
     const keyedPolicy = getKeyPolicy(queue);
@@ -797,6 +798,41 @@ export class JobManager<TPayload = unknown, TResult = unknown> {
       if (stale) await this.cleanupQueuedKeyedJob(job);
       return { outcome: stale ? "stale" : "expired", tries: 0 };
     }
+    const deadlineExpired =
+      initialDeadline !== undefined && initialDeadline <= 0;
+    if (
+      job.tries >= maxTries &&
+      cancellation.reason() !== "stale-attempt" &&
+      !deadlineExpired
+    ) {
+      if (cancellation.isHostShutdown() || cancellation.isLeaseLost()) {
+        await this.#releaseKeyedSlot(job, lease);
+        return { outcome: "interrupted", tries: job.tries };
+      }
+      if (cancellation.isJobCancelled()) {
+        await this.#releaseKeyedSlot(job, lease);
+        return { outcome: "cancelled", tries: job.tries };
+      }
+      const detail = job.lastError ?? "ordinary job attempts exhausted";
+      return await this.#settleHoldingSlot(
+        job,
+        lease,
+        job.tries,
+        {
+          jobId: job.id,
+          service: job.service,
+          jobType: job.type,
+          eventType: "dead",
+          state: "dead",
+          previousState: job.state,
+          context: job.context,
+          tries: job.tries,
+          error: detail,
+          timestamp: this.#meta().nowIso(),
+        },
+        { outcome: "dead", tries: job.tries, error: detail },
+      );
+    }
     await this.#publishJobEvent(
       job.type,
       job.id,
@@ -835,7 +871,6 @@ export class JobManager<TPayload = unknown, TResult = unknown> {
       };
       enforceDeadline();
     }
-    if (job.tries >= job.maxTries) cancellation.cancelForRetryExhaustion();
     try {
       const result = await this.withActiveJobAndHeartbeat(
         { ...job, state: "active", tries },
@@ -944,6 +979,26 @@ export class JobManager<TPayload = unknown, TResult = unknown> {
             operation: job.type,
             phase: "handler_result",
           });
+          if (tries >= maxTries) {
+            return await this.#settleHoldingSlot(
+              job,
+              lease,
+              tries,
+              {
+                jobId: job.id,
+                service: job.service,
+                jobType: job.type,
+                eventType: "dead",
+                state: "dead",
+                previousState: "active",
+                context: job.context,
+                tries,
+                error: detail,
+                timestamp: this.#meta().nowIso(),
+              },
+              { outcome: "dead", tries, error: detail },
+            );
+          }
           const release = await this.#releaseKeyedSlot(job, lease);
           if (release === "staleCompletion") {
             await this.#publishStaleCompletionIgnored(job, tries);

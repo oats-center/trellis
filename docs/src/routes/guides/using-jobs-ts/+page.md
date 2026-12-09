@@ -50,14 +50,19 @@ ack-wait, max-delivery, or feature switch.
 For keyed work, the handler does not start until the declared key slot is
 acquired. Waiting workers maintain delivery progress without spending a retry or
 reaching max-delivery exhaustion. A `RetryJobError` returned by ordinary handler
-execution does consume the configured attempts and backoff schedule.
+execution does consume the configured attempts and backoff schedule; exhausting
+the configured attempts (including across repeated worker crashes) transitions
+the job to `dead` in the dead-letter queue, where an administrator can replay it
+with a fresh attempt budget or dismiss it.
 
-Broker redelivery is unlimited so previously started work can finish cleanup
-after its creation-relative deadline or ordinary retry budget is exhausted.
+Broker redelivery is unlimited so keyed capacity waits, shutdown handoffs,
+terminal settlement, and deadline cleanup for previously started work are never
+silently dropped by the broker.
 Before business work, check `job.signal.aborted`: an already-aborted handler
-invocation must reconcile earlier side effects and return success only when
-cleanup is complete. Cleanup errors keep the job redeliverable rather than
-terminalizing it. Never-started expired jobs confirm terminal publication before
+invocation (for example after a creation-relative deadline or `stale-attempt`
+displacement) must reconcile earlier side effects and return success only when
+cleanup is complete. Retryable cleanup errors keep the job redeliverable, while
+a non-retryable failure ends the job and records why. Never-started expired jobs confirm terminal publication before
 releasing their recovered key slot, without running the handler. Publication
 failure preserves the reservation for redelivery; terminal redelivery reconciles
 any remaining slot.

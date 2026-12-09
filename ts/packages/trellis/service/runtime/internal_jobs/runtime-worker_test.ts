@@ -730,50 +730,62 @@ test("a real projection outage NAKs work and the slot processes later deliveries
     );
   }));
 
-test("final ordinary retry redelivers for execution-owned reconciliation", () =>
+test("exhausting configured attempts transitions a retryable job directly to dead and ACKs the source", () =>
   withBroker(async (f) => {
     await f.jsm.consumers.update("ADAPTER_JOBS", "worker", { max_deliver: -1 });
     let handled = 0;
-    let reconciled = 0;
     const job = await f.manager.create("refresh", {});
-    await f.host((activeJob) => {
-      if (activeJob.isCancelled()) {
-        assert.deepEqual(
-          activeJob.cancellationToken().reason(),
-          "retry-exhausted",
-        );
-        reconciled++;
-        return Promise.resolve({});
-      }
+    await f.host(() => {
       handled++;
-      return Promise.reject(JobProcessError.retryable("retry again"));
+      return Promise.reject(JobProcessError.retryable(`retry ${handled}`));
     });
     await f.settled();
     const retry = await f.jsm.direct.getMessage("ADAPTER_JOBS", {
       last_by_subj: `${f.binding.jobs.queues.refresh.publishPrefix}.${job.id}.retry`,
     });
     assert(retry);
-    assert.deepEqual(JSON.parse(retry.string()).tries, 2);
+    assert.deepEqual(JSON.parse(retry.string()).tries, 1);
     assert.deepEqual(handled, 2);
-    assert.deepEqual(reconciled, 1);
-    assert.deepEqual(
-      (
-        await getLatestLifecycleEvent(
-          f.jsm.direct,
-          "ADAPTER_JOBS",
-          f.binding.jobs.queues.refresh.publishPrefix,
-          job,
-        )
-      )?.eventType,
-      "dead",
+    const dead = await getLatestLifecycleEvent(
+      f.jsm.direct,
+      "ADAPTER_JOBS",
+      f.binding.jobs.queues.refresh.publishPrefix,
+      job,
     );
+    assert.deepEqual(dead?.eventType, "dead");
+    assert.deepEqual(dead?.tries, 2);
+    assert.deepEqual(dead?.error, "retry 2");
     const info = await f.jsm.consumers.info("ADAPTER_JOBS", "worker");
-    assert.deepEqual(info.delivered.consumer_seq, 3);
+    assert.deepEqual(info.delivered.consumer_seq, 2);
     assert.deepEqual(
       info.ack_floor.stream_seq,
       1,
-      "the final redelivery must reconcile execution exhaustion and ACK the source",
+      "the final ordinary attempt must settle dead and ACK the source",
     );
+  }));
+
+test("crash redelivery past configured attempts settles dead without re-entering the handler", () =>
+  withBroker(async (f) => {
+    await f.jsm.consumers.update("ADAPTER_JOBS", "worker", { max_deliver: -1 });
+    let handled = 0;
+    const job = await f.manager.create("refresh", {});
+    await f.host(() => {
+      handled++;
+      return Promise.reject(new Error(`unhandled worker crash ${handled}`));
+    });
+    await f.settled();
+    assert.deepEqual(handled, 2);
+    const dead = await getLatestLifecycleEvent(
+      f.jsm.direct,
+      "ADAPTER_JOBS",
+      f.binding.jobs.queues.refresh.publishPrefix,
+      job,
+    );
+    assert.deepEqual(dead?.eventType, "dead");
+    assert.deepEqual(dead?.tries, 2);
+    const info = await f.jsm.consumers.info("ADAPTER_JOBS", "worker");
+    assert.deepEqual(info.delivered.consumer_seq, 3);
+    assert.deepEqual(info.ack_floor.stream_seq, 1);
   }));
 
 test("terminal lifecycle is ACKed and removes its queued KV reservation", () =>
@@ -930,29 +942,33 @@ test("keyed capacity deferral reserves work without NAK until a real KV slot rel
 
 test("a failed cleanup ends a job instead of redelivering it forever", () =>
   withBroker(async (f) => {
-    // One ordinary attempt leaves the fixture's second delivery for cleanup.
-    f.binding.jobs.queues.refresh.maxDeliver = 1;
+    await f.jsm.consumers.update("ADAPTER_JOBS", "worker", { max_deliver: -1 });
+    (
+      f.binding.jobs.queues.refresh as { defaultDeadlineMs?: number }
+    ).defaultDeadlineMs = 80;
     const job = await f.manager.create("refresh", { tenant: "a" });
     let entries = 0;
-    await f.host((active) => {
+    await f.host(async (active) => {
       entries += 1;
-      return Promise.reject(
-        active.isCancelled()
-          ? JobProcessError.failed("cannot undo the partial run")
-          : JobProcessError.retryable("storage is busy"),
-      );
+      if (!active.signal.aborted) {
+        await new Promise<void>((resolve) =>
+          active.signal.addEventListener("abort", () => resolve(), {
+            once: true,
+          }),
+        );
+      }
+      throw JobProcessError.failed("cannot undo the partial run");
     });
     await f.settled();
     const ended = await f.jsm.direct.getMessage("ADAPTER_JOBS", {
-      last_by_subj: `adapter.jobs.svc.refresh.${job.id}.dead`,
+      last_by_subj: `adapter.jobs.svc.refresh.${job.id}.expired`,
     });
     assert(ended);
     assert.match(
       (JSON.parse(ended.string()) as JobEvent).error ?? "",
       /cannot undo the partial run/,
     );
-    // The ordinary attempt, then the one cleanup entry.
-    assert.equal(entries, 2);
+    assert.equal(entries, 1);
   }));
 
 test("a finished keyed job's event is stored before its slot is freed", () =>

@@ -8,7 +8,10 @@
   import EmptyState from "$lib/components/EmptyState.svelte";
   import Icon from "$lib/components/Icon.svelte";
   import JobEventTimeline from "$lib/components/JobEventTimeline.svelte";
-  import { jobTimelineEventsForAttempt } from "$lib/job_event_timeline";
+  import {
+    initialJobQueueWaitMs,
+    jobTimelineEventsForAttempt,
+  } from "$lib/job_event_timeline";
   import LoadingState from "$lib/components/LoadingState.svelte";
   import Notice from "$lib/components/Notice.svelte";
   import PageToolbar from "$lib/components/PageToolbar.svelte";
@@ -350,14 +353,9 @@
     return endMs - startMs;
   });
 
-  const jobQueueWaitMs = $derived.by(() => {
-    if (!job) return null;
-    if (!job.startedAt) return null;
-    const startMs = new Date(job.createdAt).getTime();
-    const queuedMs = new Date(job.startedAt).getTime();
-    if (Number.isNaN(startMs) || Number.isNaN(queuedMs) || queuedMs < startMs) return null;
-    return queuedMs - startMs;
-  });
+  const jobQueueWaitMs = $derived(
+    initialJobQueueWaitMs({ job, timeline, attempts }),
+  );
 
   function runtimeTone(valueMs: number, p50: number | null, p95: number | null): "fast" | "normal" | "slow" {
     if (p95 != null && valueMs > p95) return "slow";

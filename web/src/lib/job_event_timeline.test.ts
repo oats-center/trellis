@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import {
   buildJobTimeline,
+  initialJobQueueWaitMs,
   type JobTimelineEvent,
   jobTimelineEventsForAttempt,
 } from "./job_event_timeline.ts";
@@ -300,5 +301,105 @@ test("buildJobTimeline preserves recorded log entries", () => {
   equal(
     execution.events[0].logs?.[0].message,
     "OCR response omitted page confidence",
+  );
+});
+
+test("initialJobQueueWaitMs uses Try 1 pickup rather than the latest retry pickup", () => {
+  const createdAt = start.toISOString();
+  const try1StartedAt = new Date(start.getTime() + 86).toISOString();
+  const try5StartedAt = new Date(
+    start.getTime() + 11 * 3_600_000 + 37 * 60_000,
+  ).toISOString();
+
+  const timeline: JobTimelineEvent[] = [
+    event(1, "created", "pending", 0, { tries: 0 }),
+    event(2, "started", "active", 86, { previousState: "pending", tries: 1 }),
+    event(3, "retry", "retry", 1_200, { previousState: "active", tries: 1 }),
+    event(4, "started", "active", 11_200, { previousState: "retry", tries: 2 }),
+    event(5, "retry", "retry", 12_000, { previousState: "active", tries: 2 }),
+    event(6, "started", "active", 11 * 3_600_000 + 37 * 60_000, {
+      previousState: "retry",
+      tries: 5,
+    }),
+  ];
+
+  equal(
+    initialJobQueueWaitMs({
+      job: {
+        createdAt,
+        startedAt: try5StartedAt,
+        tries: 5n,
+      },
+      timeline,
+    }),
+    86,
+  );
+
+  // A pending job that has not started yet reports null.
+  equal(
+    initialJobQueueWaitMs({
+      job: {
+        createdAt,
+        tries: 0n,
+      },
+      timeline: [event(1, "created", "pending", 0, { tries: 0 })],
+    }),
+    null,
+  );
+
+  // After an operator replays a dead job, queue wait measures from the replay
+  // enqueue to Try 1 of the replayed run, ignoring later retries in that run.
+  const replayTimeline: JobTimelineEvent[] = [
+    ...timeline,
+    event(7, "dead", "dead", 11 * 3_600_000 + 37 * 60_000 + 500, {
+      previousState: "active",
+      tries: 5,
+    }),
+    event(8, "retried", "pending", 12 * 3_600_000, {
+      previousState: "dead",
+      tries: 0,
+    }),
+    event(9, "started", "active", 12 * 3_600_000 + 125, {
+      previousState: "pending",
+      tries: 1,
+    }),
+    event(10, "retry", "retry", 12 * 3_600_000 + 400, {
+      previousState: "active",
+      tries: 1,
+    }),
+    event(11, "started", "active", 12 * 3_600_000 + 10_400, {
+      previousState: "retry",
+      tries: 2,
+    }),
+  ];
+
+  equal(
+    initialJobQueueWaitMs({
+      job: {
+        createdAt,
+        startedAt: new Date(
+          start.getTime() + 12 * 3_600_000 + 10_400,
+        ).toISOString(),
+        tries: 2n,
+      },
+      timeline: replayTimeline,
+    }),
+    125,
+  );
+
+  // When timeline is absent, Try 1 in attempts still wins over job.startedAt.
+  equal(
+    initialJobQueueWaitMs({
+      job: {
+        createdAt,
+        startedAt: try5StartedAt,
+        tries: 5n,
+      },
+      attempts: [
+        { try: 5n, startedAt: try5StartedAt },
+        { try: 1n, startedAt: try1StartedAt },
+      ],
+    }),
+    86,
   );
 });

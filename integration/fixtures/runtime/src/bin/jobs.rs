@@ -25,13 +25,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let failed = Arc::clone(&failed);
                 let dead = Arc::clone(&dead);
                 async move {
-                    if job.cancellation_token().reason()
-                        == Some(JobCancellationReason::RetryExhausted)
-                    {
-                        println!("cleanup {}", job.payload().value);
-                        std::io::stdout().flush().expect("stdout");
-                        return Ok(job.payload().clone());
-                    }
                     let count = if job.payload().value == "retry" {
                         failed.fetch_add(1, Ordering::SeqCst) + 1
                     } else {
@@ -83,6 +76,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if value == "crash" && role == "first" {
                         std::future::pending::<()>().await;
                     }
+                    if value == "crash-exhaust" && role != "recovered" {
+                        std::future::pending::<()>().await;
+                    }
                     Ok(job.payload().clone())
                 }
             })
@@ -119,30 +115,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    let ordinary = Arc::new(AtomicUsize::new(0));
+    let exhausted = Arc::new(AtomicUsize::new(0));
     let cleanup = Arc::new(AtomicUsize::new(0));
     let mut provider = Provider::new(&mut service);
     provider
         .register_work({
-            let ordinary = Arc::clone(&ordinary);
+            let exhausted = Arc::clone(&exhausted);
             let cleanup = Arc::clone(&cleanup);
             move |job| {
-                let ordinary = Arc::clone(&ordinary);
+                let exhausted = Arc::clone(&exhausted);
                 let cleanup = Arc::clone(&cleanup);
                 async move {
+                    if job.payload().value == "exhausted" {
+                        exhausted.fetch_add(1, Ordering::SeqCst);
+                        return Err(JobProcessError::Retryable("ordinary failure"));
+                    }
+                    if !job.is_cancelled() {
+                        job.cancellation_token().cancelled().await;
+                    }
                     match job.cancellation_token().reason() {
-                        Some(
-                            JobCancellationReason::RetryExhausted
-                            | JobCancellationReason::DeadlineExceeded,
-                        ) => {
+                        Some(JobCancellationReason::DeadlineExceeded) => {
                             if cleanup.fetch_add(1, Ordering::SeqCst) < 2 {
                                 return Err(JobProcessError::Retryable("cleanup interrupted"));
                             }
                             Ok(job.payload().clone())
-                        }
-                        None => {
-                            ordinary.fetch_add(1, Ordering::SeqCst);
-                            Err(JobProcessError::Retryable("ordinary failure"))
                         }
                         other => panic!("unexpected cancellation: {other:?}"),
                     }
@@ -150,24 +146,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
         .await?;
-    let job = provider
-        .create_work(Value {
-            value: "native reconciliation".into(),
-            extra: Default::default(),
-        })
-        .await?;
-    // The service's ordinary run loop and the generated job reference both use
+    let jobs = provider.jobs_client();
+    // The service's ordinary run loop and the generated job references both use
     // the same production transport and worker lifetime.
-    let terminal = tokio::select! {
+    let (dead_terminal, deadline_terminal) = tokio::select! {
         result = service.run() => {
             result?;
             return Err("service stopped before job settlement".into());
         }
-        result = tokio::time::timeout(std::time::Duration::from_secs(30), job.wait()) => result??,
+        result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            async {
+                let dead_job = jobs
+                    .create_work(Value {
+                        value: "exhausted".into(),
+                        extra: Default::default(),
+                    })
+                    .await?;
+                let dead_terminal = dead_job.wait().await?;
+                let deadline_job = jobs
+                    .create_work(Value {
+                        value: "native reconciliation".into(),
+                        extra: Default::default(),
+                    })
+                    .await?;
+                let deadline_terminal = deadline_job.wait().await?;
+                Ok::<_, Box<dyn std::error::Error>>((dead_terminal, deadline_terminal))
+            },
+        ) => result??,
     };
-    assert!(matches!(terminal.state, JobState::Dead | JobState::Expired));
-    assert_eq!(ordinary.load(Ordering::SeqCst), 2);
+    assert_eq!(dead_terminal.state, JobState::Dead);
+    assert_eq!(dead_terminal.tries, 2);
+    assert_eq!(
+        dead_terminal.last_error.as_deref(),
+        Some("ordinary failure")
+    );
+    assert_eq!(exhausted.load(Ordering::SeqCst), 2);
+    assert_eq!(deadline_terminal.state, JobState::Expired);
     assert_eq!(cleanup.load(Ordering::SeqCst), 3);
-    println!("native ordinary=2 cleanup=3 settled={:?}", terminal.state);
+    println!(
+        "native dead_tries={} cleanup=3 settled={:?}",
+        dead_terminal.tries, deadline_terminal.state
+    );
     Ok(())
 }

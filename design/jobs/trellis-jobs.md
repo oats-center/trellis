@@ -47,13 +47,19 @@ survive contract upgrades and carry across `trellis svc export` / `import`.
 The default retry policy is five ordinary attempts with delays of 5s, 30s, 2m,
 and 10m. Explicit retry has positive attempts and exactly attempts-minus-one
 positive delays. Ordinary retryable handler failure uses delayed NAK and
-consumes that execution budget. Broker delivery is unlimited: after the ordinary
-budget is exhausted, the execution owner re-enters the handler with cancellation
-already requested to reconcile earlier side effects. A creation-relative
-deadline uses the same cleanup path for previously started work. A retryable
-cleanup error leaves work redeliverable after a growing delay capped at five
-minutes. Successful cleanup or a `failed` cleanup error permits terminal Dead or
-Expired settlement and source acknowledgement, and the failure text is recorded. Never-started expired work
+consumes that execution budget; a retryable failure on the final allowed attempt
+settles the job as Dead and acknowledges the source message. Broker delivery on
+`JOBS_WORK` is unlimited (`max_deliver = -1`) so broker redeliveries caused by
+keyed capacity waits, shutdown handoffs, or worker crashes never silently drop a
+work message before terminal settlement; if repeated worker crashes exhaust the
+configured attempts budget, the next delivery settles the job as Dead without
+invoking the handler again. For a creation-relative deadline on previously
+started work (or a displaced `fail-stale` attempt), the execution owner
+re-enters the handler with cancellation already requested to reconcile earlier
+side effects. A retryable cleanup error leaves work redeliverable after a
+growing delay capped at five minutes. Successful cleanup or a `failed` cleanup
+error permits terminal Expired or Stale settlement and source acknowledgement,
+and the failure text is recorded. Never-started expired work
 recovers a fresh fence and confirms Expired publication before releasing its
 slot, without running the handler. Failed publication retains the reservation
 for redelivery; confirmed terminal redelivery reconciles any remaining slot

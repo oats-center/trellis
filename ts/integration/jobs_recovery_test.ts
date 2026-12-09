@@ -166,10 +166,7 @@ for (const terminal of ["failed", "dead"] as const) {
         }).orThrow();
         let executions = 0;
         service.jobs.replayWork.handle(
-          ({ job }) => {
-            if (job.cancellationReason === "retry-exhausted") {
-              return Promise.resolve(Result.ok(job.payload));
-            }
+          () => {
             executions++;
             if (terminal === "failed") throw new Error("original run failed");
             return Promise.resolve(Result.err(new RetryJobError()));
@@ -1250,8 +1247,15 @@ test("jobs rerun automatically after a handler failure and after their worker di
       );
       return { child, lines, output, status, ready };
     };
+    const admin = await runtime.connectClient({
+      name: "restart-admin",
+      contract: apps.JobsAdmin.request,
+    });
     const first = start("first", firstIdentity.seed);
     let second: ReturnType<typeof start> | undefined;
+    let third: ReturnType<typeof start> | undefined;
+    let fourth: ReturnType<typeof start> | undefined;
+    let recovered: ReturnType<typeof start> | undefined;
     try {
       await first.ready;
 
@@ -1295,8 +1299,71 @@ test("jobs rerun automatically after a handler failure and after their worker di
         second.lines.includes("execute crash second 2"),
         second.lines.join("\n"),
       );
+
+      // Repeated worker crashes stop at the configured attempts budget (3) and
+      // settle dead on redelivery without re-entering the crashing handler.
+      const crashExhaust = await submitter.jobs.restartWork
+        .create({ value: "crash-exhaust" })
+        .orThrow();
+      await runtime.waitFor(
+        () => second!.lines.includes("execute crash-exhaust second 1"),
+        { timeoutMs: 30_000 },
+      );
+      third = start("third", firstIdentity.seed);
+      await third.ready;
+      second.child.kill("SIGKILL");
+      await Promise.all([second.status, second.output]);
+      await runtime.waitFor(
+        () => third!.lines.includes("execute crash-exhaust third 2"),
+        { timeoutMs: 30_000 },
+      );
+      fourth = start("fourth", secondIdentity.seed);
+      await fourth.ready;
+      third.child.kill("SIGKILL");
+      await Promise.all([third.status, third.output]);
+      await runtime.waitFor(
+        () => fourth!.lines.includes("execute crash-exhaust fourth 3"),
+        { timeoutMs: 30_000 },
+      );
+      recovered = start("recovered", firstIdentity.seed);
+      await recovered.ready;
+      fourth.child.kill("SIGKILL");
+      await Promise.all([fourth.status, fourth.output]);
+      await runtime.waitFor(
+        async () => (await crashExhaust.get().orThrow()).state === "dead",
+        { timeoutMs: 60_000 },
+      );
+      const deadExhaust = await crashExhaust.get().orThrow();
+      assert.deepEqual(deadExhaust.tries, 3);
+      assert.deepEqual(
+        recovered.lines.filter((line) =>
+          line.startsWith("execute crash-exhaust "),
+        ),
+        [],
+        "the 4th redelivery after 3 crashed attempts must settle dead without invoking the handler",
+      );
+
+      // Replaying from DLQ grants a fresh attempt budget and completes.
+      await runtime.waitFor(
+        async () =>
+          (await admin.inspect({ id: crashExhaust.id }).orThrow()).job.state ===
+          "dead",
+      );
+      await admin.replayDlq({ id: crashExhaust.id }).orThrow();
+      await runtime.waitFor(
+        async () =>
+          (await admin.inspect({ id: crashExhaust.id }).orThrow()).job.state ===
+          "completed",
+        { timeoutMs: 60_000 },
+      );
+      assert.deepEqual(
+        recovered.lines.filter((line) =>
+          line.startsWith("execute crash-exhaust "),
+        ),
+        ["execute crash-exhaust recovered 1"],
+      );
     } finally {
-      for (const worker of [first, second]) {
+      for (const worker of [first, second, third, fourth, recovered]) {
         if (!worker) continue;
         if (worker.child.exitCode === null && worker.child.signalCode === null)
           worker.child.kill("SIGKILL");

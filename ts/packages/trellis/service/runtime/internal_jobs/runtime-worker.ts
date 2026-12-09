@@ -489,6 +489,12 @@ export function startQueueWorkerLoop<TResult>(
                 ...job,
                 state: latestLifecycle.state,
                 tries: latestLifecycle.tries,
+                ...(latestLifecycle.maxTries !== undefined
+                  ? { maxTries: latestLifecycle.maxTries }
+                  : {}),
+                ...(latestLifecycle.error !== undefined
+                  ? { lastError: latestLifecycle.error }
+                  : {}),
               }
             : job;
           let outcome;
@@ -567,6 +573,12 @@ export function startQueueWorkerLoop<TResult>(
                     ...job,
                     state: latestLifecycle.state,
                     tries: latestLifecycle.tries,
+                    ...(latestLifecycle.maxTries !== undefined
+                      ? { maxTries: latestLifecycle.maxTries }
+                      : {}),
+                    ...(latestLifecycle.error !== undefined
+                      ? { lastError: latestLifecycle.error }
+                      : {}),
                   }
                 : job;
             }
@@ -1044,6 +1056,11 @@ export async function getLatestLifecycleEvent(
         continue;
       current = {
         ...event,
+        maxTries: event.maxTries ?? current.maxTries,
+        error:
+          event.eventType === "retried"
+            ? undefined
+            : (event.error ?? current.error),
         runSequence:
           event.eventType === "retried" ? msg.seq : current.runSequence,
         runEventType:
