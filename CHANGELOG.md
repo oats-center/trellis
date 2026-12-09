@@ -8,6 +8,13 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.103.1] - 2026-12-09
+
+### Fixed
+
+- **Job `retry.attempts` enforcement and DLQ settlement in TypeScript & Rust SDKs:** Enforced `tries >= maxTries` in `@oatscenter/trellis` and `trellis-rs` `JobManager`s when a handler returns a retryable error (`RetryJobError` / `JobProcessError::Retryable`) or when a worker crashes repeatedly across `maxTries` deliveries. Jobs that exhaust `retry.attempts` now immediately settle into `dead` (DLQ), release any keyed concurrency slot, and `ack` `JOBS_WORK` instead of emitting unbounded retries at the final backoff, while `Jobs.DeadLetters.Replay` continues to reset `tries: 0` with a fresh `maxTries` budget.
+- **Console job detail `Waited to start` duration:** Computed `Waited to start` on `/console/admin/jobs/[jobid]` from the current run's enqueue timestamp (`created`, or `retried` after an operator replay) to Try 1's pickup timestamp rather than the latest retry attempt's `startedAt`.
+
 ## [0.103.0] - 2026-12-08
 
 ### Added
