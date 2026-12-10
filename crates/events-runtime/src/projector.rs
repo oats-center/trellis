@@ -15,8 +15,8 @@ pub(crate) type EventMessageStream = trellis_rs::service::EventsMessageStream;
 
 const EVENT_STREAM: &str = "trellis";
 const EVENT_SUBJECT_WILDCARD: &str = "events.v1.>";
-/// Health heartbeats are owned by `TRELLIS_HEALTH` / `health.sqlite`; projecting
-/// every high-frequency heartbeat into `events.sqlite` would dominate event storage.
+/// Health heartbeats are owned by `TRELLIS_HEALTH` / `trellis_health`; projecting
+/// every high-frequency heartbeat into `trellis_events` would dominate event storage.
 pub(crate) const HEALTH_HEARTBEAT_SUBJECT: &str =
     trellis_runtime_apis::apis::trellis_health_v1::events::Heartbeat::SUBJECT;
 const PROJECTOR_BATCH_SIZE: usize = 100;
@@ -102,7 +102,7 @@ impl EventsProjectorHandle {
     }
 }
 
-/// Start projecting Trellis event messages into SQLite.
+/// Start projecting Trellis event messages into PostgreSQL.
 pub async fn start_events_projector(
     runtime: EventsRuntime,
     store: EventsStore,
@@ -113,10 +113,11 @@ pub async fn start_events_projector(
     })?;
     store
         .record_stream_bounds(first_sequence)
+        .await
         .map_err(|error| {
             ServerError::Internal(format!("failed to record Events retention bounds: {error}"))
         })?;
-    let consumer_name = projector_consumer_name(&store.projection_id().map_err(|error| {
+    let consumer_name = projector_consumer_name(&store.projection_id().await.map_err(|error| {
         ServerError::Internal(format!(
             "failed to resolve Events projection identity: {error}"
         ))
@@ -170,7 +171,7 @@ pub async fn start_events_projector(
                 .map(|info| info.stream_sequence)
                 .max()
             {
-                while let Err(error) = store.record_observed(observed) {
+                while let Err(error) = store.record_observed(observed).await {
                     retry(error, &mut backoff).await?;
                 }
                 backoff.succeeded();
@@ -241,7 +242,7 @@ async fn reconcile_unprojected(
     runtime: &EventsRuntime,
     store: &EventsStore,
 ) -> Result<(), EventsStoreError> {
-    while let Some(sequence) = store.next_unprojected_sequence()? {
+    while let Some(sequence) = store.next_unprojected_sequence().await? {
         match runtime.stream_message_subject(sequence).await {
             Ok(Some(subject))
                 if nats_subject_matches(EVENT_SUBJECT_WILDCARD, &subject)
@@ -249,7 +250,7 @@ async fn reconcile_unprojected(
             {
                 return Ok(());
             }
-            Ok(Some(_)) => store.skip_sequence(sequence)?,
+            Ok(Some(_)) => store.skip_sequence(sequence).await?,
             Ok(None) => {
                 let first_retained = match runtime.stream_bounds().await {
                     Ok((first_sequence, _)) => first_sequence,
@@ -264,7 +265,7 @@ async fn reconcile_unprojected(
                     missing_through,
                     "Events history is incomplete: the broker discarded unprojected events"
                 );
-                store.record_missing_history(missing_through)?;
+                store.record_missing_history(missing_through).await?;
             }
             Err(error) => {
                 tracing::warn!(%error, stream_sequence = sequence, "retrying Events retention check");
@@ -301,41 +302,23 @@ async fn verify_message(
         }
     };
     if message.subject.as_str() == HEALTH_HEARTBEAT_SUBJECT {
-        let skip_store = store.clone();
-        match tokio::task::spawn_blocking(move || skip_store.skip_sequence(stream_sequence)).await {
-            Ok(Ok(())) => {
+        match store.skip_sequence(stream_sequence).await {
+            Ok(()) => {
                 let _ = message.ack().await;
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 tracing::warn!(%error, subject = %message.subject, "retrying Events heartbeat skip");
                 let _ = message
                     .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
                     .await;
             }
-            Err(error) => {
-                return Err(ServerError::Internal(format!(
-                    "Events heartbeat skip task failed: {error}"
-                )));
-            }
         }
         return Ok(None);
     }
-    let existing_store = store.clone();
-    let already_projected = match tokio::task::spawn_blocking(move || {
-        existing_store.contains_stream_sequence(stream_sequence)
-    })
-    .await
-    {
-        Ok(Ok(already_projected)) => already_projected,
-        Ok(Err(error)) => {
-            tracing::warn!(%error, subject = %message.subject, "retrying Events duplicate check");
-            let _ = message
-                .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
-                .await;
-            return Ok(None);
-        }
+    let already_projected = match store.contains_stream_sequence(stream_sequence).await {
+        Ok(already_projected) => already_projected,
         Err(error) => {
-            tracing::warn!(%error, subject = %message.subject, "retrying Events duplicate-check task");
+            tracing::warn!(%error, subject = %message.subject, "retrying Events duplicate check");
             let _ = message
                 .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
                 .await;
@@ -369,24 +352,17 @@ async fn persist_message(store: EventsStore, message: jetstream::Message, event:
         )],
         "cancelled",
     );
-    match tokio::task::spawn_blocking(move || store.insert_event(&event)).await {
-        Ok(Ok(())) => {
+    match store.insert_event(&event).await {
+        Ok(()) => {
             let _ = message.ack().await;
             observation.finish("ok");
         }
-        Ok(Err(error)) => {
+        Err(error) => {
             tracing::warn!(%error, subject = %message.subject, "retrying Events persistence");
             let _ = message
                 .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
                 .await;
             observation.finish("retry");
-        }
-        Err(error) => {
-            tracing::warn!(%error, subject = %message.subject, "retrying Events persistence task");
-            let _ = message
-                .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
-                .await;
-            observation.finish("error");
         }
     }
 }

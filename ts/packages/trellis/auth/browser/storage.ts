@@ -34,6 +34,10 @@ export interface BrowserOAuthGrant {
   readonly oauthGrantId: string;
   readonly loginSessionId: string;
   readonly refreshToken: string;
+  /** Active workspace tenant ID bound to this grant, when known. */
+  readonly tenantId?: string;
+  /** Transport audience (tenant NATS account) bound to this grant, when known. */
+  readonly transportAudience?: string;
 }
 
 interface OAuthRecord {
@@ -251,10 +255,21 @@ export class BrowserSessionStore {
 
   /** Persist only a successor authenticated from this record's retained pin. */
   async retainTrust(owner: SessionAuthorityOwner): Promise<void> {
-    const trust = SessionAuthorityOwner.prototype.trustForCredential.call(
+    // Workspace tenants share the installation's issuer trust chain while
+    // using per-tenant transport audiences. Verify issuer/instance continuity
+    // against the owner's active audience, then retain the installation's
+    // root discovery audience so reopening custody matches `scope.account`.
+    const next = SessionAuthorityOwner.prototype.trustForCredential.call(
       owner,
-      this.trust,
+      {
+        ...this.trust,
+        account: owner.trustSnapshot.account,
+      },
     );
+    const trust: RuntimeAuthorizationTrust = {
+      ...next,
+      account: this.trust.account,
+    };
     const replacement = await recordTransaction(
       this.#database,
       "readwrite",

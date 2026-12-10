@@ -2,12 +2,10 @@
 // Real runtime, real Portal, real Console.
 
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { ulid } from "ulid";
 import { chromium } from "playwright";
+import { queryPostgresJson } from "../packages/trellis-testkit/src/postgres.ts";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
 
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
@@ -60,26 +58,15 @@ test("a user added in the Console on a fresh Trellis sets a password once from a
 
       // Waiting a day isn't practical, so the stored link says how long it
       // lasts: a day, not minutes.
-      const platform = readdirSync(runtime.workdir, { recursive: true })
-        .map(String)
-        .find((path) => path.endsWith("platform.sqlite"));
-      assert(platform, "the runtime keeps a platform database");
-      const database = new DatabaseSync(join(runtime.workdir, platform), {
-        readOnly: true,
-      });
-      try {
-        const stored = database
-          .prepare(
-            "SELECT f.expires_at - f.created_at AS lifetime FROM auth_account_flows f JOIN auth_provider_identities i ON i.principal_id=f.target_principal_id AND i.provider='local' WHERE i.provider_subject=? AND f.kind='password_reset'",
-          )
-          .all(username);
-        assert.deepEqual(
-          stored.map((row) => ({ ...row })),
-          [{ lifetime: 24 * 60 * 60 }],
-        );
-      } finally {
-        database.close();
-      }
+      const stored = await queryPostgresJson<{ lifetime: number }>(
+        runtime.postgresUrl,
+        "SELECT (f.expires_at - f.created_at)::int AS lifetime " +
+          "FROM trellis_platform.account_flows f " +
+          "JOIN trellis_platform.provider_identities i " +
+          "ON i.principal_id = f.target_principal_id AND i.provider = 'local' " +
+          `WHERE i.provider_subject = '${username}' AND f.kind = 'password_reset'`,
+      );
+      assert.deepEqual(stored, [{ lifetime: 24 * 60 * 60 }]);
 
       // The administrator who made the link signs out before it is used.
       const header = page.locator("header");

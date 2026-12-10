@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT last_projected_sequence\n            FROM trellis_jobs.jobs_projection_checkpoint\n            WHERE tenant_id = $1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "last_projected_sequence",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection_checkpoint",
+            "name": "last_projected_sequence"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "bd0b3ae497e16c6872e8f3a4dc1a164c9fe8aca3b5223aaf00b2fe24bb69d545"
+}

@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE trellis_jobs.jobs_projection\n            SET concurrency_key = $5,\n                concurrency_key_hash = $6,\n                concurrency_instance_id = $7,\n                concurrency_heartbeat_at = $8,\n                concurrency_lease_expires_at = $9,\n                concurrency_stale_takeover_count = $10,\n                queue_policy_outcome = $11,\n                queue_policy_reason = $12,\n                queue_policy_existing_job_id = $13,\n                queue_policy_replaced_job_id = $14\n            WHERE tenant_id = $1 AND service = $2 AND job_type = $3 AND id = $4\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "576eb3588d19f94ab322933faf0284fb3f49ca640da4521d8ab3dc36c1d406cd"
+}

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE trellis_health.health_projection_meta\n        SET last_stream_sequence = $2,\n            gap_detected = (gap_detected OR $3),\n            retained_from_ns = COALESCE(retained_from_ns, $4),\n            complete_since_ns = COALESCE(complete_since_ns, $4)\n        WHERE tenant_id = $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Bool",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "40ff668314f921bce65a98b093242582c273dc7e01fc046dee76fdcc98161faa"
+}

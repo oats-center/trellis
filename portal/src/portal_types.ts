@@ -40,6 +40,29 @@ export interface SignedInAs {
   email: string | null;
 }
 
+/** A workspace tenant the signed-in user can choose during sign-in. */
+export interface WorkspaceChoice {
+  tenantId: string;
+  title: string;
+  description?: string | null;
+}
+
+/**
+ * Workspace selection step shown when a signed-in user belongs to more
+ * than one workspace tenant or when `prompt=select_account` is requested.
+ */
+export interface WorkspaceSelection {
+  transaction: string;
+  clientId: string;
+  clientName: string | null;
+  name: string | null;
+  username: string | null;
+  email: string | null;
+  workspaces: WorkspaceChoice[];
+  /** Currently selected or previously active workspace ID, if any. */
+  selectedTenantId?: string | null;
+}
+
 /**
  * One step of a Device Code sign-in: continuing as the signed-in account,
  * typing the device's code, then confirming the device's details.

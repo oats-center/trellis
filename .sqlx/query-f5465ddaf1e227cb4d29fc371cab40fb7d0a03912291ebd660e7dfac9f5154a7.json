@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE trellis_events.consumer_dead_letters\n        SET original_stream = '',\n            original_sequence = 0,\n            event_id = NULL,\n            subject = '',\n            payload_bytes = ''::bytea,\n            headers_json = '{}'::jsonb,\n            api_id = NULL,\n            event_name = NULL,\n            context_digest = NULL,\n            verification_status = $3,\n            transitions = COALESCE(\n                (\n                    SELECT jsonb_agg(elem ORDER BY (elem->>'revision')::BIGINT)\n                    FROM jsonb_array_elements(trellis_events.consumer_dead_letters.transitions) AS elem\n                    WHERE (elem->>'journalSequence')::BIGINT > $4\n                ),\n                '[]'::jsonb\n            )\n        WHERE tenant_id = $1 AND id = $2\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f5465ddaf1e227cb4d29fc371cab40fb7d0a03912291ebd660e7dfac9f5154a7"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE trellis_health.health_transition_outbox\n            SET attempts = attempts + 1, last_error = $3\n            WHERE tenant_id = $1 AND event_id = $2\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f0242b4c5de310d5e88e01651963d9fb53a59a88dac5351227979401993d88b4"
+}

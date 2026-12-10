@@ -1,7 +1,7 @@
 # Trellis `0.100+` Review, Benchmarking & Implementation Plan
 
 **Initial baseline reviewed:** `1c962755efc1dc95e90658cc10f0d7b325a22eee` (`ci/pipeline-and-local-test-speed`, post `v0.100.0-rc.56`)
-**Current shipped release:** `v0.102.0` (`3e57b38da`, `2026-12-05`)
+**Current shipped release:** `v0.103.1` (`4227e12d7`, `2026-12-09`) + `v0.102.4` (`ce2757ea1`, `2026-12-08`)
 
 ---
 
@@ -13,13 +13,14 @@
      - **Phase 1 (`Chunks 0–4`, shipped in `v0.100.0`):** Compatibility-freeze blockers plus P1 security, data-loss, leak, and UI correctness fixes.
      - **Phase 2 (`Chunks 5–7`, shipped in `v0.101.0` + fixes in `v0.101.1`–`v0.101.3`):** Codegen tree-shaking, WASM state-machine consolidation, backend/driver seam preparation, persistent audit, online key rotation, bounded retention, CLI/Console operator parity, and file-based `NativeOAuthCustody`.
      - **Phase 3 (`Chunks 8–9`, shipped in `v0.102.0`):** Splitting the remaining TS/Portal monoliths (`core.ts`, `session.ts`, `portal/src/App.svelte`) and implementing **Native IDL `schedule` on `job`**.
-     - **Phase 4 (`Chunks 10–11`, shipped in `v0.102.0`):** Console & Portal UX overhaul, first-class Tenants foundation, per-instance settings UX, and permission-gated Resource Inspector.
-     - **Deferred Horizon (Keep Deferred For Now):** Actual PostgreSQL and S3 backend implementations, alternative KV/broker drivers, and remaining platform multipliers (`GitOps`, OCI mirrors, workspace/deployment-scoped admin capabilities, MCP).
+     - **Phase 4 (`Chunks 10–12`, shipped in `v0.102.0`–`v0.103.1`):** Console & Portal UX overhaul, first-class multi-environment Tenants (`TenantCells`), Workspace Admin RBAC, per-instance settings UX, Resource Inspector, reconnecting Live watch helpers, non-monotonic `trellis publish`, and enforced job retry-attempt caps.
+     - **Phase 5 (one phase, Active Plan):** **PostgreSQL 18+ as the only SQL backend** (SQLite removed, one-time clean break) and **active-active multi-replica HA** (`sqlx`), with shared-DB logical tenants + per-tenant NATS accounts so one installation runs identical workloads (e.g. `prod` and `staging`) at one root URL.
+     - **Deferred Horizon (Keep Deferred For Now):** S3-compatible `BlobStoreDriver` & direct transfers, alternative KV/broker drivers, and remaining platform multipliers (`GitOps`, OCI mirrors, deployment-scoped admin capabilities, MCP).
 2. **OS Keychain Custody Boundary (Settled):**
    - **OS keychain stays in the `trellis` CLI and out of the SDKs.**
    - Rust and TypeScript SDKs provide the hardened owner-only file-based `NativeOAuthCustody` implementation shipped in `v0.101.0` (and apps that want custom OS keychain/vault storage can implement `NativeOAuthCustody` directly).
-3. **Future Storage & Cloud Direction (Keep Deferred):**
-   - Near-future backends remain **PostgreSQL** (`tokio-postgres` + `deadpool-postgres` + `tokio-postgres-rustls`) and **S3-compatible object storage** (for `store` and large transfers), built on the Chunk 6 repository/driver seams when prioritized later.
+3. **Future Storage & Cloud Direction:**
+   - **PostgreSQL** is **Phase 5** below and replaces SQLite; **S3-compatible object storage** (for `store` and large transfers) remains deferred behind it.
 4. **Performance & Competitiveness Mandate:**
    - Every chunk touching a hot path, background loop, crypto/WASM boundary, storage path, or build/codegen pipeline **must run matched `--release` before/after benchmarks**.
    - Trellis does not need to beat unauthenticated plaintext HTTP at microbenchmarks, **but it must stay competitive with security-equivalent baselines (`--http-tls` mTLS + per-request Ed25519 request signing on Axum/Node)** given the "for free" features Trellis provides (two-layer Ed25519 session authority + revocation, schema validation, capability gates, retries/DLQ, live credit flow, correlation/OTLP).
@@ -395,7 +396,7 @@ _Goal: Ship first-class Trellis Tenants (shared NATS + DB with tenant-scoped RBA
    - Additive `v1` `Tenants.*` RPCs (`Tenants.List`, `Tenants.Get`, `Tenants.Create`, `Tenants.Update`, `Tenants.Delete`) and optional `tenantId` filter/assignment on deployments, APIs, resources, and roles.
 2. **Per-Instance Service Settings Selective Apply & Override Diffs:**
    - Auth already supports per-instance config overrides (`Config.Get`/`Config.Set` with `instanceId`).
-   - On multi-instance services, clicking **Save** prompts *"Apply to all instances, or only selected instance(s)?"*, and the Settings tab displays an inline **"Overrides active on N instances"** diff summary showing which fields differ per instance with one-click jump/clear.
+   - On multi-instance services, clicking **Save** prompts _"Apply to all instances, or only selected instance(s)?"_, and the Settings tab displays an inline **"Overrides active on N instances"** diff summary showing which fields differ per instance with one-click jump/clear.
 3. **Permission-Gated Resource Inspector (`KV`, `Store`, `State`):**
    - Read-only inspection gated by a dedicated admin capability (`trellis.auth.v1:resources.inspectData`).
    - Paginated key/object listing with prefix filter, size/revision/updated/TTL metadata, bounded `64 KiB` formatted JSON/UTF-8 text preview (binary badge for non-text blobs), and download support for `Store` objects.
@@ -410,7 +411,7 @@ _Goal: Ship first-class Trellis Tenants (shared NATS + DB with tenant-scoped RBA
   - Added `trellis.auth.v1:resources.inspectData` capability and additive `v1` `Resources.{ListEntries,GetEntry}` RPCs in `crates/runtime/src/platform/auth/resource_inspector.rs` backed by real NATS JetStream KV, Object Store, and shared `trellis_state` inspection with `64 KiB` preview cap and JSON/text/binary/empty classification.
 - [x] **Console Parity (`web/`):**
   - Added `/admin/tenants` management page wired to live `Tenants.*` RPCs.
-  - Upgraded `ParticipantSettings.svelte` with the multi-instance Save target prompt (*Every instance* vs *Selected instances*) and inline per-instance override diff summary on both deployment-wide and per-instance views.
+  - Upgraded `ParticipantSettings.svelte` with the multi-instance Save target prompt (_Every instance_ vs _Selected instances_) and inline per-instance override diff summary on both deployment-wide and per-instance views.
   - Added `ResourceInspector.svelte` panel on `/admin/resources` for `KV`, `Store`, and `State` resources gated by `resources.inspectData` (prefix filter, pagination, metadata, bounded `64 KiB` formatted preview, copy, and `Store` object download).
 - [x] **Verification:**
   - Rust unit tests (`platform::auth::tenants`, `platform::auth::resource_inspector`, `platform::auth::audit`), Console unit tests (`189/189`), `npm run browser:embedded`, and `RUSTUP_TOOLCHAIN=1.100.1 bash scripts/check.sh quick` (`lint`, `clippy` + `rust-width`, `typescript-checks` 0 errors/0 warnings, `build-fixtures`) all passed.
@@ -440,12 +441,168 @@ _Why needed: `v0.102.0` shipped only the Tenants data-model foundation (`auth_te
 
 ---
 
-## 8. Deferred Future Horizon (Keep Deferred For Now)
+## 8. Phase 5 — PostgreSQL-Only Runtime Storage & Active-Active Multi-Replica HA (Active Plan)
 
-Once Phase 4+ is complete, the following work streams remain deferred and build directly on the shipped `v0.100.0` + `v0.101.0` + `v0.102.0` seams:
+_Goal: make PostgreSQL 18+ the only SQL backend of `trellis-server`, written against Postgres directly, and run every replica active-active with no shared filesystem. SQLite is removed._
 
-1. **PostgreSQL Runtime Backend (`tokio-postgres` + `deadpool-postgres`):** Implement the Chunk 6 async domain repository traits with `postgres/` baseline migrations, advisory-locked schema upgrades, and `FOR UPDATE SKIP LOCKED` workers enabling multi-replica active-active `trellis-server` deployments—benchmarked head-to-head against SQLite and `--http-tls` + Postgres baselines.
-2. **S3-Compatible `BlobStoreDriver` & Direct Transfers:** Implement `store` resources and `presigned-https` `TransferGrant` streaming over S3/GCS/R2/MinIO—benchmarked via `tools/perf/transfer.ts` (`CPU core-s/GiB` and loaded Live p95) against NATS Object Store and raw HTTPS S3.
-3. **Optional Postgres/Cloud `KvDriver` & Alternative Brokers:** Back `State`, `Operations`, and `kv` resources with Postgres (`LISTEN/NOTIFY`) or Redis/DynamoDB, followed by optional cloud queue/pub-sub drivers where needed.
-4. **Remaining Platform Multipliers:** Declarative `trellis apply -f installation.toml --dry-run` GitOps, digest-verified OCI registry mirrors (`trellis registries mirror`), and a contract-native MCP server (`trellis mcp serve --app <agent-id>`). _(Workspace/deployment-scoped admin capabilities are now tracked in Chunk 12 above.)_
-5. **Full Post-`v0.102.0` `--release` Baseline Archive:** Capture a full multi-repeat `bench:runtime:suite` baseline archive (and optional idle-scheduler microbenchmark) on an idle host when benchmarking major backend work (such as Postgres or S3).
+### Human Rulings (2026-12-09)
+
+1. **PostgreSQL only.** SQLite is dropped as a runtime backend; there is no `kind` switch and no dual-dialect code.
+2. **Active-active multi-replica HA** is the target topology. This replaces the 2026-11-18 "backup, not HA" ruling.
+3. **Use Postgres features directly** where they make the code simpler or safer.
+4. **Minimum PostgreSQL 18.** CI tests 18 and 19. Nothing in 19 is required (see "Why 18").
+5. **A true breaking change, with nothing carried forward.** There is no earlier Trellis installation to migrate. `0.104.0` has no upgrade path from `0.100`–`0.103`, no `storage migrate`, no import of earlier exports or service bundles, no reader for earlier backup or export formats, and no diagnostics aimed at earlier configs. An earlier `config.toml` is simply an invalid config.
+6. **Formats restart at `1`.** The backup manifest is `FORMAT = 1` and the installation export `TRELLIS-INSTALL` is `FORMAT = 1` with record format `1`, each being the only version its reader accepts. Any other file format this phase changes restarts at `1` the same way. The five `V1` schema baselines are new.
+7. **Test and dev binaries come from `theseus-rs/postgresql-binaries`**, pinned and SHA-256 verified.
+8. **Phase 5 is one phase with one gate.** No existing server is upgraded and no release is cut until all of it is complete. The work items below are an order of work, not separately verified stages: the tree is built and tested once, at the end. Nothing is written only to keep an intermediate state working.
+9. **Tenants share one Postgres database (5 fixed schemas with `tenant_id` columns) while keeping per-tenant NATS accounts so identical workloads (`prod` and `staging`) run side-by-side on one installation.** There are no per-tenant databases, no per-tenant Postgres schemas, no per-tenant OAuth engines, and no `/t/<tenant>` URLs—every client connects to the single root URL, and each tenant's NATS account isolates identical RPC/Event subjects, KV/Object/Operation/State buckets, Jobs streams, and JetStream quotas without changing wire subjects or compiled services. Separate Trellis installations remain available when physical DB/process separation is wanted.
+10. **Trellis derives the tenant from the caller's session or credential.** Services and devices never supply a tenant ID or tenant URL (Auth derives `tenant_id` from their enrollment secret, identity key, or claim). Users sign in at the single root Portal, which asks only when a user belongs to more than one tenant on an unscoped client and binds the choice to the session (`extensions["trellis.tenant.v1"]`). Only administrative RPCs accept an explicit `tenantId`, and only from an administrator whose scope covers it.
+11. **One Console per installation**, which understands and respects the installation's tenants.
+12. **Queries and migrations use `sqlx`**: compile-time-checked queries in per-domain query modules, the committed `.sqlx/` metadata cache, async call sites, and the embedded `sqlx` migrator.
+
+### Why 18
+
+- 18 has been out since 2025-09-25 and gives the features this plan uses: `RETURNING OLD/NEW`, virtual generated columns, B-tree skip scan and asynchronous I/O.
+- 19 was released 2026-11-19. Its headline items (`REPACK CONCURRENTLY`, `WAIT FOR LSN`, `pg_stat_lock`, faster foreign-key checks, `GROUP BY ALL`, `pg_plan_advice`) are operational gains an operator gets by running 19; none changes how Trellis is written.
+- Hosted services had 19 only in preview at last check, so requiring it would exclude them.
+
+### Settled Design
+
+1. **Configuration and secrets**
+   - `[storage] url` is required in `config.toml`, with `max_connections`, `connect_timeout_ms`, `statement_timeout_ms`, `tls_mode` and `ca_cert_file`. One URL and one database per installation. Trellis connects to Postgres directly; connection poolers such as PgBouncer are not supported in this phase.
+   - The password lives in `secrets.toml` (`[postgres] password`) or a `password_file`; an inline URL password is redacted in `Debug`, logs and diagnostics.
+   - Non-loopback hosts verify TLS through `sqlx`'s rustls support with `ring`, the same TLS stack as the rest of Trellis. No `libpq`, no OpenSSL.
+   - The first platform start still creates missing keys in `secrets.toml` when the file is writable. There is no `init-secrets` command.
+   - `oauth_storage_key` stays in `secrets.toml`. Read-only multi-pod mounts rotate through `previous_oauth_storage_keys` plus `trellis-server secrets rotate-storage-key --reseal-only`.
+2. **`--dev`, `trellis-testkit`, and container packaging**
+   - `trellis-server --dev` starts a pinned Postgres from `theseus-rs/postgresql-binaries` (`unknown-linux-gnu` / `apple-darwin`, recorded in a single shared JSON pin file) beside its managed NATS, accepting `--local-postgres=<DIR>` (`TRELLIS_TEST_POSTGRES_DIR`) for pre-staged offline environments. Production always uses an operator-provided `[storage] url`.
+   - `trellis-testkit` (Rust and npm) does the same, and `xtask`'s artifact-only testkit verification bundle stages the pinned Postgres archive alongside `nats-server` so offline `verify-rust-test-package.sh` and `typescript-testkit-package` need no network access.
+   - Postgres is **not** baked into the production `Containerfile.release` image; `scripts/smoke-trellis-image.sh` starts a Postgres 18 container alongside the NATS container.
+3. **Schemas and multi-workload tenants (`prod` + `staging` on one instance)**
+   - Five fixed Postgres schemas: `trellis_{platform,webhooks,health,events,jobs}`. There are no per-tenant databases, no per-tenant Postgres schemas, no per-tenant OAuth engines, and no `/t/<tenant>` HTTP or subdomain routes.
+   - **Transport isolation via per-tenant NATS accounts:** Each workspace tenant retains its own NATS account (`A_default` on `secrets.nats.accounts.trellis`, additional tenants on `auth_tenants.nats_account_public_key` + `sealed_nats_*` pushed live via `$SYS.REQ.CLAIMS.UPDATE` with per-tenant JetStream quotas) and multi-account `AuthCallout` routing keyed by `transport_audience`. This lets `prod` and `staging` run unmodified compiled services with identical API IDs, RPC/Event subjects (`rpc.v1.<api>.*`, `events.v1.<api>.*`), resource buckets (`KV_*`, `OBJ_*`, `State`), and `JOBS` streams on the same `trellis-server` + `nats-server` with zero collisions (and sets up future `staging -> prod` promotion as a pure SQL metadata operation).
+   - **Composite `(tenant_id, ...)` SQL keys:** Every tenant-owned row carries `tenant_id`. So two tenants can install different versions of the same package/API simultaneously, contract and catalog tables key by `tenant_id`: `auth_accepted_apis(tenant_id, api_id)`, `auth_installed_participants(tenant_id, participant_id, revision)`, `auth_api_actions(tenant_id, api_id, generation, action_key)`, `auth_api_verification_snapshots`, `auth_capability_identities` / `group_members` / `actions` (`system` `trellis.*` capabilities live under `tenant_id = 'system'` and remain usable by all tenants), `auth_resources`, `auth_resource_binding_evidence`, and `trellis_events.events(tenant_id, stream_sequence)` (since each tenant's `TRELLIS_EVENTS` stream starts sequence numbers at `1`). Cross-tenant capability grants to non-`system` APIs are refused.
+   - **Session & credential tenant derivation at the single root URL:**
+     - Services and devices enroll/authenticate at root `/auth/service/{enroll,identity}` (or device activation); Auth resolves `tenant_id` from their enrollment secret, provisioned Ed25519 identity key, or waiting claim and sets `transport_audience` to that tenant's NATS account.
+     - Users sign in at the single root OAuth Portal: a tenant-scoped OAuth client selects its tenant automatically (requiring user membership); on an installation-wide client (`trellis.console`, `trellis.cli`, CIMD), a user in one tenant gets it automatically and a user in `> 1` tenants chooses at sign-in. `auth_login_sessions` stays installation-wide (so switching tenants does not re-prompt for credentials), while Auth records `tenant_id` on `auth_authorization_sessions`, `auth_oauth_grants`, and `auth_remembered_consent` (including their `(principal_id, client_id, tenant_id, binding_kind, binding_value, ...)` lookup keys and refresh-token rotation) and in `UnsignedSessionAuthority.extensions["trellis.tenant.v1"]` so every built-in RPC router reads the caller's tenant from `InvocationContext` with zero extra DB lookup.
+     - Non-admin multi-tenant users switch tenants in Console/CLI via OAuth re-selection (`prompt=select_account`); administrators keep explicit `tenantId` selection on administrative RPCs within `trellis.adminScope.v1` (refused for non-administrators).
+     - `trellis.tenant.v1` is a new signed session extension and `prompt=select_account` is a new OAuth prompt value (the handler knows `login` and `consent` today). `design/auth/auth-protocol.md` documents both, and the SDK verifiers are confirmed to ignore extensions they do not know.
+   - For each active tenant NATS account, each replica maintains one lightweight runtime NATS connection serving built-in RPC routers against the shared `PgPool` (scoped to that tenant), while one leased projector per tenant stream projects into `trellis_{events,jobs,health}` with `tenant_id`.
+   - **Global or tenant-owned:** the rule is what holds today. Whatever the root store holds for every cell stays installation-wide: users and their identities, login sessions, issuers and signing keys, sign-in policy and providers, themes, package registries, the tenant list, and installation TLS. Whatever each cell's Platform database holds becomes tenant-owned and keyed by `tenant_id`: deployments, instances, devices and their activations, enrollment secrets, service claims and updates, accepted APIs, installed participants, capabilities, resources, workspace roles and their assignments, tenant-scoped OAuth clients, OAuth authorization sessions/grants/remembered consent, and webhook endpoints. Built-in `trellis.*` rows live under `tenant_id = 'system'`. `design/core/postgres-storage.md` lists every table with its class.
+   - **Membership:** a user belongs to a tenant when they hold at least one active role assignment in it (`auth_role_assignments` through an active `auth_roles` row with that `tenant_id`). An installation administrator (holding an active `tenant_id = 'system'` administration role) belongs to every tenant, and workspace `trellis.adminScope.v1` is computed directly from `auth_role_assignments JOIN auth_roles` (`0.103`'s cross-SQLite `auth_tenant_admin_entitlements` cache is dropped). There is no separate membership table. `auth_roles.assign_to_new_users` applies only within the target `tenant_id` of a scoped `Users.Create` (and `default` on local self-sign-up; first-time OIDC sign-in assigns only roles matched by `auth_oidc_mapping_roles`), never across every tenant's roles.
+   - **Webhook intake** stays at the root `/webhooks/<service name>/<random id>`; the random ID is unique across the installation and the endpoint row gives the tenant.
+4. **Connections**
+   - Each replica holds one `sqlx` pool on a direct connection, with prepared statements cached.
+   - Runtime code still keeps no session state: no `LISTEN/NOTIFY` and no `SET search_path`. Queries name their fixed schema. That leaves pooler support as a small later addition.
+5. **Postgres features in use**
+   - `JSONB` for JSON that is queried or validated, with virtual generated columns and indexes where a field is filtered on. Signed or canonical payloads stay `TEXT`/`BYTEA` so their bytes never change.
+   - `BIGINT` epochs stay, because every domain model already carries `i64` times.
+   - Real foreign keys and `CHECK` constraints; `INSERT ... ON CONFLICT`, `RETURNING` (`OLD`/`NEW`) and `MERGE` replace read-then-write pairs.
+   - `FOR UPDATE SKIP LOCKED` for every work queue: webhook deliveries, job schedules, the enforcement outbox, service-update materialization.
+   - Unpartitioned B-tree-indexed tables with bounded ULID / `(tenant_id, stream_sequence)` batched range deletes for `events`, `auth_security_audit` (which must archive and Ed25519-sign rows into `auth_security_audit_archives` before deletion), `jobs`, and `webhooks`—preserving global `PRIMARY KEY (tenant_id, stream_sequence)` / `UNIQUE (tenant_id, event_id)` / `PRIMARY KEY (audit_id)` and foreign-key integrity without Postgres partition-key uniqueness restrictions.
+6. **Query layer**
+   - Today there are about 1,140 inline statements in 66 files, decoded by column position in about 1,600 places. All of it moves into per-domain query modules of named `async` functions; handlers and policy code contain no SQL.
+   - Each statement is a `sqlx::query_as!` checked against the schema at compile time and decoded into a named struct. `.sqlx/` is committed (refreshed via `cargo xtask sqlx-prepare` against a temporary `TestPostgres` database with all 5 schemas migrated) and CI fails when it is stale. `AGENTS.md` gains that one exception to "do not commit generated artifacts".
+   - Read-then-write pairs become single statements, the repeated exists/state/revision lookups become one helper per table, and the ~50 string-built statements use `QueryBuilder`.
+   - Every Platform write transaction runs at `SERIALIZABLE`, which matches what SQLite's single writer gave. SQLSTATE `40001` and `40P01` retry the whole transaction with the shared `Backoff` and `LogLimit`.
+   - A retried transaction body runs twice, so it may not publish to NATS, hand out generated key material or consume moved state. The port audits each one.
+7. **Migrations**
+   - The embedded `sqlx` migrator, one migration set per schema (`trellis_{platform,webhooks,health,events,jobs}`), each starting at a fresh `V1` baseline frozen at `0.104.0`. It replaces `refinery` and the hand-written history checks.
+   - Each schema's migrator sets `create_schemas` and records its history in `<schema>._sqlx_migrations` (both supported by `sqlx` 0.9.1), and relies on the migrator's own lock to serialize booting replicas. Migration files name their schema on every table, as the runtime queries do.
+   - Because old and new replicas overlap during a rolling upgrade, migrations after `0.104.0` are additive only; columns and tables are removed one release after the code stops using them. `0.105.0` adds the live test for this, since it needs an earlier Postgres build to upgrade from.
+8. **Active-active runtime**
+   - Every replica serves HTTP, OAuth, Portal, Auth-Callout, webhook intake and all built-in RPCs (across root and active tenant NATS accounts). The owner lease no longer gates requests.
+   - Built-in system live providers (`LiveProviderRole`) are exempted from `v0.103.0`'s single-instance attachment-less session supersession (retaining `> 24h` expired-session cleanup) so every replica's live providers stay admitted simultaneously without minting ephemeral pod `ServiceInstance` rows.
+   - Ordered JetStream projectors keep one leader per `(tenant, stream)` on the existing NATS KV lease, with standby takeover.
+   - Cross-replica signals and worker wake-ups go over NATS pub/sub, with a 30 s database sweep as the fallback when a hint is missed or NATS is briefly down.
+   - Per-process state, each with an owner:
+     - tenant NATS connections, issuer and storage-key caches: reload on a NATS control message, reconciled every 30 s;
+     - `preparing_operations`: a database fence on `auth_deployments`;
+     - service-update materialization: a `SKIP LOCKED` queue;
+     - finished service exports: a 1 h NATS Object Store spool plus a metadata row, so any replica serves the download;
+     - OIDC and CIMD caches: per replica, evicted by broadcast;
+     - startup NATS account JWT push and stream reconciliation: serialized across booting replicas by a short NATS KV bootstrap lease via `LeaseManager` (never holding an open Postgres transaction across NATS RPCs); runtime `Tenants.*` mutations push the updated account JWT from the committing replica before broadcasting `tenant_changed`.
+9. **Nothing on local disk**
+   - Signed audit archives are rows in `auth_security_audit_archives`.
+   - `generated` TLS (CA and leaf) is sealed in `auth_installation_tls` and shared by all replicas; pure-DB renewal takes `pg_advisory_xact_lock` / `SERIALIZABLE` so only one replica writes.
+10. **Backup, restore and installation export**
+    - Backup `FORMAT = 1`: a pure-Rust logical dump of the five schemas inside one `REPEATABLE READ` transaction, then the JetStream snapshots across the root and every tenant NATS account, then `secrets.toml`. No `pg_dump` binary. An interrupted restore can be rerun against the same broker for tenant streams as well as root streams (#256).
+    - The restore drill stays: after a restore, sign-in, a retained job and a stored object must work across tenants.
+    - Installation export `TRELLIS-INSTALL` `FORMAT = 1`: every tenant-owned record carries `tenant_id`, and the export covers every tenant's deployments and embedded service bundles from the shared database and reports each one (#257).
+    - `integration/fixtures/testkit/tests/upgrade.rs` upgrades in place from releases `0.104.0` and later only. While `0.104.0` is the newest release it runs the restart-on-the-same-build leg alone; the previous-release leg returns with `0.105.0`, together with the additive-migration rolling upgrade test.
+
+### Open Items
+
+- **`sqlx` and `cargo deny`.** Confirm at the gate that `sqlx` `0.9.1` with its `ring` rustls feature adds no second TLS stack and no duplicate crate versions across the workspace.
+
+### Open Issues and Phase 5
+
+_Issues stay open until their opener closes them. None of the first group is fixed in code this phase deletes._
+
+- **Gone with per-tenant databases, subdomains and the entitlement cache:** #261, #263 (database deletion), #264, #266, #267, #268.
+- **Requirements on code this phase rewrites:**
+  - #256: restore reruns cleanly for tenant streams.
+  - #257: installation export covers and reports every tenant's deployments.
+  - #262: tenant counts come from real columns in the shared tables.
+  - #263: tenant NATS account reconciliation is serialized, so a background pass cannot undo a lifecycle RPC.
+  - #270: audit archive rows carry `tenant_id`.
+- **Unrelated to storage or tenants' shape; fixed in the code as it is ported:** #254, #255, #258, #259, #260, #265, #269, #271.
+- **Separate:** #253.
+
+### Work Items (one phase, built and tested once at the end)
+
+_These are in a sensible order of work. None is a gate, and the tree need not build between them. Design and docs change with the code they describe._
+
+1. **Foundation**
+   - Capture the last SQLite `--release` `bench:runtime:suite` archive first; it is the comparison baseline and cannot be taken later.
+   - Add `sqlx` `0.9.1` (Postgres, `ring` rustls, macros, migrate).
+   - `[storage]` config, `[postgres]` secrets, redaction.
+   - The pool, the `40001`/`40P01` retry classifier, the per-schema migrators, `cargo xtask sqlx-prepare`.
+   - The shared Postgres pin file, `scripts/acquire-test-postgres.sh` (pinned `18.7.0` and `19.0.0` from `theseus-rs`), `TestPostgres` (one cluster per test binary, a database per test, a two-pool barrier helper), `--local-postgres` on `trellis-server --dev` and `trellis-testkit` (Rust and npm), and Postgres in `xtask`'s offline testkit bundle.
+2. **Schema**
+   - `V1` baselines for the five schemas, written for Postgres, with every table classified global, tenant-owned or `system` and tenant-owned tables keyed by `tenant_id` (`auth_tenant_admin_entitlements` is dropped).
+   - Includes `auth_security_audit_archives`, `auth_installation_tls` and the `preparing_operations` fence.
+3. **Query modules**
+   - Move every statement in the three runtime crates (about 1,140 in 66 files) out of handlers and policy code into per-domain modules of checked, `async` `sqlx` queries with typed rows; callers become `async` and the blocking-pool store offload goes.
+   - Events and Jobs behind `EventsRepository` and `JobsRepository`; a Postgres `HealthStore`; Platform and Webhooks.
+   - `SERIALIZABLE` Platform writes with retry; transaction bodies hold no effects outside the database.
+   - `SKIP LOCKED` claiming for schedules, webhook deliveries, the enforcement outbox and service-update materialization, woken over NATS.
+   - Remove `rusqlite`, `refinery`, the `sqlite-storage` feature and the SQLite migrations.
+4. **Tenants**
+   - Remove per-tenant databases, per-tenant OAuth engines and `/t/<tenant>` routing; keep per-tenant NATS accounts and multi-account callout routing.
+   - One NATS connection per tenant per replica serving the built-in routers against the shared pool; one leased projector per `(tenant, stream)`.
+   - Tenant from credentials for services and devices; Portal choice and `trellis.tenant.v1` for users; explicit `tenantId` for scoped administrators only; `--tenant` removed from ordinary CLI commands; one Console tenant switcher.
+5. **Active-active runtime**
+   - Supervisor and ownership changes, the live-provider supersession exemption, the bootstrap lease, NATS control and wake-up subjects, and the per-process state assignments above.
+   - Database-backed audit archives, shared generated TLS, cross-replica export downloads, `--reseal-only` key rotation.
+6. **Backup, restore and installation export**
+   - Backup `FORMAT = 1` and restore; the earlier backup reader and SQLite restore path are deleted.
+   - Installation export `TRELLIS-INSTALL` `FORMAT = 1` across all tenants; the format `1` and `2` readers and converters are deleted.
+7. **Docs**
+   - `design/core/postgres-storage.md` and `docs/src/routes/guides/running-trellis/postgres/+page.md`: sizing and connection limits, TLS, secrets and key rotation, multi-replica rollout, backups, and `prod` + `staging` tenants on one installation against separate installations.
+   - Remove SQLite and `/t/<tenant>` routing from the install, Podman (which gains a Postgres container), upkeep, tenants and upgrade guides, `config.example.toml`, `design/**` and the `llms-*.txt` files. `AGENTS.md`: the `.sqlx/` exception, `sqlx` migrations, and `0.104.0` named as the release where baselines and formats restart at `1`.
+
+### The Gate (run once, when all work items are done)
+
+- **Checks:** `bash scripts/check.sh quick` including the `.sqlx/` freshness check and `cargo deny check`; `cargo xtask install`.
+- **Existing suites on Postgres:** every Rust and TypeScript suite, with the ~30 test files that opened SQLite moved onto `TestPostgres`.
+- **Races, with two pools on one database:** zero duplicate schedule enqueues; no duplicate webhook delivery; refresh-token replay revokes the family; `Issuers.Rotate` serializes; `ServiceUpdates.Decide` compare-and-set holds.
+- **Tenants, live:** `prod` and `staging` in one installation run the same compiled service package, and two versions of it, at the single root URL with no RPC, event, KV, store, state, job, webhook or audit cross-talk.
+- **Two replicas, live** (two `trellis-server` processes, a 3-node NATS cluster, on Postgres 18 and 19):
+  1. `SIGTERM` rolling restart: in-flight requests finish, zero failed client requests.
+  2. `SIGKILL`: no stuck locks or corrupt state; clients recover by retry; projector leadership moves within the lease TTL.
+  3. `Watch` feeds on both replicas with no session supersession; shared generated TLS; tenant isolation holds on both.
+- **Recovery:** the restore drill across tenants, including a restore interrupted and rerun; installation export and import between two `0.104` installations followed by every OAuth and service flow; `upgrade.rs` restart-on-the-same-build leg.
+- **Packaging:** `scripts/smoke-trellis-image.sh` with a Postgres 18 container beside NATS; the harness and the two-replica lane wired into `scripts/check.sh` and the Pipeline.
+- **Benchmarks:** `--release` against the SQLite archive and the `--http-tls` baseline: runtime suite, transfers, login and resume latency, store write rates, pool memory and file descriptors, idle query rate.
+
+---
+
+## 9. Deferred Future Horizon (Keep Deferred Until After Phase 5)
+
+Once Phase 5 (PostgreSQL + Active-Active HA) is complete, the following work streams remain deferred:
+
+1. **S3-Compatible `BlobStoreDriver` & Direct Transfers:** Implement `store` resources and `presigned-https` `TransferGrant` streaming over S3/GCS/R2/MinIO—benchmarked via `tools/perf/transfer.ts` (`CPU core-s/GiB` and loaded Live p95) against NATS Object Store and raw HTTPS S3.
+2. **Optional Postgres/Cloud `KvDriver` & Alternative Brokers:** Back `State`, `Operations`, and `kv` resources with Postgres or Redis/DynamoDB, followed by optional cloud queue/pub-sub drivers where needed.
+3. **Stronger Tenant Isolation & Connection-Pooler Support:** Harden the separation between tenants inside one installation (Phase 5 isolates them by NATS account and by `tenant_id` in a shared database), and add tested PgBouncer-style pooler support if an operator needs it.
+4. **Remaining Platform Multipliers:** Declarative `trellis apply -f installation.toml --dry-run` GitOps, digest-verified OCI registry mirrors (`trellis registries mirror`), deployment-scoped (single-service) admin capabilities, and a contract-native MCP server (`trellis mcp serve --app <agent-id>`).

@@ -388,11 +388,18 @@ fn nats_new(args: &NatsNewArgs) -> miette::Result<()> {
 /// private runtime folder.
 fn nats_run(role: NatsRole, args: NatsRunArgs) -> miette::Result<()> {
     let paths = args.profile.paths(|name| std::env::var_os(name))?;
-    let (config, roots) = trellis_runtime::RuntimeConfig::load_from_path_with_defaults(
+    let (mut config, roots) = trellis_runtime::RuntimeConfig::load_from_path_with_defaults(
         &paths.config,
         paths.defaults(),
     )
     .into_diagnostic()?;
+    if let Some(instance) = config.secrets.instance_id.clone() {
+        config
+            .auth
+            .get_or_insert_with(Default::default)
+            .instance_id
+            .get_or_insert(instance);
+    }
     let nats = config
         .nats
         .as_ref()
@@ -541,9 +548,12 @@ pub(crate) fn installation_config(
         paths.defaults(),
     )
     .into_diagnostic()?;
-    if let (Some(auth), Some(instance)) = (config.auth.as_mut(), config.secrets.instance_id.clone())
-    {
-        auth.instance_id.get_or_insert(instance);
+    if let Some(instance) = config.secrets.instance_id.clone() {
+        config
+            .auth
+            .get_or_insert_with(Default::default)
+            .instance_id
+            .get_or_insert(instance);
     }
     Ok(config)
 }
@@ -837,11 +847,18 @@ fn pending_text(report: &serde_json::Value) -> String {
 /// Backs up an installation, running or stopped, while its NATS runs.
 pub(crate) async fn backup(args: BackupArgs) -> miette::Result<()> {
     let paths = args.profile.paths(|name| std::env::var_os(name))?;
-    let (config, roots) = trellis_runtime::RuntimeConfig::load_from_path_with_defaults(
+    let (mut config, roots) = trellis_runtime::RuntimeConfig::load_from_path_with_defaults(
         &paths.config,
         paths.defaults(),
     )
     .into_diagnostic()?;
+    if let Some(instance) = config.secrets.instance_id.clone() {
+        config
+            .auth
+            .get_or_insert_with(Default::default)
+            .instance_id
+            .get_or_insert(instance);
+    }
     let destination = std::path::absolute(&args.destination).into_diagnostic()?;
     let manifest =
         trellis_runtime::backup::backup(&config, &paths.config, &roots.data, &destination)
@@ -868,10 +885,11 @@ pub(crate) async fn backup(args: BackupArgs) -> miette::Result<()> {
 }
 
 /// Restores a backup into a stopped or fresh installation folder.
-pub(crate) fn restore(args: RestoreArgs) -> miette::Result<()> {
+pub(crate) async fn restore(args: RestoreArgs) -> miette::Result<()> {
     let paths = args.profile.paths(|name| std::env::var_os(name))?;
     let manifest =
         trellis_runtime::backup::restore(&args.source, &paths.config, paths.defaults(), args.force)
+            .await
             .into_diagnostic()?;
     let streams = manifest.streams().count();
     if args.format == OutputFormat::Json {
@@ -958,8 +976,9 @@ pub(crate) fn create_dev_installation(folder: &Path, host: Option<&str>) -> miet
         folder.join("config.toml"),
         format!(
             "# A development installation made by `trellis-server --dev`. Not for\n\
-            # production: Trellis runs its own NATS server here.\n\
+            # production: Trellis runs its own NATS and PostgreSQL servers here.\n\
             instance_name = \"Trellis development\"\n\n\
+            [storage]\nmanaged = true\nurl = \"postgres://trellis@127.0.0.1:5432/trellis\"\n\n\
             [http]\npublic_origin = \"{origin}\"\nport = {trellis}\nbind_address = \"{bind}\"\n\
             nats_websocket_upstream = \"127.0.0.1:{websocket}\"\n\n\
             [http.transport]\n{transport}\n\n\

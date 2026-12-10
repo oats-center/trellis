@@ -1,11 +1,10 @@
 //! Local presentation data, independent of login identity and authorization.
 
-use crate::platform::auth::sqlite::Connection;
-use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
 use trellis_runtime_apis::AuthUserProfileUpdateRequest;
 
-use super::AuthError;
+use super::postgres::{changed_since, AuthError};
 
 /// Only validated standard presentation claims are retained per linked identity.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -83,6 +82,32 @@ impl VerifiedProfile {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    given_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    family_name: Option<String>,
+    display_source: String,
+    given_source: String,
+    family_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    email_verified: bool,
+    email_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    picture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    picture_provider: Option<String>,
+    revision: u64,
+    updated_at: i64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Profile {
     pub(super) display_name: String,
@@ -105,107 +130,104 @@ pub(super) struct Profile {
 /// The name shown for someone who has neither set one nor been given one by
 /// their sign-in provider: their username, which people recognise, and the
 /// principal ID only for an account without one.
-fn default_name(connection: &Connection, principal: &str) -> Result<String, AuthError> {
-    let username: Option<String> = connection
-        .query_row(
-            "SELECT coalesce((SELECT normalized_username \
-            FROM auth_local_credentials \
-            WHERE principal_id=?1),(SELECT provider_subject \
-            FROM auth_provider_identities \
-            WHERE principal_id=?1 \
-            AND provider='local'))",
-            [principal],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
+async fn default_name(conn: &mut PgConnection, principal: &str) -> Result<String, AuthError> {
+    let username: Option<String> = sqlx::query_scalar(
+        "SELECT coalesce(
+            (SELECT normalized_username FROM trellis_platform.local_credentials WHERE principal_id = $1),
+            (SELECT provider_subject FROM trellis_platform.provider_identities WHERE principal_id = $1 AND provider = 'local')
+        )",
+    )
+    .bind(principal)
+    .fetch_optional(conn)
+    .await?
+    .flatten();
     Ok(username.unwrap_or_else(|| principal.to_owned()))
 }
 
-pub(super) fn read(connection: &Connection, principal: &str) -> Result<Profile, AuthError> {
-    let fallback = default_name(connection, principal)?;
+pub(super) async fn read(conn: &mut PgConnection, principal: &str) -> Result<Profile, AuthError> {
+    let fallback = default_name(conn, principal).await?;
     // A default name is never stored, so it follows the username.
-    Ok(connection
-        .query_row(
-            "SELECT coalesce(CASE display_name_source \
-            WHEN 'default' THEN NULL \
-            ELSE display_name END,?2),given_name,family_name,\
-            display_name_source,given_name_source,family_name_source,email,\
-            email_verified,email_source,email_provider_id,oidc_picture_url,\
-            picture_provider_id,version \
-            FROM auth_user_profiles \
-            WHERE principal_id=?1",
-            rusqlite::params![principal, fallback],
-            |row| {
-                Ok(Profile {
-                    display_name: row.get(0)?,
-                    given_name: row.get(1)?,
-                    family_name: row.get(2)?,
-                    display_source: row.get(3)?,
-                    given_source: row.get(4)?,
-                    family_source: row.get(5)?,
-                    email: row.get(6)?,
-                    email_verified: row.get(7)?,
-                    email_source: row.get(8)?,
-                    email_provider: row.get(9)?,
-                    picture: row.get(10)?,
-                    picture_provider: row.get(11)?,
-                    revision: row.get(12)?,
-                })
-            },
-        )
-        .optional()?
-        .unwrap_or(Profile {
-            display_name: fallback,
-            given_name: None,
-            family_name: None,
-            display_source: "default".into(),
-            given_source: "unset".into(),
-            family_source: "unset".into(),
-            email: None,
-            email_verified: false,
-            email_source: "unset".into(),
-            email_provider: None,
-            picture: None,
-            picture_provider: creation_provider(connection, principal)?,
-            revision: 1,
-        }))
+    let stored: Option<Option<serde_json::Value>> = sqlx::query_scalar(
+        "SELECT profile_json FROM trellis_platform.principals WHERE principal_id = $1",
+    )
+    .bind(principal)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(Some(value)) = stored {
+        let profile: StoredProfile = serde_json::from_value(value)?;
+        let display_name = if profile.display_source == "default" {
+            fallback
+        } else {
+            profile.display_name.unwrap_or(fallback)
+        };
+        return Ok(Profile {
+            display_name,
+            given_name: profile.given_name,
+            family_name: profile.family_name,
+            display_source: profile.display_source,
+            given_source: profile.given_source,
+            family_source: profile.family_source,
+            email: profile.email,
+            email_verified: profile.email_verified,
+            email_source: profile.email_source,
+            email_provider: profile.email_provider,
+            picture: profile.picture,
+            picture_provider: profile.picture_provider,
+            revision: profile.revision,
+        });
+    }
+    Ok(Profile {
+        display_name: fallback,
+        given_name: None,
+        family_name: None,
+        display_source: "default".into(),
+        given_source: "unset".into(),
+        family_source: "unset".into(),
+        email: None,
+        email_verified: false,
+        email_source: "unset".into(),
+        email_provider: None,
+        picture: None,
+        picture_provider: creation_provider(conn, principal).await?,
+        revision: 1,
+    })
 }
 
 /// The OIDC sign-in an account was created with, whose picture it shows
 /// until its owner chooses another. An account with a password was not, and
 /// shows its Gravatar. This applies only before the profile is first stored.
-fn creation_provider(
-    connection: &Connection,
+async fn creation_provider(
+    conn: &mut PgConnection,
     principal: &str,
 ) -> Result<Option<String>, AuthError> {
-    Ok(connection
-        .query_row(
-            "SELECT i.provider FROM auth_provider_identities i \
-            JOIN auth_oidc_providers p ON p.provider_id=i.provider \
-            WHERE i.principal_id=?1 \
-            AND NOT EXISTS(SELECT 1 FROM auth_local_credentials \
-            WHERE principal_id=?1) \
-            ORDER BY i.linked_at,i.identity_id LIMIT 1",
-            [principal],
-            |row| row.get(0),
-        )
-        .optional()?)
+    let provider: Option<String> = sqlx::query_scalar(
+        "SELECT i.provider \
+         FROM trellis_platform.provider_identities i \
+         JOIN trellis_platform.oidc_providers p ON p.provider_id = i.provider \
+         WHERE i.principal_id = $1 \
+           AND NOT EXISTS(SELECT 1 FROM trellis_platform.local_credentials WHERE principal_id = $1) \
+         ORDER BY i.linked_at, i.identity_id \
+         LIMIT 1",
+    )
+    .bind(principal)
+    .fetch_optional(conn)
+    .await?;
+    Ok(provider)
 }
 
 /// Recompute nonmanual fields from verified, still-linked identities and apply
 /// explicit owner/admin choices. The caller owns the aggregate transaction.
-pub(super) fn write(
-    connection: &Connection,
+pub(super) async fn write(
+    conn: &mut PgConnection,
     principal: &str,
     patch: Option<&AuthUserProfileUpdateRequest>,
     now: i64,
 ) -> Result<Profile, AuthError> {
-    let mut current = read(connection, principal)?;
+    let mut current = read(conn, principal).await?;
     let before = current.clone();
     if let Some(patch) = patch {
         if current.revision != patch.expected_revision.0 .0 {
-            return Err(super::sqlite::changed_since(
+            return Err(changed_since(
                 &format!("profile of user {principal}"),
                 patch.expected_revision.0 .0,
             ));
@@ -266,12 +288,14 @@ pub(super) fn write(
         }
         if let Some(provider) = &patch.picture_provider_id {
             let provider = provider.to_string();
-            let linked: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM auth_provider_identities \
-                WHERE principal_id=?1 AND provider=?2)",
-                params![principal, provider],
-                |row| row.get(0),
-            )?;
+            let linked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM trellis_platform.provider_identities \
+                 WHERE principal_id = $1 AND provider = $2)",
+            )
+            .bind(principal)
+            .bind(&provider)
+            .fetch_one(&mut *conn)
+            .await?;
             if !linked {
                 return Err(AuthError::Invalid(
                     "the picture can come only from an OIDC sign-in linked to this account".into(),
@@ -283,22 +307,22 @@ pub(super) fn write(
             current.picture_provider = None;
         }
     }
-    let mut profiles = connection.prepare(
-        "SELECT i.provider,i.profile_json \
-        FROM auth_provider_identities i \
-        JOIN auth_oidc_providers p ON p.provider_id=i.provider \
-        WHERE i.principal_id=?1 \
-        AND p.state='active' \
-        AND i.profile_json IS NOT NULL \
-        ORDER BY i.last_seen_at DESC,i.identity_id DESC",
-    )?;
+    let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT i.provider, i.profile_json \
+         FROM trellis_platform.provider_identities i \
+         JOIN trellis_platform.oidc_providers p ON p.provider_id = i.provider \
+         WHERE i.principal_id = $1 \
+           AND p.state = 'active' \
+           AND i.profile_json IS NOT NULL \
+         ORDER BY i.last_seen_at DESC, i.identity_id DESC",
+    )
+    .bind(principal)
+    .fetch_all(&mut *conn)
+    .await?;
     let mut upstream = VerifiedProfile::default();
     let mut email_provider = None;
-    for row in profiles.query_map([principal], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })? {
-        let (provider, json) = row?;
-        let profile: VerifiedProfile = serde_json::from_str(&json)?;
+    for (provider, json) in rows {
+        let profile: VerifiedProfile = serde_json::from_value(json)?;
         let retained_verification = upstream.email.as_ref().map(|_| upstream.email_verified);
         if upstream.email.is_none() && profile.email.is_some() {
             email_provider = Some(provider);
@@ -317,7 +341,7 @@ pub(super) fn write(
         .into();
         current.display_name = match upstream.name {
             Some(name) => name,
-            None => default_name(connection, principal)?,
+            None => default_name(conn, principal).await?,
         };
     }
     if current.given_source != "manual" {
@@ -351,110 +375,100 @@ pub(super) fn write(
     }
     // The chosen provider's picture. Unlinking it, or turning the provider
     // off, returns the account to its Gravatar.
-    let chosen = match &current.picture_provider {
-        Some(provider) => connection
-            .query_row(
-                "SELECT i.profile_json FROM auth_provider_identities i \
-                JOIN auth_oidc_providers p ON p.provider_id=i.provider \
-                WHERE i.principal_id=?1 AND i.provider=?2 AND p.state='active'",
-                params![principal, provider],
-                |row| row.get::<_, Option<String>>(0),
+    let chosen: Option<Option<serde_json::Value>> = match &current.picture_provider {
+        Some(provider) => {
+            sqlx::query_scalar(
+                "SELECT i.profile_json \
+             FROM trellis_platform.provider_identities i \
+             JOIN trellis_platform.oidc_providers p ON p.provider_id = i.provider \
+             WHERE i.principal_id = $1 AND i.provider = $2 AND p.state = 'active'",
             )
-            .optional()?,
+            .bind(principal)
+            .bind(provider)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
         None => None,
     };
     if chosen.is_none() {
         current.picture_provider = None;
     }
     current.picture = match chosen.flatten() {
-        Some(json) => serde_json::from_str::<VerifiedProfile>(&json)?.picture,
+        Some(json) => serde_json::from_value::<VerifiedProfile>(json)?.picture,
         None => None,
     };
     if current != before {
         current.revision += 1;
-        connection.execute(
-            "DELETE FROM auth_avatar_cache WHERE principal_id=?1",
-            [principal],
-        )?;
-        connection.execute(
-            "INSERT INTO auth_user_profiles(principal_id,display_name,given_name,\
-            family_name,display_name_source,given_name_source,family_name_source,\
-            email,email_verified,email_source,email_provider_id,oidc_picture_url,\
-            picture_provider_id,created_at,updated_at,version) \
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?15) \
-            ON CONFLICT(principal_id) \
-            DO UPDATE SET display_name=excluded.display_name,\
-            given_name=excluded.given_name,family_name=excluded.family_name,\
-            display_name_source=excluded.display_name_source,\
-            given_name_source=excluded.given_name_source,\
-            family_name_source=excluded.family_name_source,email=excluded.email,\
-            email_verified=excluded.email_verified,\
-            email_source=excluded.email_source,\
-            email_provider_id=excluded.email_provider_id,\
-            oidc_picture_url=excluded.oidc_picture_url,\
-            picture_provider_id=excluded.picture_provider_id,\
-            updated_at=excluded.updated_at,version=excluded.version",
-            params![
-                principal,
-                (current.display_source != "default").then_some(&current.display_name),
-                current.given_name,
-                current.family_name,
-                current.display_source,
-                current.given_source,
-                current.family_source,
-                current.email,
-                current.email_verified,
-                current.email_source,
-                current.email_provider,
-                current.picture,
-                current.picture_provider,
-                now,
-                current.revision
-            ],
-        )?;
+        let stored = StoredProfile {
+            display_name: (current.display_source != "default")
+                .then(|| current.display_name.clone()),
+            given_name: current.given_name.clone(),
+            family_name: current.family_name.clone(),
+            display_source: current.display_source.clone(),
+            given_source: current.given_source.clone(),
+            family_source: current.family_source.clone(),
+            email: current.email.clone(),
+            email_verified: current.email_verified,
+            email_source: current.email_source.clone(),
+            email_provider: current.email_provider.clone(),
+            picture: current.picture.clone(),
+            picture_provider: current.picture_provider.clone(),
+            revision: current.revision,
+            updated_at: now,
+        };
+        let stored_json = serde_json::to_value(&stored)?;
+        sqlx::query(
+            "UPDATE trellis_platform.principals \
+             SET profile_json = $1, avatar_cache_json = NULL, avatar_bytes = NULL \
+             WHERE principal_id = $2",
+        )
+        .bind(&stored_json)
+        .bind(principal)
+        .execute(conn)
+        .await?;
     }
     Ok(current)
 }
 
 /// Called only after the authenticated subject has been linked/rechecked in the
 /// same login/link transaction. Missing claims preserve that identity's snapshot.
-pub(super) fn ingest(
-    connection: &Connection,
+pub(super) async fn ingest(
+    conn: &mut PgConnection,
     principal: &str,
     provider: &str,
     subject: &str,
     verified: &VerifiedProfile,
     now: i64,
 ) -> Result<(), AuthError> {
-    let retained: Option<String> = connection
-        .query_row(
-            "SELECT profile_json \
-            FROM auth_provider_identities \
-            WHERE principal_id=?1 \
-            AND provider=?2 AND provider_subject=?3",
-            params![principal, provider, subject],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or(AuthError::Denied)?;
+    let retained: Option<Option<serde_json::Value>> = sqlx::query_scalar(
+        "SELECT profile_json \
+         FROM trellis_platform.provider_identities \
+         WHERE principal_id = $1 AND provider = $2 AND provider_subject = $3",
+    )
+    .bind(principal)
+    .bind(provider)
+    .bind(subject)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let retained = retained.ok_or(AuthError::Denied)?;
     let mut profile = verified.clone();
     if let Some(retained) = retained {
-        profile.fill(serde_json::from_str(&retained)?);
+        profile.fill(serde_json::from_value(retained)?);
     }
-    connection.execute(
-        "UPDATE auth_provider_identities \
-        SET profile_json=?1,last_seen_at=?2 \
-        WHERE principal_id=?3 \
-        AND provider=?4 AND provider_subject=?5",
-        params![
-            serde_json::to_string(&profile)?,
-            now,
-            principal,
-            provider,
-            subject
-        ],
-    )?;
-    write(connection, principal, None, now)?;
+    let profile_json = serde_json::to_value(&profile)?;
+    sqlx::query(
+        "UPDATE trellis_platform.provider_identities \
+         SET profile_json = $1, last_seen_at = $2 \
+         WHERE principal_id = $3 AND provider = $4 AND provider_subject = $5",
+    )
+    .bind(&profile_json)
+    .bind(now)
+    .bind(principal)
+    .bind(provider)
+    .bind(subject)
+    .execute(&mut *conn)
+    .await?;
+    write(conn, principal, None, now).await?;
     Ok(())
 }
 

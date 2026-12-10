@@ -73,6 +73,7 @@ impl JobsQuery {
             .map_err(|details| JobsQueryError::ProjectionStore { details })
     }
 
+    /// Lists active schedules matching `request`.
     pub async fn list_schedules(
         &self,
         request: &JobsListSchedulesRequest,
@@ -84,21 +85,14 @@ impl JobsQuery {
             paused: request.paused,
             include_inactive: false,
         };
-        let store = self.store.clone();
-        let rows = tokio::task::spawn_blocking(move || store.list_schedules(&filter))
-            .await
-            .map_err(|error| JobsQueryError::ProjectionStore {
-                details: error.to_string(),
-            })?
-            .map_err(|error| JobsQueryError::ProjectionStore {
-                details: error.to_string(),
-            })?;
+        let rows = self.store.list_schedules(&filter).await?;
         Ok(JobsListSchedulesResponse {
             schedules: rows.into_iter().map(record_to_wire).collect(),
             extra: Default::default(),
         })
     }
 
+    /// Fetches one schedule by `(service, job_type, deployment_id)`.
     pub async fn inspect_schedule(
         &self,
         request: &JobsScheduleKeyRequest,
@@ -117,6 +111,7 @@ impl JobsQuery {
         })
     }
 
+    /// Pauses an active schedule.
     pub async fn pause_schedule(
         &self,
         request: &JobsScheduleKeyRequest,
@@ -124,6 +119,7 @@ impl JobsQuery {
         self.set_schedule_paused(request, true).await
     }
 
+    /// Resumes a paused schedule.
     pub async fn resume_schedule(
         &self,
         request: &JobsScheduleKeyRequest,
@@ -152,33 +148,20 @@ impl JobsQuery {
             });
         }
         let now_ms = now_epoch_ms();
-        let store = self.store.clone();
-        let deployment_id = current.deployment_id.clone();
-        let job_type = current.job_type.clone();
-        let updated = tokio::task::spawn_blocking(move || {
-            store.set_schedule_paused(&deployment_id, &job_type, paused, now_ms)
-        })
-        .await
-        .map_err(|error| JobsQueryError::ProjectionStore {
-            details: error.to_string(),
-        })?
-        .map_err(|error| match error {
-            crate::storage::SqliteJobsStoreError::Validation { field, details } => {
-                JobsQueryError::Validation { field, details }
-            }
-            other => JobsQueryError::ProjectionStore {
-                details: other.to_string(),
-            },
-        })?
-        .ok_or_else(|| JobsQueryError::JobNotFound {
-            key: format!("{}:{}", request.service, request.job_type),
-        })?;
+        let updated = self
+            .store
+            .set_schedule_paused(&current.deployment_id, &current.job_type, paused, now_ms)
+            .await?
+            .ok_or_else(|| JobsQueryError::JobNotFound {
+                key: format!("{}:{}", request.service, request.job_type),
+            })?;
         Ok(JobsScheduleResponse {
             schedule: record_to_wire(updated),
             extra: Default::default(),
         })
     }
 
+    /// Manually triggers one immediate execution of an active schedule.
     pub async fn trigger_schedule(
         &self,
         request: &JobsTriggerScheduleRequest,
@@ -205,31 +188,16 @@ impl JobsQuery {
                 subject: current.publish_prefix.clone(),
                 details,
             })?;
-        let store = self.store.clone();
-        let deployment_id = current.deployment_id.clone();
-        let job_type = current.job_type.clone();
-        let job_id_for_store = job_id.clone();
-        let updated = tokio::task::spawn_blocking(move || {
-            store.record_schedule_manual_trigger(
-                &deployment_id,
-                &job_type,
-                &job_id_for_store,
+        let updated = self
+            .store
+            .record_schedule_manual_trigger(
+                &current.deployment_id,
+                &current.job_type,
+                &job_id,
                 now_ms,
             )
-        })
-        .await
-        .map_err(|error| JobsQueryError::ProjectionStore {
-            details: error.to_string(),
-        })?
-        .map_err(|error| match error {
-            crate::storage::SqliteJobsStoreError::Validation { field, details } => {
-                JobsQueryError::Validation { field, details }
-            }
-            other => JobsQueryError::ProjectionStore {
-                details: other.to_string(),
-            },
-        })?
-        .unwrap_or(current);
+            .await?
+            .unwrap_or(current);
         Ok(JobsTriggerScheduleResponse {
             job_id,
             schedule: record_to_wire(updated),
@@ -237,6 +205,7 @@ impl JobsQuery {
         })
     }
 
+    /// Applies an operator cadence override to an active schedule.
     pub async fn override_schedule(
         &self,
         request: &JobsOverrideScheduleRequest,
@@ -268,8 +237,7 @@ impl JobsQuery {
                     details: "cannot specify both cron and everyMs".into(),
                 });
             }
-            (None, Some(every_ms), Some(_)) => {
-                let _ = every_ms;
+            (None, Some(_every_ms), Some(_)) => {
                 return Err(JobsQueryError::Validation {
                     field: "timezone",
                     details: "timezone cannot be combined with everyMs".into(),
@@ -317,40 +285,27 @@ impl JobsQuery {
         };
 
         let now_ms = now_epoch_ms();
-        let store = self.store.clone();
-        let deployment_id = current.deployment_id.clone();
-        let job_type = current.job_type.clone();
-        let updated = tokio::task::spawn_blocking(move || {
-            store.set_schedule_override(
-                &deployment_id,
-                &job_type,
+        let updated = self
+            .store
+            .set_schedule_override(
+                &current.deployment_id,
+                &current.job_type,
                 override_cron,
                 override_timezone,
                 override_every_ms,
                 now_ms,
             )
-        })
-        .await
-        .map_err(|error| JobsQueryError::ProjectionStore {
-            details: error.to_string(),
-        })?
-        .map_err(|error| match error {
-            crate::storage::SqliteJobsStoreError::Validation { field, details } => {
-                JobsQueryError::Validation { field, details }
-            }
-            other => JobsQueryError::ProjectionStore {
-                details: other.to_string(),
-            },
-        })?
-        .ok_or_else(|| JobsQueryError::JobNotFound {
-            key: format!("{}:{}", request.service, request.job_type),
-        })?;
+            .await?
+            .ok_or_else(|| JobsQueryError::JobNotFound {
+                key: format!("{}:{}", request.service, request.job_type),
+            })?;
         Ok(JobsScheduleResponse {
             schedule: record_to_wire(updated),
             extra: Default::default(),
         })
     }
 
+    /// Resets any operator cadence override back to the contract default.
     pub async fn reset_schedule(
         &self,
         request: &JobsScheduleKeyRequest,
@@ -371,27 +326,13 @@ impl JobsQuery {
             });
         }
         let now_ms = now_epoch_ms();
-        let store = self.store.clone();
-        let deployment_id = current.deployment_id.clone();
-        let job_type = current.job_type.clone();
-        let updated = tokio::task::spawn_blocking(move || {
-            store.reset_schedule_override(&deployment_id, &job_type, now_ms)
-        })
-        .await
-        .map_err(|error| JobsQueryError::ProjectionStore {
-            details: error.to_string(),
-        })?
-        .map_err(|error| match error {
-            crate::storage::SqliteJobsStoreError::Validation { field, details } => {
-                JobsQueryError::Validation { field, details }
-            }
-            other => JobsQueryError::ProjectionStore {
-                details: other.to_string(),
-            },
-        })?
-        .ok_or_else(|| JobsQueryError::JobNotFound {
-            key: format!("{}:{}", request.service, request.job_type),
-        })?;
+        let updated = self
+            .store
+            .reset_schedule_override(&current.deployment_id, &current.job_type, now_ms)
+            .await?
+            .ok_or_else(|| JobsQueryError::JobNotFound {
+                key: format!("{}:{}", request.service, request.job_type),
+            })?;
         Ok(JobsScheduleResponse {
             schedule: record_to_wire(updated),
             extra: Default::default(),
@@ -404,27 +345,11 @@ impl JobsQuery {
         job_type: &str,
         deployment_id: Option<&str>,
     ) -> Result<JobScheduleRecord, JobsQueryError> {
-        let store = self.store.clone();
-        let service_owned = service.to_owned();
-        let job_type_owned = job_type.to_owned();
-        let deployment_owned = deployment_id.map(str::to_owned);
-        tokio::task::spawn_blocking(move || {
-            store.get_schedule(&service_owned, &job_type_owned, deployment_owned.as_deref())
-        })
-        .await
-        .map_err(|error| JobsQueryError::ProjectionStore {
-            details: error.to_string(),
-        })?
-        .map_err(|error| match error {
-            crate::storage::SqliteJobsStoreError::Validation { field, details } => {
-                JobsQueryError::Validation { field, details }
-            }
-            other => JobsQueryError::ProjectionStore {
-                details: other.to_string(),
-            },
-        })?
-        .ok_or_else(|| JobsQueryError::JobNotFound {
-            key: format!("{service}:{job_type}"),
-        })
+        self.store
+            .get_schedule(service, job_type, deployment_id)
+            .await?
+            .ok_or_else(|| JobsQueryError::JobNotFound {
+                key: format!("{service}:{job_type}"),
+            })
     }
 }

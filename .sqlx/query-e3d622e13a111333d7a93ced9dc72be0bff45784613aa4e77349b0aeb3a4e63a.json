@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH claimed AS (\n                SELECT attempt_id\n                FROM trellis_webhooks.webhook_attempts\n                WHERE tenant_id = $1\n                  AND attempt_id = $2\n                  AND outcome = 'pending'\n                  AND (claimed_until IS NULL OR claimed_until <= $3)\n                FOR UPDATE SKIP LOCKED\n            )\n            UPDATE trellis_webhooks.webhook_attempts AS a\n            SET claimed_until = $4,\n                updated_at = $3\n            FROM claimed\n            WHERE a.tenant_id = $1\n              AND a.attempt_id = claimed.attempt_id\n            RETURNING a.attempt_id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attempt_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_webhooks.webhook_attempts",
+            "name": "attempt_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e3d622e13a111333d7a93ced9dc72be0bff45784613aa4e77349b0aeb3a4e63a"
+}

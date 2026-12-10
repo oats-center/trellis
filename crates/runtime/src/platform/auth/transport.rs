@@ -3,8 +3,7 @@
 use std::collections::BTreeSet;
 use trellis_protocol::transfer;
 
-use crate::platform::auth::sqlite::Connection;
-use rusqlite::{params, OptionalExtension};
+use sqlx::PgConnection;
 use trellis_idl::ActionDefinition;
 use trellis_protocol::{
     ApiSurfaceKind, PermissionAction, SessionBinding, TransportAuthorizationV1,
@@ -13,13 +12,13 @@ use trellis_protocol::{
 
 use super::{
     authorization_sessions::AdmissionPlan,
-    sqlite::{decode, AuthError, SqliteAuthorizationStore},
+    postgres::{json, AuthError, PostgresAuthorizationStore},
 };
 
-impl SqliteAuthorizationStore {
-    pub(super) fn compile_transport(
+impl PostgresAuthorizationStore {
+    pub(super) async fn compile_transport(
         &self,
-        connection: &Connection,
+        conn: &mut PgConnection,
         plan: &AdmissionPlan,
         authority: &UnsignedSessionAuthority,
     ) -> Result<TransportAuthorizationV1, AuthError> {
@@ -49,20 +48,34 @@ impl SqliteAuthorizationStore {
         let mut responds = false;
         let mut operation_providers = BTreeSet::new();
         for reference in &authority.apis {
-            let (generation, revision): (u64, u64) = connection.query_row(
-                "SELECT generation,accepted_revision \
-                FROM auth_accepted_apis \
-                WHERE api_id=?1",
-                [&reference.api_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            if generation != reference.generation.get()
-                || revision != reference.accepted_revision.get()
+            let (generation, revision, actions_json): (i64, i64, serde_json::Value) =
+                sqlx::query_as(
+                    "SELECT generation, accepted_revision, actions_json \
+                     FROM trellis_platform.accepted_apis \
+                     WHERE api_id = $1 AND tenant_id IN ($2, 'system') \
+                     ORDER BY CASE WHEN tenant_id = $2 THEN 0 ELSE 1 END \
+                     LIMIT 1",
+                )
+                .bind(&reference.api_id)
+                .bind(self.tenant_id())
+                .fetch_one(&mut *conn)
+                .await?;
+            let generation_u64 = u64::try_from(generation).map_err(|_| AuthError::Denied)?;
+            let revision_u64 = u64::try_from(revision).map_err(|_| AuthError::Denied)?;
+            if generation_u64 != reference.generation.get()
+                || revision_u64 != reference.accepted_revision.get()
             {
                 return Err(AuthError::Denied);
             }
-            let routes = accepted_routes(connection, &reference.api_id, generation)?;
-            let catalog = self.catalog_in_transaction(connection, &reference.api_id)?;
+            let stored_actions: std::collections::BTreeMap<
+                String,
+                super::catalog::StoredApiAction,
+            > = serde_json::from_value(actions_json)?;
+            let routes: std::collections::BTreeMap<String, ActionRoute> = stored_actions
+                .into_iter()
+                .map(|(k, v)| (k, v.route))
+                .collect();
+            let catalog = self.catalog_in_transaction(conn, &reference.api_id).await?;
             if catalog.digest()? != reference.catalog_snapshot_digest {
                 return Err(AuthError::Denied);
             }
@@ -121,9 +134,7 @@ impl SqliteAuthorizationStore {
                 if !can_call && !can_provide {
                     continue;
                 }
-                let route = routes
-                    .get(&super::sqlite::json(identity)?)
-                    .ok_or(AuthError::Denied)?;
+                let route = routes.get(&json(identity)?).ok_or(AuthError::Denied)?;
                 let subject = &route.subject;
                 match (identity.kind, identity.direction) {
                     (ApiSurfaceKind::Rpc, PermissionAction::Call) => {
@@ -156,30 +167,37 @@ impl SqliteAuthorizationStore {
                         }
                         // Established work retains its deployment owner. The set
                         // contains all eligible owners, never a sticky selection.
-                        let mut deployments = connection.prepare(
-                    "SELECT DISTINCT b.deployment_id FROM auth_deployment_bindings b
-                             JOIN auth_instances i USING(deployment_id)
-                             JOIN auth_deployments d USING(deployment_id)
-                             WHERE i.state='active' AND d.state='active'
-                             AND EXISTS(SELECT 1 FROM json_each(b.provided_apis_json) provided
-                                 WHERE json_extract(provided.value,'$.api_id')=?1
-                                 AND json_extract(provided.value,'$.generation')=?2
-                                 AND (?3=0 OR EXISTS(
-                                     SELECT 1 FROM json_each(json_extract(provided.value,'$.implemented_actions')) action
-                                     WHERE json_extract(action.value,'$.kind')='operation'
-                                     AND json_extract(action.value,'$.direction')='invoke'
-                                     AND json_extract(action.value,'$.name')=?4)))",
-                        )?;
-                        for deployment in deployments.query_map(
-                            params![
-                                reference.api_id,
-                                generation,
-                                direction == PermissionAction::Invoke,
-                                identity.name
-                            ],
-                            |row| row.get::<_, String>(0),
-                        )? {
-                            let deployment = deployment?;
+                        let deployments: Vec<String> = sqlx::query_scalar(
+                            "SELECT DISTINCT d.deployment_id \
+                             FROM trellis_platform.deployments d \
+                             JOIN trellis_platform.instances i \
+                               ON i.deployment_id = d.deployment_id \
+                             WHERE d.tenant_id IN ($5, 'system') \
+                               AND i.state = 'active' \
+                               AND d.state = 'active' \
+                               AND d.binding_json IS NOT NULL \
+                               AND EXISTS ( \
+                                   SELECT 1 \
+                                   FROM jsonb_array_elements(COALESCE(d.binding_json->'providedApis', '[]'::jsonb)) provided \
+                                   WHERE provided->>'api_id' = $1 \
+                                     AND (provided->>'generation')::BIGINT = $2 \
+                                     AND (NOT $3 OR EXISTS ( \
+                                         SELECT 1 \
+                                         FROM jsonb_array_elements(COALESCE(provided->'implemented_actions', '[]'::jsonb)) action \
+                                         WHERE action->>'kind' = 'operation' \
+                                           AND action->>'direction' = 'invoke' \
+                                           AND action->>'name' = $4 \
+                                     )) \
+                               )",
+                        )
+                        .bind(&reference.api_id)
+                        .bind(generation)
+                        .bind(direction == PermissionAction::Invoke)
+                        .bind(&identity.name)
+                        .bind(self.tenant_id())
+                        .fetch_all(&mut *conn)
+                        .await?;
+                        for deployment in deployments {
                             let base = trellis_protocol::derive_bound_operation_subject(
                                 &reference.api_id,
                                 &deployment,
@@ -319,7 +337,8 @@ impl SqliteAuthorizationStore {
             SessionBinding::Service { .. } | SessionBinding::Device { .. }
         ) {
             let bootstrap = self
-                .native_bootstrap(connection, authority, native.ok_or(AuthError::Denied)?)?
+                .native_bootstrap(conn, authority, native.ok_or(AuthError::Denied)?)
+                .await?
                 .ok_or(AuthError::Denied)?;
             let resources: trellis_rs::service::ServiceResourceBindings =
                 serde_json::from_value(bootstrap["resourceRuntime"].clone())?;
@@ -342,24 +361,27 @@ impl SqliteAuthorizationStore {
                 }
                 // Framework storage is deployment-owned, not software-revision-owned.
                 // The pinned provider actions above already establish eligibility.
-                let evidence: Option<String> = connection
-                    .query_row(
-                        "SELECT e.actual_json \
-                        FROM auth_resource_binding_evidence e \
-                        JOIN auth_instances i ON i.deployment_id=e.owner_id \
-                        WHERE e.owner_kind='deployment' \
-                        AND e.owner_id=?1 AND e.participant_id=?2 \
-                        AND e.resource_kind='framework_operation' \
-                        AND e.local_name='operations' \
-                        AND e.state='available' \
-                        AND i.instance_id=?3 \
-                        AND i.state='active'",
-                        params![deployment, participant, instance],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
+                let evidence: Option<Option<serde_json::Value>> = sqlx::query_scalar(
+                    "SELECT e.actual_json \
+                     FROM trellis_platform.resource_binding_evidence e \
+                     JOIN trellis_platform.instances i ON i.deployment_id = e.owner_id \
+                     WHERE e.tenant_id = i.tenant_id \
+                       AND e.owner_kind = 'deployment' \
+                       AND e.owner_id = $1 \
+                       AND e.participant_id = $2 \
+                       AND e.resource_kind = 'framework_operation' \
+                       AND e.local_name = 'operations' \
+                       AND e.state = 'available' \
+                       AND i.instance_id = $3 \
+                       AND i.state = 'active'",
+                )
+                .bind(deployment)
+                .bind(participant)
+                .bind(instance)
+                .fetch_optional(&mut *conn)
+                .await?;
                 let storage: super::framework_storage::OperationStorage =
-                    decode(&evidence.ok_or(AuthError::Unavailable)?)?;
+                    serde_json::from_value(evidence.flatten().ok_or(AuthError::Unavailable)?)?;
                 for (bucket, stream_prefix, subject_prefix) in [
                     (&storage.repository, "KV", "$KV"),
                     (&storage.staging, "OBJ", "$O"),
@@ -536,28 +558,6 @@ impl ActionRoute {
         });
         Ok(Self { subject, transfer })
     }
-}
-
-/// Routes of the accepted generation's actions, keyed by canonical identity.
-fn accepted_routes(
-    connection: &Connection,
-    api: &str,
-    generation: u64,
-) -> Result<std::collections::BTreeMap<String, ActionRoute>, AuthError> {
-    connection
-        .prepare(
-            "SELECT action_key,route_json \
-            FROM auth_api_actions \
-            WHERE api_id=?1 AND generation=?2",
-        )?
-        .query_map(params![api, generation], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .map(|row| {
-            let (key, route) = row?;
-            Ok((key, decode(&route)?))
-        })
-        .collect()
 }
 
 fn stream_access(

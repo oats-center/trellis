@@ -11,7 +11,7 @@ async fn sdk_rotation(mode: &str) {
         trellis_events_runtime, trellis_health_runtime, trellis_jobs_runtime, trellis_platform,
     };
     let certificate = super::oauth_transport::certificate();
-    let mut f = fixture();
+    let mut f = fixture().await;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -21,24 +21,28 @@ async fn sdk_rotation(mode: &str) {
             &URL_SAFE_NO_PAD.encode([61; 32]),
             now,
         )
+        .await
         .unwrap();
     f.store
         .initialize_builtin_provider::<trellis_health_runtime::Participant>(
             &URL_SAFE_NO_PAD.encode([62; 32]),
             now,
         )
+        .await
         .unwrap();
     f.store
         .initialize_builtin_provider::<trellis_jobs_runtime::Participant>(
             &URL_SAFE_NO_PAD.encode([63; 32]),
             now,
         )
+        .await
         .unwrap();
     f.store
         .initialize_builtin_provider::<trellis_events_runtime::Participant>(
             &URL_SAFE_NO_PAD.encode([64; 32]),
             now,
         )
+        .await
         .unwrap();
     // The Node driver binds the public and app ports, and the backend is rebound
     // after a restart. Ports read from `:0` and released come from the ephemeral
@@ -82,15 +86,24 @@ async fn sdk_rotation(mode: &str) {
             },
             expected_revision: 0,
         };
+        let registration_mutation = mutation(&f.admin, &registration);
         f.store
-            .transaction(|connection| {
-                f.store.register_client_in_transaction(
-                    connection,
-                    &mutation(&f.admin, &registration),
-                    &registration,
-                    now,
-                )
+            .transaction("test_register_rotation_client", |tx| {
+                let store = &f.store;
+                let registration = &registration;
+                let registration_mutation = &registration_mutation;
+                Box::pin(async move {
+                    store
+                        .register_client_in_transaction(
+                            tx,
+                            registration_mutation,
+                            registration,
+                            now,
+                        )
+                        .await
+                })
             })
+            .await
             .unwrap();
     }
     if mode == "native" {
@@ -117,6 +130,7 @@ async fn sdk_rotation(mode: &str) {
             &input,
             now,
         )
+        .await
         .unwrap();
         policy(
             &f.store,
@@ -128,11 +142,14 @@ async fn sdk_rotation(mode: &str) {
                 expires_at: None,
             },
             now,
-        );
+        )
+        .await;
     }
     let mut authority = f.store;
     let engine = Arc::new(
-        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[17; 32]).unwrap()).unwrap(),
+        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[17; 32]).unwrap())
+            .await
+            .unwrap(),
     );
     let listener = crate::listener::LoadedListener::load(
         backend,
@@ -181,15 +198,15 @@ async fn sdk_rotation(mode: &str) {
                             .unwrap()
                             .as_secs() as i64;
                         crate::platform::auth::tests::rotate_issuer(&authority, &f.admin, now)
+                            .await
                             .unwrap();
                         authority = Arc::new(
-                            SqliteAuthorizationStore::from_connection(
-                                rusqlite::Connection::open(f.directory.path().join("platform.db"))
-                                    .unwrap(),
-                                authority.signer.clone(),
+                            PostgresAuthorizationStore::from_pool(
+                                authority.pool().clone(),
+                                authority.initial_signer().clone(),
                                 authority.settings.clone(),
-                                authority.custody_directory.clone(),
                             )
+                            .await
                             .unwrap(),
                         );
                     }
@@ -198,6 +215,7 @@ async fn sdk_rotation(mode: &str) {
                         .unwrap();
                     let engine = Arc::new(
                         OAuthEngine::new(OAuthStorage::new(authority.clone(), &[17; 32]).unwrap())
+                            .await
                             .unwrap(),
                     );
                     let listener = crate::listener::LoadedListener::load(
@@ -212,7 +230,8 @@ async fn sdk_rotation(mode: &str) {
                         super::super::oauth::router(engine, vec!["nats://127.0.0.1:4222".into()]),
                         shutdown.clone().cancelled_owned(),
                     ));
-                    let reply = serde_json::json!({"keyId":authority.issuer().unwrap().key_id});
+                    let reply =
+                        serde_json::json!({"keyId":authority.issuer().await.unwrap().key_id});
                     input
                         .write_all(format!("{reply}\n").as_bytes())
                         .await
@@ -255,12 +274,12 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
     use trellis_rs::client::{AuthorizationOwner, RuntimeAuthorizationTrust};
 
     let directory = tempfile::tempdir().unwrap();
-    let store = open(&directory, SigningKey::from_bytes(&[42; 32]));
+    let store = open(&directory, SigningKey::from_bytes(&[42; 32])).await;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    store.initialize_issuer(now).unwrap();
+    store.initialize_issuer(now).await.unwrap();
     let admin = store
         .initialize_administrator(
             "admin",
@@ -269,6 +288,7 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
             None,
             now,
         )
+        .await
         .map(|initialized| initialized.principal_id)
         .unwrap();
     let provisioned = store
@@ -276,16 +296,18 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
             &URL_SAFE_NO_PAD.encode([61; 32]),
             now,
         )
+        .await
         .unwrap();
     store
         .initialize_builtin_provider::<trellis_health_runtime::Participant>(
             &URL_SAFE_NO_PAD.encode([62; 32]),
             now,
         )
+        .await
         .unwrap();
-    let original = store.issuer().unwrap();
-    let catalog = store.current_catalog("trellis.auth@v1").unwrap();
-    let health_catalog = store.current_catalog("trellis.health@v1").unwrap();
+    let original = store.issuer().await.unwrap();
+    let catalog = store.current_catalog("trellis.auth@v1").await.unwrap();
+    let health_catalog = store.current_catalog("trellis.health@v1").await.unwrap();
     catalog
         .verify(
             &original,
@@ -293,7 +315,9 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
             &store.settings.account,
         )
         .unwrap();
-    let rotation = crate::platform::auth::tests::rotate_issuer(&store, &admin, now).unwrap();
+    let rotation = crate::platform::auth::tests::rotate_issuer(&store, &admin, now)
+        .await
+        .unwrap();
     // This is the real forward-verified successor that cold custody retains,
     // not a discovery-selected key or injected authorization context.
     let current = rotation
@@ -306,17 +330,17 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
         )
         .unwrap();
     let store = Arc::new(
-        SqliteAuthorizationStore::from_connection(
-            rusqlite::Connection::open(directory.path().join("platform.db")).unwrap(),
-            store.signer.clone(),
+        PostgresAuthorizationStore::from_pool(
+            store.pool().clone(),
+            store.initial_signer().clone(),
             store.settings.clone(),
-            store.custody_directory.clone(),
         )
+        .await
         .unwrap(),
     );
     // Rotation re-signs each current catalog, so sessions admitted from now
     // on depend on nothing the retired key signed.
-    let rotated = store.current_catalog("trellis.health@v1").unwrap();
+    let rotated = store.current_catalog("trellis.health@v1").await.unwrap();
     rotated
         .verify(
             &current,
@@ -405,6 +429,7 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
         &ephemeral.public_key(),
         now,
     )
+    .await
     .unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         while store
@@ -551,14 +576,16 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
 
     // The public Node owner consumes the same production-issued root and
     // registry over the real broker, without an injected verified context.
-    let registry = store
-        .transaction(|connection| {
-            super::super::own_context::admission_registry(
-                connection,
-                &store.current_issuer(connection)?,
-            )
-        })
-        .unwrap();
+    let mut conn = store.pool().acquire().await.unwrap();
+    let current_issuer = store.current_issuer(&mut conn).await.unwrap();
+    let registry = super::super::own_context::admission_registry(
+        &mut conn,
+        store.tenant_id(),
+        &current_issuer,
+    )
+    .await
+    .unwrap();
+    drop(conn);
     let input_path = directory.path().join("cold-catalog.json");
     // Real protocol signatures isolate the escalation: the retired K1 key can
     // sign a structurally valid next link but cannot extend the current K2 pin.
@@ -594,13 +621,11 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
     forward_rotation.next_public_key = URL_SAFE_NO_PAD.encode(successor.verifying_key().as_bytes());
     forward_rotation.next_key_id =
         URL_SAFE_NO_PAD.encode(Sha256::digest(successor.verifying_key().as_bytes()));
-    let forward_rotation = forward_rotation
-        .sign(
-            &store
-                .transaction(|connection| store.current_signer(connection))
-                .unwrap(),
-        )
+    let current_signer = store
+        .current_signer(&mut store.pool().acquire().await.unwrap())
+        .await
         .unwrap();
+    let forward_rotation = forward_rotation.sign(&current_signer).unwrap();
     let successor_issuer = forward_rotation
         .verify_successor(
             &current,
@@ -666,6 +691,7 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
             .unwrap()
             .as_secs() as i64,
     )
+    .await
     .unwrap();
     let revoked_owner = AuthorizationOwner::new(
         RuntimeAuthorizationTrust {
@@ -753,6 +779,7 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
             .unwrap()
             .as_secs() as i64,
     )
+    .await
     .unwrap();
     owner.accept_issuer_rotation(next.clone()).unwrap();
     owner.assert_issuer_current(&next.next_key_id).unwrap();
@@ -772,6 +799,7 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
             .unwrap()
             .as_secs() as i64,
     )
+    .await
     .unwrap();
     assert_eq!(renewed.authority.unsigned.issuer_key_id, next.next_key_id);
     assert_eq!(
@@ -854,6 +882,7 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
             .unwrap()
             .as_secs() as i64,
     )
+    .await
     .unwrap();
     owner.assert_issuer_current(&current.key_id).unwrap();
     // Auth's notice asks the revocation mirror to re-read the key. Without
@@ -885,6 +914,7 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
             &store,
             &admitted.authority.unsigned.authorization_session_id
         )
+        .await
         .state,
         trellis_protocol::AuthorizationSessionState::Active
     );

@@ -69,7 +69,7 @@ COPY . /source
 # also honors .dockerignore on both Podman and Docker.
 RUN cp -a /source/. . \
     && npm ci \
-    && cargo run --manifest-path xtask/Cargo.toml -- \
+    && SQLX_OFFLINE=true cargo run --manifest-path xtask/Cargo.toml -- \
       build --release -p trellis-cli -p trellis-server
 
 FROM docker.io/library/debian:bookworm-slim AS runtime

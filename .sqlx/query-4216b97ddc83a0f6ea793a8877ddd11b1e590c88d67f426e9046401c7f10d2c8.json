@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO trellis_events.projection_checkpoints (tenant_id, metadata)\n        VALUES ($1, $2)\n        ON CONFLICT (tenant_id) DO UPDATE\n        SET metadata = trellis_events.projection_checkpoints.metadata || EXCLUDED.metadata\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4216b97ddc83a0f6ea793a8877ddd11b1e590c88d67f426e9046401c7f10d2c8"
+}

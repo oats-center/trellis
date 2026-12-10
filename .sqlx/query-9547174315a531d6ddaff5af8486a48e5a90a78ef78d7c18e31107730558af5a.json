@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO trellis_jobs.jobs_projection_checkpoint (tenant_id, last_projected_sequence)\n            VALUES ($1, $2)\n            ON CONFLICT (tenant_id) DO UPDATE SET\n                last_projected_sequence = GREATEST(\n                    trellis_jobs.jobs_projection_checkpoint.last_projected_sequence,\n                    EXCLUDED.last_projected_sequence\n                )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9547174315a531d6ddaff5af8486a48e5a90a78ef78d7c18e31107730558af5a"
+}

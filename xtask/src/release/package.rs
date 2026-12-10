@@ -170,7 +170,7 @@ pub(super) fn stage_testkit_bundle(
     target: &str,
     version: &str,
 ) -> Result<()> {
-    for directory in ["packages", "nats", "native", "consumer"] {
+    for directory in ["packages", "nats", "postgres", "native", "consumer"] {
         if !bundle.join(directory).is_dir() {
             return Err(miette!(
                 "missing staging directory: {}",
@@ -214,13 +214,28 @@ pub(super) fn stage_testkit_bundle(
             return Err(miette!("missing {package} .crate in packages/"));
         }
     }
+    let mut executables = vec![
+        "nats/nats-server",
+        "native/trellis",
+        "native/trellis-server",
+    ];
+    for binary in [
+        "postgres/bin/postgres",
+        "postgres/bin/initdb",
+        "postgres/bin/pg_isready",
+        "postgres/bin/createdb",
+    ] {
+        if bundle.join(binary).is_file() {
+            executables.push(binary);
+        }
+    }
     let manifest = serde_json::json!({
         "source_sha": source_sha,
         "target": target,
         "version": version,
         "packages": packages,
         "files": files,
-        "executables": ["nats/nats-server", "native/trellis", "native/trellis-server"],
+        "executables": executables,
     });
     fs::write(
         bundle.join("artifact-manifest.json"),

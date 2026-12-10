@@ -20,18 +20,18 @@ pub fn moves_from(previous: &str, test: &str) -> bool {
 }
 
 /// Whether a test against the previous release `previous` runs: only when it
-/// is a stable release, as release candidates promise each other nothing and
-/// this build's client need not even sign in to one. When it is not, this
-/// says why `test` does not run, giving `reason`, on the terminal itself.
+/// is a PostgreSQL-backed stable release (`>= 0.104.0`). Earlier SQLite
+/// releases and release candidates do not run cross-version upgrade/move legs.
 pub fn runs_from(previous: &str, test: &str, reason: &str) -> bool {
     let version = semver::Version::parse(previous).expect("a release version");
-    if version.pre.is_empty() {
+    let min_postgres = semver::Version::new(0, 104, 0);
+    if version.pre.is_empty() && version >= min_postgres {
         return true;
     }
     let _ = writeln!(
         std::io::stderr(),
-        "{test}: not run: the previous release, Trellis {previous}, is a release candidate, \
-        and {reason}"
+        "{test}: not run: the previous release, Trellis {previous}, is earlier than 0.104.0 \
+        (PostgreSQL 18+ baseline) or is a release candidate, and {reason}"
     );
     false
 }

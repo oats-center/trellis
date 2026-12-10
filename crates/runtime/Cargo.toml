@@ -12,8 +12,7 @@ include = ["Cargo.toml", "build.rs", "src/**", "migrations/**", "generated/web/*
 name = "trellis_runtime"
 
 [features]
-default = ["sqlite-storage", "nats-leases"]
-sqlite-storage = ["dep:rusqlite", "dep:refinery", "dep:tempfile"]
+default = ["nats-leases"]
 nats-leases = ["dep:async-nats", "dep:bytes"]
 
 [lints]
@@ -54,10 +53,9 @@ rustls.workspace = true
 # Both CI profiles run the server outside its build checkout.
 rust-embed = { version = "8", features = ["debug-embed"] }
 sha2.workspace = true
-tempfile = { workspace = true, optional = true }
-rusqlite = { workspace = true, optional = true, features = ["backup", "hooks"] }
+sqlx.workspace = true
+tempfile.workspace = true
 ref-cast = "1.0"
-refinery = { workspace = true, optional = true }
 reqwest.workspace = true
 thiserror.workspace = true
 time.workspace = true
@@ -75,7 +73,7 @@ trellis-events-runtime = { path = "../events-runtime", version = "0.103.1" }
 trellis-idl = { path = "../idl", version = "0.103.1" }
 trellis-jobs-runtime = { path = "../jobs-runtime", version = "0.103.1" }
 trellis-rs = { path = "../trellis", version = "0.103.1" }
-trellis-runtime-support.workspace = true
+trellis-runtime-support = { workspace = true, features = ["postgres"] }
 trellis-self-update = { path = "../self-update" }
 ulid.workspace = true
 url.workspace = true
@@ -91,4 +89,5 @@ scraper = "0.29.0"
 tokio = { workspace = true, features = ["process", "io-util"] }
 trellis-cli = { path = "../cli" }
 trellis-local-nats = { path = "../local-nats" }
+trellis-local-postgres = { path = "../local-postgres", features = ["test-harness"] }
 tempfile.workspace = true

@@ -9,9 +9,10 @@ use std::time::Duration;
 use async_nats::jetstream::{self, stream};
 use serde_json::Value;
 use trellis_events_runtime::{
-    start_events_projector, ConsumerBinding, ConsumerBindingResolver, EventVerifier, EventsQuery,
-    EventsRuntime, EventsStore,
+    migrate, start_events_projector, ConsumerBinding, ConsumerBindingResolver, EventVerifier,
+    EventsQuery, EventsRuntime, EventsStore, DEFAULT_TENANT_ID,
 };
+use trellis_local_postgres::test_harness::TestPostgres;
 use trellis_rs::__internal::FromProviderNats as _;
 use trellis_rs::service::EventVerificationFailure;
 
@@ -124,19 +125,10 @@ async fn publish(context: &jetstream::Context, id: &str) {
         .expect("broker stores event");
 }
 
-async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !ready() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
-}
-
-fn projected(store: &EventsStore, id: &str) -> Option<Value> {
+async fn projected(store: &EventsStore, id: &str) -> Option<Value> {
     store
         .inspect_event(Some(id), None)
+        .await
         .expect("inspect event")
         .map(|inspected| inspected["event"]["row"].clone())
 }
@@ -146,12 +138,11 @@ async fn redelivered_event_fills_its_place_in_history() {
     let (_server, _nats_directory, client) = start_nats().await;
     let context = jetstream::new(client.clone());
     create_event_stream(&context, -1).await;
-    let projection_directory = tempfile::tempdir().expect("temporary projection");
-    let store = EventsStore::open(
-        projection_directory.path().join("events.sqlite"),
-        std::time::Duration::from_secs(5),
-    )
-    .expect("open projection");
+    let pg = TestPostgres::new().await;
+    migrate(pg.pool()).await.expect("migrate trellis_events");
+    let store = EventsStore::open(pg.pool().clone(), DEFAULT_TENANT_ID)
+        .await
+        .expect("open projection");
     let runtime = EventsRuntime::from_nats(client);
     let query = EventsQuery::new(store.clone(), runtime.clone(), Arc::new(NoBindings));
     let (verifier, verification) = verifier();
@@ -162,21 +153,31 @@ async fn redelivered_event_fills_its_place_in_history() {
     publish(&context, HELD).await;
     publish(&context, "later-1").await;
     publish(&context, "later-2").await;
-    wait_until("later events to project past the held one", || {
-        verification.held_attempts.load(Ordering::SeqCst) > 0
-            && projected(&store, "later-2").is_some()
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if verification.held_attempts.load(Ordering::SeqCst) > 0
+                && projected(&store, "later-2").await.is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     })
-    .await;
-    assert!(projected(&store, HELD).is_none());
+    .await
+    .expect("timed out waiting for later events to project past the held one");
+    assert!(projected(&store, HELD).await.is_none());
     let waiting = query.diagnostics().await.expect("diagnostics");
     assert_eq!(waiting["gapDetected"], false);
     assert_eq!(waiting["catchingUp"], true);
 
     verification.released.store(true, Ordering::SeqCst);
-    wait_until("the held event to be redelivered", || {
-        projected(&store, HELD).is_some()
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while projected(&store, HELD).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     })
-    .await;
+    .await
+    .expect("timed out waiting for the held event to be redelivered");
     // The redelivered event's sequence settles a moment after its row lands.
     let settled = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -200,10 +201,11 @@ async fn event_discarded_before_projection_is_reported_missing() {
     let context = jetstream::new(client.clone());
     // The broker keeps two events; a third discards the oldest.
     let mut stream = create_event_stream(&context, 2).await;
-    let projection_directory = tempfile::tempdir().expect("temporary projection");
-    let path = projection_directory.path().join("events.sqlite");
-    let store =
-        EventsStore::open(&path, std::time::Duration::from_secs(5)).expect("open projection");
+    let pg = TestPostgres::new().await;
+    migrate(pg.pool()).await.expect("migrate trellis_events");
+    let store = EventsStore::open(pg.pool().clone(), DEFAULT_TENANT_ID)
+        .await
+        .expect("open projection");
     let runtime = EventsRuntime::from_nats(client);
     let query = EventsQuery::new(store.clone(), runtime.clone(), Arc::new(NoBindings));
     let (verifier, verification) = verifier();
@@ -213,10 +215,18 @@ async fn event_discarded_before_projection_is_reported_missing() {
 
     publish(&context, HELD).await;
     publish(&context, "kept").await;
-    wait_until("the kept event to project past the held one", || {
-        verification.held_attempts.load(Ordering::SeqCst) > 0 && projected(&store, "kept").is_some()
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if verification.held_attempts.load(Ordering::SeqCst) > 0
+                && projected(&store, "kept").await.is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     })
-    .await;
+    .await
+    .expect("timed out waiting for the kept event to project past the held one");
     let waiting = query.diagnostics().await.expect("diagnostics");
     assert_eq!(waiting["gapDetected"], false);
     assert_eq!(waiting["catchingUp"], true);
@@ -243,15 +253,105 @@ async fn event_discarded_before_projection_is_reported_missing() {
     })
     .await
     .expect("the projector records the discarded event as missing");
-    let kept = projected(&store, "kept").expect("kept event");
+    let kept = projected(&store, "kept").await.expect("kept event");
     assert_eq!(reported["completeSince"], kept["eventTime"]);
     projector.stop().await;
     drop(store);
 
-    let reopened =
-        EventsStore::open(&path, std::time::Duration::from_secs(5)).expect("reopen projection");
+    let reopened = EventsStore::open(pg.second_pool().await, DEFAULT_TENANT_ID)
+        .await
+        .expect("reopen projection");
     assert_eq!(
-        reopened.diagnostics().expect("diagnostics")["gapDetected"],
+        reopened.diagnostics().await.expect("diagnostics")["gapDetected"],
         true
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_replica_watch_fanout_delivers_projected_events_per_tenant() {
+    use futures_util::StreamExt;
+    use trellis_events_runtime::{watch_projected_events, ProjectedEvent};
+    use trellis_runtime_apis::apis::trellis_events_v1::lives;
+
+    let (_server, _nats_directory, nats_replica_a) = start_nats().await;
+    let nats_replica_b = nats_replica_a.clone();
+    let pg = TestPostgres::new().await;
+    migrate(pg.pool()).await.expect("migrate trellis_events");
+    let store_a = EventsStore::open(pg.pool().clone(), "tenant-alpha")
+        .await
+        .expect("open tenant-alpha")
+        .with_fanout(nats_replica_a);
+    let store_other = store_a.for_tenant("tenant-beta");
+    store_other
+        .initialize_tenant()
+        .await
+        .expect("init tenant-beta");
+
+    let input: lives::WatchInput = serde_json::from_value(serde_json::json!({
+        "subject": "events.v1.orders.Created"
+    }))
+    .expect("watch input");
+    let mut watch = std::pin::pin!(watch_projected_events(
+        input,
+        nats_replica_b,
+        "tenant-alpha".to_owned(),
+    ));
+
+    // Initial ready frame confirms subscription admission.
+    let ready = watch
+        .next()
+        .await
+        .expect("ready frame")
+        .expect("ready frame ok");
+    assert!(ready.events.is_empty());
+
+    let make_event = |seq: u64, subject: &str| ProjectedEvent {
+        stream_sequence: seq,
+        event_id: Some(format!("evt-{seq}")),
+        event_time: "2026-01-01T00:00:00Z".to_owned(),
+        subject: subject.to_owned(),
+        owner_contract_id: Some("orders@v1".to_owned()),
+        owner_event_name: Some("Created".to_owned()),
+        resolution: "resolved".to_owned(),
+        verification_status: "verified".to_owned(),
+        publisher_kind: None,
+        publisher_deployment_id: None,
+        publisher_instance_id: None,
+        publisher_participant_id: None,
+        publisher_principal_id: None,
+        publisher_connection_id: None,
+        publisher_login_session_id: None,
+        authorization_context_digest: None,
+        trace_id: None,
+        traceparent: None,
+        payload_bytes: b"{}".to_vec(),
+        headers_json: "{}".to_owned(),
+        payload_json: Some("{}".to_owned()),
+        payload_text: Some("{}".to_owned()),
+        decode_error: None,
+        projected_at: "2026-01-01T00:00:00Z".to_owned(),
+    };
+
+    // Unrelated tenant and non-matching subject must not appear on tenant-alpha's watch.
+    store_other
+        .insert_event(&make_event(1, "events.v1.orders.Created"))
+        .await
+        .expect("insert tenant-beta");
+    store_a
+        .insert_event(&make_event(2, "events.v1.orders.Deleted"))
+        .await
+        .expect("insert non-matching subject");
+    store_a
+        .insert_event(&make_event(3, "events.v1.orders.Created"))
+        .await
+        .expect("insert matching event");
+
+    let frame = tokio::time::timeout(Duration::from_secs(5), watch.next())
+        .await
+        .expect("watch frame received")
+        .expect("watch stream open")
+        .expect("watch frame ok");
+    assert_eq!(frame.last_stream_sequence.0, 3);
+    assert_eq!(frame.events.len(), 1);
+    assert_eq!(frame.events[0].row.subject, "events.v1.orders.Created");
 }

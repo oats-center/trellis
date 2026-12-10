@@ -1,23 +1,23 @@
-use super::Administration;
-use std::collections::BTreeMap;
-use trellis_protocol::model::IdKind;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::VerifyingKey;
-use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use sqlx::PgConnection;
 use trellis_idl::{
     api_digest, compile_evidence, participant_digest, ActionKind, ActionSelection,
     InteractionDirection, PackageEvidence, ParticipantKind,
 };
+use trellis_protocol::{model::IdKind, CatalogActionIdentity};
 
 use super::authorization_sessions::ProviderImplementation;
 use super::catalog::{action_identity, resolve_api};
 use super::policy::capability;
-use super::sqlite::{
-    decode, digest, json, AuthError, Connection, Mutation, SqliteAuthorizationStore,
+use super::postgres::{
+    decode, digest, json, AuthError, Mutation, PgTx, PostgresAuthorizationStore, SYSTEM_TENANT_ID,
 };
+use super::Administration;
 
 pub(super) const SELF_HEALTH_CAPABILITY: &str = "trellis.health.v1:health.report";
 /// Every service and device instance reads its own configuration.
@@ -27,29 +27,85 @@ pub(super) const SERVICE_UPDATE_CAPABILITY: &str = "trellis.auth.v1:serviceUpdat
 pub(super) const JOB_HISTORY_CAPABILITY: &str = "trellis.jobs.v1:history.read";
 pub(super) const CONSUMER_RUNTIME_CAPABILITY: &str = "trellis.events.v1:replays.process";
 
+/// Consolidated 1:1 deployment binding stored in `trellis_platform.deployments.binding_json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DeploymentBinding {
+    #[serde(default)]
+    pub(super) provided_apis: Vec<ProviderImplementation>,
+    #[serde(default)]
+    pub(super) required_capabilities: Vec<String>,
+    #[serde(default)]
+    pub(super) optional_capabilities: Vec<String>,
+    #[serde(default)]
+    pub(super) resource_commitments: serde_json::Value,
+}
+
+/// Resolves the `tenant_id` owning `(capability_id, identity_generation)` for
+/// a deployment's tenant.
+async fn capability_tenant_id(
+    conn: &mut PgConnection,
+    tenant_id: &str,
+    capability_id: &str,
+    generation: i64,
+) -> Result<String, AuthError> {
+    sqlx::query_scalar(
+        "SELECT tenant_id \
+         FROM trellis_platform.capability_identities \
+         WHERE capability_id = $1 \
+           AND identity_generation = $2 \
+           AND tenant_id IN ($3, $4) \
+         ORDER BY (tenant_id = $3) DESC \
+         LIMIT 1",
+    )
+    .bind(capability_id)
+    .bind(generation)
+    .bind(tenant_id)
+    .bind(SYSTEM_TENANT_ID)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(AuthError::Denied)
+}
+
 /// The automatically assigned runtime right must never expand into domain actions.
-pub(super) fn native_health_capability(
-    connection: &crate::platform::auth::sqlite::Connection,
+pub(super) async fn native_health_capability(
+    conn: &mut PgConnection,
 ) -> Result<trellis_protocol::CapabilityAuthority, AuthError> {
-    let cap = capability(connection, SELF_HEALTH_CAPABILITY)?;
-    let mut statement = connection.prepare(
-        "SELECT api_id,action_key \
-        FROM auth_capability_actions \
-        WHERE capability_id=?1 \
-        AND identity_generation=?2",
-    )?;
-    let members = statement
-        .query_map(
-            params![SELF_HEALTH_CAPABILITY, cap.identity_generation.get()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
+    let cap = capability(conn, SELF_HEALTH_CAPABILITY).await?;
+    let generation =
+        i64::try_from(cap.identity_generation.get()).map_err(|_| AuthError::Unavailable)?;
+    let row: Option<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT api_id, actions_json \
+         FROM trellis_platform.capability_identities \
+         WHERE tenant_id = $1 \
+           AND capability_id = $2 \
+           AND identity_generation = $3",
+    )
+    .bind(SYSTEM_TENANT_ID)
+    .bind(SELF_HEALTH_CAPABILITY)
+    .bind(generation)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (api_id, actions_json) = row.ok_or(AuthError::Denied)?;
     let action = trellis_protocol::CatalogActionIdentity {
         kind: trellis_protocol::ApiSurfaceKind::Event,
         name: "Heartbeat".into(),
         direction: trellis_protocol::PermissionAction::Publish,
     };
-    if members != vec![("trellis.health@v1".into(), json(&action)?)] {
+    let expected_value = serde_json::to_value(&action)?;
+    let expected_key = json(&action)?;
+    let Some(entries) = actions_json.as_array() else {
+        return Err(AuthError::Denied);
+    };
+    let matches_only_heartbeat = api_id == "trellis.health@v1"
+        && entries.len() == 1
+        && (entries[0] == expected_value
+            || entries[0].get("action") == Some(&expected_value)
+            || entries[0]
+                .get("actionKey")
+                .and_then(serde_json::Value::as_str)
+                == Some(expected_key.as_str()));
+    if !matches_only_heartbeat {
         return Err(AuthError::Denied);
     }
     Ok(cap)
@@ -161,55 +217,51 @@ impl BuiltinProviderSource {
 
     /// The built-in's current identity. `Conflict` means it is installed at a
     /// different build than this binary ships.
-    fn lookup(
+    async fn lookup(
         &self,
-        connection: &crate::platform::auth::sqlite::Connection,
+        conn: &mut PgConnection,
         now: i64,
     ) -> Result<ProvisionedDeployment, AuthError> {
-        let row = connection
-            .query_row(
-                "SELECT p.principal_id,p.deployment_id,p.instance_id,p.participant_id,\
-                p.state,d.state,i.installed_revision,b.installed_revision,\
-                s.participant_digest \
-                FROM auth_provisioned_identities p \
-                JOIN auth_deployments d USING(deployment_id) \
-                JOIN auth_instances i ON i.instance_id=p.instance_id \
-                AND i.deployment_id=p.deployment_id \
-                AND i.principal_id=p.principal_id \
-                JOIN auth_deployment_bindings b ON b.deployment_id=p.deployment_id \
-                JOIN auth_installed_participants s ON \
-                s.participant_id=p.participant_id \
-                AND s.revision=i.installed_revision \
-                JOIN auth_principals a ON a.principal_id=p.principal_id \
-                WHERE p.identity_key_id=?1 \
-                AND p.identity_public_key=?2 \
-                AND a.state='active' \
-                AND i.state='active' \
-                AND d.participant_id=p.participant_id \
-                AND (d.expires_at IS NULL \
-                OR d.expires_at>?3)",
-                params![self.key_id, self.public_key, now],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, u64>(6)?,
-                        row.get::<_, u64>(7)?,
-                        row.get::<_, String>(8)?,
-                    ))
-                },
-            )
-            .optional()?;
+        type BuiltinLookupRow = (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            i64,
+            Option<i64>,
+            String,
+        );
+        let row: Option<BuiltinLookupRow> = sqlx::query_as(
+            "SELECT i.principal_id, i.deployment_id, i.instance_id, i.participant_id, \
+                    i.identity_state, d.state, i.installed_revision, \
+                    d.binding_installed_revision, s.participant_digest \
+             FROM trellis_platform.instances i \
+             JOIN trellis_platform.deployments d ON d.deployment_id = i.deployment_id \
+             JOIN trellis_platform.installed_participants s \
+               ON s.tenant_id = d.tenant_id \
+              AND s.participant_id = i.participant_id \
+              AND s.revision = i.installed_revision \
+             JOIN trellis_platform.principals a ON a.principal_id = i.principal_id \
+             WHERE i.identity_key_id = $1 \
+               AND i.identity_public_key = $2 \
+               AND a.state = 'active' \
+               AND i.state = 'active' \
+               AND d.participant_id = i.participant_id \
+               AND (d.expires_at IS NULL OR d.expires_at > $3)",
+        )
+        .bind(&self.key_id)
+        .bind(&self.public_key)
+        .bind(now)
+        .fetch_optional(&mut *conn)
+        .await?;
         if let Some((
             principal_id,
             deployment_id,
             instance_id,
             participant,
-            state,
+            identity_state,
             deployment_state,
             revision,
             bound_revision,
@@ -217,9 +269,9 @@ impl BuiltinProviderSource {
         )) = row
         {
             if participant != self.participant
-                || state != "active"
+                || identity_state.as_deref() != Some("active")
                 || deployment_state != "active"
-                || revision != bound_revision
+                || Some(revision) != bound_revision
             {
                 return Err(AuthError::Denied);
             }
@@ -237,11 +289,14 @@ impl BuiltinProviderSource {
                 identity_key_id: self.key_id.clone(),
             });
         }
-        let known: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_provisioned_identities WHERE identity_key_id=?1)",
-            [&self.key_id],
-            |row| row.get(0),
-        )?;
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM trellis_platform.instances WHERE identity_key_id = $1 \
+             )",
+        )
+        .bind(&self.key_id)
+        .fetch_one(&mut *conn)
+        .await?;
         Err(if known {
             AuthError::Denied
         } else {
@@ -253,50 +308,25 @@ impl BuiltinProviderSource {
     }
 }
 
-impl SqliteAuthorizationStore {
+impl PostgresAuthorizationStore {
     /// Lease-owning host startup installs the bundled native provider through
     /// ordinary catalog acceptance and deployment approval. Existing identities
     /// are checked, never re-enabled or reassigned by startup.
-    pub(crate) fn initialize_builtin_provider<C: trellis_rs::generated::ParticipantDescriptor>(
+    pub(crate) async fn initialize_builtin_provider<
+        C: trellis_rs::generated::ParticipantDescriptor,
+    >(
         &self,
         seed: &str,
         now: i64,
     ) -> Result<ProvisionedDeployment, AuthError> {
         C::validate().map_err(|error| AuthError::Invalid(error.to_string()))?;
         let evidence = serde_json::from_value(serde_json::to_value(C::package_evidence())?)?;
-        self.initialize_builtin(C::ID, evidence, seed, now)
-    }
-
-    /// Read-only fast-path check whether any built-in participant already
-    /// installed on `connection` differs from this binary's build.
-    pub(crate) fn builtins_need_upgrade(
-        connection: &rusqlite::Connection,
-        builtins: &[(String, PackageEvidence, String)],
-        now: i64,
-    ) -> Result<bool, AuthError> {
-        let connection = super::sqlite::Connection::new(connection);
-        let initialized: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_bootstrap_administrator WHERE singleton=1)",
-            [],
-            |row| row.get(0),
-        )?;
-        if !initialized {
-            return Ok(false);
-        }
-        for (participant, evidence, seed) in builtins {
-            let source = BuiltinProviderSource::new(participant, evidence.clone(), seed)?;
-            match source.lookup(connection, now) {
-                Ok(_) | Err(AuthError::NotFound(_)) => {}
-                Err(AuthError::Conflict(_)) => return Ok(true),
-                Err(other) => return Err(other),
-            }
-        }
-        Ok(false)
+        self.initialize_builtin(C::ID, evidence, seed, now).await
     }
 
     /// Builds for each built-in this server starts, as
     /// `(participant, evidence, identity seed)`, in the order it starts them.
-    pub(crate) fn check_builtin_upgrades(
+    pub(crate) async fn check_builtin_upgrades(
         &self,
         builtins: Vec<(String, PackageEvidence, String)>,
         now: i64,
@@ -305,41 +335,46 @@ impl SqliteAuthorizationStore {
         // first, in one transaction that's rolled back, means a later built-in
         // this release can't take leaves the earlier ones untouched too, so
         // the previous server still starts.
-        self.rehearse(|connection| {
-            for (participant, evidence, seed) in builtins {
-                let source = BuiltinProviderSource::new(&participant, evidence, &seed)?;
-                self.existing_builtin(connection, &source, &participant, now)?;
-            }
-            Ok(())
+        self.rehearse(|tx| {
+            Box::pin(async move {
+                for (participant, evidence, seed) in builtins {
+                    let source = BuiltinProviderSource::new(&participant, evidence, &seed)?;
+                    self.existing_builtin(tx, &source, &participant, now)
+                        .await?;
+                }
+                Ok(())
+            })
         })
+        .await
     }
 
     /// The installed built-in `source` names, upgraded to its build when the
     /// server's build changed it. `None` before it's installed.
-    fn existing_builtin(
+    async fn existing_builtin(
         &self,
-        connection: &Connection,
+        tx: &mut PgTx<'_>,
         source: &BuiltinProviderSource,
         participant: &str,
         now: i64,
     ) -> Result<Option<ProvisionedDeployment>, AuthError> {
-        let admin: String = connection
-            .query_row(
-                "SELECT principal_id FROM auth_bootstrap_administrator WHERE singleton=1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or(AuthError::Denied)?;
-        Self::require_administration(connection, &admin, Administration::ManagePrincipals)?;
-        match source.lookup(connection, now) {
+        let admin: Option<String> = sqlx::query_scalar(
+            "SELECT bootstrap_admin_principal_id \
+             FROM trellis_platform.installation \
+             WHERE id = 1",
+        )
+        .fetch_optional(tx.conn())
+        .await?
+        .flatten();
+        let admin = admin.ok_or(AuthError::Denied)?;
+        Self::require_administration(tx.conn(), &admin, Administration::ManagePrincipals).await?;
+        match source.lookup(tx.conn(), now).await {
             Ok(existing) => Ok(Some(existing)),
             Err(AuthError::NotFound(_)) => Ok(None),
             Err(AuthError::Conflict(_)) => {
                 // The operator chose this build by upgrading the server,
                 // so it needs no approval; an incompatible API still fails.
-                super::service_updates::upgrade_builtin(
-                    connection,
+                let upgrade_result = super::service_updates::upgrade_builtin(
+                    tx,
                     self,
                     &admin,
                     &source.key_id,
@@ -347,46 +382,35 @@ impl SqliteAuthorizationStore {
                     participant,
                     now,
                 )
-                .map_err(|error| match error {
-                    AuthError::Invalid(reason) => {
-                        // The installed build's package names the server
-                        // release that installed it.
-                        let installed = connection
-                            .query_row(
-                                "SELECT json_extract(package.value,'$.version') \
-                                FROM auth_provisioned_identities p \
-                                JOIN auth_instances i ON i.instance_id=p.instance_id \
-                                AND i.deployment_id=p.deployment_id \
-                                JOIN auth_installed_participants s \
-                                ON s.participant_id=p.participant_id \
-                                AND s.revision=i.installed_revision \
-                                JOIN auth_package_evidence_documents e \
-                                ON e.evidence_digest=s.evidence_digest \
-                                JOIN json_each(e.evidence_json,'$.packages') package \
-                                ON json_extract(package.value,'$.name')=\
-                                json_extract(e.evidence_json,'$.rootPackage') \
-                                WHERE p.identity_key_id=?1",
-                                [&source.key_id],
-                                |row| row.get::<_, String>(0),
-                            )
-                            .ok();
-                        let release = env!("CARGO_PKG_VERSION");
-                        AuthError::Invalid(match installed {
-                            Some(installed) => format!(
-                                "Trellis {release} can't upgrade the installation's built-in \
-                                {participant}, installed by Trellis {installed}: {reason}. \
-                                Start it with Trellis {installed}, or create a new installation"
-                            ),
-                            None => format!(
-                                "Trellis {release} can't upgrade the installation's built-in \
-                                {participant}: {reason}. Start it with the server version \
-                                that created it, or create a new installation"
-                            ),
-                        })
-                    }
-                    error => error,
-                })?;
-                source.lookup(connection, now).map(Some)
+                .await;
+                if let Err(error) = upgrade_result {
+                    return Err(match error {
+                        AuthError::Invalid(reason) => {
+                            // The installed build's package names the server
+                            // release that installed it.
+                            let installed =
+                                installed_root_package_version(tx.conn(), &source.key_id)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                            let release = env!("CARGO_PKG_VERSION");
+                            AuthError::Invalid(match installed {
+                                Some(installed) => format!(
+                                    "Trellis {release} can't upgrade the installation's built-in \
+                                    {participant}, installed by Trellis {installed}: {reason}. \
+                                    Start it with Trellis {installed}, or create a new installation"
+                                ),
+                                None => format!(
+                                    "Trellis {release} can't upgrade the installation's built-in \
+                                    {participant}: {reason}. Start it with the server version \
+                                    that created it, or create a new installation"
+                                ),
+                            })
+                        }
+                        error => error,
+                    });
+                }
+                source.lookup(tx.conn(), now).await.map(Some)
             }
             Err(error) => Err(error),
         }
@@ -395,7 +419,7 @@ impl SqliteAuthorizationStore {
     /// Startup of the built-in `participant` as `evidence` declares it. A
     /// server upgrade that changed it installs the new build as the
     /// deployment's next revision, as an applied service update would.
-    pub(super) fn initialize_builtin(
+    pub(super) async fn initialize_builtin(
         &self,
         participant: &str,
         evidence: PackageEvidence,
@@ -403,30 +427,34 @@ impl SqliteAuthorizationStore {
         now: i64,
     ) -> Result<ProvisionedDeployment, AuthError> {
         let source = BuiltinProviderSource::new(participant, evidence, seed)?;
-        let existing = self.transaction(|connection| {
-            self.existing_builtin(connection, &source, participant, now)
-        })?;
+        let existing = self
+            .transaction("initialize_builtin_existing", |tx| {
+                let source = &source;
+                Box::pin(async move { self.existing_builtin(tx, source, participant, now).await })
+            })
+            .await?;
         if let Some(existing) = existing {
             return Ok(existing);
         }
-        let admin: String = self.transaction(|connection| {
-            connection
-                .query_row(
-                    "SELECT principal_id FROM auth_bootstrap_administrator WHERE singleton=1",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .ok_or(AuthError::Denied)
-        })?;
+        let admin: String = sqlx::query_scalar(
+            "SELECT bootstrap_admin_principal_id \
+             FROM trellis_platform.installation \
+             WHERE id = 1",
+        )
+        .fetch_optional(self.pool())
+        .await?
+        .flatten()
+        .ok_or(AuthError::Denied)?;
         let mut expected_api_generations = BTreeMap::new();
         for api in &source.implements {
-            match self.current_catalog(api) {
+            match self.current_catalog(api).await {
                 Ok(catalog) => {
                     expected_api_generations.insert(api.clone(), catalog.generation.get());
                 }
                 Err(AuthError::NotFound(_)) => {
-                    let review = self.review_api(&admin, source.evidence.clone(), api, now)?;
+                    let review = self
+                        .review_api(&admin, source.evidence.clone(), api, now)
+                        .await?;
                     let acceptance = super::catalog::ApiAcceptance {
                         review_id: review.review_id.clone(),
                         reviewed_digest: review.definition_digest,
@@ -442,7 +470,7 @@ impl SqliteAuthorizationStore {
                         request_digest: digest(&acceptance)?,
                         session: None,
                     };
-                    let catalog = self.accept_api(&command, &acceptance, now)?;
+                    let catalog = self.accept_api(&command, &acceptance, now).await?;
                     expected_api_generations.insert(api.clone(), catalog.generation.get());
                 }
                 Err(error) => return Err(error),
@@ -464,86 +492,99 @@ impl SqliteAuthorizationStore {
         ));
         let mut request_bytes = [0; 16];
         request_bytes.copy_from_slice(&request_hash[..16]);
-        let provisioned = self.provision_deployment(
-            &Mutation {
-                actor: admin,
-                request_id: format!(
-                    "{}{}",
-                    IdKind::Request.prefix(),
-                    ulid::Ulid::from_bytes(request_bytes)
-                ),
-                request_digest: digest(&input)?,
-                session: None,
-            },
-            &input,
-            now,
-        )?;
+        let provisioned = self
+            .provision_deployment(
+                &Mutation {
+                    actor: admin,
+                    request_id: format!(
+                        "{}{}",
+                        IdKind::Request.prefix(),
+                        ulid::Ulid::from_bytes(request_bytes)
+                    ),
+                    request_digest: digest(&input)?,
+                    session: None,
+                },
+                &input,
+                now,
+            )
+            .await?;
         // Ordinary mutation replay returns its historical result. Startup may
         // only use it if the provisioned identity still exists and is active.
-        self.transaction(|connection| {
-            let current = source.lookup(connection, now)?;
-            if current.principal_id != provisioned.principal_id
-                || current.deployment_id != provisioned.deployment_id
-                || current.instance_id != provisioned.instance_id
-            {
-                return Err(AuthError::Denied);
-            }
-            Ok(current)
-        })
+        let mut conn = self.pool().acquire().await?;
+        let current = source.lookup(&mut conn, now).await?;
+        if current.principal_id != provisioned.principal_id
+            || current.deployment_id != provisioned.deployment_id
+            || current.instance_id != provisioned.instance_id
+        {
+            return Err(AuthError::Denied);
+        }
+        Ok(current)
     }
 
     /// Trusted provisioning and Runtime startup use the same native participant
     /// installation and compiler as every other service/device identity.
-    pub(crate) fn provision_deployment(
+    pub(crate) async fn provision_deployment(
         &self,
         mutation: &Mutation,
         input: &DeploymentProvisioning,
         now: i64,
     ) -> Result<ProvisionedDeployment, AuthError> {
-        self.mutate(mutation, "deployment.provision", input, now, |connection| {
-            Self::require_administration(
-                connection,
-                &mutation.actor,
-                Administration::ManagePrincipals,
-            )?;
-            let graph = compile_evidence(input.evidence.clone())
-                .map_err(|error| AuthError::Invalid(error.to_string()))?;
-            let title = graph
-                .root_package()
-                .participants()
-                .values()
-                .find(|participant| participant.identity().as_str() == input.participant_id)
-                .ok_or_else(|| {
-                    AuthError::NotFound(format!(
-                        "the package has no participant {}",
-                        input.participant_id
-                    ))
-                })?
-                .name();
-            let deployment = Self::install_deployment_in_transaction(
-                connection,
-                &mutation.actor,
-                input,
-                None,
-                title,
-                now,
-            )?;
-            Self::provision_instance_in_transaction(
-                connection,
-                &deployment,
-                Some(&input.identity_public_key),
-                title,
-                None,
-                now,
-            )
+        let store_tenant = self.tenant_id();
+        self.mutate("deployment.provision", mutation, input, now, |tx| {
+            Box::pin(async move {
+                Self::require_administration(
+                    tx.conn(),
+                    &mutation.actor,
+                    Administration::ManagePrincipals,
+                )
+                .await?;
+                let title = {
+                    let graph = compile_evidence(input.evidence.clone())
+                        .map_err(|error| AuthError::Invalid(error.to_string()))?;
+                    graph
+                        .root_package()
+                        .participants()
+                        .values()
+                        .find(|participant| participant.identity().as_str() == input.participant_id)
+                        .ok_or_else(|| {
+                            AuthError::NotFound(format!(
+                                "the package has no participant {}",
+                                input.participant_id
+                            ))
+                        })?
+                        .name()
+                        .to_owned()
+                };
+                let deployment = Self::install_deployment_in_transaction(
+                    tx,
+                    store_tenant,
+                    &mutation.actor,
+                    input,
+                    None,
+                    &title,
+                    now,
+                )
+                .await?;
+                Self::provision_instance_in_transaction(
+                    tx,
+                    &deployment,
+                    Some(&input.identity_public_key),
+                    &title,
+                    None,
+                    now,
+                )
+                .await
+            })
         })
+        .await
     }
 
     /// Install native participant evidence and bind a deployment without creating
     /// a principal or allocating resources. Resource producers commit actual
     /// bindings separately before the credential can be admitted.
-    pub(super) fn install_deployment_in_transaction(
-        connection: &crate::platform::auth::sqlite::Connection,
+    pub(super) async fn install_deployment_in_transaction(
+        tx: &mut PgTx<'_>,
+        default_tenant_id: &str,
         actor: &str,
         input: &DeploymentProvisioning,
         existing: Option<&str>,
@@ -553,80 +594,68 @@ impl SqliteAuthorizationStore {
         if title.trim().is_empty() {
             return Err(AuthError::Invalid("deployment title is required".into()));
         }
-        let graph = compile_evidence(input.evidence.clone())
-            .map_err(|error| AuthError::Invalid(error.to_string()))?;
-        let participant = graph
-            .root_package()
-            .participants()
-            .values()
-            .find(|participant| participant.identity().as_str() == input.participant_id)
-            .ok_or_else(|| {
-                AuthError::NotFound(format!(
-                    "the package has no participant {}",
-                    input.participant_id
-                ))
-            })?;
-        let needs = graph
-            .participant_needs(participant.identity())
-            .ok_or_else(|| {
-                AuthError::NotFound(format!(
-                    "the package has no participant {}",
-                    input.participant_id
-                ))
-            })?;
-        let participant_digest = participant_digest(&graph, participant.identity())
-            .map_err(|error| AuthError::Invalid(error.to_string()))?;
-        let required: Vec<String> = needs
-            .required_capabilities()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        let optional: Vec<String> = needs
-            .optional_capabilities()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        // Deploying a participant that selects administration changes who
-        // holds it, which takes `trellis.auth.v1:platform.manage`.
-        Self::require_platform_for(
-            connection,
-            actor,
-            required.iter().chain(&optional).map(String::as_str),
-        )?;
-        if input.expires_at.is_some_and(|expiry| expiry <= now)
-            || !input.resource_commitments.is_object()
-        {
-            return Err(AuthError::Denied);
+        struct ExtractedCompanion {
+            request_id: String,
+            optional: bool,
+            required: Vec<String>,
+            optional_caps: Vec<String>,
         }
-        let kind = match participant.kind() {
-            ParticipantKind::Service => "service",
-            ParticipantKind::Device => "device",
-        };
-        {
-            let mut provided = Vec::new();
+        struct ExtractedInstall {
+            participant_digest: String,
+            needs_digest: String,
+            required: Vec<String>,
+            optional: Vec<String>,
+            kind: &'static str,
+            implements: Vec<(String, String, Vec<CatalogActionIdentity>)>,
+            uses: Vec<String>,
+            companion: Option<ExtractedCompanion>,
+            kv_resources: Vec<(String, u64, u64)>,
+            resource_identities: BTreeSet<(String, String)>,
+            has_consumer_or_webhook: bool,
+        }
+        let extracted = {
+            let graph = compile_evidence(input.evidence.clone())
+                .map_err(|error| AuthError::Invalid(error.to_string()))?;
+            let participant = graph
+                .root_package()
+                .participants()
+                .values()
+                .find(|participant| participant.identity().as_str() == input.participant_id)
+                .ok_or_else(|| {
+                    AuthError::NotFound(format!(
+                        "the package has no participant {}",
+                        input.participant_id
+                    ))
+                })?;
+            let needs = graph
+                .participant_needs(participant.identity())
+                .ok_or_else(|| {
+                    AuthError::NotFound(format!(
+                        "the package has no participant {}",
+                        input.participant_id
+                    ))
+                })?;
+            let participant_digest = participant_digest(&graph, participant.identity())
+                .map_err(|error| AuthError::Invalid(error.to_string()))?;
+            let required: Vec<String> = needs
+                .required_capabilities()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            let optional: Vec<String> = needs
+                .optional_capabilities()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            let kind = match participant.kind() {
+                ParticipantKind::Service => "service",
+                ParticipantKind::Device => "device",
+            };
+            let mut implements = Vec::new();
             for api in participant.implements() {
-                let (generation, accepted): (u64, String) = connection
-                    .query_row(
-                        "SELECT generation,definition_json FROM auth_accepted_apis WHERE api_id=?1",
-                        [api.as_str()],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?
-                    .ok_or(AuthError::Denied)?;
-                if input.expected_api_generations.get(api.as_str()) != Some(&generation) {
-                    return Err(AuthError::Conflict(format!(
-                        "API {api} is at generation {generation} now; reload and try again"
-                    )));
-                }
-                let accepted = compile_evidence(decode(&accepted)?)
-                    .map_err(|error| AuthError::Invalid(error.to_string()))?;
                 let implementation = graph
                     .api(api)
                     .ok_or_else(|| AuthError::NotFound(format!("no API {api} in the package")))?;
-                let accepted = resolve_api(&accepted, api.as_str())?;
-                if !trellis_idl::compare_implementation(implementation, accepted).compatible {
-                    return Err(AuthError::Denied);
-                }
                 let implemented_actions = implementation
                     .definition()
                     .actions()
@@ -643,123 +672,12 @@ impl SqliteAuthorizationStore {
                         })
                     })
                     .collect();
-                provided.push(ProviderImplementation {
-                    api_id: api.to_string(),
-                    generation,
-                    implementation_digest: api_digest(&graph, api)
-                        .map_err(|error| AuthError::Invalid(error.to_string()))?,
-                    implemented_actions,
-                });
+                let impl_digest = api_digest(&graph, api)
+                    .map_err(|error| AuthError::Invalid(error.to_string()))?;
+                implements.push((api.to_string(), impl_digest, implemented_actions));
             }
-            if input.expected_api_generations.len() != provided.len() {
-                return Err(AuthError::Invalid(format!(
-                    "the expected API generations name APIs participant {} doesn't implement",
-                    input.participant_id
-                )));
-            }
-            // Its permissions only exist once each API it uses is accepted.
-            let mut unaccepted = Vec::new();
-            for api in participant.uses().keys() {
-                let accepted: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM auth_accepted_apis WHERE api_id=?1)",
-                    [api.as_str()],
-                    |row| row.get(0),
-                )?;
-                if !accepted {
-                    unaccepted.push(api.to_string());
-                }
-            }
-            if !unaccepted.is_empty() {
-                return Err(AuthError::Invalid(format!(
-                    "This deployment uses {} {}, which {} not accepted; review and accept {} before deploying",
-                    if unaccepted.len() == 1 { "API" } else { "APIs" },
-                    unaccepted.join(", "),
-                    if unaccepted.len() == 1 { "is" } else { "are" },
-                    if unaccepted.len() == 1 { "it" } else { "them" },
-                )));
-            }
-            for requested in required.iter().chain(&optional) {
-                capability(connection, requested)?;
-            }
-            for package in &input.evidence.packages {
-                connection.execute(
-                    "INSERT OR IGNORE INTO \
-                    auth_package_evidence(package_digest,accepted_at) \
-                    VALUES(?1,?2)",
-                    params![package.digest, now],
-                )?;
-            }
-            let evidence_digest = digest(&input.evidence)?;
-            connection.execute(
-                "INSERT OR IGNORE INTO auth_package_evidence_documents VALUES(?1,?2,?3,?4)",
-                params![
-                    evidence_digest,
-                    input.evidence.root_digest,
-                    json(&input.evidence)?,
-                    now
-                ],
-            )?;
-            let unchanged: Option<u64> = existing
-                .map(|deployment| {
-                    connection
-                        .query_row(
-                            "SELECT installed_revision \
-                            FROM auth_deployment_bindings \
-                            WHERE deployment_id=?1 \
-                            AND implementation_digest=?2",
-                            params![deployment, participant_digest],
-                            |row| row.get(0),
-                        )
-                        .optional()
-                })
-                .transpose()?
-                .flatten();
-            let revision: u64 = match unchanged {
-                Some(revision) => revision,
-                None => connection.query_row(
-                    "SELECT coalesce(max(revision),0)+1 \
-                    FROM auth_installed_participants \
-                    WHERE participant_id=?1",
-                    [&input.participant_id],
-                    |row| row.get(0),
-                )?,
-            };
-            if unchanged.is_none() {
-                connection.execute(
-                    "INSERT INTO auth_installed_participants(participant_id,revision,\
-                    participant_kind,participant_digest,needs_digest,package_digest,\
-                    evidence_digest,participant_path,companion_required,projection_json,\
-                    installed_at,companion_request_id,companion_request_kind) \
-                    VALUES(?1,?2,?3,?4,?5,?6,?7,?1,?10,?8,?9,?11,CASE \
-                    WHEN ?11 IS NULL THEN NULL \
-                    ELSE 'native' END)",
-                    params![
-                        input.participant_id,
-                        revision,
-                        kind,
-                        participant_digest,
-                        needs.digest(),
-                        input.evidence.root_digest,
-                        evidence_digest,
-                        json(&input.evidence)?,
-                        now,
-                        participant
-                            .companion()
-                            .is_some_and(|companion| !companion.optional),
-                        participant
-                            .companion()
-                            .map(|companion| companion.request.as_str())
-                    ],
-                )?;
-            }
-            let deployment_id = existing.map(str::to_owned).unwrap_or_else(|| {
-                if kind == "device" {
-                    IdKind::DeviceDeployment.generate()
-                } else {
-                    IdKind::ServiceDeployment.generate()
-                }
-            });
-            if let Some(companion) = participant.companion() {
+            let uses: Vec<String> = participant.uses().keys().map(ToString::to_string).collect();
+            let companion = if let Some(companion) = participant.companion() {
                 let request = graph
                     .packages()
                     .values()
@@ -775,14 +693,14 @@ impl SqliteAuthorizationStore {
                         "device companions require a native OAuth request".into(),
                     ));
                 }
-                let mut required: Vec<_> = request
+                let mut companion_required: Vec<_> = request
                     .uses()
                     .values()
                     .flat_map(|selection| selection.required_capabilities.iter())
                     .map(ToString::to_string)
                     .collect();
                 if !request.states().is_empty() {
-                    required.extend(
+                    companion_required.extend(
                         [
                             "trellis.state.v1:values.read",
                             "trellis.state.v1:values.write",
@@ -790,201 +708,476 @@ impl SqliteAuthorizationStore {
                         ]
                         .map(str::to_owned),
                     );
-                    required.sort();
-                    required.dedup();
+                    companion_required.sort();
+                    companion_required.dedup();
                 }
-                let optional: Vec<_> = request
+                let companion_optional: Vec<_> = request
                     .uses()
                     .values()
                     .flat_map(|selection| selection.optional_capabilities.iter())
                     .map(ToString::to_string)
                     .collect();
-                for name in required.iter().chain(&optional) {
-                    capability(connection, name)?;
-                }
-                let client = format!("trellis.device.{deployment_id}.companion");
-                let metadata = json(&serde_json::json!({
-                    "grant_types":["urn:ietf:params:oauth:grant-type:device_code","refresh_token"],
-                    "trellis_companion": {
-                        "deploymentId":deployment_id,
-                        "requestId":companion.request.as_str(),
-                        "required":required,
-                        "optional":optional,
-                        "participantDigest":participant_digest
-                    }
-                }))?;
-                // This registration is derived from the accepted deployment, not
-                // caller-supplied OAuth metadata. It grants no user authority.
-                connection.execute(
-                    "INSERT INTO auth_oauth_clients(client_id,kind,display_name,\
-                    redirect_uris_json,development,implied_capabilities_json,\
-                    metadata_json,state,revision,created_at,updated_at) \
-                    VALUES(?1,'native',?2,'[]',0,'[]',?3,'active',1,?4,?4) \
-                    ON CONFLICT(client_id) \
-                    DO UPDATE SET metadata_json=excluded.metadata_json,\
-                    display_name=excluded.display_name,\
-                    revision=auth_oauth_clients.revision+1,updated_at=excluded.updated_at \
-                    WHERE auth_oauth_clients.metadata_json!=excluded.metadata_json",
-                    params![client, format!("{title} companion"), metadata, now],
-                )?;
-            }
+                Some(ExtractedCompanion {
+                    request_id: companion.request.to_string(),
+                    optional: companion.optional,
+                    required: companion_required,
+                    optional_caps: companion_optional,
+                })
+            } else {
+                None
+            };
+            let mut kv_resources = Vec::new();
+            let mut resource_identities = BTreeSet::new();
+            let mut has_consumer_or_webhook = false;
             for (name, definition) in participant.resources() {
-                if let trellis_idl::ResourceDefinition::Kv {
-                    history, ttl_ms, ..
-                } = definition
-                {
-                    let saved: Option<String> = connection
-                        .query_row(
-                            "SELECT commitment_json \
-                            FROM auth_resources \
-                            WHERE owner_kind='deployment' \
-                            AND owner_id=?1 AND participant_id=?2 \
-                            AND kind='kv' AND local_name=?3",
-                            params![deployment_id, input.participant_id, name.to_string()],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    if let Some(saved) = saved {
-                        let saved: serde_json::Value = serde_json::from_str(&saved)?;
-                        let old_history =
-                            saved["history"].as_u64().ok_or(AuthError::Unavailable)?;
-                        let old_ttl = saved["ttl_ms"].as_u64().ok_or(AuthError::Unavailable)?;
-                        if *history < old_history
-                            || (*ttl_ms != 0 && (old_ttl == 0 || *ttl_ms < old_ttl))
-                        {
-                            return Err(AuthError::Invalid("potential_data_loss".into()));
-                        }
+                let rkind = match definition {
+                    trellis_idl::ResourceDefinition::Kv {
+                        history, ttl_ms, ..
+                    } => {
+                        kv_resources.push((name.to_string(), *history, *ttl_ms));
+                        "kv"
                     }
-                }
-            }
-            let resource_identities = participant
-                .resources()
-                .iter()
-                .map(|(name, definition)| {
-                    let kind = match definition {
-                        trellis_idl::ResourceDefinition::Kv { .. } => "kv",
-                        trellis_idl::ResourceDefinition::Store { .. } => "store",
-                        trellis_idl::ResourceDefinition::Consumer { .. } => "consumer",
-                        trellis_idl::ResourceDefinition::Webhook { .. } => "webhook",
-                        trellis_idl::ResourceDefinition::Job { .. } => "job",
-                        trellis_idl::ResourceDefinition::State { .. } => "state",
-                    };
-                    (kind.to_owned(), name.to_string())
-                })
-                .collect();
-            super::resources::detach_deployment_resources(
-                connection,
-                &deployment_id,
-                &resource_identities,
-                now,
-            )?;
-            let mut resource_commitments = input.resource_commitments.clone();
-            if let Some(kv) = resource_commitments
-                .get_mut("kv")
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                kv.retain(|name, _| resource_identities.contains(&("kv".to_owned(), name.clone())));
-            }
-            if existing.is_none() {
-                let tenant_id = if super::tenants::is_system_participant(&input.participant_id) {
-                    super::tenants::SYSTEM_TENANT_ID
-                } else {
-                    super::tenants::DEFAULT_TENANT_ID
+                    trellis_idl::ResourceDefinition::Store { .. } => "store",
+                    trellis_idl::ResourceDefinition::Consumer { .. } => {
+                        has_consumer_or_webhook = true;
+                        "consumer"
+                    }
+                    trellis_idl::ResourceDefinition::Webhook { .. } => {
+                        has_consumer_or_webhook = true;
+                        "webhook"
+                    }
+                    trellis_idl::ResourceDefinition::Job { .. } => "job",
+                    trellis_idl::ResourceDefinition::State { .. } => "state",
                 };
-                connection.execute(
-                    "INSERT INTO auth_deployments(deployment_id,participant_id,participant_kind,\
-                    state,expires_at,title,tenant_id) \
-                    VALUES(?1,?2,?3,'active',?4,?5,?6)",
-                    params![
-                        deployment_id,
-                        input.participant_id,
-                        kind,
-                        input.expires_at,
-                        title,
-                        tenant_id
-                    ],
-                )?;
+                resource_identities.insert((rkind.to_owned(), name.to_string()));
             }
-            connection.execute(
-                "INSERT INTO auth_deployment_bindings(deployment_id,installed_revision,\
-                implementation_digest,provided_apis_json,required_capabilities_json,\
-                optional_capabilities_json,resource_commitments_json,revision) \
-                VALUES(?1,?2,?3,?4,?5,?6,?7,1) \
-                ON CONFLICT(deployment_id) \
-                DO UPDATE SET installed_revision=excluded.installed_revision,\
-                implementation_digest=excluded.implementation_digest,\
-                provided_apis_json=excluded.provided_apis_json,\
-                required_capabilities_json=excluded.required_capabilities_json,\
-                optional_capabilities_json=excluded.optional_capabilities_json,\
-                resource_commitments_json=excluded.resource_commitments_json,\
-                revision=auth_deployment_bindings.revision+1",
-                params![
-                    deployment_id,
-                    revision,
-                    participant_digest,
-                    json(&provided)?,
-                    json(&required)?,
-                    json(&optional)?,
-                    json(&resource_commitments)?
-                ],
-            )?;
-            if unchanged.is_some() {
-                // Identical declarations retain the same allocations. Carry only
-                // ready evidence verified at the immediately preceding binding;
-                // changed, pending, detached, or already stale evidence stays fenced.
-                connection.execute(
-                    "UPDATE auth_resources \
-                    SET binding_revision=binding_revision+1 \
-                    WHERE owner_kind='deployment' \
-                    AND owner_id=?1 AND state='ready' \
-                    AND binding_revision=(SELECT revision-1 \
-                    FROM auth_deployment_bindings \
-                    WHERE deployment_id=?1)",
-                    [&deployment_id],
-                )?;
+            ExtractedInstall {
+                participant_digest,
+                needs_digest: needs.digest().to_owned(),
+                required,
+                optional,
+                kind,
+                implements,
+                uses,
+                companion,
+                kv_resources,
+                resource_identities,
+                has_consumer_or_webhook,
             }
-            if kind == "service"
-                && participant.resources().values().any(|resource| {
-                    matches!(
-                        resource,
-                        trellis_idl::ResourceDefinition::Consumer { .. }
-                            | trellis_idl::ResourceDefinition::Webhook { .. }
-                    )
-                })
-            {
-                let cap = capability(connection, CONSUMER_RUNTIME_CAPABILITY)?;
-                let mut statement = connection
-                    .prepare("SELECT principal_id FROM auth_instances WHERE deployment_id=?1")?;
-                let principals = statement
-                    .query_map([&deployment_id], |row| row.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                for principal in principals {
-                    connection.execute(
-                        "INSERT OR IGNORE INTO auth_direct_capabilities(grant_id,principal_id,\
-                        capability_id,capability_generation,revision,expires_at,created_at) \
-                        VALUES(?1,?2,?3,?4,1,?5,?6)",
-                        params![
-                            IdKind::Grant.generate(),
-                            principal,
-                            CONSUMER_RUNTIME_CAPABILITY,
-                            cap.identity_generation.get(),
-                            input.expires_at,
-                            now
-                        ],
-                    )?;
+        };
+        let ExtractedInstall {
+            participant_digest,
+            needs_digest,
+            required,
+            optional,
+            kind,
+            implements,
+            uses,
+            companion,
+            kv_resources,
+            resource_identities,
+            has_consumer_or_webhook,
+        } = extracted;
+        // Deploying a participant that selects administration changes who
+        // holds it, which takes `trellis.auth.v1:platform.manage`.
+        let all_caps: Vec<&str> = required
+            .iter()
+            .chain(&optional)
+            .map(String::as_str)
+            .collect();
+        Self::require_platform_for(tx.conn(), actor, all_caps).await?;
+        if input.expires_at.is_some_and(|expiry| expiry <= now)
+            || !input.resource_commitments.is_object()
+        {
+            return Err(AuthError::Denied);
+        }
+        let tenant_id: String = if let Some(deployment) = existing {
+            sqlx::query_scalar(
+                "SELECT tenant_id FROM trellis_platform.deployments WHERE deployment_id = $1",
+            )
+            .bind(deployment)
+            .fetch_optional(tx.conn())
+            .await?
+            .ok_or_else(|| AuthError::NotFound(format!("no deployment {deployment}")))?
+        } else if super::tenants::is_system_participant(&input.participant_id) {
+            SYSTEM_TENANT_ID.to_owned()
+        } else {
+            default_tenant_id.to_owned()
+        };
+        let mut accepted_for_check = Vec::new();
+        let mut provided = Vec::new();
+        for (api, implementation_digest, implemented_actions) in implements {
+            let row: Option<(i64, String)> = sqlx::query_as(
+                "SELECT generation, definition_json \
+                 FROM trellis_platform.accepted_apis \
+                 WHERE api_id = $1 \
+                   AND tenant_id IN ($2, $3) \
+                 ORDER BY (tenant_id = $2) DESC \
+                 LIMIT 1",
+            )
+            .bind(&api)
+            .bind(&tenant_id)
+            .bind(SYSTEM_TENANT_ID)
+            .fetch_optional(tx.conn())
+            .await?;
+            let (generation, accepted_json) = row.ok_or(AuthError::Denied)?;
+            let generation = u64::try_from(generation).map_err(|_| AuthError::Unavailable)?;
+            if input.expected_api_generations.get(api.as_str()) != Some(&generation) {
+                return Err(AuthError::Conflict(format!(
+                    "API {api} is at generation {generation} now; reload and try again"
+                )));
+            }
+            accepted_for_check.push((api.clone(), accepted_json));
+            provided.push(ProviderImplementation {
+                api_id: api,
+                generation,
+                implementation_digest,
+                implemented_actions,
+            });
+        }
+        if !accepted_for_check.is_empty() {
+            let graph = compile_evidence(input.evidence.clone())
+                .map_err(|error| AuthError::Invalid(error.to_string()))?;
+            for (api, accepted_json) in accepted_for_check {
+                let accepted = compile_evidence(decode(&accepted_json)?)
+                    .map_err(|error| AuthError::Invalid(error.to_string()))?;
+                let implementation = resolve_api(&graph, &api)?;
+                let accepted = resolve_api(&accepted, &api)?;
+                if !trellis_idl::compare_implementation(implementation, accepted).compatible {
+                    return Err(AuthError::Denied);
                 }
             }
-            announce_providers(connection, &deployment_id, now)?;
-            Ok(deployment_id)
         }
+        if input.expected_api_generations.len() != provided.len() {
+            return Err(AuthError::Invalid(format!(
+                "the expected API generations name APIs participant {} doesn't implement",
+                input.participant_id
+            )));
+        }
+        // Its permissions only exist once each API it uses is accepted.
+        let mut unaccepted = Vec::new();
+        for api in uses {
+            let accepted: bool = sqlx::query_scalar(
+                "SELECT EXISTS( \
+                     SELECT 1 \
+                     FROM trellis_platform.accepted_apis \
+                     WHERE api_id = $1 \
+                       AND tenant_id IN ($2, $3) \
+                 )",
+            )
+            .bind(&api)
+            .bind(&tenant_id)
+            .bind(SYSTEM_TENANT_ID)
+            .fetch_one(tx.conn())
+            .await?;
+            if !accepted {
+                unaccepted.push(api);
+            }
+        }
+        if !unaccepted.is_empty() {
+            return Err(AuthError::Invalid(format!(
+                "This deployment uses {} {}, which {} not accepted; review and accept {} before deploying",
+                if unaccepted.len() == 1 { "API" } else { "APIs" },
+                unaccepted.join(", "),
+                if unaccepted.len() == 1 { "is" } else { "are" },
+                if unaccepted.len() == 1 { "it" } else { "them" },
+            )));
+        }
+        for requested in required.iter().chain(&optional) {
+            capability(tx.conn(), requested).await?;
+        }
+        for package in &input.evidence.packages {
+            sqlx::query(
+                "INSERT INTO trellis_platform.package_evidence (tenant_id, package_digest, accepted_at) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (tenant_id, package_digest) DO NOTHING",
+            )
+            .bind(&tenant_id)
+            .bind(&package.digest)
+            .bind(now)
+            .execute(tx.conn())
+            .await?;
+        }
+        let evidence_digest = digest(&input.evidence)?;
+        let evidence_canonical = json(&input.evidence)?;
+        sqlx::query(
+            "INSERT INTO trellis_platform.package_evidence ( \
+                 tenant_id, package_digest, accepted_at, documents_json \
+             ) \
+             VALUES ( \
+                 $1, $2, $3, \
+                 jsonb_build_object($4::text, jsonb_build_object('evidenceJson', $5::text, 'createdAt', $3)) \
+             ) \
+             ON CONFLICT (tenant_id, package_digest) DO UPDATE \
+             SET documents_json = CASE \
+                 WHEN trellis_platform.package_evidence.documents_json ? $4 \
+                     THEN trellis_platform.package_evidence.documents_json \
+                 ELSE trellis_platform.package_evidence.documents_json || \
+                     jsonb_build_object($4::text, jsonb_build_object('evidenceJson', $5::text, 'createdAt', $3)) \
+             END",
+        )
+        .bind(&tenant_id)
+        .bind(&input.evidence.root_digest)
+        .bind(now)
+        .bind(&evidence_digest)
+        .bind(&evidence_canonical)
+        .execute(tx.conn())
+        .await?;
+        let unchanged: Option<i64> = if let Some(deployment) = existing {
+            sqlx::query_scalar(
+                "SELECT binding_installed_revision \
+                 FROM trellis_platform.deployments \
+                 WHERE deployment_id = $1 \
+                   AND implementation_digest = $2",
+            )
+            .bind(deployment)
+            .bind(&participant_digest)
+            .fetch_optional(tx.conn())
+            .await?
+            .flatten()
+        } else {
+            None
+        };
+        let revision: i64 = match unchanged {
+            Some(revision) => revision,
+            None => {
+                sqlx::query_scalar(
+                    "SELECT COALESCE(MAX(revision), 0) + 1 \
+                 FROM trellis_platform.installed_participants \
+                 WHERE tenant_id = $1 \
+                   AND participant_id = $2",
+                )
+                .bind(&tenant_id)
+                .bind(&input.participant_id)
+                .fetch_one(tx.conn())
+                .await?
+            }
+        };
+        if unchanged.is_none() {
+            let companion_request = companion.as_ref().map(|c| c.request_id.as_str());
+            let companion_kind = companion_request.map(|_| "native");
+            sqlx::query(
+                "INSERT INTO trellis_platform.installed_participants ( \
+                     tenant_id, participant_id, revision, participant_kind, \
+                     participant_digest, needs_digest, package_digest, evidence_digest, \
+                     participant_path, companion_required, projection_json, installed_at, \
+                     companion_request_id, companion_request_kind \
+                 ) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $2, $9, $10, $11, $12, $13)",
+            )
+            .bind(&tenant_id)
+            .bind(&input.participant_id)
+            .bind(revision)
+            .bind(kind)
+            .bind(&participant_digest)
+            .bind(&needs_digest)
+            .bind(&input.evidence.root_digest)
+            .bind(&evidence_digest)
+            .bind(companion.as_ref().is_some_and(|c| !c.optional))
+            .bind(&evidence_canonical)
+            .bind(now)
+            .bind(companion_request)
+            .bind(companion_kind)
+            .execute(tx.conn())
+            .await?;
+        }
+        let deployment_id = existing.map(str::to_owned).unwrap_or_else(|| {
+            if kind == "device" {
+                IdKind::DeviceDeployment.generate()
+            } else {
+                IdKind::ServiceDeployment.generate()
+            }
+        });
+        if let Some(companion) = companion {
+            for name in companion.required.iter().chain(&companion.optional_caps) {
+                capability(tx.conn(), name).await?;
+            }
+            let client = format!("trellis.device.{deployment_id}.companion");
+            let metadata = serde_json::json!({
+                "grant_types": ["urn:ietf:params:oauth:grant-type:device_code", "refresh_token"],
+                "trellis_companion": {
+                    "deploymentId": deployment_id,
+                    "requestId": companion.request_id,
+                    "required": companion.required,
+                    "optional": companion.optional_caps,
+                    "participantDigest": participant_digest
+                }
+            });
+            // This registration is derived from the accepted deployment, not
+            // caller-supplied OAuth metadata. It grants no user authority.
+            sqlx::query(
+                "INSERT INTO trellis_platform.oauth_clients ( \
+                     client_id, tenant_id, kind, display_name, redirect_uris_json, \
+                     development, implied_capabilities_json, metadata_json, state, \
+                     revision, created_at, updated_at \
+                 ) \
+                 VALUES ($1, $2, 'native', $3, '[]'::jsonb, FALSE, '[]'::jsonb, $4, 'active', 1, $5, $5) \
+                 ON CONFLICT (client_id) DO UPDATE \
+                 SET metadata_json = EXCLUDED.metadata_json, \
+                     display_name = EXCLUDED.display_name, \
+                     revision = trellis_platform.oauth_clients.revision + 1, \
+                     updated_at = EXCLUDED.updated_at \
+                 WHERE trellis_platform.oauth_clients.metadata_json != EXCLUDED.metadata_json",
+            )
+            .bind(&client)
+            .bind(&tenant_id)
+            .bind(format!("{title} companion"))
+            .bind(&metadata)
+            .bind(now)
+            .execute(tx.conn())
+            .await?;
+            tx.mark_clients_changed();
+        }
+        for (name, history, ttl_ms) in kv_resources {
+            let saved: Option<serde_json::Value> = sqlx::query_scalar(
+                "SELECT commitment_json \
+                 FROM trellis_platform.resources \
+                 WHERE tenant_id = $1 \
+                   AND owner_kind = 'deployment' \
+                   AND owner_id = $2 \
+                   AND participant_id = $3 \
+                   AND kind = 'kv' \
+                   AND local_name = $4",
+            )
+            .bind(&tenant_id)
+            .bind(&deployment_id)
+            .bind(&input.participant_id)
+            .bind(&name)
+            .fetch_optional(tx.conn())
+            .await?;
+            if let Some(saved) = saved {
+                let old_history = saved["history"].as_u64().ok_or(AuthError::Unavailable)?;
+                let old_ttl = saved["ttl_ms"].as_u64().ok_or(AuthError::Unavailable)?;
+                if history < old_history || (ttl_ms != 0 && (old_ttl == 0 || ttl_ms < old_ttl)) {
+                    return Err(AuthError::Invalid("potential_data_loss".into()));
+                }
+            }
+        }
+        super::resources::detach_deployment_resources(
+            tx.conn(),
+            &deployment_id,
+            &resource_identities,
+            now,
+        )
+        .await?;
+        let mut resource_commitments = input.resource_commitments.clone();
+        if let Some(kv) = resource_commitments
+            .get_mut("kv")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            kv.retain(|name, _| resource_identities.contains(&("kv".to_owned(), name.clone())));
+        }
+        let binding_json = serde_json::to_value(DeploymentBinding {
+            provided_apis: provided,
+            required_capabilities: required,
+            optional_capabilities: optional,
+            resource_commitments,
+        })?;
+        if existing.is_none() {
+            sqlx::query(
+                "INSERT INTO trellis_platform.deployments ( \
+                     deployment_id, tenant_id, title, participant_id, participant_kind, \
+                     state, expires_at, binding_installed_revision, implementation_digest, \
+                     binding_json, binding_revision \
+                 ) \
+                 VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, 1)",
+            )
+            .bind(&deployment_id)
+            .bind(&tenant_id)
+            .bind(title)
+            .bind(&input.participant_id)
+            .bind(kind)
+            .bind(input.expires_at)
+            .bind(revision)
+            .bind(&participant_digest)
+            .bind(&binding_json)
+            .execute(tx.conn())
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE trellis_platform.deployments \
+                 SET binding_installed_revision = $2, \
+                     implementation_digest = $3, \
+                     binding_json = $4, \
+                     binding_revision = COALESCE(binding_revision, 0) + 1 \
+                 WHERE deployment_id = $1",
+            )
+            .bind(&deployment_id)
+            .bind(revision)
+            .bind(&participant_digest)
+            .bind(&binding_json)
+            .execute(tx.conn())
+            .await?;
+        }
+        if unchanged.is_some() {
+            // Identical declarations retain the same allocations. Carry only
+            // ready evidence verified at the immediately preceding binding;
+            // changed, pending, detached, or already stale evidence stays fenced.
+            sqlx::query(
+                "UPDATE trellis_platform.resources \
+                 SET binding_revision = binding_revision + 1 \
+                 WHERE tenant_id = $1 \
+                   AND owner_kind = 'deployment' \
+                   AND owner_id = $2 \
+                   AND state = 'ready' \
+                   AND binding_revision = ( \
+                       SELECT binding_revision - 1 \
+                       FROM trellis_platform.deployments \
+                       WHERE deployment_id = $2 \
+                   )",
+            )
+            .bind(&tenant_id)
+            .bind(&deployment_id)
+            .execute(tx.conn())
+            .await?;
+        }
+        if kind == "service" && has_consumer_or_webhook {
+            let cap = capability(tx.conn(), CONSUMER_RUNTIME_CAPABILITY).await?;
+            let cap_gen =
+                i64::try_from(cap.identity_generation.get()).map_err(|_| AuthError::Unavailable)?;
+            let cap_tenant =
+                capability_tenant_id(tx.conn(), &tenant_id, CONSUMER_RUNTIME_CAPABILITY, cap_gen)
+                    .await?;
+            let principals: Vec<String> = sqlx::query_scalar(
+                "SELECT principal_id FROM trellis_platform.instances WHERE deployment_id = $1",
+            )
+            .bind(&deployment_id)
+            .fetch_all(tx.conn())
+            .await?;
+            for principal in principals {
+                sqlx::query(
+                    "INSERT INTO trellis_platform.direct_capabilities ( \
+                         grant_id, tenant_id, principal_id, capability_tenant_id, \
+                         capability_id, capability_generation, revision, expires_at, created_at \
+                     ) \
+                     VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8) \
+                     ON CONFLICT ( \
+                         tenant_id, principal_id, capability_tenant_id, \
+                         capability_id, capability_generation \
+                     ) DO NOTHING",
+                )
+                .bind(IdKind::Grant.generate())
+                .bind(&tenant_id)
+                .bind(&principal)
+                .bind(&cap_tenant)
+                .bind(CONSUMER_RUNTIME_CAPABILITY)
+                .bind(cap_gen)
+                .bind(input.expires_at)
+                .bind(now)
+                .execute(tx.conn())
+                .await?;
+            }
+        }
+        announce_providers(tx, &deployment_id, now).await?;
+        Ok(deployment_id)
     }
 
     /// Provision one immutable credential/principal/instance aggregate against
     /// the exact installed deployment revision and approved capability selection.
     /// `identity` gives the principal and instance their IDs, as an import
     /// keeps them; without it both are new.
-    pub(super) fn provision_instance_in_transaction(
-        connection: &crate::platform::auth::sqlite::Connection,
+    pub(super) async fn provision_instance_in_transaction(
+        tx: &mut PgTx<'_>,
         deployment: &str,
         public_key: Option<&str>,
         title: &str,
@@ -995,47 +1188,45 @@ impl SqliteAuthorizationStore {
             return Err(AuthError::Invalid("instance title is required".into()));
         }
         let identity_key_id = public_key.map(identity_key_id).transpose()?;
-        let (participant, kind, revision, required, optional, expiry): (
+        type DeploymentProvisionRow = (
             String,
-            String,
-            u64,
             String,
             String,
             Option<i64>,
-        ) = connection
-            .query_row(
-                "SELECT d.participant_id,d.participant_kind,b.installed_revision,\
-                b.required_capabilities_json,b.optional_capabilities_json,d.expires_at \
-                FROM auth_deployments d \
-                JOIN auth_deployment_bindings b USING(deployment_id) \
-                WHERE deployment_id=?1 \
-                AND d.state='active' \
-                AND (d.expires_at IS NULL \
-                OR d.expires_at>?2)",
-                params![deployment, now],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or(AuthError::Denied)?;
-        let mut required: Vec<String> = decode(&required)?;
+            Option<serde_json::Value>,
+            Option<i64>,
+        );
+        let row: Option<DeploymentProvisionRow> = sqlx::query_as(
+            "SELECT tenant_id, participant_id, participant_kind, \
+                    binding_installed_revision, binding_json, expires_at \
+             FROM trellis_platform.deployments \
+             WHERE deployment_id = $1 \
+               AND state = 'active' \
+               AND (expires_at IS NULL OR expires_at > $2)",
+        )
+        .bind(deployment)
+        .bind(now)
+        .fetch_optional(tx.conn())
+        .await?;
+        let (tenant_id, participant, kind, revision, binding_json, expiry) =
+            row.ok_or(AuthError::Denied)?;
+        let revision = revision.ok_or(AuthError::Denied)?;
+        let binding: DeploymentBinding =
+            serde_json::from_value(binding_json.ok_or(AuthError::Denied)?)?;
+        let mut required = binding.required_capabilities;
         if kind == "service" || kind == "device" {
-            let evidence: String = connection.query_row(
+            let evidence: String = sqlx::query_scalar(
                 "SELECT projection_json \
-                FROM auth_installed_participants \
-                WHERE participant_id=?1 \
-                AND revision=?2",
-                params![participant, revision],
-                |row| row.get(0),
-            )?;
+                 FROM trellis_platform.installed_participants \
+                 WHERE tenant_id = $1 \
+                   AND participant_id = $2 \
+                   AND revision = $3",
+            )
+            .bind(&tenant_id)
+            .bind(&participant)
+            .bind(revision)
+            .fetch_one(tx.conn())
+            .await?;
             let graph = trellis_idl::compile_evidence(decode(&evidence)?)
                 .map_err(|error| AuthError::Invalid(error.to_string()))?;
             let installed = graph
@@ -1082,7 +1273,7 @@ impl SqliteAuthorizationStore {
                 );
             }
         }
-        let optional: Vec<String> = decode(&optional)?;
+        let optional = binding.optional_capabilities;
         let (principal_id, instance_id) = identity
             .map(|(principal, instance)| (principal.to_owned(), instance.to_owned()))
             .unwrap_or_else(|| {
@@ -1094,81 +1285,76 @@ impl SqliteAuthorizationStore {
                 (IdKind::InstancePrincipal.generate(), instance.generate())
             });
         let result = ProvisionedDeployment {
-            participant_id: participant,
+            participant_id: participant.clone(),
             principal_id,
             deployment_id: deployment.into(),
             instance_id,
-            identity_key_id: identity_key_id.unwrap_or_default(),
+            identity_key_id: identity_key_id.clone().unwrap_or_default(),
         };
-        let known: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_provisioned_identities WHERE identity_key_id=?1)",
-            [&result.identity_key_id],
-            |row| row.get(0),
-        )?;
-        if known {
-            return Err(AuthError::Invalid(format!(
-                "identity key {} is already provisioned",
-                result.identity_key_id
-            )));
+        if let Some(key_id) = &identity_key_id {
+            let known: bool = sqlx::query_scalar(
+                "SELECT EXISTS( \
+                     SELECT 1 FROM trellis_platform.instances WHERE identity_key_id = $1 \
+                 )",
+            )
+            .bind(key_id)
+            .fetch_one(tx.conn())
+            .await?;
+            if known {
+                return Err(AuthError::Invalid(format!(
+                    "identity key {key_id} is already provisioned"
+                )));
+            }
         }
-        connection.execute(
-            "INSERT INTO auth_principals(principal_id,kind,state,created_at,\
-            updated_at,version) \
-            VALUES(?1,?2,'active',?3,?3,1)",
-            params![result.principal_id, kind, now],
-        )?;
-        if kind == "device" {
-            connection.execute(
-                "INSERT INTO auth_devices(principal_id,deployment_id,state,created_at,\
-                updated_at,version) \
-                VALUES(?1,?2,'active',?3,?3,1)",
-                params![result.principal_id, deployment, now],
-            )?;
-        }
-        connection.execute(
-            "INSERT INTO auth_instances(instance_id,deployment_id,principal_id,\
-            installed_revision,state,created_at,updated_at,version,title) \
-            VALUES(?1,?2,?3,?4,'active',?5,?5,1,?6)",
-            params![
-                result.instance_id,
-                deployment,
-                result.principal_id,
-                revision,
-                now,
-                title
-            ],
-        )?;
-        if let Some(public_key) = public_key {
-            connection.execute(
-                "INSERT INTO auth_provisioned_identities(identity_key_id,principal_id,\
-                deployment_id,instance_id,participant_id,kind,identity_public_key,\
-                state,created_at) \
-                VALUES(?1,?2,?3,?4,?5,?6,?7,'active',?8)",
-                params![
-                    result.identity_key_id,
-                    result.principal_id,
-                    deployment,
-                    result.instance_id,
-                    result.participant_id,
-                    kind,
-                    public_key,
-                    now
-                ],
-            )?;
+        sqlx::query(
+            "INSERT INTO trellis_platform.principals ( \
+                 principal_id, kind, tenant_id, state, created_at, updated_at, version \
+             ) \
+             VALUES ($1, $2, $3, 'active', $4, $4, 1)",
+        )
+        .bind(&result.principal_id)
+        .bind(&kind)
+        .bind(&tenant_id)
+        .bind(now)
+        .execute(tx.conn())
+        .await?;
+        let (instance_state, device_state, identity_state) = if public_key.is_some() {
+            (
+                "active",
+                (kind == "device").then_some("active"),
+                Some("active"),
+            )
         } else {
             if kind != "device" {
                 return Err(AuthError::Denied);
             }
-            connection.execute(
-                "UPDATE auth_instances SET state='disabled' WHERE instance_id=?1",
-                [&result.instance_id],
-            )?;
-            connection.execute(
-                "UPDATE auth_devices SET state='pending' WHERE principal_id=?1",
-                [&result.principal_id],
-            )?;
-        }
-        native_health_capability(connection)?;
+            ("disabled", Some("pending"), None)
+        };
+        sqlx::query(
+            "INSERT INTO trellis_platform.instances ( \
+                 instance_id, tenant_id, title, deployment_id, principal_id, participant_id, \
+                 kind, installed_revision, state, device_state, identity_key_id, \
+                 identity_public_key, identity_state, created_at, updated_at, version \
+             ) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14, 1)",
+        )
+        .bind(&result.instance_id)
+        .bind(&tenant_id)
+        .bind(title)
+        .bind(deployment)
+        .bind(&result.principal_id)
+        .bind(&participant)
+        .bind(&kind)
+        .bind(revision)
+        .bind(instance_state)
+        .bind(device_state)
+        .bind(identity_key_id.as_deref())
+        .bind(public_key)
+        .bind(identity_state)
+        .bind(now)
+        .execute(tx.conn())
+        .await?;
+        native_health_capability(tx.conn()).await?;
         let requested: std::collections::BTreeSet<_> = required
             .iter()
             .chain(&optional)
@@ -1178,60 +1364,118 @@ impl SqliteAuthorizationStore {
             .chain((kind == "service").then_some(SERVICE_UPDATE_CAPABILITY))
             .collect();
         for requested in requested {
-            let cap = capability(connection, requested)?;
-            connection.execute(
-                "INSERT INTO auth_direct_capabilities(grant_id,principal_id,\
-                capability_id,capability_generation,revision,expires_at,created_at) \
-                VALUES(?1,?2,?3,?4,1,?5,?6)",
-                params![
-                    IdKind::Grant.generate(),
-                    result.principal_id,
-                    requested,
-                    cap.identity_generation.get(),
-                    expiry,
-                    now
-                ],
-            )?;
+            let cap = capability(tx.conn(), requested).await?;
+            let cap_gen =
+                i64::try_from(cap.identity_generation.get()).map_err(|_| AuthError::Unavailable)?;
+            let cap_tenant =
+                capability_tenant_id(tx.conn(), &tenant_id, requested, cap_gen).await?;
+            sqlx::query(
+                "INSERT INTO trellis_platform.direct_capabilities ( \
+                     grant_id, tenant_id, principal_id, capability_tenant_id, \
+                     capability_id, capability_generation, revision, expires_at, created_at \
+                 ) \
+                 VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8) \
+                 ON CONFLICT ( \
+                     tenant_id, principal_id, capability_tenant_id, \
+                     capability_id, capability_generation \
+                 ) DO NOTHING",
+            )
+            .bind(IdKind::Grant.generate())
+            .bind(&tenant_id)
+            .bind(&result.principal_id)
+            .bind(&cap_tenant)
+            .bind(requested)
+            .bind(cap_gen)
+            .bind(expiry)
+            .bind(now)
+            .execute(tx.conn())
+            .await?;
         }
-        announce_providers(connection, deployment, now)?;
+        announce_providers(tx, deployment, now).await?;
         Ok(result)
     }
+}
+
+/// Reads the root package version string for the installed participant
+/// associated with `identity_key_id`.
+async fn installed_root_package_version(
+    conn: &mut PgConnection,
+    identity_key_id: &str,
+) -> Result<Option<String>, AuthError> {
+    let projection: Option<String> = sqlx::query_scalar(
+        "SELECT s.projection_json \
+         FROM trellis_platform.instances i \
+         JOIN trellis_platform.deployments d ON d.deployment_id = i.deployment_id \
+         JOIN trellis_platform.installed_participants s \
+           ON s.tenant_id = d.tenant_id \
+          AND s.participant_id = i.participant_id \
+          AND s.revision = i.installed_revision \
+         WHERE i.identity_key_id = $1",
+    )
+    .bind(identity_key_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(projection) = projection else {
+        return Ok(None);
+    };
+    let evidence: serde_json::Value = serde_json::from_str(&projection)?;
+    let root = evidence
+        .get("rootPackage")
+        .and_then(serde_json::Value::as_str);
+    let version = evidence
+        .get("packages")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|packages| {
+            packages
+                .iter()
+                .find(|pkg| pkg.get("name").and_then(serde_json::Value::as_str) == root)
+        })
+        .and_then(|pkg| pkg.get("version"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    Ok(version)
 }
 
 /// Queue a notice for each API `deployment` provides, once it is reachable:
 /// enabled, with an active instance. A caller's transport policy names only
 /// the providers that existed at its admission, so earlier callers renew on
 /// the notice to reach this one. Nothing is announced while it is unreachable.
-pub(super) fn announce_providers(
-    connection: &crate::platform::auth::sqlite::Connection,
+pub(super) async fn announce_providers(
+    tx: &mut PgTx<'_>,
     deployment: &str,
     now: i64,
 ) -> Result<(), AuthError> {
-    let provided: Option<String> = connection
-        .query_row(
-            "SELECT b.provided_apis_json FROM auth_deployment_bindings b \
-            JOIN auth_deployments d USING(deployment_id) \
-            WHERE b.deployment_id=?1 AND d.state='active' \
-            AND EXISTS(SELECT 1 FROM auth_instances i \
-                WHERE i.deployment_id=?1 AND i.state='active')",
-            [deployment],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(provided) = provided else {
+    let row: Option<(String, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT d.tenant_id, d.binding_json \
+         FROM trellis_platform.deployments d \
+         WHERE d.deployment_id = $1 \
+           AND d.state = 'active' \
+           AND EXISTS( \
+               SELECT 1 \
+               FROM trellis_platform.instances i \
+               WHERE i.deployment_id = $1 \
+                 AND i.state = 'active' \
+           )",
+    )
+    .bind(deployment)
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some((tenant_id, Some(binding_json))) = row else {
         return Ok(());
     };
-    let provided: Vec<ProviderImplementation> = serde_json::from_str(&provided)?;
-    for implementation in provided {
+    let binding: DeploymentBinding = serde_json::from_value(binding_json)?;
+    for implementation in binding.provided_apis {
         // A fresh id keeps a later notice for the same API from being taken
         // for this one.
         super::revocation::enqueue_effect(
-            connection,
+            tx,
+            &tenant_id,
             "providers_notice",
             &serde_json::json!({"apiId": implementation.api_id, "noticeId": IdKind::ProviderNotice.generate()}),
             None,
             now,
-        )?;
+        )
+        .await?;
     }
     Ok(())
 }

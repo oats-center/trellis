@@ -102,6 +102,10 @@
         "to": "/guides/running-trellis/podman"
       },
       {
+        "title": "Configure PostgreSQL",
+        "to": "/guides/running-trellis/postgres"
+      },
+      {
         "title": "Keep it running",
         "to": "/guides/running-trellis/upkeep"
       },

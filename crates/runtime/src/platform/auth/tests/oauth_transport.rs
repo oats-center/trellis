@@ -94,7 +94,7 @@ pub(super) fn certificate() -> Certificate {
 #[tokio::test]
 async fn oauth_tls_serves_http2_and_rejects_untrusted_tls_plaintext_and_foreign_authorities() {
     let certificate = certificate();
-    let mut f = fixture();
+    let mut f = fixture().await;
     let socket = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
     let address = socket.local_addr().unwrap();
     let origin = format!("https://{address}");
@@ -118,8 +118,11 @@ private_key = "private-key.pem"
     let config = crate::config::RuntimeConfig::load_from_path(&config_path).unwrap();
     Arc::get_mut(&mut f.store).unwrap().settings.oauth_issuer = origin.clone();
     let admin = f.admin.clone();
-    let engine =
-        Arc::new(OAuthEngine::new(OAuthStorage::new(f.store, &[17; 32]).unwrap()).unwrap());
+    let engine = Arc::new(
+        OAuthEngine::new(OAuthStorage::new(f.store, &[17; 32]).unwrap())
+            .await
+            .unwrap(),
+    );
     // Sign-in is served the way the Trellis listener serves it.
     let shutdown = tokio_util::sync::CancellationToken::new();
     let stopping = shutdown.clone();
@@ -193,6 +196,7 @@ private_key = "private-key.pem"
         &admin,
         NOW + 1,
     )
+    .await
     .unwrap();
     let response = http.get(&metadata).send().await.unwrap();
     assert!(response.status().is_success());

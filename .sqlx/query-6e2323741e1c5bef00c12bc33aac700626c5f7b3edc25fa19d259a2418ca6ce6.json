@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO trellis_health.health_projection_meta (tenant_id, projection_id)\n            VALUES ($1, $2)\n            ON CONFLICT (tenant_id) DO NOTHING\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6e2323741e1c5bef00c12bc33aac700626c5f7b3edc25fa19d259a2418ca6ce6"
+}

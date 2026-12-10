@@ -9,8 +9,7 @@ publish = false
 
 [dependencies]
 futures-util.workspace = true
-rusqlite.workspace = true
-refinery.workspace = true
+sqlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -20,7 +19,7 @@ time.workspace = true
 tracing.workspace = true
 ulid.workspace = true
 trellis-rs = { path = "../trellis", version = "0.103.1" }
-trellis-runtime-support.workspace = true
+trellis-runtime-support = { workspace = true, features = ["postgres"] }
 trellis-protocol.workspace = true
 trellis-runtime-apis = { path = "../runtime-apis", version = "0.103.1" }
 
@@ -28,6 +27,7 @@ trellis-runtime-apis = { path = "../runtime-apis", version = "0.103.1" }
 async-nats.workspace = true
 tempfile.workspace = true
 trellis-local-nats = { path = "../local-nats" }
+trellis-local-postgres = { path = "../local-postgres", features = ["test-harness"] }
 
 [lints]
 workspace = true

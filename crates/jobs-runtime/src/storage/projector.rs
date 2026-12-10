@@ -1,74 +1,199 @@
-//! Event projection and FTS indexing helpers for [`SqliteJobsStore`].
+//! Event projection, search text indexing, and run-timestamp tracking for [`JobsStore`].
 
-use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
+use sqlx::PgConnection;
 use trellis_rs::jobs::types::{
     error_fingerprint, Job, JobErrorDetail, JobEvent, JobEventType, JobState,
 };
 
 use super::*;
 
-impl SqliteJobsStore {
-    pub fn upsert_job(&self, job: &Job) -> Result<(), SqliteJobsStoreError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| SqliteJobsStoreError::Poisoned)?;
-        upsert_job_on_connection(&connection, job)
+impl JobsStore {
+    /// Upserts one projected job row into `trellis_jobs.jobs_projection`.
+    pub async fn upsert_job(&self, job: &Job) -> Result<(), JobsStoreError> {
+        let mut tx = self.begin_tx().await?;
+        upsert_job_on_tx(&mut tx, &self.tenant_id, job, None, None).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
-    /// Fetch a job by its fully-qualified projection key.
-    pub fn upsert_job_lineage(&self, job: &Job) -> Result<(), SqliteJobsStoreError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| SqliteJobsStoreError::Poisoned)?;
-        upsert_job_lineage_on_connection(&connection, job)
+    /// Updates trigger and lineage columns on `trellis_jobs.jobs_projection` for one job.
+    pub async fn upsert_job_lineage(&self, job: &Job) -> Result<(), JobsStoreError> {
+        if job.trigger.is_none() && job.lineage.is_none() {
+            return Ok(());
+        }
+        let trigger_kind = job
+            .trigger
+            .as_ref()
+            .map(|trigger| trigger_kind_token(trigger.kind));
+        let parent_job_id = job
+            .lineage
+            .as_ref()
+            .and_then(|lineage| lineage.parent_job_id.as_deref());
+        let root_job_id = job
+            .lineage
+            .as_ref()
+            .and_then(|lineage| lineage.root_job_id.as_deref());
+        let operation_id = job
+            .lineage
+            .as_ref()
+            .and_then(|lineage| lineage.operation_id.as_deref())
+            .or_else(|| {
+                job.trigger
+                    .as_ref()
+                    .and_then(|trigger| trigger.operation_id.as_deref())
+            });
+        let trigger_id = job
+            .trigger
+            .as_ref()
+            .and_then(|trigger| trigger.id.as_deref());
+        let trace_id = job
+            .trigger
+            .as_ref()
+            .and_then(|trigger| trigger.trace_id.as_deref())
+            .unwrap_or(&job.context.trace_id);
+        let request_id = job
+            .trigger
+            .as_ref()
+            .and_then(|trigger| trigger.request_id.as_deref())
+            .unwrap_or(&job.context.request_id);
+
+        sqlx::query!(
+            r#"
+            UPDATE trellis_jobs.jobs_projection
+            SET parent_job_id = $5,
+                root_job_id = $6,
+                operation_id = $7,
+                trigger_kind = $8,
+                trigger_id = $9,
+                trace_id = $10,
+                request_id = $11
+            WHERE tenant_id = $1 AND service = $2 AND job_type = $3 AND id = $4
+            "#,
+            &self.tenant_id,
+            &job.service,
+            &job.job_type,
+            &job.id,
+            parent_job_id,
+            root_job_id,
+            operation_id,
+            trigger_kind,
+            trigger_id,
+            trace_id,
+            request_id,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
-    pub fn apply_job_metadata_patch(
+    /// Merges one sparse concurrency/queue-policy metadata patch into
+    /// `trellis_jobs.jobs_projection`.
+    pub async fn apply_job_metadata_patch(
         &self,
         service: &str,
         job_type: &str,
         id: &str,
         timestamp: &str,
         patch: &JobProjectionMetadataPatch,
-    ) -> Result<(), SqliteJobsStoreError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| SqliteJobsStoreError::Poisoned)?;
-        apply_job_metadata_patch_on_connection(&connection, service, job_type, id, timestamp, patch)
+    ) -> Result<(), JobsStoreError> {
+        if patch.concurrency.is_none() && patch.queue_policy.is_none() {
+            return Ok(());
+        }
+        let mut tx = self.begin_tx().await?;
+        let existing = get_job_metadata_from_tx(&mut tx, &self.tenant_id, service, job_type, id)
+            .await?
+            .unwrap_or_default();
+        let concurrency =
+            merge_concurrency_metadata(existing.concurrency, patch.concurrency.clone());
+        let queue_policy =
+            merge_queue_policy_metadata(existing.queue_policy, patch.queue_policy.clone());
+        let stale_takeover_count = concurrency
+            .as_ref()
+            .and_then(|m| m.stale_takeover_count)
+            .map(u64_to_i64);
+        let _ = timestamp;
+
+        sqlx::query!(
+            r#"
+            UPDATE trellis_jobs.jobs_projection
+            SET concurrency_key = $5,
+                concurrency_key_hash = $6,
+                concurrency_instance_id = $7,
+                concurrency_heartbeat_at = $8,
+                concurrency_lease_expires_at = $9,
+                concurrency_stale_takeover_count = $10,
+                queue_policy_outcome = $11,
+                queue_policy_reason = $12,
+                queue_policy_existing_job_id = $13,
+                queue_policy_replaced_job_id = $14
+            WHERE tenant_id = $1 AND service = $2 AND job_type = $3 AND id = $4
+            "#,
+            &self.tenant_id,
+            service,
+            job_type,
+            id,
+            concurrency.as_ref().map(|m| m.key.as_str()),
+            concurrency.as_ref().map(|m| m.key_hash.as_str()),
+            concurrency.as_ref().and_then(|m| m.instance_id.as_deref()),
+            concurrency.as_ref().and_then(|m| m.heartbeat_at.as_deref()),
+            concurrency
+                .as_ref()
+                .and_then(|m| m.lease_expires_at.as_deref()),
+            stale_takeover_count,
+            queue_policy.as_ref().map(|m| m.outcome.as_str()),
+            queue_policy.as_ref().and_then(|m| m.reason.as_deref()),
+            queue_policy
+                .as_ref()
+                .and_then(|m| m.existing_job_id.as_deref()),
+            queue_policy
+                .as_ref()
+                .and_then(|m| m.replaced_job_id.as_deref()),
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
-    /// Fetch projected admin metadata for one job.
-    pub fn project_timeline_event(
+    /// Appends one lifecycle event row to `trellis_jobs.jobs_events_projection`.
+    pub async fn project_timeline_event(
         &self,
         event: &JobEvent,
         raw_event: &serde_json::Value,
         projected: Option<bool>,
         reason: Option<&str>,
-    ) -> Result<(), SqliteJobsStoreError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| SqliteJobsStoreError::Poisoned)?;
-        project_timeline_event_on_connection(&connection, event, raw_event, projected, reason, None)
+    ) -> Result<(), JobsStoreError> {
+        let mut tx = self.begin_tx().await?;
+        project_timeline_event_on_tx(
+            &mut tx,
+            &self.tenant_id,
+            event,
+            raw_event,
+            projected,
+            reason,
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
-    /// Project one wait-edge lifecycle event into the current active waits table.
-    pub fn project_wait_edge(&self, event: &JobEvent) -> Result<(), SqliteJobsStoreError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| SqliteJobsStoreError::Poisoned)?;
-        project_wait_edge_on_connection(&connection, event)
+    /// Projects one wait-edge lifecycle event into `trellis_jobs.jobs_wait_projection`.
+    pub async fn project_wait_edge(&self, event: &JobEvent) -> Result<(), JobsStoreError> {
+        let mut tx = self.begin_tx().await?;
+        project_wait_edge_on_tx(&mut tx, &self.tenant_id, event).await?;
+        tx.commit().await?;
+        Ok(())
     }
 }
 
-pub(crate) fn upsert_job_on_connection(
-    connection: &Connection,
+pub(crate) async fn upsert_job_on_tx(
+    conn: &mut PgConnection,
+    tenant_id: &str,
     job: &Job,
-) -> Result<(), SqliteJobsStoreError> {
+    run_timestamps: Option<&JobRunTimestamps>,
+    metadata_patch: Option<&JobProjectionMetadataPatch>,
+) -> Result<(), JobsStoreError> {
     let state = job_state_token(job.state);
     let updated_at_nanos = timestamp_str_nanos(&job.updated_at);
     let created_at_nanos = timestamp_str_nanos(&job.created_at);
@@ -86,299 +211,325 @@ pub(crate) fn upsert_job_on_connection(
                 .map(|message| error_fingerprint(&job.service, &job.job_type, message))
         });
     let deadline_nanos = job.deadline.as_deref().map(timestamp_str_nanos);
-    let payload_json =
-        serde_json::to_string(&job.payload).map_err(|error| SqliteJobsStoreError::EncodeJson {
-            model: "job payload",
-            details: error.to_string(),
-        })?;
-    let job_json =
-        serde_json::to_string(job).map_err(|error| SqliteJobsStoreError::EncodeJson {
-            model: "job",
-            details: error.to_string(),
-        })?;
-    let old_fts = fts_row_for_job(connection, &job.service, &job.job_type, &job.id)?;
-    connection.execute(
-    r#"
-        INSERT INTO jobs_projection
-            (service, job_type, id, state, created_at, updated_at, updated_at_nanos,
+    let job_json = serde_json::to_value(job).map_err(|error| JobsStoreError::EncodeJson {
+        model: "job",
+        details: error.to_string(),
+    })?;
+    let search_text = build_search_text(job);
+
+    let (current_run_enqueued_at, current_run_started_at) = match run_timestamps {
+        Some(ts) => (
+            ts.current_run_enqueued_at.as_deref(),
+            ts.current_run_started_at.as_deref(),
+        ),
+        None => (Some(job.created_at.as_str()), job.started_at.as_deref()),
+    };
+
+    // Fold 1:1 concurrency & queue-policy metadata into jobs_projection.
+    let (concurrency, queue_policy) = match metadata_patch {
+        Some(patch) if patch.concurrency.is_some() || patch.queue_policy.is_some() => {
+            let existing =
+                get_job_metadata_from_tx(conn, tenant_id, &job.service, &job.job_type, &job.id)
+                    .await?
+                    .unwrap_or_default();
+            (
+                merge_concurrency_metadata(existing.concurrency, patch.concurrency.clone()),
+                merge_queue_policy_metadata(existing.queue_policy, patch.queue_policy.clone()),
+            )
+        }
+        _ => (None, None),
+    };
+    let stale_takeover_count = concurrency
+        .as_ref()
+        .and_then(|m| m.stale_takeover_count)
+        .map(u64_to_i64);
+
+    // Fold 1:1 trigger & lineage columns into jobs_projection.
+    let trigger_kind = job
+        .trigger
+        .as_ref()
+        .map(|trigger| trigger_kind_token(trigger.kind));
+    let parent_job_id = job
+        .lineage
+        .as_ref()
+        .and_then(|lineage| lineage.parent_job_id.as_deref());
+    let root_job_id = job
+        .lineage
+        .as_ref()
+        .and_then(|lineage| lineage.root_job_id.as_deref());
+    let operation_id = job
+        .lineage
+        .as_ref()
+        .and_then(|lineage| lineage.operation_id.as_deref())
+        .or_else(|| {
+            job.trigger
+                .as_ref()
+                .and_then(|trigger| trigger.operation_id.as_deref())
+        });
+    let trigger_id = job
+        .trigger
+        .as_ref()
+        .and_then(|trigger| trigger.id.as_deref());
+    let trace_id = job
+        .trigger
+        .as_ref()
+        .and_then(|trigger| trigger.trace_id.as_deref())
+        .unwrap_or(&job.context.trace_id);
+    let request_id = job
+        .trigger
+        .as_ref()
+        .and_then(|trigger| trigger.request_id.as_deref())
+        .unwrap_or(&job.context.request_id);
+
+    sqlx::query!(
+        r#"
+        INSERT INTO trellis_jobs.jobs_projection
+            (tenant_id, service, job_type, id, state, created_at, updated_at, updated_at_nanos,
              request_id, trace_id, traceparent, started_at_nanos, completed_at_nanos,
-             created_at_nanos, runtime_ms, queue_age_anchor_nanos, last_error_message,
-             last_error_fingerprint, deadline, deadline_nanos, payload_json, job_json)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
-        ON CONFLICT(service, job_type, id) DO UPDATE SET
-            state = excluded.state,
-            created_at = excluded.created_at,
-            updated_at = excluded.updated_at,
-            updated_at_nanos = excluded.updated_at_nanos,
-            request_id = excluded.request_id,
-            trace_id = excluded.trace_id,
-            traceparent = excluded.traceparent,
-            started_at_nanos = excluded.started_at_nanos,
-            completed_at_nanos = excluded.completed_at_nanos,
-            created_at_nanos = excluded.created_at_nanos,
-            runtime_ms = excluded.runtime_ms,
-            queue_age_anchor_nanos = excluded.queue_age_anchor_nanos,
-            last_error_message = excluded.last_error_message,
-            last_error_fingerprint = excluded.last_error_fingerprint,
-            deadline = excluded.deadline,
-            deadline_nanos = excluded.deadline_nanos,
-            payload_json = excluded.payload_json,
-            job_json = excluded.job_json
+             created_at_nanos, runtime_ms, queue_age_anchor_nanos,
+             current_run_enqueued_at, current_run_started_at,
+             last_error_message, last_error_fingerprint, deadline, deadline_nanos,
+             concurrency_key, concurrency_key_hash, concurrency_instance_id,
+             concurrency_heartbeat_at, concurrency_lease_expires_at,
+             concurrency_stale_takeover_count, queue_policy_outcome, queue_policy_reason,
+             queue_policy_existing_job_id, queue_policy_replaced_job_id,
+             parent_job_id, root_job_id, operation_id, trigger_kind, trigger_id,
+             payload_json, job_json, search_text)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+                $9, $10, $11, $12, $13,
+                $14, $15, $16,
+                $17, $18,
+                $19, $20, $21, $22,
+                $23, $24, $25,
+                $26, $27,
+                $28, $29, $30,
+                $31, $32,
+                $33, $34, $35, $36, $37,
+                $38, $39, $40)
+        ON CONFLICT (tenant_id, service, job_type, id) DO UPDATE SET
+            state = EXCLUDED.state,
+            created_at = EXCLUDED.created_at,
+            updated_at = EXCLUDED.updated_at,
+            updated_at_nanos = EXCLUDED.updated_at_nanos,
+            request_id = EXCLUDED.request_id,
+            trace_id = EXCLUDED.trace_id,
+            traceparent = EXCLUDED.traceparent,
+            started_at_nanos = EXCLUDED.started_at_nanos,
+            completed_at_nanos = EXCLUDED.completed_at_nanos,
+            created_at_nanos = EXCLUDED.created_at_nanos,
+            runtime_ms = EXCLUDED.runtime_ms,
+            queue_age_anchor_nanos = EXCLUDED.queue_age_anchor_nanos,
+            current_run_enqueued_at = EXCLUDED.current_run_enqueued_at,
+            current_run_started_at = EXCLUDED.current_run_started_at,
+            last_error_message = EXCLUDED.last_error_message,
+            last_error_fingerprint = EXCLUDED.last_error_fingerprint,
+            deadline = EXCLUDED.deadline,
+            deadline_nanos = EXCLUDED.deadline_nanos,
+            concurrency_key = COALESCE(EXCLUDED.concurrency_key, trellis_jobs.jobs_projection.concurrency_key),
+            concurrency_key_hash = COALESCE(EXCLUDED.concurrency_key_hash, trellis_jobs.jobs_projection.concurrency_key_hash),
+            concurrency_instance_id = COALESCE(EXCLUDED.concurrency_instance_id, trellis_jobs.jobs_projection.concurrency_instance_id),
+            concurrency_heartbeat_at = COALESCE(EXCLUDED.concurrency_heartbeat_at, trellis_jobs.jobs_projection.concurrency_heartbeat_at),
+            concurrency_lease_expires_at = COALESCE(EXCLUDED.concurrency_lease_expires_at, trellis_jobs.jobs_projection.concurrency_lease_expires_at),
+            concurrency_stale_takeover_count = COALESCE(EXCLUDED.concurrency_stale_takeover_count, trellis_jobs.jobs_projection.concurrency_stale_takeover_count),
+            queue_policy_outcome = COALESCE(EXCLUDED.queue_policy_outcome, trellis_jobs.jobs_projection.queue_policy_outcome),
+            queue_policy_reason = COALESCE(EXCLUDED.queue_policy_reason, trellis_jobs.jobs_projection.queue_policy_reason),
+            queue_policy_existing_job_id = COALESCE(EXCLUDED.queue_policy_existing_job_id, trellis_jobs.jobs_projection.queue_policy_existing_job_id),
+            queue_policy_replaced_job_id = COALESCE(EXCLUDED.queue_policy_replaced_job_id, trellis_jobs.jobs_projection.queue_policy_replaced_job_id),
+            parent_job_id = COALESCE(EXCLUDED.parent_job_id, trellis_jobs.jobs_projection.parent_job_id),
+            root_job_id = COALESCE(EXCLUDED.root_job_id, trellis_jobs.jobs_projection.root_job_id),
+            operation_id = COALESCE(EXCLUDED.operation_id, trellis_jobs.jobs_projection.operation_id),
+            trigger_kind = COALESCE(EXCLUDED.trigger_kind, trellis_jobs.jobs_projection.trigger_kind),
+            trigger_id = COALESCE(EXCLUDED.trigger_id, trellis_jobs.jobs_projection.trigger_id),
+            payload_json = EXCLUDED.payload_json,
+            job_json = EXCLUDED.job_json,
+            search_text = EXCLUDED.search_text
         "#,
-    params![
-        job.service,
-        job.job_type,
-        job.id,
+        tenant_id,
+        &job.service,
+        &job.job_type,
+        &job.id,
         state,
-        job.created_at,
-        job.updated_at,
+        &job.created_at,
+        &job.updated_at,
         updated_at_nanos,
-        job.context.request_id,
-        job.context.trace_id,
-        job.context.traceparent,
+        request_id,
+        trace_id,
+        &job.context.traceparent,
         started_at_nanos,
         completed_at_nanos,
         created_at_nanos,
         runtime_ms,
         queue_age_anchor_nanos,
+        current_run_enqueued_at,
+        current_run_started_at,
         job.last_error.as_deref(),
-        last_error_fingerprint,
-        job.deadline,
+        last_error_fingerprint.as_deref(),
+        job.deadline.as_deref(),
         deadline_nanos,
-        payload_json,
-        job_json
-    ],
-)?;
-    let new_fts = fts_row_for_job(connection, &job.service, &job.job_type, &job.id)?;
-    replace_fts_row(connection, old_fts.as_ref(), new_fts.as_ref())?;
+        concurrency.as_ref().map(|m| m.key.as_str()),
+        concurrency.as_ref().map(|m| m.key_hash.as_str()),
+        concurrency.as_ref().and_then(|m| m.instance_id.as_deref()),
+        concurrency.as_ref().and_then(|m| m.heartbeat_at.as_deref()),
+        concurrency
+            .as_ref()
+            .and_then(|m| m.lease_expires_at.as_deref()),
+        stale_takeover_count,
+        queue_policy.as_ref().map(|m| m.outcome.as_str()),
+        queue_policy.as_ref().and_then(|m| m.reason.as_deref()),
+        queue_policy
+            .as_ref()
+            .and_then(|m| m.existing_job_id.as_deref()),
+        queue_policy
+            .as_ref()
+            .and_then(|m| m.replaced_job_id.as_deref()),
+        parent_job_id,
+        root_job_id,
+        operation_id,
+        trigger_kind,
+        trigger_id,
+        &job.payload,
+        &job_json,
+        &search_text,
+    )
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
-pub(crate) fn get_job_from_connection(
-    connection: &Connection,
+pub(crate) async fn get_job_from_tx(
+    conn: &mut PgConnection,
+    tenant_id: &str,
     service: &str,
     job_type: &str,
     id: &str,
-) -> Result<Option<Job>, SqliteJobsStoreError> {
-    connection
-        .query_row(
-            "SELECT job_json FROM jobs_projection WHERE service = ?1 AND job_type = ?2 AND id = ?3",
-            params![service, job_type, id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .map(|json| decode_job_json(&json))
-        .transpose()
-}
-
-pub(crate) fn upsert_job_lineage_on_connection(
-    connection: &Connection,
-    job: &Job,
-) -> Result<(), SqliteJobsStoreError> {
-    if job.trigger.is_none() && job.lineage.is_none() {
-        return Ok(());
-    }
-    let trigger_kind = job
-        .trigger
-        .as_ref()
-        .map(|trigger| trigger_kind_token(trigger.kind));
-    connection.execute(
+) -> Result<Option<Job>, JobsStoreError> {
+    let row = sqlx::query_scalar!(
         r#"
-        INSERT INTO jobs_lineage_projection
-            (service, job_type, id, parent_job_id, root_job_id, operation_id,
-             trigger_kind, trigger_id, trace_id, request_id, updated_at_nanos)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-        ON CONFLICT(service, job_type, id) DO UPDATE SET
-            parent_job_id = excluded.parent_job_id,
-            root_job_id = excluded.root_job_id,
-            operation_id = excluded.operation_id,
-            trigger_kind = excluded.trigger_kind,
-            trigger_id = excluded.trigger_id,
-            trace_id = excluded.trace_id,
-            request_id = excluded.request_id,
-            updated_at_nanos = excluded.updated_at_nanos
+        SELECT job_json
+        FROM trellis_jobs.jobs_projection
+        WHERE tenant_id = $1 AND service = $2 AND job_type = $3 AND id = $4
         "#,
-        params![
-            job.service,
-            job.job_type,
-            job.id,
-            job.lineage
-                .as_ref()
-                .and_then(|lineage| lineage.parent_job_id.as_deref()),
-            job.lineage
-                .as_ref()
-                .and_then(|lineage| lineage.root_job_id.as_deref()),
-            job.lineage
-                .as_ref()
-                .and_then(|lineage| lineage.operation_id.as_deref())
-                .or_else(|| job
-                    .trigger
-                    .as_ref()
-                    .and_then(|trigger| trigger.operation_id.as_deref())),
-            trigger_kind,
-            job.trigger
-                .as_ref()
-                .and_then(|trigger| trigger.id.as_deref()),
-            job.trigger
-                .as_ref()
-                .and_then(|trigger| trigger.trace_id.as_deref())
-                .or(Some(job.context.trace_id.as_str())),
-            job.trigger
-                .as_ref()
-                .and_then(|trigger| trigger.request_id.as_deref())
-                .or(Some(job.context.request_id.as_str())),
-            timestamp_str_nanos(&job.updated_at),
-        ],
-    )?;
-    Ok(())
-}
-
-pub(crate) fn apply_job_metadata_patch_on_connection(
-    connection: &Connection,
-    service: &str,
-    job_type: &str,
-    id: &str,
-    timestamp: &str,
-    patch: &JobProjectionMetadataPatch,
-) -> Result<(), SqliteJobsStoreError> {
-    if patch.concurrency.is_none() && patch.queue_policy.is_none() {
-        return Ok(());
-    }
-
-    let existing =
-        get_job_metadata_from_connection(connection, service, job_type, id)?.unwrap_or_default();
-    let concurrency = merge_concurrency_metadata(existing.concurrency, patch.concurrency.clone());
-    let queue_policy =
-        merge_queue_policy_metadata(existing.queue_policy, patch.queue_policy.clone());
-
-    let stale_takeover_count = concurrency
-        .as_ref()
-        .and_then(|metadata| metadata.stale_takeover_count)
-        .map(|count| i64::try_from(count).unwrap_or(i64::MAX));
-    let old_fts = fts_row_for_job(connection, service, job_type, id)?;
-    connection.execute(
-    r#"
-        INSERT INTO jobs_metadata_projection
-            (service, job_type, id, concurrency_key, concurrency_key_hash, concurrency_instance_id,
-             concurrency_heartbeat_at, concurrency_lease_expires_at, concurrency_stale_takeover_count,
-             queue_policy_outcome, queue_policy_reason, queue_policy_existing_job_id,
-             queue_policy_replaced_job_id, updated_at, updated_at_nanos)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-        ON CONFLICT(service, job_type, id) DO UPDATE SET
-            concurrency_key = excluded.concurrency_key,
-            concurrency_key_hash = excluded.concurrency_key_hash,
-            concurrency_instance_id = excluded.concurrency_instance_id,
-            concurrency_heartbeat_at = excluded.concurrency_heartbeat_at,
-            concurrency_lease_expires_at = excluded.concurrency_lease_expires_at,
-            concurrency_stale_takeover_count = excluded.concurrency_stale_takeover_count,
-            queue_policy_outcome = excluded.queue_policy_outcome,
-            queue_policy_reason = excluded.queue_policy_reason,
-            queue_policy_existing_job_id = excluded.queue_policy_existing_job_id,
-            queue_policy_replaced_job_id = excluded.queue_policy_replaced_job_id,
-            updated_at = excluded.updated_at,
-            updated_at_nanos = excluded.updated_at_nanos
-        "#,
-    params![
+        tenant_id,
         service,
         job_type,
         id,
-        concurrency.as_ref().map(|metadata| metadata.key.as_str()),
-        concurrency.as_ref().map(|metadata| metadata.key_hash.as_str()),
-        concurrency
-            .as_ref()
-            .and_then(|metadata| metadata.instance_id.as_deref()),
-        concurrency
-            .as_ref()
-            .and_then(|metadata| metadata.heartbeat_at.as_deref()),
-        concurrency
-            .as_ref()
-            .and_then(|metadata| metadata.lease_expires_at.as_deref()),
-        stale_takeover_count,
-        queue_policy.as_ref().map(|metadata| metadata.outcome.as_str()),
-        queue_policy
-            .as_ref()
-            .and_then(|metadata| metadata.reason.as_deref()),
-        queue_policy
-            .as_ref()
-            .and_then(|metadata| metadata.existing_job_id.as_deref()),
-        queue_policy
-            .as_ref()
-            .and_then(|metadata| metadata.replaced_job_id.as_deref()),
-        timestamp,
-        timestamp_str_nanos(timestamp),
-    ],
-)?;
-    let new_fts = fts_row_for_job(connection, service, job_type, id)?;
-    replace_fts_row(connection, old_fts.as_ref(), new_fts.as_ref())?;
-    Ok(())
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(decode_job_value).transpose()
 }
 
-pub(crate) fn get_job_metadata_from_connection(
-    connection: &Connection,
+pub(crate) async fn get_job_run_timestamps_from_tx(
+    conn: &mut PgConnection,
+    tenant_id: &str,
     service: &str,
     job_type: &str,
     id: &str,
-) -> Result<Option<JobProjectionMetadata>, SqliteJobsStoreError> {
-    Ok(connection
-        .query_row(
-            r#"
-            SELECT concurrency_key, concurrency_key_hash, concurrency_instance_id,
-                   concurrency_heartbeat_at, concurrency_lease_expires_at,
-                   concurrency_stale_takeover_count, queue_policy_outcome,
-                   queue_policy_reason, queue_policy_existing_job_id,
-                   queue_policy_replaced_job_id
-            FROM jobs_metadata_projection
-            WHERE service = ?1 AND job_type = ?2 AND id = ?3
-            "#,
-            params![service, job_type, id],
-            metadata_from_row,
-        )
-        .optional()?)
+) -> Result<Option<JobRunTimestamps>, JobsStoreError> {
+    let row = sqlx::query!(
+        r#"
+        SELECT current_run_enqueued_at, current_run_started_at
+        FROM trellis_jobs.jobs_projection
+        WHERE tenant_id = $1 AND service = $2 AND job_type = $3 AND id = $4
+        "#,
+        tenant_id,
+        service,
+        job_type,
+        id,
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|r| JobRunTimestamps {
+        current_run_enqueued_at: r.current_run_enqueued_at,
+        current_run_started_at: r.current_run_started_at,
+    }))
 }
 
-pub(crate) fn get_job_by_global_id_from_connection(
-    connection: &Connection,
+pub(crate) async fn get_job_metadata_from_tx(
+    conn: &mut PgConnection,
+    tenant_id: &str,
+    service: &str,
+    job_type: &str,
     id: &str,
-) -> Result<Option<Job>, SqliteJobsStoreError> {
-    connection
-        .query_row(
-            "SELECT job_json FROM jobs_projection WHERE id = ?1",
-            params![id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .map(|json| decode_job_json(&json))
-        .transpose()
+) -> Result<Option<JobProjectionMetadata>, JobsStoreError> {
+    let row = sqlx::query!(
+        r#"
+        SELECT concurrency_key, concurrency_key_hash, concurrency_instance_id,
+               concurrency_heartbeat_at, concurrency_lease_expires_at,
+               concurrency_stale_takeover_count, queue_policy_outcome,
+               queue_policy_reason, queue_policy_existing_job_id,
+               queue_policy_replaced_job_id
+        FROM trellis_jobs.jobs_projection
+        WHERE tenant_id = $1 AND service = $2 AND job_type = $3 AND id = $4
+        "#,
+        tenant_id,
+        service,
+        job_type,
+        id,
+    )
+    .fetch_optional(conn)
+    .await?;
+
+    Ok(row.and_then(|r| {
+        let concurrency = match (r.concurrency_key, r.concurrency_key_hash) {
+            (Some(key), Some(key_hash)) => Some(JobConcurrencyMetadata {
+                key,
+                key_hash,
+                instance_id: r.concurrency_instance_id,
+                heartbeat_at: r.concurrency_heartbeat_at,
+                lease_expires_at: r.concurrency_lease_expires_at,
+                stale_takeover_count: r.concurrency_stale_takeover_count.and_then(i64_to_u64),
+            }),
+            _ => None,
+        };
+        let queue_policy = r
+            .queue_policy_outcome
+            .map(|outcome| JobQueuePolicyMetadata {
+                outcome,
+                reason: r.queue_policy_reason,
+                existing_job_id: r.queue_policy_existing_job_id,
+                replaced_job_id: r.queue_policy_replaced_job_id,
+            });
+        if concurrency.is_none() && queue_policy.is_none() {
+            None
+        } else {
+            Some(JobProjectionMetadata {
+                concurrency,
+                queue_policy,
+            })
+        }
+    }))
 }
 
-pub(crate) fn project_timeline_event_on_connection(
-    connection: &Connection,
+pub(crate) async fn project_timeline_event_on_tx(
+    conn: &mut PgConnection,
+    tenant_id: &str,
     event: &JobEvent,
     raw_event: &serde_json::Value,
     projected: Option<bool>,
     reason: Option<&str>,
     source_sequence: Option<i64>,
-) -> Result<(), SqliteJobsStoreError> {
+) -> Result<(), JobsStoreError> {
     let raw_event_json =
-        serde_json::to_string(raw_event).map_err(|error| SqliteJobsStoreError::EncodeJson {
+        serde_json::to_string(raw_event).map_err(|error| JobsStoreError::EncodeJson {
             model: "job raw event",
             details: error.to_string(),
         })?;
     let progress_json = event
         .progress
         .as_ref()
-        .map(serde_json::to_string)
+        .map(serde_json::to_value)
         .transpose()
-        .map_err(|error| SqliteJobsStoreError::EncodeJson {
+        .map_err(|error| JobsStoreError::EncodeJson {
             model: "job event progress",
             details: error.to_string(),
         })?;
     let logs_json = event
         .logs
         .as_ref()
-        .map(serde_json::to_string)
+        .map(serde_json::to_value)
         .transpose()
-        .map_err(|error| SqliteJobsStoreError::EncodeJson {
+        .map_err(|error| JobsStoreError::EncodeJson {
             model: "job event logs",
             details: error.to_string(),
         })?;
@@ -391,109 +542,140 @@ pub(crate) fn project_timeline_event_on_connection(
         .as_ref()
         .and_then(|progress| progress.message.as_deref())
         .or(admin_reason);
-    let sequence = connection.query_row(
+    let next_seq: i64 = sqlx::query_scalar!(
         r#"
-        SELECT COALESCE(MAX(sequence), 0) + 1
-        FROM jobs_events_projection
-        WHERE service = ?1 AND job_type = ?2 AND id = ?3
+        SELECT COALESCE(MAX(sequence), 0) + 1 AS "next_seq!"
+        FROM trellis_jobs.jobs_events_projection
+        WHERE tenant_id = $1 AND service = $2 AND job_type = $3 AND id = $4
         "#,
-        params![event.service, event.job_type, event.job_id],
-        |row| row.get::<_, i64>(0),
-    )?;
-    connection.execute(
+        tenant_id,
+        &event.service,
+        &event.job_type,
+        &event.job_id,
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+
+    let timestamp_nanos = timestamp_str_nanos(&event.timestamp);
+    let tries = u64_to_i64(event.tries);
+    let worker_instance_id = event
+        .concurrency
+        .as_ref()
+        .and_then(|value| value.instance_id.as_deref());
+
+    sqlx::query!(
         r#"
-        INSERT INTO jobs_events_projection
-            (service, job_type, id, sequence, event_type, state, previous_state,
+        INSERT INTO trellis_jobs.jobs_events_projection
+            (tenant_id, service, job_type, id, sequence, event_type, state, previous_state,
              timestamp, timestamp_nanos, tries, message, error_message, progress_json,
              logs_json, worker_instance_id, raw_event_json, projected, reason,
              source_sequence)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                ?19)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+                $9, $10, $11, $12, $13, $14,
+                $15, $16, $17, $18, $19, $20)
         "#,
-        params![
-            event.service,
-            event.job_type,
-            event.job_id,
-            sequence,
-            event.event_type.as_token(),
-            job_state_token(event.state),
-            event.previous_state.map(job_state_token),
-            event.timestamp,
-            timestamp_str_nanos(&event.timestamp),
-            sql_u64(event.tries),
-            message,
-            event.error.as_deref(),
-            progress_json,
-            logs_json,
-            event
-                .concurrency
-                .as_ref()
-                .and_then(|value| value.instance_id.as_deref()),
-            raw_event_json,
-            projected.map(i64::from),
-            reason,
-            source_sequence,
-        ],
-    )?;
+        tenant_id,
+        &event.service,
+        &event.job_type,
+        &event.job_id,
+        next_seq,
+        event.event_type.as_token(),
+        job_state_token(event.state),
+        event.previous_state.map(job_state_token),
+        &event.timestamp,
+        timestamp_nanos,
+        tries,
+        message,
+        event.error.as_deref(),
+        progress_json,
+        logs_json,
+        worker_instance_id,
+        &raw_event_json,
+        projected,
+        reason,
+        source_sequence,
+    )
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
-pub(crate) fn project_wait_edge_on_connection(
-    connection: &Connection,
+pub(crate) async fn project_wait_edge_on_tx(
+    conn: &mut PgConnection,
+    tenant_id: &str,
     event: &JobEvent,
-) -> Result<(), SqliteJobsStoreError> {
+) -> Result<(), JobsStoreError> {
     if trellis_rs::jobs::is_terminal(event.state) {
-        connection.execute(
+        sqlx::query!(
             r#"
-            DELETE FROM jobs_wait_projection
-            WHERE service = ?1 AND job_type = ?2 AND id = ?3
+            DELETE FROM trellis_jobs.jobs_wait_projection
+            WHERE tenant_id = $1 AND service = $2 AND job_type = $3 AND id = $4
             "#,
-            params![event.service, event.job_type, event.job_id],
-        )?;
+            tenant_id,
+            &event.service,
+            &event.job_type,
+            &event.job_id,
+        )
+        .execute(conn)
+        .await?;
         return Ok(());
     }
 
     match (event.event_type, event.wait_edge.as_ref()) {
         (JobEventType::Waiting, Some(wait_edge)) => {
-            let wait_edge_json = serde_json::to_string(wait_edge).map_err(|error| {
-                SqliteJobsStoreError::EncodeJson {
+            let wait_edge_json =
+                serde_json::to_value(wait_edge).map_err(|error| JobsStoreError::EncodeJson {
                     model: "job wait edge",
                     details: error.to_string(),
-                }
-            })?;
-            connection.execute(
+                })?;
+            let target_id = wait_edge
+                .target
+                .id
+                .as_deref()
+                .or(wait_edge.target.operation_id.as_deref());
+            sqlx::query!(
                 r#"
-                INSERT OR REPLACE INTO jobs_wait_projection
-                    (service, job_type, id, wait_id, started_at, target_kind, target_id,
-                     target_service, target_type, wait_edge_json)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                INSERT INTO trellis_jobs.jobs_wait_projection
+                    (tenant_id, service, job_type, id, wait_id, started_at, target_kind,
+                     target_id, target_service, target_type, wait_edge_json)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                ON CONFLICT (tenant_id, service, job_type, id, wait_id) DO UPDATE SET
+                    started_at = EXCLUDED.started_at,
+                    target_kind = EXCLUDED.target_kind,
+                    target_id = EXCLUDED.target_id,
+                    target_service = EXCLUDED.target_service,
+                    target_type = EXCLUDED.target_type,
+                    wait_edge_json = EXCLUDED.wait_edge_json
                 "#,
-                params![
-                    event.service,
-                    event.job_type,
-                    event.job_id,
-                    wait_edge.id,
-                    wait_edge.started_at,
-                    wait_target_kind_token(wait_edge.target.kind),
-                    wait_edge
-                        .target
-                        .id
-                        .as_deref()
-                        .or(wait_edge.target.operation_id.as_deref()),
-                    wait_edge.target.service.as_deref(),
-                    wait_edge.target.target_type.as_deref(),
-                    wait_edge_json,
-                ],
-            )?;
+                tenant_id,
+                &event.service,
+                &event.job_type,
+                &event.job_id,
+                &wait_edge.id,
+                &wait_edge.started_at,
+                wait_target_kind_token(wait_edge.target.kind),
+                target_id,
+                wait_edge.target.service.as_deref(),
+                wait_edge.target.target_type.as_deref(),
+                &wait_edge_json,
+            )
+            .execute(conn)
+            .await?;
         }
         (JobEventType::Resumed, Some(wait_edge)) => {
-            connection.execute(
+            sqlx::query!(
                 r#"
-                DELETE FROM jobs_wait_projection
-                WHERE service = ?1 AND job_type = ?2 AND id = ?3 AND wait_id = ?4
+                DELETE FROM trellis_jobs.jobs_wait_projection
+                WHERE tenant_id = $1 AND service = $2 AND job_type = $3 AND id = $4 AND wait_id = $5
                 "#,
-                params![event.service, event.job_type, event.job_id, wait_edge.id],
-            )?;
+                tenant_id,
+                &event.service,
+                &event.job_type,
+                &event.job_id,
+                &wait_edge.id,
+            )
+            .execute(conn)
+            .await?;
         }
         _ => {}
     }
@@ -501,100 +683,89 @@ pub(crate) fn project_wait_edge_on_connection(
     Ok(())
 }
 
-pub(crate) fn upsert_error_projection_on_connection(
-    connection: &Connection,
+pub(crate) async fn upsert_error_projection_on_tx(
+    conn: &mut PgConnection,
+    tenant_id: &str,
     service: &str,
     job_type: &str,
     state: JobState,
     timestamp: &str,
     detail: &JobErrorDetail,
-) -> Result<(), SqliteJobsStoreError> {
-    connection.execute(
+) -> Result<(), JobsStoreError> {
+    let ts_nanos = timestamp_str_nanos(timestamp);
+    sqlx::query!(
         r#"
-        INSERT INTO jobs_error_projection
-            (fingerprint, message, first_seen, first_seen_nanos, last_seen, last_seen_nanos,
-             occurrence_count, sample_service, sample_job_type, sample_state)
-        VALUES (?1, ?2, ?3, ?4, ?3, ?4, 1, ?5, ?6, ?7)
-        ON CONFLICT(fingerprint) DO UPDATE SET
-            last_seen = excluded.last_seen,
-            last_seen_nanos = excluded.last_seen_nanos,
-            occurrence_count = jobs_error_projection.occurrence_count + 1,
-            sample_service = excluded.sample_service,
-            sample_job_type = excluded.sample_job_type,
-            sample_state = excluded.sample_state
+        INSERT INTO trellis_jobs.jobs_error_projection
+            (tenant_id, fingerprint, message, first_seen, first_seen_nanos,
+             last_seen, last_seen_nanos, occurrence_count,
+             sample_service, sample_job_type, sample_state)
+        VALUES ($1, $2, $3, $4, $5, $4, $5, 1, $6, $7, $8)
+        ON CONFLICT (tenant_id, fingerprint) DO UPDATE SET
+            last_seen = EXCLUDED.last_seen,
+            last_seen_nanos = EXCLUDED.last_seen_nanos,
+            occurrence_count = trellis_jobs.jobs_error_projection.occurrence_count + 1,
+            sample_service = EXCLUDED.sample_service,
+            sample_job_type = EXCLUDED.sample_job_type,
+            sample_state = EXCLUDED.sample_state
         "#,
-        params![
-            detail.fingerprint,
-            detail.message,
-            timestamp,
-            timestamp_str_nanos(timestamp),
-            service,
-            job_type,
-            job_state_token(state),
-        ],
-    )?;
+        tenant_id,
+        &detail.fingerprint,
+        &detail.message,
+        timestamp,
+        ts_nanos,
+        service,
+        job_type,
+        job_state_token(state),
+    )
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
-pub(super) fn timeline_event_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<JobTimelineEvent> {
-    Ok(JobTimelineEvent {
-        sequence: row.get::<_, i64>(0).ok().and_then(i64_to_u64).unwrap_or(0),
-        event_type: row.get(1)?,
-        state: row.get(2)?,
-        previous_state: row.get(3)?,
-        timestamp: row.get(4)?,
-        tries: row.get::<_, i64>(5).ok().and_then(i64_to_u64).unwrap_or(0),
-        message: row.get(6)?,
-        error_message: row.get(7)?,
-        progress_json: row.get(8)?,
-        logs_json: row.get(9)?,
-        worker_instance_id: row.get(10)?,
-        raw_event_json: row.get(11)?,
-        projected: row.get::<_, Option<i64>>(12)?.map(|value| value != 0),
-        reason: row.get(13)?,
-    })
-}
-
-pub(super) fn list_current_waits_on_connection(
-    connection: &Connection,
+pub(super) async fn list_current_waits_on_pool(
+    pool: &PgPool,
+    tenant_id: &str,
     id: &str,
-) -> Result<Vec<JobWaitProjection>, SqliteJobsStoreError> {
-    let mut statement = connection.prepare(
+) -> Result<Vec<JobWaitProjection>, JobsStoreError> {
+    let rows = sqlx::query!(
         r#"
         SELECT service, job_type, id, wait_edge_json
-        FROM jobs_wait_projection
-        WHERE id = ?1
+        FROM trellis_jobs.jobs_wait_projection
+        WHERE tenant_id = $1 AND id = $2
         ORDER BY started_at ASC, wait_id ASC
         "#,
-    )?;
-    let rows = statement.query_map(params![id], wait_projection_from_row)?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(SqliteJobsStoreError::from)
+        tenant_id,
+        id,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut waits = Vec::with_capacity(rows.len());
+    for row in rows {
+        let wait_edge = serde_json::from_value(row.wait_edge_json).map_err(|error| {
+            JobsStoreError::DecodeJson {
+                model: "job wait edge",
+                details: error.to_string(),
+            }
+        })?;
+        waits.push(JobWaitProjection {
+            service: row.service,
+            job_type: row.job_type,
+            job_id: row.id,
+            wait_edge,
+        });
+    }
+    Ok(waits)
 }
 
-pub(super) fn wait_projection_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<JobWaitProjection> {
-    let wait_edge_json: String = row.get(3)?;
-    let wait_edge = serde_json::from_str(&wait_edge_json).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(error))
-    })?;
-    Ok(JobWaitProjection {
-        service: row.get(0)?,
-        job_type: row.get(1)?,
-        job_id: row.get(2)?,
-        wait_edge,
-    })
-}
-
-pub(super) fn attach_waits_to_entries(
-    connection: &Connection,
+pub(super) async fn attach_waits_to_entries(
+    pool: &PgPool,
+    tenant_id: &str,
     entries: &mut [JobsWorkbenchEntry],
-) -> Result<(), SqliteJobsStoreError> {
+) -> Result<(), JobsStoreError> {
     for entry in entries {
-        entry.waiting_on = list_current_waits_on_connection(connection, &entry.job.id)?
+        entry.waiting_on = list_current_waits_on_pool(pool, tenant_id, &entry.job.id)
+            .await?
             .into_iter()
             .map(|wait| wait.wait_edge)
             .collect();
@@ -602,200 +773,28 @@ pub(super) fn attach_waits_to_entries(
     Ok(())
 }
 
-pub(super) fn error_projection_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<JobErrorProjection> {
-    Ok(JobErrorProjection {
-        fingerprint: row.get(0)?,
-        message: row.get(1)?,
-        first_seen: row.get(2)?,
-        last_seen: row.get(3)?,
-        occurrence_count: row.get::<_, i64>(4).ok().and_then(i64_to_u64).unwrap_or(0),
-        sample_service: row.get(5)?,
-        sample_job_type: row.get(6)?,
-        sample_state: row.get(7)?,
-    })
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct SearchFtsRow {
-    rowid: i64,
-    service: String,
-    job_type: String,
-    id: String,
-    state: String,
-    request_id: Option<String>,
-    trace_id: Option<String>,
-    traceparent: Option<String>,
-    concurrency_key: Option<String>,
-    queue_policy_reason: Option<String>,
-    progress_text: Option<String>,
-    log_text: Option<String>,
-    error_text: Option<String>,
-}
-
-pub(super) fn fts_row_for_job(
-    connection: &Connection,
-    service: &str,
-    job_type: &str,
-    id: &str,
-) -> Result<Option<SearchFtsRow>, SqliteJobsStoreError> {
-    connection
-        .query_row(
-            fts_row_select_sql("WHERE j.service = ?1 AND j.job_type = ?2 AND j.id = ?3"),
-            params![service, job_type, id],
-            fts_row_from_query_row,
-        )
-        .optional()
-        .map_err(SqliteJobsStoreError::from)
-}
-
-pub(super) fn fts_row_select_sql(where_sql: &str) -> &'static str {
-    match where_sql {
-        "" => {
-            r#"
-            SELECT j.rowid, j.service, j.job_type, j.id, j.state, j.request_id, j.trace_id,
-                   j.traceparent, m.concurrency_key, m.queue_policy_reason, j.job_json
-            FROM jobs_projection j
-            LEFT JOIN jobs_metadata_projection m
-              ON m.service = j.service AND m.job_type = j.job_type AND m.id = j.id
-            "#
+/// Builds the auxiliary `search_text` column value indexed by `search_tsv`
+/// (`concurrency_key` and `queue_policy_reason` are indexed directly by `search_tsv`).
+pub(super) fn build_search_text(job: &Job) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(progress) = &job.progress {
+        if let Some(step) = &progress.step {
+            if !step.is_empty() {
+                parts.push(step.clone());
+            }
         }
-        _ => {
-            r#"
-            SELECT j.rowid, j.service, j.job_type, j.id, j.state, j.request_id, j.trace_id,
-                   j.traceparent, m.concurrency_key, m.queue_policy_reason, j.job_json
-            FROM jobs_projection j
-            LEFT JOIN jobs_metadata_projection m
-              ON m.service = j.service AND m.job_type = j.job_type AND m.id = j.id
-            WHERE j.service = ?1 AND j.job_type = ?2 AND j.id = ?3
-            "#
+        if let Some(message) = &progress.message {
+            if !message.is_empty() {
+                parts.push(message.clone());
+            }
         }
     }
-}
-
-pub(super) fn fts_row_from_query_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchFtsRow> {
-    let job_json = row.get::<_, String>(10)?;
-    let job = serde_json::from_str::<Job>(&job_json).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, Box::new(error))
-    })?;
-    Ok(SearchFtsRow {
-        rowid: row.get(0)?,
-        service: row.get(1)?,
-        job_type: row.get(2)?,
-        id: row.get(3)?,
-        state: row.get(4)?,
-        request_id: row.get(5)?,
-        trace_id: row.get(6)?,
-        traceparent: row.get(7)?,
-        concurrency_key: row.get(8)?,
-        queue_policy_reason: row.get(9)?,
-        progress_text: job.progress.as_ref().map(|progress| {
-            [progress.step.as_deref(), progress.message.as_deref()]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" ")
-        }),
-        log_text: job.logs.as_ref().map(|logs| {
-            logs.iter()
-                .map(|log| format!("{:?} {}", log.level, log.message))
-                .collect::<Vec<_>>()
-                .join(" ")
-        }),
-        error_text: job.last_error,
-    })
-}
-
-pub(super) fn replace_fts_row(
-    connection: &Connection,
-    old: Option<&SearchFtsRow>,
-    new: Option<&SearchFtsRow>,
-) -> Result<(), SqliteJobsStoreError> {
-    if let Some(old) = old {
-        connection.execute(
-            r#"
-            INSERT INTO jobs_search_fts(jobs_search_fts, rowid, service, job_type, id, state,
-                request_id, trace_id, traceparent, concurrency_key, queue_policy_reason,
-                progress_text, log_text, error_text)
-            VALUES('delete', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-            "#,
-            fts_params(old),
-        )?;
+    if let Some(logs) = &job.logs {
+        for log in logs {
+            parts.push(format!("{:?} {}", log.level, log.message));
+        }
     }
-    if let Some(new) = new {
-        insert_fts_row(connection, new)?;
-    }
-    Ok(())
-}
-
-pub(super) fn insert_fts_row(
-    connection: &Connection,
-    row: &SearchFtsRow,
-) -> Result<(), SqliteJobsStoreError> {
-    connection.execute(
-        r#"
-        INSERT INTO jobs_search_fts(rowid, service, job_type, id, state, request_id, trace_id,
-            traceparent, concurrency_key, queue_policy_reason, progress_text, log_text, error_text)
-        VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-        "#,
-        fts_params(row),
-    )?;
-    Ok(())
-}
-
-pub(super) fn fts_params(row: &SearchFtsRow) -> [SqlValue; 13] {
-    [
-        SqlValue::Integer(row.rowid),
-        SqlValue::Text(row.service.clone()),
-        SqlValue::Text(row.job_type.clone()),
-        SqlValue::Text(row.id.clone()),
-        SqlValue::Text(row.state.clone()),
-        option_text_value(&row.request_id),
-        option_text_value(&row.trace_id),
-        option_text_value(&row.traceparent),
-        option_text_value(&row.concurrency_key),
-        option_text_value(&row.queue_policy_reason),
-        option_text_value(&row.progress_text),
-        option_text_value(&row.log_text),
-        option_text_value(&row.error_text),
-    ]
-}
-
-pub(super) fn option_text_value(value: &Option<String>) -> SqlValue {
-    value
-        .as_ref()
-        .map_or(SqlValue::Null, |value| SqlValue::Text(value.clone()))
-}
-
-pub(super) fn metadata_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<JobProjectionMetadata> {
-    let key = row.get::<_, Option<String>>(0)?;
-    let key_hash = row.get::<_, Option<String>>(1)?;
-    let concurrency = match (key, key_hash) {
-        (Some(key), Some(key_hash)) => Some(JobConcurrencyMetadata {
-            key,
-            key_hash,
-            instance_id: row.get(2)?,
-            heartbeat_at: row.get(3)?,
-            lease_expires_at: row.get(4)?,
-            stale_takeover_count: row.get::<_, Option<i64>>(5)?.and_then(i64_to_u64),
-        }),
-        _ => None,
-    };
-    let queue_policy = row
-        .get::<_, Option<String>>(6)?
-        .map(|outcome| JobQueuePolicyMetadata {
-            outcome,
-            reason: row.get::<_, Option<String>>(7).ok().flatten(),
-            existing_job_id: row.get::<_, Option<String>>(8).ok().flatten(),
-            replaced_job_id: row.get::<_, Option<String>>(9).ok().flatten(),
-        });
-    Ok(JobProjectionMetadata {
-        concurrency,
-        queue_policy,
-    })
+    parts.join(" ")
 }
 
 pub(super) fn merge_concurrency_metadata(
@@ -857,8 +856,8 @@ pub(super) fn queue_age_anchor_nanos(job: &Job, created_at_nanos: i64) -> Option
     }
 }
 
-pub(super) fn decode_job_json(json: &str) -> Result<Job, SqliteJobsStoreError> {
-    serde_json::from_str(json).map_err(|error| SqliteJobsStoreError::DecodeJson {
+pub(super) fn decode_job_value(value: serde_json::Value) -> Result<Job, JobsStoreError> {
+    serde_json::from_value(value).map_err(|error| JobsStoreError::DecodeJson {
         model: "job",
         details: error.to_string(),
     })

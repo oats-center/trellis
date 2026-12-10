@@ -8,6 +8,8 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "postgres")]
+pub mod postgres;
 pub mod schedule;
 
 /// What a failure of retried work calls for.

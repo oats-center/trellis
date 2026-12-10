@@ -5,85 +5,117 @@
 //! does waits for an administrator. Either way the submitting instance moves to
 //! the installed revision only when that revision is exactly its own build.
 
-use crate::platform::auth::rpc::requested_id;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use trellis_protocol::model::IdKind;
 
-use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
+use sqlx::PgConnection;
 use trellis_idl::{api_digest, compare_implementation, compile_evidence, ParticipantKind};
+use trellis_protocol::model::IdKind;
 use trellis_rs::generated::ParticipantDescriptor;
 use trellis_runtime_apis::{
     __types::{trellis::*, CursorPage, CursorPageInfo},
     apis::trellis_auth_v1::Provider,
 };
 
+use crate::platform::auth::rpc::requested_id;
+
 use super::catalog::{resolve_api, ApiAcceptance};
-use super::deployments::{CONSUMER_RUNTIME_CAPABILITY, JOB_HISTORY_CAPABILITY};
-use super::rpc::{caller, mutation, rpc_error};
-use super::sqlite::{changed_since, decode, digest, json, timestamp, Connection};
-use super::{
-    blocking, Administration, AuthError, EnforcementScope, Mutation, SqliteAuthorizationStore,
+use super::deployments::{DeploymentBinding, CONSUMER_RUNTIME_CAPABILITY, JOB_HISTORY_CAPABILITY};
+use super::postgres::{
+    changed_since, decode, digest, json, timestamp, AuthError, Mutation, PgTx,
+    PostgresAuthorizationStore, SYSTEM_TENANT_ID,
 };
+use super::rpc::{caller, mutation, rpc_error};
+use super::{Administration, EnforcementScope};
 
-/// Tracks service updates whose SQLite approval has committed while NATS
-/// storage materialization is still in flight.
-type Materializing = Arc<Mutex<BTreeMap<String, usize>>>;
+/// Lease duration in seconds for cross-replica `service_updates.materializing_until`.
+const MATERIALIZING_LEASE_SECONDS: i64 = 120;
 
-/// Marks `update_id` as actively materializing until dropped so status checks
-/// and caller enforcement wait until storage bindings exist.
-struct MaterializingGuard {
-    tracker: Materializing,
-    update_id: String,
-}
-
-impl MaterializingGuard {
-    fn start(tracker: &Materializing, update_id: impl Into<String>) -> Self {
-        let update_id = update_id.into();
-        *tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(update_id.clone())
-            .or_default() += 1;
-        Self {
-            tracker: Arc::clone(tracker),
-            update_id,
-        }
+/// Claims the cross-replica materialization lease on `update_id` using
+/// `FOR UPDATE SKIP LOCKED`. Returns `true` if claimed, `false` if another
+/// replica currently holds a live lease.
+async fn try_claim_materializing(
+    store: &PostgresAuthorizationStore,
+    update_id: &str,
+    now: i64,
+) -> Result<bool, AuthError> {
+    let lease_until = now.saturating_add(MATERIALIZING_LEASE_SECONDS);
+    let mut tx = store.pool().begin().await?;
+    let claimed: Option<String> = sqlx::query_scalar(
+        "SELECT update_id \
+         FROM trellis_platform.service_updates \
+         WHERE update_id = $1 \
+           AND (materializing_until IS NULL OR materializing_until <= $2) \
+         FOR UPDATE SKIP LOCKED",
+    )
+    .bind(update_id)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if claimed.is_some() {
+        sqlx::query(
+            "UPDATE trellis_platform.service_updates \
+             SET materializing_until = $2 \
+             WHERE update_id = $1",
+        )
+        .bind(update_id)
+        .bind(lease_until)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    } else {
+        tx.rollback().await?;
+        Ok(false)
     }
 }
 
-impl Drop for MaterializingGuard {
-    fn drop(&mut self) {
-        let mut active = self
-            .tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = active.get_mut(&self.update_id) {
-            *count -= 1;
-            if *count == 0 {
-                active.remove(&self.update_id);
-            }
-        }
-    }
+/// Releases the cross-replica materialization lease on `update_id`.
+async fn clear_materializing(store: &PostgresAuthorizationStore, update_id: &str) {
+    let _ = sqlx::query(
+        "UPDATE trellis_platform.service_updates \
+         SET materializing_until = NULL \
+         WHERE update_id = $1",
+    )
+    .bind(update_id)
+    .execute(store.pool())
+    .await;
 }
 
-/// Returns whether an update is still waiting on storage materialization.
-fn is_materializing(tracker: &Materializing, update_id: &str) -> bool {
-    tracker
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains_key(update_id)
+/// Resolves the `tenant_id` owning `(capability_id, identity_generation)` for
+/// a deployment's tenant.
+async fn capability_tenant_id(
+    conn: &mut PgConnection,
+    tenant_id: &str,
+    capability_id: &str,
+    generation: i64,
+) -> Result<String, AuthError> {
+    sqlx::query_scalar(
+        "SELECT tenant_id \
+         FROM trellis_platform.capability_identities \
+         WHERE capability_id = $1 \
+           AND identity_generation = $2 \
+           AND tenant_id IN ($3, $4) \
+         ORDER BY (tenant_id = $3) DESC \
+         LIMIT 1",
+    )
+    .bind(capability_id)
+    .bind(generation)
+    .bind(tenant_id)
+    .bind(SYSTEM_TENANT_ID)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(AuthError::Denied)
 }
 
 /// Register the self-service submission and the administrator review surface.
 pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
     provider: &mut Provider<'_, P>,
-    store: Arc<SqliteAuthorizationStore>,
+    store: Arc<PostgresAuthorizationStore>,
     oauth: Arc<super::OAuthEngine>,
     operational: async_nats::Client,
 ) {
-    let materializing: Materializing = Arc::default();
     let submit_store = Arc::clone(&store);
     let submit_operational = operational.clone();
     provider.register_service_updates_submit(move |context, input| {
@@ -97,44 +129,52 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                 .map(|request| request.caller().authorization_session_id.clone())
                 .ok_or_else(|| rpc_error(AuthError::Denied))?;
             let now = crate::clock::unix_now();
-            let saved = Arc::clone(&store);
-            let submit_session = session.clone();
-            let (mut update, enforcement) = blocking(move || {
-                submit(
-                    &saved,
-                    &actor,
-                    Some(&submit_session),
-                    &input.participant_id,
-                    &input.package_evidence,
-                    now,
-                )
-            })
+            let (mut update, enforcement) = submit(
+                &store,
+                &actor,
+                Some(&session),
+                &input.participant_id,
+                &input.package_evidence,
+                now,
+            )
             .await
             .map_err(rpc_error)?;
             if let Some((decided_by, decided_at, scope)) = enforcement {
                 let deployment = update.deployment_id.to_string();
-                super::resources::materialize_native_kv(&store, &operational, &deployment, now)
-                    .await
-                    .map_err(rpc_error)?;
                 let update_id = update.update_id.to_string();
-                let notify_store = Arc::clone(&store);
-                update = blocking(move || {
-                    notify_store.transaction(|connection| {
-                        let finalized_at = crate::clock::unix_now();
-                        finalize_reconciled_update(
-                            connection,
-                            &update_id,
-                            &decided_by,
-                            decided_at,
-                            &scope,
-                            Some(&session),
-                            finalized_at,
-                        )?;
-                        read_update(connection, &notify_store, &update_id)
+                let _ = try_claim_materializing(&store, &update_id, now).await;
+                let mat_result =
+                    super::resources::materialize_native_kv(&store, &operational, &deployment, now)
+                        .await;
+                if let Err(err) = mat_result {
+                    clear_materializing(&store, &update_id).await;
+                    return Err(rpc_error(err));
+                }
+                let finalize_result = store
+                    .transaction("service_update_submit_finalize", |tx| {
+                        let update_id = update_id.clone();
+                        let decided_by = decided_by.clone();
+                        let scope = scope.clone();
+                        let session = session.clone();
+                        let store = Arc::clone(&store);
+                        Box::pin(async move {
+                            let finalized_at = crate::clock::unix_now();
+                            finalize_reconciled_update(
+                                tx,
+                                &update_id,
+                                &decided_by,
+                                decided_at,
+                                &scope,
+                                Some(&session),
+                                finalized_at,
+                            )
+                            .await?;
+                            read_update(tx.conn(), &store, &update_id).await
+                        })
                     })
-                })
-                .await
-                .map_err(rpc_error)?;
+                    .await;
+                clear_materializing(&store, &update_id).await;
+                update = finalize_result.map_err(rpc_error)?;
             }
             Ok(AuthServiceUpdateResponse {
                 update,
@@ -143,56 +183,74 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
         }
     });
     let status_store = Arc::clone(&store);
-    let status_materializing = Arc::clone(&materializing);
     provider.register_service_updates_status(move |context, input| {
         let store = Arc::clone(&status_store);
-        let materializing = Arc::clone(&status_materializing);
         async move {
             let actor = caller(&context, None).map_err(rpc_error)?;
-            let mut response = blocking(move || {
-                store.transaction(|connection| {
-                    // A claim's update moves to the deployment its approval
-                    // creates; the waiting service still asks as the claim.
-                    let deployments = match claim_of(connection, &actor)? {
-                        Some((claim, deployment)) => [Some(claim), deployment],
-                        None => [Some(submitting_instance(connection, &actor)?.1), None],
-                    };
-                    // An update of another deployment is answered as one
-                    // that doesn't exist, after the same lookup.
-                    let update = requested_id(&input.update_id, &[IdKind::ServiceUpdate])?;
-                    let owner: Option<String> = connection
-                        .query_row(
-                            "SELECT deployment_id FROM auth_service_updates WHERE update_id=?1",
-                            [&update],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    let missing = format!("no service update {update}");
-                    match owner {
-                        None => return Err(AuthError::NotFound(missing)),
-                        owner if !deployments.contains(&owner) => {
-                            return Err(AuthError::Hidden(missing, "another deployment's update"));
-                        }
-                        _ => {}
-                    }
-                    Ok(AuthServiceUpdateResponse {
-                        update: read_update(connection, &store, &update)?,
-                        extra: Default::default(),
-                    })
-                })
-            })
+            let now = crate::clock::unix_now();
+            let mut conn = store
+                .pool()
+                .acquire()
+                .await
+                .map_err(|e| rpc_error(e.into()))?;
+            // A claim's update moves to the deployment its approval
+            // creates; the waiting service still asks as the claim.
+            let deployments = match claim_of(&mut conn, &actor).await.map_err(rpc_error)? {
+                Some((claim, deployment)) => [Some(claim), deployment],
+                None => [
+                    Some(
+                        submitting_instance(&mut conn, &actor)
+                            .await
+                            .map_err(rpc_error)?
+                            .1,
+                    ),
+                    None,
+                ],
+            };
+            // An update of another deployment is answered as one
+            // that doesn't exist, after the same lookup.
+            let update_id =
+                requested_id(&input.update_id, &[IdKind::ServiceUpdate]).map_err(rpc_error)?;
+            let owner_row: Option<(String, Option<i64>)> = sqlx::query_as(
+                "SELECT deployment_id, materializing_until \
+                 FROM trellis_platform.service_updates \
+                 WHERE update_id = $1",
+            )
+            .bind(&update_id)
+            .fetch_optional(&mut *conn)
             .await
-            .map_err(rpc_error)?;
-            if response.update.state == AuthServiceUpdateState::Applied
-                && is_materializing(&materializing, &response.update.update_id.to_string())
+            .map_err(|e| rpc_error(e.into()))?;
+            let missing = format!("no service update {update_id}");
+            let materializing_until = match owner_row {
+                None => return Err(rpc_error(AuthError::NotFound(missing))),
+                Some((ref owner, _))
+                    if !deployments
+                        .iter()
+                        .any(|d| d.as_deref() == Some(owner.as_str())) =>
+                {
+                    return Err(rpc_error(AuthError::Hidden(
+                        missing,
+                        "another deployment's update",
+                    )));
+                }
+                Some((_, until)) => until,
+            };
+            let mut update = read_update(&mut conn, &store, &update_id)
+                .await
+                .map_err(rpc_error)?;
+            if update.state == AuthServiceUpdateState::Applied
+                && materializing_until.is_some_and(|until| until > now)
             {
-                // Storage is still being provisioned; keep the service waiting so it
-                // does not reconnect before resource bindings exist.
-                response.update.state = AuthServiceUpdateState::Pending;
-                response.update.decided_at = None;
-                response.update.decided_by = None;
+                // Storage is still being provisioned on a replica; keep the service
+                // waiting so it does not reconnect before resource bindings exist.
+                update.state = AuthServiceUpdateState::Pending;
+                update.decided_at = None;
+                update.decided_by = None;
             }
-            Ok(response)
+            Ok(AuthServiceUpdateResponse {
+                update,
+                extra: Default::default(),
+            })
         }
     });
     let list_store = Arc::clone(&store);
@@ -214,25 +272,26 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
         async move {
             let actor =
                 caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
-            blocking(move || {
-                store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManagePrincipals,
-                    )?;
-                    Ok(AuthServiceUpdateResponse {
-                        update: read_update(
-                            connection,
-                            &store,
-                            &requested_id(&input.update_id, &[IdKind::ServiceUpdate])?,
-                        )?,
-                        extra: Default::default(),
-                    })
-                })
-            })
+            let mut conn = store
+                .pool()
+                .acquire()
+                .await
+                .map_err(|e| rpc_error(e.into()))?;
+            PostgresAuthorizationStore::require_administration(
+                &mut conn,
+                &actor,
+                Administration::ManagePrincipals,
+            )
             .await
-            .map_err(rpc_error)
+            .map_err(rpc_error)?;
+            let update_id =
+                requested_id(&input.update_id, &[IdKind::ServiceUpdate]).map_err(rpc_error)?;
+            Ok(AuthServiceUpdateResponse {
+                update: read_update(&mut conn, &store, &update_id)
+                    .await
+                    .map_err(rpc_error)?,
+                extra: Default::default(),
+            })
         }
     });
     let claims_store = Arc::clone(&store);
@@ -246,7 +305,7 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            blocking(move || create_claim(&store, &identity, &input, crate::clock::unix_now()))
+            create_claim(&store, &identity, &input, crate::clock::unix_now())
                 .await
                 .map_err(rpc_error)
         }
@@ -257,18 +316,21 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
         async move {
             let actor =
                 caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
-            blocking(move || {
-                store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManagePrincipals,
-                    )?;
-                    read_claims(connection, &input)
-                })
-            })
+            let mut conn = store
+                .pool()
+                .acquire()
+                .await
+                .map_err(|e| rpc_error(e.into()))?;
+            PostgresAuthorizationStore::require_administration(
+                &mut conn,
+                &actor,
+                Administration::ManagePrincipals,
+            )
             .await
-            .map_err(rpc_error)
+            .map_err(rpc_error)?;
+            read_claims(&mut conn, store.tenant_id(), &input)
+                .await
+                .map_err(rpc_error)
         }
     });
     let claims_store = Arc::clone(&store);
@@ -282,17 +344,15 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            blocking(move || remove_claim(&store, &identity, &input, crate::clock::unix_now()))
+            remove_claim(&store, &identity, &input, crate::clock::unix_now())
                 .await
                 .map_err(rpc_error)
         }
     });
-    let decide_materializing = Arc::clone(&materializing);
     provider.register_service_updates_decide(move |context, input| {
         let store = Arc::clone(&store);
         let oauth = Arc::clone(&oauth);
         let operational = operational.clone();
-        let materializing = Arc::clone(&decide_materializing);
         async move {
             let identity = mutation(
                 &context,
@@ -301,71 +361,80 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            let update_id =
-                requested_id(&input.update_id, &[IdKind::ServiceUpdate]).map_err(rpc_error)?;
-            let _guard = MaterializingGuard::start(&materializing, update_id);
+            let update_id = requested_id(&input.update_id, &[IdKind::ServiceUpdate])
+                .map_err(rpc_error)?
+                .to_owned();
             let now = crate::clock::unix_now();
-            let saved = Arc::clone(&store);
-            let engine = Arc::clone(&oauth);
             let decision = input.decision.clone();
             let idempotency_actor = identity.actor.clone();
             let idempotency_request_id = identity.request_id.clone();
-            let (mut response, mut enforcement) =
-                blocking(move || decide(&saved, engine.server.store(), &identity, &input, now))
-                    .await
-                    .map_err(rpc_error)?;
-            if enforcement.is_none() && decision == AuthDecision::Approved {
-                let check_store = Arc::clone(&store);
-                let check_update_id = response.update.update_id.to_string();
-                let (live_update, pending) = blocking(move || {
-                    check_store.transaction(|connection| {
-                        Ok((
-                            read_update(connection, &check_store, &check_update_id)?,
-                            pending_resource_reconcile(connection, &check_update_id)?,
-                        ))
-                    })
-                })
-                .await
-                .map_err(rpc_error)?;
-                response.update = live_update;
-                enforcement = pending;
+            let _ = try_claim_materializing(&store, &update_id, now).await;
+            let result: Result<AuthServiceUpdateResponse, AuthError> = async {
+                let (mut response, mut enforcement) =
+                    decide(&store, oauth.server.store(), &identity, &input, now).await?;
+                if enforcement.is_none() && decision == AuthDecision::Approved {
+                    let check_update_id = response.update.update_id.to_string();
+                    let mut conn = store.pool().acquire().await?;
+                    let live_update = read_update(&mut conn, &store, &check_update_id).await?;
+                    let pending = pending_resource_reconcile(&mut conn, &check_update_id).await?;
+                    response.update = live_update;
+                    enforcement = pending;
+                }
+                if let Some((decided_by, decided_at, scope)) = enforcement {
+                    let deployment = response.update.deployment_id.to_string();
+                    super::resources::materialize_native_kv(&store, &operational, &deployment, now)
+                        .await?;
+                    let finalized_update_id = response.update.update_id.to_string();
+                    response = store
+                        .transaction("service_update_decide_finalize", |tx| {
+                            let finalized_update_id = finalized_update_id.clone();
+                            let decided_by = decided_by.clone();
+                            let scope = scope.clone();
+                            let idempotency_actor = idempotency_actor.clone();
+                            let idempotency_request_id = idempotency_request_id.clone();
+                            let store = Arc::clone(&store);
+                            Box::pin(async move {
+                                let finalized_at = crate::clock::unix_now();
+                                finalize_reconciled_update(
+                                    tx,
+                                    &finalized_update_id,
+                                    &decided_by,
+                                    decided_at,
+                                    &scope,
+                                    None,
+                                    finalized_at,
+                                )
+                                .await?;
+                                let finalized = AuthServiceUpdateResponse {
+                                    update: read_update(tx.conn(), &store, &finalized_update_id)
+                                        .await?,
+                                    extra: Default::default(),
+                                };
+                                let finalized_value = serde_json::to_value(&finalized)?;
+                                sqlx::query(
+                                    "UPDATE trellis_platform.idempotency_results \
+                                     SET result_json = $1 \
+                                     WHERE tenant_id = $2 \
+                                       AND purpose = 'rpc.serviceUpdates.decide' \
+                                       AND signer_id = $3 \
+                                       AND request_id = $4",
+                                )
+                                .bind(&finalized_value)
+                                .bind(store.tenant_id())
+                                .bind(&idempotency_actor)
+                                .bind(&idempotency_request_id)
+                                .execute(tx.conn())
+                                .await?;
+                                Ok(finalized)
+                            })
+                        })
+                        .await?;
+                }
+                Ok(response)
             }
-            if let Some((decided_by, decided_at, scope)) = enforcement {
-                let deployment = response.update.deployment_id.to_string();
-                super::resources::materialize_native_kv(&store, &operational, &deployment, now)
-                    .await
-                    .map_err(rpc_error)?;
-                let update_id = response.update.update_id.to_string();
-                let notify_store = Arc::clone(&store);
-                response = blocking(move || {
-                    notify_store.transaction(|connection| {
-                        let finalized_at = crate::clock::unix_now();
-                        finalize_reconciled_update(
-                            connection,
-                            &update_id,
-                            &decided_by,
-                            decided_at,
-                            &scope,
-                            None,
-                            finalized_at,
-                        )?;
-                        let finalized = AuthServiceUpdateResponse {
-                            update: read_update(connection, &notify_store, &update_id)?,
-                            extra: Default::default(),
-                        };
-                        connection.execute(
-                            "UPDATE auth_idempotency_results SET result_json=?1 \
-                            WHERE purpose='rpc.serviceUpdates.decide' AND signer_id=?2 AND request_id=?3",
-                            params![json(&finalized)?, idempotency_actor, idempotency_request_id],
-                        )?;
-                        Ok(finalized)
-                    })
-                })
-                .await
-                .map_err(rpc_error)?;
-            }
-            drop(_guard);
-            Ok(response)
+            .await;
+            clear_materializing(&store, &update_id).await;
+            result.map_err(rpc_error)
         }
     });
 }
@@ -373,15 +442,17 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
 /// Persists pending resource reconciliation for an approved service update so
 /// the update stays `pending` until storage is ready and `policy_changed` is
 /// durably queued.
-fn enqueue_resource_reconcile(
-    connection: &Connection,
+async fn enqueue_resource_reconcile(
+    tx: &mut PgTx<'_>,
+    tenant_id: &str,
     update_id: &str,
     deployment_id: &str,
-    decided_by: &str,
+    identity: &Mutation,
     scope: &EnforcementScope,
-    defer_session: Option<&str>,
     now: i64,
 ) -> Result<(), AuthError> {
+    let decided_by = identity.actor.as_str();
+    let defer_session = identity.session.as_deref();
     let (scope_kind, scope_id) = match scope {
         EnforcementScope::Deployment(id) => ("deployment", id.as_str()),
         EnforcementScope::Principal(id) => ("principal", id.as_str()),
@@ -392,7 +463,8 @@ fn enqueue_resource_reconcile(
     // worker on the same deployment's resources, while still recovering
     // durably if the foreground RPC fails or the server restarts.
     super::revocation::enqueue_effect(
-        connection,
+        tx,
+        tenant_id,
         "resource_reconcile",
         &serde_json::json!({
             "updateId": update_id,
@@ -405,7 +477,8 @@ fn enqueue_resource_reconcile(
         }),
         None,
         now + 5,
-    )?;
+    )
+    .await?;
     Ok(())
 }
 
@@ -415,23 +488,24 @@ pub(super) type PendingEnforcement = (String, i64, EnforcementScope);
 
 /// Returns any pending `resource_reconcile` post-commit action for `update_id`
 /// as `(decided_by, decided_at, scope)`.
-fn pending_resource_reconcile(
-    connection: &Connection,
+async fn pending_resource_reconcile(
+    conn: &mut PgConnection,
     update_id: &str,
 ) -> Result<Option<PendingEnforcement>, AuthError> {
-    let payload: Option<String> = connection
-        .query_row(
-            "SELECT payload_json FROM auth_post_commit_actions \
-            WHERE kind='resource_reconcile' AND json_extract(payload_json, '$.updateId')=?1 \
-            ORDER BY action_id DESC LIMIT 1",
-            [update_id],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let payload: Option<Value> = sqlx::query_scalar(
+        "SELECT payload_json \
+         FROM trellis_platform.post_commit_actions \
+         WHERE kind = 'resource_reconcile' \
+           AND payload_json->>'updateId' = $1 \
+         ORDER BY action_id DESC \
+         LIMIT 1",
+    )
+    .bind(update_id)
+    .fetch_optional(&mut *conn)
+    .await?;
     let Some(payload) = payload else {
         return Ok(None);
     };
-    let payload: Value = decode(&payload)?;
     let decided_by = payload["decidedBy"]
         .as_str()
         .ok_or(AuthError::Unavailable)?
@@ -450,8 +524,8 @@ fn pending_resource_reconcile(
 /// Atomically marks a pending service update `applied`, queues its durable
 /// policy-change enforcement, and removes any pending `resource_reconcile`
 /// post-commit action for the same update.
-pub(super) fn finalize_reconciled_update(
-    connection: &Connection,
+pub(super) async fn finalize_reconciled_update(
+    tx: &mut PgTx<'_>,
     update_id: &str,
     decided_by: &str,
     decided_at: i64,
@@ -459,20 +533,35 @@ pub(super) fn finalize_reconciled_update(
     defer_session: Option<&str>,
     now: i64,
 ) -> Result<(), AuthError> {
-    let changed = connection.execute(
-        "UPDATE auth_service_updates SET state='applied',decided_at=?2,decided_by=?3,\
-        revision=revision+1 WHERE update_id=?1 AND state='pending'",
-        params![update_id, decided_at, decided_by],
-    )?;
-    let deleted = connection.execute(
-        "DELETE FROM auth_post_commit_actions \
-        WHERE kind='resource_reconcile' AND json_extract(payload_json, '$.updateId')=?1",
-        [update_id],
-    )?;
+    let changed = sqlx::query(
+        "UPDATE trellis_platform.service_updates \
+         SET state = 'applied', \
+             decided_at = $2, \
+             decided_by = $3, \
+             materializing_until = NULL, \
+             revision = revision + 1 \
+         WHERE update_id = $1 \
+           AND state = 'pending'",
+    )
+    .bind(update_id)
+    .bind(decided_at)
+    .bind(decided_by)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    let deleted = sqlx::query(
+        "DELETE FROM trellis_platform.post_commit_actions \
+         WHERE kind = 'resource_reconcile' \
+           AND payload_json->>'updateId' = $1",
+    )
+    .bind(update_id)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
     if changed > 0 || deleted > 0 {
-        SqliteAuthorizationStore::policy_changed(connection, scope, now)?;
+        PostgresAuthorizationStore::policy_changed(tx, scope, now).await?;
         if let Some(session) = defer_session {
-            super::revocation::defer_caller_enforcement(connection, session, scope, now)?;
+            super::revocation::defer_caller_enforcement(tx.conn(), session, scope, now).await?;
         }
     }
     Ok(())
@@ -481,7 +570,7 @@ pub(super) fn finalize_reconciled_update(
 /// Completes a persisted `resource_reconcile` effect in the background outbox
 /// worker when the originating RPC failed or the server restarted mid-approval.
 pub(super) async fn process_resource_reconcile(
-    store: &Arc<SqliteAuthorizationStore>,
+    store: &Arc<PostgresAuthorizationStore>,
     operational: &async_nats::Client,
     payload: &serde_json::Value,
     now: i64,
@@ -505,74 +594,95 @@ pub(super) async fn process_resource_reconcile(
         (Some("principal"), Some(id)) => EnforcementScope::Principal(id.to_owned()),
         _ => return Err(AuthError::Denied),
     };
-    // If a bundle import is currently restoring this deployment's resources,
-    // treat it as a transient conflict (`Unavailable`) so the background worker
-    // retries once the import completes rather than setting the effect aside.
-    super::resources::materialize(
-        store,
-        operational,
-        &deployment_id,
-        now,
-        super::resources::WhileImporting::Skip,
-    )
-    .await?
-    .ok_or(AuthError::Unavailable)?;
-    let store = Arc::clone(store);
-    blocking(move || {
-        store.transaction(|connection| {
-            let finalized_at = crate::clock::unix_now();
-            finalize_reconciled_update(
-                connection,
-                &update_id,
-                &decided_by,
-                decided_at,
-                &scope,
-                defer_session.as_deref(),
-                finalized_at,
-            )
-        })
-    })
-    .await
+    if !try_claim_materializing(store, &update_id, now).await? {
+        return Err(AuthError::Unavailable);
+    }
+    let result: Result<(), AuthError> = async {
+        // If a bundle import is currently restoring this deployment's resources,
+        // treat it as a transient conflict (`Unavailable`) so the background worker
+        // retries once the import completes rather than setting the effect aside.
+        super::resources::materialize(
+            store,
+            operational,
+            &deployment_id,
+            now,
+            super::resources::WhileImporting::Skip,
+        )
+        .await?
+        .ok_or(AuthError::Unavailable)?;
+        store
+            .transaction("process_resource_reconcile_finalize", |tx| {
+                let update_id = update_id.clone();
+                let decided_by = decided_by.clone();
+                let scope = scope.clone();
+                let defer_session = defer_session.clone();
+                Box::pin(async move {
+                    let finalized_at = crate::clock::unix_now();
+                    finalize_reconciled_update(
+                        tx,
+                        &update_id,
+                        &decided_by,
+                        decided_at,
+                        &scope,
+                        defer_session.as_deref(),
+                        finalized_at,
+                    )
+                    .await
+                })
+            })
+            .await
+    }
+    .await;
+    clear_materializing(store, &update_id).await;
+    result
 }
 
 /// The caller's own service instance: `(instance, deployment, installed revision)`.
-fn submitting_instance(
-    connection: &Connection,
+async fn submitting_instance(
+    conn: &mut PgConnection,
     principal: &str,
-) -> Result<(String, String, u64), AuthError> {
-    connection
-        .query_row(
-            "SELECT i.instance_id,i.deployment_id,i.installed_revision \
-            FROM auth_instances i \
-            JOIN auth_deployments d USING(deployment_id) \
-            JOIN auth_principals p ON p.principal_id=i.principal_id \
-            WHERE i.principal_id=?1 AND p.kind='service' AND p.state='active' \
-            AND i.state='active' AND d.state='active'",
-            [principal],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?
-        .ok_or(AuthError::Denied)
+) -> Result<(String, String, i64), AuthError> {
+    sqlx::query_as(
+        "SELECT i.instance_id, i.deployment_id, i.installed_revision \
+         FROM trellis_platform.instances i \
+         JOIN trellis_platform.deployments d ON d.deployment_id = i.deployment_id \
+         JOIN trellis_platform.principals p ON p.principal_id = i.principal_id \
+         WHERE i.principal_id = $1 \
+           AND p.kind = 'service' \
+           AND p.state = 'active' \
+           AND i.state = 'active' \
+           AND d.state = 'active'",
+    )
+    .bind(principal)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(AuthError::Denied)
 }
 
 /// The APIs among `apis` that a deployment other than `deployment` serves.
 /// Every deployment serving an API joins one queue group, so another one would
 /// split callers' requests with it at random.
-pub(super) fn shared_apis_of(
-    connection: &Connection,
+pub(super) async fn shared_apis_of(
+    conn: &mut PgConnection,
     deployment: &str,
     apis: impl IntoIterator<Item = String>,
 ) -> Result<Vec<String>, AuthError> {
     let mut shared = Vec::new();
     for api in apis {
-        let served: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_deployment_bindings b \
-            JOIN auth_deployments d USING(deployment_id), json_each(b.provided_apis_json) p \
-            WHERE d.deployment_id!=?1 AND d.state!='revoked' \
-            AND json_extract(p.value,'$.api_id')=?2)",
-            params![deployment, api],
-            |row| row.get(0),
-        )?;
+        let served: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 \
+                 FROM trellis_platform.deployments d, \
+                      jsonb_array_elements(COALESCE(d.binding_json->'providedApis', '[]'::jsonb)) p \
+                 WHERE d.deployment_id != $1 \
+                   AND d.state != 'revoked' \
+                   AND (p->>'api_id' = $2 OR p->>'apiId' = $2) \
+             )",
+        )
+        .bind(deployment)
+        .bind(&api)
+        .fetch_one(&mut *conn)
+        .await?;
         if served {
             shared.push(api);
         }
@@ -633,20 +743,21 @@ impl Candidate {
         })
     }
 
-    fn definition(&self) -> &trellis_idl::ParticipantDefinition {
+    fn definition(&self) -> Result<&trellis_idl::ParticipantDefinition, AuthError> {
         self.graph
             .root_package()
             .participants()
             .values()
             .find(|definition| definition.identity().as_str() == self.participant)
-            .expect("compiled candidate declares its participant")
+            .ok_or(AuthError::Unavailable)
     }
 }
 
 /// What the deployment's current revision selects, declares, and provides.
 struct Installed {
-    revision: u64,
-    binding_revision: u64,
+    tenant_id: String,
+    revision: i64,
+    binding_revision: i64,
     digest: String,
     title: String,
     capabilities: BTreeSet<String>,
@@ -657,8 +768,9 @@ struct Installed {
 
 impl Installed {
     /// A claim has nothing installed yet; its first update asks for everything.
-    fn empty() -> Self {
+    fn empty(tenant_id: String) -> Self {
         Self {
+            tenant_id,
             revision: 0,
             binding_revision: 0,
             digest: String::new(),
@@ -671,54 +783,38 @@ impl Installed {
     }
 }
 
-fn installed(connection: &Connection, deployment: &str) -> Result<Installed, AuthError> {
-    let (
-        participant,
-        revision,
-        binding_revision,
-        digest,
-        title,
-        required,
-        optional,
-        provided,
-        commitments,
-        evidence,
-    ): (
-        String,
-        u64,
-        u64,
+async fn installed(conn: &mut PgConnection, deployment: &str) -> Result<Installed, AuthError> {
+    type InstalledRow = (
         String,
         String,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
         String,
+        Option<Value>,
         String,
-        String,
-        String,
-        String,
-    ) = connection.query_row(
-        "SELECT d.participant_id,b.installed_revision,b.revision,b.implementation_digest,\
-        d.title,b.required_capabilities_json,b.optional_capabilities_json,\
-        b.provided_apis_json,b.resource_commitments_json,p.projection_json \
-        FROM auth_deployments d \
-        JOIN auth_deployment_bindings b USING(deployment_id) \
-        JOIN auth_installed_participants p ON p.participant_id=d.participant_id \
-        AND p.revision=b.installed_revision \
-        WHERE d.deployment_id=?1",
-        [deployment],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-                row.get(9)?,
-            ))
-        },
-    )?;
+    );
+    let row: Option<InstalledRow> = sqlx::query_as(
+        "SELECT d.tenant_id, d.participant_id, d.binding_installed_revision, \
+                d.binding_revision, d.implementation_digest, d.title, d.binding_json, \
+                p.projection_json \
+         FROM trellis_platform.deployments d \
+         JOIN trellis_platform.installed_participants p \
+           ON p.tenant_id = d.tenant_id \
+          AND p.participant_id = d.participant_id \
+          AND p.revision = d.binding_installed_revision \
+         WHERE d.deployment_id = $1",
+    )
+    .bind(deployment)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (tenant_id, participant, revision, binding_revision, digest, title, bind_json, evidence) =
+        row.ok_or_else(|| AuthError::NotFound(format!("no deployment {deployment}")))?;
+    let revision = revision.ok_or(AuthError::Unavailable)?;
+    let binding_revision = binding_revision.ok_or(AuthError::Unavailable)?;
+    let digest = digest.ok_or(AuthError::Unavailable)?;
+    let binding: DeploymentBinding =
+        serde_json::from_value(bind_json.ok_or(AuthError::Unavailable)?)?;
     let graph = compile_evidence(decode(&evidence)?)
         .map_err(|error| AuthError::Invalid(error.to_string()))?;
     let definition = graph
@@ -727,15 +823,16 @@ fn installed(connection: &Connection, deployment: &str) -> Result<Installed, Aut
         .values()
         .find(|definition| definition.identity().as_str() == participant)
         .ok_or(AuthError::Unavailable)?;
-    let provided: Vec<Value> = decode(&provided)?;
     Ok(Installed {
+        tenant_id,
         revision,
         binding_revision,
         digest,
         title,
-        capabilities: decode::<Vec<String>>(&required)?
+        capabilities: binding
+            .required_capabilities
             .into_iter()
-            .chain(decode::<Vec<String>>(&optional)?)
+            .chain(binding.optional_capabilities)
             .collect(),
         resources: definition
             .resources()
@@ -747,11 +844,12 @@ fn installed(connection: &Connection, deployment: &str) -> Result<Installed, Aut
                 )
             })
             .collect(),
-        apis: provided
-            .iter()
-            .filter_map(|provider| provider["api_id"].as_str().map(str::to_owned))
+        apis: binding
+            .provided_apis
+            .into_iter()
+            .map(|provider| provider.api_id)
             .collect(),
-        resource_commitments: decode(&commitments)?,
+        resource_commitments: binding.resource_commitments,
     })
 }
 
@@ -871,13 +969,13 @@ fn resource_grows(
 /// Compare a candidate with the deployment's current revision. An implemented
 /// API must stay compatible with its accepted definition; a compatible change
 /// is accepted when the update installs.
-fn changes(
-    connection: &Connection,
+async fn changes(
+    conn: &mut PgConnection,
     deployment: &str,
     current: &Installed,
     candidate: &Candidate,
 ) -> Result<AuthServiceUpdateChanges, AuthError> {
-    let definition = candidate.definition();
+    let definition = candidate.definition()?;
     let needs = candidate
         .graph
         .participant_needs(definition.identity())
@@ -888,13 +986,19 @@ fn changes(
         .chain(needs.optional_capabilities())
         .map(ToString::to_string)
         .collect();
-    let mut owned = connection.prepare(
-        "SELECT kind,local_name FROM auth_resources \
-        WHERE owner_kind='deployment' AND owner_id=?1 AND state!='destroying'",
-    )?;
-    let owned: BTreeSet<(String, String)> = owned
-        .query_map([deployment], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+    let owned_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT kind, local_name \
+         FROM trellis_platform.resources \
+         WHERE tenant_id = $1 \
+           AND owner_kind = 'deployment' \
+           AND owner_id = $2 \
+           AND state != 'destroying'",
+    )
+    .bind(&current.tenant_id)
+    .bind(deployment)
+    .fetch_all(&mut *conn)
+    .await?;
+    let owned: BTreeSet<(String, String)> = owned_rows.into_iter().collect();
     let resources: BTreeMap<(String, String), &trellis_idl::ResourceDefinition> = definition
         .resources()
         .iter()
@@ -925,14 +1029,19 @@ fn changes(
         .collect();
     let mut shared_apis = Vec::new();
     for identity in definition.implements() {
-        let api = &identity.to_string();
-        if !current.apis.contains(api)
-            && !shared_apis_of(connection, deployment, [api.clone()])?.is_empty()
+        let api = identity.to_string();
+        if !current.apis.contains(&api)
+            && !shared_apis_of(&mut *conn, deployment, [api.clone()])
+                .await?
+                .is_empty()
         {
-            shared_apis.push(api.clone());
+            shared_apis.push(api);
         }
     }
-    let accepted_apis = apis_to_accept(connection, &candidate.graph, definition)?;
+    let accepted_apis =
+        apis_to_accept(&mut *conn, &current.tenant_id, &candidate.graph, definition).await?;
+    let accepted_used_apis =
+        used_apis_to_accept(&mut *conn, &current.tenant_id, definition).await?;
     let webhooks: Vec<_> = added_resources
         .iter()
         .chain(&reattached_resources)
@@ -952,7 +1061,7 @@ fn changes(
         "webhooks": webhooks,
         "removedApis": current.apis.difference(&apis).collect::<Vec<_>>(),
         "acceptedApis": accepted_apis,
-        "acceptedUsedApis": used_apis_to_accept(connection, definition)?,
+        "acceptedUsedApis": accepted_used_apis,
     }))?)
 }
 
@@ -960,8 +1069,9 @@ fn changes(
 /// holds no definition of. Approving the participant accepts them from its own
 /// evidence, which carries their verified source, so a consumer can be added
 /// before its provider. A consumer never changes an API the catalog holds.
-fn used_apis_to_accept(
-    connection: &Connection,
+async fn used_apis_to_accept(
+    conn: &mut PgConnection,
+    tenant_id: &str,
     definition: &trellis_idl::ParticipantDefinition,
 ) -> Result<Vec<String>, AuthError> {
     let implemented: BTreeSet<String> = definition
@@ -975,11 +1085,19 @@ fn used_apis_to_accept(
         if implemented.contains(&api) {
             continue;
         }
-        let accepted: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_accepted_apis WHERE api_id=?1)",
-            [&api],
-            |row| row.get(0),
-        )?;
+        let accepted: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 \
+                 FROM trellis_platform.accepted_apis \
+                 WHERE api_id = $1 \
+                   AND tenant_id IN ($2, $3) \
+             )",
+        )
+        .bind(&api)
+        .bind(tenant_id)
+        .bind(SYSTEM_TENANT_ID)
+        .fetch_one(&mut *conn)
+        .await?;
         if !accepted {
             apis.push(api);
         }
@@ -990,30 +1108,37 @@ fn used_apis_to_accept(
 /// The APIs `definition` provides that the catalog does not hold at the
 /// definition `graph` gives them: new ones and compatible changes. An
 /// incompatible change fails, since it needs a force replacement first.
-fn apis_to_accept(
-    connection: &Connection,
+async fn apis_to_accept(
+    conn: &mut PgConnection,
+    tenant_id: &str,
     graph: &trellis_idl::PackageGraph,
     definition: &trellis_idl::ParticipantDefinition,
 ) -> Result<Vec<String>, AuthError> {
     let mut accepted_apis = Vec::new();
     for identity in definition.implements() {
-        let api = &identity.to_string();
-        let accepted: Option<(String, String)> = connection
-            .query_row(
-                "SELECT definition_digest,definition_json FROM auth_accepted_apis WHERE api_id=?1",
-                [api],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+        let api = identity.to_string();
+        let accepted: Option<(String, String)> = sqlx::query_as(
+            "SELECT definition_digest, definition_json \
+             FROM trellis_platform.accepted_apis \
+             WHERE api_id = $1 \
+               AND tenant_id IN ($2, $3) \
+             ORDER BY (tenant_id = $2) DESC \
+             LIMIT 1",
+        )
+        .bind(&api)
+        .bind(tenant_id)
+        .bind(SYSTEM_TENANT_ID)
+        .fetch_optional(&mut *conn)
+        .await?;
         let proposed =
             api_digest(graph, identity).map_err(|error| AuthError::Invalid(error.to_string()))?;
         match accepted {
-            None => accepted_apis.push(api.clone()),
+            None => accepted_apis.push(api),
             Some((digest, _)) if digest == proposed => {}
             Some((_, accepted)) => {
                 let accepted = compile_evidence(decode(&accepted)?)
                     .map_err(|error| AuthError::Invalid(error.to_string()))?;
-                if !compare_implementation(resolve_api(&accepted, api)?, resolve_api(graph, api)?)
+                if !compare_implementation(resolve_api(&accepted, &api)?, resolve_api(graph, &api)?)
                     .compatible
                 {
                     return Err(AuthError::Invalid(format!(
@@ -1021,7 +1146,7 @@ fn apis_to_accept(
                         an administrator must force-replace it first"
                     )));
                 }
-                accepted_apis.push(api.clone());
+                accepted_apis.push(api);
             }
         }
     }
@@ -1032,56 +1157,58 @@ fn apis_to_accept(
 /// does not hold at that definition yet, and every API it uses that the
 /// catalog holds no definition of. Approving a deployment accepts the APIs it
 /// publishes and the ones it needs, under the approver's authority.
-pub(super) fn accept_participant_apis(
-    connection: &Connection,
-    store: &SqliteAuthorizationStore,
-    identity: &Mutation,
-    evidence: &trellis_idl::PackageEvidence,
-    participant: &str,
+pub(super) fn accept_participant_apis<'a, 'tx>(
+    tx: &'a mut PgTx<'tx>,
+    store: &'a PostgresAuthorizationStore,
+    identity: &'a Mutation,
+    evidence: &'a trellis_idl::PackageEvidence,
+    participant: &'a str,
     now: i64,
-) -> Result<(), AuthError> {
-    let graph = compile_evidence(evidence.clone())
-        .map_err(|error| AuthError::Invalid(error.to_string()))?;
-    let definition = graph
-        .root_package()
-        .participants()
-        .values()
-        .find(|definition| definition.identity().as_str() == participant)
-        .ok_or_else(|| {
-            AuthError::NotFound(format!("the package has no participant {participant}"))
-        })?;
-    let mut apis = apis_to_accept(connection, &graph, definition)?;
-    apis.extend(used_apis_to_accept(connection, definition)?);
-    accept_apis(connection, store, identity, evidence, &apis, now)
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AuthError>> + Send + 'a>> {
+    Box::pin(async move {
+        let graph = compile_evidence(evidence.clone())
+            .map_err(|error| AuthError::Invalid(error.to_string()))?;
+        let definition = graph
+            .root_package()
+            .participants()
+            .values()
+            .find(|definition| definition.identity().as_str() == participant)
+            .ok_or_else(|| {
+                AuthError::NotFound(format!("the package has no participant {participant}"))
+            })?;
+        let mut apis = apis_to_accept(tx.conn(), store.tenant_id(), &graph, definition).await?;
+        apis.extend(used_apis_to_accept(tx.conn(), store.tenant_id(), definition).await?);
+        accept_apis(tx, store, identity, evidence, &apis, now).await
+    })
 }
 
 /// Reviews and accepts each of `apis` from `evidence` in the caller's
 /// transaction.
-fn accept_apis(
-    connection: &Connection,
-    store: &SqliteAuthorizationStore,
+async fn accept_apis(
+    tx: &mut PgTx<'_>,
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     evidence: &trellis_idl::PackageEvidence,
-    apis: &[impl AsRef<str>],
+    apis: &[impl AsRef<str> + Sync],
     now: i64,
 ) -> Result<(), AuthError> {
     for api in apis {
-        let review =
-            store.review_api_in_transaction(connection, evidence.clone(), api.as_ref(), now)?;
-        store.accept_api_in_transaction(
-            connection,
-            identity,
-            &ApiAcceptance {
-                review_id: review.review_id,
-                reviewed_digest: review.definition_digest,
-                force: false,
-                acknowledge_breakage: false,
-                confirm_consent_meanings: false,
-                materially_changed: vec![],
-                policy_edits: vec![],
-            },
-            now,
-        )?;
+        let review = store
+            .review_api_in_transaction(tx.conn(), evidence.clone(), api.as_ref(), now)
+            .await?;
+        let acceptance = ApiAcceptance {
+            review_id: review.review_id,
+            reviewed_digest: review.definition_digest,
+            force: false,
+            acknowledge_breakage: false,
+            confirm_consent_meanings: false,
+            materially_changed: vec![],
+            policy_edits: vec![],
+        };
+        let fut: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<_, AuthError>> + Send + '_>,
+        > = Box::pin(store.accept_api_in_transaction(tx, identity, &acceptance, now));
+        fut.await?;
     }
     Ok(())
 }
@@ -1097,8 +1224,8 @@ fn requests_access(changes: &AuthServiceUpdateChanges) -> bool {
         || !changes.accepted_used_apis.is_empty()
 }
 
-pub(super) fn submit(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn submit(
+    store: &PostgresAuthorizationStore,
     principal: &str,
     session: Option<&str>,
     submitted: &str,
@@ -1107,32 +1234,74 @@ pub(super) fn submit(
 ) -> Result<(AuthServiceUpdate, Option<PendingEnforcement>), AuthError> {
     let evidence: trellis_idl::PackageEvidence =
         serde_json::from_value(serde_json::to_value(evidence)?)?;
-    store.transaction(|connection| {
-        if let Some((claim, None)) = claim_of(connection, principal)? {
+    store
+        .transaction("service_updates_submit", |tx| {
+            submit_in_tx(
+                tx,
+                store,
+                principal,
+                session,
+                submitted,
+                evidence.clone(),
+                now,
+            )
+        })
+        .await
+}
+
+type SubmitUpdateFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<(AuthServiceUpdate, Option<PendingEnforcement>), AuthError>,
+            > + Send
+            + 'a,
+    >,
+>;
+
+fn submit_in_tx<'a, 'tx>(
+    tx: &'a mut PgTx<'tx>,
+    store: &'a PostgresAuthorizationStore,
+    principal: &'a str,
+    session: Option<&'a str>,
+    submitted: &'a str,
+    evidence: trellis_idl::PackageEvidence,
+    now: i64,
+) -> SubmitUpdateFuture<'a> {
+    Box::pin(async move {
+        if let Some((claim, None)) = claim_of(tx.conn(), principal).await? {
             return Ok((
-                submit_to_claim(connection, store, &claim, submitted, evidence, now)?,
+                submit_to_claim(tx.conn(), store, &claim, submitted, evidence, now).await?,
                 None,
             ));
         }
-        let (instance, deployment, pinned) = submitting_instance(connection, principal)?;
-        let current_build_only: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_instances i \
-            JOIN auth_enrollment_secrets e ON e.secret_id=i.enrollment_secret_id \
-            WHERE i.instance_id=?1 AND e.current_build_only=1)",
-            [&instance],
-            |row| row.get(0),
-        )?;
-        let participant: String = connection.query_row(
-            "SELECT participant_id FROM auth_deployments WHERE deployment_id=?1",
-            [&deployment],
-            |row| row.get(0),
-        )?;
+        let (instance, deployment, pinned) = submitting_instance(tx.conn(), principal).await?;
+        let current_build_only: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                         SELECT 1 \
+                         FROM trellis_platform.instances i \
+                         JOIN trellis_platform.enrollment_secrets e \
+                           ON e.secret_id = i.enrollment_secret_id \
+                         WHERE i.instance_id = $1 \
+                           AND e.current_build_only = TRUE \
+                     )",
+        )
+        .bind(&instance)
+        .fetch_one(tx.conn())
+        .await?;
+        let (tenant_id, participant): (String, String) = sqlx::query_as(
+            "SELECT tenant_id, participant_id \
+                     FROM trellis_platform.deployments \
+                     WHERE deployment_id = $1",
+        )
+        .bind(&deployment)
+        .fetch_one(tx.conn())
+        .await?;
         if current_build_only {
             // A process holding only the secret may not propose a build; an
             // administrator installs it first.
             return Err(AuthError::DeniedNeeding(format!(
                 "this instance was enrolled with a secret limited to the installed build; \
-                install the new build first with `trellis svc {deployment} apply`"
+                        install the new build first with `trellis svc {deployment} apply`"
             )));
         }
         if submitted != participant {
@@ -1141,26 +1310,39 @@ pub(super) fn submit(
             )));
         }
         let candidate = Candidate::compile(evidence, &participant)?;
-        let pending_reconcile: Option<String> = connection
-            .query_row(
-                "SELECT update_id FROM auth_service_updates \
-                WHERE deployment_id=?1 AND participant_digest=?2 AND state='pending' \
-                ORDER BY update_id DESC LIMIT 1",
-                params![deployment, candidate.digest],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let pending_reconcile: Option<String> = sqlx::query_scalar(
+            "SELECT update_id \
+                     FROM trellis_platform.service_updates \
+                     WHERE deployment_id = $1 \
+                       AND participant_digest = $2 \
+                       AND state = 'pending' \
+                     ORDER BY update_id DESC \
+                     LIMIT 1",
+        )
+        .bind(&deployment)
+        .bind(&candidate.digest)
+        .fetch_optional(tx.conn())
+        .await?;
         if let Some(pending_id) = pending_reconcile {
-            if let Some(pending) = pending_resource_reconcile(connection, &pending_id)? {
-                return Ok((read_update(connection, store, &pending_id)?, Some(pending)));
+            if let Some(pending) = pending_resource_reconcile(tx.conn(), &pending_id).await? {
+                return Ok((
+                    read_update(tx.conn(), store, &pending_id).await?,
+                    Some(pending),
+                ));
             }
         }
-        let running: String = connection.query_row(
-            "SELECT participant_digest FROM auth_installed_participants \
-            WHERE participant_id=?1 AND revision=?2",
-            params![participant, pinned],
-            |row| row.get(0),
-        )?;
+        let running: String = sqlx::query_scalar(
+            "SELECT participant_digest \
+                     FROM trellis_platform.installed_participants \
+                     WHERE tenant_id = $1 \
+                       AND participant_id = $2 \
+                       AND revision = $3",
+        )
+        .bind(&tenant_id)
+        .bind(&participant)
+        .bind(pinned)
+        .fetch_one(tx.conn())
+        .await?;
         if candidate.digest == running {
             // Submitting the build an instance already runs would roll its
             // deployment back to it; that is the administrator's call.
@@ -1168,19 +1350,23 @@ pub(super) fn submit(
                 "this instance already runs the submitted build".into(),
             ));
         }
-        let current = installed(connection, &deployment)?;
+        let current = installed(tx.conn(), &deployment).await?;
         // Several instances of one deployment share one pending update.
-        let pending: Option<String> = connection
-            .query_row(
-                "SELECT update_id FROM auth_service_updates \
-                WHERE deployment_id=?1 AND participant_digest=?2 AND state='pending' \
-                AND base_binding_revision=?3",
-                params![deployment, candidate.digest, current.binding_revision],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let pending: Option<String> = sqlx::query_scalar(
+            "SELECT update_id \
+                     FROM trellis_platform.service_updates \
+                     WHERE deployment_id = $1 \
+                       AND participant_digest = $2 \
+                       AND state = 'pending' \
+                       AND base_binding_revision = $3",
+        )
+        .bind(&deployment)
+        .bind(&candidate.digest)
+        .bind(current.binding_revision)
+        .fetch_optional(tx.conn())
+        .await?;
         if let Some(pending) = pending {
-            return Ok((read_update(connection, store, &pending)?, None));
+            return Ok((read_update(tx.conn(), store, &pending).await?, None));
         }
         let changes = if candidate.digest == current.digest {
             // An administrator already installed this exact build.
@@ -1191,68 +1377,87 @@ pub(super) fn submit(
                 "removedApis": [], "acceptedApis": [], "acceptedUsedApis": []
             }))?
         } else {
-            changes(connection, &deployment, &current, &candidate)?
+            changes(tx.conn(), &deployment, &current, &candidate).await?
         };
         // Deploying administration capabilities takes platform.manage, which a
         // service never holds; such an update always waits for an administrator.
         let needs_approval = requests_access(&changes)
             || (candidate.digest != current.digest
-                && SqliteAuthorizationStore::require_platform_for(
-                    connection,
+                && PostgresAuthorizationStore::require_platform_for(
+                    tx.conn(),
                     principal,
                     current.capabilities.iter().map(String::as_str),
                 )
+                .await
                 .is_err());
         let update = IdKind::ServiceUpdate.generate();
-        connection.execute(
-            "UPDATE auth_service_updates SET state='superseded',decided_at=?2,revision=revision+1 \
-            WHERE deployment_id=?1 AND state='pending'",
-            params![deployment, now],
-        )?;
-        connection.execute(
-            "INSERT INTO auth_service_updates(update_id,deployment_id,instance_id,participant_id,\
-            participant_digest,evidence_json,base_binding_revision,changes_json,state,\
-            requested_at,revision) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'pending',?9,1)",
-            params![
-                update,
-                deployment,
-                instance,
-                participant,
-                candidate.digest,
-                json(&candidate.evidence)?,
-                current.binding_revision,
-                json(&changes)?,
-                now
-            ],
-        )?;
+        sqlx::query(
+            "UPDATE trellis_platform.service_updates \
+                     SET state = 'superseded', \
+                         decided_at = $2, \
+                         revision = revision + 1 \
+                     WHERE deployment_id = $1 \
+                       AND state = 'pending'",
+        )
+        .bind(&deployment)
+        .bind(now)
+        .execute(tx.conn())
+        .await?;
+        let changes_value = serde_json::to_value(&changes)?;
+        sqlx::query(
+            "INSERT INTO trellis_platform.service_updates ( \
+                         update_id, tenant_id, deployment_id, instance_id, participant_id, \
+                         participant_digest, evidence_json, base_binding_revision, changes_json, \
+                         state, requested_at, revision \
+                     ) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', $10, 1)",
+        )
+        .bind(&update)
+        .bind(&tenant_id)
+        .bind(&deployment)
+        .bind(&instance)
+        .bind(&participant)
+        .bind(&candidate.digest)
+        .bind(json(&candidate.evidence)?)
+        .bind(current.binding_revision)
+        .bind(&changes_value)
+        .bind(now)
+        .execute(tx.conn())
+        .await?;
         let enforcement = if !needs_approval {
             let identity = Mutation {
                 actor: principal.into(),
-                request_id: trellis_protocol::model::IdKind::Request.generate(),
+                request_id: IdKind::Request.generate(),
                 request_digest: digest(&update)?,
                 session: session.map(str::to_owned),
             };
-            Some((
-                principal.to_owned(),
-                now,
-                apply(
-                    connection, store, &identity, &update, &candidate, &changes, &current, now,
-                )?,
-            ))
+            let apply_fut: std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<EnforcementScope, AuthError>>
+                        + Send
+                        + '_,
+                >,
+            > = Box::pin(apply(
+                tx, store, &identity, &update, &candidate, &changes, &current, now,
+            ));
+            Some((principal.to_owned(), now, apply_fut.await?))
         } else {
             None
         };
-        Ok((read_update(connection, store, &update)?, enforcement))
+        Ok((read_update(tx.conn(), store, &update).await?, enforcement))
     })
 }
 
 /// Install the candidate as the deployment's revision and move the submitting
 /// instance onto it, in the caller's transaction. Returns the scope whose
 /// sessions should be notified after storage materialization completes.
-#[allow(clippy::too_many_arguments)]
-fn apply(
-    connection: &Connection,
-    store: &SqliteAuthorizationStore,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal transaction helper receiving validated update components"
+)]
+async fn apply(
+    tx: &mut PgTx<'_>,
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     update: &str,
     candidate: &Candidate,
@@ -1260,148 +1465,196 @@ fn apply(
     current: &Installed,
     now: i64,
 ) -> Result<EnforcementScope, AuthError> {
-    let (deployment, instance): (String, String) = connection.query_row(
-        "SELECT deployment_id,instance_id FROM auth_service_updates WHERE update_id=?1",
-        [update],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let (deployment, instance): (String, String) = sqlx::query_as(
+        "SELECT deployment_id, instance_id \
+         FROM trellis_platform.service_updates \
+         WHERE update_id = $1",
+    )
+    .bind(update)
+    .fetch_one(tx.conn())
+    .await?;
     if candidate.digest != current.digest {
         accept_apis(
-            connection,
+            tx,
             store,
             identity,
             &candidate.evidence,
             &changes.accepted_apis,
             now,
-        )?;
+        )
+        .await?;
         accept_apis(
-            connection,
+            tx,
             store,
             identity,
             &candidate.evidence,
             &changes.accepted_used_apis,
             now,
-        )?;
+        )
+        .await?;
         let provisioning = super::rpc_deployments::deployment_input(
-            connection,
+            tx.conn(),
+            &current.tenant_id,
             &serde_json::from_value(serde_json::to_value(&candidate.evidence)?)?,
             &candidate.participant,
             current.resource_commitments.clone(),
-        )?;
-        SqliteAuthorizationStore::install_deployment_in_transaction(
-            connection,
+        )
+        .await?;
+        PostgresAuthorizationStore::install_deployment_in_transaction(
+            tx,
+            &current.tenant_id,
             &identity.actor,
             &provisioning,
             Some(&deployment),
             &current.title,
             now,
-        )?;
+        )
+        .await?;
     }
-    let installed = installed(connection, &deployment)?;
-    let (principal, revision): (String, u64) = connection.query_row(
-        "SELECT principal_id,installed_revision FROM auth_instances WHERE instance_id=?1",
-        [&instance],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let installed = installed(tx.conn(), &deployment).await?;
+    let (principal, revision): (String, i64) = sqlx::query_as(
+        "SELECT principal_id, installed_revision \
+         FROM trellis_platform.instances \
+         WHERE instance_id = $1",
+    )
+    .bind(&instance)
+    .fetch_one(tx.conn())
+    .await?;
     if revision != installed.revision {
         // The instance gives up what its old revision selected and the new one
         // does not, and is granted only what the new one adds. A grant the old
         // revision also selected keeps its current state: one an administrator
         // revoked stays revoked. Grants made outside either selection stay.
-        let previous = selected_capabilities(connection, &deployment, revision)?;
-        let next = selected_capabilities(connection, &deployment, installed.revision)?;
+        let previous = selected_capabilities(tx.conn(), &deployment, revision).await?;
+        let next = selected_capabilities(tx.conn(), &deployment, installed.revision).await?;
         for removed in previous.difference(&next) {
-            connection.execute(
-                "DELETE FROM auth_direct_capabilities WHERE principal_id=?1 AND capability_id=?2",
-                params![principal, removed],
-            )?;
+            sqlx::query(
+                "DELETE FROM trellis_platform.direct_capabilities \
+                 WHERE tenant_id = $1 \
+                   AND principal_id = $2 \
+                   AND capability_id = $3",
+            )
+            .bind(&installed.tenant_id)
+            .bind(&principal)
+            .bind(removed)
+            .execute(tx.conn())
+            .await?;
         }
-        let expiry: Option<i64> = connection.query_row(
-            "SELECT expires_at FROM auth_deployments WHERE deployment_id=?1",
-            [&deployment],
-            |row| row.get(0),
-        )?;
+        let expiry: Option<i64> = sqlx::query_scalar(
+            "SELECT expires_at FROM trellis_platform.deployments WHERE deployment_id = $1",
+        )
+        .bind(&deployment)
+        .fetch_one(tx.conn())
+        .await?;
         for added in next.difference(&previous) {
-            let capability = super::policy::capability(connection, added)?;
-            connection.execute(
-                "INSERT OR IGNORE INTO auth_direct_capabilities(grant_id,principal_id,\
-                capability_id,capability_generation,revision,expires_at,created_at) \
-                VALUES(?1,?2,?3,?4,1,?5,?6)",
-                params![
-                    IdKind::Grant.generate(),
-                    principal,
-                    added,
-                    capability.identity_generation.get(),
-                    expiry,
-                    now
-                ],
-            )?;
+            let capability = super::policy::capability(tx.conn(), added).await?;
+            let cap_gen = i64::try_from(capability.identity_generation.get())
+                .map_err(|_| AuthError::Unavailable)?;
+            let cap_tenant =
+                capability_tenant_id(tx.conn(), &installed.tenant_id, added, cap_gen).await?;
+            sqlx::query(
+                "INSERT INTO trellis_platform.direct_capabilities ( \
+                     grant_id, tenant_id, principal_id, capability_tenant_id, \
+                     capability_id, capability_generation, revision, expires_at, created_at \
+                 ) \
+                 VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8) \
+                 ON CONFLICT ( \
+                     tenant_id, principal_id, capability_tenant_id, \
+                     capability_id, capability_generation \
+                 ) DO NOTHING",
+            )
+            .bind(IdKind::Grant.generate())
+            .bind(&installed.tenant_id)
+            .bind(&principal)
+            .bind(&cap_tenant)
+            .bind(added)
+            .bind(cap_gen)
+            .bind(expiry)
+            .bind(now)
+            .execute(tx.conn())
+            .await?;
         }
-        connection.execute(
-            "UPDATE auth_instances SET installed_revision=?2,version=version+1,updated_at=?3 \
-            WHERE instance_id=?1",
-            params![instance, installed.revision, now],
-        )?;
+        sqlx::query(
+            "UPDATE trellis_platform.instances \
+             SET installed_revision = $2, \
+                 version = version + 1, \
+                 updated_at = $3 \
+             WHERE instance_id = $1",
+        )
+        .bind(&instance)
+        .bind(installed.revision)
+        .bind(now)
+        .execute(tx.conn())
+        .await?;
     }
     let scope = EnforcementScope::Deployment(deployment.clone());
     enqueue_resource_reconcile(
-        connection,
+        tx,
+        &current.tenant_id,
         update,
         &deployment,
-        &identity.actor,
+        identity,
         &scope,
-        identity.session.as_deref(),
         now,
-    )?;
+    )
+    .await?;
     Ok(scope)
 }
 
 /// Install a built-in's changed build for the instance holding `identity_key_id`,
 /// recorded as an update `administrator` applied, in the caller's transaction.
-pub(super) fn upgrade_builtin(
-    connection: &Connection,
-    store: &SqliteAuthorizationStore,
+pub(super) async fn upgrade_builtin(
+    tx: &mut PgTx<'_>,
+    store: &PostgresAuthorizationStore,
     administrator: &str,
     identity_key_id: &str,
     evidence: &trellis_idl::PackageEvidence,
     participant: &str,
     now: i64,
 ) -> Result<(), AuthError> {
-    let (deployment, instance): (String, String) = connection.query_row(
-        "SELECT deployment_id,instance_id FROM auth_provisioned_identities \
-        WHERE identity_key_id=?1",
-        [identity_key_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let (tenant_id, deployment, instance): (String, String, String) = sqlx::query_as(
+        "SELECT tenant_id, deployment_id, instance_id \
+         FROM trellis_platform.instances \
+         WHERE identity_key_id = $1",
+    )
+    .bind(identity_key_id)
+    .fetch_one(tx.conn())
+    .await?;
     let candidate = Candidate::compile(evidence.clone(), participant)?;
-    let current = installed(connection, &deployment)?;
-    let changes = changes(connection, &deployment, &current, &candidate)?;
+    let current = installed(tx.conn(), &deployment).await?;
+    let changes = changes(tx.conn(), &deployment, &current, &candidate).await?;
     let update = IdKind::ServiceUpdate.generate();
-    connection.execute(
-        "INSERT INTO auth_service_updates(update_id,deployment_id,instance_id,participant_id,\
-        participant_digest,evidence_json,base_binding_revision,changes_json,state,\
-        requested_at,revision) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'pending',?9,1)",
-        params![
-            update,
-            deployment,
-            instance,
-            participant,
-            candidate.digest,
-            json(&candidate.evidence)?,
-            current.binding_revision,
-            json(&changes)?,
-            now
-        ],
-    )?;
+    let changes_value = serde_json::to_value(&changes)?;
+    sqlx::query(
+        "INSERT INTO trellis_platform.service_updates ( \
+             update_id, tenant_id, deployment_id, instance_id, participant_id, \
+             participant_digest, evidence_json, base_binding_revision, changes_json, \
+             state, requested_at, revision \
+         ) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', $10, 1)",
+    )
+    .bind(&update)
+    .bind(&tenant_id)
+    .bind(&deployment)
+    .bind(&instance)
+    .bind(participant)
+    .bind(&candidate.digest)
+    .bind(json(&candidate.evidence)?)
+    .bind(current.binding_revision)
+    .bind(&changes_value)
+    .bind(now)
+    .execute(tx.conn())
+    .await?;
     let identity = Mutation {
         actor: administrator.into(),
-        request_id: trellis_protocol::model::IdKind::Request.generate(),
+        request_id: IdKind::Request.generate(),
         request_digest: digest(&update)?,
         session: None,
     };
     let _scope = apply(
-        connection, store, &identity, &update, &candidate, &changes, &current, now,
-    )?;
+        tx, store, &identity, &update, &candidate, &changes, &current, now,
+    )
+    .await?;
     // Leave the update pending until `process_resource_reconcile` prepares its
     // resources and atomically finalizes `applied` + `policy_changed`.
     Ok(())
@@ -1409,18 +1662,24 @@ pub(super) fn upgrade_builtin(
 
 /// The capabilities an installed revision of this deployment selects for its
 /// instances, including those its declared resources imply.
-fn selected_capabilities(
-    connection: &Connection,
+async fn selected_capabilities(
+    conn: &mut PgConnection,
     deployment: &str,
-    revision: u64,
+    revision: i64,
 ) -> Result<BTreeSet<String>, AuthError> {
-    let (participant, evidence): (String, String) = connection.query_row(
-        "SELECT p.participant_id,p.projection_json FROM auth_deployments d \
-        JOIN auth_installed_participants p ON p.participant_id=d.participant_id \
-        WHERE d.deployment_id=?1 AND p.revision=?2",
-        params![deployment, revision],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let (participant, evidence): (String, String) = sqlx::query_as(
+        "SELECT p.participant_id, p.projection_json \
+         FROM trellis_platform.deployments d \
+         JOIN trellis_platform.installed_participants p \
+           ON p.tenant_id = d.tenant_id \
+          AND p.participant_id = d.participant_id \
+         WHERE d.deployment_id = $1 \
+           AND p.revision = $2",
+    )
+    .bind(deployment)
+    .bind(revision)
+    .fetch_one(&mut *conn)
+    .await?;
     let graph = compile_evidence(decode(&evidence)?)
         .map_err(|error| AuthError::Invalid(error.to_string()))?;
     let definition = graph
@@ -1455,209 +1714,258 @@ fn selected_capabilities(
     Ok(selected)
 }
 
-pub(super) fn decide(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn decide(
+    store: &PostgresAuthorizationStore,
     storage: &super::oauth::storage::OAuthStorage,
     identity: &Mutation,
     input: &AuthServiceUpdateDecideRequest,
     now: i64,
 ) -> Result<(AuthServiceUpdateResponse, Option<PendingEnforcement>), AuthError> {
-    let mut enforcement = None;
-    let response = store.mutate(
-        identity,
-        "rpc.serviceUpdates.decide",
-        input,
-        now,
-        |connection| {
-            SqliteAuthorizationStore::require_administration(
-                connection,
-                &identity.actor,
-                Administration::ManagePrincipals,
-            )?;
-            let update = requested_id(&input.update_id, &[IdKind::ServiceUpdate])?;
-            let (deployment, participant, evidence, base, _, state, revision): (
-                String,
-                String,
-                String,
-                u64,
-                String,
-                String,
-                u64,
-            ) = connection
-                .query_row(
-                    "SELECT deployment_id,participant_id,evidence_json,base_binding_revision,\
-                changes_json,state,revision FROM auth_service_updates WHERE update_id=?1",
-                    [&update],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                            row.get(6)?,
-                        ))
-                    },
-                )
-                .optional()?
-                .ok_or_else(|| AuthError::NotFound(format!("no service update {update}")))?;
-            if state == "applied" && input.decision == AuthDecision::Approved {
-                // Approving an installed update again only retries its storage.
-                let claim_principal: Option<String> = connection
-                    .query_row(
-                        "SELECT principal_id FROM auth_service_claims WHERE deployment_id=?1",
-                        [&deployment],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                enforcement = Some((
-                    identity.actor.clone(),
-                    now,
-                    match claim_principal {
-                        Some(principal) => EnforcementScope::Principal(principal),
-                        None => EnforcementScope::Deployment(deployment),
-                    },
-                ));
-                return Ok(AuthServiceUpdateResponse {
-                    update: read_update(connection, store, &update)?,
-                    extra: Default::default(),
-                });
-            }
-            if state == "pending" {
-                if let Some((decided_by, decided_at, scope)) =
-                    pending_resource_reconcile(connection, &update)?
-                {
-                    if input.decision == AuthDecision::Approved {
-                        enforcement = Some((decided_by, decided_at, scope));
-                        return Ok(AuthServiceUpdateResponse {
-                            update: read_update(connection, store, &update)?,
-                            extra: Default::default(),
-                        });
-                    }
-                    return Err(AuthError::Invalid(format!(
-                        "service update {update} is already approved and installing storage"
-                    )));
-                }
-            }
-            if state != "pending" {
-                return Err(AuthError::Invalid(format!(
-                    "service update {update} is already {}",
-                    match state.as_str() {
-                        "applied" => "approved and installed",
-                        "superseded" => "replaced by a newer update",
-                        _ => "rejected",
-                    }
-                )));
-            }
-            if revision != input.expected_revision.0 .0 {
-                return Err(changed_since(
-                    &format!("service update {update}"),
-                    input.expected_revision.0 .0,
-                ));
-            }
-            if input.decision == AuthDecision::Approved && claim_waiting(connection, &deployment)? {
-                let candidate = Candidate::compile(decode(&evidence)?, &participant)?;
-                enforcement = Some((
-                    identity.actor.clone(),
-                    now,
-                    approve_claim(
-                        connection,
-                        store,
-                        storage,
-                        identity,
-                        input,
-                        &deployment,
-                        &update,
-                        &candidate,
-                        now,
-                    )?,
-                ));
-                return Ok(AuthServiceUpdateResponse {
-                    update: read_update(connection, store, &update)?,
-                    extra: Default::default(),
-                });
-            }
-            let current = if claim_waiting(connection, &deployment)? {
-                Installed::empty()
-            } else {
-                installed(connection, &deployment)?
-            };
-            if current.binding_revision != base && current.revision != 0 {
-                // Someone changed the deployment since the service submitted; its
-                // changes no longer describe what approval would do.
-                connection.execute(
-                    "UPDATE auth_service_updates SET state='superseded',decided_at=?2,\
-                decided_by=?3,revision=revision+1 WHERE update_id=?1",
-                    params![update, now, identity.actor],
-                )?;
-            } else if input.decision == AuthDecision::Approved {
-                let candidate = Candidate::compile(decode(&evidence)?, &participant)?;
-                // Recomputed, so an API another service started serving since
-                // the submission is shown and acknowledged before approval.
-                let changes = self::changes(connection, &deployment, &current, &candidate)?;
-                require_sharing_acknowledged(
-                    changes
-                        .shared_apis
-                        .iter()
-                        .map(|api| api.to_string())
-                        .collect(),
-                    input.acknowledge_shared_apis,
-                )?;
-                require_webhooks_acknowledged(
-                    changes
-                        .webhooks
-                        .iter()
-                        .filter(|webhook| webhook.unauthenticated)
-                        .map(|webhook| webhook.name.clone())
-                        .collect(),
-                    input.acknowledge_unauthenticated_webhooks,
-                )?;
-                SqliteAuthorizationStore::require_platform_for(
-                    connection,
-                    &identity.actor,
-                    changes.added_capabilities.iter().map(AsRef::as_ref),
-                )?;
-                enforcement = Some((
-                    identity.actor.clone(),
-                    now,
-                    apply(
-                        connection, store, identity, &update, &candidate, &changes, &current, now,
-                    )?,
-                ));
-            } else {
-                connection.execute(
-                    "UPDATE auth_service_updates SET state='rejected',decided_at=?2,\
-                decided_by=?3,revision=revision+1 WHERE update_id=?1",
-                    params![update, now, identity.actor],
-                )?;
-            }
-            Ok(AuthServiceUpdateResponse {
-                update: read_update(connection, store, &update)?,
-                extra: Default::default(),
-            })
-        },
-    )?;
+    let enforcement_slot: Arc<Mutex<Option<PendingEnforcement>>> = Arc::new(Mutex::new(None));
+    let response = store
+        .mutate("rpc.serviceUpdates.decide", identity, input, now, |tx| {
+            decide_in_tx(
+                tx,
+                store,
+                storage,
+                identity,
+                input,
+                Arc::clone(&enforcement_slot),
+                now,
+            )
+        })
+        .await?;
+    let enforcement = enforcement_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     Ok((response, enforcement))
 }
 
-/// `auth_service_updates` columns `read_update` selects, in order.
+fn decide_in_tx<'a, 'tx>(
+    tx: &'a mut PgTx<'tx>,
+    store: &'a PostgresAuthorizationStore,
+    storage: &'a super::oauth::storage::OAuthStorage,
+    identity: &'a Mutation,
+    input: &'a AuthServiceUpdateDecideRequest,
+    enforcement_slot: Arc<Mutex<Option<PendingEnforcement>>>,
+    now: i64,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<AuthServiceUpdateResponse, AuthError>> + Send + 'a>,
+> {
+    Box::pin(async move {
+        PostgresAuthorizationStore::require_administration(
+            tx.conn(),
+            &identity.actor,
+            Administration::ManagePrincipals,
+        )
+        .await?;
+        let update = requested_id(&input.update_id, &[IdKind::ServiceUpdate])?;
+        let row: Option<(String, String, String, String, i64, String, i64)> = sqlx::query_as(
+            "SELECT tenant_id, deployment_id, participant_id, evidence_json, \
+                                base_binding_revision, state, revision \
+                         FROM trellis_platform.service_updates \
+                         WHERE update_id = $1",
+        )
+        .bind(&update)
+        .fetch_optional(tx.conn())
+        .await?;
+        let (tenant_id, deployment, participant, evidence, base, state, revision) =
+            row.ok_or_else(|| AuthError::NotFound(format!("no service update {update}")))?;
+        if state == "applied" && input.decision == AuthDecision::Approved {
+            // Approving an installed update again only retries its storage.
+            let claim_principal: Option<String> = sqlx::query_scalar(
+                "SELECT principal_id \
+                         FROM trellis_platform.service_claims \
+                         WHERE deployment_id = $1",
+            )
+            .bind(&deployment)
+            .fetch_optional(tx.conn())
+            .await?;
+            *enforcement_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+                identity.actor.clone(),
+                now,
+                match claim_principal {
+                    Some(principal) => EnforcementScope::Principal(principal),
+                    None => EnforcementScope::Deployment(deployment),
+                },
+            ));
+            return Ok(AuthServiceUpdateResponse {
+                update: read_update(tx.conn(), store, &update).await?,
+                extra: Default::default(),
+            });
+        }
+        if state == "pending" {
+            if let Some((decided_by, decided_at, scope)) =
+                pending_resource_reconcile(tx.conn(), &update).await?
+            {
+                if input.decision == AuthDecision::Approved {
+                    *enforcement_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some((decided_by, decided_at, scope));
+                    return Ok(AuthServiceUpdateResponse {
+                        update: read_update(tx.conn(), store, &update).await?,
+                        extra: Default::default(),
+                    });
+                }
+                return Err(AuthError::Invalid(format!(
+                    "service update {update} is already approved and installing storage"
+                )));
+            }
+        }
+        if state != "pending" {
+            return Err(AuthError::Invalid(format!(
+                "service update {update} is already {}",
+                match state.as_str() {
+                    "applied" => "approved and installed",
+                    "superseded" => "replaced by a newer update",
+                    _ => "rejected",
+                }
+            )));
+        }
+        let expected = i64::try_from(input.expected_revision.0 .0)
+            .map_err(|_| AuthError::Invalid("invalid expected revision".into()))?;
+        if revision != expected {
+            return Err(changed_since(
+                &format!("service update {update}"),
+                input.expected_revision.0 .0,
+            ));
+        }
+        if input.decision == AuthDecision::Approved && claim_waiting(tx.conn(), &deployment).await?
+        {
+            let candidate = Candidate::compile(decode(&evidence)?, &participant)?;
+            let approve_fut: std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<EnforcementScope, AuthError>>
+                        + Send
+                        + '_,
+                >,
+            > = Box::pin(approve_claim(
+                tx,
+                store,
+                storage,
+                identity,
+                input,
+                &deployment,
+                &update,
+                &candidate,
+                now,
+            ));
+            let scope = approve_fut.await?;
+            *enforcement_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((identity.actor.clone(), now, scope));
+            return Ok(AuthServiceUpdateResponse {
+                update: read_update(tx.conn(), store, &update).await?,
+                extra: Default::default(),
+            });
+        }
+        let current = if claim_waiting(tx.conn(), &deployment).await? {
+            Installed::empty(tenant_id)
+        } else {
+            installed(tx.conn(), &deployment).await?
+        };
+        if current.binding_revision != base && current.revision != 0 {
+            // Someone changed the deployment since the service submitted; its
+            // changes no longer describe what approval would do.
+            sqlx::query(
+                "UPDATE trellis_platform.service_updates \
+                         SET state = 'superseded', \
+                             decided_at = $2, \
+                             decided_by = $3, \
+                             revision = revision + 1 \
+                         WHERE update_id = $1",
+            )
+            .bind(&update)
+            .bind(now)
+            .bind(&identity.actor)
+            .execute(tx.conn())
+            .await?;
+        } else if input.decision == AuthDecision::Approved {
+            let candidate = Candidate::compile(decode(&evidence)?, &participant)?;
+            // Recomputed, so an API another service started serving since
+            // the submission is shown and acknowledged before approval.
+            let changes = self::changes(tx.conn(), &deployment, &current, &candidate).await?;
+            require_sharing_acknowledged(
+                changes
+                    .shared_apis
+                    .iter()
+                    .map(|api| api.to_string())
+                    .collect(),
+                input.acknowledge_shared_apis,
+            )?;
+            require_webhooks_acknowledged(
+                changes
+                    .webhooks
+                    .iter()
+                    .filter(|webhook| webhook.unauthenticated)
+                    .map(|webhook| webhook.name.clone())
+                    .collect(),
+                input.acknowledge_unauthenticated_webhooks,
+            )?;
+            PostgresAuthorizationStore::require_platform_for(
+                tx.conn(),
+                &identity.actor,
+                changes.added_capabilities.iter().map(AsRef::as_ref),
+            )
+            .await?;
+            let apply_fut: std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<EnforcementScope, AuthError>>
+                        + Send
+                        + '_,
+                >,
+            > = Box::pin(apply(
+                tx, store, identity, &update, &candidate, &changes, &current, now,
+            ));
+            let scope = apply_fut.await?;
+            *enforcement_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((identity.actor.clone(), now, scope));
+        } else {
+            sqlx::query(
+                "UPDATE trellis_platform.service_updates \
+                         SET state = 'rejected', \
+                             decided_at = $2, \
+                             decided_by = $3, \
+                             revision = revision + 1 \
+                         WHERE update_id = $1",
+            )
+            .bind(&update)
+            .bind(now)
+            .bind(&identity.actor)
+            .execute(tx.conn())
+            .await?;
+        }
+        Ok(AuthServiceUpdateResponse {
+            update: read_update(tx.conn(), store, &update).await?,
+            extra: Default::default(),
+        })
+    })
+}
+
+/// `service_updates` columns `read_update` selects, in order.
 type UpdateRow = (
     String,
     String,
     String,
     String,
-    String,
+    Value,
     String,
     i64,
     Option<i64>,
     Option<String>,
-    u64,
+    i64,
 );
 
-pub(super) fn read_update(
-    connection: &Connection,
-    store: &SqliteAuthorizationStore,
+pub(super) async fn read_update(
+    conn: &mut PgConnection,
+    store: &PostgresAuthorizationStore,
     update: &str,
 ) -> Result<AuthServiceUpdate, AuthError> {
     let (
@@ -1671,46 +1979,37 @@ pub(super) fn read_update(
         decided,
         actor,
         revision,
-    ): UpdateRow = connection
-        .query_row(
-            "SELECT deployment_id,instance_id,participant_id,participant_digest,changes_json,\
-            state,requested_at,decided_at,decided_by,revision FROM auth_service_updates \
-            WHERE update_id=?1",
-            [update],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                ))
-            },
-        )
-        .optional()?
-        .ok_or_else(|| AuthError::NotFound(format!("no service update {update}")))?;
+    ): UpdateRow = sqlx::query_as(
+        "SELECT deployment_id, instance_id, participant_id, participant_digest, changes_json, \
+                state, requested_at, decided_at, decided_by, revision \
+         FROM trellis_platform.service_updates \
+         WHERE update_id = $1",
+    )
+    .bind(update)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| AuthError::NotFound(format!("no service update {update}")))?;
     // A person decided when the recorded actor is a user. Any other actor (the
     // submitting instance for a build that asked for no more access, or
     // Trellis for a built-in's build) decided without asking anyone.
     let decided_by = match actor {
         None => None,
         Some(actor) => {
-            let name: Option<String> = connection
-                .query_row(
-                    "SELECT coalesce(u.display_name,(SELECT c.normalized_username \
-                    FROM auth_local_credentials c WHERE c.principal_id=p.principal_id),\
-                    p.principal_id) FROM auth_principals p \
-                    LEFT JOIN auth_user_profiles u ON u.principal_id=p.principal_id \
-                    WHERE p.principal_id=?1 AND p.kind='user'",
-                    [&actor],
-                    |row| row.get(0),
-                )
-                .optional()?;
+            let name: Option<String> = sqlx::query_scalar(
+                "SELECT COALESCE( \
+                     p.profile_json->>'displayName', \
+                     (SELECT c.normalized_username \
+                      FROM trellis_platform.local_credentials c \
+                      WHERE c.principal_id = p.principal_id), \
+                     p.principal_id \
+                 ) \
+                 FROM trellis_platform.principals p \
+                 WHERE p.principal_id = $1 \
+                   AND p.kind = 'user'",
+            )
+            .bind(&actor)
+            .fetch_optional(&mut *conn)
+            .await?;
             Some(AuthServiceUpdateDecider {
                 kind: if name.is_some() {
                     AuthServiceUpdateDeciderKind::User
@@ -1724,6 +2023,7 @@ pub(super) fn read_update(
         }
     };
     let ulid = |value: &str| value.parse().map_err(|_| AuthError::Unavailable);
+    let revision = u64::try_from(revision).map_err(|_| AuthError::Unavailable)?;
     Ok(AuthServiceUpdate {
         update_id: ulid(update)?,
         deployment_id: ulid(&deployment)?,
@@ -1731,7 +2031,7 @@ pub(super) fn read_update(
         participant_id: participant,
         participant_digest: digest.into(),
         state: serde_json::from_value(state.into())?,
-        changes: decode(&changes)?,
+        changes: serde_json::from_value(changes)?,
         review_url: store
             .settings
             .console_origin
@@ -1745,9 +2045,9 @@ pub(super) fn read_update(
     })
 }
 
-pub(super) fn read_updates(
-    connection: &Connection,
-    store: &SqliteAuthorizationStore,
+pub(super) async fn read_updates(
+    conn: &mut PgConnection,
+    store: &PostgresAuthorizationStore,
     input: &AuthServiceUpdatesListRequest,
 ) -> Result<AuthServiceUpdatesListResponse, AuthError> {
     let limit = input
@@ -1764,125 +2064,164 @@ pub(super) fn read_updates(
         .as_ref()
         .and_then(|page| page.cursor.clone())
         .unwrap_or_default();
+    // A service still waiting for approval files its updates under
+    // its claim, so the owner is a deployment or a claim.
+    let deployment_filter = input
+        .deployment_id
+        .as_ref()
+        .map(|id| {
+            requested_id(
+                id,
+                &[
+                    IdKind::ServiceDeployment,
+                    IdKind::DeviceDeployment,
+                    IdKind::ServiceClaim,
+                ],
+            )
+        })
+        .transpose()?;
     // Newest first: update IDs are ULIDs, so the cursor walks down from the last one shown.
-    let mut statement = connection.prepare(
-        "SELECT update_id FROM auth_service_updates \
-        WHERE (?1='' OR update_id<?1) AND (?2 IS NULL OR deployment_id=?2) \
-        ORDER BY update_id DESC LIMIT ?3",
-    )?;
-    let mut ids = statement
-        .query_map(
-            params![
-                cursor,
-                // A service still waiting for approval files its updates under
-                // its claim, so the owner is a deployment or a claim.
-                input
-                    .deployment_id
-                    .as_ref()
-                    .map(|id| {
-                        requested_id(
-                            id,
-                            &[
-                                IdKind::ServiceDeployment,
-                                IdKind::DeviceDeployment,
-                                IdKind::ServiceClaim,
-                            ],
-                        )
-                    })
-                    .transpose()?,
-                limit + 1
-            ],
-            |row| row.get::<_, String>(0),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut ids: Vec<String> = sqlx::query_scalar(
+        "SELECT update_id \
+         FROM trellis_platform.service_updates \
+         WHERE tenant_id = $1 \
+           AND ($2 = '' OR update_id < $2) \
+           AND ($3::text IS NULL OR deployment_id = $3) \
+         ORDER BY update_id DESC \
+         LIMIT $4",
+    )
+    .bind(store.tenant_id())
+    .bind(&cursor)
+    .bind(deployment_filter)
+    .bind(i64::try_from(limit + 1).map_err(|_| AuthError::Unavailable)?)
+    .fetch_all(&mut *conn)
+    .await?;
     let next_cursor = (ids.len() > limit).then(|| ids[limit - 1].clone());
     ids.truncate(limit);
+    let mut items = Vec::with_capacity(ids.len());
+    for update in &ids {
+        items.push(read_update(&mut *conn, store, update).await?);
+    }
     Ok(CursorPage {
-        items: ids
-            .iter()
-            .map(|update| read_update(connection, store, update))
-            .collect::<Result<_, _>>()?,
+        items,
         page: CursorPageInfo { next_cursor },
     })
 }
 
 /// The claim `principal` connects as, and the deployment approving it created.
-fn claim_of(
-    connection: &Connection,
+async fn claim_of(
+    conn: &mut PgConnection,
     principal: &str,
 ) -> Result<Option<(String, Option<String>)>, AuthError> {
-    Ok(connection
-        .query_row(
-            "SELECT claim_id,deployment_id FROM auth_service_claims \
-            WHERE principal_id=?1 AND state!='removed'",
-            [principal],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?)
+    Ok(sqlx::query_as(
+        "SELECT claim_id, deployment_id \
+         FROM trellis_platform.service_claims \
+         WHERE principal_id = $1 \
+           AND state != 'removed'",
+    )
+    .bind(principal)
+    .fetch_optional(&mut *conn)
+    .await?)
 }
 
-fn claim_waiting(connection: &Connection, claim: &str) -> Result<bool, AuthError> {
-    Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM auth_service_claims WHERE claim_id=?1 AND state='waiting')",
-        [claim],
-        |row| row.get(0),
-    )?)
+async fn claim_waiting(conn: &mut PgConnection, claim: &str) -> Result<bool, AuthError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 \
+             FROM trellis_platform.service_claims \
+             WHERE claim_id = $1 \
+               AND state = 'waiting' \
+         )",
+    )
+    .bind(claim)
+    .fetch_one(&mut *conn)
+    .await?)
 }
 
 /// Record whatever service connected to a claim as its pending first update.
 /// Nothing is installed yet, so it always waits for an administrator.
-fn submit_to_claim(
-    connection: &Connection,
-    store: &SqliteAuthorizationStore,
+async fn submit_to_claim(
+    conn: &mut PgConnection,
+    store: &PostgresAuthorizationStore,
     claim: &str,
     participant: &str,
     evidence: trellis_idl::PackageEvidence,
     now: i64,
 ) -> Result<AuthServiceUpdate, AuthError> {
     let candidate = Candidate::compile(evidence, participant)?;
-    let pending: Option<String> = connection
-        .query_row(
-            "SELECT update_id FROM auth_service_updates \
-            WHERE deployment_id=?1 AND participant_digest=?2 AND state='pending'",
-            params![claim, candidate.digest],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let pending: Option<String> = sqlx::query_scalar(
+        "SELECT update_id \
+         FROM trellis_platform.service_updates \
+         WHERE deployment_id = $1 \
+           AND participant_digest = $2 \
+           AND state = 'pending'",
+    )
+    .bind(claim)
+    .bind(&candidate.digest)
+    .fetch_optional(&mut *conn)
+    .await?;
     if let Some(pending) = pending {
-        return read_update(connection, store, &pending);
+        return read_update(&mut *conn, store, &pending).await;
     }
-    let changes = changes(connection, claim, &Installed::empty(), &candidate)?;
-    connection.execute(
-        "UPDATE auth_service_updates SET state='superseded',decided_at=?2,revision=revision+1 \
-        WHERE deployment_id=?1 AND state='pending'",
-        params![claim, now],
-    )?;
+    let tenant_id: String = sqlx::query_scalar(
+        "SELECT tenant_id FROM trellis_platform.service_claims WHERE claim_id = $1",
+    )
+    .bind(claim)
+    .fetch_one(&mut *conn)
+    .await?;
+    let changes = changes(
+        &mut *conn,
+        claim,
+        &Installed::empty(tenant_id.clone()),
+        &candidate,
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE trellis_platform.service_updates \
+         SET state = 'superseded', \
+             decided_at = $2, \
+             revision = revision + 1 \
+         WHERE deployment_id = $1 \
+           AND state = 'pending'",
+    )
+    .bind(claim)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
     let update = IdKind::ServiceUpdate.generate();
-    connection.execute(
-        "INSERT INTO auth_service_updates(update_id,deployment_id,instance_id,participant_id,\
-        participant_digest,evidence_json,base_binding_revision,changes_json,state,\
-        requested_at,revision) VALUES(?1,?2,?2,?3,?4,?5,1,?6,'pending',?7,1)",
-        params![
-            update,
-            claim,
-            participant,
-            candidate.digest,
-            json(&candidate.evidence)?,
-            json(&changes)?,
-            now
-        ],
-    )?;
-    read_update(connection, store, &update)
+    let changes_value = serde_json::to_value(&changes)?;
+    sqlx::query(
+        "INSERT INTO trellis_platform.service_updates ( \
+             update_id, tenant_id, deployment_id, instance_id, participant_id, \
+             participant_digest, evidence_json, base_binding_revision, changes_json, \
+             state, requested_at, revision \
+         ) \
+         VALUES ($1, $2, $3, $3, $4, $5, $6, 1, $7, 'pending', $8, 1)",
+    )
+    .bind(&update)
+    .bind(&tenant_id)
+    .bind(claim)
+    .bind(participant)
+    .bind(&candidate.digest)
+    .bind(json(&candidate.evidence)?)
+    .bind(&changes_value)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    read_update(&mut *conn, store, &update).await
 }
 
 /// Approving a claim's update creates its deployment from the submitted build,
 /// accepting the APIs it provides and the unaccepted ones it uses, and
 /// provisions an instance holding the claim's identity. The waiting session is
 /// retired; the service connects again as that instance.
-#[allow(clippy::too_many_arguments)]
-fn approve_claim(
-    connection: &Connection,
-    store: &SqliteAuthorizationStore,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal transaction helper receiving validated claim approval context"
+)]
+async fn approve_claim(
+    tx: &mut PgTx<'_>,
+    store: &PostgresAuthorizationStore,
     storage: &super::oauth::storage::OAuthStorage,
     identity: &Mutation,
     input: &AuthServiceUpdateDecideRequest,
@@ -1891,7 +2230,27 @@ fn approve_claim(
     candidate: &Candidate,
     now: i64,
 ) -> Result<EnforcementScope, AuthError> {
-    let changes = changes(connection, claim, &Installed::empty(), candidate)?;
+    let (tenant_id, principal, public_key, title, instance_title): (
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = sqlx::query_as(
+        "SELECT tenant_id, principal_id, identity_public_key, title, instance_title \
+         FROM trellis_platform.service_claims \
+         WHERE claim_id = $1",
+    )
+    .bind(claim)
+    .fetch_one(tx.conn())
+    .await?;
+    let changes = changes(
+        tx.conn(),
+        claim,
+        &Installed::empty(tenant_id.clone()),
+        candidate,
+    )
+    .await?;
     require_sharing_acknowledged(
         changes
             .shared_apis
@@ -1909,263 +2268,302 @@ fn approve_claim(
             .collect(),
         input.acknowledge_unauthenticated_webhooks,
     )?;
-    let (principal, public_key, title, instance_title): (String, String, String, String) =
-        connection.query_row(
-            "SELECT principal_id,identity_public_key,title,instance_title \
-            FROM auth_service_claims WHERE claim_id=?1",
-            [claim],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
     accept_apis(
-        connection,
+        tx,
         store,
         identity,
         &candidate.evidence,
         &changes.accepted_apis,
         now,
-    )?;
+    )
+    .await?;
     accept_apis(
-        connection,
+        tx,
         store,
         identity,
         &candidate.evidence,
         &changes.accepted_used_apis,
         now,
-    )?;
+    )
+    .await?;
     let provisioning = super::rpc_deployments::deployment_input(
-        connection,
+        tx.conn(),
+        &tenant_id,
         &serde_json::from_value(serde_json::to_value(&candidate.evidence)?)?,
         &candidate.participant,
         json!({}),
-    )?;
-    let deployment = SqliteAuthorizationStore::install_deployment_in_transaction(
-        connection,
+    )
+    .await?;
+    let deployment = PostgresAuthorizationStore::install_deployment_in_transaction(
+        tx,
+        &tenant_id,
         &identity.actor,
         &provisioning,
         None,
         &title,
         now,
-    )?;
-    let instance = SqliteAuthorizationStore::provision_instance_in_transaction(
-        connection,
+    )
+    .await?;
+    let instance = PostgresAuthorizationStore::provision_instance_in_transaction(
+        tx,
         &deployment,
         Some(&public_key),
         &instance_title,
         None,
         now,
-    )?
+    )
+    .await?
     .instance_id;
-    connection.execute(
-        "UPDATE auth_service_claims SET state='claimed',deployment_id=?2,revision=revision+1 \
-        WHERE claim_id=?1",
-        params![claim, deployment],
-    )?;
+    sqlx::query(
+        "UPDATE trellis_platform.service_claims \
+         SET state = 'claimed', \
+             deployment_id = $2, \
+             revision = revision + 1 \
+         WHERE claim_id = $1",
+    )
+    .bind(claim)
+    .bind(&deployment)
+    .execute(tx.conn())
+    .await?;
     // Settings set while it waited are the deployment's, so the service
     // starts with them when it connects as the new instance.
-    super::config::adopt_claim(connection, storage, claim, &deployment)?;
-    connection.execute(
-        "UPDATE auth_service_updates SET deployment_id=?2,instance_id=?3 \
-        WHERE update_id=?1",
-        params![update, deployment, instance],
-    )?;
+    super::config::adopt_claim(tx, storage, claim, &deployment).await?;
+    sqlx::query(
+        "UPDATE trellis_platform.service_updates \
+         SET deployment_id = $2, \
+             instance_id = $3 \
+         WHERE update_id = $1",
+    )
+    .bind(update)
+    .bind(&deployment)
+    .bind(&instance)
+    .execute(tx.conn())
+    .await?;
     let scope = EnforcementScope::Principal(principal);
-    enqueue_resource_reconcile(
-        connection,
-        update,
-        &deployment,
-        &identity.actor,
-        &scope,
-        identity.session.as_deref(),
-        now,
-    )?;
+    enqueue_resource_reconcile(tx, &tenant_id, update, &deployment, identity, &scope, now).await?;
     Ok(scope)
 }
 
-pub(super) fn create_claim(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn create_claim(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthServiceClaimCreateRequest,
     now: i64,
 ) -> Result<AuthServiceClaimResponse, AuthError> {
-    store.mutate(
-        identity,
-        "rpc.serviceClaims.create",
-        input,
-        now,
-        |connection| {
-            SqliteAuthorizationStore::require_administration(
-                connection,
-                &identity.actor,
-                Administration::ManagePrincipals,
-            )?;
-            let public_key = input.identity_public_key.to_string();
-            let key = super::deployments::identity_key_id(&public_key)?;
-            let known: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_provisioned_identities WHERE identity_key_id=?1) \
-            OR EXISTS(SELECT 1 FROM auth_service_claims WHERE identity_key_id=?1)",
-            [&key],
-            |row| row.get(0),
-        )?;
-            if known {
-                return Err(AuthError::Invalid(format!(
-                    "a service with identity key {public_key} is already added"
-                )));
-            }
-            let (claim, principal) = (
-                IdKind::ServiceClaim.generate(),
-                IdKind::InstancePrincipal.generate(),
-            );
-            connection.execute(
-            "INSERT INTO auth_principals(principal_id,kind,state,created_at,updated_at,version) \
-            VALUES(?1,'service','active',?2,?2,1)",
-            params![principal, now],
-        )?;
-            // The waiting service may only submit itself and ask how that went.
-            let capability = super::policy::capability(
-                connection,
-                super::deployments::SERVICE_UPDATE_CAPABILITY,
-            )?;
-            connection.execute(
-                "INSERT INTO auth_direct_capabilities(grant_id,principal_id,capability_id,\
-            capability_generation,revision,created_at) VALUES(?1,?2,?3,?4,1,?5)",
-                params![
-                    IdKind::Grant.generate(),
-                    principal,
+    let tenant_id = store.tenant_id().to_owned();
+    store
+        .mutate("rpc.serviceClaims.create", identity, input, now, |tx| {
+            let tenant_id = tenant_id.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::require_administration(
+                    tx.conn(),
+                    &identity.actor,
+                    Administration::ManagePrincipals,
+                )
+                .await?;
+                let public_key = input.identity_public_key.to_string();
+                let key = super::deployments::identity_key_id(&public_key)?;
+                let known: bool = sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                         SELECT 1 FROM trellis_platform.instances WHERE identity_key_id = $1 \
+                     ) OR EXISTS( \
+                         SELECT 1 FROM trellis_platform.service_claims WHERE identity_key_id = $1 \
+                     )",
+                )
+                .bind(&key)
+                .fetch_one(tx.conn())
+                .await?;
+                if known {
+                    return Err(AuthError::Invalid(format!(
+                        "a service with identity key {public_key} is already added"
+                    )));
+                }
+                let (claim, principal) = (
+                    IdKind::ServiceClaim.generate(),
+                    IdKind::InstancePrincipal.generate(),
+                );
+                sqlx::query(
+                    "INSERT INTO trellis_platform.principals ( \
+                         principal_id, kind, tenant_id, state, created_at, updated_at, version \
+                     ) \
+                     VALUES ($1, 'service', $2, 'active', $3, $3, 1)",
+                )
+                .bind(&principal)
+                .bind(&tenant_id)
+                .bind(now)
+                .execute(tx.conn())
+                .await?;
+                // The waiting service may only submit itself and ask how that went.
+                let capability = super::policy::capability(
+                    tx.conn(),
                     super::deployments::SERVICE_UPDATE_CAPABILITY,
-                    capability.identity_generation.get(),
-                    now
-                ],
-            )?;
-            connection.execute(
-                "INSERT INTO auth_service_claims(claim_id,principal_id,identity_key_id,\
-            identity_public_key,title,instance_title,state,created_at,created_by,revision) \
-            VALUES(?1,?2,?3,?4,?5,?6,'waiting',?7,?8,1)",
-                params![
-                    claim,
-                    principal,
-                    key,
-                    public_key,
-                    input.title.as_ref(),
-                    input.instance_title.as_ref(),
-                    now,
-                    identity.actor
-                ],
-            )?;
-            Ok(AuthServiceClaimResponse {
-                claim: read_claim(connection, &claim)?,
-                extra: Default::default(),
+                )
+                .await?;
+                let cap_gen = i64::try_from(capability.identity_generation.get())
+                    .map_err(|_| AuthError::Unavailable)?;
+                sqlx::query(
+                    "INSERT INTO trellis_platform.direct_capabilities ( \
+                         grant_id, tenant_id, principal_id, capability_tenant_id, \
+                         capability_id, capability_generation, revision, created_at \
+                     ) \
+                     VALUES ($1, $2, $3, $4, $5, $6, 1, $7)",
+                )
+                .bind(IdKind::Grant.generate())
+                .bind(&tenant_id)
+                .bind(&principal)
+                .bind(SYSTEM_TENANT_ID)
+                .bind(super::deployments::SERVICE_UPDATE_CAPABILITY)
+                .bind(cap_gen)
+                .bind(now)
+                .execute(tx.conn())
+                .await?;
+                sqlx::query(
+                    "INSERT INTO trellis_platform.service_claims ( \
+                         claim_id, tenant_id, principal_id, identity_key_id, identity_public_key, \
+                         title, instance_title, state, created_at, created_by, revision \
+                     ) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, 'waiting', $8, $9, 1)",
+                )
+                .bind(&claim)
+                .bind(&tenant_id)
+                .bind(&principal)
+                .bind(&key)
+                .bind(&public_key)
+                .bind(input.title.as_ref())
+                .bind(input.instance_title.as_ref())
+                .bind(now)
+                .bind(&identity.actor)
+                .execute(tx.conn())
+                .await?;
+                Ok(AuthServiceClaimResponse {
+                    claim: read_claim(tx.conn(), &claim).await?,
+                    extra: Default::default(),
+                })
             })
-        },
-    )
+        })
+        .await
 }
 
 /// Removing a waiting claim turns its identity away and rejects whatever it
 /// submitted. A claimed one is a deployment now; remove that instead.
-pub(super) fn remove_claim(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn remove_claim(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthServiceClaimRemoveRequest,
     now: i64,
 ) -> Result<AuthServiceClaimResponse, AuthError> {
-    store.mutate(
-        identity,
-        "rpc.serviceClaims.remove",
-        input,
-        now,
-        |connection| {
-            SqliteAuthorizationStore::require_administration(
-                connection,
-                &identity.actor,
-                Administration::ManagePrincipals,
-            )?;
-            let claim = requested_id(&input.claim_id, &[IdKind::ServiceClaim])?;
-            let (principal, state, revision): (String, String, u64) = connection
-                .query_row(
-                    "SELECT principal_id,state,revision FROM auth_service_claims WHERE claim_id=?1",
-                    [&claim],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    store
+        .mutate("rpc.serviceClaims.remove", identity, input, now, |tx| {
+            Box::pin(async move {
+                PostgresAuthorizationStore::require_administration(
+                    tx.conn(),
+                    &identity.actor,
+                    Administration::ManagePrincipals,
                 )
-                .optional()?
-                .ok_or_else(|| AuthError::NotFound(format!("no waiting service {claim}")))?;
-            if state != "waiting" {
-                return Err(AuthError::Invalid(if state == "claimed" {
-                    format!(
+                .await?;
+                let claim = requested_id(&input.claim_id, &[IdKind::ServiceClaim])?;
+                let row: Option<(String, String, i64)> = sqlx::query_as(
+                    "SELECT principal_id, state, revision \
+                 FROM trellis_platform.service_claims \
+                 WHERE claim_id = $1",
+                )
+                .bind(&claim)
+                .fetch_optional(tx.conn())
+                .await?;
+                let (principal, state, revision) =
+                    row.ok_or_else(|| AuthError::NotFound(format!("no waiting service {claim}")))?;
+                if state != "waiting" {
+                    return Err(AuthError::Invalid(if state == "claimed" {
+                        format!(
                         "waiting service {claim} is approved and is a deployment now; remove the \
                         deployment instead"
                     )
-                } else {
-                    format!("waiting service {claim} is already removed")
-                }));
-            }
-            if revision != input.expected_revision.0 .0 {
-                return Err(changed_since(
-                    &format!("waiting service {claim}"),
-                    input.expected_revision.0 .0,
-                ));
-            }
-            connection.execute(
-            "UPDATE auth_service_claims SET state='removed',revision=revision+1 WHERE claim_id=?1",
-            [&claim],
-        )?;
-            connection.execute(
-                "UPDATE auth_principals SET state='revoked',revoked_at=?2,updated_at=?2,\
-            version=version+1 WHERE principal_id=?1",
-                params![principal, now],
-            )?;
-            connection.execute(
-                "UPDATE auth_service_updates SET state='rejected',decided_at=?2,decided_by=?3,\
-            revision=revision+1 WHERE deployment_id=?1 AND state='pending'",
-                params![claim, now, identity.actor],
-            )?;
-            // Nothing will ever read the settings stored for it, secrets included.
-            connection.execute(
-                "DELETE FROM auth_config_revisions WHERE claim_id=?1",
-                [&claim],
-            )?;
-            connection.execute(
-                "DELETE FROM auth_config_secret_generations WHERE claim_id=?1",
-                [&claim],
-            )?;
-            SqliteAuthorizationStore::policy_changed(
-                connection,
-                &EnforcementScope::Principal(principal),
-                now,
-            )?;
-            Ok(AuthServiceClaimResponse {
-                claim: read_claim(connection, &claim)?,
-                extra: Default::default(),
+                    } else {
+                        format!("waiting service {claim} is already removed")
+                    }));
+                }
+                let expected = i64::try_from(input.expected_revision.0 .0)
+                    .map_err(|_| AuthError::Invalid("invalid expected revision".into()))?;
+                if revision != expected {
+                    return Err(changed_since(
+                        &format!("waiting service {claim}"),
+                        input.expected_revision.0 .0,
+                    ));
+                }
+                sqlx::query(
+                    "UPDATE trellis_platform.service_claims \
+                 SET state = 'removed', \
+                     revision = revision + 1 \
+                 WHERE claim_id = $1",
+                )
+                .bind(&claim)
+                .execute(tx.conn())
+                .await?;
+                sqlx::query(
+                    "UPDATE trellis_platform.principals \
+                 SET state = 'revoked', \
+                     revoked_at = $2, \
+                     updated_at = $2, \
+                     version = version + 1 \
+                 WHERE principal_id = $1",
+                )
+                .bind(&principal)
+                .bind(now)
+                .execute(tx.conn())
+                .await?;
+                sqlx::query(
+                    "UPDATE trellis_platform.service_updates \
+                 SET state = 'rejected', \
+                     decided_at = $2, \
+                     decided_by = $3, \
+                     revision = revision + 1 \
+                 WHERE deployment_id = $1 \
+                   AND state = 'pending'",
+                )
+                .bind(&claim)
+                .bind(now)
+                .bind(&identity.actor)
+                .execute(tx.conn())
+                .await?;
+                // Nothing will ever read the settings stored for it, secrets included.
+                sqlx::query("DELETE FROM trellis_platform.config_revisions WHERE claim_id = $1")
+                    .bind(&claim)
+                    .execute(tx.conn())
+                    .await?;
+                sqlx::query(
+                    "DELETE FROM trellis_platform.config_secret_generations WHERE claim_id = $1",
+                )
+                .bind(&claim)
+                .execute(tx.conn())
+                .await?;
+                PostgresAuthorizationStore::policy_changed(
+                    tx,
+                    &EnforcementScope::Principal(principal),
+                    now,
+                )
+                .await?;
+                Ok(AuthServiceClaimResponse {
+                    claim: read_claim(tx.conn(), &claim).await?,
+                    extra: Default::default(),
+                })
             })
-        },
-    )
+        })
+        .await
 }
 
-fn read_claim(connection: &Connection, claim: &str) -> Result<AuthServiceClaim, AuthError> {
-    let (title, instance_title, state, deployment, created, revision): (
-        String,
-        String,
-        String,
-        Option<String>,
-        i64,
-        u64,
-    ) = connection
-        .query_row(
-            "SELECT title,instance_title,state,deployment_id,created_at,revision \
-            FROM auth_service_claims WHERE claim_id=?1",
-            [claim],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            },
-        )
-        .optional()?
-        .ok_or_else(|| AuthError::NotFound(format!("no waiting service {claim}")))?;
+async fn read_claim(conn: &mut PgConnection, claim: &str) -> Result<AuthServiceClaim, AuthError> {
+    let row: Option<(String, String, String, Option<String>, i64, i64)> = sqlx::query_as(
+        "SELECT title, instance_title, state, deployment_id, created_at, revision \
+         FROM trellis_platform.service_claims \
+         WHERE claim_id = $1",
+    )
+    .bind(claim)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (title, instance_title, state, deployment, created, revision) =
+        row.ok_or_else(|| AuthError::NotFound(format!("no waiting service {claim}")))?;
     let ulid = |value: &str| value.parse().map_err(|_| AuthError::Unavailable);
+    let revision = u64::try_from(revision).map_err(|_| AuthError::Unavailable)?;
     Ok(AuthServiceClaim {
         claim_id: ulid(claim)?,
         title: serde_json::from_value(title.into())?,
@@ -2178,8 +2576,9 @@ fn read_claim(connection: &Connection, claim: &str) -> Result<AuthServiceClaim, 
     })
 }
 
-fn read_claims(
-    connection: &Connection,
+async fn read_claims(
+    conn: &mut PgConnection,
+    tenant_id: &str,
     input: &AuthPageRequest,
 ) -> Result<AuthServiceClaimsListResponse, AuthError> {
     let limit = input
@@ -2196,27 +2595,30 @@ fn read_claims(
         .as_ref()
         .and_then(|page| page.cursor.clone())
         .unwrap_or_default();
-    let mut statement = connection.prepare(
-        "SELECT claim_id FROM auth_service_claims WHERE claim_id>?1 \
-        AND (?2 IS NULL OR instr(lower(title),lower(?2))>0) ORDER BY claim_id LIMIT ?3",
-    )?;
-    let mut ids = statement
-        .query_map(
-            params![
-                cursor,
-                input.search.as_ref().map(|value| value.as_ref()),
-                limit + 1
-            ],
-            |row| row.get::<_, String>(0),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let search = input.search.as_ref().map(|value| value.as_ref());
+    let mut ids: Vec<String> = sqlx::query_scalar(
+        "SELECT claim_id \
+         FROM trellis_platform.service_claims \
+         WHERE tenant_id = $1 \
+           AND claim_id > $2 \
+           AND ($3::text IS NULL OR strpos(lower(title), lower($3)) > 0) \
+         ORDER BY claim_id \
+         LIMIT $4",
+    )
+    .bind(tenant_id)
+    .bind(&cursor)
+    .bind(search)
+    .bind(i64::try_from(limit + 1).map_err(|_| AuthError::Unavailable)?)
+    .fetch_all(&mut *conn)
+    .await?;
     let next_cursor = (ids.len() > limit).then(|| ids[limit - 1].clone());
     ids.truncate(limit);
+    let mut items = Vec::with_capacity(ids.len());
+    for claim in &ids {
+        items.push(read_claim(&mut *conn, claim).await?);
+    }
     Ok(CursorPage {
-        items: ids
-            .iter()
-            .map(|claim| read_claim(connection, claim))
-            .collect::<Result<_, _>>()?,
+        items,
         page: CursorPageInfo { next_cursor },
     })
 }

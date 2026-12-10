@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE trellis_jobs.jobs_schedules\n            SET last_run_at_ms = $4,\n                last_job_id = $5,\n                next_run_at_ms = $6,\n                total_runs = total_runs + 1,\n                total_skipped_misfire = total_skipped_misfire + $7,\n                updated_at_ms = $8\n            WHERE tenant_id = $1 AND deployment_id = $2 AND job_type = $3\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f6ac1f65ed3cf530f1501bc1d45574fff571b360fe93aa6f961cae4f113a5f6c"
+}

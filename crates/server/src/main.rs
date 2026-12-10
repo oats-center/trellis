@@ -10,6 +10,9 @@ use tracing::{error, info};
 use trellis_local_nats::{
     LocalNats, LocalNatsPorts, NatsBinarySource, NatsOutput, NatsServerBinary,
 };
+use trellis_local_postgres::{
+    ManagedPostgresOptions, ManagedPostgresServer, PostgresBinarySource, PostgresDistribution,
+};
 use trellis_runtime::{
     NatsEndpointOverride, RuntimeConfig, RuntimeMode, RuntimeOptions, RuntimePathDefaults,
 };
@@ -107,14 +110,19 @@ enum OperationArgs {
 #[derive(Debug, Subcommand)]
 enum SecretsSubcommand {
     /// Rotate `oauth_storage_key` in `secrets.toml` and re-seal all encrypted
-    /// platform SQLite records in bounded batches.
+    /// platform PostgreSQL records in bounded batches.
     RotateStorageKey {
         #[command(flatten)]
         profile: InstallationArgs,
         /// Optional explicit base64url 32-byte replacement key; generated via
         /// CSPRNG when omitted.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "reseal_only")]
         key: Option<String>,
+        /// Re-seal existing PostgreSQL rows using the already-mounted
+        /// `oauth_storage_key` and `previous_oauth_storage_keys` without
+        /// modifying `secrets.toml` (for read-only multi-pod mounts).
+        #[arg(long)]
+        reseal_only: bool,
     },
 }
 
@@ -252,6 +260,20 @@ struct ServerArgs {
     /// Shared verified managed-NATS executable cache; requires managed NATS.
     #[arg(long)]
     local_nats_cache: Option<PathBuf>,
+    /// Pre-staged PostgreSQL distribution directory (`bin/postgres`, `bin/initdb`,
+    /// `lib/`, `share/`) for `trellis-server --dev`.
+    #[arg(long, value_name = "DIR", require_equals = true)]
+    local_postgres: Option<PathBuf>,
+    /// Download the pinned, checksum-verified PostgreSQL 18 release without asking,
+    /// for `trellis-server --dev`.
+    #[arg(long)]
+    postgres_download: bool,
+    /// Managed PostgreSQL TCP port on 127.0.0.1 for `trellis-server --dev`.
+    #[arg(long)]
+    local_postgres_port: Option<u16>,
+    /// Shared verified managed-PostgreSQL archive cache for `trellis-server --dev`.
+    #[arg(long)]
+    local_postgres_cache: Option<PathBuf>,
     /// Create a dedicated Unix process group so a supervisor can terminate this host and its
     /// children together.
     #[arg(long)]
@@ -298,6 +320,10 @@ struct StartupPolicy {
     nats_binary: NatsBinary,
     nats_ports: Option<LocalNatsPorts>,
     nats_cache: Option<PathBuf>,
+    postgres_dir: Option<PathBuf>,
+    postgres_download: bool,
+    postgres_port: Option<u16>,
+    postgres_cache: Option<PathBuf>,
     advertised_native: Option<Vec<String>>,
     advertised_websocket: Option<Vec<String>>,
     verbose: bool,
@@ -447,6 +473,10 @@ impl StartupPolicy {
             nats_binary,
             nats_ports,
             nats_cache: server.local_nats_cache,
+            postgres_dir: server.local_postgres,
+            postgres_download: server.postgres_download,
+            postgres_port: server.local_postgres_port,
+            postgres_cache: server.local_postgres_cache,
             advertised_native: (!server.advertise_nats_server.is_empty())
                 .then_some(server.advertise_nats_server),
             advertised_websocket: (!server.advertise_nats_websocket.is_empty())
@@ -650,9 +680,56 @@ async fn run(policy: StartupPolicy) -> miette::Result<()> {
         prepare_directory(&paths.logs)?;
     }
     let mut managed = None;
+    let mut managed_postgres: Option<ManagedPostgresServer> = None;
     // Seeding an administrator only touches the database, so it never needs
     // NATS, which a development installation runs only while Trellis does.
     let seeding = policy.operation == Operation::BootstrapAdmin;
+    let managed_pg = config.storage.as_ref().is_some_and(|s| s.managed);
+    if managed_pg && policy.dev.is_none() && !seeding {
+        return Err(miette!(
+            "{} has [storage] managed, which only a development installation may: start it \
+            with --dev, or point [storage] url at a PostgreSQL 18+ server you run",
+            policy.paths.config.display()
+        ));
+    }
+    if managed_pg {
+        let dist = if let Some(dir) = &policy.postgres_dir {
+            PostgresDistribution::from_dir(dir.clone()).into_diagnostic()?
+        } else if let Some(dir) = std::env::var_os("TRELLIS_TEST_POSTGRES_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            PostgresDistribution::from_dir(dir).into_diagnostic()?
+        } else {
+            let version = std::env::var("TRELLIS_TEST_POSTGRES_VERSION")
+                .ok()
+                .filter(|v| !v.trim().is_empty());
+            let pg_cache = policy
+                .postgres_cache
+                .clone()
+                .unwrap_or_else(|| paths.cache.join("postgres"));
+            prepare_directory(&pg_cache)?;
+            PostgresDistribution::ensure(
+                &PostgresBinarySource::DownloadPinned { version },
+                &pg_cache,
+            )
+            .into_diagnostic()?
+        };
+        prepare_directory(&paths.data)?;
+        prepare_directory(&paths.logs)?;
+        let pg_data = paths.data.join("postgres");
+        let pg_log = paths.logs.join("postgres.log");
+        let mut pg_opts = ManagedPostgresOptions::dev(pg_data, pg_log);
+        pg_opts.port = policy.postgres_port;
+        pg_opts.password = config.secrets.postgres.password.clone();
+        info!(log = %pg_opts.log_file.display(), "starting managed PostgreSQL");
+        let pg = ManagedPostgresServer::start(dist, pg_opts).into_diagnostic()?;
+        info!(port = pg.port(), "managed PostgreSQL ready");
+        if let Some(storage) = config.storage.as_mut() {
+            storage.url = pg.url_without_password();
+        }
+        managed_postgres = Some(pg);
+    }
     let managed_nats = config.nats.as_ref().is_some_and(|nats| nats.managed) && !seeding;
     if managed_nats && policy.dev.is_none() {
         return Err(miette!(
@@ -934,6 +1011,17 @@ async fn run(policy: StartupPolicy) -> miette::Result<()> {
             info!("managed NATS stopped");
         }
     }
+    if let Some(mut pg) = managed_postgres {
+        info!("stopping managed PostgreSQL");
+        if let Err(stop_error) = pg.stop() {
+            error!(%stop_error, "failed to stop managed PostgreSQL");
+            if result.is_ok() {
+                return Err(stop_error).into_diagnostic();
+            }
+        } else {
+            info!("managed PostgreSQL stopped");
+        }
+    }
     result
 }
 
@@ -964,18 +1052,20 @@ async fn serve() -> miette::Result<()> {
         Some(OperationArgs::Tls(command)) => return commands::tls(command),
         Some(OperationArgs::Nats(nats)) => return commands::nats(nats),
         Some(OperationArgs::Backup(backup)) => return commands::backup(backup).await,
-        Some(OperationArgs::Restore(restore)) => return commands::restore(restore),
+        Some(OperationArgs::Restore(restore)) => return commands::restore(restore).await,
         Some(OperationArgs::Export(export)) => return commands::export(export).await,
         Some(OperationArgs::Import(import)) => return commands::import(import).await,
         Some(OperationArgs::Upgrade(upgrade_args)) => return upgrade(&upgrade_args),
-        Some(OperationArgs::Secrets(SecretsSubcommand::RotateStorageKey { profile, key })) => {
+        Some(OperationArgs::Secrets(SecretsSubcommand::RotateStorageKey {
+            profile,
+            key,
+            reseal_only,
+        })) => {
             let config = commands::installation_config(&profile)?;
-            let report = std::thread::spawn(move || {
-                trellis_runtime::rotate_oauth_storage_key(&config, key.as_deref())
-            })
-            .join()
-            .map_err(|_| miette!("rotate-storage-key worker panicked"))?
-            .into_diagnostic()?;
+            let report =
+                trellis_runtime::rotate_oauth_storage_key(&config, key.as_deref(), reseal_only)
+                    .await
+                    .into_diagnostic()?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&report).into_diagnostic()?
@@ -1010,10 +1100,8 @@ async fn serve() -> miette::Result<()> {
     let policy = StartupPolicy::resolve(args)?;
     let telemetry = telemetry::init(policy.verbose, policy.operation == Operation::Check)?;
     let result = run(policy).await;
-    let pending = trellis_runtime::store_work_pending();
-    if pending > 0 {
+    if trellis_runtime::store_work_pending() {
         tracing::warn!(
-            pending,
             grace_ms = STORE_WORK_EXIT_GRACE.as_millis(),
             "exiting with storage calls still waiting for their database; \
              what they have not committed is not kept"
@@ -1202,12 +1290,8 @@ mod tests {
 data = "./data-root"
 state = "./state-root"
 
-[platform.storage]
-kind = "sqlite"
-path = "./explicit-platform.sqlite"
-
-[jobs.storage]
-kind = "sqlite"
+[storage]
+url = "postgres://trellis:secret@127.0.0.1:5432/trellis"
 "#,
         )
         .expect("write config");
@@ -1221,16 +1305,10 @@ kind = "sqlite"
         assert_eq!(run_paths.data, directory.path().join("data-root"));
         assert_eq!(run_paths.state, directory.path().join("state-root"));
         assert_eq!(run_config, check_config);
-        let trellis_runtime::StorageBackend::Sqlite(platform) = run_config
-            .platform_storage_backend()
-            .expect("platform storage");
         assert_eq!(
-            platform.path,
-            directory.path().join("explicit-platform.sqlite")
+            run_config.storage.as_ref().map(|s| s.url.as_str()),
+            Some("postgres://trellis:secret@127.0.0.1:5432/trellis")
         );
-        let trellis_runtime::StorageBackend::Sqlite(jobs) =
-            run_config.jobs_storage_backend().expect("jobs storage");
-        assert_eq!(jobs.path, directory.path().join("data-root/jobs.sqlite"));
     }
 
     #[cfg(unix)]

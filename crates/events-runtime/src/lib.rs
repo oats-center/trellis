@@ -1,7 +1,7 @@
 //! Internal built-in Events runtime for Trellis.
 //!
-//! This crate hosts the read-only `trellis.events@v1` API and maintains the
-//! SQLite projection used by the Trellis runtime.
+//! This crate hosts the `trellis.events@v1` API and maintains the PostgreSQL
+//! projection used by the Trellis runtime.
 #![allow(missing_docs)]
 
 mod consumers;
@@ -31,5 +31,10 @@ pub use projector::{
 pub use query::{EventsQuery, EventsQueryError};
 pub use retention::{apply_retention, RetentionPass};
 pub use router::build_router_with_query;
-pub use storage::{EventsStore, EventsStoreError, ProjectedEvent};
-pub use watch::register_events_watch_live;
+pub use storage::{
+    migrate, EventsStore, EventsStoreError, ProjectedEvent, DEFAULT_TENANT_ID, MIGRATOR,
+};
+pub use watch::{
+    projected_events_fanout_subject, register_events_watch_live, register_events_watch_live_fanout,
+    watch_projected_events,
+};

@@ -10,7 +10,7 @@ use crate::dead_letters::ConsumerBindingResolver;
 use crate::projector::EventsRuntime;
 use crate::storage::{EventTypeRef, EventsFilter, EventsRepository, EventsStore, EventsStoreError};
 
-/// Events query adapter backed by SQLite and JetStream consumer info.
+/// Events query adapter backed by PostgreSQL and JetStream consumer info.
 #[derive(Clone)]
 pub struct EventsQuery {
     store: EventsStore,
@@ -40,7 +40,7 @@ pub enum EventsQueryError {
         /// Validation details.
         details: String,
     },
-    /// SQLite projection query failed.
+    /// PostgreSQL projection query failed.
     #[error(transparent)]
     Store(#[from] EventsStoreError),
     /// JetStream consumer query failed.
@@ -118,7 +118,8 @@ impl EventsQuery {
             });
         }
         self.store
-            .inspect_event(event_id, stream_sequence)?
+            .inspect_event(event_id, stream_sequence)
+            .await?
             .ok_or_else(|| EventsQueryError::EventNotFound {
                 event_id: event_id.map(str::to_owned),
                 stream_sequence,
@@ -140,7 +141,8 @@ impl EventsQuery {
             });
         Ok(self
             .store
-            .metrics(window, input.get("resourceId").and_then(Value::as_str))?)
+            .metrics(window, input.get("resourceId").and_then(Value::as_str))
+            .await?)
     }
 
     /// Run `Events.Diagnostics` against projection checkpoints.

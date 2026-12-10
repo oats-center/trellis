@@ -1,26 +1,31 @@
 //! Enrollment secrets, self-enrolled service instances, and the retirement of
 //! instances that stay offline (design/auth/instance-enrollment.md).
 
-use crate::platform::auth::rpc::{requested_id, DEPLOYMENT_KINDS};
-use std::sync::Arc;
-use trellis_protocol::model::IdKind;
+use std::sync::{Arc, Mutex};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
+use sqlx::PgConnection;
+use trellis_protocol::model::IdKind;
 use trellis_rs::generated::ParticipantDescriptor;
 use trellis_runtime_apis::{
     __types::{trellis::*, CursorPage, CursorPageInfo},
     apis::trellis_auth_v1::Provider,
 };
 
-use super::sqlite::{timestamp, Connection};
+use crate::platform::auth::rpc::{requested_id, DEPLOYMENT_KINDS};
+use crate::platform::auth::Administration;
+
+use super::deployments::DeploymentBinding;
+use super::postgres::{
+    changed_since, timestamp, PendingAuditEvent, PgTx, PostgresAuthorizationStore, SYSTEM_TENANT_ID,
+};
 use super::{
     rpc::{caller, mutation, rpc_error},
-    AuthError, EnforcementScope, Mutation, OAuthEngine, SqliteAuthorizationStore,
+    AuthError, EnforcementScope, Mutation, OAuthEngine,
 };
-use crate::platform::auth::{blocking, Administration};
 
 /// Every enrolled instance holds this, so it can retire itself at a graceful stop.
 pub(super) const RETIRE_OWN_CAPABILITY: &str = "trellis.auth.v1:instances.retireOwn";
@@ -33,10 +38,43 @@ pub(crate) const STARTUP_QUIET_SECONDS: i64 = 15 * 60;
 /// Each retirement or cleanup transaction handles at most this many instances.
 const BATCH: i64 = 1000;
 
+/// Per-tenant installation instance policy JSON stored in
+/// `trellis_platform.tenants.instance_policy_json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredTenantInstancePolicy {
+    retire_offline: bool,
+    retire_offline_after: u32,
+    retire_provisioned: bool,
+    retired_record_days: u32,
+    first_connect_grace: u32,
+    secret_max_instances: u32,
+    secret_enrollments_per_hour: u32,
+    #[serde(default = "default_revision")]
+    revision: u64,
+}
+
+fn default_revision() -> u64 {
+    1
+}
+
+/// Optional per-deployment instance policy overrides stored in
+/// `trellis_platform.deployments.instance_policy_json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredDeploymentInstancePolicy {
+    #[serde(default)]
+    retire_offline: Option<bool>,
+    #[serde(default)]
+    retire_offline_after: Option<u32>,
+    #[serde(default)]
+    retire_provisioned: Option<bool>,
+}
+
 /// Register enrollment-secret, instance-policy, and self-retirement handlers.
 pub(super) fn register_rpc<P: ParticipantDescriptor>(
     provider: &mut Provider<'_, P>,
-    store: Arc<SqliteAuthorizationStore>,
+    store: Arc<PostgresAuthorizationStore>,
 ) {
     macro_rules! admin {
         ($registration:ident, $operation:expr) => {{
@@ -51,11 +89,9 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                         &input,
                     )
                     .map_err(rpc_error)?;
-                    blocking(move || {
-                        ($operation)(&store, &identity, &input, crate::clock::unix_now())
-                    })
-                    .await
-                    .map_err(rpc_error)
+                    ($operation)(&store, &identity, &input, crate::clock::unix_now())
+                        .await
+                        .map_err(rpc_error)
                 }
             });
         }};
@@ -70,18 +106,21 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
         async move {
             let actor =
                 caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
-            blocking(move || {
-                store.read(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManagePrincipals,
-                    )?;
-                    list_secrets(connection, &input, crate::clock::unix_now())
-                })
-            })
+            let mut conn = store
+                .pool()
+                .acquire()
+                .await
+                .map_err(|e| rpc_error(e.into()))?;
+            PostgresAuthorizationStore::require_administration(
+                &mut conn,
+                &actor,
+                Administration::ManagePrincipals,
+            )
             .await
-            .map_err(rpc_error)
+            .map_err(rpc_error)?;
+            list_secrets(&mut conn, &input, crate::clock::unix_now())
+                .await
+                .map_err(rpc_error)
         }
     });
     let reader = Arc::clone(&store);
@@ -90,23 +129,27 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
         async move {
             let actor =
                 caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
-            blocking(move || {
-                store.read(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManagePrincipals,
-                    )?;
-                    read_policy(
-                        connection,
-                        input
-                            .deployment_id
-                            .as_ref()
-                            .map(ToString::to_string)
-                            .as_deref(),
-                    )
-                })
-            })
+            let mut conn = store
+                .pool()
+                .acquire()
+                .await
+                .map_err(|e| rpc_error(e.into()))?;
+            PostgresAuthorizationStore::require_administration(
+                &mut conn,
+                &actor,
+                Administration::ManagePrincipals,
+            )
+            .await
+            .map_err(rpc_error)?;
+            read_policy(
+                &mut conn,
+                store.tenant_id(),
+                input
+                    .deployment_id
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .as_deref(),
+            )
             .await
             .map_err(rpc_error)
         }
@@ -120,36 +163,41 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 .verified_request()
                 .map(|request| request.caller().authorization_session_id.clone())
                 .ok_or_else(|| rpc_error(AuthError::Denied))?;
-            blocking(move || {
-                store.transaction(|connection| {
-                    let now = crate::clock::unix_now();
-                    // Only an enrolled instance's key lives in its process
-                    // alone; a provisioned instance's seed outlives it.
-                    let instance: String = connection
-                        .query_row(
-                            "SELECT instance_id FROM auth_instances \
-                            WHERE principal_id=?1 AND enrollment_secret_id IS NOT NULL \
-                            AND state IN ('active','disabled')",
-                            [&actor],
-                            |row| row.get(0),
+            store
+                .transaction("service_instances_retire_own", |tx| {
+                    let actor = actor.clone();
+                    let session = session.clone();
+                    Box::pin(async move {
+                        let now = crate::clock::unix_now();
+                        // Only an enrolled instance's key lives in its process
+                        // alone; a provisioned instance's seed outlives it.
+                        let instance: String = sqlx::query_scalar(
+                            "SELECT instance_id \
+                             FROM trellis_platform.instances \
+                             WHERE principal_id = $1 \
+                               AND enrollment_secret_id IS NOT NULL \
+                               AND state IN ('active', 'disabled')",
                         )
-                        .optional()?
+                        .bind(&actor)
+                        .fetch_optional(tx.conn())
+                        .await?
                         .ok_or(AuthError::Denied)?;
-                    // The caller's own connection is closed after it has the reply.
-                    super::revocation::defer_caller_enforcement(
-                        connection,
-                        &session,
-                        &EnforcementScope::Principal(actor.clone()),
-                        now,
-                    )?;
-                    retire_in(connection, &instance, "stopped", now)?;
-                    Ok(AuthEmpty {
-                        extra: Default::default(),
+                        // The caller's own connection is closed after it has the reply.
+                        super::revocation::defer_caller_enforcement(
+                            tx.conn(),
+                            &session,
+                            &EnforcementScope::Principal(actor),
+                            now,
+                        )
+                        .await?;
+                        retire_in(tx, &instance, "stopped", now).await?;
+                        Ok(AuthEmpty {
+                            extra: Default::default(),
+                        })
                     })
                 })
-            })
-            .await
-            .map_err(rpc_error)
+                .await
+                .map_err(rpc_error)
         }
     });
 }
@@ -168,127 +216,180 @@ fn ulid(value: &str) -> Result<trellis_rs::generated::Ulid, AuthError> {
 }
 
 /// Write one security audit entry. `actor` is `None` for Trellis's own actions.
-fn audit(
-    connection: &Connection,
+async fn audit(
+    tx: &mut PgTx<'_>,
+    tenant_id: Option<&str>,
     actor: Option<&str>,
     kind: &str,
     target: &str,
     data: &Value,
     now: i64,
 ) -> Result<(), AuthError> {
-    connection.execute(
-        "INSERT INTO auth_security_audit(audit_id,actor_principal_id,kind,\
-        target_id,data_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
-        params![
-            trellis_protocol::model::IdKind::Audit.generate(),
-            actor,
-            kind,
-            target,
-            data.to_string(),
-            now
-        ],
-    )?;
+    let audit_id = IdKind::Audit.generate();
+    sqlx::query(
+        "INSERT INTO trellis_platform.security_audit ( \
+             audit_id, tenant_id, actor_principal_id, kind, target_id, data_json, created_at \
+         ) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(&audit_id)
+    .bind(tenant_id)
+    .bind(actor)
+    .bind(kind)
+    .bind(target)
+    .bind(data)
+    .bind(now)
+    .execute(tx.conn())
+    .await?;
+    tx.pending_audit.push(PendingAuditEvent {
+        audit_id,
+        actor_principal_id: actor.map(str::to_owned),
+        kind: kind.to_owned(),
+        target_id: target.to_owned(),
+        created_at: now,
+    });
     Ok(())
 }
 
 /// A deployment that holds an administrative capability lets every instance
 /// a secret creates hold it too, so issuing one needs `platform.manage`.
-fn require_issuer(connection: &Connection, actor: &str, deployment: &str) -> Result<(), AuthError> {
-    SqliteAuthorizationStore::require_administration(
-        connection,
+async fn require_issuer(
+    conn: &mut PgConnection,
+    actor: &str,
+    deployment: &str,
+) -> Result<String, AuthError> {
+    PostgresAuthorizationStore::require_administration(
+        &mut *conn,
         actor,
         Administration::ManagePrincipals,
-    )?;
-    let (kind, required, optional): (String, String, String) = connection
-        .query_row(
-            "SELECT d.participant_kind,b.required_capabilities_json,b.optional_capabilities_json \
-            FROM auth_deployments d JOIN auth_deployment_bindings b USING(deployment_id) \
-            WHERE d.deployment_id=?1",
-            [deployment],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?
-        .ok_or_else(|| AuthError::NotFound(format!("no deployment {deployment}")))?;
+    )
+    .await?;
+    let row: Option<(String, String, Option<Value>)> = sqlx::query_as(
+        "SELECT tenant_id, participant_kind, binding_json \
+         FROM trellis_platform.deployments \
+         WHERE deployment_id = $1",
+    )
+    .bind(deployment)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (tenant_id, kind, binding_json) =
+        row.ok_or_else(|| AuthError::NotFound(format!("no deployment {deployment}")))?;
     if kind != "service" {
         return Err(AuthError::Invalid(
             "enrollment secrets are for service deployments".into(),
         ));
     }
-    let required: Vec<String> = super::sqlite::decode(&required)?;
-    let optional: Vec<String> = super::sqlite::decode(&optional)?;
-    SqliteAuthorizationStore::require_platform_for(
-        connection,
-        actor,
-        required.iter().chain(&optional).map(String::as_str),
-    )
+    let binding: DeploymentBinding =
+        serde_json::from_value(binding_json.ok_or(AuthError::Denied)?)?;
+    let caps: Vec<&str> = binding
+        .required_capabilities
+        .iter()
+        .chain(&binding.optional_capabilities)
+        .map(String::as_str)
+        .collect();
+    PostgresAuthorizationStore::require_platform_for(&mut *conn, actor, caps).await?;
+    Ok(tenant_id)
 }
 
-fn issue_secret(
-    store: &SqliteAuthorizationStore,
+async fn load_tenant_policy(
+    conn: &mut PgConnection,
+    tenant_id: &str,
+) -> Result<StoredTenantInstancePolicy, AuthError> {
+    let raw: Value = sqlx::query_scalar(
+        "SELECT instance_policy_json FROM trellis_platform.tenants WHERE tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| AuthError::NotFound(format!("no tenant {tenant_id}")))?;
+    Ok(serde_json::from_value(raw)?)
+}
+
+async fn issue_secret(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthEnrollmentSecretIssueRequest,
     now: i64,
 ) -> Result<AuthEnrollmentSecretIssueResponse, AuthError> {
     // The text is shown once. The replayable result holds only the record, so
     // the text is never written anywhere.
-    let mut text = None;
-    let issued = store.mutate(
-        identity,
-        "rpc.enrollmentSecrets.issue",
-        input,
-        now,
-        |connection| {
-            let deployment = requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?;
-            require_issuer(connection, &identity.actor, &deployment)?;
-            let expires = input.expires_at.as_ref().map(unix).transpose()?;
-            if expires.is_some_and(|expires| expires <= now) {
-                return Err(AuthError::Invalid("expiry must be in the future".into()));
-            }
-            let (max, rate): (u32, u32) = connection.query_row(
-                "SELECT secret_max_instances,secret_enrollments_per_hour \
-                FROM auth_instance_policy",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            let secret_id = IdKind::EnrollmentSecret.generate();
-            let mut random = [0u8; 32];
-            getrandom::fill(&mut random).map_err(|_| AuthError::Unavailable)?;
-            let issued = format!(
-                "{SECRET_PREFIX}{secret_id}-{}",
-                URL_SAFE_NO_PAD.encode(random)
-            );
-            connection.execute(
-                "INSERT INTO auth_enrollment_secrets(secret_id,deployment_id,title,secret_hash,\
-                expires_at,max_instances,enrollments_per_hour,current_build_only,created_at,\
-                created_by,updated_at,revision) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?9,1)",
-                params![
-                    secret_id,
-                    deployment,
-                    input.title.trim(),
-                    URL_SAFE_NO_PAD.encode(Sha256::digest(issued.as_bytes())),
-                    expires,
-                    input.max_instances.map_or(max, |value| value.0),
-                    input.enrollments_per_hour.map_or(rate, |value| value.0),
-                    input.current_build_only.unwrap_or(false),
+    let issued_text: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let issued = store
+        .mutate("rpc.enrollmentSecrets.issue", identity, input, now, |tx| {
+            let issued_text = Arc::clone(&issued_text);
+            Box::pin(async move {
+                let deployment = requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?;
+                let tenant_id = require_issuer(tx.conn(), &identity.actor, &deployment).await?;
+                let expires = input.expires_at.as_ref().map(unix).transpose()?;
+                if expires.is_some_and(|expires| expires <= now) {
+                    return Err(AuthError::Invalid("expiry must be in the future".into()));
+                }
+                let policy = load_tenant_policy(tx.conn(), &tenant_id).await?;
+                let secret_id = IdKind::EnrollmentSecret.generate();
+                let mut random = [0u8; 32];
+                getrandom::fill(&mut random).map_err(|_| AuthError::Unavailable)?;
+                let plaintext = format!(
+                    "{SECRET_PREFIX}{secret_id}-{}",
+                    URL_SAFE_NO_PAD.encode(random)
+                );
+                let max_instances = i64::from(
+                    input
+                        .max_instances
+                        .map_or(policy.secret_max_instances, |value| value.0),
+                );
+                let enrollments_per_hour = i64::from(
+                    input
+                        .enrollments_per_hour
+                        .map_or(policy.secret_enrollments_per_hour, |value| value.0),
+                );
+                sqlx::query(
+                    "INSERT INTO trellis_platform.enrollment_secrets ( \
+                         secret_id, tenant_id, kind, deployment_id, title, secret_hash, state, \
+                         expires_at, max_instances, enrollments_per_hour, current_build_only, \
+                         created_at, created_by, updated_at, revision \
+                     ) \
+                     VALUES ( \
+                         $1, $2, 'service', $3, $4, $5, 'active', \
+                         $6, $7, $8, $9, $10, $11, $10, 1 \
+                     )",
+                )
+                .bind(&secret_id)
+                .bind(&tenant_id)
+                .bind(&deployment)
+                .bind(input.title.trim())
+                .bind(URL_SAFE_NO_PAD.encode(Sha256::digest(plaintext.as_bytes())))
+                .bind(expires)
+                .bind(max_instances)
+                .bind(enrollments_per_hour)
+                .bind(input.current_build_only.unwrap_or(false))
+                .bind(now)
+                .bind(&identity.actor)
+                .execute(tx.conn())
+                .await?;
+                audit(
+                    tx,
+                    Some(&tenant_id),
+                    Some(&identity.actor),
+                    "enrollmentSecret.issued",
+                    &secret_id,
+                    &json!({"deploymentId": deployment, "secretId": secret_id}),
                     now,
-                    identity.actor,
-                ],
-            )?;
-            audit(
-                connection,
-                Some(&identity.actor),
-                "enrollmentSecret.issued",
-                &secret_id,
-                &json!({"deploymentId": deployment, "secretId": secret_id}),
-                now,
-            )?;
-            text = Some(issued);
-            Ok(AuthEnrollmentSecretResponse {
-                secret: read_secret(connection, &secret_id, now)?,
-                extra: Default::default(),
+                )
+                .await?;
+                *issued_text
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plaintext);
+                Ok(AuthEnrollmentSecretResponse {
+                    secret: read_secret(tx.conn(), &secret_id, now).await?,
+                    extra: Default::default(),
+                })
             })
-        },
-    )?;
+        })
+        .await?;
+    let text = issued_text
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     Ok(AuthEnrollmentSecretIssueResponse {
         secret: issued.secret,
         text,
@@ -296,196 +397,247 @@ fn issue_secret(
     })
 }
 
-fn update_secret(
-    store: &SqliteAuthorizationStore,
+async fn update_secret(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthEnrollmentSecretUpdateRequest,
     now: i64,
 ) -> Result<AuthEnrollmentSecretResponse, AuthError> {
-    store.mutate(
-        identity,
-        "rpc.enrollmentSecrets.update",
-        input,
-        now,
-        |connection| {
-            let secret = requested_id(&input.secret_id, &[IdKind::EnrollmentSecret])?;
-            let (deployment, revoked): (String, Option<i64>) = connection
-                .query_row(
-                    "SELECT deployment_id,revoked_at FROM auth_enrollment_secrets \
-                    WHERE secret_id=?1",
-                    [&secret],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+    store
+        .mutate("rpc.enrollmentSecrets.update", identity, input, now, |tx| {
+            Box::pin(async move {
+                let secret = requested_id(&input.secret_id, &[IdKind::EnrollmentSecret])?;
+                let row: Option<(String, String, Option<i64>)> = sqlx::query_as(
+                    "SELECT tenant_id, deployment_id, revoked_at \
+                 FROM trellis_platform.enrollment_secrets \
+                 WHERE secret_id = $1 \
+                   AND kind = 'service'",
                 )
-                .optional()?
-                .ok_or_else(|| AuthError::NotFound(format!("no enrollment secret {secret}")))?;
-            require_issuer(connection, &identity.actor, &deployment)?;
-            if revoked.is_some() {
-                return Err(AuthError::Invalid(format!(
-                    "enrollment secret {secret} is revoked and can't be changed"
-                )));
-            }
-            let expires = input.expires_at.as_ref().map(unix).transpose()?;
-            if connection.execute(
-                "UPDATE auth_enrollment_secrets SET title=?2,expires_at=?3,max_instances=?4,\
-                enrollments_per_hour=?5,current_build_only=?6,updated_at=?7,revision=revision+1 \
-                WHERE secret_id=?1 AND revision=?8 AND revoked_at IS NULL",
-                params![
-                    secret,
-                    input.title.trim(),
-                    expires,
-                    input.max_instances.0,
-                    input.enrollments_per_hour.0,
-                    input.current_build_only,
+                .bind(&secret)
+                .fetch_optional(tx.conn())
+                .await?;
+                let (tenant_id, deployment, revoked) = row
+                    .ok_or_else(|| AuthError::NotFound(format!("no enrollment secret {secret}")))?;
+                require_issuer(tx.conn(), &identity.actor, &deployment).await?;
+                if revoked.is_some() {
+                    return Err(AuthError::Invalid(format!(
+                        "enrollment secret {secret} is revoked and can't be changed"
+                    )));
+                }
+                let expires = input.expires_at.as_ref().map(unix).transpose()?;
+                let expected_revision = i64::try_from(input.expected_revision.0 .0)
+                    .map_err(|_| AuthError::Invalid("invalid expected revision".into()))?;
+                let affected = sqlx::query(
+                    "UPDATE trellis_platform.enrollment_secrets \
+                 SET title = $2, \
+                     expires_at = $3, \
+                     max_instances = $4, \
+                     enrollments_per_hour = $5, \
+                     current_build_only = $6, \
+                     updated_at = $7, \
+                     revision = revision + 1 \
+                 WHERE secret_id = $1 \
+                   AND kind = 'service' \
+                   AND revision = $8 \
+                   AND revoked_at IS NULL",
+                )
+                .bind(&secret)
+                .bind(input.title.trim())
+                .bind(expires)
+                .bind(i64::from(input.max_instances.0))
+                .bind(i64::from(input.enrollments_per_hour.0))
+                .bind(input.current_build_only)
+                .bind(now)
+                .bind(expected_revision)
+                .execute(tx.conn())
+                .await?
+                .rows_affected();
+                if affected != 1 {
+                    return Err(changed_since(
+                        &format!("enrollment secret {secret}"),
+                        input.expected_revision.0 .0,
+                    ));
+                }
+                audit(
+                    tx,
+                    Some(&tenant_id),
+                    Some(&identity.actor),
+                    "enrollmentSecret.updated",
+                    &secret,
+                    &json!({"deploymentId": deployment, "secretId": secret}),
                     now,
-                    input.expected_revision.0 .0,
-                ],
-            )? != 1
-            {
-                return Err(super::sqlite::changed_since(
-                    &format!("enrollment secret {secret}"),
-                    input.expected_revision.0 .0,
-                ));
-            }
-            audit(
-                connection,
-                Some(&identity.actor),
-                "enrollmentSecret.updated",
-                &secret,
-                &json!({"deploymentId": deployment, "secretId": secret}),
-                now,
-            )?;
-            Ok(AuthEnrollmentSecretResponse {
-                secret: read_secret(connection, &secret, now)?,
-                extra: Default::default(),
+                )
+                .await?;
+                Ok(AuthEnrollmentSecretResponse {
+                    secret: read_secret(tx.conn(), &secret, now).await?,
+                    extra: Default::default(),
+                })
             })
-        },
-    )
+        })
+        .await
 }
 
-fn revoke_secret(
-    store: &SqliteAuthorizationStore,
+async fn revoke_secret(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthEnrollmentSecretRevokeRequest,
     now: i64,
 ) -> Result<AuthEnrollmentSecretRevokeResponse, AuthError> {
-    store.mutate(
-        identity,
-        "rpc.enrollmentSecrets.revoke",
-        input,
-        now,
-        |connection| {
-            let secret = requested_id(&input.secret_id, &[IdKind::EnrollmentSecret])?;
-            let (deployment, revoked): (String, Option<i64>) = connection
-                .query_row(
-                    "SELECT deployment_id,revoked_at FROM auth_enrollment_secrets \
-                    WHERE secret_id=?1",
-                    [&secret],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+    store
+        .mutate("rpc.enrollmentSecrets.revoke", identity, input, now, |tx| {
+            Box::pin(async move {
+                let secret = requested_id(&input.secret_id, &[IdKind::EnrollmentSecret])?;
+                let row: Option<(String, String, Option<i64>)> = sqlx::query_as(
+                    "SELECT tenant_id, deployment_id, revoked_at \
+                 FROM trellis_platform.enrollment_secrets \
+                 WHERE secret_id = $1 \
+                   AND kind = 'service'",
                 )
-                .optional()?
-                .ok_or_else(|| AuthError::NotFound(format!("no enrollment secret {secret}")))?;
-            require_issuer(connection, &identity.actor, &deployment)?;
-            if revoked.is_some() {
-                return Err(AuthError::Invalid(format!(
-                    "enrollment secret {secret} is already revoked"
-                )));
-            }
-            if connection.execute(
-                "UPDATE auth_enrollment_secrets SET revoked_at=?2,updated_at=?2,\
-                revision=revision+1 WHERE secret_id=?1 AND revision=?3 AND revoked_at IS NULL",
-                params![secret, now, input.expected_revision.0 .0],
-            )? != 1
-            {
-                return Err(super::sqlite::changed_since(
-                    &format!("enrollment secret {secret}"),
-                    input.expected_revision.0 .0,
-                ));
-            }
-            let (mut retired, mut closing) = (0u64, 0u64);
-            if input.retire_instances == Some(true) {
-                let instances = connection
-                    .prepare(
-                        "SELECT instance_id FROM auth_instances \
-                        WHERE enrollment_secret_id=?1 AND state IN ('active','disabled')",
-                    )?
-                    .query_map([&secret], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                for instance in instances {
-                    closing += retire_in(connection, &instance, "secretRevoked", now)?;
-                    retired += 1;
+                .bind(&secret)
+                .fetch_optional(tx.conn())
+                .await?;
+                let (tenant_id, deployment, revoked) = row
+                    .ok_or_else(|| AuthError::NotFound(format!("no enrollment secret {secret}")))?;
+                require_issuer(tx.conn(), &identity.actor, &deployment).await?;
+                if revoked.is_some() {
+                    return Err(AuthError::Invalid(format!(
+                        "enrollment secret {secret} is already revoked"
+                    )));
                 }
-            }
-            audit(
-                connection,
-                Some(&identity.actor),
-                "enrollmentSecret.revoked",
-                &secret,
-                &json!({
-                    "deploymentId": deployment,
-                    "secretId": secret,
-                    "retiredInstances": retired,
-                }),
-                now,
-            )?;
-            Ok(AuthEnrollmentSecretRevokeResponse {
-                secret: read_secret(connection, &secret, now)?,
-                retired_instances: retired.into(),
-                closing_connections: closing.into(),
-                extra: Default::default(),
+                let expected_revision = i64::try_from(input.expected_revision.0 .0)
+                    .map_err(|_| AuthError::Invalid("invalid expected revision".into()))?;
+                let affected = sqlx::query(
+                    "UPDATE trellis_platform.enrollment_secrets \
+                 SET state = 'revoked', \
+                     revoked_at = $2, \
+                     updated_at = $2, \
+                     revision = revision + 1 \
+                 WHERE secret_id = $1 \
+                   AND kind = 'service' \
+                   AND revision = $3 \
+                   AND revoked_at IS NULL",
+                )
+                .bind(&secret)
+                .bind(now)
+                .bind(expected_revision)
+                .execute(tx.conn())
+                .await?
+                .rows_affected();
+                if affected != 1 {
+                    return Err(changed_since(
+                        &format!("enrollment secret {secret}"),
+                        input.expected_revision.0 .0,
+                    ));
+                }
+                let (mut retired, mut closing) = (0u64, 0u64);
+                if input.retire_instances == Some(true) {
+                    let instances: Vec<String> = sqlx::query_scalar(
+                        "SELECT instance_id \
+                     FROM trellis_platform.instances \
+                     WHERE enrollment_secret_id = $1 \
+                       AND state IN ('active', 'disabled')",
+                    )
+                    .bind(&secret)
+                    .fetch_all(tx.conn())
+                    .await?;
+                    for instance in instances {
+                        closing += retire_in(tx, &instance, "secretRevoked", now).await?;
+                        retired += 1;
+                    }
+                }
+                audit(
+                    tx,
+                    Some(&tenant_id),
+                    Some(&identity.actor),
+                    "enrollmentSecret.revoked",
+                    &secret,
+                    &json!({
+                        "deploymentId": deployment,
+                        "secretId": secret,
+                        "retiredInstances": retired,
+                    }),
+                    now,
+                )
+                .await?;
+                Ok(AuthEnrollmentSecretRevokeResponse {
+                    secret: read_secret(tx.conn(), &secret, now).await?,
+                    retired_instances: retired.into(),
+                    closing_connections: closing.into(),
+                    extra: Default::default(),
+                })
             })
-        },
-    )
+        })
+        .await
 }
 
 /// Retire one instance in the caller's transaction: mark it, revoke its
 /// principal and identity key, keep the key's tombstone, and queue the
 /// disconnects of its connections through the enforcement pipeline. Returns
 /// how many of its connections were open, all of which the pipeline closes.
-pub(super) fn retire_in(
-    connection: &Connection,
+pub(super) async fn retire_in(
+    tx: &mut PgTx<'_>,
     instance: &str,
     reason: &str,
     now: i64,
 ) -> Result<u64, AuthError> {
-    let (principal, deployment, secret): (String, String, Option<String>) = connection
-        .query_row(
-            "SELECT principal_id,deployment_id,enrollment_secret_id FROM auth_instances \
-            WHERE instance_id=?1 AND state IN ('active','disabled')",
-            [instance],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?
-        .ok_or_else(|| AuthError::Invalid(format!("instance {instance} is already retired")))?;
-    connection.execute(
-        "UPDATE auth_instances SET state='retired',retired_at=?2,retired_reason=?3,\
-        updated_at=?2,version=version+1 WHERE instance_id=?1",
-        params![instance, now, reason],
-    )?;
-    connection.execute(
-        "UPDATE auth_principals SET state='revoked',disabled_at=NULL,revoked_at=?2,\
-        updated_at=?2,version=version+1 WHERE principal_id=?1 AND state!='revoked'",
-        params![principal, now],
-    )?;
-    tombstone(connection, instance, "retired", now)?;
-    connection.execute(
-        "UPDATE auth_provisioned_identities SET state='revoked',revoked_at=?2 \
-        WHERE instance_id=?1 AND state='active'",
-        params![instance, now],
-    )?;
-    let open: u64 = connection.query_row(
-        "SELECT count(*) FROM auth_attachments a \
-        JOIN auth_authorization_sessions s USING(authorization_session_id) \
-        WHERE s.principal_id=?1 AND a.state IN ('pending','admitted')",
-        [&principal],
-        |row| row.get(0),
-    )?;
-    SqliteAuthorizationStore::policy_changed(
-        connection,
-        &EnforcementScope::Principal(principal),
-        now,
-    )?;
+    let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT tenant_id, principal_id, deployment_id, enrollment_secret_id \
+         FROM trellis_platform.instances \
+         WHERE instance_id = $1 \
+           AND state IN ('active', 'disabled')",
+    )
+    .bind(instance)
+    .fetch_optional(tx.conn())
+    .await?;
+    let (tenant_id, principal, deployment, secret) =
+        row.ok_or_else(|| AuthError::Invalid(format!("instance {instance} is already retired")))?;
+    tombstone(tx.conn(), instance, "retired", now).await?;
+    sqlx::query(
+        "UPDATE trellis_platform.instances \
+         SET state = 'retired', \
+             retired_at = $2, \
+             retired_reason = $3, \
+             identity_state = CASE WHEN identity_state = 'active' THEN 'revoked' ELSE identity_state END, \
+             identity_revoked_at = CASE WHEN identity_state = 'active' THEN $2 ELSE identity_revoked_at END, \
+             updated_at = $2, \
+             version = version + 1 \
+         WHERE instance_id = $1",
+    )
+    .bind(instance)
+    .bind(now)
+    .bind(reason)
+    .execute(tx.conn())
+    .await?;
+    sqlx::query(
+        "UPDATE trellis_platform.principals \
+         SET state = 'revoked', \
+             disabled_at = NULL, \
+             revoked_at = $2, \
+             updated_at = $2, \
+             version = version + 1 \
+         WHERE principal_id = $1 \
+           AND state != 'revoked'",
+    )
+    .bind(&principal)
+    .bind(now)
+    .execute(tx.conn())
+    .await?;
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) \
+         FROM trellis_platform.attachments a \
+         JOIN trellis_platform.authorization_sessions s \
+           ON s.authorization_session_id = a.authorization_session_id \
+         WHERE s.principal_id = $1 \
+           AND a.state IN ('pending', 'admitted')",
+    )
+    .bind(&principal)
+    .fetch_one(tx.conn())
+    .await?;
+    PostgresAuthorizationStore::policy_changed(tx, &EnforcementScope::Principal(principal), now)
+        .await?;
     audit(
-        connection,
+        tx,
+        Some(&tenant_id),
         None,
         "instance.retired",
         instance,
@@ -496,91 +648,91 @@ pub(super) fn retire_in(
             "reason": reason,
         }),
         now,
-    )?;
-    Ok(open)
+    )
+    .await?;
+    u64::try_from(open).map_err(|_| AuthError::Unavailable)
 }
 
 /// Keep what finally became of `instance`'s identity keys, forever.
-pub(super) fn tombstone(
-    connection: &Connection,
+pub(super) async fn tombstone(
+    conn: &mut PgConnection,
     instance: &str,
     outcome: &str,
     now: i64,
 ) -> Result<(), AuthError> {
-    connection.execute(
-        "INSERT OR IGNORE INTO auth_identity_tombstones(identity_key_id,kind,outcome,\
-        recorded_at) SELECT identity_key_id,kind,?2,?3 FROM auth_provisioned_identities \
-        WHERE instance_id=?1",
-        params![instance, outcome, now],
-    )?;
+    sqlx::query(
+        "INSERT INTO trellis_platform.identity_tombstones ( \
+             identity_key_id, tenant_id, kind, outcome, recorded_at \
+         ) \
+         SELECT identity_key_id, tenant_id, kind, $2, $3 \
+         FROM trellis_platform.instances \
+         WHERE instance_id = $1 \
+           AND identity_key_id IS NOT NULL \
+         ON CONFLICT (identity_key_id) DO NOTHING",
+    )
+    .bind(instance)
+    .bind(outcome)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
-pub(super) fn read_secret(
-    connection: &Connection,
+pub(super) async fn read_secret(
+    conn: &mut PgConnection,
     secret: &str,
     now: i64,
 ) -> Result<AuthEnrollmentSecret, AuthError> {
-    // deployment, title, expiry, cap, rate, current build only, created,
-    // last used, revoked, revision
     type Row = (
         String,
         String,
         Option<i64>,
-        u32,
-        u32,
+        Option<i64>,
+        Option<i64>,
         bool,
         i64,
         Option<i64>,
         Option<i64>,
-        u64,
+        i64,
     );
-    let row: Row = connection
-        .query_row(
-            "SELECT deployment_id,title,expires_at,max_instances,enrollments_per_hour,\
-                current_build_only,created_at,last_used_at,revoked_at,revision \
-                FROM auth_enrollment_secrets WHERE secret_id=?1",
-            [secret],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                ))
-            },
-        )
-        .optional()?
-        .ok_or_else(|| AuthError::NotFound(format!("no enrollment secret {secret}")))?;
-    let instances: u64 = connection.query_row(
-        "SELECT count(*) FROM auth_instances \
-        WHERE enrollment_secret_id=?1 AND state IN ('active','disabled')",
-        [secret],
-        |row| row.get(0),
-    )?;
+    let row: Row = sqlx::query_as(
+        "SELECT deployment_id, title, expires_at, max_instances, enrollments_per_hour, \
+                current_build_only, created_at, last_used_at, revoked_at, revision \
+         FROM trellis_platform.enrollment_secrets \
+         WHERE secret_id = $1 \
+           AND kind = 'service'",
+    )
+    .bind(secret)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| AuthError::NotFound(format!("no enrollment secret {secret}")))?;
+    let instances: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) \
+         FROM trellis_platform.instances \
+         WHERE enrollment_secret_id = $1 \
+           AND state IN ('active', 'disabled')",
+    )
+    .bind(secret)
+    .fetch_one(&mut *conn)
+    .await?;
+    let refusals: Vec<(Option<String>, i64, i64)> = sqlx::query_as(
+        "SELECT data_json->>'reason', COUNT(*), MAX(created_at) \
+         FROM trellis_platform.security_audit \
+         WHERE target_id = $1 \
+           AND kind = 'instance.enrollmentRefused' \
+           AND created_at > $2 \
+         GROUP BY 1 \
+         ORDER BY 1",
+    )
+    .bind(secret)
+    .bind(now - 86_400)
+    .fetch_all(&mut *conn)
+    .await?;
     let mut alerts = Vec::new();
-    let mut statement = connection.prepare(
-        "SELECT json_extract(data_json,'$.reason'),count(*),max(created_at) \
-        FROM auth_security_audit \
-        WHERE target_id=?1 AND kind='instance.enrollmentRefused' AND created_at>?2 \
-        GROUP BY 1 ORDER BY 1",
-    )?;
-    let refusals = statement
-        .query_map(params![secret, now - 86_400], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, u64>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     for (reason, count, last) in refusals {
+        let Some(reason) = reason else {
+            continue;
+        };
         let kind = match reason.as_str() {
             "revoked" => AuthEnrollmentAlertKind::RevokedUsed,
             "expired" => AuthEnrollmentAlertKind::ExpiredUsed,
@@ -592,31 +744,38 @@ pub(super) fn read_secret(
         };
         alerts.push(AuthEnrollmentAlert {
             kind,
-            count: count.into(),
+            count: u64::try_from(count)
+                .map_err(|_| AuthError::Unavailable)?
+                .into(),
             last_at: timestamp(last)?,
             extra: Default::default(),
         });
     }
+    let max_instances = u32::try_from(row.3.unwrap_or(20)).map_err(|_| AuthError::Unavailable)?;
+    let enrollments_per_hour =
+        u32::try_from(row.4.unwrap_or(100)).map_err(|_| AuthError::Unavailable)?;
+    let revision = u64::try_from(row.9).map_err(|_| AuthError::Unavailable)?;
+    let instances = u64::try_from(instances).map_err(|_| AuthError::Unavailable)?;
     Ok(AuthEnrollmentSecret {
         secret_id: ulid(secret)?,
         deployment_id: ulid(&row.0)?,
         title: row.1.into(),
         expires_at: row.2.map(timestamp).transpose()?,
-        max_instances: AuthEnrollmentLimit(row.3),
-        enrollments_per_hour: AuthEnrollmentLimit(row.4),
+        max_instances: AuthEnrollmentLimit(max_instances),
+        enrollments_per_hour: AuthEnrollmentLimit(enrollments_per_hour),
         current_build_only: row.5,
         created_at: timestamp(row.6)?,
         last_used_at: row.7.map(timestamp).transpose()?,
         revoked_at: row.8.map(timestamp).transpose()?,
-        revision: AuthRevision(row.9.into()),
+        revision: AuthRevision(revision.into()),
         instances: instances.into(),
         alerts,
         extra: Default::default(),
     })
 }
 
-fn list_secrets(
-    connection: &Connection,
+async fn list_secrets(
+    conn: &mut PgConnection,
     input: &AuthEnrollmentSecretsListRequest,
     now: i64,
 ) -> Result<AuthEnrollmentSecretsListResponse, AuthError> {
@@ -633,53 +792,49 @@ fn list_secrets(
         .as_ref()
         .and_then(|page| page.cursor.as_deref())
         .unwrap_or("");
-    let mut rows = connection
-        .prepare(
-            "SELECT secret_id FROM auth_enrollment_secrets \
-            WHERE deployment_id=?1 AND secret_id>?2 ORDER BY secret_id LIMIT ?3",
-        )?
-        .query_map(
-            params![
-                requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?,
-                cursor,
-                limit + 1
-            ],
-            |row| row.get::<_, String>(0),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let deployment_id = requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?;
+    let mut rows: Vec<String> = sqlx::query_scalar(
+        "SELECT secret_id \
+         FROM trellis_platform.enrollment_secrets \
+         WHERE deployment_id = $1 \
+           AND kind = 'service' \
+           AND secret_id > $2 \
+         ORDER BY secret_id \
+         LIMIT $3",
+    )
+    .bind(deployment_id)
+    .bind(cursor)
+    .bind(i64::from(limit) + 1)
+    .fetch_all(&mut *conn)
+    .await?;
     let next_cursor = (rows.len() > limit as usize).then(|| rows[limit as usize - 1].clone());
     rows.truncate(limit as usize);
+    let mut items = Vec::with_capacity(rows.len());
+    for secret in &rows {
+        items.push(read_secret(&mut *conn, secret, now).await?);
+    }
     Ok(CursorPage {
-        items: rows
-            .iter()
-            .map(|secret| read_secret(connection, secret, now))
-            .collect::<Result<_, _>>()?,
+        items,
         page: CursorPageInfo { next_cursor },
     })
 }
 
-fn read_policy(
-    connection: &Connection,
+async fn read_policy(
+    conn: &mut PgConnection,
+    tenant_id: &str,
     deployment: Option<&str>,
 ) -> Result<AuthInstancePolicyResponse, AuthError> {
-    let installation = connection.query_row(
-        "SELECT retire_offline,retire_offline_after,retire_provisioned,retired_record_days,\
-        first_connect_grace,secret_max_instances,secret_enrollments_per_hour \
-        FROM auth_instance_policy",
-        [],
-        |row| {
-            Ok(AuthInstallationInstancePolicy {
-                retire_offline: row.get(0)?,
-                retire_offline_after_seconds: AuthRetirementSeconds(row.get(1)?),
-                retire_provisioned: row.get(2)?,
-                retired_record_days: AuthRecordDays(row.get(3)?),
-                first_connect_grace_seconds: AuthGraceSeconds(row.get(4)?),
-                secret_max_instances: AuthEnrollmentLimit(row.get(5)?),
-                secret_enrollments_per_hour: AuthEnrollmentLimit(row.get(6)?),
-                extra: Default::default(),
-            })
-        },
-    )?;
+    let stored = load_tenant_policy(&mut *conn, tenant_id).await?;
+    let installation = AuthInstallationInstancePolicy {
+        retire_offline: stored.retire_offline,
+        retire_offline_after_seconds: AuthRetirementSeconds(stored.retire_offline_after),
+        retire_provisioned: stored.retire_provisioned,
+        retired_record_days: AuthRecordDays(stored.retired_record_days),
+        first_connect_grace_seconds: AuthGraceSeconds(stored.first_connect_grace),
+        secret_max_instances: AuthEnrollmentLimit(stored.secret_max_instances),
+        secret_enrollments_per_hour: AuthEnrollmentLimit(stored.secret_enrollments_per_hour),
+        extra: Default::default(),
+    };
     let Some(deployment) = deployment else {
         return Ok(AuthInstancePolicyResponse {
             installation,
@@ -688,38 +843,36 @@ fn read_policy(
             extra: Default::default(),
         });
     };
-    let exists: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM auth_deployments WHERE deployment_id=?1)",
-        [deployment],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        return Err(AuthError::NotFound(format!("no deployment {deployment}")));
-    }
-    let own: (Option<bool>, Option<u32>, Option<bool>) = connection
-        .query_row(
-            "SELECT retire_offline,retire_offline_after,retire_provisioned \
-            FROM auth_deployment_instance_policies WHERE deployment_id=?1",
-            [deployment],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?
-        .unwrap_or_default();
+    let row: Option<Option<Value>> = sqlx::query_scalar(
+        "SELECT instance_policy_json \
+         FROM trellis_platform.deployments \
+         WHERE deployment_id = $1",
+    )
+    .bind(deployment)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let own_raw = row.ok_or_else(|| AuthError::NotFound(format!("no deployment {deployment}")))?;
+    let own: StoredDeploymentInstancePolicy = match own_raw {
+        Some(value) => serde_json::from_value(value)?,
+        None => StoredDeploymentInstancePolicy::default(),
+    };
     let effective = AuthEffectiveInstancePolicy {
-        retire_offline: own.0.unwrap_or(installation.retire_offline),
-        retire_offline_after_seconds: own.1.map_or(
+        retire_offline: own.retire_offline.unwrap_or(installation.retire_offline),
+        retire_offline_after_seconds: own.retire_offline_after.map_or(
             installation.retire_offline_after_seconds,
             AuthRetirementSeconds,
         ),
-        retire_provisioned: own.2.unwrap_or(installation.retire_provisioned),
+        retire_provisioned: own
+            .retire_provisioned
+            .unwrap_or(installation.retire_provisioned),
         extra: Default::default(),
     };
     Ok(AuthInstancePolicyResponse {
         installation,
         deployment: Some(AuthDeploymentInstancePolicy {
-            retire_offline: own.0,
-            retire_offline_after_seconds: own.1.map(AuthRetirementSeconds),
-            retire_provisioned: own.2,
+            retire_offline: own.retire_offline,
+            retire_offline_after_seconds: own.retire_offline_after.map(AuthRetirementSeconds),
+            retire_provisioned: own.retire_provisioned,
             extra: Default::default(),
         }),
         effective: Some(effective),
@@ -727,88 +880,99 @@ fn read_policy(
     })
 }
 
-fn set_policy(
-    store: &SqliteAuthorizationStore,
+async fn set_policy(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthInstancePolicySetRequest,
     now: i64,
 ) -> Result<AuthInstancePolicyResponse, AuthError> {
-    store.mutate(
-        identity,
-        "rpc.instancePolicy.set",
-        input,
-        now,
-        |connection| {
-            SqliteAuthorizationStore::require_administration(
-                connection,
-                &identity.actor,
-                Administration::ManagePrincipals,
-            )?;
-            let deployment = input
-                .deployment_id
-                .as_ref()
-                .map(|id| requested_id(id, DEPLOYMENT_KINDS))
-                .transpose()?;
-            match (&deployment, &input.installation) {
-                (None, Some(policy)) => {
-                    connection.execute(
-                    "UPDATE auth_instance_policy SET retire_offline=?1,retire_offline_after=?2,\
-                    retire_provisioned=?3,retired_record_days=?4,first_connect_grace=?5,\
-                    secret_max_instances=?6,secret_enrollments_per_hour=?7,revision=revision+1",
-                    params![
-                        policy.retire_offline,
-                        policy.retire_offline_after_seconds.0,
-                        policy.retire_provisioned,
-                        policy.retired_record_days.0,
-                        policy.first_connect_grace_seconds.0,
-                        policy.secret_max_instances.0,
-                        policy.secret_enrollments_per_hour.0,
-                    ],
-                )?;
-                }
-                (Some(deployment), None) => {
-                    read_policy(connection, Some(deployment))?;
-                    match &input.deployment {
-                        None => {
-                            connection.execute(
-                            "DELETE FROM auth_deployment_instance_policies WHERE deployment_id=?1",
-                            [deployment],
-                        )?;
-                        }
-                        Some(policy) => {
-                            connection.execute(
-                                "INSERT INTO auth_deployment_instance_policies(deployment_id,\
-                            retire_offline,retire_offline_after,retire_provisioned,revision) \
-                            VALUES(?1,?2,?3,?4,1) ON CONFLICT(deployment_id) DO UPDATE SET \
-                            retire_offline=?2,retire_offline_after=?3,retire_provisioned=?4,\
-                            revision=revision+1",
-                                params![
-                                    deployment,
-                                    policy.retire_offline,
-                                    policy.retire_offline_after_seconds.map(|value| value.0),
-                                    policy.retire_provisioned,
-                                ],
-                            )?;
-                        }
+    let tenant_id = store.tenant_id().to_owned();
+    store
+        .mutate("rpc.instancePolicy.set", identity, input, now, |tx| {
+            let tenant_id = tenant_id.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::require_administration(
+                    tx.conn(),
+                    &identity.actor,
+                    Administration::ManagePrincipals,
+                )
+                .await?;
+                let deployment = input
+                    .deployment_id
+                    .as_ref()
+                    .map(|id| requested_id(id, DEPLOYMENT_KINDS))
+                    .transpose()?;
+                match (&deployment, &input.installation) {
+                    (None, Some(policy)) => {
+                        let current = load_tenant_policy(tx.conn(), &tenant_id).await?;
+                        let updated = StoredTenantInstancePolicy {
+                            retire_offline: policy.retire_offline,
+                            retire_offline_after: policy.retire_offline_after_seconds.0,
+                            retire_provisioned: policy.retire_provisioned,
+                            retired_record_days: policy.retired_record_days.0,
+                            first_connect_grace: policy.first_connect_grace_seconds.0,
+                            secret_max_instances: policy.secret_max_instances.0,
+                            secret_enrollments_per_hour: policy.secret_enrollments_per_hour.0,
+                            revision: current.revision.saturating_add(1),
+                        };
+                        let encoded = serde_json::to_value(&updated)?;
+                        sqlx::query(
+                            "UPDATE trellis_platform.tenants \
+                             SET instance_policy_json = $2, \
+                                 updated_at = $3 \
+                             WHERE tenant_id = $1",
+                        )
+                        .bind(&tenant_id)
+                        .bind(&encoded)
+                        .bind(now)
+                        .execute(tx.conn())
+                        .await?;
+                    }
+                    (Some(deployment), None) => {
+                        read_policy(tx.conn(), &tenant_id, Some(deployment)).await?;
+                        let encoded = match &input.deployment {
+                            None => None,
+                            Some(policy) => {
+                                Some(serde_json::to_value(StoredDeploymentInstancePolicy {
+                                    retire_offline: policy.retire_offline,
+                                    retire_offline_after: policy
+                                        .retire_offline_after_seconds
+                                        .map(|value| value.0),
+                                    retire_provisioned: policy.retire_provisioned,
+                                })?)
+                            }
+                        };
+                        sqlx::query(
+                            "UPDATE trellis_platform.deployments \
+                             SET instance_policy_json = $2 \
+                             WHERE deployment_id = $1",
+                        )
+                        .bind(deployment)
+                        .bind(&encoded)
+                        .execute(tx.conn())
+                        .await?;
+                    }
+                    _ => {
+                        return Err(AuthError::Invalid(
+                            "give `installation` without a deployment, or `deployment` with one"
+                                .into(),
+                        ))
                     }
                 }
-                _ => {
-                    return Err(AuthError::Invalid(
-                        "give `installation` without a deployment, or `deployment` with one".into(),
-                    ))
-                }
-            }
-            audit(
-                connection,
-                Some(&identity.actor),
-                "instancePolicy.changed",
-                deployment.as_deref().unwrap_or("installation"),
-                &serde_json::to_value(input)?,
-                now,
-            )?;
-            read_policy(connection, deployment.as_deref())
-        },
-    )
+                audit(
+                    tx,
+                    Some(&tenant_id),
+                    Some(&identity.actor),
+                    "instancePolicy.changed",
+                    deployment.as_deref().unwrap_or("installation"),
+                    &serde_json::to_value(input)?,
+                    now,
+                )
+                .await?;
+                read_policy(tx.conn(), &tenant_id, deployment.as_deref()).await
+            })
+        })
+        .await
 }
 
 /// Why an enrollment was not accepted.
@@ -833,29 +997,9 @@ pub(super) async fn http_enroll(
     axum::Json(body): axum::Json<Value>,
 ) -> axum::response::Response {
     use axum::{http::StatusCode, response::IntoResponse};
-    let mut target_engine = Arc::clone(&engine);
-    let mut store = Arc::clone(&engine.server.store().authority);
-    let saved = Arc::clone(&store);
+    let store = Arc::clone(&engine.server.store().authority);
     let now = crate::clock::unix_now();
-    let fallback_body = engine.tenant_cells().map(|_| body.clone());
-    let mut enrolled = blocking(move || Ok::<_, AuthError>(enroll(&saved, body, now))).await;
-    if matches!(enrolled, Ok(Ok(Err(Refusal::Invalid | Refusal::Unknown)))) {
-        if let (Some(cells), Some(body)) = (engine.tenant_cells(), fallback_body) {
-            for cell in cells.all() {
-                let cell_store = Arc::clone(&cell.store);
-                let attempt_body = body.clone();
-                let attempt =
-                    blocking(move || Ok::<_, AuthError>(enroll(&cell_store, attempt_body, now)))
-                        .await;
-                if !matches!(attempt, Ok(Ok(Err(Refusal::Invalid | Refusal::Unknown)))) {
-                    enrolled = attempt;
-                    target_engine = Arc::clone(&cell.oauth);
-                    store = Arc::clone(&cell.store);
-                    break;
-                }
-            }
-        }
-    }
+    let enrolled = enroll(&store, body, now).await;
     let refuse = |status: StatusCode, code: &str| {
         (status, axum::Json(json!({"error": {"code": code}}))).into_response()
     };
@@ -871,8 +1015,8 @@ pub(super) async fn http_enroll(
             .into_response()
     };
     let response = match enrolled {
-        Ok(Ok(Ok(response))) => response,
-        Ok(Ok(Err(refusal))) => {
+        Ok(Ok(response)) => response,
+        Ok(Err(refusal)) => {
             return match refusal {
                 Refusal::Invalid => refuse(StatusCode::BAD_REQUEST, "invalid_request"),
                 Refusal::Clock => refuse(StatusCode::BAD_REQUEST, "clock_skew"),
@@ -884,13 +1028,13 @@ pub(super) async fn http_enroll(
                 Refusal::Refused(code) => refuse(StatusCode::FORBIDDEN, code),
             }
         }
-        Ok(Err(error)) | Err(error) => {
+        Err(error) => {
             return unavailable("could not enroll the service instance", &error);
         }
     };
     // The instance's resources are ready before it connects, as for a
     // provisioned one. A retry of a lost response resumes this.
-    let Some(operational) = target_engine.operational() else {
+    let Some(operational) = engine.operational() else {
         return unavailable(
             "could not prepare the enrolled instance's resources",
             &"Trellis is not connected to NATS",
@@ -910,7 +1054,7 @@ pub(super) async fn http_enroll(
 }
 
 fn verify_signed(
-    store: &SqliteAuthorizationStore,
+    store: &PostgresAuthorizationStore,
     body: &Value,
     public_key: &str,
     key_id: &str,
@@ -956,8 +1100,8 @@ fn verify_signed(
 
 /// Check, then register, one enrollment in a single transaction. A refusal
 /// for a known secret commits its audit entry.
-fn enroll(
-    store: &SqliteAuthorizationStore,
+async fn enroll(
+    store: &PostgresAuthorizationStore,
     body: Value,
     now: i64,
 ) -> Result<Result<AuthServiceEnrollmentResponse, Refusal>, AuthError> {
@@ -992,214 +1136,364 @@ fn enroll(
     };
     let hash = URL_SAFE_NO_PAD.encode(Sha256::digest(text.as_bytes()));
     let key_id = input.identity_key_id.to_string();
-    store.transaction(|connection| {
-        type SecretRow = (String, String, Option<i64>, u32, u32, bool, Option<i64>);
-        let secret: Option<SecretRow> = connection
-            .query_row(
-                "SELECT secret_id,deployment_id,expires_at,max_instances,\
-                enrollments_per_hour,current_build_only,revoked_at \
-                FROM auth_enrollment_secrets WHERE secret_hash=?1",
-                [&hash],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((secret, deployment, expires, cap, rate, current_only, revoked)) =
-            secret.filter(|secret| secret.0 == named)
-        else {
-            return Ok(Err(Refusal::Unknown));
-        };
-        // A retry for a key this secret already enrolled gets its instance
-        // back before any limit is checked, so a lost response is recoverable.
-        let known: Option<(String, Option<String>, String, String)> = connection
-            .query_row(
-                "SELECT i.instance_id,i.enrollment_secret_id,p.state,i.title \
-                FROM auth_provisioned_identities p JOIN auth_instances i USING(instance_id) \
-                WHERE p.identity_key_id=?1",
-                [&key_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()?;
-        if let Some((instance, enrolled_by, state, title)) = known {
-            if enrolled_by.as_deref() == Some(secret.as_str()) && state == "active" {
-                return Ok(Ok(AuthServiceEnrollmentResponse {
-                    instance_id: ulid(&instance)?,
-                    deployment_id: ulid(&deployment)?,
-                    title: title.into(),
-                    extra: Default::default(),
-                }));
-            }
-            return Ok(Err(Refusal::KeyInUse));
-        }
-        let elsewhere: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_identity_tombstones WHERE identity_key_id=?1) \
-            OR EXISTS(SELECT 1 FROM auth_service_claims WHERE identity_key_id=?1)",
-            [&key_id],
-            |row| row.get(0),
-        )?;
-        if elsewhere {
-            return Ok(Err(Refusal::KeyInUse));
-        }
-        let refuse = |reason: &'static str| -> Result<Result<_, Refusal>, AuthError> {
-            audit(
-                connection,
-                None,
-                "instance.enrollmentRefused",
-                &secret,
-                &json!({
-                    "reason": reason,
-                    "secretId": secret,
-                    "deploymentId": deployment,
-                    "participantId": input.participant_id,
-                    "participantDigest": input.participant_digest.as_str(),
-                    "title": input.title.as_str(),
-                }),
-                now,
-            )?;
-            Ok(Err(Refusal::Refused(reason)))
-        };
-        if revoked.is_some() {
-            return refuse("revoked");
-        }
-        if expires.is_some_and(|expires| expires <= now) {
-            return refuse("expired");
-        }
-        let recent: u32 = connection.query_row(
-            "SELECT count(*) FROM auth_instances WHERE enrollment_secret_id=?1 AND created_at>?2",
-            params![secret, now - 3600],
-            |row| row.get(0),
-        )?;
-        if recent >= rate {
-            return refuse("rate_limited");
-        }
-        let target: Option<(String, String, Option<i64>)> = connection
-            .query_row(
-                "SELECT d.state,d.participant_id,d.expires_at FROM auth_deployments d \
-                WHERE d.deployment_id=?1",
-                [&deployment],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        let Some((state, participant, deployment_expiry)) = target else {
-            return refuse("deployment_disabled");
-        };
-        if state != "active" || deployment_expiry.is_some_and(|expiry| expiry <= now) {
-            return refuse("deployment_disabled");
-        }
-        if participant != input.participant_id {
-            return refuse("participant_mismatch");
-        }
-        if current_only {
-            let installed: String = connection.query_row(
-                "SELECT p.participant_digest FROM auth_deployment_bindings b \
-                JOIN auth_installed_participants p \
-                ON p.participant_id=?2 AND p.revision=b.installed_revision \
-                WHERE b.deployment_id=?1",
-                params![deployment, participant],
-                |row| row.get(0),
-            )?;
-            if installed != input.participant_digest.as_str() {
-                return refuse("build_mismatch");
-            }
-        }
-        // The cap is checked, and a slot made, in the transaction that creates
-        // the instance, so two enrollments cannot both take the last slot.
-        let live: u32 = connection.query_row(
-            "SELECT count(*) FROM auth_instances \
-            WHERE enrollment_secret_id=?1 AND state IN ('active','disabled')",
-            [&secret],
-            |row| row.get(0),
-        )?;
-        // A cap lowered below the roster admits nothing until the roster
-        // drains to it; at the cap a new key replaces one offline instance.
-        if live > cap {
-            return refuse("instance_limit");
-        }
-        if live == cap {
-            let grace: i64 = connection.query_row(
-                "SELECT first_connect_grace FROM auth_instance_policy",
-                [],
-                |row| row.get(0),
-            )?;
-            // The instance offline longest, never one that is connected or one
-            // enrolled within the grace period that has not connected yet.
-            let replaceable: Option<String> = connection
-                .query_row(
-                    "SELECT i.instance_id FROM auth_instances i \
-                    WHERE i.enrollment_secret_id=?1 AND i.state IN ('active','disabled') \
-                    AND NOT EXISTS(SELECT 1 FROM auth_attachments a \
-                        JOIN auth_authorization_sessions s USING(authorization_session_id) \
-                        WHERE s.principal_id=i.principal_id AND a.state IN ('pending','admitted')) \
-                    AND NOT (i.last_seen_at IS NULL AND i.created_at>?2) \
-                    ORDER BY coalesce(i.last_seen_at,i.created_at),i.instance_id LIMIT 1",
-                    params![secret, now - grace],
-                    |row| row.get(0),
+    store
+        .transaction("service_enroll", |tx| {
+            let input = input.clone();
+            let named = named.clone();
+            let hash = hash.clone();
+            let key_id = key_id.clone();
+            Box::pin(async move {
+                type SecretRow = (
+                    String,
+                    String,
+                    String,
+                    Option<i64>,
+                    Option<i64>,
+                    Option<i64>,
+                    bool,
+                    Option<i64>,
+                );
+                let secret: Option<SecretRow> = sqlx::query_as(
+                    "SELECT secret_id, tenant_id, deployment_id, expires_at, max_instances, \
+                            enrollments_per_hour, current_build_only, revoked_at \
+                     FROM trellis_platform.enrollment_secrets \
+                     WHERE secret_hash = $1 \
+                       AND kind = 'service'",
                 )
-                .optional()?;
-            let Some(replaced) = replaceable else {
-                return refuse("instance_limit");
-            };
-            retire_in(connection, &replaced, "replaced", now)?;
-        }
-        let created = SqliteAuthorizationStore::provision_instance_in_transaction(
-            connection,
-            &deployment,
-            Some(input.identity_public_key.as_str()),
-            input.title.trim(),
-            None,
-            now,
-        )?;
-        connection.execute(
-            "UPDATE auth_instances SET enrollment_secret_id=?2 WHERE instance_id=?1",
-            params![created.instance_id, secret],
-        )?;
-        let retire_own = super::policy::capability(connection, RETIRE_OWN_CAPABILITY)?;
-        connection.execute(
-            "INSERT INTO auth_direct_capabilities(grant_id,principal_id,capability_id,\
-            capability_generation,revision,expires_at,created_at) VALUES(?1,?2,?3,?4,1,?5,?6)",
-            params![
-                IdKind::Grant.generate(),
-                created.principal_id,
-                RETIRE_OWN_CAPABILITY,
-                retire_own.identity_generation.get(),
-                deployment_expiry,
-                now
-            ],
-        )?;
-        connection.execute(
-            "UPDATE auth_enrollment_secrets SET last_used_at=?2 WHERE secret_id=?1",
-            params![secret, now],
-        )?;
-        audit(
-            connection,
-            None,
-            "instance.enrolled",
-            &created.instance_id,
-            &json!({
-                "deploymentId": deployment,
-                "instanceId": created.instance_id,
-                "secretId": secret,
-                "identityKeyId": key_id,
-                "title": input.title.trim(),
-            }),
-            now,
-        )?;
-        Ok(Ok(AuthServiceEnrollmentResponse {
-            instance_id: ulid(&created.instance_id)?,
-            deployment_id: ulid(&deployment)?,
-            title: input.title.trim().to_owned().into(),
-            extra: Default::default(),
-        }))
-    })
+                .bind(&hash)
+                .fetch_optional(tx.conn())
+                .await?;
+                let Some((
+                    secret,
+                    tenant_id,
+                    deployment,
+                    expires,
+                    cap,
+                    rate,
+                    current_only,
+                    revoked,
+                )) = secret.filter(|secret| secret.0 == named)
+                else {
+                    return Ok(Err(Refusal::Unknown));
+                };
+                let cap = cap.unwrap_or(20);
+                let rate = rate.unwrap_or(100);
+                // A retry for a key this secret already enrolled gets its instance
+                // back before any limit is checked, so a lost response is recoverable.
+                let known: Option<(String, Option<String>, Option<String>, String)> =
+                    sqlx::query_as(
+                        "SELECT instance_id, enrollment_secret_id, identity_state, title \
+                     FROM trellis_platform.instances \
+                     WHERE identity_key_id = $1",
+                    )
+                    .bind(&key_id)
+                    .fetch_optional(tx.conn())
+                    .await?;
+                if let Some((instance, enrolled_by, state, title)) = known {
+                    if enrolled_by.as_deref() == Some(secret.as_str())
+                        && state.as_deref() == Some("active")
+                    {
+                        return Ok(Ok(AuthServiceEnrollmentResponse {
+                            instance_id: ulid(&instance)?,
+                            deployment_id: ulid(&deployment)?,
+                            title: title.into(),
+                            extra: Default::default(),
+                        }));
+                    }
+                    return Ok(Err(Refusal::KeyInUse));
+                }
+                let elsewhere: bool = sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                         SELECT 1 FROM trellis_platform.identity_tombstones \
+                         WHERE identity_key_id = $1 \
+                     ) OR EXISTS( \
+                         SELECT 1 FROM trellis_platform.service_claims \
+                         WHERE identity_key_id = $1 \
+                     )",
+                )
+                .bind(&key_id)
+                .fetch_one(tx.conn())
+                .await?;
+                if elsewhere {
+                    return Ok(Err(Refusal::KeyInUse));
+                }
+                let refusal_payload = |reason: &'static str| {
+                    json!({
+                        "reason": reason,
+                        "secretId": secret,
+                        "deploymentId": deployment,
+                        "participantId": input.participant_id,
+                        "participantDigest": input.participant_digest.as_str(),
+                        "title": input.title.as_str(),
+                    })
+                };
+                if revoked.is_some() {
+                    audit(
+                        tx,
+                        Some(&tenant_id),
+                        None,
+                        "instance.enrollmentRefused",
+                        &secret,
+                        &refusal_payload("revoked"),
+                        now,
+                    )
+                    .await?;
+                    return Ok(Err(Refusal::Refused("revoked")));
+                }
+                if expires.is_some_and(|expires| expires <= now) {
+                    audit(
+                        tx,
+                        Some(&tenant_id),
+                        None,
+                        "instance.enrollmentRefused",
+                        &secret,
+                        &refusal_payload("expired"),
+                        now,
+                    )
+                    .await?;
+                    return Ok(Err(Refusal::Refused("expired")));
+                }
+                let recent: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) \
+                     FROM trellis_platform.instances \
+                     WHERE enrollment_secret_id = $1 \
+                       AND created_at > $2",
+                )
+                .bind(&secret)
+                .bind(now - 3600)
+                .fetch_one(tx.conn())
+                .await?;
+                if recent >= rate {
+                    audit(
+                        tx,
+                        Some(&tenant_id),
+                        None,
+                        "instance.enrollmentRefused",
+                        &secret,
+                        &refusal_payload("rate_limited"),
+                        now,
+                    )
+                    .await?;
+                    return Ok(Err(Refusal::Refused("rate_limited")));
+                }
+                let target: Option<(String, String, Option<i64>, Option<i64>)> = sqlx::query_as(
+                    "SELECT state, participant_id, expires_at, binding_installed_revision \
+                     FROM trellis_platform.deployments \
+                     WHERE deployment_id = $1",
+                )
+                .bind(&deployment)
+                .fetch_optional(tx.conn())
+                .await?;
+                let Some((state, participant, deployment_expiry, binding_rev)) = target else {
+                    audit(
+                        tx,
+                        Some(&tenant_id),
+                        None,
+                        "instance.enrollmentRefused",
+                        &secret,
+                        &refusal_payload("deployment_disabled"),
+                        now,
+                    )
+                    .await?;
+                    return Ok(Err(Refusal::Refused("deployment_disabled")));
+                };
+                if state != "active" || deployment_expiry.is_some_and(|expiry| expiry <= now) {
+                    audit(
+                        tx,
+                        Some(&tenant_id),
+                        None,
+                        "instance.enrollmentRefused",
+                        &secret,
+                        &refusal_payload("deployment_disabled"),
+                        now,
+                    )
+                    .await?;
+                    return Ok(Err(Refusal::Refused("deployment_disabled")));
+                }
+                if participant != input.participant_id {
+                    audit(
+                        tx,
+                        Some(&tenant_id),
+                        None,
+                        "instance.enrollmentRefused",
+                        &secret,
+                        &refusal_payload("participant_mismatch"),
+                        now,
+                    )
+                    .await?;
+                    return Ok(Err(Refusal::Refused("participant_mismatch")));
+                }
+                if current_only {
+                    let installed: Option<String> = sqlx::query_scalar(
+                        "SELECT participant_digest \
+                         FROM trellis_platform.installed_participants \
+                         WHERE tenant_id = $1 \
+                           AND participant_id = $2 \
+                           AND revision = $3",
+                    )
+                    .bind(&tenant_id)
+                    .bind(&participant)
+                    .bind(binding_rev)
+                    .fetch_optional(tx.conn())
+                    .await?;
+                    if installed.as_deref() != Some(input.participant_digest.as_str()) {
+                        audit(
+                            tx,
+                            Some(&tenant_id),
+                            None,
+                            "instance.enrollmentRefused",
+                            &secret,
+                            &refusal_payload("build_mismatch"),
+                            now,
+                        )
+                        .await?;
+                        return Ok(Err(Refusal::Refused("build_mismatch")));
+                    }
+                }
+                // The cap is checked, and a slot made, in the transaction that creates
+                // the instance, so two enrollments cannot both take the last slot.
+                let live: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) \
+                     FROM trellis_platform.instances \
+                     WHERE enrollment_secret_id = $1 \
+                       AND state IN ('active', 'disabled')",
+                )
+                .bind(&secret)
+                .fetch_one(tx.conn())
+                .await?;
+                // A cap lowered below the roster admits nothing until the roster
+                // drains to it; at the cap a new key replaces one offline instance.
+                if live > cap {
+                    audit(
+                        tx,
+                        Some(&tenant_id),
+                        None,
+                        "instance.enrollmentRefused",
+                        &secret,
+                        &refusal_payload("instance_limit"),
+                        now,
+                    )
+                    .await?;
+                    return Ok(Err(Refusal::Refused("instance_limit")));
+                }
+                if live == cap {
+                    let policy = load_tenant_policy(tx.conn(), &tenant_id).await?;
+                    let grace = i64::from(policy.first_connect_grace);
+                    // The instance offline longest, never one that is connected or one
+                    // enrolled within the grace period that has not connected yet.
+                    let replaceable: Option<String> = sqlx::query_scalar(
+                        "SELECT i.instance_id \
+                         FROM trellis_platform.instances i \
+                         WHERE i.enrollment_secret_id = $1 \
+                           AND i.state IN ('active', 'disabled') \
+                           AND NOT EXISTS( \
+                               SELECT 1 \
+                               FROM trellis_platform.attachments a \
+                               JOIN trellis_platform.authorization_sessions s \
+                                 ON s.authorization_session_id = a.authorization_session_id \
+                               WHERE s.principal_id = i.principal_id \
+                                 AND a.state IN ('pending', 'admitted') \
+                           ) \
+                           AND NOT (i.last_seen_at IS NULL AND i.created_at > $2) \
+                         ORDER BY COALESCE(i.last_seen_at, i.created_at), i.instance_id \
+                         LIMIT 1",
+                    )
+                    .bind(&secret)
+                    .bind(now - grace)
+                    .fetch_optional(tx.conn())
+                    .await?;
+                    let Some(replaced) = replaceable else {
+                        audit(
+                            tx,
+                            Some(&tenant_id),
+                            None,
+                            "instance.enrollmentRefused",
+                            &secret,
+                            &refusal_payload("instance_limit"),
+                            now,
+                        )
+                        .await?;
+                        return Ok(Err(Refusal::Refused("instance_limit")));
+                    };
+                    retire_in(tx, &replaced, "replaced", now).await?;
+                }
+                let created = PostgresAuthorizationStore::provision_instance_in_transaction(
+                    tx,
+                    &deployment,
+                    Some(input.identity_public_key.as_str()),
+                    input.title.trim(),
+                    None,
+                    now,
+                )
+                .await?;
+                sqlx::query(
+                    "UPDATE trellis_platform.instances \
+                     SET enrollment_secret_id = $2 \
+                     WHERE instance_id = $1",
+                )
+                .bind(&created.instance_id)
+                .bind(&secret)
+                .execute(tx.conn())
+                .await?;
+                let retire_own =
+                    super::policy::capability(tx.conn(), RETIRE_OWN_CAPABILITY).await?;
+                let cap_gen = i64::try_from(retire_own.identity_generation.get())
+                    .map_err(|_| AuthError::Unavailable)?;
+                sqlx::query(
+                    "INSERT INTO trellis_platform.direct_capabilities ( \
+                         grant_id, tenant_id, principal_id, capability_tenant_id, \
+                         capability_id, capability_generation, revision, expires_at, created_at \
+                     ) \
+                     VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8) \
+                     ON CONFLICT ( \
+                         tenant_id, principal_id, capability_tenant_id, \
+                         capability_id, capability_generation \
+                     ) DO NOTHING",
+                )
+                .bind(IdKind::Grant.generate())
+                .bind(&tenant_id)
+                .bind(&created.principal_id)
+                .bind(SYSTEM_TENANT_ID)
+                .bind(RETIRE_OWN_CAPABILITY)
+                .bind(cap_gen)
+                .bind(deployment_expiry)
+                .bind(now)
+                .execute(tx.conn())
+                .await?;
+                sqlx::query(
+                    "UPDATE trellis_platform.enrollment_secrets \
+                     SET last_used_at = $2 \
+                     WHERE secret_id = $1",
+                )
+                .bind(&secret)
+                .bind(now)
+                .execute(tx.conn())
+                .await?;
+                audit(
+                    tx,
+                    Some(&tenant_id),
+                    None,
+                    "instance.enrolled",
+                    &created.instance_id,
+                    &json!({
+                        "deploymentId": deployment,
+                        "instanceId": created.instance_id,
+                        "secretId": secret,
+                        "identityKeyId": key_id,
+                        "title": input.title.trim(),
+                    }),
+                    now,
+                )
+                .await?;
+                Ok(Ok(AuthServiceEnrollmentResponse {
+                    instance_id: ulid(&created.instance_id)?,
+                    deployment_id: ulid(&deployment)?,
+                    title: input.title.trim().to_owned().into(),
+                    extra: Default::default(),
+                }))
+            })
+        })
+        .await
 }
 
 /// `POST /auth/service/identity`: tell the process holding a key what became
@@ -1211,43 +1505,19 @@ pub(super) async fn http_identity_status(
     use axum::{http::StatusCode, response::IntoResponse};
     let store = Arc::clone(&engine.server.store().authority);
     let now = crate::clock::unix_now();
-    let fallback_body = engine.tenant_cells().map(|_| body.clone());
-    let mut status = blocking(move || Ok::<_, AuthError>(identity_status(&store, body, now))).await;
-    if matches!(
-        status,
-        Ok(Ok(Ok(AuthServiceIdentityState::Unregistered))) | Ok(Ok(Err(Refusal::Invalid)))
-    ) {
-        if let (Some(cells), Some(body)) = (engine.tenant_cells(), fallback_body) {
-            for cell in cells.all() {
-                let cell_store = Arc::clone(&cell.store);
-                let attempt_body = body.clone();
-                let attempt = blocking(move || {
-                    Ok::<_, AuthError>(identity_status(&cell_store, attempt_body, now))
-                })
-                .await;
-                if !matches!(
-                    attempt,
-                    Ok(Ok(Ok(AuthServiceIdentityState::Unregistered)))
-                        | Ok(Ok(Err(Refusal::Invalid)))
-                ) {
-                    status = attempt;
-                    break;
-                }
-            }
-        }
-    }
+    let status = identity_status(&store, body, now).await;
     let refuse = |status: StatusCode, code: &str| {
         (status, axum::Json(json!({"error": {"code": code}}))).into_response()
     };
     match status {
-        Ok(Ok(Ok(state))) => axum::Json(AuthServiceIdentityStatusResponse {
+        Ok(Ok(state)) => axum::Json(AuthServiceIdentityStatusResponse {
             state,
             extra: Default::default(),
         })
         .into_response(),
-        Ok(Ok(Err(Refusal::Clock))) => refuse(StatusCode::BAD_REQUEST, "clock_skew"),
-        Ok(Ok(Err(_))) => refuse(StatusCode::BAD_REQUEST, "invalid_request"),
-        Ok(Err(cause)) | Err(cause) => {
+        Ok(Err(Refusal::Clock)) => refuse(StatusCode::BAD_REQUEST, "clock_skew"),
+        Ok(Err(_)) => refuse(StatusCode::BAD_REQUEST, "invalid_request"),
+        Err(cause) => {
             crate::http_failure::record("could not read the service identity's status", cause);
             let reference = crate::http_failure::reference("unavailable");
             (
@@ -1259,8 +1529,8 @@ pub(super) async fn http_identity_status(
     }
 }
 
-fn identity_status(
-    store: &SqliteAuthorizationStore,
+async fn identity_status(
+    store: &PostgresAuthorizationStore,
     body: Value,
     now: i64,
 ) -> Result<Result<AuthServiceIdentityState, Refusal>, AuthError> {
@@ -1281,54 +1551,57 @@ fn identity_status(
         return Ok(Err(refusal));
     }
     let key = input.identity_key_id.to_string();
-    store.read(|connection| {
-        let current: Option<(String, String, String, String)> = connection
-            .query_row(
-                "SELECT k.state,i.state,d.state,p.state FROM auth_provisioned_identities k \
-                JOIN auth_instances i USING(instance_id) \
-                JOIN auth_deployments d ON d.deployment_id=i.deployment_id \
-                JOIN auth_principals p ON p.principal_id=i.principal_id \
-                WHERE k.identity_key_id=?1 AND k.kind='service'",
-                [&key],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()?;
-        if let Some((key_state, instance, deployment, principal)) = current {
-            return Ok(Ok(match () {
-                () if instance == "retired" => AuthServiceIdentityState::Retired,
-                () if key_state != "active" || instance == "revoked" || deployment == "revoked" => {
-                    AuthServiceIdentityState::Removed
-                }
-                () if instance == "active" && deployment == "active" && principal == "active" => {
-                    AuthServiceIdentityState::Active
-                }
-                () => AuthServiceIdentityState::Disabled,
-            }));
-        }
-        let outcome: Option<String> = connection
-            .query_row(
-                "SELECT outcome FROM auth_identity_tombstones \
-                WHERE identity_key_id=?1 AND kind='service'",
-                [&key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(Ok(match outcome.as_deref() {
-            Some("removed") => AuthServiceIdentityState::Removed,
-            Some(_) => AuthServiceIdentityState::Retired,
-            None => AuthServiceIdentityState::Unregistered,
-        }))
-    })
+    let mut conn = store.pool().acquire().await?;
+    let current: Option<(Option<String>, String, String, String)> = sqlx::query_as(
+        "SELECT i.identity_state, i.state, d.state, p.state \
+         FROM trellis_platform.instances i \
+         JOIN trellis_platform.deployments d ON d.deployment_id = i.deployment_id \
+         JOIN trellis_platform.principals p ON p.principal_id = i.principal_id \
+         WHERE i.identity_key_id = $1 \
+           AND i.kind = 'service'",
+    )
+    .bind(&key)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((key_state, instance, deployment, principal)) = current {
+        return Ok(Ok(match () {
+            () if instance == "retired" => AuthServiceIdentityState::Retired,
+            () if key_state.as_deref() != Some("active")
+                || instance == "revoked"
+                || deployment == "revoked" =>
+            {
+                AuthServiceIdentityState::Removed
+            }
+            () if instance == "active" && deployment == "active" && principal == "active" => {
+                AuthServiceIdentityState::Active
+            }
+            () => AuthServiceIdentityState::Disabled,
+        }));
+    }
+    let outcome: Option<String> = sqlx::query_scalar(
+        "SELECT outcome \
+         FROM trellis_platform.identity_tombstones \
+         WHERE identity_key_id = $1 \
+           AND kind = 'service'",
+    )
+    .bind(&key)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(Ok(match outcome.as_deref() {
+        Some("removed") => AuthServiceIdentityState::Removed,
+        Some(_) => AuthServiceIdentityState::Retired,
+        None => AuthServiceIdentityState::Unregistered,
+    }))
 }
 
-impl SqliteAuthorizationStore {
+impl PostgresAuthorizationStore {
     /// Retire service instances that stayed offline past their deployment's
     /// retirement period. Instances of a disabled deployment are skipped, and
     /// a re-enabled deployment's instances count from when it was enabled.
     /// Nothing is retired before `quiet_until`, so after Auth restarts the
     /// processes that were connected have time to come back. Returns how many
     /// were retired.
-    pub(crate) fn retire_offline_instances(
+    pub(crate) async fn retire_offline_instances(
         &self,
         now: i64,
         quiet_until: i64,
@@ -1336,80 +1609,120 @@ impl SqliteAuthorizationStore {
         if now < quiet_until {
             return Ok(0);
         }
-        self.transaction(|connection| {
-            let due = connection
-                .prepare(
-                    "SELECT i.instance_id FROM auth_instances i \
-                    JOIN auth_deployments d USING(deployment_id) \
-                    JOIN auth_instance_policy g \
-                    LEFT JOIN auth_deployment_instance_policies p \
-                        ON p.deployment_id=i.deployment_id \
-                    WHERE i.state IN ('active','disabled') \
-                    AND d.state='active' AND d.participant_kind='service' \
-                    AND coalesce(p.retire_offline,g.retire_offline)=1 \
-                    AND (i.enrollment_secret_id IS NOT NULL \
-                        OR coalesce(p.retire_provisioned,g.retire_provisioned)=1) \
-                    AND max(coalesce(i.last_seen_at,i.created_at),coalesce(d.enabled_at,0)) \
-                        <=?1-coalesce(p.retire_offline_after,g.retire_offline_after) \
-                    AND NOT EXISTS(SELECT 1 FROM auth_attachments a \
-                        JOIN auth_authorization_sessions s USING(authorization_session_id) \
-                        WHERE s.principal_id=i.principal_id AND a.state IN ('pending','admitted')) \
-                    ORDER BY i.instance_id LIMIT ?2",
-                )?
-                .query_map(params![now, BATCH], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for instance in &due {
-                retire_in(connection, instance, "offline", now)?;
-            }
-            Ok(due.len())
+        self.transaction("retire_offline_instances", |tx| {
+            Box::pin(async move {
+                let due: Vec<String> = sqlx::query_scalar(
+                    "SELECT i.instance_id \
+                 FROM trellis_platform.instances i \
+                 JOIN trellis_platform.deployments d ON d.deployment_id = i.deployment_id \
+                 JOIN trellis_platform.tenants t ON t.tenant_id = d.tenant_id \
+                 WHERE i.state IN ('active', 'disabled') \
+                   AND d.state = 'active' \
+                   AND d.participant_kind = 'service' \
+                   AND COALESCE( \
+                       (d.instance_policy_json->>'retireOffline')::boolean, \
+                       (t.instance_policy_json->>'retireOffline')::boolean, \
+                       TRUE \
+                   ) = TRUE \
+                   AND ( \
+                       i.enrollment_secret_id IS NOT NULL \
+                       OR COALESCE( \
+                           (d.instance_policy_json->>'retireProvisioned')::boolean, \
+                           (t.instance_policy_json->>'retireProvisioned')::boolean, \
+                           FALSE \
+                       ) = TRUE \
+                   ) \
+                   AND GREATEST(COALESCE(i.last_seen_at, i.created_at), COALESCE(d.enabled_at, 0)) \
+                       <= $1 - COALESCE( \
+                           (d.instance_policy_json->>'retireOfflineAfter')::bigint, \
+                           (t.instance_policy_json->>'retireOfflineAfter')::bigint, \
+                           86400 \
+                       ) \
+                   AND NOT EXISTS( \
+                       SELECT 1 \
+                       FROM trellis_platform.attachments a \
+                       JOIN trellis_platform.authorization_sessions s \
+                         ON s.authorization_session_id = a.authorization_session_id \
+                       WHERE s.principal_id = i.principal_id \
+                         AND a.state IN ('pending', 'admitted') \
+                   ) \
+                 ORDER BY i.instance_id \
+                 LIMIT $2",
+                )
+                .bind(now)
+                .bind(BATCH)
+                .fetch_all(tx.conn())
+                .await?;
+                for instance in &due {
+                    retire_in(tx, instance, "offline", now).await?;
+                }
+                Ok(due.len())
+            })
         })
+        .await
     }
 
     /// Delete the rows of service instances retired or removed longer ago than
     /// the installation keeps them, with their identity keys and settings
     /// overrides. Each key keeps its tombstone and the principal row stays.
     /// Returns how many instances were deleted.
-    pub(crate) fn clean_ended_instances(&self, now: i64) -> Result<usize, AuthError> {
-        self.transaction(|connection| {
-            let ended = connection
-                .prepare(
-                    "SELECT i.instance_id,i.state FROM auth_instances i \
-                    JOIN auth_deployments d USING(deployment_id) \
-                    JOIN auth_instance_policy g \
-                    WHERE d.participant_kind='service' \
-                    AND ((i.state='retired' AND i.retired_at<=?1-g.retired_record_days*86400) \
-                    OR (i.state='revoked' AND i.updated_at<=?1-g.retired_record_days*86400)) \
-                    ORDER BY i.instance_id LIMIT ?2",
-                )?
-                .query_map(params![now, BATCH], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+    pub(crate) async fn clean_ended_instances(&self, now: i64) -> Result<usize, AuthError> {
+        self.transaction("clean_ended_instances", |tx| Box::pin(async move {
+            let ended: Vec<(String, String)> = sqlx::query_as(
+                "SELECT i.instance_id, i.state \
+                 FROM trellis_platform.instances i \
+                 JOIN trellis_platform.deployments d ON d.deployment_id = i.deployment_id \
+                 JOIN trellis_platform.tenants t ON t.tenant_id = d.tenant_id \
+                 WHERE d.participant_kind = 'service' \
+                   AND ( \
+                       (i.state = 'retired' AND i.retired_at <= $1 - COALESCE((t.instance_policy_json->>'retiredRecordDays')::bigint, 30) * 86400) \
+                       OR (i.state = 'revoked' AND i.updated_at <= $1 - COALESCE((t.instance_policy_json->>'retiredRecordDays')::bigint, 30) * 86400) \
+                   ) \
+                 ORDER BY i.instance_id \
+                 LIMIT $2",
+            )
+            .bind(now)
+            .bind(BATCH)
+            .fetch_all(tx.conn())
+            .await?;
             for (instance, state) in &ended {
                 let outcome = if state == "retired" {
                     "retired"
                 } else {
                     "removed"
                 };
-                tombstone(connection, instance, outcome, now)?;
-                connection.execute(
-                    "DELETE FROM auth_instances WHERE instance_id=?1",
-                    [instance],
-                )?;
+                tombstone(tx.conn(), instance, outcome, now).await?;
+                sqlx::query("DELETE FROM trellis_platform.instances WHERE instance_id = $1")
+                    .bind(instance)
+                    .execute(tx.conn())
+                    .await?;
             }
             Ok(ended.len())
-        })
+        }))
+        .await
     }
 }
 
 /// Record that one of `principal`'s connections was admitted or closed, for
 /// the offline retirement clock.
-pub(super) fn seen(connection: &Connection, session: &str, now: i64) -> Result<(), AuthError> {
-    connection.execute(
-        "UPDATE auth_instances SET last_seen_at=?2 WHERE principal_id=(SELECT principal_id \
-        FROM auth_authorization_sessions WHERE authorization_session_id=?1)",
-        params![session, now],
-    )?;
+pub(super) async fn seen(
+    conn: &mut PgConnection,
+    session: &str,
+    now: i64,
+) -> Result<(), AuthError> {
+    sqlx::query(
+        "UPDATE trellis_platform.instances \
+         SET last_seen_at = $2 \
+         WHERE principal_id = ( \
+             SELECT principal_id \
+             FROM trellis_platform.authorization_sessions \
+             WHERE authorization_session_id = $1 \
+         )",
+    )
+    .bind(session)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 

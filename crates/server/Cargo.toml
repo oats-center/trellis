@@ -24,6 +24,7 @@ tracing-opentelemetry.workspace = true
 trellis-bootstrap = { path = "../bootstrap", version = "0.103.1" }
 trellis-self-update = { path = "../self-update" }
 trellis-local-nats = { path = "../local-nats", version = "0.103.1" }
+trellis-local-postgres = { path = "../local-postgres", version = "0.103.1" }
 trellis-runtime = { path = "../runtime", version = "0.103.1" }
 trellis-rs = { path = "../trellis", version = "0.103.1", features = ["telemetry-otlp"] }
 

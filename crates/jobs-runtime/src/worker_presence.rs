@@ -1,3 +1,5 @@
+//! Worker presence heartbeat projection and freshness helpers.
+
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -6,29 +8,40 @@ use time::OffsetDateTime;
 use trellis_rs::jobs::{JobsRuntime, WorkerHeartbeat, WORKER_HEARTBEATS_WILDCARD};
 use trellis_rs::service::ServerError;
 
-use crate::storage::{SqliteJobsStore, SqliteJobsStoreError};
+use crate::storage::{JobsStore, JobsStoreError};
 
+/// Durable JetStream consumer name for worker presence heartbeats.
 pub const WORKER_PRESENCE_CONSUMER_NAME: &str = "jobs-worker-presence-projector";
+/// Freshness window for worker presence heartbeats.
 pub const WORKER_PRESENCE_FRESH_FOR: Duration = Duration::from_secs(90);
 
+/// Projected worker registration heartbeat record.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerPresenceRecord {
+    /// Owning service name.
     pub service: String,
+    /// Job queue type name.
     pub job_type: String,
+    /// Worker instance ID.
     pub instance_id: String,
+    /// Optional advertised concurrency limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<u32>,
+    /// Optional worker software version.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Latest heartbeat RFC 3339 timestamp.
     pub heartbeat_at: String,
 }
 
+/// Handle to a running background worker presence projector task.
 pub struct WorkerPresenceProjectorHandle {
     task: Option<tokio::task::JoinHandle<Result<(), ServerError>>>,
 }
 
 impl WorkerPresenceProjectorHandle {
+    /// Aborts the background worker presence projector and waits for it to exit.
     pub async fn stop(self) {
         let Some(task) = self.task else {
             return;
@@ -37,6 +50,7 @@ impl WorkerPresenceProjectorHandle {
         let _ = task.await;
     }
 
+    /// Waits for the background worker presence projector to exit and returns its result.
     pub async fn wait(&mut self) -> Result<(), ServerError> {
         let Some(task) = self.task.as_mut() else {
             return Ok(());
@@ -54,6 +68,8 @@ impl WorkerPresenceProjectorHandle {
     }
 }
 
+/// Converts a wire [`WorkerHeartbeat`] into a [`WorkerPresenceRecord`].
+#[must_use]
 pub fn worker_presence_from_heartbeat(heartbeat: &WorkerHeartbeat) -> WorkerPresenceRecord {
     WorkerPresenceRecord {
         service: heartbeat.service.clone(),
@@ -65,6 +81,9 @@ pub fn worker_presence_from_heartbeat(heartbeat: &WorkerHeartbeat) -> WorkerPres
     }
 }
 
+/// Reduces a new worker presence heartbeat against the currently stored record,
+/// ignoring out-of-order older heartbeats.
+#[must_use]
 pub fn reduce_worker_presence(
     current: Option<&WorkerPresenceRecord>,
     next: &WorkerPresenceRecord,
@@ -79,14 +98,17 @@ pub fn reduce_worker_presence(
     }
 }
 
+/// Returns whether `record` is still fresh relative to `now`.
+#[must_use]
 pub fn worker_presence_is_fresh(record: &WorkerPresenceRecord, now: OffsetDateTime) -> bool {
     parse_timestamp(&record.heartbeat_at) >= now - WORKER_PRESENCE_FRESH_FOR
 }
 
+/// Starts the background worker presence projector loop.
 pub async fn start_worker_presence_projector(
     jobs_runtime: JobsRuntime,
     jobs_stream: String,
-    store: SqliteJobsStore,
+    store: JobsStore,
 ) -> Result<WorkerPresenceProjectorHandle, ServerError> {
     let mut messages = jobs_runtime
         .filtered_messages(
@@ -147,14 +169,13 @@ pub async fn start_worker_presence_projector(
                 }
             };
 
-            // A database another process holds locked, or a passing I/O
-            // error, fails the heartbeat; recording it again is harmless. One
-            // the store refuses for good is dropped, so the ones after it are
-            // recorded.
+            // Transient PostgreSQL failures retry the heartbeat; recording it
+            // again is idempotent. Permanent failures are dropped so subsequent
+            // heartbeats proceed.
             let recorded = trellis_runtime_support::retry(
                 trellis_runtime_support::Backoff::default(),
-                || std::future::ready(project_worker_heartbeat(&store, &heartbeat)),
-                |error: &SqliteJobsStoreError| {
+                || project_worker_heartbeat(&store, &heartbeat),
+                |error: &JobsStoreError| {
                     if error.database_unusable() {
                         trellis_runtime_support::Failure::Unusable
                     } else if error.transient() {
@@ -216,20 +237,23 @@ pub async fn start_worker_presence_projector(
     Ok(WorkerPresenceProjectorHandle { task: Some(task) })
 }
 
-pub fn project_worker_heartbeat(
-    store: &SqliteJobsStore,
+/// Projects one worker heartbeat into `store`, ignoring out-of-order older heartbeats.
+pub async fn project_worker_heartbeat(
+    store: &JobsStore,
     heartbeat: &WorkerHeartbeat,
-) -> Result<Option<WorkerPresenceRecord>, SqliteJobsStoreError> {
-    let current = store.get_worker_presence(
-        &heartbeat.service,
-        &heartbeat.job_type,
-        &heartbeat.instance_id,
-    )?;
+) -> Result<Option<WorkerPresenceRecord>, JobsStoreError> {
+    let current = store
+        .get_worker_presence(
+            &heartbeat.service,
+            &heartbeat.job_type,
+            &heartbeat.instance_id,
+        )
+        .await?;
     let next = worker_presence_from_heartbeat(heartbeat);
     let Some(next) = reduce_worker_presence(current.as_ref(), &next) else {
         return Ok(None);
     };
-    store.upsert_worker_presence(&next)?;
+    store.upsert_worker_presence(&next).await?;
     Ok(Some(next))
 }
 
@@ -276,14 +300,14 @@ fn heartbeat_matches_subject(
 #[cfg(test)]
 mod tests {
     use time::OffsetDateTime;
+    use trellis_rs::jobs::worker_heartbeat_subject;
     use trellis_rs::jobs::WorkerHeartbeat;
 
     use super::{
         heartbeat_matches_subject, parse_worker_heartbeat_subject, project_worker_heartbeat,
         WORKER_PRESENCE_FRESH_FOR,
     };
-    use crate::storage::SqliteJobsStore;
-    use trellis_rs::jobs::worker_heartbeat_subject;
+    use crate::storage::tests::test_store;
 
     #[test]
     fn parse_worker_heartbeat_subject_extracts_components() {
@@ -299,9 +323,9 @@ mod tests {
         assert_eq!(parsed.2, "instance-1");
     }
 
-    #[test]
-    fn project_worker_heartbeat_upserts_sql_presence_and_ignores_stale_heartbeat() {
-        let store = SqliteJobsStore::open_in_memory().expect("store should open");
+    #[tokio::test]
+    async fn project_worker_heartbeat_upserts_sql_presence_and_ignores_stale_heartbeat() {
+        let (_pool, store) = test_store().await;
         let fresh = WorkerHeartbeat {
             service: "documents".to_string(),
             job_type: "document-process".to_string(),
@@ -312,6 +336,7 @@ mod tests {
         };
 
         let projected = project_worker_heartbeat(&store, &fresh)
+            .await
             .expect("projection should succeed")
             .expect("fresh heartbeat should project");
         assert_eq!(projected.concurrency, Some(4));
@@ -322,6 +347,7 @@ mod tests {
             ..fresh
         };
         assert!(project_worker_heartbeat(&store, &stale)
+            .await
             .expect("projection should succeed")
             .is_none());
 
@@ -334,6 +360,7 @@ mod tests {
                 .expect("timestamp should parse"),
                 WORKER_PRESENCE_FRESH_FOR,
             )
+            .await
             .expect("fresh worker list should succeed");
         assert_eq!(workers.len(), 1);
         assert_eq!(workers[0].concurrency, Some(4));

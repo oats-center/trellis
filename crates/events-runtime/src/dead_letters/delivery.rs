@@ -663,11 +663,7 @@ pub async fn start_exhaustion_advisory_loop(
                     Err(DeliveryReportError::NotFound(_)) => {
                         let recorded = trellis_runtime_support::retry(
                             trellis_runtime_support::Backoff::default(),
-                            || {
-                                std::future::ready(
-                                    events_store.record_retention_gap(advisory.stream_sequence),
-                                )
-                            },
+                            || events_store.record_retention_gap(advisory.stream_sequence),
                             |error: &crate::storage::EventsStoreError| {
                                 if error.database_unusable() {
                                     trellis_runtime_support::Failure::Unusable

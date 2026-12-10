@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT COALESCE(MAX(sequence), 0) + 1 AS \"next_seq!\"\n        FROM trellis_jobs.jobs_events_projection\n        WHERE tenant_id = $1 AND service = $2 AND job_type = $3 AND id = $4\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "next_seq!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "dee82ea79ea63fa5be974043ab82e88e68a3d7567d20cfbe36f5bf377fa7ad45"
+}

@@ -1,8 +1,10 @@
 //! First-class Trellis Tenants CRUD, NATS account material, quotas, and ownership helpers.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use rusqlite::{params, OptionalExtension};
+use serde_json::Value;
+use sqlx::{PgConnection, PgPool};
+use tokio::sync::Mutex;
 use trellis_bootstrap::{TenantNatsAccount, TenantNatsQuotas};
 use trellis_protocol::model::IdKind;
 use trellis_rs::generated::{ParticipantDescriptor, Uint64};
@@ -13,19 +15,34 @@ use trellis_runtime_apis::{
 };
 
 use super::{
-    blocking,
     oauth::storage::OAuthStorage,
+    postgres::{
+        timestamp, AuthError, Mutation, PostgresAuthorizationStore,
+        DEFAULT_TENANT_ID as PG_DEFAULT_TENANT_ID, SYSTEM_TENANT_ID as PG_SYSTEM_TENANT_ID,
+    },
     rpc::{caller, mutation, rpc_error},
-    sqlite::{timestamp, AuthError, Connection, Mutation, SqliteAuthorizationStore},
     Administration, OAuthEngine,
 };
 
-pub(crate) const SYSTEM_TENANT_ID: &str = "system";
-pub(crate) const DEFAULT_TENANT_ID: &str = "default";
+pub(crate) const SYSTEM_TENANT_ID: &str = PG_SYSTEM_TENANT_ID;
+pub(crate) const DEFAULT_TENANT_ID: &str = PG_DEFAULT_TENANT_ID;
 
 const SEAL_NATS_ACCOUNT: &str = "tenantNatsAccount";
 const SEAL_NATS_SIGNING: &str = "tenantNatsSigning";
 const SEAL_NATS_USER: &str = "tenantNatsUser";
+
+static RECONCILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Serializes tenant NATS account reconciliation so concurrent tenant CRUD
+/// mutations never race on broker account JWT pushes (#263).
+pub(crate) async fn serialize_reconcile<F, Fut, T>(f: F) -> T
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let _guard = RECONCILE_LOCK.get_or_init(|| Mutex::new(())).lock().await;
+    f().await
+}
 
 /// Unsealed NATS account material and metadata for one non-default workspace tenant.
 #[derive(Clone)]
@@ -38,6 +55,8 @@ pub(crate) struct LoadedTenantNats {
     pub(crate) signing_seed: String,
     pub(crate) user_creds: String,
     pub(crate) quotas: TenantNatsQuotas,
+    /// Hash of the last NATS account JWT material pushed to the broker (#260).
+    pub(crate) applied_quotas_hash: Option<String>,
 }
 
 impl std::fmt::Debug for LoadedTenantNats {
@@ -48,8 +67,67 @@ impl std::fmt::Debug for LoadedTenantNats {
             .field("enabled", &self.enabled)
             .field("account_public_key", &self.account_public_key)
             .field("quotas", &self.quotas)
+            .field("applied_quotas_hash", &self.applied_quotas_hash)
             .finish_non_exhaustive()
     }
+}
+
+/// Loads the interrupted-restore stream ledger for `tenant_id` (#256).
+pub(crate) async fn load_restored_streams(
+    pool: &PgPool,
+    tenant_id: &str,
+) -> Result<serde_json::Map<String, Value>, AuthError> {
+    let val: Option<Value> = sqlx::query_scalar(
+        "SELECT restored_streams_json FROM trellis_platform.tenants WHERE tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(val.and_then(|v| v.as_object().cloned()).unwrap_or_default())
+}
+
+/// Records a restored JetStream stream entry in `tenants.restored_streams_json` (#256).
+pub(crate) async fn record_restored_stream(
+    pool: &PgPool,
+    tenant_id: &str,
+    stream_name: &str,
+    backup_id: &str,
+    restored_at: i64,
+) -> Result<(), AuthError> {
+    let patch = serde_json::json!({
+        stream_name: {
+            "backupId": backup_id,
+            "restoredAt": restored_at,
+        }
+    });
+    sqlx::query(
+        "UPDATE trellis_platform.tenants \
+         SET restored_streams_json = restored_streams_json || $2 \
+         WHERE tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .bind(patch)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Clears a stream entry from `tenants.restored_streams_json` after restore completes (#256).
+pub(crate) async fn clear_restored_stream(
+    pool: &PgPool,
+    tenant_id: &str,
+    stream_name: &str,
+) -> Result<(), AuthError> {
+    sqlx::query(
+        "UPDATE trellis_platform.tenants \
+         SET restored_streams_json = restored_streams_json - $2 \
+         WHERE tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .bind(stream_name)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Whether `participant_id` is a built-in Trellis control-plane participant
@@ -73,7 +151,7 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
         let store = Arc::clone(&engine.server.store().authority);
         async move {
             let actor = caller(&context, None).map_err(rpc_error)?;
-            let mut page = blocking(move || list_tenants(&store, &actor, &input))
+            let mut page = list_tenants(&store, &actor, &input)
                 .await
                 .map_err(rpc_error)?;
             if let Some(cells) = engine.tenant_cells() {
@@ -104,7 +182,7 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
         let store = Arc::clone(&engine.server.store().authority);
         async move {
             let actor = caller(&context, None).map_err(rpc_error)?;
-            let mut resp = blocking(move || get_tenant(&store, &actor, &input))
+            let mut resp = get_tenant(&store, &actor, &input)
                 .await
                 .map_err(rpc_error)?;
             if let Some(cells) = engine.tenant_cells() {
@@ -139,13 +217,11 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            let result = blocking(move || {
-                create_tenant(&storage, &identity, &input, crate::clock::unix_now())
-            })
-            .await
-            .map_err(rpc_error)?;
+            let result = create_tenant(&storage, &identity, &input, crate::clock::unix_now())
+                .await
+                .map_err(rpc_error)?;
             if let Some(cells) = engine.tenant_cells() {
-                if let Err(error) = cells.reconcile().await {
+                if let Err(error) = serialize_reconcile(|| cells.reconcile()).await {
                     tracing::warn!(%error, "failed to reconcile tenant cells after create");
                 }
             }
@@ -165,13 +241,11 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            let result = blocking(move || {
-                update_tenant(&store, &identity, &input, crate::clock::unix_now())
-            })
-            .await
-            .map_err(rpc_error)?;
+            let result = update_tenant(&store, &identity, &input, crate::clock::unix_now())
+                .await
+                .map_err(rpc_error)?;
             if let Some(cells) = engine.tenant_cells() {
-                if let Err(error) = cells.reconcile().await {
+                if let Err(error) = serialize_reconcile(|| cells.reconcile()).await {
                     tracing::warn!(%error, "failed to reconcile tenant cells after update");
                 }
             }
@@ -191,19 +265,17 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            let result = blocking(move || {
-                set_tenant_state(
-                    &store,
-                    &identity,
-                    &input,
-                    "active",
-                    crate::clock::unix_now(),
-                )
-            })
+            let result = set_tenant_state(
+                &store,
+                &identity,
+                &input,
+                "active",
+                crate::clock::unix_now(),
+            )
             .await
             .map_err(rpc_error)?;
             if let Some(cells) = engine.tenant_cells() {
-                if let Err(error) = cells.reconcile().await {
+                if let Err(error) = serialize_reconcile(|| cells.reconcile()).await {
                     tracing::warn!(%error, "failed to reconcile tenant cells after enable");
                 }
             }
@@ -223,19 +295,17 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            let result = blocking(move || {
-                set_tenant_state(
-                    &store,
-                    &identity,
-                    &input,
-                    "disabled",
-                    crate::clock::unix_now(),
-                )
-            })
+            let result = set_tenant_state(
+                &store,
+                &identity,
+                &input,
+                "disabled",
+                crate::clock::unix_now(),
+            )
             .await
             .map_err(rpc_error)?;
             if let Some(cells) = engine.tenant_cells() {
-                if let Err(error) = cells.reconcile().await {
+                if let Err(error) = serialize_reconcile(|| cells.reconcile()).await {
                     tracing::warn!(%error, "failed to reconcile tenant cells after disable");
                 }
             }
@@ -255,20 +325,11 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            let cells = engine.tenant_cells().cloned();
-            let result = blocking(move || {
-                delete_tenant_with_cells(
-                    &store,
-                    cells.as_ref(),
-                    &identity,
-                    &input,
-                    crate::clock::unix_now(),
-                )
-            })
-            .await
-            .map_err(rpc_error)?;
+            let result = delete_tenant(&store, &identity, &input, crate::clock::unix_now())
+                .await
+                .map_err(rpc_error)?;
             if let Some(cells) = engine.tenant_cells() {
-                if let Err(error) = cells.reconcile().await {
+                if let Err(error) = serialize_reconcile(|| cells.reconcile()).await {
                     tracing::warn!(%error, "failed to reconcile tenant cells after delete");
                 }
             }
@@ -277,7 +338,7 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
     });
 }
 
-fn require_tenant_read(connection: &Connection, actor: &str) -> Result<(), AuthError> {
+async fn require_tenant_read(conn: &mut PgConnection, actor: &str) -> Result<(), AuthError> {
     const ALLOWED: [Administration; 9] = [
         Administration::ManagePlatform,
         Administration::ManagePrincipals,
@@ -289,13 +350,15 @@ fn require_tenant_read(connection: &Connection, actor: &str) -> Result<(), AuthE
         Administration::ManageConfig,
         Administration::ManageConfigSecrets,
     ];
-    if ALLOWED.iter().any(|capability| {
-        SqliteAuthorizationStore::require_administration(connection, actor, *capability).is_ok()
-    }) {
-        Ok(())
-    } else {
-        Err(AuthError::Denied)
+    for capability in ALLOWED {
+        if PostgresAuthorizationStore::require_administration(conn, actor, capability)
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
     }
+    Err(AuthError::Denied)
 }
 
 pub(crate) fn validate_tenant_id(id: &str) -> Result<&str, AuthError> {
@@ -361,6 +424,7 @@ fn quotas_to_wire(quotas: &TenantNatsQuotas) -> Option<AuthTenantQuotas> {
     })
 }
 
+#[derive(sqlx::FromRow)]
 struct TenantRow {
     tenant_id: String,
     kind: String,
@@ -368,16 +432,16 @@ struct TenantRow {
     title: String,
     description: String,
     nats_account_public_key: Option<String>,
-    quotas_json: String,
-    revision: u64,
+    quotas_json: Value,
+    revision: i64,
     created_at: i64,
     updated_at: i64,
 }
 
 impl TenantRow {
-    fn into_wire(
+    async fn into_wire(
         self,
-        connection: &Connection,
+        conn: &mut PgConnection,
         default_account: &str,
     ) -> Result<AuthTenant, AuthError> {
         let kind = if self.kind == "system" {
@@ -390,12 +454,13 @@ impl TenantRow {
         } else {
             AuthTenantState::Active
         };
-        let quotas: TenantNatsQuotas = serde_json::from_str(&self.quotas_json).unwrap_or_default();
+        let quotas: TenantNatsQuotas = serde_json::from_value(self.quotas_json).unwrap_or_default();
         let transport_audience = match self.tenant_id.as_str() {
             DEFAULT_TENANT_ID | SYSTEM_TENANT_ID => Some(default_account.to_owned()),
             _ => self.nats_account_public_key,
         };
-        let counts = load_root_tenant_counts(connection, &self.tenant_id)?;
+        let counts = load_tenant_counts(conn, &self.tenant_id).await?;
+        let revision = u64::try_from(self.revision).unwrap_or(1);
         Ok(AuthTenant {
             tenant_id: self.tenant_id.into(),
             kind,
@@ -406,7 +471,7 @@ impl TenantRow {
             quotas: quotas_to_wire(&quotas),
             usage: None,
             counts: Some(counts),
-            revision: AuthRevision(self.revision.into()),
+            revision: AuthRevision(revision.into()),
             created_at: timestamp(self.created_at)?,
             updated_at: timestamp(self.updated_at)?,
             extra: Default::default(),
@@ -414,87 +479,83 @@ impl TenantRow {
     }
 }
 
-fn load_root_tenant_counts(
-    connection: &Connection,
+/// Real SQL counts for any tenant in the shared PostgreSQL database (#262).
+pub(crate) async fn load_tenant_counts(
+    conn: &mut PgConnection,
     tenant_id: &str,
 ) -> Result<AuthTenantCounts, AuthError> {
-    let deployments: u64 = connection.query_row(
-        "SELECT COUNT(*) FROM auth_deployments WHERE tenant_id = ?1 AND state != 'revoked'",
-        [tenant_id],
-        |row| row.get::<_, i64>(0).map(|n| n.max(0) as u64),
-    )?;
-    let apis: u64 = connection.query_row(
-        "SELECT COUNT(*) FROM auth_accepted_apis WHERE tenant_id = ?1",
-        [tenant_id],
-        |row| row.get::<_, i64>(0).map(|n| n.max(0) as u64),
-    )?;
-    let roles: u64 = connection.query_row(
-        "SELECT COUNT(*) FROM auth_roles WHERE tenant_id = ?1 AND state = 'active'",
-        [tenant_id],
-        |row| row.get::<_, i64>(0).map(|n| n.max(0) as u64),
-    )?;
-    let clients: u64 = connection.query_row(
-        "SELECT COUNT(*) FROM auth_oauth_clients WHERE tenant_id = ?1 AND state != 'deleted'",
-        [tenant_id],
-        |row| row.get::<_, i64>(0).map(|n| n.max(0) as u64),
-    )?;
+    let deployments: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM trellis_platform.deployments \
+         WHERE tenant_id = $1 AND state != 'revoked'",
+    )
+    .bind(tenant_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let apis: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM trellis_platform.accepted_apis WHERE tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let roles: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM trellis_platform.roles \
+         WHERE tenant_id = $1 AND state = 'active'",
+    )
+    .bind(tenant_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let clients: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM trellis_platform.oauth_clients \
+         WHERE tenant_id = $1 AND state != 'deleted'",
+    )
+    .bind(tenant_id)
+    .fetch_one(&mut *conn)
+    .await?;
     Ok(AuthTenantCounts {
-        deployments: deployments.into(),
-        apis: apis.into(),
-        roles: roles.into(),
-        clients: clients.into(),
+        deployments: u64::try_from(deployments.max(0)).unwrap_or(0).into(),
+        apis: u64::try_from(apis.max(0)).unwrap_or(0).into(),
+        roles: u64::try_from(roles.max(0)).unwrap_or(0).into(),
+        clients: u64::try_from(clients.max(0)).unwrap_or(0).into(),
         extra: Default::default(),
     })
 }
 
-fn load_tenant(
-    connection: &Connection,
+async fn load_tenant(
+    conn: &mut PgConnection,
     default_account: &str,
     tenant_id: &str,
 ) -> Result<Option<AuthTenant>, AuthError> {
-    let row = connection
-        .query_row(
-            "SELECT tenant_id, kind, state, title, description, nats_account_public_key, \
-             quotas_json, revision, created_at, updated_at
-             FROM auth_tenants WHERE tenant_id = ?1",
-            [tenant_id],
-            |row| {
-                Ok(TenantRow {
-                    tenant_id: row.get(0)?,
-                    kind: row.get(1)?,
-                    state: row.get(2)?,
-                    title: row.get(3)?,
-                    description: row.get(4)?,
-                    nats_account_public_key: row.get(5)?,
-                    quotas_json: row.get(6)?,
-                    revision: row.get::<_, i64>(7)? as u64,
-                    created_at: row.get(8)?,
-                    updated_at: row.get(9)?,
-                })
-            },
-        )
-        .optional()?;
-    row.map(|r| r.into_wire(connection, default_account))
-        .transpose()
+    let row: Option<TenantRow> = sqlx::query_as(
+        "SELECT tenant_id, kind, state, title, description, nats_account_public_key, \
+                quotas_json, revision, created_at, updated_at \
+         FROM trellis_platform.tenants \
+         WHERE tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match row {
+        Some(r) => Ok(Some(r.into_wire(conn, default_account).await?)),
+        None => Ok(None),
+    }
 }
 
 /// Ensures every non-default workspace tenant row has a generated `instance_id`
-/// and sealed NATS account material (backfilling any pre-V4 custom tenants).
-pub(crate) fn ensure_workspace_tenant_accounts(storage: &OAuthStorage) -> Result<bool, AuthError> {
-    let missing: Vec<String> = storage.authority.read(|connection| {
-        let mut stmt = connection.prepare(
-            "SELECT tenant_id FROM auth_tenants \
-             WHERE kind = 'workspace' AND tenant_id != ?1 \
-               AND (nats_account_public_key IS NULL OR instance_id IS NULL \
-                    OR sealed_nats_account_seed IS NULL \
-                    OR sealed_nats_signing_seed IS NULL \
-                    OR sealed_nats_user_creds IS NULL)",
-        )?;
-        let ids = stmt
-            .query_map([DEFAULT_TENANT_ID], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(ids)
-    })?;
+/// and sealed NATS account material.
+pub(crate) async fn ensure_workspace_tenant_accounts(
+    storage: &OAuthStorage,
+) -> Result<bool, AuthError> {
+    let missing: Vec<String> = sqlx::query_scalar(
+        "SELECT tenant_id FROM trellis_platform.tenants \
+         WHERE kind = 'workspace' AND tenant_id != $1 \
+           AND (nats_account_public_key IS NULL OR instance_id IS NULL \
+                OR sealed_nats_account_seed IS NULL \
+                OR sealed_nats_signing_seed IS NULL \
+                OR sealed_nats_user_creds IS NULL)",
+    )
+    .bind(DEFAULT_TENANT_ID)
+    .fetch_all(storage.authority.pool())
+    .await?;
     if missing.is_empty() {
         return Ok(false);
     }
@@ -522,360 +583,210 @@ pub(crate) fn ensure_workspace_tenant_accounts(storage: &OAuthStorage) -> Result
             sealed_user,
         ));
     }
-    storage.authority.transaction(|connection| {
-        let now = crate::clock::unix_now();
-        for (tenant_id, instance_id, pubkey, sealed_account, sealed_signing, sealed_user) in
-            prepared
-        {
-            connection.execute(
-                "UPDATE auth_tenants \
-                 SET instance_id = COALESCE(instance_id, ?2), \
-                     nats_account_public_key = COALESCE(nats_account_public_key, ?3), \
-                     sealed_nats_account_seed = COALESCE(sealed_nats_account_seed, ?4), \
-                     sealed_nats_signing_seed = COALESCE(sealed_nats_signing_seed, ?5), \
-                     sealed_nats_user_creds = COALESCE(sealed_nats_user_creds, ?6), \
-                     updated_at = ?7 \
-                 WHERE tenant_id = ?1",
-                params![
-                    tenant_id,
-                    instance_id,
-                    pubkey,
-                    sealed_account,
-                    sealed_signing,
-                    sealed_user,
-                    now
-                ],
-            )?;
-        }
-        Ok(true)
-    })
+    storage
+        .authority
+        .transaction("ensure_workspace_tenant_accounts", |tx| {
+            let prepared = prepared.clone();
+            Box::pin(async move {
+                let now = crate::clock::unix_now();
+                for (tenant_id, instance_id, pubkey, sealed_account, sealed_signing, sealed_user) in
+                    prepared
+                {
+                    sqlx::query(
+                        "UPDATE trellis_platform.tenants \
+                         SET instance_id = COALESCE(instance_id, $2), \
+                             nats_account_public_key = COALESCE(nats_account_public_key, $3), \
+                             sealed_nats_account_seed = COALESCE(sealed_nats_account_seed, $4), \
+                             sealed_nats_signing_seed = COALESCE(sealed_nats_signing_seed, $5), \
+                             sealed_nats_user_creds = COALESCE(sealed_nats_user_creds, $6), \
+                             updated_at = $7 \
+                         WHERE tenant_id = $1",
+                    )
+                    .bind(&tenant_id)
+                    .bind(&instance_id)
+                    .bind(&pubkey)
+                    .bind(&sealed_account)
+                    .bind(&sealed_signing)
+                    .bind(&sealed_user)
+                    .bind(now)
+                    .execute(tx.conn())
+                    .await?;
+                }
+                tx.mark_tenants_changed();
+                Ok(true)
+            })
+        })
+        .await
+}
+
+#[derive(sqlx::FromRow)]
+struct TenantAccountRow {
+    tenant_id: String,
+    instance_id: Option<String>,
+    state: String,
+    nats_account_public_key: Option<String>,
+    sealed_nats_account_seed: Option<Vec<u8>>,
+    sealed_nats_signing_seed: Option<Vec<u8>>,
+    sealed_nats_user_creds: Option<Vec<u8>>,
+    quotas_json: Value,
+    applied_quotas_hash: Option<String>,
 }
 
 /// Returns all non-default workspace tenants with their unsealed NATS account material.
-/// Loads default tenant quotas and workspace tenant NATS accounts directly from
-/// a read-only SQLite connection without requiring a full `SqliteAuthorizationStore`
-/// (used by online backup and offline restore).
-pub(crate) fn load_tenant_accounts_from_conn(
-    connection: &rusqlite::Connection,
-    primary_key: &[u8; 32],
-    previous_keys: &[[u8; 32]],
-) -> Result<(TenantNatsQuotas, Vec<LoadedTenantNats>), AuthError> {
-    let has_table: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_tenants')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_table {
-        return Ok((TenantNatsQuotas::default(), Vec::new()));
-    }
-    let default_quotas: TenantNatsQuotas = connection
-        .query_row(
-            "SELECT quotas_json FROM auth_tenants WHERE tenant_id = ?1",
-            [DEFAULT_TENANT_ID],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default();
-    type TenantAccountRow = (
-        String,
-        Option<String>,
-        String,
-        Option<String>,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-        String,
-    );
-    let mut stmt = connection.prepare(
-        "SELECT tenant_id, instance_id, state, nats_account_public_key, \
-                sealed_nats_account_seed, sealed_nats_signing_seed, \
-                sealed_nats_user_creds, quotas_json \
-         FROM auth_tenants \
-         WHERE kind = 'workspace' AND tenant_id != ?1 \
-         ORDER BY tenant_id ASC",
-    )?;
-    let rows: Vec<TenantAccountRow> = stmt
-        .query_map([DEFAULT_TENANT_ID], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut loaded = Vec::with_capacity(rows.len());
-    for (
-        tenant_id,
-        instance_id,
-        state,
-        pubkey,
-        sealed_account,
-        sealed_signing,
-        sealed_user,
-        quotas_json,
-    ) in rows
-    {
-        let (Some(instance_id), Some(account_public_key), Some(sa), Some(ss), Some(su)) = (
-            instance_id,
-            pubkey,
-            sealed_account,
-            sealed_signing,
-            sealed_user,
-        ) else {
-            continue;
-        };
-        let account_seed: String = OAuthStorage::decode_with_raw_keys(
-            SEAL_NATS_ACCOUNT,
-            &tenant_id,
-            &sa,
-            primary_key,
-            previous_keys,
-        )
-        .map_err(|_| AuthError::Unavailable)?;
-        let signing_seed: String = OAuthStorage::decode_with_raw_keys(
-            SEAL_NATS_SIGNING,
-            &tenant_id,
-            &ss,
-            primary_key,
-            previous_keys,
-        )
-        .map_err(|_| AuthError::Unavailable)?;
-        let user_creds: String = OAuthStorage::decode_with_raw_keys(
-            SEAL_NATS_USER,
-            &tenant_id,
-            &su,
-            primary_key,
-            previous_keys,
-        )
-        .map_err(|_| AuthError::Unavailable)?;
-        let quotas: TenantNatsQuotas = serde_json::from_str(&quotas_json).unwrap_or_default();
-        loaded.push(LoadedTenantNats {
-            tenant_id,
-            instance_id,
-            enabled: state == "active",
-            account_public_key,
-            account_seed,
-            signing_seed,
-            user_creds,
-            quotas,
-        });
-    }
-    Ok((default_quotas, loaded))
-}
-
-pub(crate) fn list_workspace_tenant_accounts(
+pub(crate) async fn list_workspace_tenant_accounts(
     storage: &OAuthStorage,
 ) -> Result<Vec<LoadedTenantNats>, AuthError> {
-    type TenantAccountRow = (
-        String,
-        Option<String>,
-        String,
-        Option<String>,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-        String,
-    );
-    let rows: Vec<TenantAccountRow> = storage.authority.read(|connection| {
-        let mut stmt = connection.prepare(
-            "SELECT tenant_id, instance_id, state, nats_account_public_key, \
-                    sealed_nats_account_seed, sealed_nats_signing_seed, \
-                    sealed_nats_user_creds, quotas_json \
-             FROM auth_tenants \
-             WHERE kind = 'workspace' AND tenant_id != ?1 \
-             ORDER BY tenant_id ASC",
-        )?;
-        let rows = stmt
-            .query_map([DEFAULT_TENANT_ID], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    })?;
+    let rows: Vec<TenantAccountRow> = sqlx::query_as(
+        "SELECT tenant_id, instance_id, state, nats_account_public_key, \
+                sealed_nats_account_seed, sealed_nats_signing_seed, \
+                sealed_nats_user_creds, quotas_json, applied_quotas_hash \
+         FROM trellis_platform.tenants \
+         WHERE kind = 'workspace' AND tenant_id != $1 \
+         ORDER BY tenant_id ASC",
+    )
+    .bind(DEFAULT_TENANT_ID)
+    .fetch_all(storage.authority.pool())
+    .await?;
+
     let mut loaded = Vec::with_capacity(rows.len());
-    for (
-        tenant_id,
-        instance_id,
-        state,
-        pubkey,
-        sealed_account,
-        sealed_signing,
-        sealed_user,
-        quotas_json,
-    ) in rows
-    {
+    for row in rows {
         let (Some(instance_id), Some(account_public_key), Some(sa), Some(ss), Some(su)) = (
-            instance_id,
-            pubkey,
-            sealed_account,
-            sealed_signing,
-            sealed_user,
+            row.instance_id,
+            row.nats_account_public_key,
+            row.sealed_nats_account_seed,
+            row.sealed_nats_signing_seed,
+            row.sealed_nats_user_creds,
         ) else {
             continue;
         };
         let account_seed: String = storage
-            .decode(SEAL_NATS_ACCOUNT, &tenant_id, &sa)
+            .decode(SEAL_NATS_ACCOUNT, &row.tenant_id, &sa)
             .map_err(|_| AuthError::Unavailable)?;
         let signing_seed: String = storage
-            .decode(SEAL_NATS_SIGNING, &tenant_id, &ss)
+            .decode(SEAL_NATS_SIGNING, &row.tenant_id, &ss)
             .map_err(|_| AuthError::Unavailable)?;
         let user_creds: String = storage
-            .decode(SEAL_NATS_USER, &tenant_id, &su)
+            .decode(SEAL_NATS_USER, &row.tenant_id, &su)
             .map_err(|_| AuthError::Unavailable)?;
-        let quotas: TenantNatsQuotas = serde_json::from_str(&quotas_json).unwrap_or_default();
+        let quotas: TenantNatsQuotas = serde_json::from_value(row.quotas_json).unwrap_or_default();
         loaded.push(LoadedTenantNats {
-            tenant_id,
+            tenant_id: row.tenant_id,
             instance_id,
-            enabled: state == "active",
+            enabled: row.state == "active",
             account_public_key,
             account_seed,
             signing_seed,
             user_creds,
             quotas,
+            applied_quotas_hash: row.applied_quotas_hash,
         });
     }
     Ok(loaded)
 }
 
 /// Returns the configured NATS/JetStream quotas for the built-in `default` tenant.
-pub(crate) fn default_tenant_quotas(
-    store: &SqliteAuthorizationStore,
+pub(crate) async fn default_tenant_quotas(
+    store: &PostgresAuthorizationStore,
 ) -> Result<TenantNatsQuotas, AuthError> {
-    store.read(|connection| {
-        let quotas_json: Option<String> = connection
-            .query_row(
-                "SELECT quotas_json FROM auth_tenants WHERE tenant_id = ?1",
-                [DEFAULT_TENANT_ID],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(quotas_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str(raw).ok())
-            .unwrap_or_default())
-    })
+    let quotas_json: Option<Value> =
+        sqlx::query_scalar("SELECT quotas_json FROM trellis_platform.tenants WHERE tenant_id = $1")
+            .bind(DEFAULT_TENANT_ID)
+            .fetch_optional(store.pool())
+            .await?;
+    Ok(quotas_json
+        .and_then(|raw| serde_json::from_value(raw).ok())
+        .unwrap_or_default())
 }
 
-pub(crate) fn list_tenants(
-    store: &SqliteAuthorizationStore,
+pub(crate) async fn list_tenants(
+    store: &PostgresAuthorizationStore,
     actor: &str,
     input: &AuthTenantsListRequest,
 ) -> Result<AuthTenantsListResponse, AuthError> {
-    store.read(|connection| {
-        require_tenant_read(connection, actor)?;
-        let limit = input
-            .page
-            .as_ref()
-            .and_then(|p| p.limit)
-            .unwrap_or(50)
-            .clamp(1, 200) as usize;
-        let search = input
-            .search
-            .as_ref()
-            .map(|s| s.as_ref().trim().to_lowercase())
-            .filter(|s| !s.is_empty());
-        let cursor = input.page.as_ref().and_then(|p| p.cursor.as_deref());
-        let cursor_key = cursor.map(|raw| match raw.split_once(':') {
-            Some(("1", id)) => (1u8, id),
-            Some(("0", id)) => (0u8, id),
-            _ => (0u8, raw),
-        });
+    let mut conn = store.pool().acquire().await?;
+    require_tenant_read(&mut conn, actor).await?;
+    let limit = input
+        .page
+        .as_ref()
+        .and_then(|p| p.limit)
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
+    let search = input
+        .search
+        .as_ref()
+        .map(|s| s.as_ref().trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let cursor = input.page.as_ref().and_then(|p| p.cursor.as_deref());
+    let cursor_key = cursor.map(|raw| match raw.split_once(':') {
+        Some(("1", id)) => (1u8, id),
+        Some(("0", id)) => (0u8, id),
+        _ => (0u8, raw),
+    });
 
-        let mut stmt = connection.prepare(
-            "SELECT tenant_id, kind, state, title, description, nats_account_public_key, \
-             quotas_json, revision, created_at, updated_at
-             FROM auth_tenants
-             ORDER BY CASE WHEN kind = 'system' THEN 1 ELSE 0 END ASC, tenant_id ASC",
-        )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(TenantRow {
-                    tenant_id: row.get(0)?,
-                    kind: row.get(1)?,
-                    state: row.get(2)?,
-                    title: row.get(3)?,
-                    description: row.get(4)?,
-                    nats_account_public_key: row.get(5)?,
-                    quotas_json: row.get(6)?,
-                    revision: row.get::<_, i64>(7)? as u64,
-                    created_at: row.get(8)?,
-                    updated_at: row.get(9)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+    let rows: Vec<TenantRow> = sqlx::query_as(
+        "SELECT tenant_id, kind, state, title, description, nats_account_public_key, \
+                quotas_json, revision, created_at, updated_at \
+         FROM trellis_platform.tenants \
+         ORDER BY CASE WHEN kind = 'system' THEN 1 ELSE 0 END ASC, tenant_id ASC",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
 
-        let mut filtered = Vec::new();
-        for row in rows {
-            if let Some((after_rank, after_id)) = cursor_key {
-                let row_rank = if row.kind == "system" { 1u8 } else { 0u8 };
-                if (row_rank, row.tenant_id.as_str()) <= (after_rank, after_id) {
-                    continue;
-                }
+    let mut filtered = Vec::new();
+    for row in rows {
+        if let Some((after_rank, after_id)) = cursor_key {
+            let row_rank = if row.kind == "system" { 1u8 } else { 0u8 };
+            if (row_rank, row.tenant_id.as_str()) <= (after_rank, after_id) {
+                continue;
             }
-            if let Some(ref needle) = search {
-                let hay =
-                    format!("{} {} {}", row.tenant_id, row.title, row.description).to_lowercase();
-                if !hay.contains(needle) {
-                    continue;
-                }
-            }
-            filtered.push(row.into_wire(connection, &store.settings.account)?);
         }
+        if let Some(ref needle) = search {
+            let hay = format!("{} {} {}", row.tenant_id, row.title, row.description).to_lowercase();
+            if !hay.contains(needle) {
+                continue;
+            }
+        }
+        filtered.push(row.into_wire(&mut conn, &store.settings.account).await?);
+    }
 
-        let has_more = filtered.len() > limit;
-        let items: Vec<AuthTenant> = filtered.into_iter().take(limit).collect();
-        let next_cursor = if has_more {
-            items.last().map(|t| {
-                let rank = if t.kind == AuthTenantKind::System {
-                    1
-                } else {
-                    0
-                };
-                format!("{rank}:{}", t.tenant_id.as_ref())
-            })
-        } else {
-            None
-        };
-        Ok(CursorPage {
-            items,
-            page: CursorPageInfo { next_cursor },
+    let has_more = filtered.len() > limit;
+    let items: Vec<AuthTenant> = filtered.into_iter().take(limit).collect();
+    let next_cursor = if has_more {
+        items.last().map(|t| {
+            let rank = if t.kind == AuthTenantKind::System {
+                1
+            } else {
+                0
+            };
+            format!("{rank}:{}", t.tenant_id.as_ref())
         })
+    } else {
+        None
+    };
+    Ok(CursorPage {
+        items,
+        page: CursorPageInfo { next_cursor },
     })
 }
 
-pub(crate) fn get_tenant(
-    store: &SqliteAuthorizationStore,
+pub(crate) async fn get_tenant(
+    store: &PostgresAuthorizationStore,
     actor: &str,
     input: &AuthTenantGetRequest,
 ) -> Result<AuthTenantGetResponse, AuthError> {
-    store.read(|connection| {
-        require_tenant_read(connection, actor)?;
-        let id = input.tenant_id.as_ref();
-        let tenant = load_tenant(connection, &store.settings.account, id)?
-            .ok_or_else(|| AuthError::NotFound(format!("tenant {id}")))?;
-        Ok(AuthTenantGetResponse {
-            tenant,
-            extra: Default::default(),
-        })
+    let mut conn = store.pool().acquire().await?;
+    require_tenant_read(&mut conn, actor).await?;
+    let id = input.tenant_id.as_ref();
+    let tenant = load_tenant(&mut conn, &store.settings.account, id)
+        .await?
+        .ok_or_else(|| AuthError::NotFound(format!("tenant {id}")))?;
+    Ok(AuthTenantGetResponse {
+        tenant,
+        extra: Default::default(),
     })
 }
 
-pub(crate) fn create_tenant(
+pub(crate) async fn create_tenant(
     storage: &OAuthStorage,
     identity: &Mutation,
     input: &AuthTenantCreateRequest,
@@ -897,7 +808,7 @@ pub(crate) fn create_tenant(
         .map(|d| d.as_ref().trim().to_owned())
         .unwrap_or_default();
     let quotas = quotas_from_wire(input.quotas.as_ref())?;
-    let quotas_json = serde_json::to_string(&quotas)?;
+    let quotas_json = serde_json::to_value(&quotas)?;
 
     // Generate and seal NATS account material outside the write transaction.
     let account = TenantNatsAccount::new(&tenant_id)
@@ -916,53 +827,72 @@ pub(crate) fn create_tenant(
 
     storage
         .authority
-        .mutate(identity, "rpc.tenants.create", input, now, |connection| {
-            SqliteAuthorizationStore::require_administration(
-                connection,
-                &identity.actor,
-                Administration::ManagePlatform,
-            )?;
-            if load_tenant(connection, &default_account, &tenant_id)?.is_some() {
-                return Err(AuthError::Conflict(format!(
-                    "tenant '{tenant_id}' already exists"
-                )));
-            }
-            connection.execute(
-                "INSERT INTO auth_tenants (\
-                    tenant_id, kind, state, title, description, instance_id, \
-                    nats_account_public_key, sealed_nats_account_seed, \
-                    sealed_nats_signing_seed, sealed_nats_user_creds, \
-                    quotas_json, revision, created_at, updated_at\
-                 ) VALUES (?1, 'workspace', 'active', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10)",
-                params![
-                    &tenant_id,
-                    &title,
-                    &description,
-                    &instance_id,
-                    &account.account_public_key,
-                    &sealed_account,
-                    &sealed_signing,
-                    &sealed_user,
-                    &quotas_json,
-                    now
-                ],
-            )?;
-            let tenant = load_tenant(connection, &default_account, &tenant_id)?
-                .ok_or_else(|| AuthError::NotFound(format!("tenant {tenant_id}")))?;
-            Ok(AuthTenantMutationResponse {
-                tenant,
-                extra: Default::default(),
+        .mutate("rpc.tenants.create", identity, input, now, |tx| {
+            let tenant_id = tenant_id.clone();
+            let title = title.clone();
+            let description = description.clone();
+            let instance_id = instance_id.clone();
+            let pubkey = account.account_public_key.clone();
+            let sealed_account = sealed_account.clone();
+            let sealed_signing = sealed_signing.clone();
+            let sealed_user = sealed_user.clone();
+            let quotas_json = quotas_json.clone();
+            let default_account = default_account.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::require_administration(
+                    tx.conn(),
+                    &identity.actor,
+                    Administration::ManagePlatform,
+                )
+                .await?;
+                if load_tenant(tx.conn(), &default_account, &tenant_id)
+                    .await?
+                    .is_some()
+                {
+                    return Err(AuthError::Conflict(format!(
+                        "tenant '{tenant_id}' already exists"
+                    )));
+                }
+                sqlx::query(
+                    "INSERT INTO trellis_platform.tenants ( \
+                        tenant_id, kind, state, title, description, instance_id, \
+                        nats_account_public_key, sealed_nats_account_seed, \
+                        sealed_nats_signing_seed, sealed_nats_user_creds, \
+                        quotas_json, revision, created_at, updated_at \
+                     ) VALUES ($1, 'workspace', 'active', $2, $3, $4, $5, $6, $7, $8, $9, 1, $10, $10)",
+                )
+                .bind(&tenant_id)
+                .bind(&title)
+                .bind(&description)
+                .bind(&instance_id)
+                .bind(&pubkey)
+                .bind(&sealed_account)
+                .bind(&sealed_signing)
+                .bind(&sealed_user)
+                .bind(&quotas_json)
+                .bind(now)
+                .execute(tx.conn())
+                .await?;
+                tx.mark_tenants_changed();
+                let tenant = load_tenant(tx.conn(), &default_account, &tenant_id)
+                    .await?
+                    .ok_or_else(|| AuthError::NotFound(format!("tenant {tenant_id}")))?;
+                Ok(AuthTenantMutationResponse {
+                    tenant,
+                    extra: Default::default(),
+                })
             })
         })
+        .await
 }
 
-pub(crate) fn update_tenant(
-    store: &SqliteAuthorizationStore,
+pub(crate) async fn update_tenant(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthTenantUpdateRequest,
     now: i64,
 ) -> Result<AuthTenantMutationResponse, AuthError> {
-    let id = input.tenant_id.as_ref();
+    let id = input.tenant_id.as_ref().to_owned();
     let title = input.title.as_ref().trim().to_owned();
     if title.is_empty() {
         return Err(AuthError::Invalid("title must not be empty".into()));
@@ -972,230 +902,277 @@ pub(crate) fn update_tenant(
         .as_ref()
         .map(|d| d.as_ref().trim().to_owned())
         .unwrap_or_default();
-    let next_quotas = input
+    let next_quotas: Option<Value> = input
         .quotas
         .as_ref()
-        .map(|q| quotas_from_wire(Some(q)).and_then(|v| Ok(serde_json::to_string(&v)?)))
+        .map(|q| quotas_from_wire(Some(q)).and_then(|v| Ok(serde_json::to_value(&v)?)))
         .transpose()?;
     let default_account = store.settings.account.clone();
+    let expected_rev: u64 = input.expected_revision.into();
 
-    store.mutate(identity, "rpc.tenants.update", input, now, |connection| {
-        SqliteAuthorizationStore::require_administration(
-            connection,
-            &identity.actor,
-            Administration::ManagePlatform,
-        )?;
-        let existing = load_tenant(connection, &default_account, id)?
-            .ok_or_else(|| AuthError::NotFound(format!("tenant {id}")))?;
-        if existing.kind == AuthTenantKind::System {
-            return Err(AuthError::Invalid(
-                "the built-in system tenant cannot be modified".into(),
-            ));
-        }
-        let existing_rev: u64 = existing.revision.0.into();
-        let expected_rev: u64 = input.expected_revision.into();
-        if existing_rev != expected_rev {
-            return Err(AuthError::Conflict("tenant revision mismatch".into()));
-        }
-        let next_rev = existing_rev + 1;
-        if let Some(ref quotas_json) = next_quotas {
-            connection.execute(
-                "UPDATE auth_tenants
-                 SET title = ?2, description = ?3, quotas_json = ?4, revision = ?5, updated_at = ?6
-                 WHERE tenant_id = ?1",
-                params![id, &title, &description, quotas_json, next_rev as i64, now],
-            )?;
-        } else {
-            connection.execute(
-                "UPDATE auth_tenants
-                 SET title = ?2, description = ?3, revision = ?4, updated_at = ?5
-                 WHERE tenant_id = ?1",
-                params![id, &title, &description, next_rev as i64, now],
-            )?;
-        }
-        let tenant = load_tenant(connection, &default_account, id)?
-            .ok_or_else(|| AuthError::NotFound(format!("tenant {id}")))?;
-        Ok(AuthTenantMutationResponse {
-            tenant,
-            extra: Default::default(),
+    store
+        .mutate("rpc.tenants.update", identity, input, now, |tx| {
+            let id = id.clone();
+            let title = title.clone();
+            let description = description.clone();
+            let next_quotas = next_quotas.clone();
+            let default_account = default_account.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::require_administration(
+                    tx.conn(),
+                    &identity.actor,
+                    Administration::ManagePlatform,
+                )
+                .await?;
+                let existing = load_tenant(tx.conn(), &default_account, &id)
+                    .await?
+                    .ok_or_else(|| AuthError::NotFound(format!("tenant {id}")))?;
+                if existing.kind == AuthTenantKind::System {
+                    return Err(AuthError::Invalid(
+                        "the built-in system tenant cannot be modified".into(),
+                    ));
+                }
+                let existing_rev: u64 = existing.revision.0.into();
+                if existing_rev != expected_rev {
+                    return Err(AuthError::Conflict("tenant revision mismatch".into()));
+                }
+                let next_rev =
+                    i64::try_from(existing_rev + 1).map_err(|_| AuthError::Unavailable)?;
+                if let Some(ref quotas_json) = next_quotas {
+                    // Clearing or changing quotas resets applied_quotas_hash so the next
+                    // reconciliation is guaranteed to push the updated NATS account JWT (#260).
+                    sqlx::query(
+                        "UPDATE trellis_platform.tenants \
+                         SET title = $2, description = $3, quotas_json = $4, \
+                             applied_quotas_hash = NULL, revision = $5, updated_at = $6 \
+                         WHERE tenant_id = $1",
+                    )
+                    .bind(&id)
+                    .bind(&title)
+                    .bind(&description)
+                    .bind(quotas_json)
+                    .bind(next_rev)
+                    .bind(now)
+                    .execute(tx.conn())
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE trellis_platform.tenants \
+                         SET title = $2, description = $3, revision = $4, updated_at = $5 \
+                         WHERE tenant_id = $1",
+                    )
+                    .bind(&id)
+                    .bind(&title)
+                    .bind(&description)
+                    .bind(next_rev)
+                    .bind(now)
+                    .execute(tx.conn())
+                    .await?;
+                }
+                tx.mark_tenants_changed();
+                let tenant = load_tenant(tx.conn(), &default_account, &id)
+                    .await?
+                    .ok_or_else(|| AuthError::NotFound(format!("tenant {id}")))?;
+                Ok(AuthTenantMutationResponse {
+                    tenant,
+                    extra: Default::default(),
+                })
+            })
         })
-    })
+        .await
 }
 
-pub(crate) fn set_tenant_state(
-    store: &SqliteAuthorizationStore,
+pub(crate) async fn set_tenant_state(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthTenantStateRequest,
     next_state: &'static str,
     now: i64,
 ) -> Result<AuthTenantMutationResponse, AuthError> {
-    let id = input.tenant_id.as_ref();
+    let id = input.tenant_id.as_ref().to_owned();
     let purpose = if next_state == "active" {
         "rpc.tenants.enable"
     } else {
         "rpc.tenants.disable"
     };
     let default_account = store.settings.account.clone();
-    store.mutate(identity, purpose, input, now, |connection| {
-        SqliteAuthorizationStore::require_administration(
-            connection,
-            &identity.actor,
-            Administration::ManagePlatform,
-        )?;
-        let existing = load_tenant(connection, &default_account, id)?
-            .ok_or_else(|| AuthError::NotFound(format!("tenant {id}")))?;
-        if existing.kind == AuthTenantKind::System || id == DEFAULT_TENANT_ID {
-            return Err(AuthError::Invalid(
-                "built-in system and default tenants cannot be disabled".into(),
-            ));
-        }
-        let existing_rev: u64 = existing.revision.0.into();
-        let expected_rev: u64 = input.expected_revision.into();
-        if existing_rev != expected_rev {
-            return Err(AuthError::Conflict("tenant revision mismatch".into()));
-        }
-        let next_rev = existing_rev + 1;
-        connection.execute(
-            "UPDATE auth_tenants SET state = ?2, revision = ?3, updated_at = ?4 WHERE tenant_id = ?1",
-            params![id, next_state, next_rev as i64, now],
-        )?;
-        let tenant = load_tenant(connection, &default_account, id)?
-            .ok_or_else(|| AuthError::NotFound(format!("tenant {id}")))?;
-        Ok(AuthTenantMutationResponse {
-            tenant,
-            extra: Default::default(),
+    let expected_rev: u64 = input.expected_revision.into();
+    store
+        .mutate(purpose, identity, input, now, |tx| {
+            let id = id.clone();
+            let default_account = default_account.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::require_administration(
+                    tx.conn(),
+                    &identity.actor,
+                    Administration::ManagePlatform,
+                )
+                .await?;
+                let existing = load_tenant(tx.conn(), &default_account, &id)
+                    .await?
+                    .ok_or_else(|| AuthError::NotFound(format!("tenant {id}")))?;
+                if existing.kind == AuthTenantKind::System || id == DEFAULT_TENANT_ID {
+                    return Err(AuthError::Invalid(
+                        "built-in system and default tenants cannot be disabled".into(),
+                    ));
+                }
+                let existing_rev: u64 = existing.revision.0.into();
+                if existing_rev != expected_rev {
+                    return Err(AuthError::Conflict("tenant revision mismatch".into()));
+                }
+                let next_rev =
+                    i64::try_from(existing_rev + 1).map_err(|_| AuthError::Unavailable)?;
+                sqlx::query(
+                    "UPDATE trellis_platform.tenants \
+                     SET state = $2, revision = $3, updated_at = $4 \
+                     WHERE tenant_id = $1",
+                )
+                .bind(&id)
+                .bind(next_state)
+                .bind(next_rev)
+                .bind(now)
+                .execute(tx.conn())
+                .await?;
+                tx.mark_tenants_changed();
+                let tenant = load_tenant(tx.conn(), &default_account, &id)
+                    .await?
+                    .ok_or_else(|| AuthError::NotFound(format!("tenant {id}")))?;
+                Ok(AuthTenantMutationResponse {
+                    tenant,
+                    extra: Default::default(),
+                })
+            })
         })
-    })
+        .await
 }
 
-#[cfg(test)]
-pub(crate) fn delete_tenant(
-    store: &SqliteAuthorizationStore,
+pub(crate) async fn delete_tenant(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthTenantDeleteRequest,
     now: i64,
 ) -> Result<AuthMutationResult, AuthError> {
-    delete_tenant_with_cells(store, None, identity, input, now)
-}
-
-pub(crate) fn delete_tenant_with_cells(
-    store: &SqliteAuthorizationStore,
-    cells: Option<&crate::tenant_cells::TenantCells>,
-    identity: &Mutation,
-    input: &AuthTenantDeleteRequest,
-    now: i64,
-) -> Result<AuthMutationResult, AuthError> {
-    let id = input.tenant_id.as_ref();
+    let id = input.tenant_id.as_ref().to_owned();
     let default_account = store.settings.account.clone();
-    store.mutate(identity, "rpc.tenants.delete", input, now, |connection| {
-        SqliteAuthorizationStore::require_administration(
-            connection,
-            &identity.actor,
-            Administration::ManagePlatform,
-        )?;
-        let existing = load_tenant(connection, &default_account, id)?
-            .ok_or_else(|| AuthError::NotFound(format!("tenant {id}")))?;
-        if existing.kind == AuthTenantKind::System
-            || existing.tenant_id.as_ref() == DEFAULT_TENANT_ID
-        {
-            return Err(AuthError::Invalid(
-                "built-in system and default tenants cannot be deleted".into(),
-            ));
-        }
-        let existing_rev: u64 = existing.revision.0.into();
-        let expected_rev: u64 = input.expected_revision.into();
-        if existing_rev != expected_rev {
-            return Err(AuthError::Conflict("tenant revision mismatch".into()));
-        }
-        let mut dep_count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM auth_deployments WHERE tenant_id = ?1 AND state != 'revoked'",
-            [id],
-            |row| row.get(0),
-        )?;
-        let mut claim_count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM auth_service_claims WHERE tenant_id = ?1 AND state = 'waiting'",
-            [id],
-            |row| row.get(0),
-        )?;
-        let mut api_count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM auth_accepted_apis WHERE tenant_id = ?1",
-            [id],
-            |row| row.get(0),
-        )?;
-        let mut role_count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM auth_roles WHERE tenant_id = ?1 AND state = 'active'",
-            [id],
-            |row| row.get(0),
-        )?;
-        let mut client_count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM auth_oauth_clients WHERE tenant_id = ?1 AND state != 'deleted'",
-            [id],
-            |row| row.get(0),
-        )?;
-        if let Some(cells) = cells {
-            let (c_deps, c_claims, c_apis, c_roles, c_clients) =
-                cells.count_cell_owned_records(id)?;
-            dep_count += c_deps;
-            claim_count += c_claims;
-            api_count += c_apis;
-            role_count += c_roles;
-            client_count += c_clients;
-        }
-        if dep_count > 0 || claim_count > 0 || api_count > 0 || role_count > 0 || client_count > 0 {
-            return Err(AuthError::Conflict(format!(
-                "tenant '{id}' still owns {dep_count} deployments, {claim_count} pending claims, \
-                 {api_count} APIs, {role_count} roles, and {client_count} apps"
-            )));
-        }
-        connection.execute("DELETE FROM auth_tenants WHERE tenant_id = ?1", [id])?;
-        Ok(AuthMutationResult {
-            revision: AuthRevision((existing_rev + 1).into()),
-            enforcement: None,
-            extra: Default::default(),
+    let expected_rev: u64 = input.expected_revision.into();
+    store
+        .mutate("rpc.tenants.delete", identity, input, now, |tx| {
+            let id = id.clone();
+            let default_account = default_account.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::require_administration(
+                    tx.conn(),
+                    &identity.actor,
+                    Administration::ManagePlatform,
+                )
+                .await?;
+                let existing = load_tenant(tx.conn(), &default_account, &id)
+                    .await?
+                    .ok_or_else(|| AuthError::NotFound(format!("tenant {id}")))?;
+                if existing.kind == AuthTenantKind::System
+                    || existing.tenant_id.as_ref() == DEFAULT_TENANT_ID
+                {
+                    return Err(AuthError::Invalid(
+                        "built-in system and default tenants cannot be deleted".into(),
+                    ));
+                }
+                let existing_rev: u64 = existing.revision.0.into();
+                if existing_rev != expected_rev {
+                    return Err(AuthError::Conflict("tenant revision mismatch".into()));
+                }
+                let dep_count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM trellis_platform.deployments \
+                     WHERE tenant_id = $1 AND state != 'revoked'",
+                )
+                .bind(&id)
+                .fetch_one(tx.conn())
+                .await?;
+                let claim_count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM trellis_platform.service_claims \
+                     WHERE tenant_id = $1 AND state = 'waiting'",
+                )
+                .bind(&id)
+                .fetch_one(tx.conn())
+                .await?;
+                let api_count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM trellis_platform.accepted_apis WHERE tenant_id = $1",
+                )
+                .bind(&id)
+                .fetch_one(tx.conn())
+                .await?;
+                let role_count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM trellis_platform.roles \
+                     WHERE tenant_id = $1 AND state = 'active'",
+                )
+                .bind(&id)
+                .fetch_one(tx.conn())
+                .await?;
+                let client_count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM trellis_platform.oauth_clients \
+                     WHERE tenant_id = $1 AND state != 'deleted'",
+                )
+                .bind(&id)
+                .fetch_one(tx.conn())
+                .await?;
+                if dep_count > 0
+                    || claim_count > 0
+                    || api_count > 0
+                    || role_count > 0
+                    || client_count > 0
+                {
+                    return Err(AuthError::Conflict(format!(
+                        "tenant '{id}' still owns {dep_count} deployments, {claim_count} pending claims, \
+                         {api_count} APIs, {role_count} roles, and {client_count} apps"
+                    )));
+                }
+                // Remove revoked deployments and deleted clients/roles referencing this tenant
+                // before deleting the tenant row itself.
+                sqlx::query(
+                    "DELETE FROM trellis_platform.deployments \
+                     WHERE tenant_id = $1 AND state = 'revoked'",
+                )
+                .bind(&id)
+                .execute(tx.conn())
+                .await?;
+                sqlx::query("DELETE FROM trellis_platform.idempotency_results WHERE tenant_id = $1")
+                    .bind(&id)
+                    .execute(tx.conn())
+                    .await?;
+                sqlx::query("DELETE FROM trellis_platform.tenants WHERE tenant_id = $1")
+                    .bind(&id)
+                    .execute(tx.conn())
+                    .await?;
+                tx.mark_tenants_changed();
+                Ok(AuthMutationResult {
+                    revision: AuthRevision((existing_rev + 1).into()),
+                    enforcement: None,
+                    extra: Default::default(),
+                })
+            })
         })
-    })
+        .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::auth::sqlite::digest;
+    use crate::platform::auth::postgres::{digest, AuthSettings};
 
-    fn open_v4_storage(dir: &std::path::Path) -> (OAuthStorage, String) {
-        let mut conn = rusqlite::Connection::open(dir.join("platform.db")).unwrap();
-        let v1 = refinery::Migration::unapplied(
-            "V1__platform_init",
-            include_str!("../../storage/sqlite/platform/V1__platform_init.sql"),
-        )
-        .unwrap();
-        let v2 = refinery::Migration::unapplied(
-            "V2__platform_audit_and_retention",
-            include_str!("../../storage/sqlite/platform/V2__platform_audit_and_retention.sql"),
-        )
-        .unwrap();
-        let v3 = refinery::Migration::unapplied(
-            "V3__tenants",
-            include_str!("../../storage/sqlite/platform/V3__tenants.sql"),
-        )
-        .unwrap();
-        let v4 = refinery::Migration::unapplied(
-            "V4__tenant_cells",
-            include_str!("../../storage/sqlite/platform/V4__tenant_cells.sql"),
-        )
-        .unwrap();
-        let v5 = refinery::Migration::unapplied(
-            "V5__platform_ephemeral_retention",
-            include_str!("../../storage/sqlite/platform/V5__platform_ephemeral_retention.sql"),
-        )
-        .unwrap();
-        refinery::Runner::new(&[v1, v2, v3, v4, v5])
-            .run(&mut conn)
-            .unwrap();
+    async fn open_pg_storage() -> (
+        trellis_local_postgres::test_harness::TestPostgres,
+        OAuthStorage,
+        String,
+    ) {
+        let pg = trellis_local_postgres::test_harness::TestPostgres::new().await;
+        let pool = pg.pool().clone();
+        crate::storage::migrate_platform(&pool).await.unwrap();
         let store = Arc::new(
-            SqliteAuthorizationStore::from_connection(
-                conn,
+            PostgresAuthorizationStore::from_pool_with_keys(
+                pool,
                 ed25519_dalek::SigningKey::from_bytes(&[31; 32]),
-                super::super::sqlite::AuthSettings {
+                [42u8; 32],
+                &[],
+                AuthSettings {
                     avatar_external_fetch_enabled: false,
                     administration: Default::default(),
                     instance_id: IdKind::Installation.generate(),
@@ -1210,13 +1187,12 @@ mod tests {
                     login_lifetime_seconds: 86400,
                     enforcement_page_size: 128,
                     jetstream_replicas: 1,
-                    jobs_db_path: None,
                 },
-                dir.join("issuer.keys"),
             )
+            .await
             .unwrap(),
         );
-        store.initialize_issuer(1_000).unwrap();
+        store.initialize_issuer(1_000).await.unwrap();
         let admin_id = store
             .seed_administrator_and_console(
                 "https://trellis.example",
@@ -1224,9 +1200,10 @@ mod tests {
                 "Passw0rd!1234",
                 1_000,
             )
+            .await
             .unwrap();
         let storage = OAuthStorage::new(store, &[42u8; 32]).unwrap();
-        (storage, admin_id)
+        (pg, storage, admin_id)
     }
 
     fn key() -> AuthIdempotencyKey {
@@ -1246,10 +1223,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn v4_seeds_tenants_supports_idempotent_crud_quotas_state_and_revoked_deletion() {
-        let dir = tempfile::tempdir().unwrap();
-        let (storage, admin) = open_v4_storage(dir.path());
+    #[tokio::test]
+    async fn pg_seeds_tenants_supports_idempotent_crud_quotas_state_and_revoked_deletion() {
+        let (_pg, storage, admin) = open_pg_storage().await;
         let store = &storage.authority;
 
         let listed = list_tenants(
@@ -1261,6 +1237,7 @@ mod tests {
                 extra: Default::default(),
             },
         )
+        .await
         .unwrap();
         assert_eq!(listed.items.len(), 2);
         assert_eq!(listed.items[0].tenant_id.as_ref(), DEFAULT_TENANT_ID);
@@ -1285,7 +1262,9 @@ mod tests {
             extra: Default::default(),
         };
         let m = make_mutation(&admin, &create_key, &create_req);
-        let created = create_tenant(&storage, &m, &create_req, 1_010).unwrap();
+        let created = create_tenant(&storage, &m, &create_req, 1_010)
+            .await
+            .unwrap();
         assert_eq!(created.tenant.tenant_id.as_ref(), "krishi-dev");
         assert_eq!(created.tenant.state, Some(AuthTenantState::Active));
         assert!(created.tenant.transport_audience.is_some());
@@ -1300,14 +1279,16 @@ mod tests {
         );
 
         // Replay with same idempotency key returns identical result without Conflict.
-        let replayed = create_tenant(&storage, &m, &create_req, 1_011).unwrap();
+        let replayed = create_tenant(&storage, &m, &create_req, 1_011)
+            .await
+            .unwrap();
         assert_eq!(
             replayed.tenant.transport_audience,
             created.tenant.transport_audience
         );
 
         // Unsealing tenant NATS material succeeds.
-        let loaded = list_workspace_tenant_accounts(&storage).unwrap();
+        let loaded = list_workspace_tenant_accounts(&storage).await.unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].tenant_id, "krishi-dev");
         assert!(loaded[0].account_public_key.starts_with('A'));
@@ -1329,6 +1310,7 @@ mod tests {
             "disabled",
             1_020,
         )
+        .await
         .unwrap();
         assert_eq!(disabled.tenant.state, Some(AuthTenantState::Disabled));
         assert_eq!(u64::from(disabled.tenant.revision.0), 2);
@@ -1347,22 +1329,21 @@ mod tests {
             "active",
             1_030,
         )
+        .await
         .unwrap();
         assert_eq!(enabled.tenant.state, Some(AuthTenantState::Active));
         assert_eq!(u64::from(enabled.tenant.revision.0), 3);
 
-        // Verify a revoked deployment does NOT block tenant deletion (fixes Chunk 11 Bug 2).
-        store
-            .transaction(|connection| {
-                connection.execute(
-                    "INSERT INTO auth_deployments \
-                     (deployment_id, participant_id, participant_kind, state, title, tenant_id) \
-                     VALUES (?1, 'krishi.OldSvc', 'service', 'revoked', 'Old', 'krishi-dev')",
-                    [IdKind::ServiceDeployment.generate()],
-                )?;
-                Ok(())
-            })
-            .unwrap();
+        // Verify a revoked deployment does NOT block tenant deletion.
+        sqlx::query(
+            "INSERT INTO trellis_platform.deployments \
+             (deployment_id, participant_id, participant_kind, state, title, tenant_id) \
+             VALUES ($1, 'krishi.OldSvc', 'service', 'revoked', 'Old', 'krishi-dev')",
+        )
+        .bind(IdKind::ServiceDeployment.generate())
+        .execute(store.pool())
+        .await
+        .unwrap();
 
         let delete_key = key();
         let delete_req = AuthTenantDeleteRequest {
@@ -1377,28 +1358,25 @@ mod tests {
             &delete_req,
             1_040,
         )
+        .await
         .unwrap();
         assert_eq!(u64::from(deleted.revision.0), 4);
 
         // Verify security audit rows were emitted with tenant_id populated.
-        let audit_count: i64 = store
-            .read(|connection| {
-                Ok(connection.query_row(
-                    "SELECT COUNT(*) FROM auth_security_audit \
-                     WHERE tenant_id = 'krishi-dev' AND kind LIKE 'rpc.tenants.%'",
-                    [],
-                    |row| row.get(0),
-                )?)
-            })
-            .unwrap();
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM trellis_platform.security_audit \
+             WHERE tenant_id = 'krishi-dev' AND kind LIKE 'rpc.tenants.%'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
         assert_eq!(audit_count, 4);
     }
 
-    #[test]
-    fn workspace_admin_rbac_admin_scope_and_safe_password_reset_anti_takeover() {
+    #[tokio::test]
+    async fn workspace_admin_rbac_admin_scope_and_safe_password_reset_anti_takeover() {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-        let dir = tempfile::tempdir().unwrap();
-        let (storage, admin) = open_v4_storage(dir.path());
+        let (_pg, storage, admin) = open_pg_storage().await;
         let store = &storage.authority;
         let now = 1_800_000_000;
         let key = || -> AuthIdempotencyKey {
@@ -1420,7 +1398,9 @@ mod tests {
                 idempotency_key: k.clone(),
                 extra: Default::default(),
             };
-            create_tenant(&storage, &make_mutation(&admin, &k, &req), &req, now).unwrap();
+            create_tenant(&storage, &make_mutation(&admin, &k, &req), &req, now)
+                .await
+                .unwrap();
         }
 
         // 1. Non-system roles must reject System-Only capabilities in put_role.
@@ -1450,6 +1430,7 @@ mod tests {
                 &req,
                 now,
             )
+            .await
             .unwrap_err();
             assert!(
                 matches!(err, AuthError::Invalid(_)),
@@ -1458,29 +1439,7 @@ mod tests {
         }
 
         // 2. Create users: dev_admin (Workspace Admin of krishi-dev only),
-        //    dev_user (no other roles), and prod_user (holds a role in default/prod).
-        let mk_user = |actor: &str, uname: &str, tid: Option<&str>| -> String {
-            let k = key();
-            let req = AuthUserCreateRequest {
-                user_id: None,
-                username: uname.to_owned().into(),
-                display_name: uname.to_owned().into(),
-                password: None,
-                given_name: None,
-                family_name: None,
-                email: Some(format!("{uname}@example.com")),
-                identities: None,
-                tenant_id: tid.map(|s| s.to_owned().into()),
-                initial_role_ids: None,
-                idempotency_key: k.clone(),
-                extra: Default::default(),
-            };
-            super::super::rpc_users::create_user(store, &make_mutation(actor, &k, &req), &req, now)
-                .unwrap()
-                .user
-                .principal_id
-                .to_string()
-        };
+        //    dev_user (no other roles), and prod_user (holds a role in krishi-prod).
         let dev_admin = {
             let k = key();
             let req = AuthUserCreateRequest {
@@ -1498,77 +1457,153 @@ mod tests {
                 extra: Default::default(),
             };
             super::super::rpc_users::create_user(store, &make_mutation(&admin, &k, &req), &req, now)
+                .await
                 .unwrap()
                 .user
                 .principal_id
                 .to_string()
         };
-        let prod_user = mk_user(&admin, "produser", None);
+        let prod_user = {
+            let k = key();
+            let req = AuthUserCreateRequest {
+                user_id: None,
+                username: "produser".to_owned().into(),
+                display_name: "produser".to_owned().into(),
+                password: None,
+                given_name: None,
+                family_name: None,
+                email: Some("produser@example.com".into()),
+                identities: None,
+                tenant_id: None,
+                initial_role_ids: None,
+                idempotency_key: k.clone(),
+                extra: Default::default(),
+            };
+            super::super::rpc_users::create_user(store, &make_mutation(&admin, &k, &req), &req, now)
+                .await
+                .unwrap()
+                .user
+                .principal_id
+                .to_string()
+        };
 
-        // Give dev_admin workspace-scopable `users.manage` & `roles.manage` ONLY in `krishi-dev`
-        // via auth_tenant_admin_entitlements (simulating synced krishi-dev cell entitlements).
-        store
-            .transaction(|conn| {
-                conn.execute(
-                    "INSERT INTO auth_tenant_admin_entitlements \
-                     (tenant_id, principal_id, capability_id, expires_at) \
-                     VALUES ('krishi-dev', ?1, 'trellis.auth.v1:users.manage', NULL), \
-                            ('krishi-dev', ?1, 'trellis.auth.v1:roles.manage', NULL)",
-                    params![dev_admin],
-                )?;
-                conn.execute(
-                    "INSERT INTO auth_tenant_admin_entitlements \
-                     (tenant_id, principal_id, capability_id, expires_at) \
-                     VALUES ('krishi-prod', ?1, 'trellis.auth.v1:users.manage', NULL)",
-                    params![prod_user],
-                )?;
-                Ok(())
-            })
-            .unwrap();
+        // Grant dev_admin workspace-scopable `users.manage` & `roles.manage` ONLY in `krishi-dev`
+        // and prod_user `users.manage` ONLY in `krishi-prod` via real `roles` + `role_assignments`.
+        let dev_role_id = IdKind::Role.generate();
+        let prod_role_id = IdKind::Role.generate();
+        sqlx::query(
+            "INSERT INTO trellis_platform.roles ( \
+                role_id, identity_generation, tenant_id, revision, title, description, \
+                state, created_at, updated_at, assign_to_new_users, capabilities_json, capability_ids \
+             ) VALUES \
+             ($1, 1, 'krishi-dev', 1, 'Dev Workspace Admin', '', 'active', $3, $3, FALSE, \
+              '[{\"tenantId\":\"system\",\"capabilityId\":\"trellis.auth.v1:users.manage\",\"capabilityGeneration\":1},\
+                {\"tenantId\":\"system\",\"capabilityId\":\"trellis.auth.v1:roles.manage\",\"capabilityGeneration\":1}]'::jsonb, \
+              ARRAY['trellis.auth.v1:users.manage', 'trellis.auth.v1:roles.manage']::text[]), \
+             ($2, 1, 'krishi-prod', 1, 'Prod Workspace Admin', '', 'active', $3, $3, FALSE, \
+              '[{\"tenantId\":\"system\",\"capabilityId\":\"trellis.auth.v1:users.manage\",\"capabilityGeneration\":1}]'::jsonb, \
+              ARRAY['trellis.auth.v1:users.manage']::text[])",
+        )
+        .bind(&dev_role_id)
+        .bind(&prod_role_id)
+        .bind(now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO trellis_platform.role_assignments ( \
+                assignment_id, tenant_id, principal_id, role_id, role_generation, \
+                revision, expires_at, created_at \
+             ) VALUES \
+             ($1, 'krishi-dev', $2, $3, 1, 1, NULL, $7), \
+             ($4, 'krishi-prod', $5, $6, 1, 1, NULL, $7)",
+        )
+        .bind(IdKind::RoleAssignment.generate())
+        .bind(&dev_admin)
+        .bind(&dev_role_id)
+        .bind(IdKind::RoleAssignment.generate())
+        .bind(&prod_user)
+        .bind(&prod_role_id)
+        .bind(now)
+        .execute(store.pool())
+        .await
+        .unwrap();
 
         // Verify AdminScope and strict isolation: dev_admin is NOT a system admin,
         // is allowed in krishi-dev, and is denied in system & krishi-prod.
-        store
-            .read(|conn| {
-                let scope = super::super::administration::load_admin_scope(conn, &dev_admin, now)?;
-                assert!(!scope.system);
-                assert!(scope.tenants.contains_key("krishi-dev"));
-                assert!(!scope.tenants.contains_key("krishi-prod"));
-                assert!(SqliteAuthorizationStore::require_tenant_administration(
-                    conn,
+        {
+            let mut conn = store.pool().acquire().await.unwrap();
+            let scope = super::super::administration::load_admin_scope(&mut conn, &dev_admin, now)
+                .await
+                .unwrap();
+            assert!(!scope.system);
+            assert!(scope.tenants.contains_key("krishi-dev"));
+            assert!(!scope.tenants.contains_key("krishi-prod"));
+            assert!(PostgresAuthorizationStore::require_tenant_administration(
+                &mut conn,
+                &dev_admin,
+                "krishi-dev",
+                Administration::ManagePrincipals,
+            )
+            .await
+            .is_ok());
+            assert!(matches!(
+                PostgresAuthorizationStore::require_tenant_administration(
+                    &mut conn,
                     &dev_admin,
-                    "krishi-dev",
+                    "krishi-prod",
                     Administration::ManagePrincipals,
                 )
-                .is_ok());
-                assert!(matches!(
-                    SqliteAuthorizationStore::require_tenant_administration(
-                        conn,
-                        &dev_admin,
-                        "krishi-prod",
-                        Administration::ManagePrincipals,
-                    ),
-                    Err(AuthError::Denied)
-                ));
-                assert!(matches!(
-                    SqliteAuthorizationStore::require_administration(
-                        conn,
-                        &dev_admin,
-                        Administration::ManagePrincipals,
-                    ),
-                    Err(AuthError::Denied)
-                ));
-                Ok(())
-            })
-            .unwrap();
+                .await,
+                Err(AuthError::Denied)
+            ));
+            assert!(matches!(
+                PostgresAuthorizationStore::require_administration(
+                    &mut conn,
+                    &dev_admin,
+                    Administration::ManagePrincipals,
+                )
+                .await,
+                Err(AuthError::Denied)
+            ));
+        }
 
         // 3. Workspace Admin can create a new user in krishi-dev.
-        let dev_user = mk_user(&dev_admin, "devuser", Some("krishi-dev"));
+        let dev_user = {
+            let k = key();
+            let req = AuthUserCreateRequest {
+                user_id: None,
+                username: "devuser".to_owned().into(),
+                display_name: "devuser".to_owned().into(),
+                password: None,
+                given_name: None,
+                family_name: None,
+                email: Some("devuser@example.com".into()),
+                identities: None,
+                tenant_id: Some("krishi-dev".to_owned().into()),
+                initial_role_ids: None,
+                idempotency_key: k.clone(),
+                extra: Default::default(),
+            };
+            super::super::rpc_users::create_user(
+                store,
+                &make_mutation(&dev_admin, &k, &req),
+                &req,
+                now,
+            )
+            .await
+            .unwrap()
+            .user
+            .principal_id
+            .to_string()
+        };
 
         // Create a real Console OAuth login + grant + signed SessionAuthority for dev_admin
-        // and verify signed `extensions["trellis.adminScope.v1"]` with empty `critical`.
-        let guest = store.create_portal_session(now).unwrap();
-        let login = store
+        // and verify signed `extensions["trellis.adminScope.v1"]` and `trellis.tenant.v1`
+        // with empty `critical`.
+        let dev_store = store.for_tenant("krishi-dev");
+        let guest = dev_store.create_portal_session(now).await.unwrap();
+        let login = dev_store
             .portal_local_login(
                 &guest.cookie,
                 &guest.csrf,
@@ -1577,6 +1612,7 @@ mod tests {
                 &IdKind::Request.generate(),
                 now,
             )
+            .await
             .unwrap();
         let manage_principals = Administration::ManagePrincipals.capability_id().to_string();
         let dpop_key = oauth_as::jwt::EcdsaP256Key::generate("dev-admin");
@@ -1604,19 +1640,18 @@ mod tests {
             extends: None,
         };
         let grant = store
+            .for_tenant("krishi-dev")
             .approve_grant(
                 &make_mutation(&dev_admin, &key(), &approval),
                 &approval,
                 now,
             )
+            .await
             .unwrap();
         let admission = super::super::AdmissionIdentity {
-            refresh_family_id: Some(super::super::tests::oauth_family(
-                store,
-                &grant,
-                now,
-                now + 3600,
-            )),
+            refresh_family_id: Some(
+                super::super::tests::oauth_family(store, &grant, now, now + 3600).await,
+            ),
             credential: super::super::Credential::OAuthGrant(grant),
             runtime_id: URL_SAFE_NO_PAD.encode([7u8; 16]),
             session_public_key: URL_SAFE_NO_PAD.encode(
@@ -1626,10 +1661,22 @@ mod tests {
             ),
             inbox_prefix: "_INBOX.devAdmin".into(),
         };
-        let issued = super::super::tests::issue_authority(store, &admission, None, now).unwrap();
+        let issued = super::super::tests::issue_authority(store, &admission, None, now)
+            .await
+            .unwrap();
         assert!(
             issued.authority.unsigned.critical.is_empty(),
             "critical extensions must remain empty for 0.100.0 wire compatibility"
+        );
+        assert_eq!(
+            issued
+                .authority
+                .unsigned
+                .extensions
+                .get("trellis.tenant.v1")
+                .and_then(|v| v.get("tenantId"))
+                .and_then(Value::as_str),
+            Some(DEFAULT_TENANT_ID)
         );
         let scope_ext: super::super::administration::AdminScope = serde_json::from_value(
             issued
@@ -1670,6 +1717,7 @@ mod tests {
             &dev_session,
             now,
         )
+        .await
         .unwrap();
         assert!(!res_dev.token.is_empty());
         assert_eq!(res_dev.delivery, Some(AuthPasswordResetDelivery::Token));
@@ -1691,6 +1739,7 @@ mod tests {
             &dev_session,
             now,
         )
+        .await
         .unwrap_err();
         assert!(matches!(err_prod, AuthError::Denied));
 
@@ -1711,6 +1760,7 @@ mod tests {
             &dev_session,
             now,
         )
+        .await
         .unwrap();
         assert!(
             res_notify.token.is_empty(),
@@ -1720,18 +1770,14 @@ mod tests {
         assert!(res_notify.flow_id.is_some());
 
         // Verify AccountFlow.Requested post-commit event was enqueued without any secret token.
-        let event_payload: String = store
-            .read(|conn| {
-                Ok(conn.query_row(
-                    "SELECT payload_json FROM auth_post_commit_actions \
-                     WHERE kind = 'event' AND payload_json LIKE '%AccountFlow.Requested%' \
-                     ORDER BY action_id DESC LIMIT 1",
-                    [],
-                    |row| row.get(0),
-                )?)
-            })
-            .unwrap();
-        let val: serde_json::Value = serde_json::from_str(&event_payload).unwrap();
+        let val: Value = sqlx::query_scalar(
+            "SELECT payload_json FROM trellis_platform.post_commit_actions \
+             WHERE kind = 'event' AND payload_json::text LIKE '%AccountFlow.Requested%' \
+             ORDER BY action_id DESC LIMIT 1",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
         assert_eq!(val["event"]["kind"], "password_reset");
         assert_eq!(val["event"]["principalId"], prod_user);
         assert!(val["event"].get("token").is_none());

@@ -1,18 +1,19 @@
 //! Disk use and age of every data class the runtime keeps.
 //!
 //! The same read feeds `Health.Storage` and the `trellis.storage.*` gauges. It
-//! only reads: stream info from JetStream and read-only SQLite queries.
+//! only reads: stream info from JetStream and read-only PostgreSQL queries.
 
-use std::path::Path;
-
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use sqlx::PgPool;
 use time::OffsetDateTime;
+use trellis_runtime_support::postgres::{
+    SCHEMA_EVENTS, SCHEMA_HEALTH, SCHEMA_JOBS, SCHEMA_PLATFORM,
+};
 
 use crate::config::EVENT_STREAM_RETENTION_DAYS;
 use crate::resources::{
     days, EVENT_STREAM, JOBS_ADVISORIES_STREAM, JOBS_STREAM, JOBS_STREAM_GRACE, JOBS_WORK_STREAM,
 };
-use crate::{RuntimeConfig, StorageBackend};
+use crate::RuntimeConfig;
 use trellis_events_runtime::{DLQ_STREAM, REPLAY_STREAM};
 
 use super::{DEFAULT_HISTORY_RETENTION_DAYS, DEFAULT_TRANSPORT_RETENTION_HOURS, HEALTH_STREAM};
@@ -22,7 +23,7 @@ use super::{DEFAULT_HISTORY_RETENTION_DAYS, DEFAULT_TRANSPORT_RETENTION_HOURS, H
 pub(crate) struct StorageClass {
     /// Wire token naming the data class.
     pub(crate) name: &'static str,
-    /// Stream name or database file.
+    /// Stream name or PostgreSQL schema location.
     pub(crate) location: String,
     /// Bytes on disk, or the estimated bytes of one table set.
     pub(crate) bytes: u64,
@@ -36,11 +37,12 @@ pub(crate) struct StorageClass {
 
 /// Measure every data class this process can see.
 ///
-/// A stream the selected mode does not create, or a database file not on
-/// this host, is left out rather than reported as empty.
+/// A stream or PostgreSQL schema the selected mode does not create is left out
+/// rather than reported as empty.
 pub(crate) async fn collect(
     config: &RuntimeConfig,
     nats: &async_nats::Client,
+    pool: &PgPool,
 ) -> Vec<StorageClass> {
     let jetstream = async_nats::jetstream::new(nats.clone());
     let jobs_days = config.jobs_history_retention_days();
@@ -108,14 +110,11 @@ pub(crate) async fn collect(
         });
     }
 
-    let config = config.clone();
-    if let Ok(databases) = tokio::task::spawn_blocking(move || databases(&config)).await {
-        classes.extend(databases);
-    }
+    classes.extend(databases(config, pool).await);
     classes
 }
 
-fn databases(config: &RuntimeConfig) -> Vec<StorageClass> {
+async fn databases(config: &RuntimeConfig, pool: &PgPool) -> Vec<StorageClass> {
     let mut classes = Vec::new();
     let health_days = config
         .health
@@ -126,132 +125,159 @@ fn databases(config: &RuntimeConfig) -> Vec<StorageClass> {
     let dead_letter_days = config.dead_letter_retention_days();
     let jobs_days = config.jobs_history_retention_days();
     let audit_days = config.audit_retention_days();
-    let paths = [
-        (config.platform_storage_backend(), "authDatabase"),
-        (config.health_storage_backend(), "healthDatabase"),
-        (config.jobs_storage_backend(), "jobsDatabase"),
-        (config.events_storage_backend(), "eventsDatabase"),
-    ];
-    for (backend, name) in paths {
-        let Ok(StorageBackend::Sqlite(sqlite)) = backend else {
-            continue;
-        };
-        let busy_timeout = sqlite.busy_timeout();
-        let path = sqlite.path;
-        let Some(bytes) = file_bytes(&path) else {
-            continue;
-        };
-        let Ok(connection) = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        else {
-            continue;
-        };
-        if connection.busy_timeout(busy_timeout).is_err() {
-            continue;
+    let base_url = config
+        .redacted_storage_url()
+        .unwrap_or_else(|| "postgresql".to_owned());
+
+    if let Some(bytes) = schema_bytes(pool, SCHEMA_PLATFORM).await {
+        classes.push(StorageClass {
+            name: "authDatabase",
+            location: format!("{base_url} ({SCHEMA_PLATFORM})"),
+            bytes,
+            records: None,
+            oldest: None,
+            retention: format!("while in use; audit {audit_days} days + signed archive"),
+        });
+    }
+
+    if let Some(bytes) = schema_bytes(pool, SCHEMA_HEALTH).await {
+        let oldest = sqlx::query_scalar!(
+            r#"
+            SELECT MIN(bucket_start_ns) AS oldest
+            FROM trellis_health.health_metric_buckets
+            "#,
+        )
+        .fetch_one(pool)
+        .await
+        .ok()
+        .flatten()
+        .and_then(from_nanos);
+        classes.push(StorageClass {
+            name: "healthDatabase",
+            location: format!("{base_url} ({SCHEMA_HEALTH})"),
+            bytes,
+            records: None,
+            oldest,
+            retention: format!("{health_days} days"),
+        });
+    }
+
+    if let Some(bytes) = schema_bytes(pool, SCHEMA_JOBS).await {
+        let counted = sqlx::query!(
+            r#"
+            SELECT COUNT(*) AS "count!", MIN(updated_at_nanos) AS oldest
+            FROM trellis_jobs.jobs_projection
+            "#,
+        )
+        .fetch_one(pool)
+        .await
+        .ok();
+        classes.push(StorageClass {
+            name: "jobsDatabase",
+            location: format!("{base_url} ({SCHEMA_JOBS})"),
+            bytes,
+            records: counted
+                .as_ref()
+                .map(|row| u64::try_from(row.count.max(0)).unwrap_or_default()),
+            oldest: counted.and_then(|row| row.oldest).and_then(from_nanos),
+            retention: format!("settled {jobs_days} days; failed and dead kept"),
+        });
+    }
+
+    if let Some(bytes) = schema_bytes(pool, SCHEMA_EVENTS).await {
+        let location = format!("{base_url} ({SCHEMA_EVENTS})");
+        classes.push(StorageClass {
+            name: "eventsDatabase",
+            location: location.clone(),
+            bytes,
+            records: None,
+            oldest: None,
+            retention: format!("{events_days} days"),
+        });
+        if let Ok(row) = sqlx::query!(
+            r#"
+            SELECT
+                COUNT(*) AS "count!",
+                MIN(projected_at_ns) AS oldest,
+                COALESCE(
+                    SUM(
+                        payload_size_bytes
+                        + octet_length(headers_json::text)
+                        + COALESCE(octet_length(payload_json::text), 0)
+                        + COALESCE(octet_length(payload_text), 0)
+                    ),
+                    0
+                )::BIGINT AS "bytes!"
+            FROM trellis_events.events
+            "#,
+        )
+        .fetch_one(pool)
+        .await
+        {
+            classes.push(StorageClass {
+                name: "recordedEvents",
+                location: location.clone(),
+                bytes: u64::try_from(row.bytes.max(0)).unwrap_or_default(),
+                records: Some(u64::try_from(row.count.max(0)).unwrap_or_default()),
+                oldest: row.oldest.and_then(from_nanos),
+                retention: format!("{events_days} days"),
+            });
         }
-        let location = path.display().to_string();
-        let count_and_oldest = |sql: &str| {
-            connection
-                .query_row(sql, [], |row| {
-                    Ok((row.get::<_, u64>(0)?, row.get::<_, Option<i64>>(1)?))
-                })
-                .optional()
-                .ok()
-                .flatten()
-        };
-        match name {
-            "authDatabase" => classes.push(StorageClass {
-                name,
+        if let Ok(row) = sqlx::query!(
+            r#"
+            SELECT
+                COUNT(*) AS "count!",
+                MIN(updated_at_ns) AS oldest,
+                COALESCE(
+                    SUM(octet_length(payload_bytes) + octet_length(headers_json::text)),
+                    0
+                )::BIGINT AS "bytes!"
+            FROM trellis_events.consumer_dead_letters
+            "#,
+        )
+        .fetch_one(pool)
+        .await
+        {
+            classes.push(StorageClass {
+                name: "deadLetters",
                 location,
-                bytes,
-                records: None,
-                oldest: None,
-                retention: format!("while in use; audit {audit_days} days + signed archive"),
-            }),
-            "healthDatabase" => classes.push(StorageClass {
-                name,
-                location,
-                bytes,
-                records: None,
-                oldest: connection
-                    .query_row(
-                        "SELECT MIN(bucket_start_ns) FROM health_metric_buckets",
-                        [],
-                        |row| row.get::<_, Option<i64>>(0),
-                    )
-                    .ok()
-                    .flatten()
-                    .and_then(from_nanos),
-                retention: format!("{health_days} days"),
-            }),
-            "jobsDatabase" => {
-                let counted =
-                    count_and_oldest("SELECT COUNT(*), MIN(updated_at_nanos) FROM jobs_projection");
-                classes.push(StorageClass {
-                    name,
-                    location,
-                    bytes,
-                    records: counted.map(|(count, _)| count),
-                    oldest: counted.and_then(|(_, oldest)| oldest).and_then(from_nanos),
-                    retention: format!("settled {jobs_days} days; failed and dead kept"),
-                });
-            }
-            _ => {
-                classes.push(StorageClass {
-                    name,
-                    location: location.clone(),
-                    bytes,
-                    records: None,
-                    oldest: None,
-                    retention: format!("{events_days} days"),
-                });
-                for (class, sql, retention) in [
-                    (
-                        "recordedEvents",
-                        "SELECT COUNT(*), MIN(projected_at_ns), \
-                        COALESCE(SUM(payload_size_bytes + length(headers_json) \
-                        + COALESCE(length(payload_json), 0) \
-                        + COALESCE(length(payload_text), 0)), 0) FROM events",
-                        format!("{events_days} days"),
-                    ),
-                    (
-                        "deadLetters",
-                        "SELECT COUNT(*), MIN(updated_at_ns), \
-                        COALESCE(SUM(length(payload_bytes) + length(headers_json)), 0) \
-                        FROM consumer_dead_letters",
-                        format!("open kept; settled {dead_letter_days} days"),
-                    ),
-                ] {
-                    let Ok((records, oldest, estimate)) = connection.query_row(sql, [], |row| {
-                        Ok((
-                            row.get::<_, u64>(0)?,
-                            row.get::<_, Option<i64>>(1)?,
-                            row.get::<_, i64>(2)?,
-                        ))
-                    }) else {
-                        continue;
-                    };
-                    classes.push(StorageClass {
-                        name: class,
-                        location: location.clone(),
-                        bytes: estimate.max(0) as u64,
-                        records: Some(records),
-                        oldest: oldest.and_then(from_nanos),
-                        retention,
-                    });
-                }
-            }
+                bytes: u64::try_from(row.bytes.max(0)).unwrap_or_default(),
+                records: Some(u64::try_from(row.count.max(0)).unwrap_or_default()),
+                oldest: row.oldest.and_then(from_nanos),
+                retention: format!("open kept; settled {dead_letter_days} days"),
+            });
         }
     }
+
     classes
 }
 
-/// The database file plus its write-ahead log, which is disk the database
-/// holds until the next checkpoint.
-fn file_bytes(path: &Path) -> Option<u64> {
-    let main = std::fs::metadata(path).ok()?.len();
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    Some(main + std::fs::metadata(wal).map_or(0, |metadata| metadata.len()))
+async fn schema_bytes(pool: &PgPool, schema: &str) -> Option<u64> {
+    let exists = sqlx::query_scalar!(
+        r#"
+        SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname = $1) AS "exists!"
+        "#,
+        schema,
+    )
+    .fetch_one(pool)
+    .await
+    .ok()?;
+    if !exists {
+        return None;
+    }
+    let bytes = sqlx::query_scalar!(
+        r#"
+        SELECT COALESCE(SUM(pg_total_relation_size(c.oid)), 0)::BIGINT AS "bytes!"
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1 AND c.relkind IN ('r', 'm')
+        "#,
+        schema,
+    )
+    .fetch_one(pool)
+    .await
+    .ok()?;
+    Some(u64::try_from(bytes.max(0)).unwrap_or_default())
 }
 
 fn from_nanos(nanos: i64) -> Option<OffsetDateTime> {

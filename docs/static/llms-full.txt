@@ -302,12 +302,21 @@ installation uses). `trellis-server nats <system|trellis|auth> <args>` runs the
 `trellis-server admin [--config <dir>]` seeds the administrator without
 starting the server or NATS.
 `trellis-server backup <dir>` saves a recovery point of a running or stopped
-installation while its NATS is reachable: its config, `secrets.toml` and the
-files the config names, an online SQLite copy of each database,
-`platform.issuer-keys/`, generated TLS, a snapshot of every JetStream stream in
-Trellis's account except the lease bucket, and a checksummed `manifest.json`;
-it fails, without a manifest, when the broker isn't bound to this installation
-and its platform database.
+installation while its PostgreSQL 18+ database and NATS are reachable: its
+config, `secrets.toml` and the files the config names, a consistent
+`REPEATABLE READ` logical snapshot of all five PostgreSQL schemas
+(`trellis_platform`, `trellis_webhooks`, `trellis_health`, `trellis_events`,
+`trellis_jobs`) with identity sequences, generated TLS, a snapshot of every
+JetStream stream in Trellis's root and workspace-tenant accounts except the
+lease bucket, and a checksummed `manifest.json`; it fails, without a manifest,
+when the broker isn't bound to this installation and its platform database.
+Multiple `trellis-server` replicas pointing at the same PostgreSQL database,
+NATS cluster, and `secrets.toml` run active-active at a single canonical root
+URL (no `/t/<tenant>` or subdomain routing); workspace tenants share the
+database with per-tenant NATS accounts and `trellis.tenant.v1` session
+extensions, and single-writer JetStream projectors fail over via per-tenant
+NATS KV leases. `trellis-server secrets rotate-storage-key --reseal-only`
+re-seals all encrypted PostgreSQL columns across replicas after a key rollout.
 `trellis-server export --out <file> [--passphrase-file <path|->]` writes a
 whole installation's configuration as plain records, each kind with its own
 format number, sealed with a passphrase (the service bundle envelope): users
@@ -1583,10 +1592,9 @@ participant identity across reconnects.
 
 Bindings are runtime internals. Use generated resource handles instead of
 constructing Trellis storage subjects or opening internal buckets; this does not
-constrain the application's own database or external storage clients. Runtime
-Jobs/Events resource evidence uses authenticated `Auth.ResourceBindings.Query`
-with separate kind-scoped read capabilities; split roles never read another
-role's SQLite database.
+constrain the application's own database or external storage clients. Runtime Jobs/Events resource evidence uses authenticated
+`Auth.ResourceBindings.Query` with separate kind-scoped read capabilities;
+subsystems stay isolated behind their own fixed PostgreSQL schemas.
 
 #### Settings
 

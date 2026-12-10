@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT set_aside_at_ns AS \"set_aside_at_ns!\", COALESCE(last_error, '') AS \"last_error!\"\n            FROM trellis_health.health_transition_outbox\n            WHERE tenant_id = $1 AND set_aside_at_ns IS NOT NULL\n            ORDER BY set_aside_at_ns DESC\n            LIMIT $2\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "set_aside_at_ns!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_transition_outbox",
+            "name": "set_aside_at_ns"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "last_error!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      null
+    ]
+  },
+  "hash": "9d88a62c279a538da67c73c1df40b69ccd985b3071640ff3d4fcb3958cb9ff6d"
+}

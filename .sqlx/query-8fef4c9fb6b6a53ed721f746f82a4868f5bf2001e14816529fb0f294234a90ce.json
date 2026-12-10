@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                DELETE FROM trellis_health.health_check_metric_buckets\n                WHERE tenant_id = $1 AND bucket_start_ns < $2\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8fef4c9fb6b6a53ed721f746f82a4868f5bf2001e14816529fb0f294234a90ce"
+}

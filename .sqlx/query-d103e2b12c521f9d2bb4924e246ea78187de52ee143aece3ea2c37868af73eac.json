@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                SELECT\n                    started_at_ns,\n                    COALESCE(ended_at_ns, $5) AS \"ended_at_ns!\",\n                    effective_status\n                FROM trellis_health.health_status_intervals\n                WHERE tenant_id = $1\n                  AND participant_kind = $2\n                  AND contract_id = $3\n                  AND instance_id = $4\n                  AND started_at_ns < $5\n                  AND COALESCE(ended_at_ns, $5) > $6\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "started_at_ns",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_status_intervals",
+            "name": "started_at_ns"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "ended_at_ns!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "effective_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_status_intervals",
+            "name": "effective_status"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false
+    ]
+  },
+  "hash": "d103e2b12c521f9d2bb4924e246ea78187de52ee143aece3ea2c37868af73eac"
+}

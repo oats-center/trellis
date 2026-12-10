@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT projection_id\n            FROM trellis_jobs.jobs_projection_checkpoint\n            WHERE tenant_id = $1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "projection_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection_checkpoint",
+            "name": "projection_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "78347d33b540bdac8edab8a826bcf9d1a9aa7eb99e5c39a98f48e8bd258db122"
+}

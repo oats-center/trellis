@@ -11,7 +11,11 @@ use crate::{RuntimeMode, SubsystemName};
 mod secrets;
 pub(crate) use secrets::require as secrets_require;
 pub use secrets::{
-    AuthCalloutSecrets, LiveProviderSeeds, NatsSecrets, NatsUser, NatsUsers, Secrets, SECRETS_FILE,
+    AuthCalloutSecrets, LiveProviderSeeds, NatsSecrets, NatsUser, NatsUsers, PostgresSecrets,
+    Secrets, SECRETS_FILE,
+};
+pub use trellis_runtime_support::postgres::{
+    is_loopback_postgres_url, redact_postgres_url, PostgresPoolConfig, PostgresTlsMode,
 };
 
 /// Days the Events projection keeps recorded events when `[events]` does not say.
@@ -57,6 +61,9 @@ pub struct RuntimeConfig {
     /// Authentication configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthConfig>,
+    /// PostgreSQL storage configuration shared by every runtime subsystem.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageConfig>,
     /// Platform subsystem configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<SubsystemConfig>,
@@ -138,7 +145,7 @@ impl RuntimeConfig {
     /// Validates that this configuration contains the sections needed by `mode`.
     ///
     pub fn validate_for_mode(&self, mode: RuntimeMode) -> Result<(), ConfigError> {
-        self.validate_distinct_sqlite_paths()?;
+        self.resolve_storage()?;
         self.validate_http_listener()?;
         let nats = self.resolve_nats_runtime()?;
         self.resolve_leases()?;
@@ -287,90 +294,21 @@ impl RuntimeConfig {
         Ok(console)
     }
 
-    fn validate_distinct_sqlite_paths(&self) -> Result<(), ConfigError> {
-        let path_identity = |path: &PathBuf| {
-            let mut candidate = path.clone();
-            for _ in 0..40 {
-                if !std::fs::symlink_metadata(&candidate)
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
-                {
-                    break;
-                }
-                let Ok(target) = std::fs::read_link(&candidate) else {
-                    break;
-                };
-                candidate = if target.is_absolute() {
-                    target
-                } else {
-                    candidate
-                        .parent()
-                        .unwrap_or_else(|| std::path::Path::new("."))
-                        .join(target)
-                };
-            }
-            let normalized = candidate
-                .canonicalize()
-                .or_else(|_| {
-                    candidate
-                        .parent()
-                        .unwrap_or_else(|| std::path::Path::new("."))
-                        .canonicalize()
-                        .map(|parent| {
-                            candidate
-                                .file_name()
-                                .map_or(parent.clone(), |name| parent.join(name))
-                        })
-                })
-                .or_else(|_| std::path::absolute(&candidate))
-                .unwrap_or(candidate.clone());
-            #[cfg(unix)]
-            let file_identity = {
-                use std::os::unix::fs::MetadataExt;
-                std::fs::metadata(&candidate)
-                    .ok()
-                    .map(|metadata| (metadata.dev(), metadata.ino()))
-            };
-            #[cfg(not(unix))]
-            let file_identity: Option<()> = None;
-            (normalized, file_identity)
-        };
-        let subsystems = [
-            ("platform", self.platform.as_ref()),
-            ("jobs", self.jobs.as_ref()),
-            ("health", self.health.as_ref()),
-            ("events", self.events.as_ref()),
-        ];
-        for (index, (left_name, left)) in subsystems.iter().enumerate() {
-            let Some(left_path) = left
-                .and_then(|subsystem| subsystem.storage.as_ref())
-                .filter(|storage| storage.kind.trim() == "sqlite")
-                .and_then(|storage| storage.path.as_ref())
-            else {
-                continue;
-            };
-            let left_identity = path_identity(left_path);
-            for (right_name, right) in &subsystems[index + 1..] {
-                if right
-                    .and_then(|subsystem| subsystem.storage.as_ref())
-                    .filter(|storage| storage.kind.trim() == "sqlite")
-                    .and_then(|storage| storage.path.as_ref())
-                    .is_some_and(|right_path| {
-                        let right_identity = path_identity(right_path);
-                        right_identity.0 == left_identity.0
-                            || left_identity
-                                .1
-                                .is_some_and(|identity| right_identity.1 == Some(identity))
-                    })
-                {
-                    return Err(ConfigError::SharedSqlitePath {
-                        path: left_path.clone(),
-                        first: left_name,
-                        second: right_name,
-                    });
-                }
-            }
-        }
-        Ok(())
+    /// Resolves and validates `[storage]` into PostgreSQL connection pool parameters.
+    pub fn resolve_storage(&self) -> Result<PostgresPoolConfig, ConfigError> {
+        let storage = self
+            .storage
+            .as_ref()
+            .ok_or(ConfigError::MissingSection { section: "storage" })?;
+        storage.resolve(&self.secrets.postgres)
+    }
+
+    /// Returns a redacted PostgreSQL URL safe for logs and diagnostics.
+    #[must_use]
+    pub fn redacted_storage_url(&self) -> Option<String> {
+        self.storage
+            .as_ref()
+            .map(|s| redact_postgres_url(s.url.trim()))
     }
 
     /// Returns the configured HTTP port, or the documented local default.
@@ -498,26 +436,6 @@ impl RuntimeConfig {
                 origin: public_origin,
                 reason,
             })
-    }
-
-    /// Resolves validated storage for the platform subsystem.
-    pub fn platform_storage_backend(&self) -> Result<StorageBackend, ConfigError> {
-        self.subsystem_storage_backend(SubsystemName::Platform, self.platform.as_ref())
-    }
-
-    /// Resolves validated storage for the jobs subsystem.
-    pub fn jobs_storage_backend(&self) -> Result<StorageBackend, ConfigError> {
-        self.subsystem_storage_backend(SubsystemName::Jobs, self.jobs.as_ref())
-    }
-
-    /// Resolves validated storage for the health subsystem.
-    pub fn health_storage_backend(&self) -> Result<StorageBackend, ConfigError> {
-        self.subsystem_storage_backend(SubsystemName::Health, self.health.as_ref())
-    }
-
-    /// Resolves validated storage for the Events subsystem.
-    pub fn events_storage_backend(&self) -> Result<StorageBackend, ConfigError> {
-        self.subsystem_storage_backend(SubsystemName::Events, self.events.as_ref())
     }
 
     /// Resolves runtime NATS connection settings into required, non-optional values.
@@ -653,17 +571,9 @@ impl RuntimeConfig {
         name: SubsystemName,
         subsystem: Option<&SubsystemConfig>,
     ) -> Result<(), ConfigError> {
-        let subsystem = subsystem.ok_or(ConfigError::MissingSection {
-            section: name.as_str(),
-        })?;
-        let storage = subsystem
-            .storage
-            .as_ref()
-            .ok_or(ConfigError::MissingSection {
-                section: storage_section_name(name),
-            })?;
-
-        storage.resolve_backend(storage_section_name(name))?;
+        let Some(subsystem) = subsystem else {
+            return Ok(());
+        };
 
         let section = name.as_str();
         let invalid = |field: &'static str, reason: String| ConfigError::InvalidRetention {
@@ -799,25 +709,12 @@ impl RuntimeConfig {
             .unwrap_or(90)
     }
 
-    fn subsystem_storage_backend(
-        &self,
-        name: SubsystemName,
-        subsystem: Option<&SubsystemConfig>,
-    ) -> Result<StorageBackend, ConfigError> {
-        let subsystem = subsystem.ok_or(ConfigError::MissingSection {
-            section: name.as_str(),
-        })?;
-        let storage = subsystem
-            .storage
-            .as_ref()
-            .ok_or(ConfigError::MissingSection {
-                section: storage_section_name(name),
-            })?;
-        storage.resolve_backend(storage_section_name(name))
-    }
-
     fn resolve_relative_paths(&mut self, base_dir: &Path) {
         resolve_path(base_dir, &mut self.event_context_digest_file);
+        if let Some(storage) = &mut self.storage {
+            resolve_path(base_dir, &mut storage.ca_cert_file);
+            resolve_path(base_dir, &mut storage.password_file);
+        }
         if let Some(tls) = &mut self.tls {
             resolve_path(base_dir, &mut tls.generated_ca_certificate);
         }
@@ -833,25 +730,6 @@ impl RuntimeConfig {
         {
             resolve_required_path(base_dir, certificate_chain);
             resolve_required_path(base_dir, private_key);
-        }
-        for storage in [
-            self.platform
-                .as_mut()
-                .and_then(|subsystem| subsystem.storage.as_mut()),
-            self.jobs
-                .as_mut()
-                .and_then(|subsystem| subsystem.storage.as_mut()),
-            self.health
-                .as_mut()
-                .and_then(|subsystem| subsystem.storage.as_mut()),
-            self.events
-                .as_mut()
-                .and_then(|subsystem| subsystem.storage.as_mut()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            resolve_path(base_dir, &mut storage.path);
         }
     }
 
@@ -882,18 +760,9 @@ impl RuntimeConfig {
     /// Gives every section a person may leave out the value Trellis uses
     /// when they do, so `config.toml` holds only what differs per installation.
     pub fn fill_defaults(&mut self) {
-        let sqlite = || StorageConfig {
-            kind: "sqlite".to_string(),
-            path: None,
-            url: None,
-            journal_mode: Some("wal".to_string()),
-            busy_timeout_ms: Some(5_000),
-            single_writer: Some(true),
-        };
         let subsystem =
             |history: Option<u32>, hours: Option<u32>, bytes: Option<u64>, days: Option<u32>| {
                 SubsystemConfig {
-                    storage: Some(sqlite()),
                     history_retention_days: history,
                     transport_retention_hours: hours,
                     transport_max_bytes: bytes,
@@ -920,15 +789,7 @@ impl RuntimeConfig {
             ),
         ] {
             let (history, hours, bytes, days) = retention;
-            let filled = section.get_or_insert_with(|| subsystem(history, hours, bytes, days));
-            let storage = filled.storage.get_or_insert_with(sqlite);
-            if storage.kind.trim() == "sqlite" {
-                storage
-                    .journal_mode
-                    .get_or_insert_with(|| "wal".to_string());
-                storage.busy_timeout_ms.get_or_insert(5_000);
-                storage.single_writer.get_or_insert(true);
-            }
+            section.get_or_insert_with(|| subsystem(history, hours, bytes, days));
         }
         let default_replicas = self
             .nats
@@ -949,7 +810,6 @@ impl RuntimeConfig {
             instance_id: None,
             authorization: None,
             administration: AdministrationConfig::default(),
-            tenant_base_domain: None,
         });
         auth.authorization.get_or_insert(AuthorizationConfig {
             context_lifetime_seconds: 300,
@@ -962,19 +822,6 @@ impl RuntimeConfig {
     fn apply_mutable_path_defaults(&mut self, paths: &RuntimePathDefaults) {
         if self.event_context_digest_file.is_none() {
             self.event_context_digest_file = Some(paths.state.join("event-context.digest"));
-        }
-        for (name, subsystem) in [
-            ("platform", self.platform.as_mut()),
-            ("jobs", self.jobs.as_mut()),
-            ("health", self.health.as_mut()),
-            ("events", self.events.as_mut()),
-        ] {
-            let Some(storage) = subsystem.and_then(|subsystem| subsystem.storage.as_mut()) else {
-                continue;
-            };
-            if storage.kind.trim() == "sqlite" && storage.path.is_none() {
-                storage.path = Some(paths.data.join(format!("{name}.sqlite")));
-            }
         }
     }
 }
@@ -1419,7 +1266,7 @@ pub struct ResolvedLeasesConfig {
 }
 
 /// Runtime authentication configuration.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// Optional external profile-image resolution policy.
@@ -1434,10 +1281,6 @@ pub struct AuthConfig {
     /// Safeguards on delegating administrative capabilities to apps.
     #[serde(default)]
     pub administration: AdministrationConfig,
-    /// Optional base domain for subdomain tenant routing (e.g., `trellis.example.com`
-    /// allows `krishi-dev.trellis.example.com` as an alias for `/t/krishi-dev`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant_base_domain: Option<String>,
 }
 
 /// Safeguards on delegating `trellis.*` administrative capabilities to an app.
@@ -1647,9 +1490,6 @@ impl AuthorizationConfig {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubsystemConfig {
-    /// Storage configuration for the subsystem.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub storage: Option<StorageConfig>,
     /// Days of SQL history kept: health intervals and metric buckets, recorded
     /// events, or settled job history. For `[jobs]` it is also how long a job
     /// waits for a worker, and the Jobs streams keep one day more.
@@ -1672,106 +1512,171 @@ pub struct SubsystemConfig {
     /// Read by `[platform]` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_operation_retention_seconds: Option<u64>,
-    /// Days security audit rows remain in SQLite before signed archive
+    /// Days security audit rows remain in PostgreSQL before signed archive
     /// compaction. Read by `[platform]` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_retention_days: Option<u32>,
 }
 
-/// Storage configuration for a built-in runtime subsystem.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct StorageConfig {
-    /// Storage backend kind. Only `sqlite` is implemented today.
-    pub kind: String,
-    /// SQLite database path. Required when `kind` is `sqlite`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<PathBuf>,
-    /// Postgres connection URL. Reserved for the future Postgres backend.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    /// SQLite journal mode, commonly `wal`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub journal_mode: Option<String>,
-    /// SQLite busy timeout in milliseconds.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub busy_timeout_ms: Option<u64>,
-    /// Whether the runtime should treat this SQLite store as single-writer.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub single_writer: Option<bool>,
+/// TLS verification mode for `[storage] tls_mode`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorageTlsMode {
+    /// No TLS (allowed only for loopback hosts).
+    Disable,
+    /// Attempt TLS, falling back to plaintext on loopback hosts.
+    Prefer,
+    /// Require TLS without certificate verification.
+    Require,
+    /// Require TLS and verify the server certificate against the CA.
+    VerifyCa,
+    /// Require TLS and verify both the CA chain and server hostname.
+    VerifyFull,
 }
 
-impl StorageConfig {
-    /// Resolves this raw storage config into the currently implemented backend.
-    pub fn resolve_backend(&self, section: &'static str) -> Result<StorageBackend, ConfigError> {
-        match self.kind.trim() {
-            "sqlite" => {
-                let path = self
-                    .path
-                    .as_ref()
-                    .filter(|path| !path.as_os_str().is_empty())
-                    .ok_or(ConfigError::InvalidStorage {
-                        section,
-                        reason: "sqlite storage requires path",
-                    })?;
-                if self.url.is_some() {
-                    return Err(ConfigError::InvalidStorage {
-                        section,
-                        reason: "sqlite storage must not set url",
-                    });
-                }
-                Ok(StorageBackend::Sqlite(SqliteStorageConfig {
-                    path: path.clone(),
-                    journal_mode: Some(
-                        self.journal_mode
-                            .clone()
-                            .unwrap_or_else(|| "wal".to_string()),
-                    ),
-                    busy_timeout_ms: self.busy_timeout_ms,
-                    single_writer: self.single_writer,
-                }))
-            }
-            "postgres" => Err(ConfigError::UnsupportedStorageBackend {
-                section,
-                backend: "postgres",
-            }),
-            "" => Err(ConfigError::InvalidStorage {
-                section,
-                reason: "kind must not be empty",
-            }),
-            _ => Err(ConfigError::InvalidStorage {
-                section,
-                reason: "kind must be sqlite",
-            }),
+impl StorageTlsMode {
+    /// Converts into [`PostgresTlsMode`].
+    #[must_use]
+    pub const fn to_pool_mode(self) -> PostgresTlsMode {
+        match self {
+            Self::Disable => PostgresTlsMode::Disable,
+            Self::Prefer => PostgresTlsMode::Prefer,
+            Self::Require => PostgresTlsMode::Require,
+            Self::VerifyCa => PostgresTlsMode::VerifyCa,
+            Self::VerifyFull => PostgresTlsMode::VerifyFull,
         }
     }
 }
 
-/// Resolved storage backend for a subsystem.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum StorageBackend {
-    /// SQLite storage backend.
-    Sqlite(SqliteStorageConfig),
+/// PostgreSQL storage configuration (`[storage]`) shared by all five runtime schemas.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageConfig {
+    /// Direct PostgreSQL connection URL (`postgres://...` or `postgresql://...`).
+    pub url: String,
+    /// Maximum number of connections in the replica's `sqlx` pool (default `32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u32>,
+    /// Connection & acquire timeout in milliseconds (default `5000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_ms: Option<u64>,
+    /// Per-statement execution timeout in milliseconds (default `30000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_timeout_ms: Option<u64>,
+    /// PostgreSQL TLS verification mode (defaults to `verify-full` for non-loopback hosts,
+    /// `prefer` for loopback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_mode: Option<StorageTlsMode>,
+    /// Optional PEM CA certificate file for `verify-ca` / `verify-full`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_file: Option<PathBuf>,
+    /// Optional file containing the PostgreSQL role password (used when `[postgres] password`
+    /// in `secrets.toml` is unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_file: Option<PathBuf>,
+    /// Whether `trellis-server --dev` manages a local PostgreSQL process.
+    /// Rejected unless `--dev` is passed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
+    /// Explicitly permits plaintext (`tls_mode = "disable"` / `"prefer"`) over
+    /// a private container or VPC network when PostgreSQL is on a non-loopback host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_network: bool,
 }
 
-/// Resolved SQLite storage configuration.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SqliteStorageConfig {
-    /// SQLite database path.
-    pub path: PathBuf,
-    /// SQLite journal mode, commonly `wal`.
-    pub journal_mode: Option<String>,
-    /// SQLite busy timeout in milliseconds.
-    pub busy_timeout_ms: Option<u64>,
-    /// Whether the runtime should treat this SQLite store as single-writer.
-    pub single_writer: Option<bool>,
+impl std::fmt::Debug for StorageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageConfig")
+            .field("url", &redact_postgres_url(self.url.trim()))
+            .field("max_connections", &self.max_connections)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("statement_timeout_ms", &self.statement_timeout_ms)
+            .field("tls_mode", &self.tls_mode)
+            .field("ca_cert_file", &self.ca_cert_file)
+            .field("password_file", &self.password_file)
+            .field("managed", &self.managed)
+            .field("private_network", &self.private_network)
+            .finish()
+    }
 }
 
-impl SqliteStorageConfig {
-    /// How long a connection waits for a lock another connection holds before
-    /// failing with "database is locked": `busy_timeout_ms`, or five seconds.
-    pub fn busy_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.busy_timeout_ms.unwrap_or(5_000))
+impl StorageConfig {
+    /// Resolves and validates `[storage]` against `secrets.toml` `[postgres]`.
+    pub fn resolve(&self, secrets: &PostgresSecrets) -> Result<PostgresPoolConfig, ConfigError> {
+        let url = self.url.trim();
+        if url.is_empty() {
+            return Err(ConfigError::InvalidStorage {
+                section: "storage",
+                reason: "url must not be empty",
+            });
+        }
+        let parsed = Url::parse(url).map_err(|_| ConfigError::InvalidStorage {
+            section: "storage",
+            reason: "url must be a valid postgres:// or postgresql:// URL",
+        })?;
+        if !matches!(parsed.scheme(), "postgres" | "postgresql") {
+            return Err(ConfigError::InvalidStorage {
+                section: "storage",
+                reason: "url scheme must be postgres or postgresql",
+            });
+        }
+        let max_connections = self.max_connections.unwrap_or(32);
+        if max_connections < 2 {
+            return Err(ConfigError::InvalidStorage {
+                section: "storage",
+                reason: "max_connections must be at least 2",
+            });
+        }
+        let connect_timeout_ms = self.connect_timeout_ms.unwrap_or(5_000);
+        if connect_timeout_ms == 0 {
+            return Err(ConfigError::InvalidStorage {
+                section: "storage",
+                reason: "connect_timeout_ms must be positive",
+            });
+        }
+        let statement_timeout_ms = self.statement_timeout_ms.unwrap_or(30_000);
+        if statement_timeout_ms == 0 {
+            return Err(ConfigError::InvalidStorage {
+                section: "storage",
+                reason: "statement_timeout_ms must be positive",
+            });
+        }
+        let loopback = is_loopback_postgres_url(url);
+        let tls_mode = match self.tls_mode {
+            Some(mode) => {
+                if !(loopback || self.private_network)
+                    && matches!(mode, StorageTlsMode::Disable | StorageTlsMode::Prefer)
+                {
+                    return Err(ConfigError::InvalidStorage {
+                        section: "storage",
+                        reason: "non-loopback PostgreSQL hosts require TLS (require, verify-ca, or verify-full) unless private_network = true",
+                    });
+                }
+                mode.to_pool_mode()
+            }
+            None if loopback || self.private_network => PostgresTlsMode::Prefer,
+            None => PostgresTlsMode::VerifyFull,
+        };
+        let password = if let Some(secret_password) = &secrets.password {
+            Some(secret_password.clone())
+        } else if let Some(path) = &self.password_file {
+            let raw = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+                path: path.clone(),
+                source,
+            })?;
+            Some(raw.trim_end_matches(&['\r', '\n'][..]).to_string())
+        } else {
+            None
+        };
+        Ok(PostgresPoolConfig {
+            url: url.to_string(),
+            password,
+            max_connections,
+            connect_timeout_ms,
+            statement_timeout_ms,
+            tls_mode,
+            ca_cert_file: self.ca_cert_file.clone(),
+        })
     }
 }
 
@@ -1809,27 +1714,6 @@ pub enum ConfigError {
         section: &'static str,
         /// Validation failure reason.
         reason: &'static str,
-    },
-    /// Two subsystems were configured to write the same SQLite file.
-    #[error(
-        "runtime subsystems [{first}] and [{second}] must use separate SQLite \
-        files, but both use {path}"
-    )]
-    SharedSqlitePath {
-        /// Duplicated SQLite path.
-        path: PathBuf,
-        /// First subsystem using the path.
-        first: &'static str,
-        /// Second subsystem using the path.
-        second: &'static str,
-    },
-    /// A known storage backend is planned but not implemented yet.
-    #[error("storage backend '{backend}' is not supported yet for [{section}]")]
-    UnsupportedStorageBackend {
-        /// Storage section containing the unsupported backend.
-        section: &'static str,
-        /// Unsupported backend name.
-        backend: &'static str,
     },
     /// `secrets.toml` could not be read or parsed.
     #[error("invalid secrets file {path}: {reason}")]
@@ -1932,15 +1816,6 @@ fn resolve_required_path(base_dir: &Path, path: &mut PathBuf) {
 
 fn invalid_authorization(field: &'static str, reason: &'static str) -> ConfigError {
     ConfigError::InvalidAuthorizationConfig { field, reason }
-}
-
-fn storage_section_name(subsystem: SubsystemName) -> &'static str {
-    match subsystem {
-        SubsystemName::Platform => "platform.storage",
-        SubsystemName::Jobs => "jobs.storage",
-        SubsystemName::Health => "health.storage",
-        SubsystemName::Events => "events.storage",
-    }
 }
 
 fn require_string(

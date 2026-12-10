@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use semver::{Version, VersionReq};
+use sqlx::PgConnection;
 use trellis_idl::project::{
     package_identity, Dependency, GenerateConfig, PackageManifest, PackageMetadata,
 };
@@ -27,17 +28,22 @@ use trellis_runtime_apis::__types::trellis::{
     AuthResolvedParticipant, AuthShortName,
 };
 
-use super::sqlite::{decode, AuthError, Connection};
+use super::postgres::{decode, AuthError};
 
 /// Every package closure Auth holds verified source for: the built-in
 /// participants' first, then each installed participant's.
-pub(super) fn held_evidence(connection: &Connection) -> Result<Vec<HeldEvidence>, AuthError> {
+pub(super) async fn held_evidence(conn: &mut PgConnection) -> Result<Vec<HeldEvidence>, AuthError> {
     let mut held = builtin_evidence()?;
-    let mut statement =
-        connection.prepare("SELECT evidence_json FROM auth_package_evidence_documents")?;
-    for row in statement.query_map([], |row| row.get::<_, String>(0))? {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT value->>'evidenceJson' \
+         FROM trellis_platform.package_evidence, jsonb_each(documents_json) \
+         WHERE value->>'evidenceJson' IS NOT NULL",
+    )
+    .fetch_all(conn)
+    .await?;
+    for raw in rows {
         held.push(HeldEvidence {
-            evidence: decode(&row?)?,
+            evidence: decode(&raw)?,
             builtin: false,
         });
     }
@@ -357,7 +363,7 @@ pub(super) fn resolve(
     let mut compiled = BTreeMap::<String, PackageGraph>::new();
     let mut compiling = BTreeSet::<String>::new();
     let mut rejected = None::<AuthRejectedPackage>;
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn compile(
         package: &Authored,
         supplied_names: &[String],

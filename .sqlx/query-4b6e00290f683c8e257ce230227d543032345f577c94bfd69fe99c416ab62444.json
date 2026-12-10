@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                    UPDATE trellis_jobs.jobs_schedules\n                    SET active = FALSE, updated_at_ms = $4\n                    WHERE tenant_id = $1 AND deployment_id = $2 AND job_type = $3\n                    ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4b6e00290f683c8e257ce230227d543032345f577c94bfd69fe99c416ab62444"
+}

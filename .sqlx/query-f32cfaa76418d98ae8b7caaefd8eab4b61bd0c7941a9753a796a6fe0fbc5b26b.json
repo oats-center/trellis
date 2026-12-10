@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT event_id, payload_json, created_at_ns\n            FROM trellis_health.health_transition_outbox\n            WHERE tenant_id = $1\n              AND published_at_ns IS NULL\n              AND set_aside_at_ns IS NULL\n            ORDER BY created_at_ns\n            LIMIT $2\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "event_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_transition_outbox",
+            "name": "event_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "payload_json",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_transition_outbox",
+            "name": "payload_json"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "created_at_ns",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_transition_outbox",
+            "name": "created_at_ns"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f32cfaa76418d98ae8b7caaefd8eab4b61bd0c7941a9753a796a6fe0fbc5b26b"
+}

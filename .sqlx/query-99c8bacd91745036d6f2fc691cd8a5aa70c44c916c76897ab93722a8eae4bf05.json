@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                    UPDATE trellis_jobs.jobs_schedules\n                    SET service = $4,\n                        resource_id = $5,\n                        publish_prefix = $6,\n                        max_deliver = $7,\n                        default_deadline_ms = $8,\n                        default_cron = $9,\n                        default_timezone = $10,\n                        default_every_ms = $11,\n                        overlap = $12,\n                        misfire = $13,\n                        payload_json = $14,\n                        active = TRUE,\n                        next_run_at_ms = $15,\n                        updated_at_ms = $16\n                    WHERE tenant_id = $1 AND deployment_id = $2 AND job_type = $3\n                    ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "99c8bacd91745036d6f2fc691cd8a5aa70c44c916c76897ab93722a8eae4bf05"
+}

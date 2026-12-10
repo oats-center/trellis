@@ -12,13 +12,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sqlx::PgConnection;
 
 use super::policy::{apply_policy_in_transaction, PolicyMutation};
-use super::sqlite::{decode, json, Connection};
-use super::{AuthError, Mutation, SqliteAuthorizationStore};
+use super::postgres::{AuthError, Mutation, PgTx, PostgresAuthorizationStore};
 
 /// A user named by access records.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -105,58 +104,74 @@ pub(super) struct AccessDocument {
 /// assignment that has expired, and a grant or role capability whose
 /// capability is no longer in the catalog, stay behind, so an import
 /// cannot bring back what the source no longer gives.
-pub(super) fn read_access(
-    connection: &Connection,
+pub(super) async fn read_access(
+    conn: &mut PgConnection,
     apis: Option<&[String]>,
     now: i64,
 ) -> Result<AccessDocument, AuthError> {
-    let apis_json = apis.map(|apis| json(&apis)).transpose()?;
-    let mut statement = connection.prepare(
-        "SELECT r.role_id,r.identity_generation,r.title,r.description,r.assign_to_new_users \
-        FROM auth_roles r WHERE r.state='active' AND (?1 IS NULL OR EXISTS(SELECT 1 \
-        FROM auth_role_capabilities rc JOIN auth_capability_identities ci \
-        ON ci.capability_id=rc.capability_id AND ci.identity_generation=rc.capability_generation \
-        WHERE rc.role_id=r.role_id AND rc.role_generation=r.identity_generation \
-        AND ci.api_id IN (SELECT value FROM json_each(?1)))) ORDER BY r.role_id",
-    )?;
-    let roles = statement
-        .query_map([&apis_json], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, u64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, bool>(4)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let roles: Vec<(String, i64, String, String, bool)> = sqlx::query_as(
+        "SELECT r.role_id, r.identity_generation, r.title, r.description, r.assign_to_new_users \
+         FROM trellis_platform.roles r \
+         WHERE r.state = 'active' \
+           AND ($1::TEXT[] IS NULL OR EXISTS ( \
+               SELECT 1 \
+               FROM jsonb_to_recordset(r.capabilities_json) \
+                 AS rc(\"tenantId\" TEXT, \"capabilityId\" TEXT, \"capabilityGeneration\" BIGINT) \
+               JOIN trellis_platform.capability_identities ci \
+                 ON ci.tenant_id = rc.\"tenantId\" \
+                AND ci.capability_id = rc.\"capabilityId\" \
+                AND ci.identity_generation = rc.\"capabilityGeneration\" \
+               WHERE ci.api_id = ANY($1) \
+           )) \
+         ORDER BY r.role_id",
+    )
+    .bind(apis)
+    .fetch_all(&mut *conn)
+    .await?;
+
     let mut document = AccessDocument::default();
     let mut users = BTreeSet::new();
     for (role_id, generation, title, description, new_users) in roles {
-        let capabilities = connection
-            .prepare(
-                "SELECT rc.capability_id FROM auth_role_capabilities rc \
-                JOIN auth_capability_identities ci ON ci.capability_id=rc.capability_id \
-                AND ci.identity_generation=rc.capability_generation AND ci.state='active' \
-                WHERE rc.role_id=?1 AND rc.role_generation=?2 ORDER BY rc.capability_id",
-            )?
-            .query_map(params![role_id, generation], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        let members = connection
-            .prepare(
-                "SELECT a.principal_id,a.expires_at FROM auth_role_assignments a \
-                JOIN auth_principals p ON p.principal_id=a.principal_id \
-                WHERE a.role_id=?1 AND a.role_generation=?2 \
-                AND (a.expires_at IS NULL OR a.expires_at>?3) \
-                AND p.kind='user' AND p.state!='revoked' ORDER BY a.principal_id",
-            )?
-            .query_map(params![role_id, generation, now], |row| {
-                Ok(Member {
-                    user_id: row.get(0)?,
-                    expires_at: row.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let capabilities: Vec<String> = sqlx::query_scalar(
+            "SELECT ci.capability_id \
+             FROM trellis_platform.roles r \
+             CROSS JOIN LATERAL jsonb_to_recordset(r.capabilities_json) \
+               AS rc(\"tenantId\" TEXT, \"capabilityId\" TEXT, \"capabilityGeneration\" BIGINT) \
+             JOIN trellis_platform.capability_identities ci \
+               ON ci.tenant_id = rc.\"tenantId\" \
+              AND ci.capability_id = rc.\"capabilityId\" \
+              AND ci.identity_generation = rc.\"capabilityGeneration\" \
+              AND ci.state = 'active' \
+             WHERE r.role_id = $1 AND r.identity_generation = $2 \
+             ORDER BY ci.capability_id",
+        )
+        .bind(&role_id)
+        .bind(generation)
+        .fetch_all(&mut *conn)
+        .await?;
+
+        let member_rows: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT a.principal_id, a.expires_at \
+             FROM trellis_platform.role_assignments a \
+             JOIN trellis_platform.principals p ON p.principal_id = a.principal_id \
+             WHERE a.role_id = $1 AND a.role_generation = $2 \
+               AND (a.expires_at IS NULL OR a.expires_at > $3) \
+               AND p.kind = 'user' AND p.state != 'revoked' \
+             ORDER BY a.principal_id",
+        )
+        .bind(&role_id)
+        .bind(generation)
+        .bind(now)
+        .fetch_all(&mut *conn)
+        .await?;
+
+        let members: Vec<Member> = member_rows
+            .into_iter()
+            .map(|(user_id, expires_at)| Member {
+                user_id,
+                expires_at,
+            })
+            .collect();
         users.extend(members.iter().map(|member| member.user_id.clone()));
         document.roles.push(RoleRecord {
             role_id,
@@ -167,46 +182,55 @@ pub(super) fn read_access(
             members,
         });
     }
-    document.grants = connection
-        .prepare(
-            "SELECT d.principal_id,d.capability_id,d.expires_at FROM auth_direct_capabilities d \
-            JOIN auth_capability_identities ci ON ci.capability_id=d.capability_id \
-            AND ci.identity_generation=d.capability_generation \
-            JOIN auth_principals p ON p.principal_id=d.principal_id \
-            WHERE p.kind='user' AND p.state!='revoked' AND ci.state='active' \
-            AND (d.expires_at IS NULL OR d.expires_at>?2) \
-            AND (?1 IS NULL OR ci.api_id IN (SELECT value FROM json_each(?1))) \
-            ORDER BY d.principal_id,d.capability_id",
-        )?
-        .query_map(params![apis_json, now], |row| {
-            Ok(GrantRecord {
-                user_id: row.get(0)?,
-                capability: row.get(1)?,
-                expires_at: row.get(2)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let grant_rows: Vec<(String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT d.principal_id, d.capability_id, d.expires_at \
+         FROM trellis_platform.direct_capabilities d \
+         JOIN trellis_platform.capability_identities ci \
+           ON ci.tenant_id = d.capability_tenant_id \
+          AND ci.capability_id = d.capability_id \
+          AND ci.identity_generation = d.capability_generation \
+         JOIN trellis_platform.principals p ON p.principal_id = d.principal_id \
+         WHERE p.kind = 'user' AND p.state != 'revoked' AND ci.state = 'active' \
+           AND (d.expires_at IS NULL OR d.expires_at > $2) \
+           AND ($1::TEXT[] IS NULL OR ci.api_id = ANY($1)) \
+         ORDER BY d.principal_id, d.capability_id",
+    )
+    .bind(apis)
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    document.grants = grant_rows
+        .into_iter()
+        .map(|(user_id, capability, expires_at)| GrantRecord {
+            user_id,
+            capability,
+            expires_at,
+        })
+        .collect();
     users.extend(document.grants.iter().map(|grant| grant.user_id.clone()));
-    if apis_json.is_some() {
-        let clients = connection
-            .prepare(
-                "SELECT client_id,implied_capabilities_json FROM auth_oauth_clients \
-                WHERE state!='deleted' ORDER BY client_id",
-            )?
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (client_id, implied) in clients {
+
+    if let Some(apis) = apis {
+        let clients: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT client_id, implied_capabilities_json \
+             FROM trellis_platform.oauth_clients \
+             WHERE state != 'deleted' \
+             ORDER BY client_id",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        for (client_id, implied_json) in clients {
             let mut capabilities = Vec::new();
-            for capability in decode::<Vec<String>>(&implied)? {
-                let ours: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM auth_capability_identities \
-                    WHERE capability_id=?1 AND state='active' \
-                    AND api_id IN (SELECT value FROM json_each(?2)))",
-                    params![capability, apis_json],
-                    |row| row.get(0),
-                )?;
+            for capability in serde_json::from_value::<Vec<String>>(implied_json)? {
+                let ours: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM trellis_platform.capability_identities \
+                     WHERE capability_id = $1 AND state = 'active' AND api_id = ANY($2))",
+                )
+                .bind(&capability)
+                .bind(apis)
+                .fetch_one(&mut *conn)
+                .await?;
                 if ours {
                     capabilities.push(capability);
                 }
@@ -219,8 +243,9 @@ pub(super) fn read_access(
             }
         }
     }
+
     for user_id in users {
-        let identities = sign_ins(connection, &user_id)?;
+        let identities = sign_ins(&mut *conn, &user_id).await?;
         document.users.push(UserRef {
             user_id,
             identities,
@@ -230,21 +255,28 @@ pub(super) fn read_access(
 }
 
 /// The sign-ins of `principal`, OIDC ones with their provider's issuer.
-pub(super) fn sign_ins(connection: &Connection, principal: &str) -> Result<Vec<SignIn>, AuthError> {
-    Ok(connection
-        .prepare(
-            "SELECT i.provider,o.issuer,i.provider_subject FROM auth_provider_identities i \
-            LEFT JOIN auth_oidc_providers o ON o.provider_id=i.provider \
-            WHERE i.principal_id=?1 ORDER BY i.provider,i.provider_subject",
-        )?
-        .query_map([principal], |row| {
-            Ok(SignIn {
-                provider: row.get(0)?,
-                issuer: row.get(1)?,
-                subject: row.get(2)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+pub(super) async fn sign_ins(
+    conn: &mut PgConnection,
+    principal: &str,
+) -> Result<Vec<SignIn>, AuthError> {
+    let rows: Vec<(String, Option<String>, String)> = sqlx::query_as(
+        "SELECT i.provider, o.issuer, i.provider_subject \
+         FROM trellis_platform.provider_identities i \
+         LEFT JOIN trellis_platform.oidc_providers o ON o.provider_id = i.provider \
+         WHERE i.principal_id = $1 \
+         ORDER BY i.provider, i.provider_subject",
+    )
+    .bind(principal)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(provider, issuer, subject)| SignIn {
+            provider,
+            issuer,
+            subject,
+        })
+        .collect())
 }
 
 /// Who a user named by access records is in this installation.
@@ -264,35 +296,40 @@ pub(super) enum Match {
 
 /// The live user that signs in with `sign_in` here. An OIDC sign-in is the
 /// same subject at a provider with the same issuer, whatever its ID here.
-fn owner(connection: &Connection, sign_in: &SignIn) -> Result<Option<String>, AuthError> {
+async fn owner(conn: &mut PgConnection, sign_in: &SignIn) -> Result<Option<String>, AuthError> {
     if sign_in.provider == "local" {
-        return Ok(connection
-            .query_row(
-                "SELECT principal_id FROM auth_principals WHERE kind='user' \
-                AND state!='revoked' AND principal_id IN (\
-                SELECT principal_id FROM auth_provider_identities \
-                WHERE provider='local' AND provider_subject=?1 \
-                UNION SELECT principal_id FROM auth_local_credentials \
-                WHERE normalized_username=?1) LIMIT 1",
-                [&sign_in.subject],
-                |row| row.get(0),
-            )
-            .optional()?);
+        return Ok(sqlx::query_scalar(
+            "SELECT principal_id FROM trellis_platform.principals \
+             WHERE kind = 'user' AND state != 'revoked' \
+               AND principal_id IN ( \
+                   SELECT principal_id FROM trellis_platform.provider_identities \
+                   WHERE provider = 'local' AND provider_subject = $1 \
+                   UNION \
+                   SELECT principal_id FROM trellis_platform.local_credentials \
+                   WHERE normalized_username = $1 \
+               ) \
+             LIMIT 1",
+        )
+        .bind(&sign_in.subject)
+        .fetch_optional(conn)
+        .await?);
     }
     let Some(issuer) = &sign_in.issuer else {
         return Ok(None);
     };
-    Ok(connection
-        .query_row(
-            "SELECT i.principal_id FROM auth_provider_identities i \
-            JOIN auth_oidc_providers o ON o.provider_id=i.provider \
-            JOIN auth_principals p ON p.principal_id=i.principal_id \
-            WHERE i.provider_subject=?1 AND o.issuer=?2 \
-            AND p.kind='user' AND p.state!='revoked' LIMIT 1",
-            params![sign_in.subject, issuer],
-            |row| row.get(0),
-        )
-        .optional()?)
+    Ok(sqlx::query_scalar(
+        "SELECT i.principal_id \
+         FROM trellis_platform.provider_identities i \
+         JOIN trellis_platform.oidc_providers o ON o.provider_id = i.provider \
+         JOIN trellis_platform.principals p ON p.principal_id = i.principal_id \
+         WHERE i.provider_subject = $1 AND o.issuer = $2 \
+           AND p.kind = 'user' AND p.state != 'revoked' \
+         LIMIT 1",
+    )
+    .bind(&sign_in.subject)
+    .bind(issuer)
+    .fetch_optional(conn)
+    .await?)
 }
 
 /// Find `user` here. The user with the same ID is the same person when its
@@ -300,14 +337,13 @@ fn owner(connection: &Connection, sign_in: &SignIn) -> Result<Option<String>, Au
 /// record belongs to anyone else. With no user under that ID, the one user
 /// with the same OIDC issuer and subject is the same person. Anyone else in
 /// the way, such as another user with the same username, is a conflict.
-pub(super) fn find_user(connection: &Connection, user: &UserRef) -> Result<Match, AuthError> {
-    let by_id: Option<(String, String)> = connection
-        .query_row(
-            "SELECT kind,state FROM auth_principals WHERE principal_id=?1",
-            [&user.user_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
+pub(super) async fn find_user(conn: &mut PgConnection, user: &UserRef) -> Result<Match, AuthError> {
+    let by_id: Option<(String, String)> = sqlx::query_as(
+        "SELECT kind, state FROM trellis_platform.principals WHERE principal_id = $1",
+    )
+    .bind(&user.user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
     if let Some((kind, state)) = by_id {
         if kind != "user" || state == "revoked" {
             return Ok(Match::Conflict(format!(
@@ -320,16 +356,17 @@ pub(super) fn find_user(connection: &Connection, user: &UserRef) -> Result<Match
                 }
             )));
         }
-        let username: Option<String> = connection
-            .query_row(
-                "SELECT provider_subject FROM auth_provider_identities \
-                WHERE principal_id=?1 AND provider='local' \
-                UNION ALL SELECT normalized_username FROM auth_local_credentials \
-                WHERE principal_id=?1 LIMIT 1",
-                [&user.user_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let username: Option<String> = sqlx::query_scalar(
+            "SELECT provider_subject FROM trellis_platform.provider_identities \
+             WHERE principal_id = $1 AND provider = 'local' \
+             UNION ALL \
+             SELECT normalized_username FROM trellis_platform.local_credentials \
+             WHERE principal_id = $1 \
+             LIMIT 1",
+        )
+        .bind(&user.user_id)
+        .fetch_optional(&mut *conn)
+        .await?;
         for sign_in in &user.identities {
             if let Some(here) = username.as_ref().filter(|_| sign_in.provider == "local") {
                 if *here != sign_in.subject {
@@ -339,7 +376,9 @@ pub(super) fn find_user(connection: &Connection, user: &UserRef) -> Result<Match
                     )));
                 }
             }
-            if let Some(other) = owner(connection, sign_in)?.filter(|other| *other != user.user_id)
+            if let Some(other) = owner(&mut *conn, sign_in)
+                .await?
+                .filter(|other| *other != user.user_id)
             {
                 return Ok(Match::Conflict(format!(
                     "its sign-in {} belongs to user {other} here",
@@ -354,7 +393,7 @@ pub(super) fn find_user(connection: &Connection, user: &UserRef) -> Result<Match
     }
     let mut owners = BTreeSet::new();
     for sign_in in &user.identities {
-        let Some(found) = owner(connection, sign_in)? else {
+        let Some(found) = owner(&mut *conn, sign_in).await? else {
             continue;
         };
         // A username names an account, not a person: another user with it
@@ -388,43 +427,14 @@ pub(super) struct AccessOutcome {
     pub(super) skipped: Vec<Value>,
 }
 
-/// Run `step` inside a savepoint. A refusal rolls back what the step wrote
-/// and is returned for the report; a storage failure stops the import.
-fn attempt<T>(
-    connection: &Connection,
-    step: impl FnOnce() -> Result<T, AuthError>,
-) -> Result<Result<T, String>, AuthError> {
-    connection.execute_batch("SAVEPOINT access_record")?;
-    match step() {
-        Ok(value) => {
-            connection.execute_batch("RELEASE access_record")?;
-            Ok(Ok(value))
-        }
-        Err(error) => {
-            connection.execute_batch("ROLLBACK TO access_record; RELEASE access_record")?;
-            match error {
-                AuthError::NotFound(_)
-                | AuthError::Hidden(..)
-                | AuthError::Conflict(_)
-                | AuthError::InUse(_)
-                | AuthError::IdentityTaken
-                | AuthError::Denied
-                | AuthError::DeniedNeeding(_)
-                | AuthError::Invalid(_)
-                | AuthError::ResourceLimit => Ok(Err(error.to_string())),
-                error => Err(error),
-            }
-        }
-    }
-}
-
-fn capability_exists(connection: &Connection, capability: &str) -> Result<bool, AuthError> {
-    Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM auth_capability_identities \
-        WHERE capability_id=?1 AND state='active')",
-        [capability],
-        |row| row.get(0),
-    )?)
+async fn capability_exists(conn: &mut PgConnection, capability: &str) -> Result<bool, AuthError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM trellis_platform.capability_identities \
+         WHERE capability_id = $1 AND state = 'active')",
+    )
+    .bind(capability)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// Recreate `access` here, as `identity`'s actor. Each role, member, grant
@@ -432,8 +442,8 @@ fn capability_exists(connection: &Connection, capability: &str) -> Result<bool, 
 /// reason; a skipped one changes nothing. `known` says who some of the
 /// record's users are here, as the caller decided; [`find_user`] finds the
 /// others.
-pub(super) fn recreate(
-    connection: &Connection,
+pub(super) async fn recreate(
+    tx: &mut PgTx<'_>,
     identity: &Mutation,
     access: &AccessDocument,
     known: &BTreeMap<String, Match>,
@@ -443,7 +453,7 @@ pub(super) fn recreate(
     let mut matches = known.clone();
     for user in &access.users {
         if !matches.contains_key(&user.user_id) {
-            matches.insert(user.user_id.clone(), find_user(connection, user)?);
+            matches.insert(user.user_id.clone(), find_user(tx.conn(), user).await?);
         }
     }
     // Who a record's user is here, or why the record is skipped.
@@ -456,17 +466,17 @@ pub(super) fn recreate(
     };
     for role in &access.roles {
         let item = json!({ "kind": "role", "roleId": role.role_id, "role": role.title });
-        let existing: Option<(u64, String, String)> = connection
-            .query_row(
-                "SELECT identity_generation,title,description FROM auth_roles \
-                WHERE role_id=?1 AND state='active'",
-                [&role.role_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
+        let existing: Option<(i64, String, String, Vec<String>, i64)> = sqlx::query_as(
+            "SELECT identity_generation, title, description, capability_ids, revision \
+             FROM trellis_platform.roles \
+             WHERE role_id = $1 AND state = 'active'",
+        )
+        .bind(&role.role_id)
+        .fetch_optional(tx.conn())
+        .await?;
         let mut available = BTreeSet::new();
         for capability in &role.capabilities {
-            if capability_exists(connection, capability)? {
+            if capability_exists(tx.conn(), capability).await? {
                 available.insert(capability.clone());
             } else {
                 outcome.skipped.push(json!({
@@ -481,14 +491,8 @@ pub(super) fn recreate(
         let recreated = match existing {
             // The same role, found again: the same ID and name, and nothing
             // the record lacks. It gets what it is missing.
-            Some((generation, title, description)) => {
-                let held: BTreeSet<String> = connection
-                    .prepare(
-                        "SELECT capability_id FROM auth_role_capabilities \
-                        WHERE role_id=?1 AND role_generation=?2",
-                    )?
-                    .query_map(params![role.role_id, generation], |row| row.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
+            Some((_generation, title, description, held_ids, revision)) => {
+                let held: BTreeSet<String> = held_ids.into_iter().collect();
                 let recorded: BTreeSet<&String> = role.capabilities.iter().collect();
                 if title != role.title
                     || description != role.description
@@ -502,51 +506,49 @@ pub(super) fn recreate(
                 } else if available.is_subset(&held) {
                     Ok(false)
                 } else {
-                    let revision: u64 = connection.query_row(
-                        "SELECT revision FROM auth_roles WHERE role_id=?1 AND state='active'",
-                        [&role.role_id],
-                        |row| row.get(0),
-                    )?;
-                    attempt(connection, || {
-                        apply_policy_in_transaction(
-                            connection,
-                            identity,
-                            &PolicyMutation::RolePut {
-                                role_id: role.role_id.clone(),
-                                expected_revision: revision,
-                                title: role.title.clone(),
-                                description: role.description.clone(),
-                                capabilities: held.union(&available).cloned().collect(),
-                            },
-                            now,
-                        )
-                    })?
-                    .map(|_| true)
-                }
-            }
-            None => attempt(connection, || {
-                apply_policy_in_transaction(
-                    connection,
-                    identity,
-                    &PolicyMutation::RolePut {
+                    let revision = u64::try_from(revision).map_err(|_| AuthError::Unavailable)?;
+                    let mutation = PolicyMutation::RolePut {
                         role_id: role.role_id.clone(),
-                        expected_revision: 0,
+                        expected_revision: revision,
                         title: role.title.clone(),
                         description: role.description.clone(),
-                        capabilities: available.iter().cloned().collect(),
-                    },
-                    now,
-                )?;
-                if role.new_users {
-                    connection.execute(
-                        "UPDATE auth_roles SET assign_to_new_users=1 \
-                        WHERE role_id=?1 AND state='active'",
-                        [&role.role_id],
-                    )?;
+                        capabilities: held.union(&available).cloned().collect(),
+                    };
+                    attempt_policy(tx, identity, &mutation, now)
+                        .await?
+                        .map(|_| true)
                 }
-                Ok(())
-            })?
-            .map(|()| true),
+            }
+            None => {
+                let saved_wake = tx.wake;
+                sqlx::query("SAVEPOINT access_record")
+                    .execute(tx.conn())
+                    .await?;
+                let mutation = PolicyMutation::RolePut {
+                    role_id: role.role_id.clone(),
+                    expected_revision: 0,
+                    title: role.title.clone(),
+                    description: role.description.clone(),
+                    capabilities: available.iter().cloned().collect(),
+                };
+                let step_result: Result<(), AuthError> = async {
+                    apply_policy_in_transaction(tx, identity, &mutation, now).await?;
+                    if role.new_users {
+                        sqlx::query(
+                            "UPDATE trellis_platform.roles SET assign_to_new_users = TRUE \
+                             WHERE role_id = $1 AND state = 'active'",
+                        )
+                        .bind(&role.role_id)
+                        .execute(tx.conn())
+                        .await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                finish_savepoint(tx, saved_wake, step_result)
+                    .await?
+                    .map(|()| true)
+            }
         };
         match recreated {
             Ok(true) => outcome.recreated.push(item),
@@ -582,31 +584,28 @@ pub(super) fn recreate(
                 Ok((principal, by)) => {
                     item["matchedUserId"] = Value::String(principal.clone());
                     item["matchedBy"] = Value::String(by.to_owned());
-                    let held: bool = connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM auth_role_assignments a \
-                        JOIN auth_roles r ON r.role_id=a.role_id \
-                        AND r.identity_generation=a.role_generation \
-                        WHERE a.principal_id=?1 AND a.role_id=?2 AND r.state='active')",
-                        params![principal, role.role_id],
-                        |row| row.get(0),
-                    )?;
+                    let held: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM trellis_platform.role_assignments a \
+                         JOIN trellis_platform.roles r \
+                           ON r.role_id = a.role_id AND r.identity_generation = a.role_generation \
+                         WHERE a.principal_id = $1 AND a.role_id = $2 AND r.state = 'active')",
+                    )
+                    .bind(&principal)
+                    .bind(&role.role_id)
+                    .fetch_one(tx.conn())
+                    .await?;
                     if held {
                         Ok(false)
                     } else {
-                        attempt(connection, || {
-                            apply_policy_in_transaction(
-                                connection,
-                                identity,
-                                &PolicyMutation::RoleAssign {
-                                    principal_id: principal.clone(),
-                                    role_id: role.role_id.clone(),
-                                    expected_revision: 0,
-                                    expires_at: member.expires_at,
-                                },
-                                now,
-                            )
-                        })?
-                        .map(|_| true)
+                        let mutation = PolicyMutation::RoleAssign {
+                            principal_id: principal.clone(),
+                            role_id: role.role_id.clone(),
+                            expected_revision: 0,
+                            expires_at: member.expires_at,
+                        };
+                        attempt_policy(tx, identity, &mutation, now)
+                            .await?
+                            .map(|_| true)
                     }
                 }
             };
@@ -624,37 +623,36 @@ pub(super) fn recreate(
             Ok(_) if grant.expires_at.is_some_and(|deadline| deadline <= now) => {
                 Err("the grant had expired".to_owned())
             }
-            Ok(_) if !capability_exists(connection, &grant.capability)? => {
+            Ok(_) if !capability_exists(tx.conn(), &grant.capability).await? => {
                 Err("the capability is not in this installation's catalog".to_owned())
             }
             Ok((principal, by)) => {
                 item["matchedUserId"] = Value::String(principal.clone());
                 item["matchedBy"] = Value::String(by.to_owned());
-                let held: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM auth_direct_capabilities d \
-                    JOIN auth_capability_identities ci ON ci.capability_id=d.capability_id \
-                    AND ci.identity_generation=d.capability_generation \
-                    WHERE d.principal_id=?1 AND d.capability_id=?2 AND ci.state='active')",
-                    params![principal, grant.capability],
-                    |row| row.get(0),
-                )?;
+                let held: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM trellis_platform.direct_capabilities d \
+                     JOIN trellis_platform.capability_identities ci \
+                       ON ci.tenant_id = d.capability_tenant_id \
+                      AND ci.capability_id = d.capability_id \
+                      AND ci.identity_generation = d.capability_generation \
+                     WHERE d.principal_id = $1 AND d.capability_id = $2 AND ci.state = 'active')",
+                )
+                .bind(&principal)
+                .bind(&grant.capability)
+                .fetch_one(tx.conn())
+                .await?;
                 if held {
                     Ok(false)
                 } else {
-                    attempt(connection, || {
-                        apply_policy_in_transaction(
-                            connection,
-                            identity,
-                            &PolicyMutation::CapabilityGrant {
-                                principal_id: principal.clone(),
-                                capability_id: grant.capability.clone(),
-                                expected_revision: 0,
-                                expires_at: grant.expires_at,
-                            },
-                            now,
-                        )
-                    })?
-                    .map(|_| true)
+                    let mutation = PolicyMutation::CapabilityGrant {
+                        principal_id: principal.clone(),
+                        capability_id: grant.capability.clone(),
+                        expected_revision: 0,
+                        expires_at: grant.expires_at,
+                    };
+                    attempt_policy(tx, identity, &mutation, now)
+                        .await?
+                        .map(|_| true)
                 }
             }
         };
@@ -667,13 +665,67 @@ pub(super) fn recreate(
                 "clientId": app.client_id,
                 "capability": capability,
             });
-            let result = attempt(connection, || {
-                add_implied_consent(connection, identity, &app.client_id, capability, now)
-            })?;
+            let saved_wake = tx.wake;
+            sqlx::query("SAVEPOINT access_record")
+                .execute(tx.conn())
+                .await?;
+            let step_result =
+                add_implied_consent(tx, identity, &app.client_id, capability, now).await;
+            let result = finish_savepoint(tx, saved_wake, step_result).await?;
             report(&mut outcome, item, result);
         }
     }
     Ok(outcome)
+}
+
+async fn attempt_policy(
+    tx: &mut PgTx<'_>,
+    identity: &Mutation,
+    mutation: &PolicyMutation,
+    now: i64,
+) -> Result<Result<u64, String>, AuthError> {
+    let saved_wake = tx.wake;
+    sqlx::query("SAVEPOINT access_record")
+        .execute(tx.conn())
+        .await?;
+    let result = apply_policy_in_transaction(tx, identity, mutation, now).await;
+    finish_savepoint(tx, saved_wake, result).await
+}
+
+async fn finish_savepoint<T>(
+    tx: &mut PgTx<'_>,
+    saved_wake: super::postgres::WakeHints,
+    result: Result<T, AuthError>,
+) -> Result<Result<T, String>, AuthError> {
+    match result {
+        Ok(value) => {
+            sqlx::query("RELEASE SAVEPOINT access_record")
+                .execute(tx.conn())
+                .await?;
+            Ok(Ok(value))
+        }
+        Err(error) => {
+            sqlx::query("ROLLBACK TO SAVEPOINT access_record")
+                .execute(tx.conn())
+                .await?;
+            sqlx::query("RELEASE SAVEPOINT access_record")
+                .execute(tx.conn())
+                .await?;
+            tx.wake = saved_wake;
+            match error {
+                AuthError::NotFound(_)
+                | AuthError::Hidden(..)
+                | AuthError::Conflict(_)
+                | AuthError::InUse(_)
+                | AuthError::IdentityTaken
+                | AuthError::Denied
+                | AuthError::DeniedNeeding(_)
+                | AuthError::Invalid(_)
+                | AuthError::ResourceLimit => Ok(Err(error.to_string())),
+                error => Err(error),
+            }
+        }
+    }
 }
 
 /// File one record's result under recreated or skipped; one found already
@@ -691,47 +743,59 @@ fn report(outcome: &mut AccessOutcome, mut item: Value, result: Result<bool, Str
 
 /// Add `capability` to app `client_id`'s implied consent, as saving the app
 /// with it would. Whether anything changed.
-fn add_implied_consent(
-    connection: &Connection,
+async fn add_implied_consent(
+    tx: &mut PgTx<'_>,
     identity: &Mutation,
     client_id: &str,
     capability: &str,
     now: i64,
 ) -> Result<bool, AuthError> {
-    SqliteAuthorizationStore::require_administration(
-        connection,
+    PostgresAuthorizationStore::require_administration(
+        tx.conn(),
         &identity.actor,
         super::Administration::ManageClients,
-    )?;
-    SqliteAuthorizationStore::require_platform_for(connection, &identity.actor, [capability])?;
-    if !capability_exists(connection, capability)? {
+    )
+    .await?;
+    PostgresAuthorizationStore::require_platform_for(tx.conn(), &identity.actor, [capability])
+        .await?;
+    if !capability_exists(tx.conn(), capability).await? {
         return Err(AuthError::NotFound(format!(
             "capability {capability} is not in this installation's catalog"
         )));
     }
-    let implied: String = connection
-        .query_row(
-            "SELECT implied_capabilities_json FROM auth_oauth_clients \
-            WHERE client_id=?1 AND state!='deleted'",
-            [client_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| AuthError::NotFound(format!("no app {client_id} here")))?;
-    let mut implied: Vec<String> = decode(&implied)?;
+    let row: Option<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT tenant_id, implied_capabilities_json FROM trellis_platform.oauth_clients \
+         WHERE client_id = $1 AND state != 'deleted'",
+    )
+    .bind(client_id)
+    .fetch_optional(tx.conn())
+    .await?;
+    let (tenant_id, implied_json) =
+        row.ok_or_else(|| AuthError::NotFound(format!("no app {client_id} here")))?;
+    let mut implied: Vec<String> = serde_json::from_value(implied_json)?;
     if implied.iter().any(|held| held == capability) {
         return Ok(false);
     }
     implied.push(capability.to_owned());
-    connection.execute(
-        "UPDATE auth_oauth_clients SET implied_capabilities_json=?2,revision=revision+1,\
-        updated_at=?3 WHERE client_id=?1",
-        params![client_id, json(&implied)?, now],
-    )?;
+    let next_implied = serde_json::to_value(&implied)?;
+    sqlx::query(
+        "UPDATE trellis_platform.oauth_clients \
+         SET implied_capabilities_json = $2, revision = revision + 1, updated_at = $3 \
+         WHERE client_id = $1",
+    )
+    .bind(client_id)
+    .bind(&next_implied)
+    .bind(now)
+    .execute(tx.conn())
+    .await?;
     super::revocation::enqueue_scope(
-        connection,
+        tx,
+        &tenant_id,
         &super::revocation::EnforcementScope::Client(client_id.to_owned()),
         now,
-    )?;
+    )
+    .await?;
+    tx.mark_clients_changed();
+    tx.mark_work_queued();
     Ok(true)
 }

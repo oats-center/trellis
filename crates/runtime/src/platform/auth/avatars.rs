@@ -1,13 +1,13 @@
 //! Stable per-revision image bearers and bounded presentation-image storage.
 
-use crate::platform::auth::blocking;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use image::ImageDecoder as _;
 use ring::hmac;
-use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use sqlx::PgConnection;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::Cursor,
     sync::{Arc, Mutex, Weak},
     time::Duration,
@@ -15,8 +15,9 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{
+    postgres::{AuthError, PostgresAuthorizationStore},
     profiles::{self, Profile},
-    remote_http, AuthError, SqliteAuthorizationStore,
+    remote_http,
 };
 
 /// Leading byte of signed avatar URL tokens, frozen at 1 for the first release
@@ -29,6 +30,23 @@ pub(super) struct AvatarSigner(hmac::Key);
 pub(super) struct ImageToken {
     principal: String,
     revision: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AvatarCache {
+    #[serde(default)]
+    entries: BTreeMap<String, AvatarCacheEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bytes_fingerprint: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AvatarCacheEntry {
+    status: String,
+    fetched_at: i64,
+    expires_at: i64,
 }
 
 #[cfg(test)]
@@ -96,9 +114,9 @@ impl AvatarSigner {
 /// Once every source is known to have no image, such as an email without a
 /// Gravatar, there is no URL until the profile changes or that result
 /// expires, so clients show initials without requesting a missing image.
-pub(super) fn avatar_url(
-    store: &SqliteAuthorizationStore,
-    connection: &super::sqlite::Connection,
+pub(super) async fn avatar_url(
+    store: &PostgresAuthorizationStore,
+    conn: &mut PgConnection,
     principal: &str,
     profile: &Profile,
 ) -> Option<String> {
@@ -107,24 +125,28 @@ pub(super) fn avatar_url(
         return None;
     }
     let now = crate::clock::unix_now();
-    let missing = |source: &Source| {
-        connection
-            .query_row(
-                "SELECT status FROM auth_avatar_cache \
-                WHERE principal_id=?1 AND source_fingerprint=?2 AND expires_at>?3",
-                params![principal, source.fingerprint, now],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .is_some_and(|status| status != "ok")
-    };
-    if sources.iter().all(missing) {
+    let cache: AvatarCache = sqlx::query_scalar::<_, Option<serde_json::Value>>(
+        "SELECT avatar_cache_json FROM trellis_platform.principals WHERE principal_id = $1",
+    )
+    .bind(principal)
+    .fetch_optional(conn)
+    .await
+    .ok()
+    .flatten()
+    .flatten()
+    .and_then(|value| serde_json::from_value(value).ok())
+    .unwrap_or_default();
+    let all_missing = sources.iter().all(|source| {
+        cache
+            .entries
+            .get(&source.fingerprint)
+            .is_some_and(|entry| entry.expires_at > now && entry.status != "ok")
+    });
+    if all_missing {
         return None;
     }
     let token = store
-        .avatar_signer
+        .avatar_signer()
         .get()?
         .mint(principal, profile.revision)?;
     Some(format!(
@@ -215,15 +237,22 @@ fn sanitize(mime: &str, bytes: &[u8]) -> Result<Vec<u8>, ()> {
     Ok(bytes)
 }
 
+fn profile_matches_revision(profile_json: Option<&serde_json::Value>, revision: u64) -> bool {
+    profile_json
+        .and_then(|value| value.get("revision"))
+        .and_then(serde_json::Value::as_u64)
+        == Some(revision)
+}
+
 pub(super) struct Avatars {
-    store: Arc<SqliteAuthorizationStore>,
+    store: Arc<PostgresAuthorizationStore>,
     client: reqwest::Client,
     capacity: Arc<Semaphore>,
     flights: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl Avatars {
-    pub(super) fn new(store: Arc<SqliteAuthorizationStore>) -> Result<Self, AuthError> {
+    pub(super) fn new(store: Arc<PostgresAuthorizationStore>) -> Result<Self, AuthError> {
         Ok(Self {
             store,
             client: remote_http::client()
@@ -241,40 +270,52 @@ impl Avatars {
         source: &Source,
         now: i64,
     ) -> Result<Option<Option<Vec<u8>>>, AuthError> {
-        let store = self.store.clone();
-        let principal = token.principal.clone();
-        let revision = token.revision;
-        let fingerprint = source.fingerprint.clone();
-        blocking(move || {
-            store.transaction(|connection| {
-                let current: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 \
-                    FROM auth_principals p \
-                    JOIN auth_user_profiles u USING(principal_id) \
-                    WHERE p.principal_id=?1 \
-                    AND p.kind='user' AND p.state='active' \
-                    AND u.version=?2)",
-                    params![principal, revision],
-                    |row| row.get(0),
-                )?;
-                if !current {
-                    return Err(AuthError::NotFound(format!(
-                        "no profile image for revision {revision} of user {principal}"
-                    )));
-                }
-                Ok(connection
-                    .query_row(
-                        "SELECT image_bytes FROM auth_avatar_cache \
-                        WHERE principal_id=?1 \
-                        AND source_fingerprint=?2 \
-                        AND expires_at>?3",
-                        params![principal, fingerprint, now],
-                        |row| row.get::<_, Option<Vec<u8>>>(0),
-                    )
-                    .optional()?)
-            })
-        })
-        .await
+        let mut conn = self.store.pool().acquire().await?;
+        type AvatarPrincipalRow = (
+            String,
+            String,
+            Option<serde_json::Value>,
+            Option<serde_json::Value>,
+            Option<Vec<u8>>,
+        );
+        let row: Option<AvatarPrincipalRow> = sqlx::query_as(
+            "SELECT kind, state, profile_json, avatar_cache_json, avatar_bytes \
+             FROM trellis_platform.principals \
+             WHERE principal_id = $1",
+        )
+        .bind(&token.principal)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((kind, state, profile_json, cache_json, avatar_bytes)) = row else {
+            return Err(AuthError::NotFound(format!(
+                "no profile image for revision {} of user {}",
+                token.revision, token.principal
+            )));
+        };
+        if kind != "user"
+            || state != "active"
+            || !profile_matches_revision(profile_json.as_ref(), token.revision)
+        {
+            return Err(AuthError::NotFound(format!(
+                "no profile image for revision {} of user {}",
+                token.revision, token.principal
+            )));
+        }
+        let cache: AvatarCache = cache_json
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        let Some(entry) = cache.entries.get(&source.fingerprint) else {
+            return Ok(None);
+        };
+        if entry.expires_at <= now {
+            return Ok(None);
+        }
+        if entry.status == "ok" && cache.bytes_fingerprint.as_deref() == Some(&source.fingerprint) {
+            Ok(Some(avatar_bytes))
+        } else {
+            Ok(Some(None))
+        }
     }
 
     async fn save(
@@ -284,54 +325,84 @@ impl Avatars {
         result: Result<Option<Vec<u8>>, ()>,
         now: i64,
     ) -> Result<(), AuthError> {
-        let store = self.store.clone();
         let principal = token.principal.clone();
         let revision = token.revision;
         let fingerprint = source.fingerprint.clone();
-        blocking(move || {
-            store.transaction(|connection| {
-                let current: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 \
-                    FROM auth_principals p \
-                    JOIN auth_user_profiles u USING(principal_id) \
-                    WHERE p.principal_id=?1 \
-                    AND p.kind='user' AND p.state='active' \
-                    AND u.version=?2)",
-                    params![principal, revision],
-                    |row| row.get(0),
-                )?;
-                if !current {
-                    return Err(AuthError::NotFound(format!(
-                        "no profile image for revision {revision} of user {principal}"
-                    )));
-                }
-                let (status, bytes, ttl) = match result {
-                    Ok(Some(bytes)) => ("ok", Some(bytes), 7 * 86400),
-                    Ok(None) => ("not_found", None, 86400),
-                    Err(()) => ("temporary_error", None, 900),
-                };
-                connection.execute(
-                    "INSERT INTO auth_avatar_cache(principal_id,source_fingerprint,status,\
-                    mime,image_bytes,fetched_at,expires_at) \
-                    VALUES(?1,?2,?3,?4,?5,?6,?7) \
-                    ON CONFLICT(principal_id,source_fingerprint) \
-                    DO UPDATE SET status=excluded.status,mime=excluded.mime,\
-                    image_bytes=excluded.image_bytes,fetched_at=excluded.fetched_at,\
-                    expires_at=excluded.expires_at",
-                    params![
-                        principal,
-                        fingerprint,
-                        status,
-                        bytes.as_ref().map(|_| "image/png"),
-                        bytes,
-                        now,
-                        now + ttl
-                    ],
-                )?;
-                Ok(())
+        self.store
+            .transaction("avatars.save", |tx| {
+                let principal = principal.clone();
+                let fingerprint = fingerprint.clone();
+                let result = result.clone();
+                Box::pin(async move {
+                    type AvatarPrincipalRow = (
+                        String,
+                        String,
+                        Option<serde_json::Value>,
+                        Option<serde_json::Value>,
+                        Option<Vec<u8>>,
+                    );
+                    let row: Option<AvatarPrincipalRow> = sqlx::query_as(
+                        "SELECT kind, state, profile_json, avatar_cache_json, avatar_bytes \
+                         FROM trellis_platform.principals \
+                         WHERE principal_id = $1",
+                    )
+                    .bind(&principal)
+                    .fetch_optional(tx.conn())
+                    .await?;
+                    let Some((kind, state, profile_json, cache_json, existing_bytes)) = row else {
+                        return Err(AuthError::NotFound(format!(
+                            "no profile image for revision {revision} of user {principal}"
+                        )));
+                    };
+                    if kind != "user"
+                        || state != "active"
+                        || !profile_matches_revision(profile_json.as_ref(), revision)
+                    {
+                        return Err(AuthError::NotFound(format!(
+                            "no profile image for revision {revision} of user {principal}"
+                        )));
+                    }
+                    let mut cache: AvatarCache = cache_json
+                        .map(serde_json::from_value)
+                        .transpose()?
+                        .unwrap_or_default();
+                    let (status, bytes, ttl) = match result {
+                        Ok(Some(bytes)) => ("ok", Some(bytes), 7 * 86400),
+                        Ok(None) => ("not_found", None, 86400),
+                        Err(()) => ("temporary_error", None, 900),
+                    };
+                    cache.entries.insert(
+                        fingerprint.clone(),
+                        AvatarCacheEntry {
+                            status: status.to_owned(),
+                            fetched_at: now,
+                            expires_at: now + ttl,
+                        },
+                    );
+                    let next_bytes = if let Some(bytes) = bytes {
+                        cache.bytes_fingerprint = Some(fingerprint);
+                        Some(bytes)
+                    } else if cache.bytes_fingerprint.as_deref() == Some(fingerprint.as_str()) {
+                        cache.bytes_fingerprint = None;
+                        None
+                    } else {
+                        existing_bytes
+                    };
+                    let next_cache = serde_json::to_value(&cache)?;
+                    sqlx::query(
+                        "UPDATE trellis_platform.principals \
+                         SET avatar_cache_json = $1, avatar_bytes = $2 \
+                         WHERE principal_id = $3",
+                    )
+                    .bind(&next_cache)
+                    .bind(next_bytes.as_deref())
+                    .bind(&principal)
+                    .execute(tx.conn())
+                    .await?;
+                    Ok(())
+                })
             })
-        })
-        .await
+            .await
     }
 
     async fn ingest(
@@ -411,16 +482,13 @@ impl Avatars {
         }
         let token = self
             .store
-            .avatar_signer
+            .avatar_signer()
             .get()
             .and_then(|signer| signer.verify(encoded))
             .ok_or_else(|| AuthError::NotFound("no such profile image".into()))?;
-        let store = self.store.clone();
-        let principal = token.principal.clone();
-        let profile = blocking(move || {
-            store.transaction(|connection| profiles::read(connection, &principal))
-        })
-        .await?;
+        let mut conn = self.store.pool().acquire().await?;
+        let profile = profiles::read(&mut conn, &token.principal).await?;
+        drop(conn);
         if profile.revision != token.revision {
             return Err(AuthError::NotFound("no such profile image".into()));
         }

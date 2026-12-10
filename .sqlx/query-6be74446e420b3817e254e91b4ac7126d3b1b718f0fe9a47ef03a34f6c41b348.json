@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO trellis_events.events (\n            tenant_id, stream_sequence, event_id, event_time, event_time_ns, subject,\n            owner_contract_id, owner_event_name, resolution, verification_status,\n            publisher_kind, publisher_deployment_id, publisher_instance_id,\n            publisher_participant_id, publisher_principal_id, publisher_connection_id,\n            publisher_login_session_id, authorization_context_digest, trace_id, traceparent,\n            payload_size_bytes, payload_bytes, headers_json, payload_json, payload_text,\n            decode_error, projected_at, projected_at_ns\n        ) VALUES (\n            $1, $2, $3, $4, $5, $6,\n            $7, $8, $9, $10,\n            $11, $12, $13,\n            $14, $15, $16,\n            $17, $18, $19, $20,\n            $21, $22, $23, $24, $25,\n            $26, $27, $28\n        )\n        ON CONFLICT (tenant_id, stream_sequence) DO UPDATE SET\n            event_id = EXCLUDED.event_id,\n            event_time = EXCLUDED.event_time,\n            event_time_ns = EXCLUDED.event_time_ns,\n            subject = EXCLUDED.subject,\n            owner_contract_id = EXCLUDED.owner_contract_id,\n            owner_event_name = EXCLUDED.owner_event_name,\n            resolution = EXCLUDED.resolution,\n            verification_status = EXCLUDED.verification_status,\n            publisher_kind = EXCLUDED.publisher_kind,\n            publisher_deployment_id = EXCLUDED.publisher_deployment_id,\n            publisher_instance_id = EXCLUDED.publisher_instance_id,\n            publisher_participant_id = EXCLUDED.publisher_participant_id,\n            publisher_principal_id = EXCLUDED.publisher_principal_id,\n            publisher_connection_id = EXCLUDED.publisher_connection_id,\n            publisher_login_session_id = EXCLUDED.publisher_login_session_id,\n            authorization_context_digest = EXCLUDED.authorization_context_digest,\n            trace_id = EXCLUDED.trace_id,\n            traceparent = EXCLUDED.traceparent,\n            payload_size_bytes = EXCLUDED.payload_size_bytes,\n            payload_bytes = EXCLUDED.payload_bytes,\n            headers_json = EXCLUDED.headers_json,\n            payload_json = EXCLUDED.payload_json,\n            payload_text = EXCLUDED.payload_text,\n            decode_error = EXCLUDED.decode_error,\n            projected_at = EXCLUDED.projected_at,\n            projected_at_ns = EXCLUDED.projected_at_ns\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Bytea",
+        "Jsonb",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6be74446e420b3817e254e91b4ac7126d3b1b718f0fe9a47ef03a34f6c41b348"
+}

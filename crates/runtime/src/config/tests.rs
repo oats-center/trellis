@@ -4,7 +4,7 @@ use tempfile::tempdir;
 
 use super::{
     AuthCalloutSecrets, ConfigError, NatsSecrets, NatsUser, NatsUsers, RuntimeConfig,
-    RuntimePathDefaults, Secrets, SqliteStorageConfig, StorageBackend,
+    RuntimePathDefaults, Secrets,
 };
 use crate::RuntimeMode;
 
@@ -61,24 +61,8 @@ instance_id = "IN01ARZ3NDEKTSV4RRFFQ69G5FAV"
 context_lifetime_seconds = 300
 allowed_clock_skew_seconds = 30
 
-[platform.storage]
-kind = "sqlite"
-path = "./data/platform.sqlite"
-journal_mode = "wal"
-busy_timeout_ms = 5000
-single_writer = true
-
-[jobs.storage]
-kind = "sqlite"
-path = "./data/jobs.sqlite"
-
-[health.storage]
-kind = "sqlite"
-path = "./data/health.sqlite"
-
-[events.storage]
-kind = "sqlite"
-path = "./data/events.sqlite"
+[storage]
+url = "postgres://trellis@127.0.0.1:5432/trellis"
 
 [leases]
 replicas = 1
@@ -94,23 +78,8 @@ fn loads_toml_config_from_path() {
 
     assert_eq!(config.instance_name.as_deref(), Some("Trellis"));
     assert_eq!(config.http_port(), 39123);
-    assert_eq!(
-        config
-            .platform
-            .as_ref()
-            .and_then(|platform| platform.storage.as_ref())
-            .map(|storage| storage.kind.as_str()),
-        Some("sqlite")
-    );
-    assert_eq!(
-        config.platform_storage_backend().expect("platform storage"),
-        StorageBackend::Sqlite(SqliteStorageConfig {
-            path: directory.path().join("./data/platform.sqlite"),
-            journal_mode: Some("wal".to_owned()),
-            busy_timeout_ms: Some(5000),
-            single_writer: Some(true),
-        })
-    );
+    let storage = config.resolve_storage().expect("postgres storage");
+    assert_eq!(storage.url, "postgres://trellis@127.0.0.1:5432/trellis");
 }
 
 fn path_defaults(root: &std::path::Path) -> RuntimePathDefaults {
@@ -167,79 +136,6 @@ fn resolves_every_path_root_override_against_profile_or_config() {
     }
 }
 
-#[test]
-fn sqlite_paths_prefer_resource_then_data_root_then_profile() {
-    let directory = tempdir().expect("create temp directory");
-    let config_path = directory.path().join("config.toml");
-    let absolute_jobs = directory.path().join("absolute-jobs.sqlite");
-    fs::write(
-        &config_path,
-        format!(
-            r#"
-[paths]
-data = "./relocated"
-
-[platform.storage]
-kind = "sqlite"
-
-[jobs.storage]
-kind = "sqlite"
-path = {:?}
-
-[health.storage]
-kind = "sqlite"
-path = "./individual-health.sqlite"
-
-[events.storage]
-kind = "sqlite"
-"#,
-            absolute_jobs.display().to_string()
-        ),
-    )
-    .expect("write config");
-
-    let (config, paths) =
-        RuntimeConfig::load_from_path_with_defaults(&config_path, path_defaults(directory.path()))
-            .expect("load config");
-    assert_eq!(paths.data, directory.path().join("relocated"));
-    assert_eq!(
-        config.platform_storage_backend().expect("platform"),
-        StorageBackend::Sqlite(SqliteStorageConfig {
-            path: paths.data.join("platform.sqlite"),
-            journal_mode: Some("wal".to_owned()),
-            busy_timeout_ms: Some(5_000),
-            single_writer: Some(true),
-        })
-    );
-    assert_eq!(
-        config.jobs_storage_backend().expect("jobs"),
-        StorageBackend::Sqlite(SqliteStorageConfig {
-            path: absolute_jobs,
-            journal_mode: Some("wal".to_owned()),
-            busy_timeout_ms: Some(5_000),
-            single_writer: Some(true),
-        })
-    );
-    assert_eq!(
-        config.health_storage_backend().expect("health"),
-        StorageBackend::Sqlite(SqliteStorageConfig {
-            path: directory.path().join("individual-health.sqlite"),
-            journal_mode: Some("wal".to_owned()),
-            busy_timeout_ms: Some(5_000),
-            single_writer: Some(true),
-        })
-    );
-    assert_eq!(
-        config.events_storage_backend().expect("events"),
-        StorageBackend::Sqlite(SqliteStorageConfig {
-            path: paths.data.join("events.sqlite"),
-            journal_mode: Some("wal".to_owned()),
-            busy_timeout_ms: Some(5_000),
-            single_writer: Some(true),
-        })
-    );
-}
-
 /// A URL here would make every relayed WebSocket upgrade fail with a 502, so
 /// startup refuses it instead of running without browser sign-in.
 #[test]
@@ -282,12 +178,9 @@ fn nats_websocket_upstream_must_be_host_and_port() {
 #[test]
 fn retention_settings_are_validated_where_they_are_read() {
     let with = |section: &str, line: &str| {
-        from_toml(&COMPLETE_CONFIG.replace(
-            &format!("[{section}.storage]"),
-            &format!("[{section}]\n{line}\n\n[{section}.storage]"),
-        ))
-        .expect("parse config")
-        .validate_for_mode(RuntimeMode::All)
+        from_toml(&format!("{COMPLETE_CONFIG}\n[{section}]\n{line}\n"))
+            .expect("parse config")
+            .validate_for_mode(RuntimeMode::All)
     };
     with("events", "history_retention_days = 365").expect("a longer event history");
     with("events", "dead_letter_retention_days = 7").expect("the event stream's retention");
@@ -323,72 +216,56 @@ fn retention_settings_are_validated_where_they_are_read() {
 }
 
 #[test]
-fn rejects_shared_sqlite_paths_across_subsystems() {
-    let source = COMPLETE_CONFIG.replace("./data/health.sqlite", "./data/platform.sqlite");
-    let config = from_toml(&source).expect("parse config");
+fn postgres_storage_enforces_tls_on_non_loopback_unless_private_network() {
+    let non_loopback_plain = from_toml(
+        r#"
+[nats]
+servers = "nats://127.0.0.1:4222"
 
+[storage]
+url = "postgres://trellis:supersecret@db.example.com:5432/trellis"
+tls_mode = "disable"
+
+[leases]
+replicas = 1
+"#,
+    )
+    .expect("parse config");
     assert!(matches!(
-        config.validate_for_mode(RuntimeMode::All),
-        Err(ConfigError::SharedSqlitePath {
-            first: "platform",
-            second: "health",
+        non_loopback_plain.resolve_storage(),
+        Err(ConfigError::InvalidStorage {
+            section: "storage",
             ..
         })
     ));
-
-    let source = COMPLETE_CONFIG.replace("./data/health.sqlite", "./data/./platform.sqlite");
-    let config = from_toml(&source).expect("parse equivalent path config");
-    assert!(matches!(
-        config.validate_for_mode(RuntimeMode::All),
-        Err(ConfigError::SharedSqlitePath { .. })
-    ));
-}
-
-#[test]
-#[cfg(unix)]
-fn rejects_shared_sqlite_inode_and_dangling_symlink_aliases() {
-    let temp = tempfile::tempdir().expect("create config path tempdir");
-    let target = temp.path().join("platform.sqlite");
-    let alias = temp.path().join("alias.sqlite");
-    std::os::unix::fs::symlink("platform.sqlite", &alias).expect("create dangling symlink");
-
-    let source = COMPLETE_CONFIG
-        .replace(
-            "./data/platform.sqlite",
-            target.to_str().expect("UTF-8 target path"),
-        )
-        .replace(
-            "./data/health.sqlite",
-            alias.to_str().expect("UTF-8 alias path"),
-        );
-    let config = from_toml(&source).expect("parse symlink config");
-    assert!(matches!(
-        config.validate_for_mode(RuntimeMode::All),
-        Err(ConfigError::SharedSqlitePath { .. })
-    ));
-
-    let second_alias = temp.path().join("second-alias.sqlite");
-    std::os::unix::fs::symlink("alias.sqlite", &second_alias)
-        .expect("create second dangling symlink");
-    let source_with_chain = source.replace(
-        alias.to_str().expect("UTF-8 alias path"),
-        second_alias.to_str().expect("UTF-8 second alias path"),
+    let debug = format!("{:?}", non_loopback_plain.storage);
+    assert!(
+        !debug.contains("supersecret"),
+        "storage Debug must redact URL passwords: {debug}"
     );
-    let config = from_toml(&source_with_chain).expect("parse symlink chain");
-    assert!(matches!(
-        config.validate_for_mode(RuntimeMode::All),
-        Err(ConfigError::SharedSqlitePath { .. })
-    ));
-    std::fs::remove_file(second_alias).expect("remove second symlink");
 
-    std::fs::remove_file(&alias).expect("remove symlink");
-    std::fs::write(&target, []).expect("create target");
-    std::fs::hard_link(&target, &alias).expect("create hard link");
-    let config = from_toml(&source).expect("parse hard-link config");
-    assert!(matches!(
-        config.validate_for_mode(RuntimeMode::All),
-        Err(ConfigError::SharedSqlitePath { .. })
-    ));
+    let private_net = from_toml(
+        r#"
+[nats]
+servers = "nats://127.0.0.1:4222"
+
+[storage]
+url = "postgres://trellis@postgres:5432/trellis"
+tls_mode = "disable"
+private_network = true
+
+[leases]
+replicas = 1
+"#,
+    )
+    .expect("parse private network config");
+    let resolved = private_net
+        .resolve_storage()
+        .expect("private_network allows plaintext");
+    assert_eq!(
+        resolved.tls_mode,
+        trellis_runtime_support::postgres::PostgresTlsMode::Disable
+    );
 }
 
 #[test]
@@ -459,12 +336,16 @@ data = "./data"
 servers = "nats://127.0.0.1:4222"
 ca_certificate = "./tls/ca.crt"
 
+[auth]
+instance_id = "IN01ARZ3NDEKTSV4RRFFQ69G5FAV"
+
 [auth.authorization]
 context_lifetime_seconds = 300
 allowed_clock_skew_seconds = 30
 
-[platform.storage]
-kind = "sqlite"
+[storage]
+url = "postgres://trellis@127.0.0.1:5432/trellis"
+ca_cert_file = "./tls/pg-ca.crt"
 "#,
     )
     .expect("write config");
@@ -472,13 +353,11 @@ kind = "sqlite"
     let config = RuntimeConfig::load_from_path(&path).expect("load config");
 
     assert_eq!(
-        config.platform_storage_backend().expect("storage"),
-        StorageBackend::Sqlite(SqliteStorageConfig {
-            path: directory.join("data/platform.sqlite"),
-            journal_mode: Some("wal".to_owned()),
-            busy_timeout_ms: Some(5_000),
-            single_writer: Some(true),
-        })
+        config
+            .storage
+            .as_ref()
+            .and_then(|storage| storage.ca_cert_file.as_ref()),
+        Some(&directory.join("tls/pg-ca.crt"))
     );
     assert_eq!(
         config
@@ -550,19 +429,21 @@ fn rejects_non_toml_config_path() {
 }
 
 #[test]
-fn validates_selected_mode_storage_only() {
+fn validates_postgres_storage_for_all_modes() {
     let config = from_toml(
         r#"
 [nats]
 servers = "nats://127.0.0.1:4222"
 
+[auth]
+instance_id = "IN01ARZ3NDEKTSV4RRFFQ69G5FAV"
+
 [auth.authorization]
 context_lifetime_seconds = 300
 allowed_clock_skew_seconds = 30
 
-[jobs.storage]
-kind = "sqlite"
-path = "./data/jobs.sqlite"
+[storage]
+url = "postgres://trellis@127.0.0.1:5432/trellis"
 
 [leases]
 replicas = 1
@@ -573,67 +454,9 @@ replicas = 1
     config
         .validate_for_mode(RuntimeMode::Jobs)
         .expect("jobs config is valid");
-    assert!(matches!(
-        config.validate_for_mode(RuntimeMode::Platform),
-        Err(ConfigError::MissingSection {
-            section: "platform"
-        })
-    ));
-}
-
-#[test]
-fn all_mode_requires_every_subsystem_storage() {
-    let config = from_toml(COMPLETE_CONFIG).expect("parse config");
-
     config
         .validate_for_mode(RuntimeMode::All)
         .expect("all config is valid");
-
-    let config = from_toml(
-        r#"
-[nats]
-servers = "nats://127.0.0.1:4222"
-
-[platform.storage]
-kind = "sqlite"
-path = "./data/platform.sqlite"
-
-[leases]
-replicas = 1
-"#,
-    )
-    .expect("parse config");
-
-    assert!(matches!(
-        config.validate_for_mode(RuntimeMode::All),
-        Err(ConfigError::MissingSection { section: "jobs" })
-    ));
-}
-
-#[test]
-fn rejects_postgres_until_backend_is_implemented() {
-    let config = from_toml(
-        r#"
-[nats]
-servers = "nats://127.0.0.1:4222"
-
-[events.storage]
-kind = "postgres"
-url = "postgres://trellis-events@localhost/trellis_events"
-
-[leases]
-replicas = 1
-"#,
-    )
-    .expect("parse config");
-
-    assert!(matches!(
-        config.validate_for_mode(RuntimeMode::Events),
-        Err(ConfigError::UnsupportedStorageBackend {
-            section: "events.storage",
-            backend: "postgres"
-        })
-    ));
 }
 
 #[test]
@@ -643,9 +466,8 @@ fn rejects_invalid_storage_fields() {
 [nats]
 servers = "nats://127.0.0.1:4222"
 
-[health.storage]
-kind = ""
-path = "./data/health.sqlite"
+[storage]
+url = ""
 
 [leases]
 replicas = 1
@@ -656,8 +478,8 @@ replicas = 1
     assert!(matches!(
         config.validate_for_mode(RuntimeMode::Health),
         Err(ConfigError::InvalidStorage {
-            section: "health.storage",
-            reason: "kind must not be empty"
+            section: "storage",
+            reason: "url must not be empty"
         })
     ));
 
@@ -666,9 +488,8 @@ replicas = 1
 [nats]
 servers = "nats://127.0.0.1:4222"
 
-[health.storage]
-kind = "postgres"
-path = "./data/health.sqlite"
+[storage]
+url = "mysql://user@127.0.0.1/trellis"
 
 [leases]
 replicas = 1
@@ -678,9 +499,9 @@ replicas = 1
 
     assert!(matches!(
         config.validate_for_mode(RuntimeMode::Health),
-        Err(ConfigError::UnsupportedStorageBackend {
-            section: "health.storage",
-            backend: "postgres"
+        Err(ConfigError::InvalidStorage {
+            section: "storage",
+            ..
         })
     ));
 }
@@ -691,13 +512,8 @@ fn every_mode_needs_its_nats_users_and_platform_needs_callout_keys() {
 [nats]
 servers = "nats://127.0.0.1:4222"
 
-[jobs.storage]
-kind = "sqlite"
-path = "./data/jobs.sqlite"
-
-[platform.storage]
-kind = "sqlite"
-path = "./data/platform.sqlite"
+[storage]
+url = "postgres://trellis@127.0.0.1:5432/trellis"
 
 [leases]
 replicas = 1
@@ -735,9 +551,8 @@ fn all_modes_require_nats_servers() {
         r#"
 [nats]
 
-[jobs.storage]
-kind = "sqlite"
-path = "./data/jobs.sqlite"
+[storage]
+url = "postgres://trellis@127.0.0.1:5432/trellis"
 "#,
     )
     .expect("parse config");
@@ -759,9 +574,8 @@ fn runtime_modes_require_leases_section_and_replicas_field() {
 [nats]
 servers = "nats://127.0.0.1:4222"
 
-[jobs.storage]
-kind = "sqlite"
-path = "./data/jobs.sqlite"
+[storage]
+url = "postgres://trellis@127.0.0.1:5432/trellis"
 "#,
     )
     .expect("parse config");
@@ -776,9 +590,8 @@ path = "./data/jobs.sqlite"
 [nats]
 servers = "nats://127.0.0.1:4222"
 
-[jobs.storage]
-kind = "sqlite"
-path = "./data/jobs.sqlite"
+[storage]
+url = "postgres://trellis@127.0.0.1:5432/trellis"
 
 [leases]
 bucket = "trellis_runtime_leases"
@@ -803,13 +616,15 @@ fn lease_replica_validation_requires_presence_only() {
 [nats]
 servers = "nats://127.0.0.1:4222"
 
+[auth]
+instance_id = "IN01ARZ3NDEKTSV4RRFFQ69G5FAV"
+
 [auth.authorization]
 context_lifetime_seconds = 300
 allowed_clock_skew_seconds = 30
 
-[jobs.storage]
-kind = "sqlite"
-path = "./data/jobs.sqlite"
+[storage]
+url = "postgres://trellis@127.0.0.1:5432/trellis"
 
 [leases]
 replicas = 0
@@ -900,7 +715,7 @@ fn config_rejects_unknown_fields() {
         "[leases]\nreplicas = 1\nfuture_lease_option = { enabled = true }\n",
         "[auth]\noauth_storage_key_file = \"./auth/oauth.key\"\n",
         "[nats]\nunknown_option = 1\n",
-        "[platform.storage]\nkind = \"sqlite\"\npath = \"./platform.sqlite\"\nbogus = 1\n",
+        "[storage]\nurl = \"postgres://trellis@127.0.0.1:5432/trellis\"\nbogus = 1\n",
     ] {
         let error = RuntimeConfig::from_toml_str(source).unwrap_err();
         assert!(
@@ -984,60 +799,4 @@ replicas = 2
             "unexpected error for:\n{source}\ngot: {error}"
         );
     }
-}
-
-#[test]
-fn partial_sqlite_storage_defaults_to_wal_while_explicit_journal_mode_is_preserved() {
-    let directory = tempdir().expect("create temp directory");
-    let config_path = directory.path().join("config.toml");
-    fs::write(
-        &config_path,
-        r#"
-[platform.storage]
-kind = "sqlite"
-path = "./custom-platform.sqlite"
-
-[jobs.storage]
-kind = "sqlite"
-journal_mode = "delete"
-busy_timeout_ms = 2000
-single_writer = false
-
-[health.storage]
-kind = "sqlite"
-
-[events.storage]
-kind = "sqlite"
-"#,
-    )
-    .expect("write config");
-
-    let (loaded, _) =
-        RuntimeConfig::load_from_path_with_defaults(&config_path, path_defaults(directory.path()))
-            .expect("load config");
-    for backend in [
-        loaded.platform_storage_backend().expect("platform"),
-        loaded.health_storage_backend().expect("health"),
-        loaded.events_storage_backend().expect("events"),
-    ] {
-        let StorageBackend::Sqlite(sqlite) = backend;
-        assert_eq!(sqlite.journal_mode.as_deref(), Some("wal"));
-        assert_eq!(sqlite.busy_timeout_ms, Some(5_000));
-        assert_eq!(sqlite.single_writer, Some(true));
-    }
-    let StorageBackend::Sqlite(jobs) = loaded.jobs_storage_backend().expect("jobs");
-    assert_eq!(jobs.journal_mode.as_deref(), Some("delete"));
-    assert_eq!(jobs.busy_timeout_ms, Some(2_000));
-    assert_eq!(jobs.single_writer, Some(false));
-
-    let raw = from_toml(
-        r#"
-[platform.storage]
-kind = "sqlite"
-path = "./platform.sqlite"
-"#,
-    )
-    .expect("parse raw config");
-    let StorageBackend::Sqlite(raw_platform) = raw.platform_storage_backend().expect("platform");
-    assert_eq!(raw_platform.journal_mode.as_deref(), Some("wal"));
 }

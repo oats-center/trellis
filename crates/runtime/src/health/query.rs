@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::params;
 use serde::{de::DeserializeOwned, Serialize};
+use serde_json::Value;
+use sqlx::PgPool;
 use trellis_protocol::{
     decode_pagination_cursor, encode_pagination_cursor, pagination_query_digest,
 };
@@ -36,7 +37,7 @@ struct LatestRow {
     started_at: String,
     runtime: String,
     version: Option<String>,
-    latest_sample_json: String,
+    latest_sample_json: Value,
 }
 
 #[derive(Debug)]
@@ -71,16 +72,12 @@ impl ParticipantGroup {
 }
 
 impl HealthStore {
-    pub(crate) fn query(
+    pub(crate) async fn query(
         &self,
         request: &HealthQueryRequest,
         now_ns: i64,
     ) -> Result<HealthQueryResponse, HealthStoreError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| HealthStoreError::Poisoned)?;
-        let rows = load_latest(&connection)?;
+        let rows = load_latest(&self.pool, &self.tenant_id).await?;
         let mut groups = BTreeMap::<(String, String), ParticipantGroup>::new();
 
         // Filter in memory until participant cardinality proves SQL composition necessary.
@@ -206,7 +203,7 @@ impl HealthStore {
         })
     }
 
-    pub(crate) fn summary(
+    pub(crate) async fn summary(
         &self,
         request: &HealthSummaryRequest,
         now_ns: i64,
@@ -219,7 +216,7 @@ impl HealthStore {
                 cursor: query_request.page.and_then(|page| page.cursor),
                 limit: Some(200),
             });
-            let page = self.query(&query_request, now_ns)?;
+            let page = self.query(&query_request, now_ns).await?;
             count += page.items.len();
             let Some(cursor) = page.page.next_cursor else {
                 break;
@@ -229,11 +226,7 @@ impl HealthStore {
                 limit: Some(200),
             });
         }
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| HealthStoreError::Poisoned)?;
-        let projection = projection_meta(&connection)?;
+        let projection = projection_meta(&self.pool, &self.tenant_id).await?;
         Ok(HealthSummaryResponse {
             as_of: rfc3339(now_ns)?,
             count: Uint64(count.try_into().unwrap_or(u64::MAX)),
@@ -254,16 +247,13 @@ impl HealthStore {
         })
     }
 
-    pub(crate) fn inspect(
+    pub(crate) async fn inspect(
         &self,
         request: &HealthInspectRequest,
         now_ns: i64,
     ) -> Result<Option<HealthInspectResponse>, HealthStoreError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| HealthStoreError::Poisoned)?;
-        let mut rows = load_latest(&connection)?
+        let mut rows = load_latest(&self.pool, &self.tenant_id)
+            .await?
             .into_iter()
             .filter(|row| {
                 row.participant_kind == request.participant_kind.as_str()
@@ -303,9 +293,9 @@ impl HealthStore {
                 participant_name = row.participant_name.clone();
                 participant_name_observed_at = row.observed_at_ns;
             }
-            let latest_sample = serde_json::from_str::<
+            let latest_sample = serde_json::from_value::<
                 HealthInspectResponseInstancesItemLatestSample,
-            >(&row.latest_sample_json)?;
+            >(row.latest_sample_json.clone())?;
             instances.push(HealthInspectResponseInstancesItem {
                 instance_id: row.instance_id.clone(),
                 deployment_id: row.deployment_id.clone(),
@@ -345,66 +335,65 @@ impl HealthStore {
             .map(|value| value.0 .0)
             .unwrap_or(100)
             .clamp(1, 500);
-        let mut statement = connection.prepare(
-            "SELECT interval_id, instance_id, started_at_ns, ended_at_ns, reported_status,
-                    effective_status, checks_json, reason
-             FROM health_status_intervals
-             WHERE participant_kind = ?1 AND contract_id = ?2
-               AND (?3 IS NULL OR instance_id = ?3)
-               AND COALESCE(ended_at_ns, ?4) >= ?5
-             ORDER BY started_at_ns DESC, interval_id DESC LIMIT ?6",
-        )?;
-        let history = statement
-            .query_map(
-                params![
-                    request.participant_kind.as_str(),
-                    request.contract_id.as_ref(),
-                    request.instance_id.as_ref().map(AsRef::<str>::as_ref),
-                    now_ns,
-                    history_since_ns,
-                    history_limit
-                ],
-                |row| {
-                    let checks_json: String = row.get(6)?;
-                    let checks =
-                        serde_json::from_str::<Vec<HealthHeartbeatSampleChecksItem>>(&checks_json)
-                            .map_err(|error| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    checks_json.len(),
-                                    rusqlite::types::Type::Text,
-                                    Box::new(error),
-                                )
-                            })?;
-                    Ok(HealthInspectResponseHistoryItem {
-                        interval_id: wire_from_sql(row.get::<_, i64>(0)?.to_string())?,
-                        instance_id: row.get(1)?,
-                        started_at: rfc3339(row.get(2)?).map_err(to_from_sql_error)?,
-                        ended_at: row
-                            .get::<_, Option<i64>>(3)?
-                            .map(rfc3339)
-                            .transpose()
-                            .map_err(to_from_sql_error)?,
-                        reported_status: wire_from_sql(row.get(4)?)?,
-                        effective_status: wire_from_sql(row.get(5)?)?,
-                        checks: checks
-                            .into_iter()
-                            .map(|check| {
-                                Ok(HealthInspectResponseHistoryItemChecksItem {
-                                    name: check.name.to_string(),
-                                    status: wire_from_sql(check.status.as_str().to_string())?,
-                                    extra: Default::default(),
-                                })
-                            })
-                            .collect::<Result<Vec<_>, rusqlite::Error>>()?,
-                        reason: wire_from_sql(row.get(7)?)?,
-                        extra: Default::default(),
-                    })
-                },
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(statement);
+        let instance_filter = request.instance_id.as_ref().map(AsRef::<str>::as_ref);
+        let history_rows = sqlx::query!(
+            r#"
+            SELECT
+                interval_id,
+                instance_id,
+                started_at_ns,
+                ended_at_ns,
+                reported_status,
+                effective_status,
+                checks_json,
+                reason
+            FROM trellis_health.health_status_intervals
+            WHERE tenant_id = $1
+              AND participant_kind = $2
+              AND contract_id = $3
+              AND ($4::TEXT IS NULL OR instance_id = $4)
+              AND COALESCE(ended_at_ns, $5) >= $6
+            ORDER BY started_at_ns DESC, interval_id DESC
+            LIMIT $7
+            "#,
+            &self.tenant_id,
+            request.participant_kind.as_str(),
+            request.contract_id.as_ref(),
+            instance_filter,
+            now_ns,
+            history_since_ns,
+            history_limit,
+        )
+        .fetch_all(&self.pool)
+        .await?;
 
-        let projection = projection_meta(&connection)?;
+        let mut history = Vec::with_capacity(history_rows.len());
+        for row in history_rows {
+            let checks =
+                serde_json::from_value::<Vec<HealthHeartbeatSampleChecksItem>>(row.checks_json)?;
+            history.push(HealthInspectResponseHistoryItem {
+                interval_id: wire(row.interval_id.to_string())?,
+                instance_id: row.instance_id,
+                started_at: rfc3339(row.started_at_ns)?,
+                ended_at: row.ended_at_ns.map(rfc3339).transpose()?,
+                reported_status: wire(row.reported_status)?,
+                effective_status: wire(row.effective_status)?,
+                checks: checks
+                    .into_iter()
+                    .map(|check| {
+                        Ok(HealthInspectResponseHistoryItemChecksItem {
+                            name: check.name.to_string(),
+                            status: wire(check.status.as_str())?,
+                            extra: Default::default(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, HealthStoreError>>()?,
+                reason: wire(row.reason)?,
+                extra: Default::default(),
+            });
+        }
+
+        let projection = projection_meta(&self.pool, &self.tenant_id).await?;
         Ok(Some(HealthInspectResponse {
             participant: HealthInspectResponseParticipant {
                 participant_kind: wire(&request.participant_kind)?,
@@ -435,7 +424,7 @@ impl HealthStore {
         }))
     }
 
-    pub(crate) fn metrics(
+    pub(crate) async fn metrics(
         &self,
         request: &HealthMetricsRequest,
         now_ns: i64,
@@ -451,11 +440,8 @@ impl HealthStore {
         if start_ns >= end_ns || step_ns < 300_000_000_000 {
             return Err(HealthStoreError::TimestampRange);
         }
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| HealthStoreError::Poisoned)?;
-        let mut instance_ids = load_latest(&connection)?
+        let mut instance_ids = load_latest(&self.pool, &self.tenant_id)
+            .await?
             .into_iter()
             .filter(|row| {
                 row.participant_kind == request.participant_kind.as_str()
@@ -487,114 +473,109 @@ impl HealthStore {
                 })
                 .collect::<Vec<_>>();
 
-            let mut interval_statement = connection.prepare(
-                "SELECT started_at_ns, COALESCE(ended_at_ns, ?4), effective_status
-                 FROM health_status_intervals
-                 WHERE participant_kind = ?1 AND contract_id = ?2 AND instance_id = ?3
-                   AND started_at_ns < ?4 AND COALESCE(ended_at_ns, ?4) > ?5",
-            )?;
-            let intervals = interval_statement
-                .query_map(
-                    params![
-                        request.participant_kind.as_str(),
-                        request.contract_id.as_ref(),
-                        instance_id,
-                        end_ns,
-                        start_ns
-                    ],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    },
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            drop(interval_statement);
+            let intervals = sqlx::query!(
+                r#"
+                SELECT
+                    started_at_ns,
+                    COALESCE(ended_at_ns, $5) AS "ended_at_ns!",
+                    effective_status
+                FROM trellis_health.health_status_intervals
+                WHERE tenant_id = $1
+                  AND participant_kind = $2
+                  AND contract_id = $3
+                  AND instance_id = $4
+                  AND started_at_ns < $5
+                  AND COALESCE(ended_at_ns, $5) > $6
+                "#,
+                &self.tenant_id,
+                request.participant_kind.as_str(),
+                request.contract_id.as_ref(),
+                &instance_id,
+                end_ns,
+                start_ns,
+            )
+            .fetch_all(&self.pool)
+            .await?;
             summary_transitions +=
                 i64::try_from(intervals.len().saturating_sub(1)).unwrap_or(i64::MAX);
-            for (interval_start, interval_end, status) in intervals {
+            for interval in intervals {
                 for bucket in &mut buckets {
-                    let overlap_ns =
-                        interval_end.min(bucket.end_ns) - interval_start.max(bucket.start_ns);
+                    let overlap_ns = interval.ended_at_ns.min(bucket.end_ns)
+                        - interval.started_at_ns.max(bucket.start_ns);
                     if overlap_ns > 0 {
-                        bucket.add_status(&status, overlap_ns / 1_000_000);
+                        bucket.add_status(&interval.effective_status, overlap_ns / 1_000_000);
                     }
                 }
             }
 
             let metric_start = start_ns - start_ns.rem_euclid(300_000_000_000);
-            let mut sample_statement = connection.prepare(
-                "SELECT bucket_start_ns, sample_count FROM health_metric_buckets
-                 WHERE participant_kind = ?1 AND contract_id = ?2 AND instance_id = ?3
-                   AND bucket_start_ns >= ?4 AND bucket_start_ns < ?5",
-            )?;
-            let sample_rows = sample_statement
-                .query_map(
-                    params![
-                        request.participant_kind.as_str(),
-                        request.contract_id.as_ref(),
-                        instance_id,
-                        metric_start,
-                        end_ns
-                    ],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            drop(sample_statement);
-            for (bucket_start, sample_count) in sample_rows {
-                if let Some(bucket) = metric_bucket_mut(&mut buckets, bucket_start) {
-                    bucket.sample_count += sample_count;
-                    summary_samples += sample_count;
+            let sample_rows = sqlx::query!(
+                r#"
+                SELECT bucket_start_ns, sample_count
+                FROM trellis_health.health_metric_buckets
+                WHERE tenant_id = $1
+                  AND participant_kind = $2
+                  AND contract_id = $3
+                  AND instance_id = $4
+                  AND bucket_start_ns >= $5
+                  AND bucket_start_ns < $6
+                "#,
+                &self.tenant_id,
+                request.participant_kind.as_str(),
+                request.contract_id.as_ref(),
+                &instance_id,
+                metric_start,
+                end_ns,
+            )
+            .fetch_all(&self.pool)
+            .await?;
+            for row in sample_rows {
+                if let Some(bucket) = metric_bucket_mut(&mut buckets, row.bucket_start_ns) {
+                    bucket.sample_count += row.sample_count;
+                    summary_samples += row.sample_count;
                 }
             }
 
-            let mut check_statement = connection.prepare(
-                "SELECT bucket_start_ns, check_name, sample_count, ok_count, degraded_count,
-                        failed_count, latency_sum_ms, latency_max_ms
-                 FROM health_check_metric_buckets
-                 WHERE participant_kind = ?1 AND contract_id = ?2 AND instance_id = ?3
-                   AND bucket_start_ns >= ?4 AND bucket_start_ns < ?5",
-            )?;
-            let check_rows = check_statement
-                .query_map(
-                    params![
-                        request.participant_kind.as_str(),
-                        request.contract_id.as_ref(),
-                        instance_id,
-                        metric_start,
-                        end_ns
-                    ],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, i64>(3)?,
-                            row.get::<_, i64>(4)?,
-                            row.get::<_, i64>(5)?,
-                            row.get::<_, f64>(6)?,
-                            row.get::<_, f64>(7)?,
-                        ))
-                    },
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            drop(check_statement);
-            for (bucket_start, name, count, ok, degraded, failed, latency_sum, latency_max) in
-                check_rows
-            {
-                if !matches_filter(request.check_names.as_ref(), &name) {
+            let check_rows = sqlx::query!(
+                r#"
+                SELECT
+                    bucket_start_ns,
+                    check_name,
+                    sample_count,
+                    ok_count,
+                    degraded_count,
+                    failed_count,
+                    latency_sum_ms,
+                    latency_max_ms
+                FROM trellis_health.health_check_metric_buckets
+                WHERE tenant_id = $1
+                  AND participant_kind = $2
+                  AND contract_id = $3
+                  AND instance_id = $4
+                  AND bucket_start_ns >= $5
+                  AND bucket_start_ns < $6
+                "#,
+                &self.tenant_id,
+                request.participant_kind.as_str(),
+                request.contract_id.as_ref(),
+                &instance_id,
+                metric_start,
+                end_ns,
+            )
+            .fetch_all(&self.pool)
+            .await?;
+            for row in check_rows {
+                if !matches_filter(request.check_names.as_ref(), &row.check_name) {
                     continue;
                 }
-                if let Some(bucket) = metric_bucket_mut(&mut buckets, bucket_start) {
-                    let check = bucket.checks.entry(name).or_default();
-                    check.sample_count += count;
-                    check.ok_count += ok;
-                    check.degraded_count += degraded;
-                    check.failed_count += failed;
-                    check.latency_sum_ms += latency_sum;
-                    check.latency_max_ms = check.latency_max_ms.max(latency_max);
+                if let Some(bucket) = metric_bucket_mut(&mut buckets, row.bucket_start_ns) {
+                    let check = bucket.checks.entry(row.check_name).or_default();
+                    check.sample_count += row.sample_count;
+                    check.ok_count += row.ok_count;
+                    check.degraded_count += row.degraded_count;
+                    check.failed_count += row.failed_count;
+                    check.latency_sum_ms += row.latency_sum_ms;
+                    check.latency_max_ms = check.latency_max_ms.max(row.latency_max_ms);
                 }
             }
 
@@ -653,7 +634,7 @@ impl HealthStore {
             });
         }
 
-        let projection = projection_meta(&connection)?;
+        let projection = projection_meta(&self.pool, &self.tenant_id).await?;
         Ok(HealthMetricsResponse {
             series,
             summary: HealthMetricsResponseSummary {
@@ -786,40 +767,33 @@ fn wire<T: DeserializeOwned, S: Serialize>(value: S) -> Result<T, HealthStoreErr
     Ok(serde_json::from_value(serde_json::to_value(value)?)?)
 }
 
-fn wire_from_sql<T: DeserializeOwned>(value: String) -> Result<T, rusqlite::Error> {
-    serde_json::from_value(serde_json::Value::String(value))
-        .map_err(|error| to_from_sql_error(error.into()))
-}
-
-fn load_latest(connection: &rusqlite::Connection) -> Result<Vec<LatestRow>, rusqlite::Error> {
-    let mut statement = connection.prepare(
-        "SELECT participant_kind, contract_id, instance_id, deployment_id, participant_name,
-                contract_digest, reported_status, effective_status, observed_at_ns,
-                heartbeat_deadline_ns, started_at, runtime, runtime_version, version,
-                latest_sample_json
-         FROM health_latest ORDER BY participant_kind, contract_id, instance_id",
-    )?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok(LatestRow {
-                participant_kind: row.get(0)?,
-                contract_id: row.get(1)?,
-                instance_id: row.get(2)?,
-                deployment_id: row.get(3)?,
-                participant_name: row.get(4)?,
-                contract_digest: row.get(5)?,
-                reported_status: row.get(6)?,
-                effective_status: row.get(7)?,
-                observed_at_ns: row.get(8)?,
-                heartbeat_deadline_ns: row.get(9)?,
-                started_at: row.get(10)?,
-                runtime: row.get(11)?,
-                version: row.get(13)?,
-                latest_sample_json: row.get(14)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+async fn load_latest(pool: &PgPool, tenant_id: &str) -> Result<Vec<LatestRow>, sqlx::Error> {
+    sqlx::query_as!(
+        LatestRow,
+        r#"
+        SELECT
+            participant_kind,
+            contract_id,
+            instance_id,
+            deployment_id,
+            participant_name,
+            contract_digest,
+            reported_status,
+            effective_status,
+            observed_at_ns,
+            heartbeat_deadline_ns,
+            started_at,
+            runtime,
+            version,
+            latest_sample_json
+        FROM trellis_health.health_latest
+        WHERE tenant_id = $1
+        ORDER BY participant_kind, contract_id, instance_id
+        "#,
+        tenant_id,
+    )
+    .fetch_all(pool)
+    .await
 }
 
 #[derive(Debug)]
@@ -831,27 +805,31 @@ struct ProjectionMeta {
     complete_since: Option<String>,
 }
 
-fn projection_meta(connection: &rusqlite::Connection) -> Result<ProjectionMeta, HealthStoreError> {
-    let row = connection.query_row(
-        "SELECT last_stream_sequence, revision, gap_detected, retained_from_ns,
-                complete_since_ns FROM health_projection_meta WHERE singleton = 1",
-        [],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, bool>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-            ))
-        },
-    )?;
+async fn projection_meta(
+    pool: &PgPool,
+    tenant_id: &str,
+) -> Result<ProjectionMeta, HealthStoreError> {
+    let row = sqlx::query!(
+        r#"
+        SELECT
+            last_stream_sequence,
+            revision,
+            gap_detected,
+            retained_from_ns,
+            complete_since_ns
+        FROM trellis_health.health_projection_meta
+        WHERE tenant_id = $1
+        "#,
+        tenant_id,
+    )
+    .fetch_one(pool)
+    .await?;
     Ok(ProjectionMeta {
-        last_stream_sequence: row.0,
-        revision: row.1,
-        gap_detected: row.2,
-        retained_from: row.3.map(rfc3339).transpose()?,
-        complete_since: row.4.map(rfc3339).transpose()?,
+        last_stream_sequence: row.last_stream_sequence,
+        revision: row.revision,
+        gap_detected: row.gap_detected,
+        retained_from: row.retained_from_ns.map(rfc3339).transpose()?,
+        complete_since: row.complete_since_ns.map(rfc3339).transpose()?,
     })
 }
 
@@ -861,8 +839,4 @@ fn parse_rfc3339_ns(value: &str) -> Result<i64, HealthStoreError> {
             .map_err(|_| HealthStoreError::TimestampRange)?
             .unix_timestamp_nanos();
     i64::try_from(timestamp).map_err(|_| HealthStoreError::TimestampRange)
-}
-
-fn to_from_sql_error(error: HealthStoreError) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, Box::new(error))
 }

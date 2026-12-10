@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO trellis_events.projection_checkpoints (tenant_id, dlq_stream_sequence)\n        VALUES ($1, $2)\n        ON CONFLICT (tenant_id) DO UPDATE\n        SET dlq_stream_sequence = GREATEST(\n            trellis_events.projection_checkpoints.dlq_stream_sequence,\n            EXCLUDED.dlq_stream_sequence\n        )\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1520d357fe3b85d44d2b6c560434f0a9723852e280700dfd3ef937d461ddcc07"
+}

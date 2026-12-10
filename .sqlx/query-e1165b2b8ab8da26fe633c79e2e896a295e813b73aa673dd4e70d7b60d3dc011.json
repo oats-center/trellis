@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO trellis_health.health_status_intervals (\n            tenant_id, participant_kind, contract_id, instance_id, deployment_id,\n            started_at_ns, reported_status, effective_status, checks_json, reason\n        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e1165b2b8ab8da26fe633c79e2e896a295e813b73aa673dd4e70d7b60d3dc011"
+}

@@ -44,11 +44,6 @@ pub struct Cli {
     /// installations can each name theirs.
     pub profile: Option<String>,
 
-    #[arg(long, global = true, value_name = "TENANT")]
-    /// Target a specific workspace tenant (for example `krishi-dev`).
-    /// Also reads `TRELLIS_TENANT` and overrides any default saved with `trellis tenants use`.
-    pub tenant: Option<String>,
-
     #[command(subcommand)]
     pub command: TopLevelCommand,
 }

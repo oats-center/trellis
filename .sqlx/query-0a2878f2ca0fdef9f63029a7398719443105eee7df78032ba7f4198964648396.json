@@ -1,0 +1,184 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n            participant_kind,\n            contract_id,\n            instance_id,\n            deployment_id,\n            participant_name,\n            contract_digest,\n            reported_status,\n            effective_status,\n            observed_at_ns,\n            heartbeat_deadline_ns,\n            started_at,\n            runtime,\n            version,\n            latest_sample_json\n        FROM trellis_health.health_latest\n        WHERE tenant_id = $1\n        ORDER BY participant_kind, contract_id, instance_id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "participant_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "participant_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "contract_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "contract_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "instance_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "instance_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "deployment_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "deployment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "participant_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "participant_name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "contract_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "contract_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "reported_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "reported_status"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "effective_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "effective_status"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "observed_at_ns",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "observed_at_ns"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "heartbeat_deadline_ns",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "heartbeat_deadline_ns"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "started_at",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "runtime",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "runtime"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "latest_sample_json",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "latest_sample_json"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "0a2878f2ca0fdef9f63029a7398719443105eee7df78032ba7f4198964648396"
+}

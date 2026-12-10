@@ -4,8 +4,10 @@ use super::*;
 async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker() {
     use std::time::Duration;
     use tokio::io::AsyncBufReadExt;
-    let f = fixture();
-    let issued = issue_authority(&f.store, &f.admission, None, NOW).unwrap();
+    let f = fixture().await;
+    let issued = issue_authority(&f.store, &f.admission, None, NOW)
+        .await
+        .unwrap();
     let attachment = trellis_protocol::model::IdKind::Attachment.generate();
     let marker = format!(
         "{}{attachment}",
@@ -126,7 +128,7 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
     super::super::broker::close_attachment(&system, "UNKNOWN_SERVER", cid, &attachment)
         .await
         .unwrap();
-    drain(&f.store, NOW);
+    drain(&f.store, NOW).await;
     // One turn delivers a bounded batch, and the fixture queues more effects
     // than one batch holds, so drain until a turn finds nothing to do.
     while f
@@ -153,13 +155,16 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
         .initialize_builtin_provider::<
             trellis_runtime_apis::participants::trellis_health_runtime::Participant,
         >(&URL_SAFE_NO_PAD.encode([47; 32]), NOW)
+        .await
         .unwrap();
     let provisioned_admission = AdmissionIdentity {
         credential: Credential::ProvisionedIdentity(provider.identity_key_id),
         refresh_family_id: None,
         ..f.admission.clone()
     };
-    let provider_authority = issue_authority(&f.store, &provisioned_admission, None, NOW).unwrap();
+    let provider_authority = issue_authority(&f.store, &provisioned_admission, None, NOW)
+        .await
+        .unwrap();
     while f
         .store
         .process_effects(&material, &revocations, &system, &system, NOW)
@@ -180,6 +185,7 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
         &unused_role,
         NOW + 1,
     )
+    .await
     .unwrap();
     let disable_provider = PolicyMutation::PrincipalState {
         principal_id: provider.principal_id,
@@ -192,6 +198,7 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
         &disable_provider,
         NOW + 2,
     )
+    .await
     .unwrap();
     while f
         .store
@@ -214,19 +221,23 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
         serde_json::from_slice(&provider_cutoff).unwrap();
     provider_cutoff
         .verify(
-            &f.store.issuer().unwrap(),
+            &f.store.issuer().await.unwrap(),
             &f.store.settings.instance_id,
             &f.store.settings.account,
         )
         .unwrap();
     assert_eq!(
-        resolve_authority(&f.store, &provider_authority.digest).unwrap(),
+        resolve_authority(&f.store, &provider_authority.digest)
+            .await
+            .unwrap(),
         provider_authority.authority
     );
     let session = issued.authority.unsigned.authorization_session_id.clone();
     let mut watcher = revocations.watch_with_history(&session).await.unwrap();
     let scope = EnforcementScope::Session(session.clone());
-    revoke_root(&f.store, &mutation(&f.admin, &scope), &scope, NOW + 1).unwrap();
+    revoke_root(&f.store, &mutation(&f.admin, &scope), &scope, NOW + 1)
+        .await
+        .unwrap();
     while f
         .store
         .process_effects(&material, &revocations, &system, &system, NOW + 1)
@@ -244,7 +255,7 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
         serde_json::from_slice(&update.value).unwrap();
     signed
         .verify(
-            &f.store.issuer().unwrap(),
+            &f.store.issuer().await.unwrap(),
             "IN01ARZ3NDEKTSV4RRFFQ69G5FAV",
             account_key(),
         )
@@ -286,54 +297,72 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
     server.kill().await.unwrap();
 }
 
-#[test]
-fn hard_grant_revocation_blocks_offline_reissue_and_preserves_signed_cutoff() {
-    let f = fixture();
-    let issued = issue_authority(&f.store, &f.admission, None, NOW).unwrap();
+#[tokio::test]
+async fn hard_grant_revocation_blocks_offline_reissue_and_preserves_signed_cutoff() {
+    let f = fixture().await;
+    let issued = issue_authority(&f.store, &f.admission, None, NOW)
+        .await
+        .unwrap();
     let scope = EnforcementScope::Grant(f.grant.clone());
     let identity = mutation(&f.admin, &scope);
-    let work = revoke_root(&f.store, &identity, &scope, NOW + 1).unwrap();
+    let work = revoke_root(&f.store, &identity, &scope, NOW + 1)
+        .await
+        .unwrap();
     assert_eq!(
-        revoke_root(&f.store, &identity, &scope, NOW + 2).unwrap(),
+        revoke_root(&f.store, &identity, &scope, NOW + 2)
+            .await
+            .unwrap(),
         work
     );
     assert!(matches!(
-        issue_authority(&f.store, &f.admission, None, NOW + 1),
+        issue_authority(&f.store, &f.admission, None, NOW + 1).await,
         Err(AuthError::Denied)
     ));
+    let pool = f.store.pool().clone();
     drop(f.store);
-    let restarted = open(&f.directory, SigningKey::from_bytes(&[42; 32]));
-    drain(&restarted, NOW + 1);
+    let restarted = open_on_pool(pool, SigningKey::from_bytes(&[42; 32]), 1).await;
+    drain(&restarted, NOW + 1).await;
     let revocation = restarted
         .resolve_revocation(&issued.authority.unsigned.authorization_session_id)
+        .await
         .unwrap()
         .unwrap();
     revocation
         .verify(
-            &restarted.issuer().unwrap(),
+            &restarted.issuer().await.unwrap(),
             "IN01ARZ3NDEKTSV4RRFFQ69G5FAV",
             account_key(),
         )
         .unwrap();
     assert_eq!(revocation.effective_cutoff, NOW + 1);
-    restarted.prune_expired_artifacts(NOW + 10000).unwrap();
+    restarted
+        .prune_expired_artifacts(NOW + 10000)
+        .await
+        .unwrap();
     assert!(restarted
         .resolve_revocation(&issued.authority.unsigned.authorization_session_id)
+        .await
         .unwrap()
         .is_some());
 }
 
-#[test]
-fn targeted_enforcement_preempts_a_queued_broad_scan_and_wakes_workers() {
-    let f = fixture();
-    drain(&f.store, NOW);
+#[tokio::test]
+async fn targeted_enforcement_preempts_a_queued_broad_scan_and_wakes_workers() {
+    let f = fixture().await;
+    drain(&f.store, NOW).await;
     let mut queued = f.store.work_signal();
     queued.mark_unchanged();
+    let tenant_id = f.store.tenant_id().to_owned();
     let broad = f
         .store
-        .transaction(|connection| {
-            super::super::revocation::enqueue_scope(connection, &EnforcementScope::All, NOW)
+        .transaction("test_enqueue_broad", |tx| {
+            let tenant_id = tenant_id.clone();
+            Box::pin(async move {
+                super::super::revocation::enqueue_scope(tx, &tenant_id, &EnforcementScope::All, NOW)
+                    .await
+            })
         })
+        .await
         .unwrap();
     assert!(
         queued.has_changed().unwrap(),
@@ -342,19 +371,31 @@ fn targeted_enforcement_preempts_a_queued_broad_scan_and_wakes_workers() {
     queued.mark_unchanged();
     let targeted = f
         .store
-        .transaction(|connection| {
-            super::super::revocation::enqueue_scope(
-                connection,
-                &EnforcementScope::Session(trellis_protocol::model::IdKind::Session.generate()),
-                NOW,
-            )
+        .transaction("test_enqueue_targeted", |tx| {
+            let tenant_id = tenant_id.clone();
+            Box::pin(async move {
+                super::super::revocation::enqueue_scope(
+                    tx,
+                    &tenant_id,
+                    &EnforcementScope::Session(trellis_protocol::model::IdKind::Session.generate()),
+                    NOW,
+                )
+                .await
+            })
         })
+        .await
         .unwrap();
     assert!(queued.has_changed().unwrap());
-    assert_eq!(f.store.enforce_next_page(NOW).unwrap(), Some(targeted));
-    assert_eq!(f.store.enforce_next_page(NOW).unwrap(), Some(broad));
+    assert_eq!(
+        f.store.enforce_next_page(NOW).await.unwrap(),
+        Some(targeted)
+    );
+    assert_eq!(f.store.enforce_next_page(NOW).await.unwrap(), Some(broad));
     queued.mark_unchanged();
-    f.store.read(|_| Ok(())).unwrap();
+    sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(f.store.pool())
+        .await
+        .unwrap();
     assert!(!queued.has_changed().unwrap(), "reads never wake workers");
 }
 
@@ -362,107 +403,137 @@ fn targeted_enforcement_preempts_a_queued_broad_scan_and_wakes_workers() {
 // administrator's targeted revocation takes the head of the queue. Health
 // must name the scan, with its error, and never the revocation, which still
 // runs at once.
-#[test]
-fn a_failed_page_marks_its_own_work_stuck_after_the_queue_changes() {
-    let f = fixture();
-    drain(&f.store, NOW);
+#[tokio::test]
+async fn a_failed_page_marks_its_own_work_stuck_after_the_queue_changes() {
+    let f = fixture().await;
+    drain(&f.store, NOW).await;
+    let tenant_id = f.store.tenant_id().to_owned();
     let broad = f
         .store
-        .transaction(|connection| {
-            super::super::revocation::enqueue_scope(connection, &EnforcementScope::All, NOW)
+        .transaction("test_enqueue_broad", |tx| {
+            let tenant_id = tenant_id.clone();
+            Box::pin(async move {
+                super::super::revocation::enqueue_scope(tx, &tenant_id, &EnforcementScope::All, NOW)
+                    .await
+            })
         })
+        .await
         .unwrap();
-    f.store
-        .transaction(|connection| {
-            connection.execute(
-                &format!(
-                    "CREATE TRIGGER refuse_page BEFORE UPDATE OF state ON auth_enforcement_work \
-                    WHEN NEW.work_id='{broad}' BEGIN SELECT RAISE(ABORT,'page refused'); END"
-                ),
-                [],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION trellis_platform.test_refuse_page() \
+         RETURNS trigger AS $$ \
+         BEGIN \
+             RAISE EXCEPTION 'page refused'; \
+         END; \
+         $$ LANGUAGE plpgsql",
+    )
+    .execute(f.store.pool())
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER refuse_page \
+         BEFORE UPDATE OF state ON trellis_platform.enforcement_work \
+         FOR EACH ROW \
+         WHEN (NEW.work_id = '{broad}') \
+         EXECUTE FUNCTION trellis_platform.test_refuse_page()"
+    )))
+    .execute(f.store.pool())
+    .await
+    .unwrap();
     let mut selected = None;
-    let error = f.store.enforce_page(NOW, &mut selected).unwrap_err();
+    let error = f.store.enforce_page(NOW, &mut selected).await.unwrap_err();
     assert_eq!(selected.as_deref(), Some(broad.as_str()));
     let targeted = f
         .store
-        .transaction(|connection| {
-            super::super::revocation::enqueue_scope(
-                connection,
-                &EnforcementScope::Session(trellis_protocol::model::IdKind::Session.generate()),
-                NOW,
-            )
+        .transaction("test_enqueue_targeted", |tx| {
+            let tenant_id = tenant_id.clone();
+            Box::pin(async move {
+                super::super::revocation::enqueue_scope(
+                    tx,
+                    &tenant_id,
+                    &EnforcementScope::Session(trellis_protocol::model::IdKind::Session.generate()),
+                    NOW,
+                )
+                .await
+            })
         })
+        .await
         .unwrap();
     f.store
         .mark_stuck(&broad, &error.to_string(), NOW)
+        .await
         .unwrap()
         .expect("the scan is still queued");
 
-    let stuck = f.store.stuck_enforcement(5).unwrap();
+    let stuck = f.store.stuck_enforcement(5).await.unwrap();
     assert_eq!(stuck.len(), 1, "{stuck:?}");
     assert_eq!(stuck[0].0, broad);
     assert!(stuck[0].2.contains("page refused"), "{stuck:?}");
     assert_eq!(
-        f.store.enforce_next_page(NOW).unwrap(),
+        f.store.enforce_next_page(NOW).await.unwrap(),
         Some(targeted),
         "the revocation is not pushed back a minute"
     );
-    assert_eq!(f.store.enforce_next_page(NOW).unwrap(), None);
+    assert_eq!(f.store.enforce_next_page(NOW).await.unwrap(), None);
 }
 
-#[test]
-fn identical_effects_behind_different_predecessors_keep_both_edges() {
-    let f = fixture();
+#[tokio::test]
+async fn identical_effects_behind_different_predecessors_keep_both_edges() {
+    let f = fixture().await;
     let payload = serde_json::json!({"kind":"authority","digest":"same"});
+    let tenant_id = f.store.tenant_id().to_owned();
     let actions = f
         .store
-        .transaction(|connection| {
-            let first = super::super::revocation::enqueue_effect(
-                connection,
-                "authority_publish",
-                &payload,
-                Some("first-predecessor"),
-                NOW,
-            )?;
-            let second = super::super::revocation::enqueue_effect(
-                connection,
-                "authority_publish",
-                &payload,
-                Some("second-predecessor"),
-                NOW,
-            )?;
-            let edges: i64 = connection.query_row(
-                "SELECT count(*) FROM auth_post_commit_actions \
-                WHERE action_id IN (?1,?2) AND predecessor_action_id IS NOT NULL",
-                [&first, &second],
-                |row| row.get(0),
-            )?;
-            Ok((first, second, edges))
+        .transaction("test_predecessors", |tx| {
+            let tenant_id = tenant_id.clone();
+            let payload = payload.clone();
+            Box::pin(async move {
+                let first = super::super::revocation::enqueue_effect(
+                    tx,
+                    &tenant_id,
+                    "authority_publish",
+                    &payload,
+                    Some("first-predecessor"),
+                    NOW,
+                )
+                .await?;
+                let second = super::super::revocation::enqueue_effect(
+                    tx,
+                    &tenant_id,
+                    "authority_publish",
+                    &payload,
+                    Some("second-predecessor"),
+                    NOW,
+                )
+                .await?;
+                let edges: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM trellis_platform.post_commit_actions \
+                     WHERE action_id IN ($1, $2) AND predecessor_action_id IS NOT NULL",
+                )
+                .bind(&first)
+                .bind(&second)
+                .fetch_one(tx.conn())
+                .await?;
+                Ok((first, second, edges))
+            })
         })
+        .await
         .unwrap();
     assert_ne!(actions.0, actions.1);
     assert_eq!(actions.2, 2);
 }
 
-#[test]
-fn outbox_orders_revocation_before_kicks_and_fences_expired_claims() {
-    let f = fixture();
+#[tokio::test]
+async fn outbox_orders_revocation_before_kicks_and_fences_expired_claims() {
+    let f = fixture().await;
     {
         let nkey = nkeys::KeyPair::new_from_raw(nkeys::KeyPairType::User, [9; 32])
             .unwrap()
             .public_key();
-        f.store.admit_connection(
-            &fixture_admission(&f, &nkey, NOW),
-            &nkey,
-            &nkey,
-            "offline-broker",
-            8,
-            NOW,
-        )
+        let admission = fixture_admission(&f, &nkey, NOW).await;
+        f.store
+            .admit_connection(&admission, &nkey, &nkey, "offline-broker", 8, NOW)
+            .await
     }
     .unwrap();
     policy(
@@ -474,43 +545,63 @@ fn outbox_orders_revocation_before_kicks_and_fences_expired_claims() {
             expected_revision: 1,
         },
         NOW + 1,
-    );
-    drain(&f.store, NOW + 1);
-    let effects = f.store.claim_effects(256, NOW + 1, 2, false).unwrap();
+    )
+    .await;
+    drain(&f.store, NOW + 1).await;
+    let effects = f.store.claim_effects(256, NOW + 1, 2, false).await.unwrap();
     assert!(!effects.iter().any(|effect| effect.kind == "kick"));
     let revoke = effects
         .iter()
         .find(|effect| effect.kind == "session_revoke")
         .unwrap();
-    assert!(!f.store.complete_effect(revoke, NOW + 3).unwrap());
-    assert!(!f.store.retry_effect(revoke, NOW + 3).unwrap());
+    assert!(!f.store.complete_effect(revoke, NOW + 3).await.unwrap());
+    assert!(!f.store.retry_effect(revoke, NOW + 3).await.unwrap());
     let stale_revoke = revoke.clone();
+    let pool = f.store.pool().clone();
     drop(f.store);
-    let restarted = open(&f.directory, SigningKey::from_bytes(&[42; 32]));
-    let effects = restarted.claim_effects(256, NOW + 3, 10, false).unwrap();
+    let restarted = open_on_pool(pool, SigningKey::from_bytes(&[42; 32]), 1).await;
+    let effects = restarted
+        .claim_effects(256, NOW + 3, 10, false)
+        .await
+        .unwrap();
     let revoke = effects
         .iter()
         .find(|effect| effect.kind == "session_revoke")
         .unwrap();
-    assert!(!restarted.complete_effect(&stale_revoke, NOW + 3).unwrap());
-    assert!(!restarted.retry_effect(&stale_revoke, NOW + 3).unwrap());
-    assert!(restarted.complete_effect(revoke, NOW + 3).unwrap());
-    let effects = restarted.claim_effects(256, NOW + 3, 10, false).unwrap();
+    assert!(!restarted
+        .complete_effect(&stale_revoke, NOW + 3)
+        .await
+        .unwrap());
+    assert!(!restarted
+        .retry_effect(&stale_revoke, NOW + 3)
+        .await
+        .unwrap());
+    assert!(restarted.complete_effect(revoke, NOW + 3).await.unwrap());
+    let effects = restarted
+        .claim_effects(256, NOW + 3, 10, false)
+        .await
+        .unwrap();
     let kick = effects.iter().find(|effect| effect.kind == "kick").unwrap();
-    assert!(restarted.retry_effect(kick, NOW + 3).unwrap());
+    assert!(restarted.retry_effect(kick, NOW + 3).await.unwrap());
     assert!(restarted
         .claim_effects(256, NOW + 3, 10, false)
+        .await
         .unwrap()
         .is_empty());
-    let retried = restarted.claim_effects(256, NOW + 4, 10, false).unwrap();
+    let retried = restarted
+        .claim_effects(256, NOW + 4, 10, false)
+        .await
+        .unwrap();
     assert!(restarted
         .complete_effect(
             retried.iter().find(|effect| effect.kind == "kick").unwrap(),
             NOW + 4,
         )
+        .await
         .unwrap());
     assert!(restarted
         .claim_effects(256, NOW + 4, 10, false)
+        .await
         .unwrap()
         .is_empty());
 }
@@ -519,28 +610,35 @@ fn outbox_orders_revocation_before_kicks_and_fences_expired_claims() {
 // the retention, then removed by the cleanup pass; work still queued is never
 // removed however old. This catches set-aside effects kept forever, and a prune
 // that drops pending work or set-aside effects before their time.
-#[test]
-fn set_aside_effects_are_removed_after_their_retention() {
+#[tokio::test]
+async fn set_aside_effects_are_removed_after_their_retention() {
     use super::super::revocation::SET_ASIDE_RETENTION_SECONDS as RETENTION;
-    let f = fixture();
+    let f = fixture().await;
+    let tenant_id = f.store.tenant_id().to_owned();
     let ids = f
         .store
-        .transaction(|connection| {
-            ["early", "late", "pending"]
-                .map(|digest| {
-                    super::super::revocation::enqueue_effect(
-                        connection,
+        .transaction("test_enqueue_effects", |tx| {
+            let tenant_id = tenant_id.clone();
+            Box::pin(async move {
+                let mut ids = Vec::new();
+                for digest in ["early", "late", "pending"] {
+                    let id = super::super::revocation::enqueue_effect(
+                        tx,
+                        &tenant_id,
                         "authority_publish",
                         &serde_json::json!({"kind":"authority","digest":digest}),
                         None,
                         NOW,
                     )
-                })
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()
+                    .await?;
+                    ids.push(id);
+                }
+                Ok(ids)
+            })
         })
+        .await
         .unwrap();
-    let claimed = f.store.claim_effects(256, NOW, 30, false).unwrap();
+    let claimed = f.store.claim_effects(256, NOW, 30, false).await.unwrap();
     let effect = |id: &str| {
         claimed
             .iter()
@@ -551,25 +649,28 @@ fn set_aside_effects_are_removed_after_their_retention() {
     assert!(f
         .store
         .set_aside_effect(&effect(&ids[0]), "refused", NOW + 1)
+        .await
         .unwrap());
     assert!(f
         .store
         .set_aside_effect(&effect(&ids[1]), "refused", NOW + 20)
+        .await
         .unwrap());
     let remaining = || {
-        f.store
-            .transaction(|connection| {
-                let mut statement =
-                    connection.prepare("SELECT action_id FROM auth_post_commit_actions")?;
-                let rows = statement
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
-                Ok(rows)
-            })
+        let pool = f.store.pool().clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT action_id FROM trellis_platform.post_commit_actions",
+            )
+            .fetch_all(&pool)
+            .await
             .unwrap()
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+        }
     };
     // The fixture queued effects of its own; they stay pending throughout.
-    let all = remaining();
+    let all = remaining().await;
     assert!(all.len() > ids.len());
     let without = |removed: &[&String]| {
         let mut kept = all.clone();
@@ -579,18 +680,28 @@ fn set_aside_effects_are_removed_after_their_retention() {
         kept
     };
 
-    assert_eq!(f.store.prune_set_aside_effects(NOW + RETENTION).unwrap(), 0);
-    assert_eq!(remaining(), all);
+    assert_eq!(
+        f.store
+            .prune_set_aside_effects(NOW + RETENTION)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(remaining().await, all);
     assert_eq!(
         f.store
             .prune_set_aside_effects(NOW + 1 + RETENTION)
+            .await
             .unwrap(),
         1
     );
-    assert_eq!(remaining(), without(&[&ids[0]]));
+    assert_eq!(remaining().await, without(&[&ids[0]]));
     assert_eq!(
-        f.store.prune_set_aside_effects(NOW + 365 * 86_400).unwrap(),
+        f.store
+            .prune_set_aside_effects(NOW + 365 * 86_400)
+            .await
+            .unwrap(),
         1
     );
-    assert_eq!(remaining(), without(&[&ids[0], &ids[1]]));
+    assert_eq!(remaining().await, without(&[&ids[0], &ids[1]]));
 }

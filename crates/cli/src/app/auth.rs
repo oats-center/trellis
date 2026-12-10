@@ -3050,6 +3050,9 @@ async fn status_command(format: OutputFormat) -> miette::Result<()> {
     response["loggedIn"] = Value::Bool(true);
     // Which installation the commands of this login act on.
     response["server"] = Value::String(selection.scope.issuer.clone());
+    if let Some(tenant) = selection.default_tenant.as_deref() {
+        response["tenant"] = Value::String(tenant.to_owned());
+    }
     output::emit(format, &response, |me| {
         let login = &me["login"];
         let method = match output::field(login, "method").as_str() {
@@ -3058,10 +3061,14 @@ async fn status_command(format: OutputFormat) -> miette::Result<()> {
             other => other,
         }
         .to_owned();
-        output::Details::new(output::field(me, "principal.title"))
+        let mut details = output::Details::new(output::field(me, "principal.title"))
             .field("ID", output::field(me, "principal.principalId"))
             .field("Kind", output::field(me, "principal.kind"))
-            .field("Server", &selection.scope.issuer)
+            .field("Server", &selection.scope.issuer);
+        if let Some(tenant) = selection.default_tenant.as_deref() {
+            details = details.field("Tenant", tenant);
+        }
+        details
             .field("Signed in with", method)
             .time("Since", &output::field(login, "createdAt"))
             .time("Expires", &output::field(login, "expiresAt"))

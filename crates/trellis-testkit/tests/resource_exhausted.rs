@@ -188,7 +188,7 @@ async fn trellis_stops_cleanly_while_jetstream_is_full() {
     assert!(
         log.lines().any(|line| line
             .contains("could not release a runtime owner lease for lack of room")
-            && line.contains("platform.owner")),
+            && line.contains("projector.")),
         "{log}"
     );
 }

@@ -1,28 +1,33 @@
-//! Leader-elected recurring job scheduler loop and manual schedule trigger.
+//! Active-active recurring job scheduler loop and manual schedule trigger.
+//!
+//! Multiple replicas may run [`run_scheduler_loop`] concurrently against the
+//! same PostgreSQL database: [`JobsStore::claim_due_schedules`] locks due rows
+//! with `FOR UPDATE SKIP LOCKED` and advances `next_run_at_ms` atomically so
+//! concurrent replicas never produce duplicate enqueues.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sha2::{Digest as _, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use trellis_rs::jobs::events::{self, EventMeta};
 use trellis_rs::jobs::publisher::JobEventHeaders;
 use trellis_rs::jobs::types::{JobContext, JobTrigger, JobTriggerKind};
 use trellis_rs::jobs::JobsRuntime;
-use trellis_runtime_support::schedule::resolve_due_and_next_ms;
 
 use crate::bindings::JobResourceResolver;
-use crate::storage::{JobScheduleRecord, SqliteJobsStore};
+use crate::storage::{ClaimedDueSchedule, JobScheduleRecord, JobsStore};
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(2);
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
 const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(60);
+const CLAIM_BATCH_LIMIT: i64 = 64;
 
-#[derive(Debug, Clone, Copy)]
-struct ScheduleRetryState {
+#[derive(Debug, Clone)]
+struct PendingPublish {
+    claimed: ClaimedDueSchedule,
     next_attempt: Instant,
     backoff: Duration,
 }
@@ -42,15 +47,15 @@ pub(crate) fn now_epoch_ms() -> i64 {
     i64::try_from(nanos / 1_000_000).unwrap_or(0)
 }
 
-/// Runs the leader-elected recurring job scheduler loop until cancelled.
+/// Runs the active-active recurring job scheduler loop until cancelled.
 pub async fn run_scheduler_loop(
     jobs_runtime: JobsRuntime,
-    store: Arc<SqliteJobsStore>,
+    store: Arc<JobsStore>,
     resolver: Arc<dyn JobResourceResolver>,
 ) {
     let mut sync_ticks = tokio::time::interval(SYNC_INTERVAL);
     let mut fire_ticks = tokio::time::interval(TICK_INTERVAL);
-    let mut retries: HashMap<(String, String), ScheduleRetryState> = HashMap::new();
+    let mut pending_publishes: HashMap<String, PendingPublish> = HashMap::new();
     sync_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     fire_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -62,8 +67,12 @@ pub async fn run_scheduler_loop(
                 }
             }
             _ = fire_ticks.tick() => {
-                if let Err(error) =
-                    process_due_schedules_with_backoff(&jobs_runtime, &store, &mut retries).await
+                if let Err(error) = process_due_schedules_with_backoff(
+                    &jobs_runtime,
+                    &store,
+                    &mut pending_publishes,
+                )
+                .await
                 {
                     tracing::warn!(%error, "retrying Jobs schedule tick");
                 }
@@ -72,177 +81,98 @@ pub async fn run_scheduler_loop(
     }
 }
 
-/// Refreshes active scheduled job bindings from Auth into SQLite.
+/// Refreshes active scheduled job bindings from Auth into PostgreSQL.
 pub async fn sync_active_schedules(
-    store: &Arc<SqliteJobsStore>,
+    store: &Arc<JobsStore>,
     resolver: &Arc<dyn JobResourceResolver>,
 ) -> Result<(), String> {
     let bindings = resolver.list_scheduled_bindings().await?;
     let now_ms = now_epoch_ms();
-    let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || store.sync_schedules(&bindings, now_ms))
+    store
+        .sync_schedules(&bindings, now_ms)
         .await
-        .map_err(|error| format!("schedule sync join error: {error}"))?
         .map_err(|error| error.to_string())
 }
 
-/// Evaluates all due schedules and enqueues their jobs with deterministic
-/// `Nats-Msg-Id` deduplication keys.
+/// Atomically claims all due schedules via `FOR UPDATE SKIP LOCKED` and enqueues
+/// their jobs with deterministic `Nats-Msg-Id` deduplication keys.
 pub async fn process_due_schedules(
     jobs_runtime: &JobsRuntime,
-    store: &Arc<SqliteJobsStore>,
+    store: &Arc<JobsStore>,
 ) -> Result<(), String> {
-    let mut retries = HashMap::new();
-    process_due_schedules_with_backoff(jobs_runtime, store, &mut retries).await
+    let mut pending_publishes = HashMap::new();
+    process_due_schedules_with_backoff(jobs_runtime, store, &mut pending_publishes).await
 }
 
 async fn process_due_schedules_with_backoff(
     jobs_runtime: &JobsRuntime,
-    store: &Arc<SqliteJobsStore>,
-    retries: &mut HashMap<(String, String), ScheduleRetryState>,
+    store: &Arc<JobsStore>,
+    pending_publishes: &mut HashMap<String, PendingPublish>,
 ) -> Result<(), String> {
-    let now_ms = now_epoch_ms();
     let now_instant = Instant::now();
-    let due = {
-        let store = Arc::clone(store);
-        tokio::task::spawn_blocking(move || store.list_due_schedules(now_ms))
-            .await
-            .map_err(|error| format!("list due schedules join error: {error}"))?
-            .map_err(|error| error.to_string())?
-    };
 
-    for schedule in due {
-        let key = (schedule.deployment_id.clone(), schedule.job_type.clone());
-        if let Some(state) = retries.get(&key) {
-            if now_instant < state.next_attempt {
-                continue;
-            }
-        }
-        let Some(due_slot_ms) = schedule.next_run_at_ms else {
+    // Retry any previously claimed schedules whose NATS publish transiently failed.
+    let retry_keys: Vec<String> = pending_publishes
+        .iter()
+        .filter(|(_, entry)| now_instant >= entry.next_attempt)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in retry_keys {
+        let Some(mut entry) = pending_publishes.remove(&key) else {
             continue;
         };
-        let (cron, every_ms, tz) = schedule.effective_cadence();
-        let (latest_due_ms, next_future_ms) =
-            match resolve_due_and_next_ms(cron, every_ms, tz, due_slot_ms, now_ms) {
-                Ok(pair) => pair,
-                Err(error) => {
-                    tracing::warn!(
-                        deployment_id = %schedule.deployment_id,
-                        job_type = %schedule.job_type,
-                        %error,
-                        "invalid schedule cadence; skipping tick"
-                    );
-                    continue;
-                }
-            };
-
-        let missed = latest_due_ms > due_slot_ms;
-        if missed && schedule.misfire == "skip" {
-            let store = Arc::clone(store);
-            let deployment_id = schedule.deployment_id.clone();
-            let job_type = schedule.job_type.clone();
-            tokio::task::spawn_blocking(move || {
-                store.record_schedule_skip(&deployment_id, &job_type, next_future_ms, 0, 1, now_ms)
-            })
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
-            continue;
-        }
-
-        let skipped_misfire_delta = u64::from(missed);
-
-        if schedule.overlap == "skip" {
-            let has_active = {
-                let store = Arc::clone(store);
-                let service = schedule.service.clone();
-                let job_type = schedule.job_type.clone();
-                tokio::task::spawn_blocking(move || {
-                    store.has_active_scheduled_job(&service, &job_type)
-                })
-                .await
-                .map_err(|error| error.to_string())?
-                .map_err(|error| error.to_string())?
-            };
-            if has_active {
-                let store = Arc::clone(store);
-                let deployment_id = schedule.deployment_id.clone();
-                let job_type = schedule.job_type.clone();
-                tokio::task::spawn_blocking(move || {
-                    store.record_schedule_skip(
-                        &deployment_id,
-                        &job_type,
-                        next_future_ms,
-                        1,
-                        skipped_misfire_delta,
-                        now_ms,
-                    )
-                })
-                .await
-                .map_err(|error| error.to_string())?
-                .map_err(|error| error.to_string())?;
-                continue;
-            }
-        }
-
-        let msg_id = format!(
-            "sched:{}:{}:{}",
-            schedule.deployment_id, schedule.job_type, latest_due_ms
-        );
-        let job_id =
-            match enqueue_scheduled_job(jobs_runtime, &schedule, latest_due_ms, Some(msg_id)).await
-            {
-                Ok(job_id) => job_id,
-                Err(error) => {
-                    let next_backoff = retries
-                        .get(&key)
-                        .map(|state| (state.backoff * 2).min(MAX_RETRY_BACKOFF))
-                        .unwrap_or(INITIAL_RETRY_BACKOFF);
-                    retries.insert(
-                        key,
-                        ScheduleRetryState {
-                            next_attempt: now_instant + next_backoff,
-                            backoff: next_backoff,
-                        },
-                    );
-                    tracing::warn!(
-                        deployment_id = %schedule.deployment_id,
-                        job_type = %schedule.job_type,
-                        retry_in_ms = next_backoff.as_millis() as u64,
-                        %error,
-                        "scheduled job publish failed; backing off without blocking other schedules"
-                    );
-                    continue;
-                }
-            };
-
-        let store = Arc::clone(store);
-        let deployment_id = schedule.deployment_id.clone();
-        let job_type = schedule.job_type.clone();
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            store.record_schedule_fire(
-                &deployment_id,
-                &job_type,
-                latest_due_ms,
-                next_future_ms,
-                &job_id,
-                skipped_misfire_delta,
-                now_ms,
-            )
-        })
+        if let Err(error) = enqueue_scheduled_job(
+            jobs_runtime,
+            &entry.claimed.schedule,
+            entry.claimed.fired_slot_ms,
+            Some(entry.claimed.msg_id.clone()),
+        )
         .await
-        .map_err(|error| error.to_string())
-        .and_then(|result| result.map_err(|error| error.to_string()))
+        {
+            entry.backoff = (entry.backoff * 2).min(MAX_RETRY_BACKOFF);
+            entry.next_attempt = now_instant + entry.backoff;
+            tracing::warn!(
+                deployment_id = %entry.claimed.schedule.deployment_id,
+                job_type = %entry.claimed.schedule.job_type,
+                retry_in_ms = entry.backoff.as_millis() as u64,
+                %error,
+                "retrying claimed scheduled job publish failed"
+            );
+            pending_publishes.insert(key, entry);
+        }
+    }
+
+    let now_ms = now_epoch_ms();
+    let claimed = store
+        .claim_due_schedules(now_ms, CLAIM_BATCH_LIMIT)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    for item in claimed {
+        if let Err(error) = enqueue_scheduled_job(
+            jobs_runtime,
+            &item.schedule,
+            item.fired_slot_ms,
+            Some(item.msg_id.clone()),
+        )
+        .await
         {
             tracing::warn!(
-                deployment_id = %schedule.deployment_id,
-                job_type = %schedule.job_type,
+                deployment_id = %item.schedule.deployment_id,
+                job_type = %item.schedule.job_type,
+                retry_in_ms = INITIAL_RETRY_BACKOFF.as_millis() as u64,
                 %error,
-                "failed to checkpoint scheduled job fire; continuing with other schedules"
+                "claimed scheduled job publish failed; queuing idempotent retry"
             );
-            continue;
+            pending_publishes.insert(
+                item.msg_id.clone(),
+                PendingPublish {
+                    claimed: item,
+                    next_attempt: now_instant + INITIAL_RETRY_BACKOFF,
+                    backoff: INITIAL_RETRY_BACKOFF,
+                },
+            );
         }
-        retries.remove(&key);
     }
 
     Ok(())
@@ -258,17 +188,11 @@ pub async fn enqueue_scheduled_job(
     scheduled_at_ms: i64,
     deterministic_msg_id: Option<String>,
 ) -> Result<String, String> {
-    let ulid = if let Some(ref msg_id) = deterministic_msg_id {
-        let digest = Sha256::digest(msg_id.as_bytes());
-        let ts = u64::try_from(scheduled_at_ms.max(0)).unwrap_or(0) & 0x0000_FFFF_FFFF_FFFF;
-        let mut rand_bytes = [0u8; 16];
-        rand_bytes[6..16].copy_from_slice(&digest[..10]);
-        let rand_u128 = u128::from_be_bytes(rand_bytes);
-        ulid::Ulid::from((u128::from(ts) << 80) | rand_u128)
+    let job_id = if let Some(ref msg_id) = deterministic_msg_id {
+        crate::storage::deterministic_schedule_job_id(scheduled_at_ms, msg_id)
     } else {
-        ulid::Ulid::generate()
+        format!("J{}", ulid::Ulid::generate())
     };
-    let job_id = format!("J{ulid}");
     let request_id = format!("RQ{}", ulid::Ulid::generate());
     let trace_id = format!("{:032x}", ulid::Ulid::generate().0);
     let span_id = &trace_id[..16];

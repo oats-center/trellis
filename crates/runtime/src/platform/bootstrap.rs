@@ -9,29 +9,28 @@ use trellis_rs::{
 use trellis_runtime_apis::{apis::trellis_auth_v1, participants::trellis_platform::Participant};
 
 use super::auth::{
-    materialize_native_kv, register_rpc, ProvisionedDeployment, SqliteAuthorizationStore,
+    materialize_native_kv, register_rpc, PostgresAuthorizationStore, ProvisionedDeployment,
 };
 use crate::supervisor::RuntimeError;
 
 /// Commit built-in identity and actual resources before opening admission.
 pub(crate) async fn prepare_builtin_provider<C: ParticipantDescriptor>(
-    store: &Arc<SqliteAuthorizationStore>,
+    store: &Arc<PostgresAuthorizationStore>,
     operational: &async_nats::Client,
     identity_seed: &str,
 ) -> Result<ProvisionedDeployment, super::auth::AuthError> {
     let now = crate::clock::unix_now();
-    let (provisioner, seed) = (store.clone(), identity_seed.to_owned());
-    let deployment =
-        super::auth::blocking(move || provisioner.initialize_builtin_provider::<C>(&seed, now))
-            .await?;
+    let deployment = store
+        .initialize_builtin_provider::<C>(identity_seed, now)
+        .await?;
     materialize_native_kv(store, operational, &deployment.deployment_id, now).await?;
     Ok(deployment)
 }
 
 /// Connect the prepared built-in through ordinary Callout and signed own-context.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) async fn connect_platform_provider(
-    store: Arc<SqliteAuthorizationStore>,
+    store: Arc<PostgresAuthorizationStore>,
     oauth: Arc<super::auth::OAuthEngine>,
     operational: async_nats::Client,
     nats_servers: Vec<String>,
@@ -41,8 +40,7 @@ pub(crate) async fn connect_platform_provider(
     webhooks: super::webhooks::Webhooks,
     diagnostics: super::auth::Diagnostics,
 ) -> Result<ConnectedServiceRuntime<Participant>, RuntimeError> {
-    let reader = store.clone();
-    let mut trust = super::auth::blocking(move || reader.runtime_authorization_trust()).await?;
+    let mut trust = store.runtime_authorization_trust().await?;
     trust.root_certificates = root_certificates;
     trust.nats_server_name = nats_server_name;
     // The server owns its signals and readiness; its built-in service does not.
@@ -58,7 +56,7 @@ pub(crate) async fn connect_platform_provider(
         let store = enforcement.clone();
         async move {
             use trellis_rs::client::ServiceHealthCheck;
-            match super::auth::blocking(move || store.stuck_enforcement(5)).await {
+            match store.stuck_enforcement(5).await {
                 Ok(stuck) if stuck.is_empty() => ServiceHealthCheck::ok(),
                 Ok(stuck) => ServiceHealthCheck::degraded(
                     stuck

@@ -1,0 +1,257 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT stream_sequence, event_id, event_time, subject,\n                owner_contract_id, owner_event_name, resolution, verification_status,\n                publisher_kind, publisher_deployment_id, publisher_instance_id,\n                publisher_participant_id, publisher_principal_id,\n                publisher_connection_id, publisher_login_session_id,\n                authorization_context_digest, trace_id,\n                payload_size_bytes, payload_bytes, headers_json\n            FROM trellis_events.events\n            WHERE tenant_id = $1 AND event_id = $2\n            ORDER BY stream_sequence DESC\n            LIMIT 1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "stream_sequence",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "stream_sequence"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "event_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "event_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "event_time",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "event_time"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "subject",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "subject"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "owner_contract_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "owner_contract_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "owner_event_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "owner_event_name"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "resolution",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "resolution"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "verification_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "verification_status"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "publisher_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "publisher_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "publisher_deployment_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "publisher_deployment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "publisher_instance_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "publisher_instance_id"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "publisher_participant_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "publisher_participant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "publisher_principal_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "publisher_principal_id"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "publisher_connection_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "publisher_connection_id"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "publisher_login_session_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "publisher_login_session_id"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "authorization_context_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "authorization_context_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "trace_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "trace_id"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "payload_size_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "payload_size_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "payload_bytes",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "payload_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "headers_json",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "headers_json"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "fba7ee0fb360a7a13c131edac921a1d784c1b96483c691abf9fb35ca3668c7dd"
+}

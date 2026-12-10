@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                DELETE FROM trellis_health.health_transition_outbox\n                WHERE tenant_id = $1\n                  AND COALESCE(published_at_ns, set_aside_at_ns) < $2\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ab192f0406390eebf84a310876f134c21bfa93ba1fd61513800fc919f2af8461"
+}

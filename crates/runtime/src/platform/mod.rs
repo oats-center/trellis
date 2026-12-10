@@ -27,14 +27,14 @@ use crate::{
     },
     ResolvedRuntimeNatsConfig, RuntimeConfig, SubsystemName,
 };
-use auth::SqliteAuthorizationStore;
+use auth::PostgresAuthorizationStore;
 use auth_callout::{AuthCallout, CalloutKeys};
+use futures_util::StreamExt as _;
 
 /// Bounded work batches per wake before a worker yields to the next signal.
 const EFFECT_DRAIN_TURNS: usize = 64;
 
 pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, RuntimeError> {
-    let _owner = context.owner(crate::ownership::OwnerGroup::Platform)?;
     let nats = context
         .config
         .resolve_nats_runtime_with(
@@ -45,82 +45,135 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         )
         .map_err(|error| RuntimeError::Platform(error.to_string()))?;
     let keys = callout_keys(&context.config)?;
-    let (platform_store, config, account) = (
-        context.stores.platform()?.clone(),
-        context.config.clone(),
-        keys.target_account().to_owned(),
-    );
     let store = Arc::new(
-        auth::blocking(move || SqliteAuthorizationStore::open(&platform_store, &config, &account))
-            .await?,
+        PostgresAuthorizationStore::open(
+            context.pool.clone(),
+            &context.config,
+            keys.target_account(),
+        )
+        .await?,
     );
-    // Another process can hold the database's write lock while the server
-    // starts, such as a backup or an operator's query. Startup waits for it.
-    let probe = store.clone();
-    until_stored(context.stopping(), "Auth startup", move || {
-        let probe = probe.clone();
-        auth::blocking(move || probe.writable())
-    })
-    .await?;
-    let config_for_oauth = context.config.clone();
+    store.attach_control_nats(context.trellis_nats.clone());
+    until_stored(context.stopping(), "Auth startup", || store.writable()).await?;
     let console_origin = context
         .config
         .resolve_console_origin()
         .map_err(|error| RuntimeError::Platform(error.to_string()))?;
     let keep_admin = !context.take_reset_admin();
-    // Each step is its own transaction and safe to run again, so a lock taken
-    // part way through only delays startup.
     let (engine, account_url) = until_stored(context.stopping(), "Auth startup", || {
-        let (opened, console_origin, cfg) = (
-            store.clone(),
-            console_origin.clone(),
-            config_for_oauth.clone(),
-        );
-        auth::blocking(move || {
-            opened.initialize_issuer(crate::clock::unix_now())?;
-            let storage = auth::OAuthStorage::open_from_config(opened.clone(), &cfg)
+        let store = store.clone();
+        let console_origin = console_origin.clone();
+        let cfg = context.config.clone();
+        async move {
+            let now = crate::clock::unix_now();
+            store.initialize_issuer(now).await?;
+            let storage = auth::OAuthStorage::open_from_config(store.clone(), &cfg)
+                .await
                 .map_err(|error| auth::AuthError::Invalid(error.to_string()))?;
-            let account_url = if !opened.has_administrator()? {
+            let account_url = if !store.has_administrator().await? {
                 storage
-                    .initialize_local_administrator(
-                        &console_origin,
-                        "admin",
-                        None,
-                        crate::clock::unix_now(),
-                    )?
+                    .initialize_local_administrator(&console_origin, "admin", None, now)
+                    .await?
                     .1
             } else {
-                storage.reset_local_administrator(crate::clock::unix_now(), keep_admin)?
+                storage.reset_local_administrator(now, keep_admin).await?
             };
-            auth::tenants::ensure_workspace_tenant_accounts(&storage)?;
-            let engine = auth::OAuthEngine::new(storage)?;
+            auth::tenants::ensure_workspace_tenant_accounts(&storage).await?;
+            let engine = auth::OAuthEngine::new(storage).await?;
             Ok::<_, auth::AuthError>((Arc::new(engine), account_url))
-        })
+        }
     })
     .await?;
-    {
-        let storage = engine.server.store().clone();
-        let (default_quotas, workspace_tenants) = auth::blocking(move || {
-            Ok::<_, auth::AuthError>((
-                auth::tenants::default_tenant_quotas(&storage.authority)?,
-                auth::tenants::list_workspace_tenant_accounts(&storage)?,
-            ))
-        })
-        .await?;
-        if !workspace_tenants.is_empty()
-            || default_quotas != trellis_bootstrap::TenantNatsQuotas::default()
-        {
-            if let Err(error) = crate::installation::push_tenant_nats_accounts(
-                &context.config,
-                &default_quotas,
-                &workspace_tenants,
-            )
-            .await
+    let (material, revocations) = crate::ownership::with_bootstrap_lease(
+        &context.leases,
+        "bootstrap.broker_reconcile",
+        context.stopping(),
+        || async {
+            let storage = engine.server.store().clone();
+            let default_quotas = auth::tenants::default_tenant_quotas(&storage.authority)
+                .await
+                .map_err(|e| RuntimeError::Platform(e.to_string()))?;
+            let workspace_tenants = auth::tenants::list_workspace_tenant_accounts(&storage)
+                .await
+                .map_err(|e| RuntimeError::Platform(e.to_string()))?;
+            if !workspace_tenants.is_empty()
+                || default_quotas != trellis_bootstrap::TenantNatsQuotas::default()
             {
-                tracing::warn!(%error, "could not push workspace tenant NATS accounts at startup");
+                if let Err(error) = crate::installation::push_tenant_nats_accounts(
+                    &context.config,
+                    &default_quotas,
+                    &workspace_tenants,
+                )
+                .await
+                {
+                    tracing::warn!(%error, "could not push workspace tenant NATS accounts at startup");
+                }
             }
-        }
-    }
+            let jetstream = async_nats::jetstream::new(context.trellis_nats.clone());
+            let replicas = context.config.jetstream_replicas();
+            let mut buckets = Vec::new();
+            for name in [auth::MATERIAL_BUCKET, auth::REVOCATION_BUCKET] {
+                let bucket = match jetstream.get_key_value(name).await {
+                    Ok(bucket) => bucket,
+                    Err(_) => {
+                        match Box::pin(jetstream.create_key_value(
+                            async_nats::jetstream::kv::Config {
+                                bucket: name.into(),
+                                storage: async_nats::jetstream::stream::StorageType::File,
+                                history: 1,
+                                num_replicas: replicas,
+                                ..Default::default()
+                            },
+                        ))
+                        .await
+                        {
+                            Ok(bucket) => bucket,
+                            Err(create_error) => jetstream.get_key_value(name).await.map_err(
+                                |_| {
+                                    RuntimeError::Platform(format!(
+                                        "open Auth registry {name}: {create_error}"
+                                    ))
+                                },
+                            )?,
+                        }
+                    }
+                };
+                let status = bucket
+                    .status()
+                    .await
+                    .map_err(|error| RuntimeError::Platform(error.to_string()))?;
+                let need_message_ttl =
+                    name == auth::REVOCATION_BUCKET && !status.info.config.allow_message_ttl;
+                let need_replicas = status.info.config.num_replicas != replicas;
+                if need_message_ttl || need_replicas {
+                    let mut config = status.info.config.clone();
+                    if need_message_ttl {
+                        config.allow_message_ttl = true;
+                    }
+                    if need_replicas {
+                        config.num_replicas = replicas;
+                    }
+                    jetstream
+                        .update_stream(config)
+                        .await
+                        .map_err(|error| RuntimeError::Platform(error.to_string()))?;
+                }
+                if status.info.config.storage != async_nats::jetstream::stream::StorageType::File
+                    || !status.max_age().is_zero()
+                {
+                    return Err(RuntimeError::Platform(format!(
+                        "Auth registry {name} must retain durable verification evidence without expiry"
+                    )));
+                }
+                buckets.push(bucket);
+            }
+            let revocations = buckets.pop().expect("two Auth registries");
+            let material = buckets.pop().expect("two Auth registries");
+            Ok((material, revocations))
+        },
+    )
+    .await?
+    .ok_or_else(|| RuntimeError::Startup("stopped during Auth bootstrap lease".into()))?;
     if let Some(url) = account_url {
         println!("{}", serde_json::json!({"adminAccountUrl":url}));
     }
@@ -129,81 +182,9 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
     let advertised: Vec<String> = native.into_iter().chain(websocket).collect();
     let generated_tls =
         crate::tls::serves_generated_certificate(&context.config, context.config.http_transport());
-    // Every Login Portal page shows the generated-CA notice for the
-    // certificate the Trellis listener serves.
     engine.serve_generated_tls(generated_tls);
     engine.serve_operational(context.trellis_nats.clone());
-    let tenant_base_domain = context
-        .config
-        .auth
-        .as_ref()
-        .and_then(|a| a.tenant_base_domain.clone());
-    let router = auth::oauth::http::router_with_base_domain(
-        engine.clone(),
-        advertised.clone(),
-        tenant_base_domain,
-    );
-    let jetstream = async_nats::jetstream::new(context.trellis_nats.clone());
-    let replicas = context.config.jetstream_replicas();
-    let mut buckets = Vec::new();
-    for name in [auth::MATERIAL_BUCKET, auth::REVOCATION_BUCKET] {
-        let bucket = match jetstream.get_key_value(name).await {
-            Ok(bucket) => bucket,
-            Err(_) => {
-                match Box::pin(
-                    jetstream.create_key_value(async_nats::jetstream::kv::Config {
-                        bucket: name.into(),
-                        storage: async_nats::jetstream::stream::StorageType::File,
-                        history: 1,
-                        num_replicas: replicas,
-                        ..Default::default()
-                    }),
-                )
-                .await
-                {
-                    Ok(bucket) => bucket,
-                    Err(create_error) => jetstream.get_key_value(name).await.map_err(|_| {
-                        RuntimeError::Platform(format!("open Auth registry {name}: {create_error}"))
-                    })?,
-                }
-            }
-        };
-        let status = bucket
-            .status()
-            .await
-            .map_err(|error| RuntimeError::Platform(error.to_string()))?;
-        // Cutoffs must publish before kicks and remain until the last issued
-        // authority expires. Enable their per-entry TTL and configured cluster
-        // replication without replacing any retained stream or evidence.
-        let need_message_ttl =
-            name == auth::REVOCATION_BUCKET && !status.info.config.allow_message_ttl;
-        let need_replicas = status.info.config.num_replicas != replicas;
-        if need_message_ttl || need_replicas {
-            let mut config = status.info.config.clone();
-            if need_message_ttl {
-                config.allow_message_ttl = true;
-            }
-            if need_replicas {
-                config.num_replicas = replicas;
-            }
-            jetstream
-                .update_stream(config)
-                .await
-                .map_err(|error| RuntimeError::Platform(error.to_string()))?;
-        }
-        // Immutable material and still-usable cutoffs must survive restart and
-        // must not be silently evicted by a configured bucket TTL.
-        if status.info.config.storage != async_nats::jetstream::stream::StorageType::File
-            || !status.max_age().is_zero()
-        {
-            return Err(RuntimeError::Platform(format!(
-                "Auth registry {name} must retain durable verification evidence without expiry"
-            )));
-        }
-        buckets.push(bucket);
-    }
-    let revocations = buckets.pop().expect("two Auth registries");
-    let material = buckets.pop().expect("two Auth registries");
+    let router = auth::oauth::http::router(engine.clone(), advertised);
     let (auth_creds, system_creds) = nats.platform_creds()?;
     let stopping = || context.is_stopping();
     // Connections, provider preparation and the Auth services each start a
@@ -229,7 +210,11 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
     let checking = store.clone();
     until_stored(context.stopping(), "Auth startup", move || {
         let (checking, builtins) = (checking.clone(), builtins.clone());
-        auth::blocking(move || checking.check_builtin_upgrades(builtins, crate::clock::unix_now()))
+        async move {
+            checking
+                .check_builtin_upgrades(builtins, crate::clock::unix_now())
+                .await
+        }
     })
     .await?;
     let provider_seed = live_provider::load_live_provider_seed(
@@ -305,51 +290,37 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         .map_err(|_| RuntimeError::Platform("authorization store lock poisoned".into()))? =
         Some(store.clone());
     let (publisher, published) = tokio::sync::watch::channel(None);
-    let records = context.stores.webhooks()?;
     let webhooks = Box::pin(webhooks::Webhooks::open(
         engine.server.store().clone(),
-        records.path(),
-        records.busy_timeout(),
+        context.pool.clone(),
+        auth::postgres::DEFAULT_TENANT_ID.to_owned(),
         context.trellis_nats.clone(),
         published,
         &context.config,
         Arc::clone(&context.shortages),
     ))
     .await?;
-    let platform_db_path = context.stores.platform()?.path().to_path_buf();
     let tenant_cells = crate::tenant_cells::TenantCells::new(
         store.clone(),
         engine.server.store().clone(),
         context.config.clone(),
         nats.clone(),
-        system.clone(),
         callout.registry().clone(),
-        advertised,
-        generated_tls,
         Arc::clone(&context.shortages),
         context.leases.clone(),
-        context.started_at,
         context.mode,
-        &platform_db_path,
     );
-    engine.set_tenant_cells(tenant_cells.clone());
+    engine.set_tenant_cells(Arc::new(tenant_cells.clone()));
     if let Ok(mut guard) = context.tenant_cells.write() {
         *guard = Some(tenant_cells.clone());
     }
     if let Err(error) = tenant_cells.reconcile().await {
-        tracing::warn!(%error, "initial workspace tenant cell reconciliation failed");
+        tracing::warn!(%error, "initial workspace tenant runtime reconciliation failed");
     }
-    let tenant_base_domain = context
-        .config
-        .auth
-        .as_ref()
-        .and_then(|auth| auth.tenant_base_domain.clone());
-    // Sign-in, the Console, workspace tenant routes, and webhook intake share the Trellis listener.
+    // Sign-in, the Console, and webhook intake share the single root Trellis listener.
     let combined = router
-        .merge(tenant_cells.router())
         .merge(console::router(&context.config)?)
         .merge(webhooks.router());
-    let combined = tenant_cells.wrap_subdomain_dispatch(combined, tenant_base_domain);
     context.register_http_router(combined)?;
     let stop = StopHandle::new();
     let task_stop = stop.clone();
@@ -380,18 +351,60 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         let preparation_stop = task_stop.clone();
         tasks.spawn(async move { preparation.run(preparation_stop).await });
         let webhook_stop = task_stop.clone();
-        let webhook_changes = store.webhook_signal();
+        let webhook_changes = store.subscribe_webhook_signal();
         let webhook_runtime = webhooks.clone();
         tasks.spawn(async move { webhook_runtime.run(webhook_changes, webhook_stop).await });
-        let tenant_sync_stop = task_stop.clone();
-        let mut tenant_changes = store.tenant_signal();
+        let control_stop = task_stop.clone();
+        let control_store = store.clone();
+        let control_nats = provider_operational.clone();
         tasks.spawn(async move {
+            let subject = format!("{}.*", auth::postgres::CONTROL_SUBJECT_PREFIX);
+            let mut sub = match control_nats.subscribe(subject).await {
+                Ok(sub) => sub,
+                Err(error) => {
+                    tracing::warn!(%error, "could not subscribe to cross-replica control bus; relying on 30s sweep");
+                    let mut sweep = tokio::time::interval(Duration::from_secs(30));
+                    loop {
+                        tokio::select! {
+                            () = control_stop.stopped() => return Ok(()),
+                            _ = sweep.tick() => {
+                                let _ = control_store.refresh_client_origins().await;
+                                control_store.invalidate_cached_issuer();
+                            }
+                        }
+                    }
+                }
+            };
+            let mut sweep = tokio::time::interval(Duration::from_secs(30));
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    () = control_stop.stopped() => return Ok(()),
+                    _ = sweep.tick() => {
+                        let _ = control_store.refresh_client_origins().await;
+                        control_store.invalidate_cached_issuer();
+                    }
+                    msg = sub.next() => {
+                        let Some(msg) = msg else { return Ok(()); };
+                        if let Some(kind) = msg.subject.rsplit('.').next() {
+                            control_store.handle_remote_control(kind).await;
+                        }
+                    }
+                }
+            }
+        });
+        let tenant_sync_stop = task_stop.clone();
+        let mut tenant_changes = store.subscribe_tenant_signal();
+        tasks.spawn(async move {
+            let mut sweep = tokio::time::interval(Duration::from_secs(30));
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     () = tenant_sync_stop.stopped() => {
                         tenant_cells_runner.stop_all();
                         return Ok(());
                     }
+                    _ = sweep.tick() => {}
                     changed = tenant_changes.changed() => {
                         if changed.is_err() {
                             tenant_cells_runner.stop_all();
@@ -400,7 +413,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                     }
                 }
                 if let Err(error) = tenant_cells_runner.reconcile().await {
-                    tracing::warn!(%error, "workspace tenant cell reconciliation failed");
+                    tracing::warn!(%error, "workspace tenant runtime reconciliation failed");
                 }
             }
         });
@@ -426,7 +439,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         tasks.spawn(async move {
             // Committed work wakes the worker at once; the tick retries backed-off
             // effects and expired claims, and prunes expired artifacts.
-            let mut queued = store.work_signal();
+            let mut queued = store.subscribe_work_signal();
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Offline instances are retired, and long-ended ones cleaned up,
@@ -477,93 +490,46 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                         return Ok(());
                     }
                     let now = crate::clock::unix_now();
-                    let (pruned, cleaned) = (store.clone(), engine.server.store().clone());
-                    let tenant_stores: Vec<(
-                        String,
-                        Arc<auth::SqliteAuthorizationStore>,
-                        auth::OAuthStorage,
-                    )> = engine
-                        .tenant_cells()
-                        .map(|cells| {
-                            cells
-                                .all()
-                                .into_iter()
-                                .map(|cell| {
-                                    (
-                                        cell.tenant_id.clone(),
-                                        cell.store.clone(),
-                                        cell.storage.clone(),
-                                    )
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let cleaned = engine.server.store().clone();
                     let retire = now >= next_retirement;
-                    auth::blocking(move || {
-                        pruned.prune_expired_artifacts(now)?;
-                        cleaned
-                            .cleanup_expired(now)
-                            .map_err(|error| auth::AuthError::Invalid(error.to_string()))?;
-                        if retire {
-                            let retired = pruned.retire_offline_instances(now, quiet_until)?;
-                            let deleted = pruned.clean_ended_instances(now)?;
-                            if retired + deleted > 0 {
-                                tracing::info!(retired, deleted, "Retired offline instances");
-                            }
-                            let set_aside = pruned.prune_set_aside_effects(now)?;
-                            if set_aside > 0 {
-                                tracing::info!(set_aside, "Removed expired set-aside Auth effects");
-                            }
-                            let retained_pruned =
-                                pruned.prune_bounded_retention(now, audit_retention_seconds)?;
-                            if retained_pruned > 0 {
-                                tracing::info!(
-                                    pruned = retained_pruned,
-                                    "Pruned expired Auth sessions, authorities, and idempotency rows"
-                                );
-                            }
-                            let archive_dir = pruned.audit_archive_directory();
-                            if let Some((path, manifest)) = auth::audit::archive_and_compact_batch(
-                                &pruned,
-                                &archive_dir,
-                                now,
-                                audit_retention_seconds,
-                            )? {
-                                tracing::info!(
-                                    archive = %path.display(),
-                                    rows = manifest.row_count,
-                                    "Archived and compacted expired security audit rows"
-                                );
-                            }
+                    store.prune_expired_artifacts(now).await?;
+                    cleaned
+                        .cleanup_expired(now)
+                        .await
+                        .map_err(|error| auth::AuthError::Invalid(error.to_string()))?;
+                    if retire {
+                        let retired = store.retire_offline_instances(now, quiet_until).await?;
+                        let deleted = store.clean_ended_instances(now).await?;
+                        if retired + deleted > 0 {
+                            tracing::info!(retired, deleted, "Retired offline instances");
                         }
-                        for (tenant_id, cell_store, cell_storage) in tenant_stores {
-                            if let Err(error) = cell_store.prune_expired_artifacts(now) {
-                                tracing::warn!(%tenant_id, %error, "Tenant artifact cleanup failed");
-                            }
-                            if let Err(error) = cell_storage.cleanup_expired(now) {
-                                tracing::warn!(%tenant_id, %error, "Tenant OAuth artifact cleanup failed");
-                            }
-                            if retire {
-                                let res = cell_store
-                                    .prune_bounded_retention(now, audit_retention_seconds);
-                                match res {
-                                    Ok(count) if count > 0 => {
-                                        tracing::info!(
-                                            %tenant_id,
-                                            pruned = count,
-                                            "Pruned expired tenant Auth sessions, authorities, and certificates"
-                                        );
-                                    }
-                                    Ok(_) => {}
-                                    Err(error) => {
-                                        tracing::warn!(%tenant_id, %error, "Tenant bounded retention failed");
-                                    }
-                                }
-                            }
+                        let set_aside = store.prune_set_aside_effects(now).await?;
+                        if set_aside > 0 {
+                            tracing::info!(set_aside, "Removed expired set-aside Auth effects");
                         }
-                        Ok::<_, auth::AuthError>(())
-                    })
-                    .await?;
+                        let retained_pruned = store
+                            .prune_bounded_retention(now, audit_retention_seconds)
+                            .await?;
+                        if retained_pruned > 0 {
+                            tracing::info!(
+                                pruned = retained_pruned,
+                                "Pruned expired Auth sessions, authorities, and idempotency rows"
+                            );
+                        }
+                        if let Some(manifest) = auth::audit::archive_and_compact_batch(
+                            &store,
+                            now,
+                            audit_retention_seconds,
+                        )
+                        .await?
+                        {
+                            tracing::info!(
+                                archive_id = %manifest.archive_id,
+                                rows = manifest.row_count,
+                                "Archived and compacted expired security audit rows in PostgreSQL"
+                            );
+                        }
+                    }
                     if retire {
                         let purged_ops = prune_terminal_operations(
                             &ops_gc_nats,
@@ -650,13 +616,12 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                     // a slow broker cannot consume another event's lease.
                     let pass = async {
                         for _ in 0..EFFECT_DRAIN_TURNS {
-                            let claimer = event_store.clone();
-                            let Some(effect) = auth::blocking(move || {
-                                claimer.claim_effects(1, crate::clock::unix_now(), 10, true)
-                            })
-                            .await?
-                            .into_iter()
-                            .next() else {
+                            let Some(effect) = event_store
+                                .claim_effects(1, crate::clock::unix_now(), 10, true)
+                                .await?
+                                .into_iter()
+                                .next()
+                            else {
                                 break;
                             };
                             let result = async {
@@ -683,12 +648,8 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                             }
                             .await;
                             let now = crate::clock::unix_now();
-                            let (settler, claimed) = (event_store.clone(), effect.clone());
                             let settled = match result {
-                                Ok(()) => {
-                                    auth::blocking(move || settler.complete_effect(&claimed, now))
-                                        .await
-                                }
+                                Ok(()) => event_store.complete_effect(&effect, now).await,
                                 Err(error)
                                     if error.storage_failure()
                                         == crate::storage::Failure::Permanent =>
@@ -702,8 +663,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                                         %error,
                                         "Auth event publication remains pending"
                                     );
-                                    auth::blocking(move || settler.retry_effect(&claimed, now))
-                                        .await
+                                    event_store.retry_effect(&effect, now).await
                                 }
                             };
                             // One publication that fails the same way every
@@ -719,12 +679,8 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                                         %error,
                                         "Auth event publication set aside: it cannot succeed"
                                     );
-                                    let settler = event_store.clone();
                                     let reason = error.to_string();
-                                    auth::blocking(move || {
-                                        settler.set_aside_effect(&effect, &reason, now)
-                                    })
-                                    .await?;
+                                    event_store.set_aside_effect(&effect, &reason, now).await?;
                                 }
                                 settled => {
                                     settled?;
@@ -892,111 +848,78 @@ pub async fn initialize_admin_credentials(
     username: &str,
     password: Option<&str>,
 ) -> Result<(String, Option<String>), RuntimeError> {
-    let (config, username, password) = (
-        config.clone(),
-        username.to_owned(),
-        password.map(str::to_owned),
-    );
-    auth::blocking(move || initialize_admin_credentials_in(&config, &username, password.as_deref()))
-        .await
-}
-
-fn initialize_admin_credentials_in(
-    config: &RuntimeConfig,
-    username: &str,
-    password: Option<&str>,
-) -> Result<(String, Option<String>), RuntimeError> {
     let console_origin = config
         .resolve_console_origin()
         .map_err(|error| RuntimeError::Platform(error.to_string()))?;
-    let crate::StorageBackend::Sqlite(storage) = config
-        .platform_storage_backend()
+    let pool = crate::storage::connect(config)
+        .await
         .map_err(|error| RuntimeError::Platform(error.to_string()))?;
-    let store = crate::storage::SqliteStore::new(SubsystemName::Platform, storage);
-    store
-        .migrate()
+    crate::storage::migrate_for_mode(&pool, crate::RuntimeMode::Platform)
+        .await
         .map_err(|error| RuntimeError::Platform(error.to_string()))?;
     let keys = callout_keys(config)?;
-    let auth = Arc::new(SqliteAuthorizationStore::open(
-        &store,
-        config,
-        keys.target_account(),
-    )?);
+    let auth =
+        Arc::new(PostgresAuthorizationStore::open(pool, config, keys.target_account()).await?);
     let now = crate::clock::unix_now();
     auth.initialize_issuer(now)
+        .await
         .map_err(|error| RuntimeError::Platform(error.to_string()))?;
-    let storage = auth::OAuthStorage::open_from_config(auth.clone(), config)?;
-    let initialized: bool = auth
+    let storage = auth::OAuthStorage::open_from_config(auth.clone(), config).await?;
+    if auth
         .has_administrator()
-        .map_err(|error| RuntimeError::Platform(error.to_string()))?;
-    if initialized {
+        .await
+        .map_err(|error| RuntimeError::Platform(error.to_string()))?
+    {
         return Err(RuntimeError::Platform(
             "administrator is already initialized; use explicit reset recovery".into(),
         ));
     }
     if let Some(password) = password {
         auth.seed_administrator_and_console(&console_origin, username, password, now)
+            .await
             .map(|principal| (principal, None))
             .map_err(|error| RuntimeError::Platform(error.to_string()))
     } else {
         storage
             .initialize_local_administrator(&console_origin, username, None, now)
+            .await
             .map_err(|error| RuntimeError::Platform(error.to_string()))
     }
 }
 
-/// The platform database of the installation `config` names, with the
-/// JetStream identity it is bound to, read without writing anything.
-fn platform_store(
+/// Opens the PostgreSQL pool and reads `trellis_platform.installation.jetstream_id`.
+async fn open_platform_pool(
     config: &RuntimeConfig,
-) -> Result<(crate::storage::SqliteStore, String), RuntimeError> {
-    let crate::StorageBackend::Sqlite(storage) = config
-        .platform_storage_backend()
-        .map_err(|error| RuntimeError::Platform(error.to_string()))?;
-    let store = crate::storage::SqliteStore::new(SubsystemName::Platform, storage);
-    if !store.path().exists() {
-        return Err(RuntimeError::Platform(format!(
-            "{} has no platform database; start the installation once first",
-            store.path().display()
-        )));
-    }
-    let identity = store
-        .open_read_only()
-        .map_err(|error| RuntimeError::Platform(error.to_string()))?
-        .query_row(
-            "SELECT jetstream_id FROM trellis_platform_store_marker WHERE id=1",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .map_err(|error| {
-            RuntimeError::Platform(format!("read the platform store marker: {error}"))
-        })?;
-    Ok((store, identity))
-}
-
-/// The Auth storage of the installation `config` names in `store`, opened
-/// as the server opens it, without running it, or in `copy`, a snapshot of
-/// `store`. An import migrates the database it works on first, as a start
-/// would; an export only reads it, so it reads one an earlier release made.
-fn open_installation(
-    config: &RuntimeConfig,
-    store: &crate::storage::SqliteStore,
-    copy: Option<&crate::storage::SqliteStore>,
     migrate: bool,
-) -> Result<auth::OAuthStorage, RuntimeError> {
+) -> Result<(sqlx::PgPool, String), RuntimeError> {
+    let pool = crate::storage::connect(config)
+        .await
+        .map_err(|error| RuntimeError::Platform(error.to_string()))?;
     if migrate {
-        copy.unwrap_or(store)
-            .migrate()
+        crate::storage::migrate_for_mode(&pool, crate::RuntimeMode::Platform)
+            .await
             .map_err(|error| RuntimeError::Platform(error.to_string()))?;
     }
+    let identity: String =
+        sqlx::query_scalar("SELECT jetstream_id FROM trellis_platform.installation WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .map_err(|error| {
+                RuntimeError::Platform(format!(
+                    "read installation jetstream_id (start the installation once first): {error}"
+                ))
+            })?;
+    Ok((pool, identity))
+}
+
+async fn open_installation_storage(
+    config: &RuntimeConfig,
+    pool: sqlx::PgPool,
+) -> Result<auth::OAuthStorage, RuntimeError> {
     let keys = callout_keys(config)?;
-    let auth = Arc::new(match copy {
-        Some(copy) => {
-            SqliteAuthorizationStore::open_copy(copy, store, config, keys.target_account())?
-        }
-        None => SqliteAuthorizationStore::open(store, config, keys.target_account())?,
-    });
-    auth::OAuthStorage::open_from_config(auth, config)
+    let auth =
+        Arc::new(PostgresAuthorizationStore::open(pool, config, keys.target_account()).await?);
+    auth::OAuthStorage::open_from_config(auth, config).await
 }
 
 /// Connects to the NATS of the installation `config` names and confirms it
@@ -1023,87 +946,44 @@ async fn installation_broker(
 }
 
 /// Write the configuration of the installation `config` names into `out` as
-/// the content of an installation export: its users, roles, grants, sign-in
-/// policy and providers, apps and their consent, Portal themes, package
-/// registries, and every service and device deployment as a service bundle.
-/// Secrets are opened with this installation's storage key. The server may
-/// run; its NATS must. Returns the export's report.
-///
-/// # Errors
-/// Returns an error when the installation can't be opened, has no
-/// administrator yet, or its database or NATS fails.
+/// the content of an installation export across all tenants (#257).
 pub async fn export_installation(
     config: &RuntimeConfig,
     out: &mut dyn std::io::Write,
 ) -> Result<serde_json::Value, RuntimeError> {
-    let (storage, identity) = {
-        let config = config.clone();
-        auth::blocking(move || {
-            let (store, identity) = platform_store(&config)?;
-            Ok::<_, RuntimeError>((open_installation(&config, &store, None, false)?, identity))
-        })
-        .await?
-    };
+    let (pool, identity) = open_platform_pool(config, false).await?;
+    let storage = open_installation_storage(config, pool).await?;
     let nats = installation_broker(
         config,
         &identity,
         "the export would carry another installation's data",
     )
     .await?;
-    let scratch = scratch_directory(&storage.authority.custody_directory)?;
+    let scratch = tempfile::tempdir()
+        .map_err(|error| RuntimeError::Platform(format!("create scratch directory: {error}")))?;
     auth::export_installation(&storage, &nats, scratch.path(), out)
         .await
         .map_err(|error| RuntimeError::Platform(error.to_string()))
 }
 
 /// Import the installation export content `input` into the installation
-/// `config` names, which must be stopped while its NATS runs. Records that
-/// existing data is in the way of are skipped and reported, and the rest is
-/// imported. With `check`, nothing changes and the report says what the
-/// import would do. A deployment's data replaces what NATS already holds
-/// under the deployment's names only with `replace_existing`.
-///
-/// # Errors
-/// Returns an error when the content is damaged or of a format this build
-/// does not read, or the installation's database or NATS fails.
+/// `config` names, which must be stopped while its NATS runs.
 pub async fn import_installation(
     config: &RuntimeConfig,
     input: &mut (dyn std::io::Read + Send),
     check: bool,
     replace_existing: bool,
 ) -> Result<serde_json::Value, RuntimeError> {
-    // Nothing changes, the database's migration included, until the broker
-    // is known to be this installation's.
-    let (store, identity) = {
-        let config = config.clone();
-        auth::blocking(move || platform_store(&config)).await?
-    };
+    let (pool, identity) = open_platform_pool(config, !check).await?;
     let nats = installation_broker(
         config,
         &identity,
         "the import would load data into another installation's broker",
     )
     .await?;
-    let scratch = scratch_directory(store.path())?;
-    // A preview works on a copy of the database, migrated as the import
-    // would migrate it, so it changes nothing here, schema included.
-    let storage = {
-        let (config, folder) = (config.clone(), scratch.path().to_owned());
-        auth::blocking(move || {
-            let copy = check
-                .then(|| {
-                    store.snapshot_into(
-                        &folder.join("platform.sqlite"),
-                        crate::storage::SNAPSHOT_PAGES_PER_STEP,
-                        crate::storage::SNAPSHOT_STALL_LIMIT,
-                    )
-                })
-                .transpose()
-                .map_err(|error| RuntimeError::Platform(error.to_string()))?;
-            open_installation(&config, &store, copy.as_ref(), true)
-        })
-        .await?
-    };
+    let storage = open_installation_storage(config, pool).await?;
+    let scratch = tempfile::tempdir()
+        .map_err(|error| RuntimeError::Platform(format!("create scratch directory: {error}")))?;
     auth::import_installation(
         &storage,
         &nats,
@@ -1114,20 +994,6 @@ pub async fn import_installation(
     )
     .await
     .map_err(|error| RuntimeError::Platform(error.to_string()))
-}
-
-/// A directory of this run's own beside `beside`, the platform database or
-/// what it keeps next to it, for the encrypted spools of the bundles a run
-/// reads and writes and a preview's copy of the database. Each export or
-/// import makes a new one, so runs that overlap never share or remove each
-/// other's files, and it goes when the run ends.
-fn scratch_directory(beside: &std::path::Path) -> Result<tempfile::TempDir, RuntimeError> {
-    crate::storage::working_folder_beside(beside, ".installation-").map_err(|error| {
-        RuntimeError::Platform(format!(
-            "cannot make a working folder beside {}: {error}",
-            beside.display()
-        ))
-    })
 }
 
 /// Bucket recording which installation, and which of its platform databases,
@@ -1188,130 +1054,53 @@ pub(crate) async fn read_broker_identity(
 }
 
 /// Read-only pre-flight check of built-in participant upgrade compatibility
-/// before any live subsystem database is migrated or modified.
-///
-/// Uses a fast read-only query when no SQL migrations are pending and all
-/// installed built-ins match this binary. Only when migrations are pending or
-/// a built-in changed does it snapshot and rehearse in a temporary directory.
+/// using a rolled-back transaction rehearsal.
 pub(crate) async fn preflight_builtin_upgrades(
     config: &RuntimeConfig,
     mode: crate::RuntimeMode,
-    stores: &crate::storage::RuntimeStores,
-    stopping: &StopHandle,
+    pool: &sqlx::PgPool,
+    _stopping: &StopHandle,
 ) -> Result<(), RuntimeError> {
     if !mode.subsystems().contains(&SubsystemName::Platform) {
         return Ok(());
     }
-    let Ok(platform) = stores.platform().cloned() else {
+    let has_installation: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+            SELECT 1 FROM information_schema.tables \
+            WHERE table_schema = 'trellis_platform' AND table_name = 'installation' \
+        )",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|error| RuntimeError::Platform(format!("inspect installation table: {error}")))?;
+    if !has_installation {
         return Ok(());
-    };
-    if !platform.exists() {
+    }
+    let initialized: bool = sqlx::query_scalar(
+        "SELECT bootstrap_admin_principal_id IS NOT NULL \
+         FROM trellis_platform.installation WHERE id = 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| RuntimeError::Platform(format!("read bootstrap admin state: {error}")))?
+    .unwrap_or(false);
+    if !initialized {
         return Ok(());
     }
     let keys = callout_keys(config)?;
-    let account = keys.target_account().to_owned();
     let mut builtins = Vec::new();
     for role in LiveProviderRole::roles_for_mode(mode) {
         let (participant, evidence) = builtin_live_provider::builtin_build(role)?;
         let seed = live_provider::load_live_provider_seed(config, role)?;
         builtins.push((participant, evidence, seed));
     }
-
-    enum PreflightError {
-        Store(crate::storage::StoreError),
-        Auth(auth::AuthError),
-        Runtime(RuntimeError),
-    }
-
-    impl std::fmt::Display for PreflightError {
-        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            match self {
-                Self::Store(error) => error.fmt(formatter),
-                Self::Auth(error) => error.fmt(formatter),
-                Self::Runtime(error) => error.fmt(formatter),
-            }
-        }
-    }
-
-    impl crate::storage::ClassifiedFailure for PreflightError {
-        fn storage_failure(&self) -> trellis_runtime_support::Failure {
-            match self {
-                Self::Store(error) => error.storage_failure(),
-                Self::Auth(error) => error.storage_failure(),
-                Self::Runtime(_) => trellis_runtime_support::Failure::Permanent,
-            }
-        }
-    }
-
-    let installed = stores.installed_release();
-    until_stored(stopping, "Startup compatibility check", || {
-        let (platform, config, account, builtins, installed) = (
-            platform.clone(),
-            config.clone(),
-            account.clone(),
-            builtins.clone(),
-            installed.clone(),
-        );
-        async move {
-            crate::blocking::spawn(move || -> Result<(), PreflightError> {
-                if let Some((migration, reason)) = platform
-                    .incompatible_migration()
-                    .map_err(PreflightError::Store)?
-                {
-                    return Err(PreflightError::Store(
-                        crate::storage::StoreError::IncompatibleSchema {
-                            subsystem: "platform",
-                            migration,
-                            reason,
-                            release: env!("CARGO_PKG_VERSION"),
-                            installed,
-                        },
-                    ));
-                }
-                let pending = platform
-                    .has_pending_migrations()
-                    .map_err(PreflightError::Store)?;
-                let now = crate::clock::unix_now();
-                if !pending {
-                    let read_only = platform.open_read_only().map_err(PreflightError::Store)?;
-                    if !SqliteAuthorizationStore::builtins_need_upgrade(&read_only, &builtins, now)
-                        .map_err(PreflightError::Auth)?
-                    {
-                        return Ok(());
-                    }
-                }
-                let (_directory, copy) = platform
-                    .snapshot_and_migrate(installed)
-                    .map_err(PreflightError::Store)?;
-                let initialized: bool = copy
-                    .open()
-                    .map_err(PreflightError::Store)?
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM auth_bootstrap_administrator WHERE singleton=1)",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .map_err(|error| PreflightError::Auth(error.into()))?;
-                if !initialized {
-                    return Ok(());
-                }
-                let store = SqliteAuthorizationStore::open_copy(
-                    &copy,
-                    &platform,
-                    &config,
-                    &account,
-                )
-                .map_err(PreflightError::Runtime)?;
-                store
-                    .check_builtin_upgrades(builtins, now)
-                    .map_err(PreflightError::Auth)?;
-                Ok(())
-            })
-            .await
-            .map_err(|error| PreflightError::Runtime(RuntimeError::Platform(error.to_string())))?
-        }
-    })
-    .await
+    let store =
+        PostgresAuthorizationStore::open(pool.clone(), config, keys.target_account()).await?;
+    store
+        .check_builtin_upgrades(builtins, crate::clock::unix_now())
+        .await
+        .map_err(RuntimeError::from)?;
+    Ok(())
 }
 
 /// Confirms read-only that `client`'s JetStream belongs to this installation
@@ -1331,7 +1120,7 @@ pub(crate) async fn preflight_builtin_upgrades(
 /// another JetStream, nor this installation's work run on another's broker.
 pub(crate) async fn confirm_broker(
     config: &RuntimeConfig,
-    stores: &crate::storage::RuntimeStores,
+    pool: Option<&sqlx::PgPool>,
     client: &async_nats::Client,
     stopping: impl Fn() -> bool,
 ) -> Result<bool, RuntimeError> {
@@ -1352,7 +1141,7 @@ pub(crate) async fn confirm_broker(
         ))
     };
 
-    let Ok(platform) = stores.platform().cloned() else {
+    let Some(pool) = pool else {
         let mut waiting = false;
         loop {
             match read().await?.1 {
@@ -1378,40 +1167,22 @@ pub(crate) async fn confirm_broker(
             return Err(other_installation(other));
         }
     }
-    let marker_row = if platform.exists() {
-        let marked = platform.clone();
-        crate::blocking::spawn(move || -> Result<Option<(String, bool)>, RuntimeError> {
-            use rusqlite::OptionalExtension as _;
-            let connection = marked.open_read_only().map_err(|error| {
-                RuntimeError::Platform(format!("open the platform database: {error}"))
-            })?;
-            let has_marker: bool = connection
-                .query_row(
-                    "SELECT EXISTS (SELECT 1 FROM sqlite_master \
-                    WHERE type = 'table' AND name = 'trellis_platform_store_marker')",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|error| {
-                    RuntimeError::Platform(format!("read the platform store marker: {error}"))
-                })?;
-            if !has_marker {
-                return Ok(None);
-            }
-            connection
-                .query_row(
-                    "SELECT jetstream_id,jetstream_bound FROM trellis_platform_store_marker \
-                    WHERE id=1",
-                    [],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
-                )
-                .optional()
-                .map_err(|error| {
-                    RuntimeError::Platform(format!("read the platform store marker: {error}"))
-                })
-        })
+    let has_table: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+            SELECT 1 FROM information_schema.tables \
+            WHERE table_schema = 'trellis_platform' AND table_name = 'installation' \
+        )",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|error| RuntimeError::Platform(format!("inspect installation table: {error}")))?;
+    let marker_row: Option<(String, bool)> = if has_table {
+        sqlx::query_as(
+            "SELECT jetstream_id, jetstream_bound FROM trellis_platform.installation WHERE id = 1",
+        )
+        .fetch_optional(pool)
         .await
-        .map_err(|error| RuntimeError::Platform(error.to_string()))??
+        .map_err(|error| RuntimeError::Platform(format!("read installation marker: {error}")))?
     } else {
         None
     };
@@ -1442,17 +1213,13 @@ pub(crate) async fn confirm_broker(
     Ok(true)
 }
 
-/// Binds an unclaimed JetStream broker to the migrated platform database while
-/// holding the platform owner lease.
+/// Binds an unclaimed JetStream broker to the migrated platform database.
 pub(crate) async fn bind_broker(
     config: &RuntimeConfig,
-    stores: &crate::storage::RuntimeStores,
+    pool: &sqlx::PgPool,
     client: &async_nats::Client,
 ) -> Result<(), RuntimeError> {
     use async_nats::jetstream::kv;
-    let Ok(platform) = stores.platform().cloned() else {
-        return Ok(());
-    };
     let refuse = RuntimeError::BrokerIdentity;
     let failed = |error: &dyn std::fmt::Display| {
         RuntimeError::BrokerIdentity(format!("cannot read its identity record: {error}"))
@@ -1471,21 +1238,12 @@ pub(crate) async fn bind_broker(
             {installation}; check [nats] servers and the Trellis NATS user"
         ))
     };
-    let marked = platform.clone();
-    let (identity, bound) = crate::blocking::spawn(move || {
-        marked
-            .open()?
-            .query_row(
-                "SELECT jetstream_id,jetstream_bound FROM trellis_platform_store_marker WHERE id=1",
-                [],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
-            )
-            .map_err(|error| {
-                RuntimeError::Platform(format!("read the platform store marker: {error}"))
-            })
-    })
+    let (identity, bound): (String, bool) = sqlx::query_as(
+        "SELECT jetstream_id, jetstream_bound FROM trellis_platform.installation WHERE id = 1",
+    )
+    .fetch_one(pool)
     .await
-    .map_err(|error| RuntimeError::Platform(error.to_string()))??;
+    .map_err(|error| RuntimeError::Platform(format!("read installation marker: {error}")))?;
     let (marker, bound_installation, store) = read_broker_identity(&jetstream).await?;
     match (&bound_installation, &store) {
         (Some(other), _) if *other != installation => return Err(other_installation(other)),
@@ -1558,23 +1316,23 @@ pub(crate) async fn bind_broker(
         }
     }
     if !bound {
-        crate::blocking::spawn(move || {
-            match platform.open()?.execute(
-                "UPDATE trellis_platform_store_marker SET jetstream_bound=1 \
-                WHERE id=1 AND jetstream_id=?1",
-                [&identity],
-            ) {
-                Ok(1) => Ok(()),
-                Ok(_) => Err(RuntimeError::Platform(
-                    "the platform store marker changed while binding the broker".into(),
-                )),
-                Err(error) => Err(RuntimeError::Platform(format!(
-                    "record the broker binding in the platform database: {error}"
-                ))),
-            }
-        })
+        let updated = sqlx::query(
+            "UPDATE trellis_platform.installation SET jetstream_bound = TRUE \
+             WHERE id = 1 AND jetstream_id = $1",
+        )
+        .bind(&identity)
+        .execute(pool)
         .await
-        .map_err(|error| RuntimeError::Platform(error.to_string()))??;
+        .map_err(|error| {
+            RuntimeError::Platform(format!(
+                "record the broker binding in the platform database: {error}"
+            ))
+        })?;
+        if updated.rows_affected() != 1 {
+            return Err(RuntimeError::Platform(
+                "the platform store marker changed while binding the broker".into(),
+            ));
+        }
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Live NATS + SQLite integration tests for recurring job schedules:
+//! Live NATS + PostgreSQL integration tests for recurring job schedules:
 //! firing, deterministic Nats-Msg-Id deduplication, overlap (`skip`/`queue`),
 //! misfire (`skip`/`coalesce`), operator pause/resume/override/reset,
 //! contract upgrade override preservation, and service bundle export/import.
@@ -9,9 +9,10 @@ use std::time::Duration;
 use async_nats::jetstream::{self, stream};
 use trellis_jobs_runtime::scheduler::{enqueue_scheduled_job, process_due_schedules};
 use trellis_jobs_runtime::{
-    JobKeySnapshot, JobResourceBinding, JobResourceResolver, JobsQuery, ListSchedulesFilter,
-    ScheduledJobBinding, SqliteJobsStore,
+    migrate, JobKeySnapshot, JobResourceBinding, JobResourceResolver, JobsQuery, JobsStore,
+    ListSchedulesFilter, ScheduledJobBinding, DEFAULT_TENANT_ID,
 };
+use trellis_local_postgres::test_harness::TestPostgres;
 use trellis_rs::__internal::FromProviderNats as _;
 use trellis_rs::jobs::events::{self, EventMeta};
 use trellis_rs::jobs::types::{JobContext, JobTrigger, JobTriggerKind};
@@ -126,7 +127,9 @@ async fn scheduler_fires_deduplicates_handles_overlap_misfire_and_overrides_over
     .await
     .expect("JOBS stream created");
 
-    let store = Arc::new(SqliteJobsStore::open_in_memory().expect("in-memory jobs store"));
+    let pg = TestPostgres::new().await;
+    migrate(pg.pool()).await.expect("migrate trellis_jobs");
+    let store = Arc::new(JobsStore::new(pg.pool().clone(), DEFAULT_TENANT_ID));
     let jobs_runtime = JobsRuntime::from_nats(nats.clone());
 
     let binding_skip = sample_binding("dep_1", "cleanup", 5_000, "skip", "skip");
@@ -159,9 +162,11 @@ async fn scheduler_fires_deduplicates_handles_overlap_misfire_and_overrides_over
     let past_slot_ms = now_ms - 15_000;
     store
         .record_schedule_skip("dep_1", "cleanup", past_slot_ms, 0, 0, now_ms)
+        .await
         .unwrap();
     store
         .record_schedule_skip("dep_1", "sync", past_slot_ms, 0, 0, now_ms)
+        .await
         .unwrap();
 
     process_due_schedules(&jobs_runtime, &store)
@@ -171,6 +176,7 @@ async fn scheduler_fires_deduplicates_handles_overlap_misfire_and_overrides_over
     // `cleanup` has misfire=skip -> 0 runs, 1 misfire skip.
     let cleanup = store
         .get_schedule("acme/maintenance.Worker", "cleanup", Some("dep_1"))
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(cleanup.total_runs, 0);
@@ -179,6 +185,7 @@ async fn scheduler_fires_deduplicates_handles_overlap_misfire_and_overrides_over
     // `sync` has misfire=coalesce -> 1 catch-up run, 1 misfire skip.
     let sync_row = store
         .get_schedule("acme/maintenance.Worker", "sync", Some("dep_1"))
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(sync_row.total_runs, 1);
@@ -237,15 +244,17 @@ async fn scheduler_fires_deduplicates_handles_overlap_misfire_and_overrides_over
         ev
     };
     let reduced = trellis_rs::jobs::reduce_job_event(None, &active_event).unwrap();
-    store.upsert_job(&reduced).unwrap();
+    store.upsert_job(&reduced).await.unwrap();
     store
         .record_schedule_skip("dep_1", "cleanup", now_ms - 100, 0, 0, now_ms)
+        .await
         .unwrap();
     process_due_schedules(&jobs_runtime, &store)
         .await
         .expect("process_due_schedules overlap");
     let cleanup_after = store
         .get_schedule("acme/maintenance.Worker", "cleanup", Some("dep_1"))
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(cleanup_after.total_runs, 0);
@@ -315,17 +324,19 @@ async fn scheduler_fires_deduplicates_handles_overlap_misfire_and_overrides_over
         Some(60_000)
     );
 
-    // Export & import schedule state into a fresh store.
-    let exported = store.export_deployment_schedules("dep_1").unwrap();
-    let fresh_store = SqliteJobsStore::open_in_memory().unwrap();
+    // Export & import schedule state into a fresh tenant/store.
+    let exported = store.export_deployment_schedules("dep_1").await.unwrap();
+    let fresh_store = store.for_tenant("imported-tenant");
     fresh_store
         .import_deployment_schedules("dep_2", "acme/maintenance.Worker", &exported, now_ms)
+        .await
         .unwrap();
     let imported = fresh_store
         .list_schedules(&ListSchedulesFilter {
             include_inactive: true,
             ..Default::default()
         })
+        .await
         .unwrap();
     let imported_cleanup = imported.iter().find(|r| r.job_type == "cleanup").unwrap();
     assert!(imported_cleanup.paused);

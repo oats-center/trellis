@@ -1,0 +1,48 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n            owner_contract_id AS \"owner_contract_id!\",\n            owner_event_name AS \"owner_event_name!\",\n            COUNT(*) AS \"count!\"\n        FROM trellis_events.events\n        WHERE tenant_id = $1\n          AND ($2::BIGINT IS NULL OR event_time_ns >= $2)\n          AND owner_contract_id IS NOT NULL\n          AND owner_event_name IS NOT NULL\n        GROUP BY owner_contract_id, owner_event_name\n        ORDER BY COUNT(*) DESC, owner_contract_id, owner_event_name\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_contract_id!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "owner_contract_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_event_name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "owner_event_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "51b2edfa973c5b4dd17ad97480656580fc0067a4a6e44777c625837ce2783d08"
+}

@@ -12,7 +12,32 @@ use crate::projector::{project_message_inner, EventMessageStream, EventVerifier,
 use crate::storage::ProjectedEvent;
 use crate::wire::generated_output;
 
-/// Register the `Events.Watch` live on the built-in Events router.
+/// NATS core pub/sub subject carrying projected events for one tenant across replicas.
+#[must_use]
+pub fn projected_events_fanout_subject(tenant_id: &str) -> String {
+    format!("trellis.internal.events.projected.{tenant_id}")
+}
+
+/// Best-effort cross-replica broadcast of a newly projected event over NATS pub/sub.
+pub(crate) async fn publish_projected_event(
+    nats: &async_nats::Client,
+    tenant_id: &str,
+    event: &ProjectedEvent,
+) {
+    let payload = match serde_json::to_vec(event) {
+        Ok(payload) => payload,
+        Err(error) => {
+            tracing::warn!(%error, tenant_id, "failed to serialize projected event for Watch fanout");
+            return;
+        }
+    };
+    let subject = projected_events_fanout_subject(tenant_id);
+    if let Err(error) = nats.publish(subject, payload.into()).await {
+        tracing::warn!(%error, tenant_id, "failed to publish projected event for Watch fanout");
+    }
+}
+
+/// Register the `Events.Watch` live on the built-in Events router using JetStream live delivery.
 pub fn register_events_watch_live(
     router: &mut Router,
     events_runtime: EventsRuntime,
@@ -21,6 +46,107 @@ pub fn register_events_watch_live(
     router.register_live::<Watch, _, _>(move |_ctx, input| {
         watch_events(input, events_runtime.clone(), verifier.clone())
     });
+}
+
+/// Register the `Events.Watch` live backed by cross-replica NATS pub/sub fanout
+/// on `trellis.internal.events.projected.<tenant_id>`.
+pub fn register_events_watch_live_fanout(
+    router: &mut Router,
+    nats: async_nats::Client,
+    tenant_id: impl Into<String>,
+) {
+    let tenant_id = tenant_id.into();
+    router.register_live::<Watch, _, _>(move |_ctx, input| {
+        watch_projected_events(input, nats.clone(), tenant_id.clone())
+    });
+}
+
+/// Stream matching `Events.Watch` frames from cross-replica projected-event fanout.
+pub fn watch_projected_events(
+    input: lives::WatchInput,
+    nats: async_nats::Client,
+    tenant_id: String,
+) -> impl Stream<Item = Result<lives::WatchEvent, ServerError>> + Send + 'static {
+    stream::unfold(
+        FanoutWatchState::Init {
+            nats,
+            tenant_id,
+            input,
+        },
+        next_fanout_watch_frame,
+    )
+}
+
+enum FanoutWatchState {
+    Init {
+        nats: async_nats::Client,
+        tenant_id: String,
+        input: lives::WatchInput,
+    },
+    Open {
+        subscriber: async_nats::Subscriber,
+        input: lives::WatchInput,
+    },
+    Done,
+}
+
+async fn next_fanout_watch_frame(
+    state: FanoutWatchState,
+) -> Option<(Result<lives::WatchEvent, ServerError>, FanoutWatchState)> {
+    let (mut subscriber, input) = match state {
+        FanoutWatchState::Init {
+            nats,
+            tenant_id,
+            input,
+        } => {
+            let subject = projected_events_fanout_subject(&tenant_id);
+            let subscriber = match nats.subscribe(subject).await {
+                Ok(subscriber) => subscriber,
+                Err(error) => {
+                    return Some((
+                        Err(ServerError::Internal(format!(
+                            "failed to start Events.Watch fanout: {error}"
+                        ))),
+                        FanoutWatchState::Done,
+                    ));
+                }
+            };
+            let ready_frame = match generated_output(
+                json!({
+                    "events": [],
+                    "lastStreamSequence": 0,
+                }),
+                &["lastStreamSequence"],
+            ) {
+                Ok(frame) => frame,
+                Err(error) => return Some((Err(error), FanoutWatchState::Done)),
+            };
+            return Some((
+                Ok(ready_frame),
+                FanoutWatchState::Open { subscriber, input },
+            ));
+        }
+        FanoutWatchState::Open { subscriber, input } => (subscriber, input),
+        FanoutWatchState::Done => return None,
+    };
+
+    loop {
+        let message = subscriber.next().await?;
+        let event = match serde_json::from_slice::<ProjectedEvent>(&message.payload) {
+            Ok(event) => event,
+            Err(error) => {
+                tracing::warn!(%error, "ignoring malformed projected-event fanout message");
+                continue;
+            }
+        };
+        match watch_frame(&input, &event) {
+            Ok(Some(frame)) => {
+                return Some((Ok(frame), FanoutWatchState::Open { subscriber, input }));
+            }
+            Ok(None) => {}
+            Err(error) => return Some((Err(error), FanoutWatchState::Done)),
+        }
+    }
 }
 
 fn watch_events(

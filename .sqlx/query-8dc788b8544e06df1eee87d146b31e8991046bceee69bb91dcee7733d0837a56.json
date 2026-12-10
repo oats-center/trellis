@@ -1,0 +1,65 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT participant_kind, contract_id, deployment_id, instance_id\n            FROM trellis_health.health_latest\n            WHERE tenant_id = $1\n              AND effective_status = 'offline'\n              AND observed_at_ns < $2\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "participant_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "participant_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "contract_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "contract_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "deployment_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "deployment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "instance_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "instance_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "8dc788b8544e06df1eee87d146b31e8991046bceee69bb91dcee7733d0837a56"
+}

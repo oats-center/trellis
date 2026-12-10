@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO trellis_events.projection_checkpoints (tenant_id, events_stream_sequence)\n        VALUES ($1, $2)\n        ON CONFLICT (tenant_id) DO UPDATE\n        SET events_stream_sequence = EXCLUDED.events_stream_sequence\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "84c19150f47e336b3714490e9f5a9dd944d0191e4fbda9a3ee4f29076143dc1f"
+}

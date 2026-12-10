@@ -66,6 +66,7 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 trellis-local-nats = { path = "../local-nats" }
+trellis-local-postgres = { path = "../local-postgres" }
 trellis-bootstrap = { path = "../bootstrap" }
 trellis-testkit = { path = "../trellis-testkit" }
 trellis-runtime-apis = { path = "../runtime-apis" }

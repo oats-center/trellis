@@ -2,13 +2,12 @@
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use trellis_protocol::model::IdKind;
 
+use super::super::postgres::{digest, AuthError, Mutation, PostgresAuthorizationStore};
 use super::super::revocation::{enqueue_scope, EnforcementScope};
-use super::super::sqlite::{digest, AuthError, Mutation, SqliteAuthorizationStore};
 
 /// What someone enters to create their own local account.
 pub(crate) struct LocalSignUp {
@@ -39,6 +38,9 @@ pub(super) struct PortalAuthorization {
     pub(super) public_jwk: serde_json::Value,
     pub(super) expires_at: i64,
     pub(super) presentation: Option<ConsentPresentation>,
+    /// Workspace tenant chosen by the user (or auto-resolved when only one workspace applies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) selected_tenant_id: Option<String>,
 }
 
 /// Server-owned meaning of one displayed decision. Kept only in the bounded
@@ -202,11 +204,12 @@ impl super::OAuthEngine {
                 {
                     return Err(invalid());
                 }
-                let (store, code) = (self.server.store().clone(), device_code.clone());
-                let selection =
-                    super::super::sqlite::blocking(move || store.device_selection(&code))
-                        .await
-                        .map_err(|_| invalid())?;
+                let selection = self
+                    .server
+                    .store()
+                    .device_selection(device_code)
+                    .await
+                    .map_err(|_| invalid())?;
                 Ok(ConsentIntent {
                     client_id: device.client_id,
                     redirect_uri: None,
@@ -227,9 +230,42 @@ impl super::OAuthEngine {
     }
 }
 
-impl SqliteAuthorizationStore {
+impl PostgresAuthorizationStore {
+    /// Lists active workspace tenants (`tenant_id`, `title`) that `principal_id`
+    /// belongs to via active role assignments or direct capabilities.
+    pub(crate) async fn workspace_tenants_for_user(
+        &self,
+        principal_id: &str,
+        now: i64,
+    ) -> Result<Vec<(String, String)>, AuthError> {
+        let mut conn = self.pool().acquire().await?;
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT t.tenant_id, t.title \
+             FROM trellis_platform.tenants t \
+             WHERE t.kind = 'workspace' AND t.state = 'active' \
+               AND ( \
+                   EXISTS( \
+                       SELECT 1 FROM trellis_platform.role_assignments ra \
+                       WHERE ra.tenant_id = t.tenant_id AND ra.principal_id = $1 \
+                         AND (ra.expires_at IS NULL OR ra.expires_at > $2) \
+                   ) \
+                   OR EXISTS( \
+                       SELECT 1 FROM trellis_platform.direct_capabilities dc \
+                       WHERE dc.tenant_id = t.tenant_id AND dc.principal_id = $1 \
+                         AND (dc.expires_at IS NULL OR dc.expires_at > $2) \
+                   ) \
+               ) \
+             ORDER BY t.tenant_id",
+        )
+        .bind(principal_id)
+        .bind(now)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows)
+    }
+
     /// Resolve a live portal cookie for its pending authorization flow.
-    pub(crate) fn portal_session_identity(
+    pub(crate) async fn portal_session_identity(
         &self,
         cookie: &str,
         csrf: &str,
@@ -238,68 +274,84 @@ impl SqliteAuthorizationStore {
         if cookie.len() > 128 || csrf.len() > 128 {
             return Err(AuthError::Denied);
         }
-        let connection = self.reader()?;
-        connection
-            .query_row(
-                "SELECT portal_session_id \
-                FROM auth_portal_sessions \
-                WHERE cookie_hash=?1 \
-                AND csrf_hash=?2 AND expires_at>?3",
-                params![
-                    URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes())),
-                    URL_SAFE_NO_PAD.encode(Sha256::digest(csrf.as_bytes())),
-                    now
-                ],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or(AuthError::Denied)
+        let cookie_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes()));
+        let csrf_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(csrf.as_bytes()));
+        let mut conn = self.pool().acquire().await?;
+        let row: Option<String> = sqlx::query_scalar(
+            "SELECT portal_session_id \
+             FROM trellis_platform.portal_sessions \
+             WHERE cookie_hash = $1 AND csrf_hash = $2 AND expires_at > $3",
+        )
+        .bind(cookie_hash)
+        .bind(csrf_hash)
+        .bind(now)
+        .fetch_optional(&mut *conn)
+        .await?;
+        row.ok_or(AuthError::Denied)
     }
+
     /// Closes the authenticated login and commits its enforcement work. Browser
     /// cookie deletion is cosmetic; retained cookies and grants fail immediately.
-    pub(crate) fn portal_logout(
+    pub(crate) async fn portal_logout(
         &self,
         identity: &Mutation,
         login: &PortalLogin,
         now: i64,
     ) -> Result<(), AuthError> {
+        let tenant_id = self.tenant_id().to_owned();
         self.mutate(
-            identity,
             "login.logout",
+            identity,
             &login.login_session_id,
             now,
-            |connection| {
-                if identity.actor != login.principal_id {
-                    return Err(AuthError::Denied);
-                }
-                let changed = connection.execute(
-                    "UPDATE auth_login_sessions \
-                    SET revoked_at=?1,revision=revision+1 \
-                    WHERE login_session_id=?2 \
-                    AND principal_id=?3 \
-                    AND revoked_at IS NULL",
-                    params![now, login.login_session_id, identity.actor],
-                )?;
-                if changed != 1 {
-                    return Err(AuthError::Denied);
-                }
-                connection.execute(
-                    "DELETE FROM auth_portal_sessions WHERE login_session_id=?1",
-                    [&login.login_session_id],
-                )?;
-                enqueue_scope(
-                    connection,
-                    &EnforcementScope::Login(login.login_session_id.clone()),
-                    now,
-                )?;
-                Ok(())
+            |tx| {
+                let tenant_id = tenant_id.clone();
+                let login_session_id = login.login_session_id.clone();
+                let principal_id = login.principal_id.clone();
+                let actor = identity.actor.clone();
+                Box::pin(async move {
+                    if actor != principal_id {
+                        return Err(AuthError::Denied);
+                    }
+                    let changed = sqlx::query(
+                        "UPDATE trellis_platform.login_sessions \
+                     SET revoked_at = $1, revision = revision + 1 \
+                     WHERE login_session_id = $2 \
+                       AND principal_id = $3 \
+                       AND revoked_at IS NULL",
+                    )
+                    .bind(now)
+                    .bind(&login_session_id)
+                    .bind(&actor)
+                    .execute(tx.conn())
+                    .await?
+                    .rows_affected();
+                    if changed != 1 {
+                        return Err(AuthError::Denied);
+                    }
+                    sqlx::query(
+                        "DELETE FROM trellis_platform.portal_sessions WHERE login_session_id = $1",
+                    )
+                    .bind(&login_session_id)
+                    .execute(tx.conn())
+                    .await?;
+                    enqueue_scope(
+                        tx,
+                        &tenant_id,
+                        &EnforcementScope::Login(login_session_id),
+                        now,
+                    )
+                    .await?;
+                    Ok(())
+                })
             },
         )
+        .await
     }
 
     /// Creates a guest session with separate cookie and CSRF secrets. Only their
     /// hashes survive in the database; neither secret is logged or serialized.
-    pub(crate) fn create_portal_session(&self, now: i64) -> Result<PortalCookie, AuthError> {
+    pub(crate) async fn create_portal_session(&self, now: i64) -> Result<PortalCookie, AuthError> {
         let mut secrets = [0u8; 64];
         getrandom::fill(&mut secrets).map_err(|_| AuthError::Unavailable)?;
         let cookie = URL_SAFE_NO_PAD.encode(&secrets[..32]);
@@ -307,19 +359,31 @@ impl SqliteAuthorizationStore {
         let session_id = trellis_protocol::model::IdKind::PortalSession.generate();
         let cookie_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes()));
         let csrf_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(csrf.as_bytes()));
-        self.transaction(|connection| {
-            connection.execute(
-                "DELETE FROM auth_portal_sessions WHERE expires_at<=?1",
-                [now],
-            )?;
-            connection.execute(
-                "INSERT INTO auth_portal_sessions(portal_session_id,cookie_hash,\
-                csrf_hash,created_at,expires_at) \
-                VALUES(?1,?2,?3,?4,?5)",
-                params![session_id, cookie_hash, csrf_hash, now, now + 600],
-            )?;
-            Ok(())
-        })?;
+        self.transaction("create_portal_session", |tx| {
+            let session_id = session_id.clone();
+            let cookie_hash = cookie_hash.clone();
+            let csrf_hash = csrf_hash.clone();
+            Box::pin(async move {
+                sqlx::query("DELETE FROM trellis_platform.portal_sessions WHERE expires_at <= $1")
+                    .bind(now)
+                    .execute(tx.conn())
+                    .await?;
+                sqlx::query(
+                    "INSERT INTO trellis_platform.portal_sessions \
+                     (portal_session_id, cookie_hash, csrf_hash, created_at, expires_at) \
+                     VALUES ($1, $2, $3, $4, $5)",
+                )
+                .bind(&session_id)
+                .bind(&cookie_hash)
+                .bind(&csrf_hash)
+                .bind(now)
+                .bind(now + 600)
+                .execute(tx.conn())
+                .await?;
+                Ok(())
+            })
+        })
+        .await?;
         Ok(PortalCookie {
             session_id,
             cookie,
@@ -331,7 +395,7 @@ impl SqliteAuthorizationStore {
     /// sign in for the pending flows the session holds. Both secrets rotate and
     /// the session ID stays, so those flows remain this browser's. The login
     /// itself is not ended: apps and devices signed in through it keep working.
-    pub(crate) fn portal_switch_account(
+    pub(crate) async fn portal_switch_account(
         &self,
         cookie: &str,
         csrf: &str,
@@ -344,26 +408,36 @@ impl SqliteAuthorizationStore {
         getrandom::fill(&mut secrets).map_err(|_| AuthError::Unavailable)?;
         let replacement = URL_SAFE_NO_PAD.encode(&secrets[..32]);
         let replacement_csrf = URL_SAFE_NO_PAD.encode(&secrets[32..]);
-        let session_id = self.transaction(|connection| {
-            connection
-                .query_row(
-                    "UPDATE auth_portal_sessions \
-                    SET cookie_hash=?1,csrf_hash=?2,login_session_id=NULL,expires_at=?3 \
-                    WHERE cookie_hash=?4 AND csrf_hash=?5 AND expires_at>?6 \
-                    RETURNING portal_session_id",
-                    params![
-                        URL_SAFE_NO_PAD.encode(Sha256::digest(replacement.as_bytes())),
-                        URL_SAFE_NO_PAD.encode(Sha256::digest(replacement_csrf.as_bytes())),
-                        now + 600,
-                        URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes())),
-                        URL_SAFE_NO_PAD.encode(Sha256::digest(csrf.as_bytes())),
-                        now
-                    ],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-                .ok_or(AuthError::Denied)
-        })?;
+        let replacement_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(replacement.as_bytes()));
+        let replacement_csrf_hash =
+            URL_SAFE_NO_PAD.encode(Sha256::digest(replacement_csrf.as_bytes()));
+        let old_cookie_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes()));
+        let old_csrf_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(csrf.as_bytes()));
+        let session_id = self
+            .transaction("portal_switch_account", |tx| {
+                let replacement_hash = replacement_hash.clone();
+                let replacement_csrf_hash = replacement_csrf_hash.clone();
+                let old_cookie_hash = old_cookie_hash.clone();
+                let old_csrf_hash = old_csrf_hash.clone();
+                Box::pin(async move {
+                    let row: Option<String> = sqlx::query_scalar(
+                        "UPDATE trellis_platform.portal_sessions \
+                         SET cookie_hash = $1, csrf_hash = $2, login_session_id = NULL, expires_at = $3 \
+                         WHERE cookie_hash = $4 AND csrf_hash = $5 AND expires_at > $6 \
+                         RETURNING portal_session_id",
+                    )
+                    .bind(&replacement_hash)
+                    .bind(&replacement_csrf_hash)
+                    .bind(now + 600)
+                    .bind(&old_cookie_hash)
+                    .bind(&old_csrf_hash)
+                    .bind(now)
+                    .fetch_optional(tx.conn())
+                    .await?;
+                    row.ok_or(AuthError::Denied)
+                })
+            })
+            .await?;
         Ok(PortalCookie {
             session_id,
             cookie: replacement,
@@ -374,7 +448,7 @@ impl SqliteAuthorizationStore {
     /// Verifies cookie possession before password hashing, then rereads the
     /// credential in the committing transaction. Authentication rotates the
     /// bearer without changing the pending authorization's portal identity.
-    pub(crate) fn portal_local_login(
+    pub(crate) async fn portal_local_login(
         &self,
         cookie: &str,
         csrf: &str,
@@ -384,8 +458,11 @@ impl SqliteAuthorizationStore {
         now: i64,
     ) -> Result<PortalLogin, AuthError> {
         let (username, password) = credentials;
-        if !super::super::sign_in::read(&*self.reader()?)?.local_users {
-            return Err(AuthError::Denied);
+        {
+            let mut conn = self.pool().acquire().await?;
+            if !super::super::sign_in::read(&mut conn).await?.local_users {
+                return Err(AuthError::Denied);
+            }
         }
         if username.len() > 256 || password.len() > 4096 || replacement_cookie.len() != 43 {
             return Err(AuthError::Denied);
@@ -394,56 +471,61 @@ impl SqliteAuthorizationStore {
         let csrf_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(csrf.as_bytes()));
         let replacement_hash =
             URL_SAFE_NO_PAD.encode(Sha256::digest(replacement_cookie.as_bytes()));
-        let (session_id, principal, hash, version): (String, String, String, u64) = {
-            let connection = self.reader()?;
-            let session: String = connection
-                .query_row(
-                    "SELECT portal_session_id \
-                    FROM auth_portal_sessions \
-                    WHERE cookie_hash=?1 \
-                    AND csrf_hash=?2 AND expires_at>?3 \
-                    AND login_session_id IS NULL",
-                    params![cookie_hash, csrf_hash, now],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .ok_or(AuthError::Denied)?;
-            let credentials = connection
-                .query_row(
-                    "SELECT c.principal_id,c.password_hash,c.version \
-                    FROM auth_local_credentials c \
-                    JOIN auth_principals p ON p.principal_id=c.principal_id \
-                    WHERE c.normalized_username=?1 \
-                    AND c.password_hash IS NOT NULL \
-                    AND p.state='active'",
-                    [username.to_lowercase()],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, u64>(2)?,
-                        ))
-                    },
-                )
-                .optional()?;
+        let (session_id, principal, hash, version): (String, String, String, i64) = {
+            let mut conn = self.pool().acquire().await?;
+            let session: Option<String> = sqlx::query_scalar(
+                "SELECT portal_session_id \
+                 FROM trellis_platform.portal_sessions \
+                 WHERE cookie_hash = $1 AND csrf_hash = $2 AND expires_at > $3 \
+                   AND login_session_id IS NULL",
+            )
+            .bind(&cookie_hash)
+            .bind(&csrf_hash)
+            .bind(now)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let session = session.ok_or(AuthError::Denied)?;
+            let credentials: Option<(String, String, i64)> = sqlx::query_as(
+                "SELECT c.principal_id, c.password_hash, c.version \
+                 FROM trellis_platform.local_credentials c \
+                 JOIN trellis_platform.principals p ON p.principal_id = c.principal_id \
+                 WHERE c.normalized_username = $1 \
+                   AND c.password_hash IS NOT NULL \
+                   AND p.state = 'active'",
+            )
+            .bind(username.to_lowercase())
+            .fetch_optional(&mut *conn)
+            .await?;
             let Some((principal, hash, version)) = credentials else {
-                drop(connection);
+                drop(conn);
                 // Perform the normal hash work for absent/disabled users too.
                 // This zero-result hash is not a credential or a fallback login.
-                let dummy = PasswordHash::new(
-                    "$argon2id$v=19$m=19456,t=2,\
-                    p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-                )
-                .map_err(|_| AuthError::Unavailable)?;
-                let _ = Argon2::default().verify_password(password.as_bytes(), &dummy);
+                let password_bytes = password.as_bytes().to_vec();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(dummy) = PasswordHash::new(
+                        "$argon2id$v=19$m=19456,t=2,\
+                        p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    ) {
+                        let _ = Argon2::default().verify_password(&password_bytes, &dummy);
+                    }
+                })
+                .await;
                 return Err(AuthError::Denied);
             };
             (session, principal, hash, version)
         };
-        let password_hash = PasswordHash::new(&hash).map_err(|_| AuthError::Unavailable)?;
-        Argon2::default()
-            .verify_password(password.as_bytes(), &password_hash)
-            .map_err(|_| AuthError::Denied)?;
+        let verify_hash = hash.clone();
+        let verify_password = password.as_bytes().to_vec();
+        tokio::task::spawn_blocking(move || {
+            let password_hash =
+                PasswordHash::new(&verify_hash).map_err(|_| AuthError::Unavailable)?;
+            Argon2::default()
+                .verify_password(&verify_password, &password_hash)
+                .map_err(|_| AuthError::Denied)
+        })
+        .await
+        .map_err(|_| AuthError::Unavailable)??;
+
         let input = (&session_id, &principal, version);
         let mutation = Mutation {
             actor: principal.clone(),
@@ -451,62 +533,80 @@ impl SqliteAuthorizationStore {
             request_digest: digest(&input)?,
             session: None,
         };
-        self.mutate(&mutation, "login.local", &input, now, |connection| {
-            let valid: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 \
-                FROM auth_local_credentials c \
-                JOIN auth_principals p ON p.principal_id=c.principal_id \
-                WHERE c.principal_id=?1 \
-                AND c.version=?2 AND c.password_hash=?3 \
-                AND p.state='active')",
-                params![principal, version, hash],
-                |row| row.get(0),
-            )?;
-            if !valid {
-                return Err(AuthError::Denied);
-            }
-            let login_session_id = IdKind::Session.generate();
-            let expires_at = now + i64::from(self.settings.login_lifetime_seconds);
-            connection.execute(
-                "INSERT INTO auth_login_sessions(login_session_id,principal_id,method,\
-                verified_roles_json,observed_at,observation_order,expires_at,\
-                created_at,revision) \
-                VALUES(?1,?2,'local','[]',?3,1,?4,?3,1)",
-                params![login_session_id, principal, now, expires_at],
-            )?;
-            if connection.execute(
-                "UPDATE auth_portal_sessions \
-                SET cookie_hash=?1,login_session_id=?2,expires_at=?3 \
-                WHERE portal_session_id=?4 \
-                AND cookie_hash=?5 AND csrf_hash=?6 \
-                AND expires_at>?7 AND login_session_id IS NULL",
-                params![
-                    replacement_hash,
+        let login_lifetime = i64::from(self.settings.login_lifetime_seconds);
+        self.mutate("login.local", &mutation, &input, now, |tx| {
+            let principal = principal.clone();
+            let hash = hash.clone();
+            let session_id = session_id.clone();
+            let replacement_hash = replacement_hash.clone();
+            let cookie_hash = cookie_hash.clone();
+            let csrf_hash = csrf_hash.clone();
+            Box::pin(async move {
+                let valid: bool = sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                        SELECT 1 FROM trellis_platform.local_credentials c \
+                        JOIN trellis_platform.principals p ON p.principal_id = c.principal_id \
+                        WHERE c.principal_id = $1 AND c.version = $2 \
+                          AND c.password_hash = $3 AND p.state = 'active' \
+                    )",
+                )
+                .bind(&principal)
+                .bind(version)
+                .bind(&hash)
+                .fetch_one(tx.conn())
+                .await?;
+                if !valid {
+                    return Err(AuthError::Denied);
+                }
+                let login_session_id = IdKind::Session.generate();
+                let expires_at = now + login_lifetime;
+                sqlx::query(
+                    "INSERT INTO trellis_platform.login_sessions \
+                     (login_session_id, principal_id, method, verified_roles_json, \
+                      observed_at, observation_order, expires_at, created_at, revision) \
+                     VALUES ($1, $2, 'local', '[]'::jsonb, $3, 1, $4, $3, 1)",
+                )
+                .bind(&login_session_id)
+                .bind(&principal)
+                .bind(now)
+                .bind(expires_at)
+                .execute(tx.conn())
+                .await?;
+                let updated = sqlx::query(
+                    "UPDATE trellis_platform.portal_sessions \
+                     SET cookie_hash = $1, login_session_id = $2, expires_at = $3 \
+                     WHERE portal_session_id = $4 AND cookie_hash = $5 AND csrf_hash = $6 \
+                       AND expires_at > $7 AND login_session_id IS NULL",
+                )
+                .bind(&replacement_hash)
+                .bind(&login_session_id)
+                .bind(expires_at)
+                .bind(&session_id)
+                .bind(&cookie_hash)
+                .bind(&csrf_hash)
+                .bind(now)
+                .execute(tx.conn())
+                .await?
+                .rows_affected();
+                if updated != 1 {
+                    return Err(AuthError::Denied);
+                }
+                Ok(PortalLogin {
+                    session_id,
+                    principal_id: principal,
                     login_session_id,
                     expires_at,
-                    session_id,
-                    cookie_hash,
-                    csrf_hash,
-                    now
-                ],
-            )? != 1
-            {
-                return Err(AuthError::Denied);
-            }
-            Ok(PortalLogin {
-                session_id: session_id.clone(),
-                principal_id: principal.clone(),
-                login_session_id,
-                expires_at,
+                })
             })
         })
+        .await
     }
 
     /// Creates the local account someone chose on the Portal, as `principal`,
     /// while their portal session is still signing in. The caller has already
     /// checked that the app and installation allow it; the person then signs
     /// in as usual.
-    pub(crate) fn portal_local_sign_up(
+    pub(crate) async fn portal_local_sign_up(
         &self,
         cookie: &str,
         csrf: &str,
@@ -515,8 +615,8 @@ impl SqliteAuthorizationStore {
         now: i64,
     ) -> Result<(), AuthError> {
         let username = account.username.to_lowercase();
-        let name = account.name.trim();
-        let email = account.email.trim();
+        let name = account.name.trim().to_owned();
+        let email = account.email.trim().to_owned();
         if username.is_empty()
             || username.len() > 256
             || account.username.trim() != account.username
@@ -525,13 +625,23 @@ impl SqliteAuthorizationStore {
         {
             return Err(AuthError::Invalid("invalid account".into()));
         }
-        let minimum = super::super::sign_in::read(&*self.reader()?)?.password_min_length;
-        let hash = super::super::rpc_users::hash_password(&account.password, minimum.0)?;
+        let minimum = {
+            let mut conn = self.pool().acquire().await?;
+            super::super::sign_in::read(&mut conn)
+                .await?
+                .password_min_length
+        };
+        let password_owned = account.password.clone();
+        let hash = tokio::task::spawn_blocking(move || {
+            super::super::rpc_users::hash_password(&password_owned, minimum.0)
+        })
+        .await
+        .map_err(|_| AuthError::Unavailable)??;
         let cookie_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes()));
         let csrf_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(csrf.as_bytes()));
         let principal = principal.to_owned();
         // Keep the password and its hash out of the audited input.
-        let input = (&username, name, email);
+        let input = (&username, &name, &email);
         let request = trellis_protocol::model::Ulid::generate_for(
             trellis_protocol::model::IdKind::IdempotencyKey,
         );
@@ -541,49 +651,63 @@ impl SqliteAuthorizationStore {
             request_digest: digest(&input)?,
             session: None,
         };
-        self.mutate(&mutation, "portal.signUp", &input, now, |connection| {
-            let signing_in: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM auth_portal_sessions \
-                WHERE cookie_hash=?1 AND csrf_hash=?2 AND expires_at>?3 \
-                AND login_session_id IS NULL)",
-                params![cookie_hash, csrf_hash, now],
-                |row| row.get(0),
-            )?;
-            if !signing_in {
-                return Err(AuthError::Denied);
-            }
-            super::super::rpc_users::insert_user(connection, &principal, now)?;
-            super::super::rpc_users::insert_local_account(
-                connection,
-                &principal,
-                &username,
-                Some(&hash),
-                &trellis_runtime_apis::__types::trellis::AuthUserProfileUpdateRequest {
-                    display_name: Some(trellis_runtime_apis::__types::trellis::AuthName(
-                        name.to_owned(),
-                    )),
-                    given_name: None,
-                    family_name: None,
-                    clear_given_name: None,
-                    clear_family_name: None,
-                    email: (!email.is_empty()).then(|| email.to_owned()),
-                    clear_email: None,
-                    picture_provider_id: None,
-                    use_gravatar: None,
-                    expected_revision: trellis_runtime_apis::__types::trellis::AuthRevision(
-                        1u64.into(),
-                    ),
-                    idempotency_key: request.into(),
-                    extra: Default::default(),
-                },
-                now,
-            )
+        self.mutate("portal.signUp", &mutation, &input, now, |tx| {
+            let cookie_hash = cookie_hash.clone();
+            let csrf_hash = csrf_hash.clone();
+            let principal = principal.clone();
+            let username = username.clone();
+            let hash = hash.clone();
+            let name = name.clone();
+            let email = email.clone();
+            Box::pin(async move {
+                let signing_in: bool = sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                        SELECT 1 FROM trellis_platform.portal_sessions \
+                        WHERE cookie_hash = $1 AND csrf_hash = $2 AND expires_at > $3 \
+                          AND login_session_id IS NULL \
+                    )",
+                )
+                .bind(&cookie_hash)
+                .bind(&csrf_hash)
+                .bind(now)
+                .fetch_one(tx.conn())
+                .await?;
+                if !signing_in {
+                    return Err(AuthError::Denied);
+                }
+                super::super::rpc_users::insert_user(tx.conn(), &principal, now).await?;
+                super::super::rpc_users::insert_local_account(
+                    tx.conn(),
+                    &principal,
+                    &username,
+                    Some(&hash),
+                    &trellis_runtime_apis::__types::trellis::AuthUserProfileUpdateRequest {
+                        display_name: Some(trellis_runtime_apis::__types::trellis::AuthName(name)),
+                        given_name: None,
+                        family_name: None,
+                        clear_given_name: None,
+                        clear_family_name: None,
+                        email: (!email.is_empty()).then_some(email),
+                        clear_email: None,
+                        picture_provider_id: None,
+                        use_gravatar: None,
+                        expected_revision: trellis_runtime_apis::__types::trellis::AuthRevision(
+                            1u64.into(),
+                        ),
+                        idempotency_key: request.into(),
+                        extra: Default::default(),
+                    },
+                    now,
+                )
+                .await
+            })
         })
+        .await
     }
 
     /// Reads a current authenticated portal session. Logout and principal
     /// disablement invalidate cookies without relying on browser cleanup.
-    pub(crate) fn portal_login(
+    pub(crate) async fn portal_login(
         &self,
         cookie: &str,
         csrf: &str,
@@ -591,63 +715,62 @@ impl SqliteAuthorizationStore {
     ) -> Result<PortalLogin, AuthError> {
         let cookie_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes()));
         let csrf_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(csrf.as_bytes()));
-        let connection = self.reader()?;
-        connection
-            .query_row(
-                "SELECT p.portal_session_id,l.principal_id,l.login_session_id,\
-                l.expires_at \
-                FROM auth_portal_sessions p \
-                JOIN auth_login_sessions l ON l.login_session_id=p.login_session_id \
-                JOIN auth_principals u ON u.principal_id=l.principal_id \
-                WHERE p.cookie_hash=?1 \
-                AND p.csrf_hash=?2 AND p.expires_at>?3 \
-                AND l.expires_at>?3 \
-                AND l.revoked_at IS NULL \
-                AND u.state='active'",
-                params![cookie_hash, csrf_hash, now],
-                |row| {
-                    Ok(PortalLogin {
-                        session_id: row.get(0)?,
-                        principal_id: row.get(1)?,
-                        login_session_id: row.get(2)?,
-                        expires_at: row.get(3)?,
-                    })
-                },
-            )
-            .optional()?
-            .ok_or(AuthError::Denied)
+        let mut conn = self.pool().acquire().await?;
+        let row: Option<(String, String, String, i64)> = sqlx::query_as(
+            "SELECT p.portal_session_id, l.principal_id, l.login_session_id, l.expires_at \
+             FROM trellis_platform.portal_sessions p \
+             JOIN trellis_platform.login_sessions l ON l.login_session_id = p.login_session_id \
+             JOIN trellis_platform.principals u ON u.principal_id = l.principal_id \
+             WHERE p.cookie_hash = $1 AND p.csrf_hash = $2 AND p.expires_at > $3 \
+               AND l.expires_at > $3 AND l.revoked_at IS NULL AND u.state = 'active'",
+        )
+        .bind(&cookie_hash)
+        .bind(&csrf_hash)
+        .bind(now)
+        .fetch_optional(&mut *conn)
+        .await?;
+        row.map(
+            |(session_id, principal_id, login_session_id, expires_at)| PortalLogin {
+                session_id,
+                principal_id,
+                login_session_id,
+                expires_at,
+            },
+        )
+        .ok_or(AuthError::Denied)
     }
 
     /// Whether `cookie` still names a live login, whatever CSRF token came
     /// with it. A sign-out refused for its CSRF token is then not one with no
     /// login left to end.
-    pub(crate) fn portal_cookie_signed_in(
+    pub(crate) async fn portal_cookie_signed_in(
         &self,
         cookie: &str,
         now: i64,
     ) -> Result<bool, AuthError> {
         let cookie_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes()));
-        Ok(self
-            .reader()?
-            .query_row(
-                "SELECT 1 FROM auth_portal_sessions p \
-                JOIN auth_login_sessions l ON l.login_session_id=p.login_session_id \
-                JOIN auth_principals u ON u.principal_id=l.principal_id \
-                WHERE p.cookie_hash=?1 AND p.expires_at>?2 \
-                AND l.expires_at>?2 AND l.revoked_at IS NULL \
-                AND u.state='active'",
-                params![cookie_hash, now],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
+        let mut conn = self.pool().acquire().await?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                SELECT 1 FROM trellis_platform.portal_sessions p \
+                JOIN trellis_platform.login_sessions l ON l.login_session_id = p.login_session_id \
+                JOIN trellis_platform.principals u ON u.principal_id = l.principal_id \
+                WHERE p.cookie_hash = $1 AND p.expires_at > $2 \
+                  AND l.expires_at > $2 AND l.revoked_at IS NULL AND u.state = 'active' \
+            )",
+        )
+        .bind(&cookie_hash)
+        .bind(now)
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok(exists)
     }
 
     /// Gives the live login `cookie` names a new CSRF token, for a browser
     /// that kept its login cookie but lost the CSRF cookie and so could not
     /// sign out. The old token stops working. Returns the new token and when
     /// the Portal session expires; a cookie naming no live login is refused.
-    pub(crate) fn portal_renew_csrf(
+    pub(crate) async fn portal_renew_csrf(
         &self,
         cookie: &str,
         now: i64,
@@ -658,27 +781,34 @@ impl SqliteAuthorizationStore {
         let mut secret = [0u8; 32];
         getrandom::fill(&mut secret).map_err(|_| AuthError::Unavailable)?;
         let csrf = URL_SAFE_NO_PAD.encode(secret);
-        let expires_at = self.transaction(|connection| {
-            connection
-                .query_row(
-                    "UPDATE auth_portal_sessions SET csrf_hash=?1 \
-                    WHERE cookie_hash=?2 AND expires_at>?3 \
-                    AND login_session_id IN (SELECT l.login_session_id \
-                        FROM auth_login_sessions l \
-                        JOIN auth_principals u ON u.principal_id=l.principal_id \
-                        WHERE l.expires_at>?3 AND l.revoked_at IS NULL \
-                        AND u.state='active') \
-                    RETURNING expires_at",
-                    params![
-                        URL_SAFE_NO_PAD.encode(Sha256::digest(csrf.as_bytes())),
-                        URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes())),
-                        now
-                    ],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?
-                .ok_or(AuthError::Denied)
-        })?;
+        let csrf_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(csrf.as_bytes()));
+        let cookie_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes()));
+        let expires_at = self
+            .transaction("portal_renew_csrf", |tx| {
+                let csrf_hash = csrf_hash.clone();
+                let cookie_hash = cookie_hash.clone();
+                Box::pin(async move {
+                    let row: Option<i64> = sqlx::query_scalar(
+                        "UPDATE trellis_platform.portal_sessions \
+                         SET csrf_hash = $1 \
+                         WHERE cookie_hash = $2 AND expires_at > $3 \
+                           AND login_session_id IN ( \
+                               SELECT l.login_session_id \
+                               FROM trellis_platform.login_sessions l \
+                               JOIN trellis_platform.principals u ON u.principal_id = l.principal_id \
+                               WHERE l.expires_at > $3 AND l.revoked_at IS NULL AND u.state = 'active' \
+                           ) \
+                         RETURNING expires_at",
+                    )
+                    .bind(&csrf_hash)
+                    .bind(&cookie_hash)
+                    .bind(now)
+                    .fetch_optional(tx.conn())
+                    .await?;
+                    row.ok_or(AuthError::Denied)
+                })
+            })
+            .await?;
         Ok((csrf, expires_at))
     }
 }

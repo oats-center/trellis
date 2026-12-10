@@ -108,10 +108,11 @@ done < <(jq -r '.executables[]' "$manifest")
 echo "artifact manifest verified: $(jq -r '"source=\(.source_sha) version=\(.version) target=\(.target)"' "$manifest")"
 
 # 2. Require the bundle's own executables; never inherit ambient discovery.
-unset TRELLIS_TEST_CLI_BIN TRELLIS_TEST_SERVER_BIN TRELLIS_TEST_NATS_BIN
+unset TRELLIS_TEST_CLI_BIN TRELLIS_TEST_SERVER_BIN TRELLIS_TEST_NATS_BIN TRELLIS_TEST_POSTGRES_DIR
 export TRELLIS_TEST_NATS_BIN="$bundle/nats/nats-server"
 export TRELLIS_TEST_CLI_BIN="$bundle/native/trellis"
 export TRELLIS_TEST_SERVER_BIN="$bundle/native/trellis-server"
+export TRELLIS_TEST_POSTGRES_DIR="$bundle/postgres"
 
 # 3. Extract the staged archives with traversal/absolute-path checks.
 mkdir -p "$work/packages"

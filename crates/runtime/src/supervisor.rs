@@ -1,4 +1,4 @@
-#![cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+#![cfg(feature = "nats-leases")]
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -16,14 +16,13 @@ use tokio_util::task::AbortOnDropHandle;
 // still lets the server finish within this one.
 const HTTP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBSYSTEM_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
-pub(crate) const OWNERSHIP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const NATS_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 use crate::leases::{LeaseError, LeaseKey};
-use crate::ownership::{OwnerContext, OwnerGroup, RuntimeOwnership};
+use crate::ownership::{OwnerGroup, RuntimeOwnership};
 use crate::resources::{stream_is_compatible, ExpectedRuntimeResources};
 use crate::shutdown::StopHandle;
-use crate::storage::{RuntimeStores, StoreError};
+use crate::storage::StoreError;
 use crate::{
     events, health, jobs, platform, RuntimeConfig, RuntimeMode, ServerError, SubsystemName,
 };
@@ -137,29 +136,20 @@ pub async fn check(
             return Ok(report);
         }
     };
-    let stores = match RuntimeStores::from_config(&config, mode) {
-        Ok(stores) => stores,
+    let pool = match crate::storage::connect(&config).await {
+        Ok(pool) => {
+            report.push(
+                "postgres",
+                RuntimeCheckStatus::Ok,
+                "PostgreSQL 18+ connection and version check succeeded",
+            );
+            pool
+        }
         Err(error) => {
-            report.push("migrations", RuntimeCheckStatus::Error, error.to_string());
+            report.push("postgres", RuntimeCheckStatus::Error, error.to_string());
             return Ok(report);
         }
     };
-    match stores.check_all() {
-        Ok(()) => report.push(
-            "migrations",
-            RuntimeCheckStatus::Ok,
-            "configured databases accept all pending migrations on temporary copies",
-        ),
-        Err(error) => {
-            let status = match error {
-                StoreError::MissingSqlite { .. } => RuntimeCheckStatus::Missing,
-                StoreError::SqliteSnapshotChanged { .. } => RuntimeCheckStatus::Error,
-                _ => RuntimeCheckStatus::Incompatible,
-            };
-            report.push("migrations", status, error.to_string());
-            return Ok(report);
-        }
-    }
     let nats = match config.resolve_nats_runtime_with(nats_servers) {
         Ok(nats) => nats,
         Err(error) => {
@@ -268,32 +258,40 @@ pub async fn check(
             RuntimeCheckStatus::Ok,
             "configured OAuth storage custody is valid",
         );
-        if stores.platform()?.exists() {
-            let (platform, store_config, account) = (
-                stores.platform()?.clone(),
-                config.clone(),
-                keys.target_account().to_owned(),
-            );
-            let issuer = crate::platform::auth::blocking(move || {
-                let auth_store = crate::platform::auth::SqliteAuthorizationStore::open_read_only(
-                    &platform,
-                    &store_config,
-                    &account,
-                )?;
-                Ok::<_, RuntimeError>(auth_store.runtime_authorization_trust())
-            })
-            .await?;
-            match issuer {
-                Ok(_) => report.push(
-                    "authorization.issuer_record",
-                    RuntimeCheckStatus::Ok,
-                    "configured public issuer key is retained and active",
-                ),
-                Err(crate::platform::auth::AuthError::Denied) => report.push(
-                    "authorization.issuer_record",
-                    RuntimeCheckStatus::Incompatible,
-                    "configured issuer is not the active retained signing key",
-                ),
+        let has_issuers: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                SELECT 1 FROM information_schema.tables \
+                WHERE table_schema = 'trellis_platform' AND table_name = 'authorization_issuers' \
+            )",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(false);
+        if has_issuers {
+            match crate::platform::auth::PostgresAuthorizationStore::open(
+                pool.clone(),
+                &config,
+                keys.target_account(),
+            )
+            .await
+            {
+                Ok(auth_store) => match auth_store.runtime_authorization_trust().await {
+                    Ok(_) => report.push(
+                        "authorization.issuer_record",
+                        RuntimeCheckStatus::Ok,
+                        "configured public issuer key is retained and active",
+                    ),
+                    Err(crate::platform::auth::AuthError::Denied) => report.push(
+                        "authorization.issuer_record",
+                        RuntimeCheckStatus::Incompatible,
+                        "configured issuer is not the active retained signing key",
+                    ),
+                    Err(error) => report.push(
+                        "authorization.issuer_record",
+                        RuntimeCheckStatus::Error,
+                        error.to_string(),
+                    ),
+                },
                 Err(error) => report.push(
                     "authorization.issuer_record",
                     RuntimeCheckStatus::Error,
@@ -409,57 +407,6 @@ pub(crate) async fn connect_nats(
 /// or work that fails the same way every time, such as a migration whose
 /// checksum differs, ends startup with a message naming the work. So does `stopping`, which ends
 /// the wait at once.
-enum BlockingStepError<E> {
-    Inner(E),
-    Join(String),
-}
-
-impl<E: std::fmt::Display> std::fmt::Display for BlockingStepError<E> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Inner(error) => error.fmt(formatter),
-            Self::Join(error) => formatter.write_str(error),
-        }
-    }
-}
-
-impl<E: crate::storage::ClassifiedFailure> crate::storage::ClassifiedFailure
-    for BlockingStepError<E>
-{
-    fn storage_failure(&self) -> crate::storage::Failure {
-        match self {
-            Self::Inner(error) => error.storage_failure(),
-            Self::Join(_) => crate::storage::Failure::Permanent,
-        }
-    }
-}
-
-/// Retries synchronous storage work on Tokio's blocking pool while the
-/// database is transiently locked or unavailable.
-pub(crate) async fn until_stored_blocking<T, E, F>(
-    stopping: &StopHandle,
-    work: &str,
-    step: F,
-) -> Result<T, RuntimeError>
-where
-    T: Send + 'static,
-    E: crate::storage::ClassifiedFailure + Send + 'static,
-    F: Fn() -> Result<T, E> + Send + Sync + 'static,
-{
-    let step = Arc::new(step);
-    until_stored(stopping, work, move || {
-        let step = Arc::clone(&step);
-        async move {
-            match crate::blocking::spawn(move || step()).await {
-                Ok(Ok(value)) => Ok(value),
-                Ok(Err(error)) => Err(BlockingStepError::Inner(error)),
-                Err(error) => Err(BlockingStepError::Join(error.to_string())),
-            }
-        }
-    })
-    .await
-}
-
 pub(crate) async fn until_stored<T, E, F>(
     stopping: &StopHandle,
     work: &str,
@@ -718,12 +665,10 @@ pub(crate) struct RuntimeContext {
     reset_admin: std::sync::atomic::AtomicBool,
     /// Optional replacement for the configured NATS endpoints (managed local NATS).
     pub(crate) nats_override: Option<NatsEndpointOverride>,
-    /// SQLite stores opened for the selected subsystems.
-    pub(crate) stores: RuntimeStores,
+    /// Shared PostgreSQL 18+ connection pool for this replica.
+    pub(crate) pool: sqlx::PgPool,
     /// Trellis-account runtime NATS client shared by built-in subsystems.
     pub(crate) trellis_nats: async_nats::Client,
-    /// Owner contexts for the groups this process currently owns.
-    owners: std::sync::Mutex<BTreeMap<OwnerGroup, OwnerContext>>,
     /// Routes the starting platform registers, before they are served.
     http_router: std::sync::Mutex<axum::Router>,
     /// Routes of the running platform, served by the process-wide listener.
@@ -731,11 +676,11 @@ pub(crate) struct RuntimeContext {
     /// Whether this process serves, and why work stands by, reported by
     /// every listener's `/readyz`.
     pub(crate) http_ready: Arc<crate::Readiness>,
-    /// The runtime lease bucket, which diagnostics inspect.
+    /// The runtime lease bucket, which diagnostics and single-writer projectors use.
     pub(crate) leases: crate::leases::LeaseManager,
     /// The running platform's aggregate store; other modes may only read provisioned identity.
     pub(crate) authorization_store:
-        std::sync::Mutex<Option<Arc<crate::platform::auth::SqliteAuthorizationStore>>>,
+        std::sync::Mutex<Option<Arc<crate::platform::auth::PostgresAuthorizationStore>>>,
     /// Running workspace tenant cells coordinator, populated by Platform startup.
     pub(crate) tenant_cells: Arc<std::sync::RwLock<Option<crate::tenant_cells::TenantCells>>>,
     /// Per-role delivery slots for built-in live provider owners.
@@ -758,16 +703,6 @@ impl std::fmt::Debug for RuntimeContext {
 }
 
 impl RuntimeContext {
-    pub(crate) fn owner(&self, group: OwnerGroup) -> Result<OwnerContext, RuntimeError> {
-        self.owners
-            .lock()
-            .ok()
-            .and_then(|owners| owners.get(&group).cloned())
-            .ok_or(RuntimeError::OwnerContextMissing {
-                subsystem: group.subsystem(),
-            })
-    }
-
     /// Whether this platform start rotates the first-administrator flow; true once per process.
     pub(crate) fn take_reset_admin(&self) -> bool {
         self.reset_admin
@@ -978,21 +913,19 @@ pub async fn run_with_stop(
         stop.as_ref().is_some_and(StopHandle::is_stopped)
     })
     .await?;
-    // Nothing is created or changed on disk or on the broker (migrations,
-    // leases, streams) until schema and built-in compatibility are verified
-    // and the broker is confirmed to belong to this installation.
-    let stores = RuntimeStores::from_config(&config, options.mode)?;
+    // Nothing is created or changed on the database or broker (migrations,
+    // leases, streams) until PostgreSQL connectivity, version >= 18, built-in
+    // compatibility, and broker identity are verified.
     let startup_stop = stop.clone().unwrap_or_default();
-    // Another process can hold a database's lock while the server starts,
-    // such as a backup or an operator's query; startup waits for it.
-    let check_stores = stores.clone();
-    until_stored_blocking(&startup_stop, "Startup schema check", move || {
-        check_stores.check_compatibility()
-    })
-    .await?;
-    crate::platform::preflight_builtin_upgrades(&config, options.mode, &stores, &startup_stop)
+    let pool = crate::storage::connect(&config).await?;
+    crate::platform::preflight_builtin_upgrades(&config, options.mode, &pool, &startup_stop)
         .await?;
-    if !crate::platform::confirm_broker(&config, &stores, &trellis_nats, || {
+    let confirm_pool = options
+        .mode
+        .subsystems()
+        .contains(&SubsystemName::Platform)
+        .then_some(&pool);
+    if !crate::platform::confirm_broker(&config, confirm_pool, &trellis_nats, || {
         stop.as_ref().is_some_and(StopHandle::is_stopped)
     })
     .await?
@@ -1117,6 +1050,48 @@ pub async fn run_with_stop(
             | trellis_runtime_support::Halted::Unusable(error),
         ) => return Err(error),
     }
+    // Under a short startup bootstrap lease, apply PostgreSQL migrations for
+    // this mode and bind the broker to the installation.
+    if crate::ownership::with_bootstrap_lease(
+        &manager,
+        "bootstrap.broker_reconcile",
+        &startup_stop,
+        || async {
+            crate::storage::migrate_for_mode(&pool, options.mode).await?;
+            if options.mode.subsystems().contains(&SubsystemName::Platform) {
+                crate::platform::bind_broker(&config, &pool, &trellis_nats).await?;
+                if let Some(ca_path) = config
+                    .tls
+                    .as_ref()
+                    .and_then(|tls| tls.generated_ca_certificate.as_deref())
+                {
+                    let keys = crate::platform::callout_keys(&config)?;
+                    let auth_store = crate::platform::auth::PostgresAuthorizationStore::open(
+                        pool.clone(),
+                        &config,
+                        keys.target_account(),
+                    )
+                    .await?;
+                    let tls_dir = ca_path.parent().unwrap_or(std::path::Path::new("."));
+                    crate::tls::sync_generated_tls_from_postgres(
+                        &auth_store,
+                        tls_dir,
+                        &crate::installation::generated_ca_name(&config),
+                        &crate::installation::generated_hosts(&config),
+                        time::Duration::days(7),
+                    )
+                    .await?;
+                }
+            }
+            Ok(())
+        },
+    )
+    .await?
+    .is_none()
+    {
+        tracing::info!("runtime stop requested before startup finished");
+        return Ok(());
+    }
     let listener = crate::bind_http_listener(&config).await?;
     let origin = url::Url::parse(&config.public_origin()).map_err(|error| {
         RuntimeError::Config(crate::ConfigError::InvalidPublicOrigin {
@@ -1130,9 +1105,8 @@ pub async fn run_with_stop(
         mode: options.mode,
         reset_admin: std::sync::atomic::AtomicBool::new(options.reset_admin),
         nats_override: options.nats_override,
-        stores,
+        pool,
         trellis_nats: trellis_nats.clone(),
-        owners: std::sync::Mutex::default(),
         http_router: std::sync::Mutex::new(axum::Router::new()),
         platform_router: Arc::default(),
         http_ready,
@@ -1147,6 +1121,7 @@ pub async fn run_with_stop(
     tracing::info!("runtime shutdown finished; flushing NATS");
     let flush_result = bounded_flush(trellis_nats.flush(), NATS_FLUSH_TIMEOUT).await;
     tracing::info!("runtime NATS flush finished");
+    context.pool.close().await;
     preserve_primary(result, Ok(()), flush_result)
 }
 
@@ -1334,17 +1309,15 @@ fn application_router(context: &RuntimeContext) -> axum::Router {
     }
 }
 
-/// Runs one owner group for the life of the process: owns its lease, runs its
-/// work, and after losing the lease stands by to take it back.
+/// Runs one subsystem active-active on this replica for the life of the process.
+/// Single-writer JetStream projectors inside each subsystem manage their own
+/// per-`(tenant_id, stream)` NATS KV leases without blocking HTTP or RPC traffic.
 async fn run_group(
     context: Arc<RuntimeContext>,
-    manager: crate::leases::LeaseManager,
+    _manager: crate::leases::LeaseManager,
     group: OwnerGroup,
     stop: StopHandle,
 ) -> Result<(), RuntimeError> {
-    let subsystem = group.subsystem();
-    // The platform starts first, as other roles prepare their providers through
-    // it; once it runs or stands by, they start whichever way it went.
     if group != OwnerGroup::Platform && context.mode.subsystems().contains(&SubsystemName::Platform)
     {
         tokio::select! {
@@ -1352,46 +1325,15 @@ async fn run_group(
             () = stop.stopped() => return Ok(()),
         }
     }
-    loop {
-        let Some(mut ownership) =
-            RuntimeOwnership::acquire_when_free(&manager, &[group], &stop, |reason| {
-                context.groups.stand_by(group, reason);
-            })
-            .await
-        else {
-            return Ok(());
-        };
-        context.groups.set(group, GroupState::Starting);
-        // The owned group is a large state machine; on the heap it leaves this
-        // task's future and debug stack frames small.
-        let result = Box::pin(run_owned_group(&context, group, &mut ownership, &stop)).await;
-        tracing::info!(%subsystem, "runtime subsystem stopped; releasing its ownership");
-        let release = ownership.shutdown().await;
-        match result {
-            Err(
-                lost @ (RuntimeError::OwnerRenewal { .. }
-                | RuntimeError::OwnerRenewalRoundTimeout { .. }),
-            ) if !stop.is_stopped() => {
-                tracing::warn!(
-                    %subsystem,
-                    error = %lost,
-                    "runtime lost ownership of this work; it stopped and stands by to resume"
-                );
-                if let Err(release) = release {
-                    tracing::warn!(error = %release, "runtime ownership release also failed");
-                }
-            }
-            result => return preserve_primary(result, release, Ok(())),
-        }
-    }
+    context.groups.set(group, GroupState::Starting);
+    Box::pin(run_active_group(&context, group, &stop)).await
 }
 
-/// Starts one owned group's subsystem and built-in provider, runs them until
-/// the lease is lost, the process stops, or the subsystem fails, and stops them.
-async fn run_owned_group(
+/// Starts one subsystem and its built-in live provider active-active on this replica,
+/// running until the process stops or the subsystem fails.
+async fn run_active_group(
     context: &RuntimeContext,
     group: OwnerGroup,
-    ownership: &mut RuntimeOwnership,
     stop: &StopHandle,
 ) -> Result<(), RuntimeError> {
     let subsystem = group.subsystem();
@@ -1401,89 +1343,28 @@ async fn run_owned_group(
         OwnerGroup::Health => crate::platform::LiveProviderRole::Health,
         OwnerGroup::Events => crate::platform::LiveProviderRole::Events,
     };
-    if let Ok(mut owners) = context.owners.lock() {
-        owners.extend(ownership.contexts());
-    }
-    // Each subsystem's migrations, broker binding, and startup run only while
-    // this runtime owns its group's lease. Built on the heap in this closure's
-    // own frame so it adds nothing to this body's debug stack frame.
-    type Starting<'a> =
-        Pin<Box<dyn Future<Output = Result<SubsystemHandle, RuntimeError>> + Send + 'a>>;
-    let start = || -> Starting<'_> {
-        Box::pin(async move {
-            if group == OwnerGroup::Platform {
-                crate::platform::preflight_builtin_upgrades(
-                    &context.config,
-                    context.mode,
-                    &context.stores,
-                    stop,
-                )
-                .await?;
-                let platform_stores = context.stores.clone();
-                until_stored_blocking(stop, "Platform migrations", move || {
-                    platform_stores.migrate_group(OwnerGroup::Platform)
-                })
-                .await?;
-                crate::platform::bind_broker(
-                    &context.config,
-                    &context.stores,
-                    &context.trellis_nats,
-                )
-                .await?;
-            } else {
-                let group_stores = context.stores.clone();
-                until_stored_blocking(stop, "Subsystem migrations", move || {
-                    group_stores.migrate_group(group)
-                })
-                .await?;
-            }
-            match subsystem {
-                SubsystemName::Platform => platform::start(context).await,
-                SubsystemName::Jobs => jobs::start(context).await,
-                SubsystemName::Health => health::start(context).await,
-                SubsystemName::Events => events::start(context).await,
-            }
-        })
+    let started = match subsystem {
+        SubsystemName::Platform => platform::start(context).await,
+        SubsystemName::Jobs => jobs::start(context).await,
+        SubsystemName::Health => health::start(context).await,
+        SubsystemName::Events => events::start(context).await,
     };
-    let started = start().await;
     let mut handle = match started {
         Ok(handle) => handle,
-        // A stop during startup, as while it waits for a locked database,
-        // ends the work like a stop after it.
         Err(error) if stop.is_stopped() => {
             tracing::info!(%subsystem, %error, "runtime stopped before this work started");
-            if let Ok(mut owners) = context.owners.lock() {
-                owners.remove(&group);
-            }
             return Ok(());
         }
-        Err(error) => {
-            if let Ok(mut owners) = context.owners.lock() {
-                owners.remove(&group);
-            }
-            // Work that failed to start because its lease went first stands by.
-            return Err(ownership.renewal_failure_now().unwrap_or(error));
-        }
+        Err(error) => return Err(error),
     };
     if group == OwnerGroup::Platform {
         context.serve_platform_routes(Some(context.take_http_router()?));
     }
     let serving = handle.serving.take();
     let mut handles = vec![handle];
-    // A role other than the platform waits out Auth that cannot admit its
-    // built-in provider, as when Auth stops serving or moves to another
-    // server, and stands by until it can. Any other bootstrap failure fails the
-    // group, never a dispatch-time fallback. The platform connects no live
-    // provider of its own: nothing would hold a second connection, whose
-    // session would only linger in Auth. Its service runtime, which the
-    // subsystem started, serves the platform's APIs, State among them. The
-    // platform runs once that runtime serves, so the server is never ready
-    // while they do not answer.
     let bootstrap = async {
         if group == OwnerGroup::Platform {
             if let Some(serving) = serving {
-                // A runtime that ends before it serves ends the subsystem,
-                // which the select reports.
                 if serving.await.is_err() {
                     std::future::pending::<()>().await;
                 }
@@ -1495,15 +1376,13 @@ async fn run_owned_group(
         loop {
             match bootstrap_live_provider(context, role).await {
                 Err(RuntimeError::AuthUnavailable(reason)) => {
-                    // Equal jitter keeps roles that failed together from
-                    // retrying together.
                     let delay = backoff.failed();
                     let wait = delay - delay.mul_f64(rand::random_range(0.0..0.5));
                     tracing::warn!(
                         %subsystem,
                         error = %reason,
                         retry_in_ms = wait.as_millis(),
-                        "Auth cannot admit this work's built-in provider yet; it stands by"
+                        "Auth cannot admit this work's built-in provider yet; retrying"
                     );
                     context.groups.stand_by(
                         group,
@@ -1517,12 +1396,7 @@ async fn run_owned_group(
     };
     let bootstrap_failure = tokio::select! {
         biased;
-        lost = ownership.wait_for_renewal_failure() => {
-            Some((Err(lost), RuntimeStopCause::OwnershipLost))
-        }
         () = stop.stopped() => Some((Ok(()), RuntimeStopCause::Signal)),
-        // The work can fail while its provider waits for Auth; it then gives
-        // up its lease rather than holding it with nothing running.
         (index, task_result) = wait_for_subsystem(&mut handles), if !handles.is_empty() => {
             let error = subsystem_failure(
                 &mut handles,
@@ -1547,7 +1421,7 @@ async fn run_owned_group(
                 server,
                 &mut handles,
                 signal,
-                ownership.wait_for_renewal_failure(),
+                std::future::pending(),
                 &context.groups.components,
                 &[component_label(subsystem)],
             )
@@ -1556,28 +1430,16 @@ async fn run_owned_group(
         }
     };
     tracing::info!(%subsystem, ?cause, "runtime subsystem stopping");
-    if cause == RuntimeStopCause::OwnershipLost {
-        let reason = match &primary {
-            Err(error) => format!("this work lost its lease: {error}"),
-            Ok(()) => "this work lost its lease".to_owned(),
-        };
-        context.groups.stand_by(group, reason);
-    }
     if group == OwnerGroup::Platform {
         context.serve_platform_routes(None);
         if let Ok(mut store) = context.authorization_store.lock() {
             *store = None;
         }
     }
-    // Work whose lease is gone stops at once; otherwise it stops cooperatively.
-    let stopped = if cause == RuntimeStopCause::OwnershipLost {
-        abort_subsystems(&mut handles).await
-    } else {
-        for handle in &handles {
-            handle.stop.stop();
-        }
-        join_subsystems(&mut handles, SUBSYSTEM_SHUTDOWN_TIMEOUT).await
-    };
+    for handle in &handles {
+        handle.stop.stop();
+    }
+    let stopped = join_subsystems(&mut handles, SUBSYSTEM_SHUTDOWN_TIMEOUT).await;
     // The provider's detached ingress can still hold clients, so it closes
     // before the lease is released.
     let provider = tokio::time::timeout(
@@ -1590,9 +1452,6 @@ async fn run_owned_group(
             "built-in provider transport shutdown timed out".into(),
         ))
     });
-    if let Ok(mut owners) = context.owners.lock() {
-        owners.remove(&group);
-    }
     preserve_run_primary(primary, preserve_run_primary(stopped, provider))
 }
 
@@ -1651,10 +1510,7 @@ async fn bootstrap_live_provider(
     // deployment; the installation's generated CA issues both certificates.
     let root_certificates: Vec<_> = nats.ca_certificate.iter().cloned().collect();
     let mut trust = match store {
-        Some(store) => {
-            let store = store.clone();
-            crate::platform::auth::blocking(move || store.runtime_authorization_trust()).await?
-        }
+        Some(store) => store.runtime_authorization_trust().await?,
         None => {
             let origin = context.config.public_origin();
             trellis_rs::auth::discover_native_oauth(&origin, &root_certificates)
@@ -1806,37 +1662,6 @@ where
     }
 }
 
-async fn abort_subsystems(handles: &mut [SubsystemHandle]) -> Result<(), RuntimeError> {
-    for handle in handles.iter() {
-        handle.join.abort();
-    }
-
-    let mut first_error = None;
-    for handle in handles {
-        let subsystem = handle.name;
-        match (&mut handle.join).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                if first_error.is_some() {
-                    tracing::error!(error = %error, "additional runtime subsystem shutdown failed");
-                } else {
-                    first_error = Some(error);
-                }
-            }
-            Err(source) if source.is_cancelled() => {}
-            Err(source) => {
-                let error = RuntimeError::SubsystemTask { subsystem, source };
-                if first_error.is_some() {
-                    tracing::error!(error = %error, "additional runtime subsystem shutdown failed");
-                } else {
-                    first_error = Some(error);
-                }
-            }
-        }
-    }
-    first_error.map_or(Ok(()), Err)
-}
-
 async fn join_subsystems(
     handles: &mut [SubsystemHandle],
     timeout: Duration,
@@ -1906,8 +1731,10 @@ mod tests {
             mode = \"proxy\"\ntrusted_proxies = [\"10.0.0.0/8\"]",
             "public_origin = \"http://localhost:3000\"\nbind_address = \"0.0.0.0\"",
         ] {
-            let config =
-                RuntimeConfig::from_toml_str(&format!("[http]\n{http}\n")).expect("parse config");
+            let config = RuntimeConfig::from_toml_str(&format!(
+                "[storage]\nurl = \"postgres://trellis:secret@127.0.0.1:5432/trellis\"\n[http]\n{http}\n"
+            ))
+            .expect("parse config");
             let error = run_with_stop(
                 RuntimeOptions {
                     mode: RuntimeMode::All,
@@ -2047,30 +1874,6 @@ mod tests {
                 subsystem: SubsystemName::Jobs
             }
         ));
-        assert!(dropped.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn ownership_loss_aborts_a_subsystem_that_would_not_stop() {
-        let dropped = Arc::new(AtomicBool::new(false));
-        let marker = DropMarker(Arc::clone(&dropped));
-        let join = tokio::spawn(async move {
-            let _marker = marker;
-            std::future::pending::<Result<(), RuntimeError>>().await
-        });
-
-        tokio::time::timeout(
-            Duration::from_millis(100),
-            abort_subsystems(&mut [SubsystemHandle {
-                name: SubsystemName::Jobs,
-                stop: StopHandle::new(),
-                join: AbortOnDropHandle::new(join),
-                serving: None,
-            }]),
-        )
-        .await
-        .expect("ownership loss must abort the subsystem immediately")
-        .expect("an aborted subsystem is not a shutdown failure");
         assert!(dropped.load(Ordering::SeqCst));
     }
 

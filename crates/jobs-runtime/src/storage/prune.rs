@@ -1,87 +1,136 @@
-//! Settled-job retention pruning for [`SqliteJobsStore`].
+//! Settled-job retention pruning for [`JobsStore`].
 
-use rusqlite::params;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use super::projector::{fts_row_for_job, replace_fts_row};
-use super::{SqliteJobsStore, SqliteJobsStoreError};
+use super::{u64_to_i64, JobsStore, JobsStoreError};
 
-impl SqliteJobsStore {
-    /// Only completed, cancelled, expired, skipped, stale and dismissed jobs
-    /// are removed. Failed and dead jobs stay, because retry and replay
-    /// publish their payload from this row, and so does every job still
-    /// running. Returns how many jobs were removed; fewer than `batch` means
-    /// none older remain.
-    pub fn prune_settled_jobs(
+impl JobsStore {
+    /// Removes up to `batch` settled jobs last changed before `cutoff`, along
+    /// with their timeline, metadata, lineage, and wait rows, and drops error
+    /// aggregates and worker presence records last seen before `cutoff`.
+    ///
+    /// Only `completed`, `cancelled`, `expired`, `skipped`, `stale`, and
+    /// `dismissed` jobs are removed. `failed` and `dead` jobs stay because
+    /// retry and replay publish their payload from this row, and active/pending
+    /// jobs stay while running. Returns how many jobs were removed; fewer than
+    /// `batch` means no older settled jobs remain.
+    pub async fn prune_settled_jobs(
         &self,
         cutoff: OffsetDateTime,
         batch: u64,
-    ) -> Result<u64, SqliteJobsStoreError> {
+    ) -> Result<u64, JobsStoreError> {
         let cutoff_ns = i64::try_from(cutoff.unix_timestamp_nanos()).map_err(|_| {
-            SqliteJobsStoreError::Validation {
+            JobsStoreError::Validation {
                 field: "cutoff",
                 details: "outside the representable range".to_owned(),
             }
         })?;
-        let batch = i64::try_from(batch).unwrap_or(i64::MAX);
-        let mut connection = self
-            .connection
-            .lock()
-            .map_err(|_| SqliteJobsStoreError::Poisoned)?;
-        let transaction = connection.transaction()?;
-        let settled = {
-            let mut statement = transaction.prepare(
-                "SELECT service, job_type, id FROM jobs_projection \
-                WHERE state IN ('completed', 'cancelled', 'expired', 'skipped', 'stale', \
-                'dismissed') AND updated_at_nanos < ?1 \
-                ORDER BY updated_at_nanos LIMIT ?2",
-            )?;
-            let rows = statement
-                .query_map(params![cutoff_ns, batch], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            rows
-        };
-        for (service, job_type, id) in &settled {
-            let old_fts = fts_row_for_job(&transaction, service, job_type, id)?;
-            replace_fts_row(&transaction, old_fts.as_ref(), None)?;
-            for table in [
-                "jobs_projection",
-                "jobs_metadata_projection",
-                "jobs_lineage_projection",
-                "jobs_events_projection",
-                "jobs_wait_projection",
-            ] {
-                transaction.execute(
-                    &format!(
-                        "DELETE FROM {table} WHERE service = ?1 AND job_type = ?2 AND id = ?3"
-                    ),
-                    params![service, job_type, id],
-                )?;
-            }
+        let cutoff_rfc = cutoff
+            .format(&Rfc3339)
+            .map_err(|error| JobsStoreError::Validation {
+                field: "cutoff",
+                details: error.to_string(),
+            })?;
+        let batch_i64 = u64_to_i64(batch);
+
+        let mut tx = self.begin_tx().await?;
+
+        let settled = sqlx::query!(
+            r#"
+            SELECT service, job_type, id
+            FROM trellis_jobs.jobs_projection
+            WHERE tenant_id = $1
+              AND state IN ('completed', 'cancelled', 'expired', 'skipped', 'stale', 'dismissed')
+              AND updated_at_nanos < $2
+            ORDER BY updated_at_nanos ASC
+            LIMIT $3
+            FOR UPDATE SKIP LOCKED
+            "#,
+            &self.tenant_id,
+            cutoff_ns,
+            batch_i64,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if !settled.is_empty() {
+            let services: Vec<String> = settled.iter().map(|r| r.service.clone()).collect();
+            let job_types: Vec<String> = settled.iter().map(|r| r.job_type.clone()).collect();
+            let ids: Vec<String> = settled.iter().map(|r| r.id.clone()).collect();
+
+            sqlx::query!(
+                r#"
+                DELETE FROM trellis_jobs.jobs_wait_projection
+                WHERE tenant_id = $1
+                  AND (service, job_type, id) IN (
+                      SELECT * FROM UNNEST($2::text[], $3::text[], $4::text[])
+                  )
+                "#,
+                &self.tenant_id,
+                &services,
+                &job_types,
+                &ids,
+            )
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query!(
+                r#"
+                DELETE FROM trellis_jobs.jobs_events_projection
+                WHERE tenant_id = $1
+                  AND (service, job_type, id) IN (
+                      SELECT * FROM UNNEST($2::text[], $3::text[], $4::text[])
+                  )
+                "#,
+                &self.tenant_id,
+                &services,
+                &job_types,
+                &ids,
+            )
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query!(
+                r#"
+                DELETE FROM trellis_jobs.jobs_projection
+                WHERE tenant_id = $1
+                  AND (service, job_type, id) IN (
+                      SELECT * FROM UNNEST($2::text[], $3::text[], $4::text[])
+                  )
+                "#,
+                &self.tenant_id,
+                &services,
+                &job_types,
+                &ids,
+            )
+            .execute(&mut *tx)
+            .await?;
         }
-        transaction.execute(
-            "DELETE FROM jobs_error_projection WHERE last_seen_nanos < ?1",
-            [cutoff_ns],
-        )?;
-        transaction.execute(
-            "DELETE FROM worker_presence_projection \
-            WHERE julianday(heartbeat_at) < julianday(?1)",
-            [cutoff
-                .format(&Rfc3339)
-                .map_err(|error| SqliteJobsStoreError::Validation {
-                    field: "cutoff",
-                    details: error.to_string(),
-                })?],
-        )?;
-        transaction.commit()?;
-        let _ = connection.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;");
+
+        sqlx::query!(
+            r#"
+            DELETE FROM trellis_jobs.jobs_error_projection
+            WHERE tenant_id = $1 AND last_seen_nanos < $2
+            "#,
+            &self.tenant_id,
+            cutoff_ns,
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query!(
+            r#"
+            DELETE FROM trellis_jobs.worker_presence_projection
+            WHERE tenant_id = $1 AND heartbeat_at::timestamptz < ($2::text)::timestamptz
+            "#,
+            &self.tenant_id,
+            &cutoff_rfc,
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
         Ok(settled.len() as u64)
     }
 }

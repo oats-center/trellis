@@ -592,15 +592,19 @@ if (options.role !== "client") {
     }
     await approved.body?.cancel();
   }
-  let authWindowStart = performance.now();
-  let deviceApprovalsInWindow = 0;
+  const approvalTimestamps: number[] = [];
+  function pruneApprovals(now: number) {
+    while (
+      approvalTimestamps.length > 0 &&
+      now - approvalTimestamps[0]! >= 61_000
+    ) {
+      approvalTimestamps.shift();
+    }
+  }
   function noteDeviceApproval() {
     const now = performance.now();
-    if (now - authWindowStart >= 61_000) {
-      authWindowStart = now;
-      deviceApprovalsInWindow = 0;
-    }
-    deviceApprovalsInWindow += 1;
+    pruneApprovals(now);
+    approvalTimestamps.push(now);
   }
   type DiscoveredServer = ReturnType<
     Awaited<ReturnType<typeof discoverNativeOAuth>>["orThrow"]
@@ -1508,17 +1512,17 @@ if (options.role !== "client") {
             ).orThrow();
           }
           while (held.length < count) {
-            const elapsed = performance.now() - authWindowStart;
-            if (elapsed >= 61_000) {
-              authWindowStart = performance.now();
-              deviceApprovalsInWindow = 0;
-            } else if (deviceApprovalsInWindow >= 190) {
+            pruneApprovals(performance.now());
+            if (approvalTimestamps.length >= 180) {
               await phase("pacing-auth-window");
-              await new Promise((resolve) =>
-                setTimeout(resolve, Math.ceil(61_000 - elapsed)),
+              const waitMs = Math.max(
+                50,
+                Math.ceil(
+                  61_000 - (performance.now() - approvalTimestamps[0]!) + 250,
+                ),
               );
-              authWindowStart = performance.now();
-              deviceApprovalsInWindow = 0;
+              await new Promise((resolve) => setTimeout(resolve, waitMs));
+              pruneApprovals(performance.now());
             }
             if (baseConnector) {
               const group = held.length;

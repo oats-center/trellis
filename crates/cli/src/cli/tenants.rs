@@ -109,7 +109,9 @@ pub struct TenantStateArgs {
 
 #[derive(Debug, Args)]
 pub struct TenantsUseArgs {
-    /// Tenant identifier to use by default (omit or pass `--clear` / `default` to reset).
+    /// Tenant identifier to target for scoped administrative commands (omit or
+    /// pass `--clear` / `default` to reset). Non-admin multi-tenant users switch
+    /// workspaces by signing in again at the installation's root URL.
     pub tenant_id: Option<String>,
     /// Clear the saved default tenant for this profile.
     #[arg(long)]
@@ -123,10 +125,24 @@ mod tests {
     use crate::cli::{Cli, TenantsCommand, TopLevelCommand};
 
     #[test]
-    fn parses_global_tenant_flag_and_tenants_subcommands() {
-        let cli = Cli::try_parse_from(["trellis", "--tenant", "krishi-dev", "roles", "list"])
-            .expect("parse --tenant");
-        assert_eq!(cli.tenant.as_deref(), Some("krishi-dev"));
+    fn rejects_global_tenant_flag_and_parses_tenants_subcommands() {
+        assert!(
+            Cli::try_parse_from(["trellis", "--tenant", "krishi-dev", "roles", "list"]).is_err(),
+            "ordinary commands must not accept a global --tenant flag"
+        );
+        assert!(
+            Cli::try_parse_from(["trellis", "--tenant", "krishi-dev", "whoami"]).is_err(),
+            "whoami must not accept --tenant"
+        );
+
+        let list_all =
+            Cli::try_parse_from(["trellis", "tenants", "list", "--all"]).expect("parse list --all");
+        match list_all.command {
+            TopLevelCommand::Tenants(TenantsCommand::List(args)) => {
+                assert!(args.page.all);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
 
         let create = Cli::try_parse_from([
             "trellis",
@@ -144,6 +160,25 @@ mod tests {
                 assert_eq!(args.tenant_id, "krishi-dev");
                 assert_eq!(args.title, "Krishi Dev");
                 assert_eq!(args.max_storage_bytes, Some(1_048_576));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let update = Cli::try_parse_from([
+            "trellis",
+            "tenants",
+            "update",
+            "krishi-dev",
+            "--clear-quotas",
+            "--max-streams",
+            "50",
+        ])
+        .expect("parse tenants update");
+        match update.command {
+            TopLevelCommand::Tenants(TenantsCommand::Update(args)) => {
+                assert_eq!(args.tenant_id, "krishi-dev");
+                assert!(args.clear_quotas);
+                assert_eq!(args.max_streams, Some(50));
             }
             other => panic!("unexpected command: {other:?}"),
         }

@@ -262,6 +262,10 @@ fn checked(response: DecisionResponse) -> Result<Answer, String> {
     })
 }
 
+/// How long a worker holds the PostgreSQL `FOR UPDATE SKIP LOCKED` claim on a
+/// pending webhook attempt before another active-active replica may take over.
+const ATTEMPT_CLAIM_LEASE_MS: i64 = 120_000;
+
 /// How long a request that claimed a delivery ID may take to publish before
 /// another request with that ID takes the claim over.
 const CLAIM_STALE_MS: i64 = 30_000;
@@ -650,7 +654,7 @@ impl Webhooks {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     async fn decide(
         &self,
         endpoint: &Endpoint,
@@ -759,6 +763,40 @@ impl Webhooks {
             // A request refused at intake, stored for verifying again later.
             let _ = message.ack().await;
             return;
+        }
+        // Claim the pending attempt in PostgreSQL via `FOR UPDATE SKIP LOCKED`
+        // so two active-active replicas never verify or deliver the same attempt.
+        match self
+            .inner
+            .records
+            .try_claim_attempt(&request.attempt_id, super::now_ms(), ATTEMPT_CLAIM_LEASE_MS)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                match self.inner.records.get(&request.attempt_id).await {
+                    Ok(Some(existing)) if existing.outcome != "pending" => {
+                        let _ = message.ack().await;
+                    }
+                    _ => {
+                        let _ = message
+                            .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
+                            .await;
+                    }
+                }
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    attempt_id = %request.attempt_id,
+                    %error,
+                    "failed to claim pending webhook attempt"
+                );
+                let _ = message
+                    .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
+                    .await;
+                return;
+            }
         }
         // Queued work was answered 2xx, so it is verified as async whatever
         // mode the endpoint has since been changed to.

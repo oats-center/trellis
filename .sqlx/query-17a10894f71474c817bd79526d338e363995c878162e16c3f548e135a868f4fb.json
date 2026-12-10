@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                INSERT INTO trellis_jobs.jobs_schedules (\n                    tenant_id, deployment_id, service, job_type, resource_id, publish_prefix,\n                    paused, override_cron, override_timezone, override_every_ms,\n                    active, updated_at_ms\n                ) VALUES ($1, $2, $3, $4, '', '', $5, $6, $7, $8, FALSE, $9)\n                ON CONFLICT (tenant_id, deployment_id, job_type) DO UPDATE SET\n                    paused = EXCLUDED.paused,\n                    override_cron = EXCLUDED.override_cron,\n                    override_timezone = EXCLUDED.override_timezone,\n                    override_every_ms = EXCLUDED.override_every_ms,\n                    next_run_at_ms = NULL,\n                    updated_at_ms = EXCLUDED.updated_at_ms\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "17a10894f71474c817bd79526d338e363995c878162e16c3f548e135a868f4fb"
+}

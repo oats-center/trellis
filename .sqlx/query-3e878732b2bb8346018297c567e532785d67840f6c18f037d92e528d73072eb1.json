@@ -1,0 +1,186 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT sequence, event_type, state, previous_state, timestamp, tries, message,\n                   error_message, progress_json, logs_json, worker_instance_id, raw_event_json,\n                   projected, reason\n            FROM trellis_jobs.jobs_events_projection\n            WHERE tenant_id = $1 AND id = $2\n            ORDER BY timestamp_nanos ASC, sequence ASC\n            LIMIT $3\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sequence",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_events_projection",
+            "name": "sequence"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "event_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_events_projection",
+            "name": "event_type"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_events_projection",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "previous_state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_events_projection",
+            "name": "previous_state"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "timestamp",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_events_projection",
+            "name": "timestamp"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "tries",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_events_projection",
+            "name": "tries"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_events_projection",
+            "name": "message"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "error_message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_events_projection",
+            "name": "error_message"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "progress_json",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_events_projection",
+            "name": "progress_json"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "logs_json",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_events_projection",
+            "name": "logs_json"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "worker_instance_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_events_projection",
+            "name": "worker_instance_id"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "raw_event_json",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_events_projection",
+            "name": "raw_event_json"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "projected",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_events_projection",
+            "name": "projected"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_events_projection",
+            "name": "reason"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "3e878732b2bb8346018297c567e532785d67840f6c18f037d92e528d73072eb1"
+}

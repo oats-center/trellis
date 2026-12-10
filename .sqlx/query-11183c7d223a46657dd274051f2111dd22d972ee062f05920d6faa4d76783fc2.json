@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT DISTINCT deployment_id\n            FROM trellis_webhooks.webhook_attempts\n            WHERE tenant_id = $1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "deployment_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_webhooks.webhook_attempts",
+            "name": "deployment_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "11183c7d223a46657dd274051f2111dd22d972ee062f05920d6faa4d76783fc2"
+}

@@ -6,9 +6,17 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = []
+postgres = ["dep:sqlx", "dep:thiserror", "dep:tracing", "dep:url"]
+
 [dependencies]
 jiff.workspace = true
+sqlx = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 
 [lints]
 workspace = true

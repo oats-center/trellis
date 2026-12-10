@@ -1,0 +1,32 @@
+[package]
+name = "trellis-local-postgres"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Internal managed PostgreSQL binary download, verification, and lifecycle for Trellis."
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+test-harness = ["dep:sqlx", "dep:tokio", "dep:ulid"]
+
+[dependencies]
+flate2 = "1.1.9"
+getrandom.workspace = true
+libc = "0.2.186"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+socket2 = "0.6.4"
+sqlx = { workspace = true, optional = true }
+tar = "0.4.46"
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true, features = ["sync", "rt"] }
+trellis-local-nats = { path = "../local-nats", version = "0.103.1" }
+ulid = { workspace = true, optional = true }
+ureq = "3.3.0"

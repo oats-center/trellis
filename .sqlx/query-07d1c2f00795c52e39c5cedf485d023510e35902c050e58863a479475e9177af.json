@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                UPDATE trellis_webhooks.webhook_attempts\n                SET stream_sequence = NULL\n                WHERE tenant_id = $1\n                  AND deployment_id = $2\n                  AND stream_sequence IS NOT NULL\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "07d1c2f00795c52e39c5cedf485d023510e35902c050e58863a479475e9177af"
+}

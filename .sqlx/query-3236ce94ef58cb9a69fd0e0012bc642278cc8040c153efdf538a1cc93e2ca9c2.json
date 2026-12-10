@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT service, job_type, id\n            FROM trellis_jobs.jobs_projection\n            WHERE tenant_id = $1\n              AND state IN ('completed', 'cancelled', 'expired', 'skipped', 'stale', 'dismissed')\n              AND updated_at_nanos < $2\n            ORDER BY updated_at_nanos ASC\n            LIMIT $3\n            FOR UPDATE SKIP LOCKED\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "service",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection",
+            "name": "service"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "job_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection",
+            "name": "job_type"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "3236ce94ef58cb9a69fd0e0012bc642278cc8040c153efdf538a1cc93e2ca9c2"
+}

@@ -251,7 +251,7 @@ pub(crate) fn register<P>(
                 &oauth,
                 input.tenant_id.as_deref(),
                 &input.extra,
-                "trellis.webhooks.v1:webhooks.read",
+                "trellis.webhooks.v1:attempts.query",
             )?;
             let directory = webhooks.directory();
             let mut endpoints = Vec::new();
@@ -280,7 +280,7 @@ pub(crate) fn register<P>(
                 &oauth,
                 input.tenant_id.as_deref(),
                 &input.extra,
-                "trellis.webhooks.v1:webhooks.read",
+                "trellis.webhooks.v1:attempts.query",
             )?;
             let limit = input.limit.unwrap_or(50).clamp(1, 500);
             let since = match &input.since {
@@ -338,7 +338,7 @@ pub(crate) fn register<P>(
                 &oauth,
                 None,
                 &input.extra,
-                "trellis.webhooks.v1:webhooks.inspect",
+                "trellis.webhooks.v1:attempts.inspect",
             )?;
             if !input.attempt_id.is_one_of(&[IdKind::WebhookAttempt]) {
                 return Err(invalid("not a webhook attempt ID"));
@@ -378,7 +378,7 @@ pub(crate) fn register<P>(
                 &oauth,
                 None,
                 &input.extra,
-                "trellis.webhooks.v1:webhooks.reverify",
+                "trellis.webhooks.v1:attempts.reverify",
             )?;
             if !input.attempt_id.is_one_of(&[IdKind::WebhookAttempt]) {
                 return Err(invalid("not a webhook attempt ID"));

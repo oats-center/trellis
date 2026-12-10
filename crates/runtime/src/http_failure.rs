@@ -141,11 +141,3 @@ pub(crate) fn carry<F: std::future::Future>(
         None => futures_util::future::Either::Right(future),
     }
 }
-
-/// Runs `work` inside `request`'s scope, when there is one.
-pub(crate) fn within<T>(request: Option<Arc<HttpRequest>>, work: impl FnOnce() -> T) -> T {
-    match request {
-        Some(request) => REQUEST.sync_scope(request, work),
-        None => work(),
-    }
-}

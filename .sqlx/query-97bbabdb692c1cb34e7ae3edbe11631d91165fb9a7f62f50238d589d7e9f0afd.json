@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM trellis_events.events\n        WHERE tenant_id = $1 AND stream_sequence <= $2\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "97bbabdb692c1cb34e7ae3edbe11631d91165fb9a7f62f50238d589d7e9f0afd"
+}

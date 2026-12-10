@@ -185,7 +185,7 @@ async fn doctor_passes_a_healthy_trellis_and_names_what_needs_attention() {
         report["certificates"]["certificates"][0]["role"], "served",
         "{report:#}"
     );
-    assert!(report["disk"]["free"].is_string(), "{report:#}");
+    assert!(report.get("disk").is_none(), "{report:#}");
     let text = cli.run(&["doctor"]).await;
     assert!(text.status.success());
     assert!(
@@ -239,14 +239,16 @@ async fn doctor_passes_a_healthy_trellis_and_names_what_needs_attention() {
 
     // A second login signs out while every enforcement page is refused.
     let leaving = Cli::login(&mut runtime).await;
-    let database = rusqlite::Connection::open(database(&runtime, "platform.sqlite")).unwrap();
-    database.busy_timeout(Duration::from_secs(10)).unwrap();
-    database
-        .execute_batch(
-            "CREATE TRIGGER refuse_page BEFORE UPDATE OF state ON auth_enforcement_work \
-            BEGIN SELECT RAISE(ABORT, 'page refused'); END",
-        )
-        .unwrap();
+    let pool = pg_pool(&runtime).await;
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION trellis_platform.refuse_page_fn() RETURNS TRIGGER AS $$ \
+         BEGIN RAISE EXCEPTION 'page refused'; END; $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER refuse_page BEFORE UPDATE OF state ON trellis_platform.enforcement_work \
+         FOR EACH ROW EXECUTE FUNCTION trellis_platform.refuse_page_fn();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let logout = leaving.run(&["logout"]).await;
     assert!(
         logout.status.success(),
@@ -301,38 +303,38 @@ async fn doctor_passes_a_healthy_trellis_and_names_what_needs_attention() {
         String::from_utf8_lossy(&text.stderr)
     );
 
-    database.execute_batch("DROP TRIGGER refuse_page").unwrap();
+    sqlx::raw_sql(
+        "DROP TRIGGER IF EXISTS refuse_page ON trellis_platform.enforcement_work; \
+         DROP FUNCTION IF EXISTS trellis_platform.refuse_page_fn();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
     waiting.abort();
     runtime.shutdown().await.unwrap();
 }
 
-// Health records that exist but cannot be read: a row in the latest-health
-// table and a set-aside status event whose times are not numbers, written by
-// another process. Doctor reports each health read it could not make, marks
-// the platform's own instance unknown, and fails; before, the failed reads
-// passed for "no report yet" and doctor exited 0. Once the rows are gone,
-// doctor passes again. This catches a doctor that treats an unreadable
-// health table as an empty one.
+// Health tables that cannot be read: temporarily renaming the latest-health
+// table and the set-aside transition outbox causes health queries to fail.
+// Doctor reports each health read it could not make, marks the platform's own
+// instance unknown, and fails; before, the failed reads passed for "no report
+// yet" and doctor exited 0. Once the tables are restored, doctor passes again.
+// This catches a doctor that treats an unreadable health table as an empty one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn doctor_fails_when_health_records_cannot_be_read() {
     let mut runtime = TrellisTestRuntime::builder().start().await.unwrap();
     let cli = Cli::login(&mut runtime).await;
     cli.passing().await;
 
-    let health = rusqlite::Connection::open(database(&runtime, "health.sqlite")).unwrap();
-    health.busy_timeout(Duration::from_secs(10)).unwrap();
-    health
-        .execute_batch(
-            "INSERT INTO health_latest VALUES ('device', 'unreadable', 'unreadable', \
-                'unreadable', 'unreadable', 'unreadable', 'unreadable', 'healthy', 'offline', \
-                'not a time', 0, 0, '2026-01-01T00:00:00Z', 1000, 'rust', NULL, NULL, '{}', 0); \
-            INSERT INTO health_transition_outbox \
-                (event_id, participant_kind, contract_id, instance_id, payload_json, \
-                 created_at_ns, published_at_ns, set_aside_at_ns) \
-                VALUES ('unreadable', 'device', 'unreadable', 'unreadable', '{}', 0, \
-                 9000000000000000000, 'not a time');",
-        )
-        .unwrap();
+    let pool = pg_pool(&runtime).await;
+    sqlx::raw_sql(
+        "ALTER TABLE trellis_health.health_latest RENAME TO health_latest_hidden; \
+         ALTER TABLE trellis_health.health_transition_outbox RENAME TO health_transition_outbox_hidden;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let (passed, report) = cli.doctor().await;
     assert!(!passed, "{report:#}");
@@ -368,13 +370,15 @@ async fn doctor_fails_when_health_records_cannot_be_read() {
         String::from_utf8_lossy(&text.stdout)
     );
 
-    health
-        .execute_batch(
-            "DELETE FROM health_latest WHERE contract_id = 'unreadable'; \
-            DELETE FROM health_transition_outbox WHERE event_id = 'unreadable';",
-        )
-        .unwrap();
+    sqlx::raw_sql(
+        "ALTER TABLE trellis_health.health_latest_hidden RENAME TO health_latest; \
+         ALTER TABLE trellis_health.health_transition_outbox_hidden RENAME TO health_transition_outbox;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     cli.passing().await;
+    pool.close().await;
     runtime.shutdown().await.unwrap();
 }
 
@@ -390,24 +394,37 @@ async fn doctor_finds_an_unhealthy_device_past_the_first_page() {
     let cli = Cli::login(&mut runtime).await;
     cli.passing().await;
 
-    let mut health = rusqlite::Connection::open(database(&runtime, "health.sqlite")).unwrap();
-    health.busy_timeout(Duration::from_secs(10)).unwrap();
+    let pool = pg_pool(&runtime).await;
     let now = i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap();
-    let devices = health.transaction().unwrap();
+    let mut tx = pool.begin().await.unwrap();
     for (contract, status) in (0..250)
         .map(|index| (format!("device-a{index:03}"), "degraded"))
         .chain([("device-z".to_owned(), "unhealthy")])
     {
-        devices
-            .execute(
-                "INSERT INTO health_latest VALUES ('device', ?1, 'instance', 'deployment', \
-                    'session', ?1, 'digest', ?2, ?2, ?3, ?3, ?4, '2026-01-01T00:00:00Z', \
-                    1000, 'rust', NULL, NULL, '{\"checks\":[]}', 0)",
-                rusqlite::params![contract, status, now, i64::MAX],
-            )
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO trellis_health.health_latest ( \
+                tenant_id, participant_kind, contract_id, instance_id, deployment_id, \
+                session_key, participant_name, contract_digest, reported_status, \
+                effective_status, observed_at_ns, projected_at_ns, heartbeat_deadline_ns, \
+                started_at, publish_interval_ms, runtime, runtime_version, version, \
+                latest_sample_json, stream_sequence \
+             ) VALUES ( \
+                'default', 'device', $1, 'instance', 'deployment', \
+                'session', $1, 'digest', $2, \
+                $2, $3, $3, $4, \
+                '2026-01-01T00:00:00Z', 1000, 'rust', NULL, NULL, \
+                '{\"checks\":[]}'::jsonb, 0 \
+             )",
+        )
+        .bind(&contract)
+        .bind(status)
+        .bind(now)
+        .bind(i64::MAX)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     }
-    devices.commit().unwrap();
+    tx.commit().await.unwrap();
 
     let (passed, report) = cli.doctor().await;
     assert!(!passed, "{report:#}");
@@ -424,26 +441,25 @@ async fn doctor_finds_an_unhealthy_device_past_the_first_page() {
             "{wanted}: {report:#}"
         );
     }
+    pool.close().await;
     runtime.shutdown().await.unwrap();
 }
 
-// NATS stops expiring the runtime lease bucket while a record holds the
-// platform's lease, as it does after a storage write error such as a full
+// NATS stops expiring the runtime lease bucket while a record holds a
+// projector's lease, as it does after a storage write error such as a full
 // disk. A record written with a `Nats-TTL: never` header outlives the bucket's
 // lifetime the same way on a healthy broker, so it stands in for a stuck
 // bucket here: the filling a real disk needs a mount this test cannot make.
-// The restarted server stands by. Its log names the stuck bucket and the
-// restart advice at error and repeats that once a minute; /readyz and the
-// platform's routes answer 503 with the reason; and doctor, which cannot
-// sign in while the platform stands by, reports the reason as a problem and
-// fails. Once the record is gone, as after a NATS restart, the server takes
-// its leases and serves, and doctor passes. This catches a server that serves
-// 503 for hours with nothing anywhere saying why.
+// Under active-active HA the platform still serves, its log names the stuck
+// bucket and the restart advice at error and repeats that once a minute, and
+// doctor reports the stalled lease bucket as a problem and fails. Once the
+// record is gone, as after a NATS restart, the projector takes its lease and
+// doctor passes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lease_record_nats_stopped_expiring_is_named_until_it_is_gone() {
     const STALLED: &str = "NATS has stopped expiring the runtime lease records";
     const STREAM: &str = "KV_trellis_runtime_leases";
-    const RECORD: &str = "$KV.trellis_runtime_leases.platform.owner";
+    const RECORD: &str = "$KV.trellis_runtime_leases.projector.health.default";
 
     let mut runtime = TrellisTestRuntime::builder()
         .timeouts(trellis_testkit::TestTimeouts {
@@ -519,27 +535,16 @@ async fn a_lease_record_nats_stopped_expiring_is_named_until_it_is_gone() {
         .expect("the server logged the stalled lease records");
 
         let ready = http.get(format!("{origin}/readyz")).send().await.unwrap();
-        assert_eq!(ready.status(), 503);
-        let ready: Value = ready.json().await.unwrap();
-        let reason = ready["standingBy"]["platform"].as_str().unwrap_or_default();
-        assert!(
-            reason.contains(STALLED) && reason.contains(STREAM),
-            "{ready:#}"
-        );
-        let page = http.get(format!("{origin}/console")).send().await.unwrap();
-        assert_eq!(page.status(), 503);
-        assert!(page.text().await.unwrap().contains(STALLED));
+        assert_eq!(ready.status(), 200);
 
         let (passed, report) = cli.doctor().await;
         assert!(!passed, "{report:#}");
         assert_eq!(report["status"], "problem", "{report:#}");
+        assert_eq!(report["jetstream"]["status"], "problem", "{report:#}");
         assert!(
-            findings(&report)
-                .iter()
-                .any(|(status, message)| status == "problem"
-                    && message.contains("platform is standing by")
-                    && message.contains(STALLED)
-                    && message.contains("restart NATS")),
+            findings(&report).iter().any(|(status, message)| {
+                status == "problem" && message.contains(STALLED) && message.contains("restart NATS")
+            }),
             "{report:#}"
         );
         let text = cli.run(&["doctor"]).await;
@@ -581,20 +586,9 @@ async fn a_lease_record_nats_stopped_expiring_is_named_until_it_is_gone() {
     runtime.shutdown().await.unwrap();
 }
 
-/// The runtime's SQLite database named `file`.
-fn database(runtime: &TrellisTestRuntime, file: &str) -> PathBuf {
-    let mut pending = vec![runtime.workdir().to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(&directory).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.file_name().is_some_and(|name| name == file) {
-                return path;
-            }
-        }
-    }
-    panic!("the runtime has no {file}");
+/// Connects a PostgreSQL pool to the runtime's managed database.
+async fn pg_pool(runtime: &TrellisTestRuntime) -> sqlx::PgPool {
+    sqlx::PgPool::connect(runtime.postgres_url()).await.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

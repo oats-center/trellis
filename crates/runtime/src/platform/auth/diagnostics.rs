@@ -25,12 +25,13 @@ use trellis_runtime_apis::types::{
     HealthQueryRequestStatuses,
 };
 
+use super::postgres::{AuthError, PostgresAuthorizationStore};
 use super::rpc::{caller, rpc_error};
-use super::{blocking, AuthError, OAuthEngine};
+use super::OAuthEngine;
 use crate::capacity::{Capacity, Shortages};
 use crate::health::HealthStore;
 use crate::leases::ExpiryCheck;
-use crate::{ListenerTransport, RuntimeConfig, RuntimeMode, StorageBackend};
+use crate::{ListenerTransport, RuntimeConfig, RuntimeMode};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A certificate this close to expiring is a warning.
@@ -127,18 +128,16 @@ async fn report(
     actor: String,
 ) -> Result<AuthRuntimeDiagnosticsResponse, AuthError> {
     let now = OffsetDateTime::now_utc();
-    let config = Arc::clone(&diagnostics.config);
-    let stored = blocking(move || {
-        oauth.server.store().authority.read(|connection| {
-            super::SqliteAuthorizationStore::require_capability(
-                connection,
-                &actor,
-                "trellis.auth.v1:diagnostics.read",
-            )
-        })?;
-        Ok::<_, AuthError>(stored_sections(&oauth, &config, now))
-    })
-    .await?;
+    {
+        let mut conn = oauth.server.store().authority.pool().acquire().await?;
+        PostgresAuthorizationStore::require_capability(
+            &mut conn,
+            &actor,
+            "trellis.auth.v1:diagnostics.read",
+        )
+        .await?;
+    }
+    let stored = stored_sections(&oauth, &diagnostics.config, now).await;
     let jetstream = jetstream(&diagnostics).await;
     let server = section(
         &[],
@@ -178,23 +177,24 @@ async fn report(
     serde_json::from_value(response).map_err(|error| AuthError::Invalid(error.to_string()))
 }
 
-/// The sections read from the databases, on the blocking pool.
+/// The sections read from PostgreSQL.
 struct Stored {
     health: (Status, Value),
     disk: Option<(Status, Value)>,
     work: (Status, Value),
 }
 
-/// This host's Health database: `Ok(None)` when it is on another host, the
-/// error when it is here but could not be opened.
-type HealthReader = Result<Option<HealthStore>, String>;
-
-fn stored_sections(oauth: &OAuthEngine, config: &RuntimeConfig, now: OffsetDateTime) -> Stored {
-    let health_store = crate::health::open_reader(config).map_err(|error| error.to_string());
+async fn stored_sections(
+    oauth: &OAuthEngine,
+    config: &RuntimeConfig,
+    now: OffsetDateTime,
+) -> Stored {
+    let authority = &oauth.server.store().authority;
+    let health_store = crate::health::open_reader(authority.pool().clone(), authority.tenant_id());
     Stored {
-        health: health(oauth, &health_store, now),
+        health: health(oauth, &health_store, now).await,
         disk: disk(config),
-        work: work(oauth, &health_store),
+        work: work(oauth, &health_store).await,
     }
 }
 
@@ -206,37 +206,42 @@ fn stored_sections(oauth: &OAuthEngine, config: &RuntimeConfig, now: OffsetDateT
 /// A health read that fails is a problem, and the instances it was for are
 /// `unknown`: a failed read never passes for an instance that has not
 /// reported yet, nor for a healthy one.
-fn health(oauth: &OAuthEngine, store: &HealthReader, now: OffsetDateTime) -> (Status, Value) {
+async fn health(oauth: &OAuthEngine, store: &HealthStore, now: OffsetDateTime) -> (Status, Value) {
     let mut findings = Findings::new();
     let storage = oauth.server.store();
-    let read = storage.authority.read(|connection| {
-        let deployments = connection
-            .prepare(
-                "SELECT deployment_id,participant_id,title FROM auth_deployments \
-                WHERE participant_kind='service' AND state='active' ORDER BY title,deployment_id",
-            )?
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+    type HealthRead = (Vec<(String, String, String)>, Vec<Value>);
+    let read: Result<HealthRead, AuthError> = async {
+        let mut conn = storage.authority.pool().acquire().await?;
+        let deployments: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT deployment_id, participant_id, title \
+             FROM trellis_platform.deployments \
+             WHERE (tenant_id = $1 OR ($1 = 'default' AND tenant_id = 'system')) \
+               AND participant_kind = 'service' AND state = 'active' \
+             ORDER BY title, deployment_id",
+        )
+        .bind(storage.authority.tenant_id())
+        .fetch_all(&mut *conn)
+        .await?;
         let mut instances = Vec::new();
         let mut cursor = None;
         loop {
             let request: AuthInstancesListRequest = serde_json::from_value(json!({
                 "page": { "cursor": cursor, "limit": 200 },
             }))?;
-            let page = super::rpc_deployments::read_instances(connection, &request, "service")?;
+            let page = super::rpc_deployments::read_instances(
+                &mut conn,
+                storage.authority.tenant_id(),
+                &request,
+                "service",
+            )
+            .await?;
             for mut instance in page.items {
                 if instance.state != AuthInstanceState::Active || !instance.principal.enabled {
                     continue;
                 }
                 if instance.connected_at.is_some() {
                     instance.waiting =
-                        super::rpc_deployments::waiting(connection, storage, &instance)?;
+                        super::rpc_deployments::waiting(&mut conn, storage, &instance).await?;
                 }
                 instances.push(serde_json::to_value(instance)?);
             }
@@ -246,7 +251,8 @@ fn health(oauth: &OAuthEngine, store: &HealthReader, now: OffsetDateTime) -> (St
             }
         }
         Ok((deployments, instances))
-    });
+    }
+    .await;
     let (deployments, instances) = match read {
         Ok(read) => read,
         Err(error) => {
@@ -257,67 +263,39 @@ fn health(oauth: &OAuthEngine, store: &HealthReader, now: OffsetDateTime) -> (St
             return section(&findings, json!({ "deployments": [] }));
         }
     };
-    let unreadable = store.is_err();
-    let store = match store {
-        Ok(Some(store)) => Some(store),
-        Ok(None) => {
-            findings.push((
-                Status::Warning,
-                "the Health database is not on this host, so instance health is not shown".into(),
-            ));
-            None
-        }
-        Err(error) => {
-            findings.push((
-                Status::Problem,
-                format!("couldn't read the Health database: {error}"),
-            ));
-            None
-        }
-    };
     let now_ns = i64::try_from(now.unix_timestamp_nanos()).unwrap_or(i64::MAX);
     let mut listed = Vec::new();
     for (deployment_id, participant_id, title) in deployments {
-        // `None` when there is nothing to read the reports from, or the read
-        // failed; an empty list when it read no report.
-        let reports = store.and_then(|store| {
-            let request = HealthInspectRequest {
-                tenant_id: None,
-                contract_id: HealthInspectRequestContractId(participant_id.clone()),
-                history_limit: Some(HealthInspectRequestHistoryLimit(1.into())),
-                history_since: None,
-                instance_id: None,
-                participant_kind: HealthInspectRequestParticipantKind::Service,
-                extra: Default::default(),
-            };
-            let read = store
-                .inspect(&request, now_ns)
-                .map_err(|error| error.to_string())
-                .and_then(|inspected| {
-                    serde_json::to_value(inspected).map_err(|error| error.to_string())
-                });
-            match read {
-                Ok(inspected) => Some(
-                    inspected["instances"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default(),
-                ),
-                Err(error) => {
-                    findings.push((
-                        Status::Problem,
-                        format!("couldn't read the health of {title}: {error}"),
-                    ));
-                    None
-                }
+        // `None` when the read failed; an empty list when it read no report.
+        let request = HealthInspectRequest {
+            tenant_id: None,
+            contract_id: HealthInspectRequestContractId(participant_id.clone()),
+            history_limit: Some(HealthInspectRequestHistoryLimit(1.into())),
+            history_since: None,
+            instance_id: None,
+            participant_kind: HealthInspectRequestParticipantKind::Service,
+            extra: Default::default(),
+        };
+        let reports = match store
+            .inspect(&request, now_ns)
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|inspected| {
+                serde_json::to_value(inspected).map_err(|error| error.to_string())
+            }) {
+            Ok(inspected) => Some(
+                inspected["instances"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+            Err(error) => {
+                findings.push((
+                    Status::Problem,
+                    format!("couldn't read the health of {title}: {error}"),
+                ));
+                None
             }
-        });
-        // Health that should be here but couldn't be read makes each connected
-        // instance a problem; health on another host leaves Auth's view alone.
-        let unread = if store.is_some() || unreadable {
-            Status::Problem
-        } else {
-            Status::Ok
         };
         let mut deployment_status = Status::Ok;
         let mut connected = 0;
@@ -331,7 +309,7 @@ fn health(oauth: &OAuthEngine, store: &HealthReader, now: OffsetDateTime) -> (St
             let (state, mut status) =
                 instance_state(instance, reports.as_deref(), &name, &mut findings);
             if state == "unknown" {
-                status = status.max(unread);
+                status = status.max(Status::Problem);
             }
             if state != "offline" {
                 connected += 1;
@@ -354,78 +332,76 @@ fn health(oauth: &OAuthEngine, store: &HealthReader, now: OffsetDateTime) -> (St
             "instances": rows,
         }));
     }
-    if let Some(store) = store {
-        // Every page: they come in contract order, so an unhealthy device can
-        // sit on any of them.
-        let mut request = HealthQueryRequest {
-            tenant_id: None,
-            contract_ids: None,
-            deployment_ids: None,
-            page: Some(CursorQuery {
-                cursor: None,
-                limit: Some(200),
-            }),
-            participant_kinds: Some(vec![HealthQueryRequestParticipantKinds::Device]),
-            search: None,
-            statuses: Some(vec![
-                HealthQueryRequestStatuses::Degraded,
-                HealthQueryRequestStatuses::Unhealthy,
-            ]),
-            extra: Default::default(),
+    // Every page: they come in contract order, so an unhealthy device can
+    // sit on any of them.
+    let mut request = HealthQueryRequest {
+        tenant_id: None,
+        contract_ids: None,
+        deployment_ids: None,
+        page: Some(CursorQuery {
+            cursor: None,
+            limit: Some(200),
+        }),
+        participant_kinds: Some(vec![HealthQueryRequestParticipantKinds::Device]),
+        search: None,
+        statuses: Some(vec![
+            HealthQueryRequestStatuses::Degraded,
+            HealthQueryRequestStatuses::Unhealthy,
+        ]),
+        extra: Default::default(),
+    };
+    let mut devices = Vec::new();
+    let read = loop {
+        let page = match store.query(&request, now_ns).await {
+            Ok(page) => page,
+            Err(error) => break Err(error.to_string()),
         };
-        let mut devices = Vec::new();
-        let read = loop {
-            let page = match store.query(&request, now_ns) {
-                Ok(page) => page,
-                Err(error) => break Err(error.to_string()),
+        for device in page.items {
+            let status = match device.effective_status.as_str() {
+                "unhealthy" => Status::Problem,
+                "degraded" => Status::Warning,
+                _ => continue,
             };
-            for device in page.items {
-                let status = match device.effective_status.as_str() {
-                    "unhealthy" => Status::Problem,
-                    "degraded" => Status::Warning,
-                    _ => continue,
-                };
-                devices.push((
-                    status,
-                    format!(
-                        "device {} ({}) is {}",
-                        device.participant_name,
-                        device.contract_id,
-                        device.effective_status.as_str()
-                    ),
-                ));
-            }
-            match page.page.next_cursor {
-                Some(cursor) => {
-                    request.page = Some(CursorQuery {
-                        cursor: Some(cursor),
-                        limit: Some(200),
-                    });
-                }
-                None => break Ok(()),
-            }
-        };
-        if let Err(error) = read {
-            findings.push((
-                Status::Problem,
-                format!("couldn't read device health: {error}"),
-            ));
-        }
-        // The worst first; past the first few, one finding counts the rest at
-        // the worst status among them.
-        devices.sort_by_key(|device| std::cmp::Reverse(device.0));
-        let omitted = devices.split_off(devices.len().min(LISTED));
-        findings.extend(devices);
-        if let Some(worst) = omitted.iter().map(|(status, _)| *status).max() {
-            findings.push((
-                worst,
+            devices.push((
+                status,
                 format!(
-                    "{} more device{} degraded or unhealthy",
-                    omitted.len(),
-                    if omitted.len() == 1 { " is" } else { "s are" }
+                    "device {} ({}) is {}",
+                    device.participant_name,
+                    device.contract_id,
+                    device.effective_status.as_str()
                 ),
             ));
         }
+        match page.page.next_cursor {
+            Some(cursor) => {
+                request.page = Some(CursorQuery {
+                    cursor: Some(cursor),
+                    limit: Some(200),
+                });
+            }
+            None => break Ok(()),
+        }
+    };
+    if let Err(error) = read {
+        findings.push((
+            Status::Problem,
+            format!("couldn't read device health: {error}"),
+        ));
+    }
+    // The worst first; past the first few, one finding counts the rest at
+    // the worst status among them.
+    devices.sort_by_key(|device| std::cmp::Reverse(device.0));
+    let omitted = devices.split_off(devices.len().min(LISTED));
+    findings.extend(devices);
+    if let Some(worst) = omitted.iter().map(|(status, _)| *status).max() {
+        findings.push((
+            worst,
+            format!(
+                "{} more device{} degraded or unhealthy",
+                omitted.len(),
+                if omitted.len() == 1 { " is" } else { "s are" }
+            ),
+        ));
     }
     section(&findings, json!({ "deployments": listed }))
 }
@@ -610,6 +586,7 @@ async fn jetstream(diagnostics: &Diagnostics) -> (Status, Value) {
 /// work in, and 5% of a large one is plenty. The byte floors cover small
 /// disks, where a database or a JetStream block can take the last few
 /// hundred MiB at once; the shares cover large ones before they run out.
+#[cfg(test)]
 fn disk_status(free: u64, total: u64) -> Status {
     const MIB: u64 = 1 << 20;
     let fraction = free as f64 / total.max(1) as f64;
@@ -622,55 +599,18 @@ fn disk_status(free: u64, total: u64) -> Status {
     }
 }
 
-/// Free and total space of the file system holding the Trellis data
-/// directory, the Auth database's folder, judged by [`disk_status`].
-fn disk(config: &RuntimeConfig) -> Option<(Status, Value)> {
-    let path = match config.platform_storage_backend() {
-        Ok(StorageBackend::Sqlite(sqlite)) => sqlite
-            .path
-            .parent()
-            .map_or_else(|| sqlite.path.clone(), Path::to_path_buf),
-        _ => return None,
-    };
-    let mut findings = Findings::new();
-    let space = file_system_space(&path);
-    match space {
-        Some((free, total)) if total > 0 => {
-            let status = disk_status(free, total);
-            if status != Status::Ok {
-                findings.push((
-                    status,
-                    format!(
-                        "{} has {} free of {} ({:.0}%). When it fills, Trellis can no longer \
-                        write its databases, and a NATS server storing on the same disk stops \
-                        storing and expiring messages until it restarts.",
-                        path.display(),
-                        crate::capacity::bytes(free),
-                        crate::capacity::bytes(total),
-                        free as f64 / total as f64 * 100.0
-                    ),
-                ));
-            }
-        }
-        _ => findings.push((
-            Status::Warning,
-            format!("the free space of {} could not be read", path.display()),
-        )),
-    }
-    Some(section(
-        &findings,
-        json!({
-            "path": path.display().to_string(),
-            "free": space.map(|(free, _)| free.to_string()),
-            "total": space.map(|(_, total)| total.to_string()),
-        }),
-    ))
+/// PostgreSQL is network-attached and may run on another host, so local disk
+/// space of the application process is not reported as database disk space.
+fn disk(_config: &RuntimeConfig) -> Option<(Status, Value)> {
+    None
 }
 
 /// Bytes available to the server and the file system's size.
 #[cfg(unix)]
-// The `statvfs` field types differ between platforms; on some they are `u64`.
-#[allow(clippy::unnecessary_cast)]
+#[expect(
+    clippy::unnecessary_cast,
+    reason = "statvfs field types differ between Unix platforms"
+)]
 pub(super) fn file_system_space(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt as _;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -805,16 +745,19 @@ fn failures(now: OffsetDateTime) -> (Status, Value) {
 /// they never happened, and are kept for inspection.
 ///
 /// A read that fails is a problem: what it would have found is not known.
-fn work(oauth: &OAuthEngine, health: &HealthReader) -> (Status, Value) {
+async fn work(oauth: &OAuthEngine, health: &HealthStore) -> (Status, Value) {
     let mut findings = Findings::new();
     let authority = &oauth.server.store().authority;
-    let stuck = authority.stuck_enforcement(LISTED).unwrap_or_else(|error| {
-        findings.push((
-            Status::Problem,
-            format!("couldn't read enforcement work: {error}"),
-        ));
-        Vec::new()
-    });
+    let stuck = authority
+        .stuck_enforcement(LISTED)
+        .await
+        .unwrap_or_else(|error| {
+            findings.push((
+                Status::Problem,
+                format!("couldn't read enforcement work: {error}"),
+            ));
+            Vec::new()
+        });
     for (work, since, error) in &stuck {
         findings.push((
             Status::Problem,
@@ -826,6 +769,7 @@ fn work(oauth: &OAuthEngine, health: &HealthReader) -> (Status, Value) {
     }
     let mut set_aside: Vec<(String, String, String)> = authority
         .set_aside_effects(LISTED)
+        .await
         .unwrap_or_else(|error| {
             findings.push((
                 Status::Problem,
@@ -849,20 +793,17 @@ fn work(oauth: &OAuthEngine, health: &HealthReader) -> (Status, Value) {
             ),
         ));
     }
-    let read = match health {
-        Ok(Some(store)) => store
-            .set_aside_transitions(LISTED)
-            .map_err(|error| error.to_string()),
-        Ok(None) => Ok(Vec::new()),
-        Err(error) => Err(error.clone()),
-    };
-    let health_set_aside = read.unwrap_or_else(|error| {
-        findings.push((
-            Status::Problem,
-            format!("couldn't read set-aside health status events: {error}"),
-        ));
-        Vec::new()
-    });
+    let health_set_aside = health
+        .set_aside_transitions(LISTED)
+        .await
+        .map_err(|error| error.to_string())
+        .unwrap_or_else(|error| {
+            findings.push((
+                Status::Problem,
+                format!("couldn't read set-aside health status events: {error}"),
+            ));
+            Vec::new()
+        });
     if let Some((at, error)) = health_set_aside.first() {
         findings.push((
             Status::Warning,

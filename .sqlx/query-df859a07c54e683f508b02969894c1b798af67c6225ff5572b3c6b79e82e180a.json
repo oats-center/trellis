@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n            last_stream_sequence,\n            revision,\n            gap_detected,\n            retained_from_ns,\n            complete_since_ns\n        FROM trellis_health.health_projection_meta\n        WHERE tenant_id = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "last_stream_sequence",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_projection_meta",
+            "name": "last_stream_sequence"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_projection_meta",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "gap_detected",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_projection_meta",
+            "name": "gap_detected"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "retained_from_ns",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_projection_meta",
+            "name": "retained_from_ns"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "complete_since_ns",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_projection_meta",
+            "name": "complete_since_ns"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "df859a07c54e683f508b02969894c1b798af67c6225ff5572b3c6b79e82e180a"
+}

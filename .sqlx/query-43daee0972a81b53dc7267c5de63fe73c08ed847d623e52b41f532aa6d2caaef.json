@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                    UPDATE trellis_jobs.jobs_schedules\n                    SET next_run_at_ms = $4,\n                        total_skipped_overlap = total_skipped_overlap + 1,\n                        total_skipped_misfire = total_skipped_misfire + $5,\n                        updated_at_ms = $6\n                    WHERE tenant_id = $1 AND deployment_id = $2 AND job_type = $3\n                    ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "43daee0972a81b53dc7267c5de63fe73c08ed847d623e52b41f532aa6d2caaef"
+}

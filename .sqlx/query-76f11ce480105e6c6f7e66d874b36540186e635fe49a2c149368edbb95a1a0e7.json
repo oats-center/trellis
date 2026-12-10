@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n            participant_name,\n            reported_status,\n            effective_status,\n            observed_at_ns,\n            heartbeat_deadline_ns,\n            (\n                SELECT checks_json\n                FROM trellis_health.health_status_intervals\n                WHERE tenant_id = $1\n                  AND participant_kind = $2\n                  AND contract_id = $3\n                  AND instance_id = $4\n                  AND ended_at_ns IS NULL\n            ) AS checks_json\n        FROM trellis_health.health_latest\n        WHERE tenant_id = $1\n          AND participant_kind = $2\n          AND contract_id = $3\n          AND instance_id = $4\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "participant_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "participant_name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "reported_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "reported_status"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "effective_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "effective_status"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "observed_at_ns",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "observed_at_ns"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "heartbeat_deadline_ns",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "heartbeat_deadline_ns"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "checks_json",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "76f11ce480105e6c6f7e66d874b36540186e635fe49a2c149368edbb95a1a0e7"
+}

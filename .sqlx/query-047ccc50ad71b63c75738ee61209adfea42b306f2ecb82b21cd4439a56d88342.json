@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE trellis_jobs.jobs_projection\n            SET parent_job_id = $5,\n                root_job_id = $6,\n                operation_id = $7,\n                trigger_kind = $8,\n                trigger_id = $9,\n                trace_id = $10,\n                request_id = $11\n            WHERE tenant_id = $1 AND service = $2 AND job_type = $3 AND id = $4\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "047ccc50ad71b63c75738ee61209adfea42b306f2ecb82b21cd4439a56d88342"
+}

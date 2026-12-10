@@ -42,6 +42,8 @@ pub(crate) struct Distribution {
     /// server given by path.
     pub release: Option<String>,
     pub nats: PathBuf,
+    /// Root of the verified PostgreSQL distribution (`bin/`, `lib/`, `share/`).
+    pub postgres_dir: PathBuf,
 }
 
 fn error(kind: TrellisTestErrorKind, message: impl Into<String>) -> TrellisTestError {
@@ -67,9 +69,13 @@ const LATEST_RELEASE_TTL: Duration = Duration::from_secs(3600);
 const RELEASES: &str = "https://github.com/oats-center/trellis/releases/download";
 
 async fn get(url: &str) -> Result<Vec<u8>, TrellisTestError> {
+    get_with_timeout(url, Duration::from_secs(60)).await
+}
+
+async fn get_with_timeout(url: &str, timeout: Duration) -> Result<Vec<u8>, TrellisTestError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut request = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
+        .timeout(timeout)
         .user_agent("trellis-testkit")
         .build()
         .map_err(|cause| error(TrellisTestErrorKind::Io, cause.to_string()))?
@@ -234,6 +240,17 @@ struct NatsPin {
     sha256: BTreeMap<String, String>,
 }
 
+#[derive(Deserialize)]
+struct PostgresPins {
+    default_version: String,
+    versions: BTreeMap<String, PostgresVersionPin>,
+}
+
+#[derive(Deserialize)]
+struct PostgresVersionPin {
+    sha256: BTreeMap<String, String>,
+}
+
 pub(crate) async fn resolve(
     source: Option<NativeSource>,
     nats: &NatsSource,
@@ -351,12 +368,190 @@ pub(crate) async fn resolve(
                 &[&format!("nats-server-v{}-{target}/nats-server", pin.version)], &cache_dir()?).await?.remove(0)
         }
     };
+    let postgres_dir = resolve_postgres().await?;
     Ok(Distribution {
         server,
         version,
         release: expected,
         nats,
+        postgres_dir,
     })
+}
+
+fn postgres_target() -> Result<&'static str, TrellisTestError> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
+        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        _ => Err(error(
+            TrellisTestErrorKind::UnsupportedPlatform,
+            "unsupported platform for pinned PostgreSQL binaries",
+        )),
+    }
+}
+
+fn validate_postgres_dir(dir: &Path) -> Result<PathBuf, TrellisTestError> {
+    for binary in [
+        "bin/postgres",
+        "bin/initdb",
+        "bin/pg_isready",
+        "bin/createdb",
+    ] {
+        executable(&dir.join(binary))?;
+    }
+    Ok(std::fs::canonicalize(dir)?)
+}
+
+fn postgres_dir_matches(dir: &Path, expected_sha: &str) -> Option<PathBuf> {
+    let recorded = std::fs::read_to_string(dir.join(".trellis-postgres-sha256")).ok()?;
+    if recorded.trim().eq_ignore_ascii_case(expected_sha) {
+        validate_postgres_dir(dir).ok()
+    } else {
+        None
+    }
+}
+
+fn find_extracted_postgres_root(dir: &Path) -> Option<PathBuf> {
+    if executable(&dir.join("bin/postgres")).is_ok() {
+        return Some(dir.to_path_buf());
+    }
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() && executable(&path.join("bin/postgres")).is_ok() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+async fn resolve_postgres() -> Result<PathBuf, TrellisTestError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(dir) = std::env::var_os("TRELLIS_TEST_POSTGRES_DIR").filter(|v| !v.is_empty()) {
+        return validate_postgres_dir(Path::new(&dir));
+    }
+
+    let pins: PostgresPins = serde_json::from_str(include_str!(
+        "../generated/postgres-binaries.json"
+    ))
+    .map_err(|cause| {
+        error(
+            TrellisTestErrorKind::InvalidConfiguration,
+            format!("invalid postgres-binaries.json: {cause}"),
+        )
+    })?;
+    let requested = std::env::var("TRELLIS_TEST_POSTGRES_VERSION")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let version = requested.as_deref().unwrap_or(&pins.default_version);
+    let version_pin = pins.versions.get(version).ok_or_else(|| {
+        error(
+            TrellisTestErrorKind::InvalidConfiguration,
+            format!("PostgreSQL version {version} is not pinned"),
+        )
+    })?;
+    let target = postgres_target()?;
+    let expected = version_pin.sha256.get(target).ok_or_else(|| {
+        error(
+            TrellisTestErrorKind::UnsupportedPlatform,
+            format!("no PostgreSQL {version} pin for {target}"),
+        )
+    })?;
+
+    let cache = cache_dir()?;
+    let pg_cache = cache.join("postgres");
+    let install_dir = pg_cache.join(format!("{version}-{target}"));
+    if let Some(valid) = postgres_dir_matches(&install_dir, expected) {
+        return Ok(valid);
+    }
+
+    // Reuse an already-verified shared Trellis PostgreSQL cache if present.
+    let mut shared_roots = Vec::new();
+    if let Some(dir) = std::env::var_os("TRELLIS_CACHE_DIR").filter(|v| !v.is_empty()) {
+        shared_roots.push(PathBuf::from(dir).join("postgres"));
+    }
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        shared_roots.push(PathBuf::from(dir).join("trellis/postgres"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        shared_roots.push(PathBuf::from(home).join(".cache/trellis/postgres"));
+    }
+    for root in shared_roots {
+        for candidate in [
+            root.join(version),
+            root.join(format!("postgresql-{version}-{target}")),
+            root.join(format!("{version}-{target}")),
+        ] {
+            if let Some(valid) = postgres_dir_matches(&candidate, expected) {
+                return Ok(valid);
+            }
+        }
+    }
+
+    private_dir(&cache)?;
+    private_dir(&pg_cache)?;
+    let lock_path = pg_cache.join(format!(".{version}-{target}.lock"));
+    let _lock = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(lock_path)?;
+        file.lock()?;
+        Ok(file)
+    })
+    .await
+    .map_err(|cause| error(TrellisTestErrorKind::Io, cause.to_string()))??;
+
+    if let Some(valid) = postgres_dir_matches(&install_dir, expected) {
+        return Ok(valid);
+    }
+
+    let url = format!(
+        "https://github.com/theseus-rs/postgresql-binaries/releases/download/{version}/postgresql-{version}-{target}.tar.gz"
+    );
+    let bytes = get_with_timeout(&url, Duration::from_secs(300)).await?;
+    let actual: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(error(
+            TrellisTestErrorKind::InvalidBinary,
+            format!("PostgreSQL archive SHA-256 mismatch: expected {expected}, got {actual}"),
+        ));
+    }
+
+    let stage = tempfile::Builder::new()
+        .prefix(".postgres-")
+        .tempdir_in(&pg_cache)?;
+    tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice())).unpack(stage.path())?;
+    let extracted_root = find_extracted_postgres_root(stage.path()).ok_or_else(|| {
+        error(
+            TrellisTestErrorKind::InvalidBinary,
+            "PostgreSQL archive is missing bin/postgres",
+        )
+    })?;
+    std::fs::write(
+        extracted_root.join(".trellis-postgres-sha256"),
+        format!("{expected}\n"),
+    )?;
+    let quarantine = pg_cache.join(format!(".corrupt-{}", ulid::Ulid::generate()));
+    match std::fs::rename(&install_dir, &quarantine) {
+        Ok(()) => {}
+        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {}
+        Err(cause) => return Err(cause.into()),
+    }
+    std::fs::rename(&extracted_root, &install_dir)?;
+    if quarantine.exists() {
+        let _ = std::fs::remove_dir_all(quarantine);
+    }
+    validate_postgres_dir(&install_dir)
 }
 
 /// The `binary` asset of published release `version`, for this platform,

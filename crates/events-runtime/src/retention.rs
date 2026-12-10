@@ -6,10 +6,10 @@ use time::OffsetDateTime;
 use trellis_rs::service::ServerError;
 
 use crate::dead_letters::DeadLetterJournal;
-use crate::storage::{EventsStore, EventsStoreError};
+use crate::storage::EventsStore;
 
-/// Rows removed per SQLite transaction, so a large backlog never holds the
-/// projection's writer for long.
+/// Rows removed per PostgreSQL transaction, so a large backlog never holds a
+/// long-running delete transaction.
 pub const RETENTION_BATCH: u64 = 1_000;
 
 /// What one retention pass removed.
@@ -32,7 +32,7 @@ pub struct RetentionPass {
 ///
 /// # Errors
 ///
-/// Returns the first SQLite or JetStream failure; work already committed stays.
+/// Returns the first PostgreSQL or JetStream failure; work already committed stays.
 pub async fn apply_retention(
     store: &EventsStore,
     journal: &DeadLetterJournal,
@@ -43,23 +43,22 @@ pub async fn apply_retention(
     let mut pass = RetentionPass::default();
     let history_cutoff = now - history;
     loop {
-        let batch_store = store.clone();
-        let removed =
-            blocking(move || batch_store.prune_history(history_cutoff, RETENTION_BATCH)).await?;
+        let removed = store
+            .prune_history(history_cutoff, RETENTION_BATCH)
+            .await
+            .map_err(ServerError::from)?;
         pass.events += removed;
         if removed < RETENTION_BATCH {
             break;
         }
     }
-    // Drain any legacy health heartbeat rows projected into events.sqlite
+    // Drain any legacy health heartbeat rows projected into trellis_events.events
     // before heartbeats were excluded from the Events projection.
     for _ in 0..20 {
-        let batch_store = store.clone();
-        let removed = blocking(move || {
-            batch_store
-                .prune_subject_events(crate::projector::HEALTH_HEARTBEAT_SUBJECT, RETENTION_BATCH)
-        })
-        .await?;
+        let removed = store
+            .prune_subject_events(crate::projector::HEALTH_HEARTBEAT_SUBJECT, RETENTION_BATCH)
+            .await
+            .map_err(ServerError::from)?;
         pass.events += removed;
         if removed < RETENTION_BATCH {
             break;
@@ -67,31 +66,30 @@ pub async fn apply_retention(
     }
     let dead_letter_cutoff = now - dead_letters;
     loop {
-        let batch_store = store.clone();
-        let settled = blocking(move || {
-            batch_store.settled_dead_letters_before(dead_letter_cutoff, RETENTION_BATCH)
-        })
-        .await?;
+        let settled = store
+            .settled_dead_letters_before(dead_letter_cutoff, RETENTION_BATCH)
+            .await
+            .map_err(ServerError::from)?;
         let mut removed = 0;
         for (id, journal_sequence) in &settled {
-            let row_store = store.clone();
-            let id = id.clone();
-            let journal_sequence = *journal_sequence;
             if !journal
-                .purge_through(&id, journal_sequence)
+                .purge_through(id, *journal_sequence)
                 .await
                 .map_err(|error| ServerError::Internal(error.to_string()))?
             {
                 // A replay accepted since the selection survives the purge
                 // without its original; the dispatcher settles it back to
                 // dead as unreplayable. The row drops what the purge removed.
-                blocking(move || {
-                    row_store.forget_purged_dead_letter_records(&id, journal_sequence)
-                })
-                .await?;
+                store
+                    .forget_purged_dead_letter_records(id, *journal_sequence)
+                    .await
+                    .map_err(ServerError::from)?;
                 continue;
             }
-            if blocking(move || row_store.remove_settled_dead_letter(&id, journal_sequence)).await?
+            if store
+                .remove_settled_dead_letter(id, *journal_sequence)
+                .await
+                .map_err(ServerError::from)?
             {
                 removed += 1;
             }
@@ -101,18 +99,5 @@ pub async fn apply_retention(
             break;
         }
     }
-    if pass.events > 0 || pass.dead_letters > 0 {
-        let maintain_store = store.clone();
-        let _ = blocking(move || maintain_store.maintain_after_prune()).await;
-    }
     Ok(pass)
-}
-
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, EventsStoreError> + Send + 'static,
-) -> Result<T, ServerError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| ServerError::Internal(error.to_string()))?
-        .map_err(ServerError::from)
 }

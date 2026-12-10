@@ -1613,25 +1613,7 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
     };
 
     // Where the new installation's Auth keeps its records.
-    let records = {
-        let mut pending = vec![new.workdir().to_path_buf()];
-        let mut found = None;
-        while let Some(directory) = pending.pop() {
-            for entry in std::fs::read_dir(&directory).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    pending.push(path);
-                } else if path
-                    .file_name()
-                    .is_some_and(|name| name == "platform.sqlite")
-                {
-                    found = Some(path);
-                }
-            }
-        }
-        rusqlite::Connection::open(found.expect("the runtime's platform database")).unwrap()
-    };
-    records.busy_timeout(Duration::from_secs(10)).unwrap();
+    let records = sqlx::PgPool::connect(new.postgres_url()).await.unwrap();
     // Claiming `keeper`'s resource and allocation ID fails both before `keeper`
     // exists and after `keeper` is imported, leaving `keeper`'s stream intact.
     let claims_keeper = {
@@ -2025,15 +2007,15 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
             file.display()
         );
         assert!(!new_cli.has_deployment(&moving_id).await);
-        let rows: i64 = records
-            .query_row(
-                "SELECT (SELECT count(*) FROM auth_deployments WHERE deployment_id=?1) \
-                + (SELECT count(*) FROM auth_resources WHERE owner_id=?1) \
-                + (SELECT count(*) FROM auth_instances WHERE deployment_id=?1)",
-                [&moving_id],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM trellis_platform.deployments WHERE deployment_id = $1) \
+             + (SELECT count(*) FROM trellis_platform.resources WHERE owner_id = $1) \
+             + (SELECT count(*) FROM trellis_platform.instances WHERE deployment_id = $1)",
+        )
+        .bind(&moving_id)
+        .fetch_one(&records)
+        .await
+        .unwrap();
         assert_eq!(rows, 0, "{} left records", file.display());
         assert_eq!(streams().await, before);
     }
@@ -2080,13 +2062,22 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
             .count();
         (queue, lines)
     };
-    records
-        .execute_batch(&format!(
-            "CREATE TRIGGER stop_before_import_ends BEFORE UPDATE OF importing \
-            ON auth_deployments WHEN OLD.deployment_id='{moving_id}' AND NEW.importing=0 \
-            BEGIN SELECT RAISE(ABORT, 'stopped'); END"
-        ))
-        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE OR REPLACE FUNCTION trellis_platform.stop_before_import_ends_fn() RETURNS TRIGGER AS $$ \
+         BEGIN \
+             IF OLD.deployment_id = '{moving_id}' AND NEW.importing = FALSE THEN \
+                 RAISE EXCEPTION 'stopped'; \
+             END IF; \
+             RETURN NEW; \
+         END; \
+         $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER stop_before_import_ends \
+             BEFORE UPDATE OF importing ON trellis_platform.deployments \
+             FOR EACH ROW EXECUTE FUNCTION trellis_platform.stop_before_import_ends_fn();"
+    )))
+    .execute(&records)
+    .await
+    .unwrap();
     let created = |name: String| {
         let jetstream = jetstream.clone();
         async move {
@@ -2176,9 +2167,13 @@ async fn an_import_touches_nothing_outside_its_own_deployment() {
     // With approval, the import loads everything again and ends: the store
     // is restored anew, the waiting job is queued once, and `keeper` is as
     // it was.
-    records
-        .execute_batch("DROP TRIGGER stop_before_import_ends")
-        .unwrap();
+    sqlx::raw_sql(
+        "DROP TRIGGER IF EXISTS stop_before_import_ends ON trellis_platform.deployments; \
+         DROP FUNCTION IF EXISTS trellis_platform.stop_before_import_ends_fn();",
+    )
+    .execute(&records)
+    .await
+    .unwrap();
     let finished = new_cli
         .json(&[
             "svc",
@@ -2320,15 +2315,26 @@ fn assert_download_access_denied<T: std::fmt::Debug>(
     check_download_denied(result, false);
 }
 
-fn assert_download_revoked<T: std::fmt::Debug>(
-    result: Result<
-        T,
-        trellis_rs::client::CallError<
-            trellis_runtime_apis::apis::trellis_auth_v1::rpc::DeploymentsExportsDownloadError,
-        >,
-    >,
+async fn assert_download_revoked(
+    client: &trellis_runtime_apis::apps::trellis_cli::trellis_auth_v1::Client,
+    input: &trellis_runtime_apis::apis::trellis_auth_v1::rpc::DeploymentsExportsDownloadInput,
 ) {
-    check_download_denied(result, true);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let result = client.deployments_exports_download(input).await;
+        assert!(
+            result.is_err(),
+            "revoked download unexpectedly succeeded: {result:?}"
+        );
+        if matches!(&result, Err(trellis_rs::client::CallError::Transport(_)))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        check_download_denied(result, true);
+        return;
+    }
 }
 
 async fn start_and_wait_export(
@@ -2498,7 +2504,7 @@ async fn export_and_download_enforce_live_capabilities_and_platform_manage() {
             operator_user.principal_id(),
         ])
         .await;
-    assert_download_revoked(full_client.deployments_exports_download(&admin_dl).await);
+    assert_download_revoked(&full_client, &admin_dl).await;
 
     // Revoking bundle-ops invalidates download of MovingService exports on ops_client.
     admin_cli
@@ -2510,7 +2516,7 @@ async fn export_and_download_enforce_live_capabilities_and_platform_manage() {
             operator_user.principal_id(),
         ])
         .await;
-    assert_download_revoked(ops_client.deployments_exports_download(&moving_dl).await);
+    assert_download_revoked(&ops_client, &moving_dl).await;
 
     runtime.shutdown().await.unwrap();
 }
@@ -2553,32 +2559,23 @@ async fn an_interrupted_import_resumes_waiting_jobs_without_duplicates() {
     let exported = work.join("waiting.trellis-service");
     export(&old_cli, &deployment, &exported, &passphrase).await;
 
-    let auth_db = {
-        let mut pending = vec![new.workdir().to_path_buf()];
-        let mut found = None;
-        while let Some(directory) = pending.pop() {
-            for entry in std::fs::read_dir(&directory).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    pending.push(path);
-                } else if path
-                    .file_name()
-                    .is_some_and(|name| name == "platform.sqlite")
-                {
-                    found = Some(path);
-                }
-            }
-        }
-        rusqlite::Connection::open(found.expect("the runtime's platform database")).unwrap()
-    };
-    auth_db.busy_timeout(Duration::from_secs(10)).unwrap();
-    auth_db
-        .execute_batch(&format!(
-            "CREATE TRIGGER stop_before_import_ends BEFORE UPDATE OF importing \
-            ON auth_deployments WHEN OLD.deployment_id='{deployment}' AND NEW.importing=0 \
-            BEGIN SELECT RAISE(ABORT, 'stopped'); END"
-        ))
-        .unwrap();
+    let auth_db = sqlx::PgPool::connect(new.postgres_url()).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE OR REPLACE FUNCTION trellis_platform.stop_before_import_ends_fn() RETURNS TRIGGER AS $$ \
+         BEGIN \
+             IF OLD.deployment_id = '{deployment}' AND NEW.importing = FALSE THEN \
+                 RAISE EXCEPTION 'stopped'; \
+             END IF; \
+             RETURN NEW; \
+         END; \
+         $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER stop_before_import_ends \
+             BEFORE UPDATE OF importing ON trellis_platform.deployments \
+             FOR EACH ROW EXECUTE FUNCTION trellis_platform.stop_before_import_ends_fn();"
+    )))
+    .execute(&auth_db)
+    .await
+    .unwrap();
 
     let stopped = import(&new_cli, &exported, &passphrase).await;
     assert!(
@@ -2609,9 +2606,13 @@ async fn an_interrupted_import_resumes_waiting_jobs_without_duplicates() {
         "{needs_approval}"
     );
 
-    auth_db
-        .execute_batch("DROP TRIGGER stop_before_import_ends")
-        .unwrap();
+    sqlx::raw_sql(
+        "DROP TRIGGER IF EXISTS stop_before_import_ends ON trellis_platform.deployments; \
+         DROP FUNCTION IF EXISTS trellis_platform.stop_before_import_ends_fn();",
+    )
+    .execute(&auth_db)
+    .await
+    .unwrap();
     let resumed_json = new_cli
         .json(&[
             "svc",

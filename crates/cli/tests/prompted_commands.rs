@@ -1309,27 +1309,6 @@ async fn role_and_user_commands_take_names() {
     runtime.shutdown().await.unwrap();
 }
 
-/// The platform database of `runtime`, opened beside the running server.
-fn platform_database(runtime: &TrellisTestRuntime) -> rusqlite::Connection {
-    let mut pending = vec![runtime.workdir().to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(&directory).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path
-                .file_name()
-                .is_some_and(|name| name == "platform.sqlite")
-            {
-                let connection = rusqlite::Connection::open(&path).unwrap();
-                connection.busy_timeout(Duration::from_secs(10)).unwrap();
-                return connection;
-            }
-        }
-    }
-    panic!("the runtime has no platform database");
-}
-
 /// An ID names only what has that ID. An ID no user or role has, even one
 /// that is another user's username or another role's name, is refused, and a
 /// failed ID lookup is reported as it failed; neither acts on the account or
@@ -1408,17 +1387,20 @@ async fn an_id_names_only_what_has_that_id() {
         .as_str()
         .unwrap()
         .to_owned();
-    // A stored given name that is not text makes the user's record
-    // unreadable; the display name keeps a search for the ID from listing
+    // A stored givenName that is not a string makes the user's profile JSON
+    // unreadable; the displayName keeps a search for the ID from listing
     // that user.
-    let changed = platform_database(&runtime)
-        .execute(
-            "UPDATE auth_user_profiles SET display_name='Unreadable', \
-            display_name_source='manual', given_name=X'41', given_name_source='manual' \
-            WHERE principal_id=?1",
-            [&unreadable],
-        )
-        .unwrap();
+    let pool = sqlx::PgPool::connect(runtime.postgres_url()).await.unwrap();
+    let changed = sqlx::query(
+        "UPDATE trellis_platform.principals \
+         SET profile_json = '{\"displayName\":\"Unreadable\",\"displayNameSource\":\"manual\",\"givenName\":12345,\"givenNameSource\":\"manual\"}'::jsonb \
+         WHERE principal_id = $1",
+    )
+    .bind(&unreadable)
+    .execute(&pool)
+    .await
+    .unwrap()
+    .rows_affected();
     assert_eq!(changed, 1);
     let failed = cli
         .script(&["users", "edit", &unreadable, "--inactive"])

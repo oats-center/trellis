@@ -28,27 +28,10 @@ pub(super) struct Selection {
 
 /// The saved login `--profile` names, for this run.
 static PROFILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-/// Explicit `--tenant` / `TRELLIS_TENANT` override for this run.
-static TENANT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
-/// Record the explicit `--tenant` / `TRELLIS_TENANT` override for this run.
-pub(super) fn init_tenant(tenant: Option<String>) -> miette::Result<()> {
-    let cleaned = tenant
-        .or_else(|| std::env::var("TRELLIS_TENANT").ok())
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let _ = TENANT.set(cleaned);
-    Ok(())
-}
-
-/// Returns the active target tenant ID (CLI `--tenant` / `TRELLIS_TENANT`, or
-/// the profile's saved `default_tenant`), or `None` for `"default"`.
+/// Returns the active target tenant ID saved for the active CLI profile via
+/// `trellis tenants use <id>`, or `None` when using the session's own tenant.
 pub(super) fn active_tenant() -> Option<String> {
-    if let Some(explicit) = TENANT.get().and_then(|v| v.as_deref()) {
-        return (explicit != "default").then(|| explicit.to_owned());
-    }
     Selection::load()
         .ok()
         .and_then(|sel| sel.default_tenant)

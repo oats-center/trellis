@@ -449,59 +449,35 @@ async fn verify(runtime: &mut TrellisTestRuntime, installation: &Installation) {
     run.await.unwrap().unwrap();
 }
 
-/// Every table of the installation's databases with its rows, as text. It
-/// reads copies, so reading changes nothing: SQLite moves a database's log
-/// into it when the last connection closes, which changes its bytes but not
-/// its contents.
-fn databases(runtime: &TrellisTestRuntime) -> BTreeMap<String, Vec<String>> {
-    let var = runtime.workdir().join("config/var");
-    let copies = runtime
-        .workdir()
-        .join(format!("database-copies-{}", ulid::Ulid::generate()));
-    std::fs::create_dir(&copies).unwrap();
+/// Every table across the five Trellis PostgreSQL schemas with its rows, as canonical JSON text.
+async fn databases(runtime: &TrellisTestRuntime) -> BTreeMap<String, Vec<String>> {
+    let pool = sqlx::PgPool::connect(runtime.postgres_url()).await.unwrap();
+    let schemas = vec![
+        "trellis_platform".to_owned(),
+        "trellis_webhooks".to_owned(),
+        "trellis_health".to_owned(),
+        "trellis_events".to_owned(),
+        "trellis_jobs".to_owned(),
+    ];
+    let table_names: Vec<(String, String)> = sqlx::query_as(
+        "SELECT schemaname, tablename FROM pg_catalog.pg_tables \
+         WHERE schemaname = ANY($1) ORDER BY schemaname, tablename",
+    )
+    .bind(&schemas)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
     let mut tables = BTreeMap::new();
-    for entry in std::fs::read_dir(&var).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if !name.ends_with(".sqlite") {
-            continue;
-        }
-        let copy = copies.join(&name);
-        std::fs::copy(&path, &copy).unwrap();
-        let log = var.join(format!("{name}-wal"));
-        if log.exists() {
-            std::fs::copy(&log, copies.join(format!("{name}-wal"))).unwrap();
-        }
-        let connection = rusqlite::Connection::open(&copy).unwrap();
-        let mut schema = connection
-            .prepare("SELECT name, sql FROM sqlite_schema WHERE type='table' ORDER BY name")
+    for (schema, table) in table_names {
+        let sql = format!("SELECT to_jsonb(t)::text FROM \"{schema}\".\"{table}\" t");
+        let mut rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&pool)
+            .await
             .unwrap();
-        let schema: Vec<(String, String)> = schema
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        for (table, sql) in schema {
-            let mut rows = connection
-                .prepare(&format!("SELECT * FROM \"{table}\""))
-                .unwrap();
-            let columns = rows.column_count();
-            let mut rows: Vec<String> = rows
-                .query_map([], |row| {
-                    (0..columns)
-                        .map(|index| row.get::<_, rusqlite::types::Value>(index))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map(|values| format!("{values:?}"))
-                })
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap();
-            rows.sort();
-            rows.insert(0, sql);
-            tables.insert(format!("{name} {table}"), rows);
-        }
+        rows.sort();
+        tables.insert(format!("{schema}.{table}"), rows);
     }
-    std::fs::remove_dir_all(copies).unwrap();
+    pool.close().await;
     tables
 }
 
@@ -553,7 +529,7 @@ async fn the_build_upgrades_the_previous_release_or_refuses_it_only_between_rele
 
     // The operator stops the earlier release and starts the build in its place.
     runtime.stop_server().await.unwrap();
-    let before = databases(&runtime);
+    let before = databases(&runtime).await;
     let log = runtime.workdir().join("logs/trellis-server.log");
     let logged = std::fs::read(&log).unwrap().len();
     let upgraded = runtime
@@ -586,7 +562,7 @@ async fn the_build_upgrades_the_previous_release_or_refuses_it_only_between_rele
                 }),
             "the refusal names Trellis {release} and Trellis {previous}:\n{output}"
         );
-        let after = databases(&runtime);
+        let after = databases(&runtime).await;
         let changed: Vec<_> = before
             .keys()
             .chain(after.keys())

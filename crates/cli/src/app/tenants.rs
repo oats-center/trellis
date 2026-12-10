@@ -1,3 +1,4 @@
+use futures_util::TryStreamExt as _;
 use trellis_protocol::model::IdKind;
 use trellis_rs::generated::{Uint64, Ulid};
 use trellis_runtime_apis::{
@@ -44,6 +45,56 @@ fn build_quotas(
     })
 }
 
+fn merge_update_quotas(
+    current: Option<AuthTenantQuotas>,
+    args: &TenantsUpdateArgs,
+) -> Option<AuthTenantQuotas> {
+    let any_quota_flag = args.max_storage_bytes.is_some()
+        || args.max_memory_bytes.is_some()
+        || args.max_connections.is_some()
+        || args.max_streams.is_some()
+        || args.max_consumers.is_some();
+
+    if args.clear_quotas {
+        // Explicit AuthTenantQuotas tells the server to clear quotas_json back
+        // to unlimited (sending None leaves existing quotas unchanged). Any
+        // quota flag passed alongside --clear-quotas sets that cap on top of
+        // the cleared baseline.
+        return Some(AuthTenantQuotas {
+            max_storage_bytes: args.max_storage_bytes.map(Uint64),
+            max_memory_bytes: args.max_memory_bytes.map(Uint64),
+            max_connections: args.max_connections.map(Uint64),
+            max_streams: args.max_streams.map(Uint64),
+            max_consumers: args.max_consumers.map(Uint64),
+            extra: Default::default(),
+        });
+    }
+
+    if !any_quota_flag {
+        return None;
+    }
+
+    let base = current.unwrap_or(AuthTenantQuotas {
+        max_storage_bytes: None,
+        max_memory_bytes: None,
+        max_connections: None,
+        max_streams: None,
+        max_consumers: None,
+        extra: Default::default(),
+    });
+    Some(AuthTenantQuotas {
+        max_storage_bytes: args
+            .max_storage_bytes
+            .map(Uint64)
+            .or(base.max_storage_bytes),
+        max_memory_bytes: args.max_memory_bytes.map(Uint64).or(base.max_memory_bytes),
+        max_connections: args.max_connections.map(Uint64).or(base.max_connections),
+        max_streams: args.max_streams.map(Uint64).or(base.max_streams),
+        max_consumers: args.max_consumers.map(Uint64).or(base.max_consumers),
+        extra: Default::default(),
+    })
+}
+
 const TENANT_COLUMNS: &[output::Column<'_>] = &[
     output::col("ID", "tenantId"),
     output::col("Title", "title"),
@@ -83,24 +134,37 @@ pub(super) async fn run(format: OutputFormat, command: TenantsCommand) -> miette
     match command {
         TenantsCommand::Use(_) => unreachable!(),
         TenantsCommand::List(args) => {
-            let page =
-                (args.page.cursor.is_some() || args.page.limit.is_some()).then(|| CursorQuery {
-                    cursor: args.page.cursor.clone(),
-                    limit: args.page.limit,
-                });
-            let response = client
-                .tenants_list(&AuthTenantsListRequest {
-                    page,
-                    search: args.search.map(AuthSearch),
-                    extra: Default::default(),
+            let input = AuthTenantsListRequest {
+                page: (args.page.cursor.is_some() || args.page.limit.is_some()).then(|| {
+                    CursorQuery {
+                        cursor: args.page.cursor.clone(),
+                        limit: args.page.limit,
+                    }
+                }),
+                search: args.search.map(AuthSearch),
+                extra: Default::default(),
+            };
+            if args.page.all {
+                let items = client.tenants_list_items(input);
+                if output::is_json(format) {
+                    return output::print_json_stream(items).await;
+                }
+                let collected = items
+                    .map_err(|error| miette::miette!("{error}"))
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                output::table(&collected, TENANT_COLUMNS, "No tenants.")
+            } else {
+                let response = client
+                    .tenants_list(&input)
+                    .await
+                    .map_err(|error| miette::miette!("{error}"))?;
+                output::emit(format, &response, |page| {
+                    output::table(output::list(page, "items"), TENANT_COLUMNS, "No tenants.")?;
+                    output::more_pages(page);
+                    Ok(())
                 })
-                .await
-                .map_err(|error| miette::miette!("{error}"))?;
-            output::emit(format, &response, |page| {
-                output::table(output::list(page, "items"), TENANT_COLUMNS, "No tenants.")?;
-                output::more_pages(page);
-                Ok(())
-            })
+            }
         }
         TenantsCommand::Get(args) => {
             let response = client
@@ -179,23 +243,12 @@ pub(super) async fn run(format: OutputFormat, command: TenantsCommand) -> miette
                 .map_err(|error| miette::miette!("{error}"))?
                 .tenant;
             let expected_revision = args.revision.map(Uint64).unwrap_or(*current.revision);
+            let quotas = merge_update_quotas(current.quotas, &args);
             let title = args.title.map(AuthName).unwrap_or(current.title);
             let description = args
                 .description
                 .map(AuthDescription)
                 .or(Some(current.description));
-            let quotas = if args.clear_quotas {
-                None
-            } else {
-                build_quotas(
-                    args.max_storage_bytes,
-                    args.max_memory_bytes,
-                    args.max_connections,
-                    args.max_streams,
-                    args.max_consumers,
-                )
-                .or(current.quotas)
-            };
             let response = client
                 .tenants_update(&AuthTenantUpdateRequest {
                     tenant_id: AuthTenantId(args.tenant_id),
@@ -304,5 +357,72 @@ pub(super) async fn run(format: OutputFormat, command: TenantsCommand) -> miette
                 Ok(())
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_update_args() -> TenantsUpdateArgs {
+        TenantsUpdateArgs {
+            tenant_id: "krishi-dev".into(),
+            title: None,
+            description: None,
+            max_storage_bytes: None,
+            max_memory_bytes: None,
+            max_connections: None,
+            max_streams: None,
+            max_consumers: None,
+            clear_quotas: false,
+            revision: None,
+        }
+    }
+
+    #[test]
+    fn merge_update_quotas_clears_merges_and_preserves() {
+        let existing = Some(AuthTenantQuotas {
+            max_storage_bytes: Some(Uint64(10_000)),
+            max_memory_bytes: Some(Uint64(2_000)),
+            max_connections: Some(Uint64(100)),
+            max_streams: Some(Uint64(20)),
+            max_consumers: Some(Uint64(40)),
+            extra: Default::default(),
+        });
+
+        // No quota flags: send None so server keeps existing quotas untouched.
+        assert!(merge_update_quotas(existing.clone(), &empty_update_args()).is_none());
+
+        // Partial update merges onto existing quotas without wiping untouched caps.
+        let mut partial = empty_update_args();
+        partial.max_streams = Some(50);
+        let merged = merge_update_quotas(existing.clone(), &partial).expect("merged quotas");
+        assert_eq!(merged.max_storage_bytes, Some(Uint64(10_000)));
+        assert_eq!(merged.max_memory_bytes, Some(Uint64(2_000)));
+        assert_eq!(merged.max_connections, Some(Uint64(100)));
+        assert_eq!(merged.max_streams, Some(Uint64(50)));
+        assert_eq!(merged.max_consumers, Some(Uint64(40)));
+
+        // --clear-quotas sends Some(all None) so the server clears quotas_json.
+        let mut clear = empty_update_args();
+        clear.clear_quotas = true;
+        let cleared = merge_update_quotas(existing.clone(), &clear).expect("cleared quotas");
+        assert!(cleared.max_storage_bytes.is_none());
+        assert!(cleared.max_memory_bytes.is_none());
+        assert!(cleared.max_connections.is_none());
+        assert!(cleared.max_streams.is_none());
+        assert!(cleared.max_consumers.is_none());
+
+        // --clear-quotas plus a flag resets all other caps and sets the named one.
+        let mut clear_and_set = empty_update_args();
+        clear_and_set.clear_quotas = true;
+        clear_and_set.max_connections = Some(25);
+        let reset =
+            merge_update_quotas(existing, &clear_and_set).expect("cleared quotas with override");
+        assert!(reset.max_storage_bytes.is_none());
+        assert!(reset.max_memory_bytes.is_none());
+        assert_eq!(reset.max_connections, Some(Uint64(25)));
+        assert!(reset.max_streams.is_none());
+        assert!(reset.max_consumers.is_none());
     }
 }

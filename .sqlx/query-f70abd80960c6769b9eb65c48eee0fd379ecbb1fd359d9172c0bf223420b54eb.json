@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                DELETE FROM trellis_health.health_rejections\n                WHERE tenant_id = $1 AND observed_at_ns < $2\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f70abd80960c6769b9eb65c48eee0fd379ecbb1fd359d9172c0bf223420b54eb"
+}

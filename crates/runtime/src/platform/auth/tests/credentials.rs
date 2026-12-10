@@ -1,17 +1,19 @@
-//! Real SQLite aggregate checks; transport acceptance remains in the live suite.
+//! Real PostgreSQL aggregate checks; transport acceptance remains in the live suite.
+
+use std::sync::Arc;
 
 use super::{
     administer, fixture, mutation, Administration, AuthError, ClientRegistration, Credential,
-    EnforcementScope, NOW,
+    EnforcementScope, PostgresAuthorizationStore, NOW,
 };
 use crate::platform::auth::rpc_credentials::{
     change_client_state, kick_connection, put_client, read_client,
 };
 use trellis_runtime_apis::__types::trellis::*;
 
-#[test]
-fn client_put_replay_preserves_original_result_without_overwriting_later_edits() {
-    let f = fixture();
+#[tokio::test]
+async fn client_put_replay_preserves_original_result_without_overwriting_later_edits() {
+    let f = fixture().await;
     let input = AuthOAuthClientPutRequest {
         client_id: "rpc-native".to_string().into(),
         description: "Public native application".to_string().into(),
@@ -28,7 +30,7 @@ fn client_put_replay_preserves_original_result_without_overwriting_later_edits()
         extra: Default::default(),
     };
     let identity = mutation(&f.admin, &input);
-    let first = put_client(&f.store, &identity, &input, NOW).unwrap();
+    let first = put_client(&f.store, &identity, &input, NOW).await.unwrap();
     let update = AuthOAuthClientPutRequest {
         title: "Updated".to_string().into(),
         expected_revision: 1.into(),
@@ -38,15 +40,19 @@ fn client_put_replay_preserves_original_result_without_overwriting_later_edits()
         .into(),
         ..input.clone()
     };
-    put_client(&f.store, &mutation(&f.admin, &update), &update, NOW + 1).unwrap();
+    put_client(&f.store, &mutation(&f.admin, &update), &update, NOW + 1)
+        .await
+        .unwrap();
     assert_eq!(
-        put_client(&f.store, &identity, &input, NOW + 2).unwrap(),
+        put_client(&f.store, &identity, &input, NOW + 2)
+            .await
+            .unwrap(),
         first
     );
-    let current = f
-        .store
-        .transaction(|connection| read_client(connection, &input.client_id))
-        .unwrap();
+    let current = {
+        let mut conn = f.store.pool().acquire().await.unwrap();
+        read_client(&mut conn, &input.client_id).await.unwrap()
+    };
     assert_eq!(current.title, "Updated");
     let stale = AuthOAuthClientPutRequest {
         title: "Lost edit".to_string().into(),
@@ -57,7 +63,7 @@ fn client_put_replay_preserves_original_result_without_overwriting_later_edits()
         ..update
     };
     assert!(matches!(
-        put_client(&f.store, &mutation(&f.admin, &stale), &stale, NOW + 3),
+        put_client(&f.store, &mutation(&f.admin, &stale), &stale, NOW + 3).await,
         Err(AuthError::Conflict(_))
     ));
     let disable = AuthOAuthClientMutationRequest {
@@ -70,29 +76,36 @@ fn client_put_replay_preserves_original_result_without_overwriting_later_edits()
         extra: Default::default(),
     };
     let identity = mutation(&f.admin, &disable);
-    let disabled = change_client_state(&f.store, &identity, &disable, "disabled", NOW + 4).unwrap();
+    let disabled = change_client_state(&f.store, &identity, &disable, "disabled", NOW + 4)
+        .await
+        .unwrap();
     assert_eq!(
-        change_client_state(&f.store, &identity, &disable, "disabled", NOW + 5).unwrap(),
+        change_client_state(&f.store, &identity, &disable, "disabled", NOW + 5)
+            .await
+            .unwrap(),
         disabled
     );
-    assert!(
-        !f.store
-            .transaction(|connection| read_client(connection, &input.client_id))
+    let enabled = {
+        let mut conn = f.store.pool().acquire().await.unwrap();
+        read_client(&mut conn, &input.client_id)
+            .await
             .unwrap()
             .enabled
-    );
+    };
+    assert!(!enabled);
 }
 
-#[test]
-fn physical_kick_queues_exact_attachment_without_retiring_its_logical_session() {
-    let f = fixture();
+#[tokio::test]
+async fn physical_kick_queues_exact_attachment_without_retiring_its_logical_session() {
+    let f = fixture().await;
     let nkey = nkeys::KeyPair::new_from_raw(nkeys::KeyPairType::User, [9; 32])
         .unwrap()
         .public_key();
-    let credential = crate::platform::auth::tests::fixture_admission(&f, &nkey, NOW);
+    let credential = crate::platform::auth::tests::fixture_admission(&f, &nkey, NOW).await;
     let (attachment, _) = f
         .store
         .admit_connection(&credential, &nkey, &nkey, "server-a", 17, NOW)
+        .await
         .unwrap();
     let session = attachment.authorization_session_id.clone();
     let input = AuthConnectionsKickRequest {
@@ -104,21 +117,30 @@ fn physical_kick_queues_exact_attachment_without_retiring_its_logical_session() 
         extra: Default::default(),
     };
     let identity = mutation(&f.admin, &input);
-    let kicked = kick_connection(&f.store, &identity, &input, NOW + 1).unwrap();
+    let kicked = kick_connection(&f.store, &identity, &input, NOW + 1)
+        .await
+        .unwrap();
     assert_eq!(
-        kick_connection(&f.store, &identity, &input, NOW + 2).unwrap(),
+        kick_connection(&f.store, &identity, &input, NOW + 2)
+            .await
+            .unwrap(),
         kicked
     );
-    while f.store.enforce_next_page(NOW + 2).unwrap().is_some() {}
+    while f.store.enforce_next_page(NOW + 2).await.unwrap().is_some() {}
     let renewed = crate::platform::auth::tests::issue_authority(
         &f.store,
         &f.admission,
         Some(&session),
         NOW + 3,
     )
+    .await
     .unwrap();
     assert_eq!(renewed.authority.unsigned.authorization_session_id, session);
-    let effects = f.store.claim_effects(256, NOW + 3, 30, false).unwrap();
+    let effects = f
+        .store
+        .claim_effects(256, NOW + 3, 30, false)
+        .await
+        .unwrap();
     let kicks: Vec<_> = effects
         .iter()
         .filter(|effect| effect.kind == "kick")
@@ -129,9 +151,9 @@ fn physical_kick_queues_exact_attachment_without_retiring_its_logical_session() 
     assert_eq!(kicks[0].payload["brokerClientId"], 17);
 }
 
-#[test]
-fn client_manager_can_edit_metadata() {
-    let f = fixture();
+#[tokio::test]
+async fn client_manager_can_edit_metadata() {
+    let f = fixture().await;
     let registration = ClientRegistration {
         client_id: "eligible-client".into(),
         kind: "native".into(),
@@ -142,15 +164,19 @@ fn client_manager_can_edit_metadata() {
         metadata: serde_json::json!({}),
         expected_revision: 0,
     };
+    let identity = mutation(&f.admin, &registration);
     f.store
-        .transaction(|connection| {
-            f.store.register_client_in_transaction(
-                connection,
-                &mutation(&f.admin, &registration),
-                &registration,
-                NOW,
-            )
+        .transaction("test_register_client", |tx| {
+            let store = Arc::clone(&f.store);
+            let registration = &registration;
+            let identity = &identity;
+            Box::pin(async move {
+                store
+                    .register_client_in_transaction(tx, identity, registration, NOW)
+                    .await
+            })
         })
+        .await
         .unwrap();
     administer(
         &f.store,
@@ -158,7 +184,8 @@ fn client_manager_can_edit_metadata() {
         &f.principal,
         &[Administration::ManageClients],
         NOW,
-    );
+    )
+    .await;
     let input = AuthOAuthClientPutRequest {
         client_id: registration.client_id.clone().into(),
         description: "Updated by a client manager".to_string().into(),
@@ -176,6 +203,7 @@ fn client_manager_can_edit_metadata() {
     };
     assert_eq!(
         put_client(&f.store, &mutation(&f.principal, &input), &input, NOW + 1)
+            .await
             .unwrap()
             .client
             .title,
@@ -183,11 +211,12 @@ fn client_manager_can_edit_metadata() {
     );
 }
 
-#[test]
-fn ordinary_user_can_revoke_own_grant_but_cannot_revoke_another_login() {
-    let f = fixture();
-    let issued =
-        crate::platform::auth::tests::issue_authority(&f.store, &f.admission, None, NOW).unwrap();
+#[tokio::test]
+async fn ordinary_user_can_revoke_own_grant_but_cannot_revoke_another_login() {
+    let f = fixture().await;
+    let issued = crate::platform::auth::tests::issue_authority(&f.store, &f.admission, None, NOW)
+        .await
+        .unwrap();
     let Credential::OAuthGrant(grant) = &f.admission.credential else {
         panic!("OAuth fixture")
     };
@@ -198,37 +227,48 @@ fn ordinary_user_can_revoke_own_grant_but_cannot_revoke_another_login() {
         &scope,
         NOW + 1,
     )
+    .await
     .unwrap();
     assert!(matches!(
-        crate::platform::auth::tests::issue_authority(&f.store, &f.admission, None, NOW + 2),
+        crate::platform::auth::tests::issue_authority(&f.store, &f.admission, None, NOW + 2).await,
         Err(AuthError::Denied)
     ));
-    while f.store.enforce_next_page(NOW + 2).unwrap().is_some() {}
+    while f.store.enforce_next_page(NOW + 2).await.unwrap().is_some() {}
     assert!(matches!(
         crate::platform::auth::tests::issue_authority(
             &f.store,
             &f.admission,
             Some(&issued.authority.unsigned.authorization_session_id),
             NOW + 3
-        ),
+        )
+        .await,
         Err(AuthError::Retired)
     ));
+    let tenant_id = f.store.tenant_id().to_owned();
+    let admin = f.admin.clone();
     let login = f
         .store
-        .transaction(|connection| {
-            super::SqliteAuthorizationStore::record_verified_login_in(
-                connection,
-                &super::VerifiedLogin {
-                    principal_id: f.admin.clone(),
-                    provider_id: None,
-                    upstream_issuer: None,
-                    upstream_subject: None,
-                    verified_claims: None,
-                    expires_at: NOW + 3600,
-                },
-                NOW,
-            )
+        .transaction("test_record_login", |tx| {
+            let tenant_id = tenant_id.clone();
+            let admin = admin.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::record_verified_login_in(
+                    tx,
+                    &tenant_id,
+                    &super::VerifiedLogin {
+                        principal_id: admin,
+                        provider_id: None,
+                        upstream_issuer: None,
+                        upstream_subject: None,
+                        verified_claims: None,
+                        expires_at: NOW + 3600,
+                    },
+                    NOW,
+                )
+                .await
+            })
         })
+        .await
         .unwrap();
     let other = EnforcementScope::Login(login);
     assert!(matches!(
@@ -237,14 +277,15 @@ fn ordinary_user_can_revoke_own_grant_but_cannot_revoke_another_login() {
             &mutation(&f.principal, &other),
             &other,
             NOW + 4
-        ),
+        )
+        .await,
         Err(AuthError::Denied)
     ));
 }
 
-#[test]
-fn connection_kick_rejects_wrong_id_kind() {
-    let f = fixture();
+#[tokio::test]
+async fn connection_kick_rejects_wrong_id_kind() {
+    let f = fixture().await;
     let input = AuthConnectionsKickRequest {
         attachment_id: trellis_protocol::model::Ulid::generate_for(
             trellis_protocol::model::IdKind::OauthGrant,
@@ -257,7 +298,7 @@ fn connection_kick_rejects_wrong_id_kind() {
     };
     let identity = mutation(&f.admin, &input);
     assert!(matches!(
-        kick_connection(&f.store, &identity, &input, NOW + 1),
+        kick_connection(&f.store, &identity, &input, NOW + 1).await,
         Err(AuthError::Invalid(_))
     ));
 }

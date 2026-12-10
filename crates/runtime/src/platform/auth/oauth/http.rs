@@ -1,16 +1,12 @@
 //! Bounded HTTP adapter for the embedded engine. OAuth errors expose only fixed
 //! machine codes; tokens and admission material are never placed in logs.
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use trellis_protocol::model::IdKind;
 
-use super::super::sqlite::blocking;
-use super::OAuthEngine;
 use axum::middleware::{self, Next};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, RawQuery, Request, State},
@@ -19,6 +15,7 @@ use axum::{
     routing::{get, post},
     Form, Json, Router,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use oauth_as::{
     authorization::{AuthorizationError, AuthorizationRequest},
     client::ClientId,
@@ -26,20 +23,18 @@ use oauth_as::{
     server::TokenRequest,
     store::Storage,
 };
-use rusqlite::OptionalExtension;
 use serde_json::Value;
+use sqlx::PgConnection;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use trellis_protocol::model::IdKind;
 
-#[cfg(test)]
+use super::super::postgres::{
+    digest, AuthError, Mutation, PostgresAuthorizationStore, DEFAULT_TENANT_ID,
+};
+use super::OAuthEngine;
+
+/// Single-origin root OAuth & Portal HTTP router for the shared PostgreSQL installation.
 pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> Router {
-    router_with_base_domain(engine, nats_endpoints, None)
-}
-
-pub(crate) fn router_with_base_domain(
-    engine: Arc<OAuthEngine>,
-    nats_endpoints: Vec<String>,
-    tenant_base_domain: Option<String>,
-) -> Router {
     let origin = engine.server.config().issuer.clone();
     let cors_engine = engine.clone();
     // Single platform owner: bounded fixed-window request admission, not a
@@ -61,19 +56,17 @@ pub(crate) fn router_with_base_domain(
             "/.well-known/oauth-authorization-server",
             get(move || {
                 let engine = metadata_engine.clone();
-                let metadata_engine_nonce = engine.clone();
                 let endpoints = nats_endpoints.clone();
                 async move {
-                    let metadata = blocking(move || {
+                    let result: Result<Value, AuthError> = async {
                         let trust = engine
                             .server
                             .store()
                             .authority
-                            .runtime_authorization_trust()?;
+                            .runtime_authorization_trust()
+                            .await?;
                         let mut metadata = serde_json::to_value(engine.server.metadata())?;
-                        let document = metadata
-                            .as_object_mut()
-                            .ok_or(super::super::AuthError::Unavailable)?;
+                        let document = metadata.as_object_mut().ok_or(AuthError::Unavailable)?;
                         document.remove("introspection_endpoint");
                         // OpenID RP-initiated logout: an app sends the browser here
                         // to end the Portal login, not just its own grant.
@@ -96,18 +89,18 @@ pub(crate) fn router_with_base_domain(
                                 "admissionFormat": trellis_protocol::OAUTH_ADMISSION_FORMAT_V1,
                                 "issuers": [trust.issuer],
                                 "rotationSequence": trellis_protocol::U64s::new(
-                                        trust.rotation_sequence,
-                                    ),
+                                    trust.rotation_sequence,
+                                ),
                                 "requiredAuthorizationDetailsTypes": ["trellis_capabilities"],
                             }),
                         );
-                        Ok::<_, super::super::AuthError>(metadata)
-                    })
+                        Ok(metadata)
+                    }
                     .await;
-                    match metadata {
+                    match result {
                         Ok(metadata) => {
                             let mut response = Json(metadata).into_response();
-                            if let Some(nonce) = metadata_engine_nonce
+                            if let Some(nonce) = engine
                                 .current_dpop_nonce()
                                 .and_then(|nonce| HeaderValue::from_str(&nonce).ok())
                             {
@@ -161,9 +154,6 @@ pub(crate) fn router_with_base_domain(
                             .store()
                             .authority
                             .allows_client_origin(origin)
-                            || cors_engine
-                                .tenant_cells()
-                                .is_some_and(|cells| cells.allows_client_origin(origin))
                     })
                 }))
                 .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
@@ -204,7 +194,9 @@ pub(crate) fn router_with_base_domain(
         )
         .route("/login", get(login_page))
         .route("/logout", get(logout_page))
+        .route("/select-workspace", get(consent_page))
         .route("/consent", get(consent_page))
+        .route("/portal/select-workspace", post(select_workspace))
         .route(
             "/portal-assets/{*path}",
             get(|Path(path): Path<String>| async move { super::assets::asset(&path) }),
@@ -235,7 +227,6 @@ pub(crate) fn router_with_base_domain(
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn(move |request: Request, next: Next| {
             let origin = origin.clone();
-            let base_domain = tenant_base_domain.clone();
             let requests = if request.uri().path().starts_with("/profile/avatars/") {
                 image_requests.clone()
             } else {
@@ -245,49 +236,36 @@ pub(crate) fn router_with_base_domain(
             let maintenance_engine = maintenance_engine.clone();
             async move {
                 // HTTP/2 supplies :authority through the URI rather than Host.
-                // If both forms are supplied, every one must select this origin
-                // (or an allowed `<tenant>.<tenant_base_domain>` subdomain alias).
-                let accepted =
-                    {
-                        let mut authorities = request
-                            .headers()
-                            .get_all(header::HOST)
-                            .iter()
-                            .map(|host| host.to_str().ok())
-                            .chain(
-                                request
-                                    .uri()
-                                    .authority()
-                                    .map(|authority| Some(authority.as_str())),
-                            )
-                            .peekable();
-                        request.headers().get_all(header::HOST).iter().count() <= 1
-                            && authorities.peek().is_some()
-                            && url::Url::parse(&origin).is_ok_and(|selected| {
-                                authorities.all(|host| {
-                                    host.is_some_and(|host| {
-                                        !host.contains('@')
-                                            && host.parse::<axum::http::uri::Authority>().is_ok()
-                                            && url::Url::parse(&format!(
-                                                "{}://{host}",
-                                                selected.scheme()
-                                            ))
-                                            .is_ok_and(|actual| {
-                                                actual.origin() == selected.origin()
-                                                || base_domain.as_deref().is_some_and(|base| {
-                                                    use super::super::tenants::validate_tenant_id;
-                                                    actual.host_str().is_some_and(|h| {
-                                                        h.strip_suffix(&format!(".{base}"))
-                                                            .is_some_and(|s| {
-                                                                validate_tenant_id(s).is_ok()
-                                                            })
-                                                    })
-                                                })
-                                            })
-                                    })
+                // If both forms are supplied, every one must select the single root origin.
+                let accepted = {
+                    let mut authorities = request
+                        .headers()
+                        .get_all(header::HOST)
+                        .iter()
+                        .map(|host| host.to_str().ok())
+                        .chain(
+                            request
+                                .uri()
+                                .authority()
+                                .map(|authority| Some(authority.as_str())),
+                        )
+                        .peekable();
+                    request.headers().get_all(header::HOST).iter().count() <= 1
+                        && authorities.peek().is_some()
+                        && url::Url::parse(&origin).is_ok_and(|selected| {
+                            authorities.all(|host| {
+                                host.is_some_and(|host| {
+                                    !host.contains('@')
+                                        && host.parse::<axum::http::uri::Authority>().is_ok()
+                                        && url::Url::parse(&format!(
+                                            "{}://{host}",
+                                            selected.scheme()
+                                        ))
+                                        .is_ok_and(|actual| actual.origin() == selected.origin())
                                 })
                             })
-                    };
+                        })
+                };
                 if !accepted {
                     return error(ErrorCode::InvalidRequest);
                 }
@@ -298,16 +276,11 @@ pub(crate) fn router_with_base_domain(
                     },
                     None => String::new(),
                 };
-                // The listener already replaced a trusted proxy's peer address
-                // with the client it forwarded.
                 let ip = request
                     .extensions()
                     .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
                     .map(|peer| peer.0.ip());
                 let now = Instant::now();
-                // The Portal's own built files are static and change nothing, so
-                // they never spend a peer's sign-in budget; otherwise every page
-                // load would, and users behind one address run out sooner.
                 let allowed = request.uri().path().starts_with("/portal-assets/") || {
                     let Ok(mut requests) = requests.lock() else {
                         return error(failed(
@@ -317,13 +290,9 @@ pub(crate) fn router_with_base_domain(
                     };
                     let expired =
                         |started: &Instant| now.duration_since(*started) >= Duration::from_secs(60);
-                    // Expired windows restart when next used; the table is only
-                    // swept when it is full, keeping requests off an O(n) scan.
                     if requests.len() >= 4094 {
                         requests.retain(|_, (started, _)| !expired(started));
                     }
-                    // Token renewals have their own higher budget so multi-tab
-                    // reconnects do not exhaust interactive sign-in or discovery.
                     let is_token = request.uri().path() == "/token";
                     let (peer_limit, origin_limit, bucket_prefix) = if is_token {
                         (300u32, 1200u32, "token:")
@@ -331,8 +300,6 @@ pub(crate) fn router_with_base_domain(
                         (120u32, 600u32, "")
                     };
                     let peer = (ip, bucket_prefix.to_owned());
-                    // Navigations and native clients send no Origin. They are
-                    // budgeted per peer only, never in one shared origin bucket.
                     let origin = (!request_origin.is_empty())
                         .then(|| (None, format!("{bucket_prefix}{request_origin}")));
                     if requests.len() >= 4094
@@ -384,9 +351,11 @@ pub(crate) fn router_with_base_domain(
                     }
                 };
                 if cleanup_due {
-                    let store = maintenance_engine.server.store().clone();
-                    let result =
-                        blocking(move || store.cleanup_expired(crate::clock::unix_now())).await;
+                    let result = maintenance_engine
+                        .server
+                        .store()
+                        .cleanup_expired(crate::clock::unix_now())
+                        .await;
                     if result.is_err() {
                         tracing::warn!(
                             security_event = "oauth_cleanup_unavailable",
@@ -570,8 +539,6 @@ async fn browser_failure(engine: &OAuthEngine, path: &str, response: Response) -
 async fn avatar(State(engine): State<Arc<OAuthEngine>>, Path(token): Path<String>) -> Response {
     let now = crate::clock::unix_now();
     let mut response = match engine.avatars.get(&token, now).await {
-        // A new photo gets a new URL; the hour bounds how long a browser keeps
-        // showing a disabled account's photo.
         Ok(Some(bytes)) => (
             [
                 (header::CONTENT_TYPE, "image/png"),
@@ -580,9 +547,6 @@ async fn avatar(State(engine): State<Arc<OAuthEngine>>, Path(token): Path<String
             bytes,
         )
             .into_response(),
-        // The URL is current but there is no picture, such as an email with
-        // no Gravatar: not an error, so browsers log nothing, and the image
-        // falls back to initials.
         Ok(None) => (
             [(header::CACHE_CONTROL, "no-store")],
             StatusCode::NO_CONTENT,
@@ -617,40 +581,43 @@ async fn issuer_chain(
     if input.pinned_key_id.len() > 128 || input.target_key_id.len() > 128 {
         return error(ErrorCode::InvalidRequest);
     }
-    let result = blocking(move || {
-        let store = &engine.server.store().authority;
-        store.transaction(|connection| {
-            // A compromised pin cannot authenticate a new trust root. Recovery
-            // requires an explicitly selected new anchor, not an unsigned key.
-            for key in [&input.pinned_key_id, &input.target_key_id] {
-                if super::super::SqliteAuthorizationStore::resolve_issuer_in(connection, key)?.state
-                    == trellis_protocol::AuthorityIssuerState::Revoked
-                {
-                    return Err(super::super::AuthError::Denied);
+    let store = &engine.server.store().authority;
+    let result = store
+        .transaction("http_issuer_chain", |tx| {
+            let pinned = input.pinned_key_id.clone();
+            let target = input.target_key_id.clone();
+            Box::pin(async move {
+                // A compromised pin cannot authenticate a new trust root. Recovery
+                // requires an explicitly selected new anchor, not an unsigned key.
+                for key in [&pinned, &target] {
+                    if PostgresAuthorizationStore::resolve_issuer_in(tx.conn(), key)
+                        .await?
+                        .state
+                        == trellis_protocol::AuthorityIssuerState::Revoked
+                    {
+                        return Err(AuthError::Denied);
+                    }
                 }
-            }
-            let chain = super::super::rpc_credentials::read_chain(
-                connection,
-                &input.pinned_key_id,
-                &input.target_key_id,
-            )?;
-            for signed in &chain.rotations {
-                let rotation: trellis_protocol::SignedIssuerRotation =
-                    serde_json::from_str(signed)?;
-                if super::super::SqliteAuthorizationStore::resolve_issuer_in(
-                    connection,
-                    &rotation.next_key_id,
-                )?
-                .state
-                    == trellis_protocol::AuthorityIssuerState::Revoked
-                {
-                    return Err(super::super::AuthError::Denied);
+                let chain =
+                    super::super::rpc_credentials::read_chain(tx.conn(), &pinned, &target).await?;
+                for signed in &chain.rotations {
+                    let rotation: trellis_protocol::SignedIssuerRotation =
+                        serde_json::from_str(signed)?;
+                    if PostgresAuthorizationStore::resolve_issuer_in(
+                        tx.conn(),
+                        &rotation.next_key_id,
+                    )
+                    .await?
+                    .state
+                        == trellis_protocol::AuthorityIssuerState::Revoked
+                    {
+                        return Err(AuthError::Denied);
+                    }
                 }
-            }
-            Ok(chain)
+                Ok(chain)
+            })
         })
-    })
-    .await;
+        .await;
     match result {
         Ok(chain) => {
             let mut response = Json(chain).into_response();
@@ -738,61 +705,55 @@ async fn authorize(
         return error(ErrorCode::InvalidRequest);
     }
     let now = crate::clock::unix_now();
-    let store = engine.server.store().clone();
-    let portal_authority = Arc::clone(engine.portal_authority());
+    let store = engine.server.store();
+    let authority = &store.authority;
     let cookies = portal_cookie(&headers, "__Host-trellis-portal")
         .zip(portal_cookie(&headers, "__Host-trellis-portal-csrf"));
     let client_id = validated.client_id.as_str().to_owned();
     let transaction = trellis_protocol::model::IdKind::OauthTransaction.generate();
-    let flow_transaction = transaction.clone();
     // OpenID's `prompt=login` signs in afresh.
     let fresh = pairs
         .iter()
         .any(|(key, value)| key == "prompt" && value.split(' ').any(|prompt| prompt == "login"));
-    let started = blocking(move || {
-        // A fresh sign-in starts this browser on a new Portal session; the
-        // earlier login stays, like after "Use a different account".
-        let authenticated = cookies
-            .filter(|_| !fresh)
-            .and_then(|(cookie, csrf)| portal_authority.portal_login(&cookie, &csrf, now).ok());
-        let guest = if authenticated.is_none() {
-            Some(
-                portal_authority
-                    .create_portal_session(now)
-                    .map_err(|cause| failed("could not open a Portal session", cause))?,
-            )
-        } else {
-            None
-        };
-        let session_id = match (&authenticated, &guest) {
-            (Some(login), _) => login.session_id.clone(),
-            (_, Some(guest)) => guest.session_id.clone(),
-            _ => {
-                return Err(failed(
-                    "could not start the authorization",
-                    "it has neither a Portal login nor a session",
-                ))
-            }
-        };
-        let flow = super::portal::PortalAuthorization {
-            presentation: None,
-            session_id,
-            request: super::portal::ConsentRequest::Authorization(pairs),
-            public_jwk,
-            expires_at: now + 600,
-        };
-        store
-            .store_authorization(&flow_transaction, &flow, Some(&client_id))
-            .map_err(|cause| failed("could not save the authorization", cause))?;
-        Ok((authenticated, guest))
-    })
-    .await;
-    let (authenticated, guest) = match started {
-        Ok(started) => started,
-        Err(code) => return error(code),
+    let authenticated = if fresh {
+        None
+    } else if let Some((cookie, csrf)) = cookies {
+        authority.portal_login(&cookie, &csrf, now).await.ok()
+    } else {
+        None
     };
-    // Someone already signed in may be asked whether to continue as
-    // themselves (see `approve_without_asking`).
+    let guest = if authenticated.is_none() {
+        match authority.create_portal_session(now).await {
+            Ok(guest) => Some(guest),
+            Err(cause) => return error(failed("could not open a Portal session", cause)),
+        }
+    } else {
+        None
+    };
+    let session_id = match (&authenticated, &guest) {
+        (Some(login), _) => login.session_id.clone(),
+        (_, Some(guest)) => guest.session_id.clone(),
+        _ => {
+            return error(failed(
+                "could not start the authorization",
+                "it has neither a Portal login nor a session",
+            ))
+        }
+    };
+    let flow = super::portal::PortalAuthorization {
+        presentation: None,
+        session_id,
+        request: super::portal::ConsentRequest::Authorization(pairs),
+        public_jwk,
+        expires_at: now + 600,
+        selected_tenant_id: None,
+    };
+    if let Err(cause) = store
+        .store_authorization(&transaction, &flow, Some(&client_id))
+        .await
+    {
+        return error(failed("could not save the authorization", cause));
+    }
     let (page, ask) = if authenticated.is_some() {
         ("consent", "&account=confirm")
     } else {
@@ -844,39 +805,34 @@ async fn login_page(
         return lapsed(&engine, transaction, ErrorCode::AccessDenied).await;
     };
     let now = crate::clock::unix_now();
-    let transaction = transaction.clone();
-    let target = engine.resolve_transaction_engine(&transaction).await;
-    let portal_authority = Arc::clone(target.portal_authority());
-    let pending_transaction = transaction.clone();
-    let pending = super::with_store(&target, move |store| {
-        let session = portal_authority
-            .portal_session_identity(&cookie, &csrf, now)
-            .map_err(|cause| denied_or_failed("could not read the Portal session", cause))?;
-        let flow = store
-            .authorization(&pending_transaction, &session, now)
-            .map_err(|_| ErrorCode::InvalidRequest)?;
-        // An app that signs in without asking leaves the Portal straight from
-        // this page's form, so its callback is an allowed form destination.
-        Ok::<_, ErrorCode>(match flow.request {
-            super::portal::ConsentRequest::Authorization(pairs) => pairs
-                .into_iter()
-                .find_map(|(key, value)| (key == "redirect_uri").then_some(value)),
-            super::portal::ConsentRequest::Device { .. } => None,
-        })
-    })
-    .await;
-    let callback = match pending {
-        Ok(callback) => callback,
-        Err(code) => return lapsed(&target, &transaction, code).await,
+    let store = engine.server.store();
+    let session = match store
+        .authority
+        .portal_session_identity(&cookie, &csrf, now)
+        .await
+    {
+        Ok(session) => session,
+        Err(cause) => {
+            let code = denied_or_failed("could not read the Portal session", cause);
+            return lapsed(&engine, transaction, code).await;
+        }
     };
-    // The page arrives with its sign-in methods and theme, so its form never
-    // shifts when they load. Without them it still offers what it can.
+    let flow = match store.authorization(transaction, &session, now).await {
+        Ok(flow) => flow,
+        Err(_) => return lapsed(&engine, transaction, ErrorCode::InvalidRequest).await,
+    };
+    let callback = match flow.request {
+        super::portal::ConsentRequest::Authorization(pairs) => pairs
+            .into_iter()
+            .find_map(|(key, value)| (key == "redirect_uri").then_some(value)),
+        super::portal::ConsentRequest::Device { .. } => None,
+    };
     let (sign_in, theme) = tokio::join!(
-        super::upstream_http::sign_in(&target, &headers, Some(transaction.clone()), None),
-        super::theme::portal_theme(&target, Some(transaction)),
+        super::upstream_http::sign_in(&engine, &headers, Some(transaction.clone()), None),
+        super::theme::portal_theme(&engine, Some(transaction.clone())),
     );
     super::assets::page(
-        &target,
+        &engine,
         callback.as_deref(),
         Some(serde_json::json!({ "signIn": sign_in, "theme": theme })),
     )
@@ -902,31 +858,17 @@ async fn logout_page(
         return error(ErrorCode::InvalidRequest);
     };
     let client = ClientId::new(client);
-    if engine.is_tenant_cell() {
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("client_id", client.as_str())
-            .append_pair("post_logout_redirect_uri", target.as_str())
-            .finish();
-        return Redirect::to(&format!("/logout?{query}")).into_response();
-    }
-    let mut found_client = None;
-    if engine.prepare_client(&client).await.is_ok() {
-        if let Ok(Some(record)) = engine.server.store().get_client(&client).await {
-            found_client = Some(record);
-        }
-    }
-    if found_client.is_none() {
-        if let Some(cells) = engine.tenant_cells() {
-            for cell in cells.all() {
-                if cell.oauth.prepare_client(&client).await.is_ok() {
-                    if let Ok(Some(record)) = cell.oauth.server.store().get_client(&client).await {
-                        found_client = Some(record);
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let found_client = if engine.prepare_client(&client).await.is_ok() {
+        engine
+            .server
+            .store()
+            .get_client(&client)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let Some(client) = found_client else {
         return error(ErrorCode::InvalidClient);
     };
@@ -939,12 +881,6 @@ async fn logout_page(
         return error(ErrorCode::InvalidRequest);
     }
     let mut response = super::assets::page(&engine, None, None);
-    // Signing out does not end the OIDC provider's own session, so the next
-    // OIDC sign-in from this browser sends the provider's configured prompt
-    // instead of being signed straight back in. The page sets this even when
-    // no Portal login is left to end; at worst a forged navigation makes the
-    // next sign-in ask again. Prompts refused after an earlier sign-out are
-    // tried again after this one.
     for cookie in [
         "__Host-trellis-portal-reauth=1; Path=/; Secure; HttpOnly; SameSite=Lax; \
         Max-Age=2592000",
@@ -973,30 +909,29 @@ async fn consent_page(
     }) else {
         return error(ErrorCode::InvalidRequest);
     };
-    let target = engine.resolve_transaction_engine(transaction).await;
     // A device sign-in reaches its consent only through its earlier steps,
     // which the device page shows. Signing in for one returns here.
     if let Some((cookie, csrf)) = portal_cookie(&headers, "__Host-trellis-portal")
         .zip(portal_cookie(&headers, "__Host-trellis-portal-csrf"))
     {
         let now = crate::clock::unix_now();
-        if let Ok((_, flow)) = login_and_flow(&target, cookie, csrf, transaction, now).await {
+        if let Ok((_, flow)) = login_and_flow(&engine, cookie, csrf, transaction, now).await {
             if !flow.request.consentable() {
                 return Redirect::to(&format!("/device?transaction={transaction}")).into_response();
             }
         }
     }
-    let view = match consent_data(&target, &headers, transaction).await {
+    let view = match consent_data(&engine, &headers, transaction).await {
         Ok(view) => view,
-        Err(code) => return lapsed(&target, transaction, code).await,
+        Err(code) => return lapsed(&engine, transaction, code).await,
     };
     let confirm_account = form.get("account").is_some_and(|ask| ask == "confirm");
     if let Some(response) =
-        approve_without_asking(&target, &headers, transaction, &view, confirm_account).await
+        approve_without_asking(&engine, &headers, transaction, &view, confirm_account).await
     {
         return response;
     }
-    consent_view_page(&target, transaction, view, false).await
+    consent_view_page(&engine, transaction, view, false).await
 }
 
 /// The consent page, arriving with what it asks about and its theme. With
@@ -1012,6 +947,27 @@ async fn consent_view_page(
         .get("redirectUri")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    if view.get("selectWorkspace") == Some(&Value::Bool(true)) {
+        let workspace_selection = serde_json::json!({
+            "transaction": view["transaction"],
+            "clientId": view["clientId"],
+            "clientName": view["clientName"],
+            "name": view["name"],
+            "username": view["username"],
+            "email": view["email"],
+            "workspaces": view["workspaces"],
+            "selectedTenantId": view["selectedTenantId"],
+        });
+        return super::assets::page(
+            engine,
+            callback.as_deref(),
+            Some(serde_json::json!({
+                "workspaceSelection": workspace_selection,
+                "theme": theme,
+                "confirmAccount": confirm_account
+            })),
+        );
+    }
     super::assets::page(
         engine,
         callback.as_deref(),
@@ -1023,17 +979,121 @@ async fn consent_view_page(
     )
 }
 
+/// Handles `POST /portal/select-workspace` from the Portal workspace chooser.
+async fn select_workspace(
+    State(engine): State<Arc<OAuthEngine>>,
+    headers: HeaderMap,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    if !portal_origin(&engine, &headers) {
+        return error(ErrorCode::InvalidRequest);
+    }
+    let Some(cookie) = portal_cookie(&headers, "__Host-trellis-portal") else {
+        return error(ErrorCode::AccessDenied);
+    };
+    let form = match fields(pairs) {
+        Ok(form) => form,
+        Err(response) => return error(response.error),
+    };
+    let encode = |value: &str| -> String {
+        url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+    };
+    let Some(transaction) = form.get("transaction").filter(|v| !v.is_empty()) else {
+        return error(ErrorCode::InvalidRequest);
+    };
+    if trellis_protocol::model::parse_id(
+        transaction,
+        &[trellis_protocol::model::IdKind::OauthTransaction],
+    )
+    .is_err()
+    {
+        return error(ErrorCode::InvalidRequest);
+    }
+    let Some(tenant_id) = form.get("tenant_id").filter(|v| !v.is_empty()) else {
+        return Redirect::to(&format!(
+            "/select-workspace?transaction={}&error=workspace_invalid",
+            encode(transaction)
+        ))
+        .into_response();
+    };
+    let Some(csrf) = form.get("csrf").filter(|v| !v.is_empty()) else {
+        return error(ErrorCode::AccessDenied);
+    };
+    let now = crate::clock::unix_now();
+    let (login, _flow) = match login_and_flow(&engine, cookie, csrf.clone(), transaction, now).await
+    {
+        Ok(found) => found,
+        Err(code) => return error(code),
+    };
+    let principal_id = login.principal_id.clone();
+    let session_id = login.session_id.clone();
+    let transaction_owned = transaction.clone();
+    let tenant_id_owned = tenant_id.clone();
+    let store = engine.server.store();
+    let updated = store
+        .authority
+        .transaction("portal_select_workspace", |tx| {
+            let principal_id = principal_id.clone();
+            let session_id = session_id.clone();
+            let transaction_owned = transaction_owned.clone();
+            let tenant_id_owned = tenant_id_owned.clone();
+            Box::pin(async move {
+                let allowed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                         SELECT 1 \
+                         FROM trellis_platform.tenant_memberships m \
+                         JOIN trellis_platform.tenants t ON t.tenant_id = m.tenant_id \
+                         WHERE m.principal_id = $1 \
+                           AND m.tenant_id = $2 \
+                           AND t.state = 'active' \
+                     )",
+                )
+                .bind(&principal_id)
+                .bind(&tenant_id_owned)
+                .fetch_one(tx.conn())
+                .await?;
+                if !allowed {
+                    return Ok(false);
+                }
+                store
+                    .select_authorization_workspace(
+                        tx.conn(),
+                        &transaction_owned,
+                        &session_id,
+                        &tenant_id_owned,
+                        now,
+                    )
+                    .await
+                    .map_err(|_| AuthError::Denied)?;
+                Ok(true)
+            })
+        })
+        .await;
+    match updated {
+        Ok(true) => {
+            Redirect::to(&format!("/consent?transaction={}", encode(transaction))).into_response()
+        }
+        Ok(false) => Redirect::to(&format!(
+            "/select-workspace?transaction={}&error=workspace_unavailable",
+            encode(transaction)
+        ))
+        .into_response(),
+        Err(AuthError::Denied) => lapsed(&engine, transaction, ErrorCode::AccessDenied).await,
+        Err(cause) => error(failed("could not select workspace", cause)),
+    }
+}
+
 /// Answers a browser whose sign-in page can no longer continue `transaction`.
-/// An authorization whose request is still kept can start again in this
-/// browser; a device sign-in starts again on the device; anything else gets
-/// the failure page for `code`.
 pub(super) async fn lapsed(engine: &OAuthEngine, transaction: &str, code: ErrorCode) -> Response {
     if code == ErrorCode::ServerError {
         return error(code);
     }
-    let store = engine.server.store().clone();
-    let id = transaction.to_owned();
-    match blocking(move || store.lapsed_authorization(&id)).await {
+    match engine
+        .server
+        .store()
+        .lapsed_authorization(transaction)
+        .await
+    {
         Ok(Some(super::portal::ConsentRequest::Authorization(pairs))) => {
             let restart = url::form_urlencoded::Serializer::new(String::new())
                 .extend_pairs(&pairs)
@@ -1054,20 +1114,6 @@ pub(super) async fn lapsed(engine: &OAuthEngine, transaction: &str, code: ErrorC
     }
 }
 
-/// A web app signs in without a consent page when everything it asks for that
-/// the person can have is already settled: allowed without asking for a
-/// registered app, or answered before at the same `grants` wording. Every
-/// answer is remembered, so a remembered decline stays declined without the
-/// page, unless the app asks again (`prompt=consent`), as it does when the
-/// person uses what they declined. Optional access the person can't have is
-/// not offered, so it never asks. An administrator who allowed administration
-/// without asking already confirmed it. When the person lacks something the
-/// app requires, the page explains. Native and Device Code sign-ins always ask.
-/// With `confirm_account`, set when the sign-in found someone already signed in
-/// to the Portal, it always answers with a page asking whether to continue as
-/// them or switch accounts—matching the device flow so a browser with an active
-/// Portal session never silently re-enters an app without confirming who is
-/// signing in.
 async fn approve_without_asking(
     engine: &OAuthEngine,
     headers: &HeaderMap,
@@ -1078,17 +1124,25 @@ async fn approve_without_asking(
     if view.get("browser") != Some(&Value::Bool(true)) || !view.get("deviceUserCode")?.is_null() {
         return None;
     }
-    let client = view.get("clientId")?.as_str()?.to_owned();
-    let store = engine.server.store().clone();
-    let implied = blocking(move || {
-        store
+    // If the user must pick a workspace tenant (multiple workspaces or prompt=select_account),
+    // always show the consent/workspace selector page.
+    if view.get("selectWorkspace") == Some(&Value::Bool(true)) {
+        return None;
+    }
+    let client = view.get("clientId")?.as_str()?;
+    let implied = {
+        let mut conn = engine
+            .server
+            .store()
             .authority
-            .read(|connection| super::super::lifecycle::implied_capabilities(connection, &client))
-    })
-    .await
-    .ok()?;
-    // An app that asks for nothing still learns who signed in, so only a
-    // registered web app may do that without asking.
+            .pool()
+            .acquire()
+            .await
+            .ok()?;
+        super::super::lifecycle::implied_capabilities(&mut conn, client)
+            .await
+            .ok()?
+    };
     let registered = implied.is_some();
     let implied = implied.unwrap_or_default();
     let (mut approved, mut reused, mut declined) = (Vec::new(), Vec::new(), false);
@@ -1096,8 +1150,6 @@ async fn approve_without_asking(
         let id = capability.get("capabilityId")?.as_str()?;
         let flag = |name: &str| capability.get(name).and_then(Value::as_bool) == Some(true);
         if !flag("available") {
-            // Unavailable optional access is left out of the view, so this
-            // is required access the person lacks.
             return None;
         }
         if implied.iter().any(|held| held == id) {
@@ -1120,7 +1172,6 @@ async fn approve_without_asking(
     let (login, flow) = login_and_flow(engine, cookie, csrf, transaction, now)
         .await
         .ok()?;
-    // An app asking again about what was declined gets the page.
     if declined {
         if let super::portal::ConsentRequest::Authorization(pairs) = &flow.request {
             if pairs.iter().any(|(key, value)| {
@@ -1135,8 +1186,15 @@ async fn approve_without_asking(
     }
     let presentation = flow.presentation.clone()?;
     let validated = engine.consent_intent(&flow.request).await.ok()?;
-    // Nothing new is decided here, so nothing is remembered. Administration
-    // reaches the app only where an administrator allowed it without asking.
+    let selected_tenant = flow
+        .selected_tenant_id
+        .clone()
+        .or_else(|| {
+            view.get("selectedTenantId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| DEFAULT_TENANT_ID.to_owned());
     Some(
         complete_approval(
             engine,
@@ -1149,6 +1207,7 @@ async fn approve_without_asking(
             reused,
             false,
             false,
+            &selected_tenant,
         )
         .await,
     )
@@ -1159,8 +1218,7 @@ async fn consent(
     headers: HeaderMap,
     Path(transaction): Path<String>,
 ) -> Response {
-    let target = engine.resolve_transaction_engine(&transaction).await;
-    match consent_data(&target, &headers, &transaction).await {
+    match consent_data(&engine, &headers, &transaction).await {
         Ok(body) => {
             let mut response = Json(body).into_response();
             response
@@ -1186,19 +1244,17 @@ pub(super) async fn login_and_flow(
     ),
     ErrorCode,
 > {
-    let store = engine.server.store().clone();
-    let portal_authority = Arc::clone(engine.portal_authority());
-    let transaction = transaction.to_owned();
-    blocking(move || {
-        let login = portal_authority
-            .portal_login(&cookie, &csrf, now)
-            .map_err(|cause| denied_or_failed("could not read the Portal login", cause))?;
-        let flow = store
-            .authorization(&transaction, &login.session_id, now)
-            .map_err(|_| ErrorCode::InvalidRequest)?;
-        Ok((login, flow))
-    })
-    .await
+    let store = engine.server.store();
+    let login = store
+        .authority
+        .portal_login(&cookie, &csrf, now)
+        .await
+        .map_err(|cause| denied_or_failed("could not read the Portal login", cause))?;
+    let flow = store
+        .authorization(transaction, &login.session_id, now)
+        .await
+        .map_err(|_| ErrorCode::InvalidRequest)?;
+    Ok((login, flow))
 }
 
 async fn consent_data(
@@ -1217,10 +1273,6 @@ async fn consent_data(
     if !flow.request.consentable() {
         return Err(ErrorCode::InvalidRequest);
     }
-    let store = engine.server.store().clone();
-    let portal_authority = Arc::clone(engine.portal_authority());
-    let is_tenant_cell = engine.is_tenant_cell();
-    let transaction = transaction.to_owned();
     let validated = match engine.consent_intent(&flow.request).await {
         Ok(request) => request,
         Err(response) => return Err(response.error),
@@ -1229,276 +1281,320 @@ async fn consent_data(
         Ok(details) => details,
         Err(response) => return Err(response.error),
     };
-    let client = match engine.server.store().get_client(&validated.client_id).await {
+    let store = engine.server.store();
+    let authority = &store.authority;
+    let client = match store.get_client(&validated.client_id).await {
         Ok(Some(client)) => client,
         _ => return Err(ErrorCode::InvalidClient),
     };
-    let result = blocking(move || {
-        if is_tenant_cell {
-            store.authority.sync_user_from(
-                &portal_authority,
-                &login.principal_id,
-                Some(&login.login_session_id),
-            )?;
-        }
-        let signed_in = portal_authority
-            .read(|connection| signed_in_as(connection, &login.principal_id))?;
-        let tenant_title: Option<String> = if is_tenant_cell {
-            portal_authority
-                .read(|connection| {
-                    connection
-                        .query_row(
-                            "SELECT title FROM auth_tenants \
-                             WHERE instance_id = ?1 AND kind = 'workspace' AND tenant_id != 'default'",
-                            [&store.authority.settings.instance_id],
-                            |row| row.get::<_, String>(0),
-                        )
-                        .optional()
-                        .map_err(super::super::AuthError::from)
-                })
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        store.authority.transaction(|connection| {
-            let entitled = super::super::policy::entitlements(
-                connection,
-                &login.principal_id,
-                Some(&login.login_session_id),
-                now,
-            )?;
-            let registered: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM auth_oauth_clients \
-                WHERE client_id=?1 AND state='active')",
-                [validated.client_id.as_str()],
-                |row| row.get(0),
-            )?;
-            let administration = store.authority.settings.administration;
-            let kind: String = connection.query_row(
-                "SELECT kind FROM auth_oauth_clients \
-            WHERE client_id=?1 AND state='active' \
-            UNION ALL SELECT kind \
-            FROM auth_cimd_clients \
-            WHERE client_id=?1 AND NOT EXISTS(SELECT 1 \
-            FROM auth_oauth_clients \
-            WHERE client_id=?1)",
-                [validated.client_id.as_str()],
-                |row| row.get(0),
-            )?;
-            let browser = kind == "browser";
-            let binding = if kind == "native" {
-                validated.dpop_jkt.clone()
+
+    // Determine workspace memberships for single-origin multi-tenant selection.
+    let prompt_select_account = match &flow.request {
+        super::portal::ConsentRequest::Authorization(pairs) => pairs
+            .iter()
+            .any(|(key, value)| key == "prompt" && value.split(' ').any(|p| p == "select_account")),
+        super::portal::ConsentRequest::Device { .. } => false,
+    };
+    let workspaces = authority
+        .workspace_tenants_for_user(&login.principal_id, now)
+        .await
+        .map_err(|cause| failed("could not read user workspaces", cause))?;
+    let _ = prompt_select_account;
+    let select_workspace = flow.selected_tenant_id.is_none() && workspaces.len() > 1;
+    let selected_tenant_id = flow
+        .selected_tenant_id
+        .clone()
+        .or_else(|| {
+            if workspaces.len() == 1 {
+                Some(workspaces[0].0.clone())
             } else {
-                url::Url::parse(
-                    validated
-                        .redirect_uri
-                        .as_deref()
-                        .ok_or(super::super::AuthError::Denied)?,
-                )
-                .map_err(|_| super::super::AuthError::Denied)?
-                .origin()
-                .ascii_serialization()
-            };
-            let mut api_titles = std::collections::BTreeMap::new();
-            let mut capabilities = Vec::new();
-            let mut meanings = std::collections::BTreeMap::new();
-            let mut api_generations = std::collections::BTreeMap::new();
-            for capability in requested
-                .capabilities
-                .required
-                .iter()
-                .chain(&requested.capabilities.optional)
-            {
-                let meaning = match super::super::policy::capability(connection, capability) {
-                    Ok(value) => Some(value),
-                    Err(super::super::AuthError::NotFound(_)) => None,
-                    Err(error) => return Err(error),
-                };
-                meanings.insert(capability.clone(), meaning);
-                let api: Option<(String, u64)> = connection
-                    .query_row(
-                        "SELECT a.api_id,a.generation \
-                    FROM auth_capability_identities c \
-                    JOIN auth_accepted_apis a ON a.api_id=c.api_id \
-                    WHERE c.capability_id=?1 \
-                    AND c.state='active'",
-                        [capability],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
-                if let Some((api, generation)) = api {
-                    api_generations.insert(api, generation);
-                }
-                let metadata: Option<(String, String, String, String)> = connection
-                    .query_row(
-                        "SELECT title,description,grants,api_id \
-                        FROM auth_capability_identities \
-                        WHERE capability_id=?1 AND state='active'",
-                        [capability],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                    )
-                    .optional()?;
-                let (title, description, grants, api_id) = metadata.unwrap_or_else(|| {
-                    (
-                        capability.clone(),
-                        "This capability is not installed.".into(),
-                        String::new(),
-                        String::new(),
-                    )
-                });
-                // The page heads each API's choices with the API's own title.
-                let api_title = match api_titles.get(&api_id) {
-                    Some(title) => Option::clone(title),
-                    None => {
-                        let title = match super::super::rpc_deployments::accepted_api(
-                            connection, &api_id,
-                        ) {
-                            Ok(api) => Some(api.title),
-                            Err(super::super::AuthError::NotFound(_)) => None,
-                            Err(error) => return Err(error),
-                        };
-                        api_titles.insert(api_id.clone(), title.clone());
-                        title
-                    }
-                };
-                // A group is shown with the capabilities it stands for.
-                let members = super::super::policy::current_members(connection, capability)?
-                    .map(|members| {
-                        members
-                            .iter()
-                            .map(|member| {
-                                let title: String = connection.query_row(
-                                    "SELECT title FROM auth_capability_identities \
-                                    WHERE capability_id=?1 AND state='active'",
-                                    [member],
-                                    |row| row.get(0),
-                                )?;
-                                Ok(serde_json::json!({"capabilityId": member, "title": title}))
-                            })
-                            .collect::<Result<Vec<_>, super::super::AuthError>>()
-                    })
-                    .transpose()?;
-                // The person's last answer at this `grants` wording, if any.
-                let answer: Option<String> = connection
-                    .query_row(
-                        "SELECT d.decision \
-                        FROM auth_remembered_consent d \
-                        JOIN auth_capability_identities c ON c.capability_id=d.capability_id \
-                        AND c.identity_generation=d.capability_generation \
-                        AND c.consent_revision=d.consent_revision \
-                        WHERE d.principal_id=?1 \
-                        AND d.binding_kind=?2 \
-                        AND d.binding_value=?3 \
-                        AND d.client_id=?4 AND d.capability_id=?5 \
-                        AND c.state='active' \
-                        AND (d.expires_at IS NULL \
-                        OR d.expires_at>?6)",
-                        rusqlite::params![
-                            login.principal_id,
-                            kind,
-                            binding,
-                            validated.client_id.as_str(),
-                            capability,
-                            now
-                        ],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let remembered = answer.as_deref() == Some("approved");
-                let administrative =
-                    super::super::administration::administrative(connection, capability)?;
-                let required = requested.capabilities.required.contains(capability);
-                // An unregistered app never receives administration.
-                let available =
-                    super::super::policy::covers(connection, &entitled, capability, required)?
-                        && (!administrative
-                            || registered
-                            || !administration.registered_clients_only);
-                // Optional access this person can't be granted is simply not
-                // offered. Missing required access stays, so the page explains.
-                if !required && !available {
-                    continue;
-                }
-                let declined = answer.as_deref() == Some("declined") && !required;
-                // Required access has no choice. Optional access starts
-                // selected unless the person declined it before,
-                // administration included. Approving administration is never
-                // remembered and still takes its own confirmation.
-                let selected = required || (available && !declined);
-                capabilities.push(serde_json::json!({
-                    "capabilityId":capability,
-                    "apiId":api_id,
-                    "apiTitle":api_title,
-                    "title":title,
-                    "description":description,
-                    "grants":grants,
-                    "kind": if members.is_some() { "group" } else { "capability" },
-                    "members":members,
-                    "administrative":administrative,
-                    "required":required,
-                    "available":available,
-                    "remembered":remembered && available,
-                    "declined":declined,
-                    "selected":selected
-                }));
+                None
             }
-            let presentation_id = trellis_protocol::model::IdKind::ConsentPresentation.generate();
-            let presentation = super::portal::ConsentPresentation {
-                id: presentation_id.clone(),
-                principal_id: login.principal_id.clone(),
-                login_session_id: login.login_session_id.clone(),
-                client_id: validated.client_id.as_str().into(),
-                binding_kind: kind,
-                binding_value: binding,
-                selection: requested.capabilities.clone(),
-                capabilities: meanings,
-                api_generations,
-                lookup_hash: String::new(),
-                sealed_digest: String::new(),
-            };
-            store
-                .present_authorization(connection, &transaction, &flow, presentation, now)
-                .map_err(|_| super::super::AuthError::Unavailable)?;
-            Ok(serde_json::json!({
-                "transaction":transaction,
-                "presentationId":presentation_id,
-                "clientId":validated.client_id.as_str(),
-                "clientName":client.name,
-                "registered":registered,
-                "name":signed_in["name"],
-                "username":signed_in["username"],
-                "email":signed_in["email"],
-                "redirectUri":validated.redirect_uri,
-                "deviceUserCode":validated.device_user_code,
-                "deviceRequestedAt":validated.device_requested.as_ref().map(|(at, _, _)| at),
-                "deviceRequestedFrom":validated.device_requested.as_ref().and_then(|(_, from, _)| from.as_deref()),
-                "browser":browser,
-                "capabilities":capabilities,
-                "confirmAdministration":administration.confirm_on_consent,
-                "tenantTitle":tenant_title
-            }))
         })
-    })
-    .await;
+        .unwrap_or_else(|| DEFAULT_TENANT_ID.to_owned());
+    let tenant_title = workspaces
+        .iter()
+        .find(|(tid, _)| tid == &selected_tenant_id)
+        .map(|(_, title)| title.clone());
+    let workspaces_json: Vec<Value> = workspaces
+        .iter()
+        .map(|(tid, title)| serde_json::json!({ "tenantId": tid, "title": title }))
+        .collect();
+
+    let administration = authority.settings.administration;
+    let client_id_str = validated.client_id.as_str().to_owned();
+    let client_name = client.name.clone();
+    let redirect_uri = validated.redirect_uri.clone();
+    let device_user_code = validated.device_user_code.clone();
+    let device_requested_at = validated.device_requested.as_ref().map(|(at, _, _)| *at);
+    let device_requested_from = validated
+        .device_requested
+        .as_ref()
+        .and_then(|(_, from, _)| from.clone());
+    let dpop_jkt = validated.dpop_jkt.clone();
+    let transaction_owned = transaction.to_owned();
+
+    let result = authority
+        .transaction("portal_consent_data", |tx| {
+            let login = login.clone();
+            let flow = &flow;
+            let requested = &requested;
+            let client_id_str = client_id_str.clone();
+            let client_name = client_name.clone();
+            let redirect_uri = redirect_uri.clone();
+            let device_user_code = device_user_code.clone();
+            let device_requested_from = device_requested_from.clone();
+            let dpop_jkt = dpop_jkt.clone();
+            let transaction_owned = transaction_owned.clone();
+            let tenant_title = tenant_title.clone();
+            let selected_tenant_id = selected_tenant_id.clone();
+            let workspaces_json = workspaces_json.clone();
+            Box::pin(async move {
+                let signed_in = signed_in_as(tx.conn(), &login.principal_id).await?;
+                let entitled = super::super::policy::entitlements(
+                    tx.conn(),
+                    &login.principal_id,
+                    Some(&login.login_session_id),
+                    now,
+                )
+                .await?;
+                let registered: bool = sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                        SELECT 1 FROM trellis_platform.oauth_clients \
+                        WHERE client_id = $1 AND state = 'active' \
+                    )",
+                )
+                .bind(&client_id_str)
+                .fetch_one(tx.conn())
+                .await?;
+                let kind: String = sqlx::query_scalar(
+                    "SELECT kind FROM trellis_platform.oauth_clients \
+                     WHERE client_id = $1 AND state = 'active' \
+                     UNION ALL \
+                     SELECT kind FROM trellis_platform.cimd_clients \
+                     WHERE client_id = $1 \
+                       AND NOT EXISTS(SELECT 1 FROM trellis_platform.oauth_clients WHERE client_id = $1) \
+                     LIMIT 1",
+                )
+                .bind(&client_id_str)
+                .fetch_one(tx.conn())
+                .await?;
+                let browser = kind == "browser";
+                let binding = if kind == "native" {
+                    dpop_jkt
+                } else {
+                    url::Url::parse(redirect_uri.as_deref().ok_or(AuthError::Denied)?)
+                        .map_err(|_| AuthError::Denied)?
+                        .origin()
+                        .ascii_serialization()
+                };
+                let mut api_titles = std::collections::BTreeMap::new();
+                let mut capabilities = Vec::new();
+                let mut meanings = std::collections::BTreeMap::new();
+                let mut api_generations = std::collections::BTreeMap::new();
+                for capability in requested
+                    .capabilities
+                    .required
+                    .iter()
+                    .chain(&requested.capabilities.optional)
+                {
+                    let cap = super::super::policy::capability(tx.conn(), capability).await;
+                    let meaning = match cap {
+                        Ok(value) => Some(value),
+                        Err(AuthError::NotFound(_)) => None,
+                        Err(error) => return Err(error),
+                    };
+                    meanings.insert(capability.clone(), meaning);
+                    let api: Option<(String, i64)> = sqlx::query_as(
+                        "SELECT a.api_id, a.generation \
+                         FROM trellis_platform.capability_identities c \
+                         JOIN trellis_platform.accepted_apis a \
+                           ON a.tenant_id = c.tenant_id AND a.api_id = c.api_id \
+                         WHERE c.capability_id = $1 AND c.state = 'active' \
+                         LIMIT 1",
+                    )
+                    .bind(capability)
+                    .fetch_optional(tx.conn())
+                    .await?;
+                    if let Some((api, generation)) = api {
+                        if let Ok(gen_u64) = u64::try_from(generation) {
+                            api_generations.insert(api, gen_u64);
+                        }
+                    }
+                    let metadata: Option<(String, String, String, String)> = sqlx::query_as(
+                        "SELECT title, description, grants, api_id \
+                         FROM trellis_platform.capability_identities \
+                         WHERE capability_id = $1 AND state = 'active' \
+                         LIMIT 1",
+                    )
+                    .bind(capability)
+                    .fetch_optional(tx.conn())
+                    .await?;
+                    let (title, description, grants, api_id) = metadata.unwrap_or_else(|| {
+                        (
+                            capability.clone(),
+                            "This capability is not installed.".into(),
+                            String::new(),
+                            String::new(),
+                        )
+                    });
+                    let api_title = match api_titles.get(&api_id) {
+                        Some(title) => Option::clone(title),
+                        None => {
+                            let title = match super::super::rpc_deployments::accepted_api(
+                                tx.conn(),
+                                &selected_tenant_id,
+                                &api_id,
+                            )
+                            .await
+                                {
+                                    Ok(api) => Some(api.title),
+                                    Err(AuthError::NotFound(_)) => None,
+                                    Err(error) => return Err(error),
+                                };
+                            api_titles.insert(api_id.clone(), title.clone());
+                            title
+                        }
+                    };
+                    let members = match super::super::policy::current_members(tx.conn(), capability)
+                        .await?
+                    {
+                        Some(members) => {
+                            let mut list = Vec::with_capacity(members.len());
+                            for member in &members {
+                                let title: String = sqlx::query_scalar(
+                                    "SELECT title FROM trellis_platform.capability_identities \
+                                     WHERE capability_id = $1 AND state = 'active' LIMIT 1",
+                                )
+                                .bind(member)
+                                .fetch_one(tx.conn())
+                                .await?;
+                                list.push(
+                                    serde_json::json!({"capabilityId": member, "title": title}),
+                                );
+                            }
+                            Some(list)
+                        }
+                        None => None,
+                    };
+                    let answer: Option<String> = sqlx::query_scalar(
+                        "SELECT d.decision \
+                         FROM trellis_platform.remembered_consent d \
+                         JOIN trellis_platform.capability_identities c \
+                           ON c.tenant_id = d.capability_tenant_id \
+                          AND c.capability_id = d.capability_id \
+                          AND c.identity_generation = d.capability_generation \
+                          AND c.consent_revision = d.consent_revision \
+                         WHERE d.tenant_id = $1 \
+                           AND d.principal_id = $2 \
+                           AND d.binding_kind = $3 \
+                           AND d.binding_value = $4 \
+                           AND d.client_id = $5 AND d.capability_id = $6 \
+                           AND c.state = 'active' \
+                           AND (d.expires_at IS NULL OR d.expires_at > $7) \
+                         LIMIT 1",
+                    )
+                    .bind(&selected_tenant_id)
+                    .bind(&login.principal_id)
+                    .bind(&kind)
+                    .bind(&binding)
+                    .bind(&client_id_str)
+                    .bind(capability)
+                    .bind(now)
+                    .fetch_optional(tx.conn())
+                    .await?;
+                    let remembered = answer.as_deref() == Some("approved");
+                    let administrative =
+                        super::super::administration::administrative(tx.conn(), capability).await?;
+                    let required = requested.capabilities.required.contains(capability);
+                    let available =
+                        super::super::policy::covers(tx.conn(), &entitled, capability, required)
+                            .await?
+                            && (!administrative
+                                || registered
+                                || !administration.registered_clients_only);
+                    if !required && !available {
+                        continue;
+                    }
+                    let declined = answer.as_deref() == Some("declined") && !required;
+                    let selected = required || (available && !declined);
+                    capabilities.push(serde_json::json!({
+                        "capabilityId": capability,
+                        "apiId": api_id,
+                        "apiTitle": api_title,
+                        "title": title,
+                        "description": description,
+                        "grants": grants,
+                        "kind": if members.is_some() { "group" } else { "capability" },
+                        "members": members,
+                        "administrative": administrative,
+                        "required": required,
+                        "available": available,
+                        "remembered": remembered && available,
+                        "declined": declined,
+                        "selected": selected
+                    }));
+                }
+                let presentation_id =
+                    trellis_protocol::model::IdKind::ConsentPresentation.generate();
+                let presentation = super::portal::ConsentPresentation {
+                    id: presentation_id.clone(),
+                    principal_id: login.principal_id.clone(),
+                    login_session_id: login.login_session_id.clone(),
+                    client_id: client_id_str.clone(),
+                    binding_kind: kind,
+                    binding_value: binding,
+                    selection: requested.capabilities.clone(),
+                    capabilities: meanings,
+                    api_generations,
+                    lookup_hash: String::new(),
+                    sealed_digest: String::new(),
+                };
+                store
+                    .present_authorization(tx.conn(), &transaction_owned, flow, presentation, now)
+                    .await
+                    .map_err(|_| AuthError::Unavailable)?;
+                Ok(serde_json::json!({
+                    "transaction": transaction_owned,
+                    "presentationId": presentation_id,
+                    "clientId": client_id_str,
+                    "clientName": client_name,
+                    "registered": registered,
+                    "name": signed_in["name"],
+                    "username": signed_in["username"],
+                    "email": signed_in["email"],
+                    "redirectUri": redirect_uri,
+                    "deviceUserCode": device_user_code,
+                    "deviceRequestedAt": device_requested_at,
+                    "deviceRequestedFrom": device_requested_from,
+                    "browser": browser,
+                    "capabilities": capabilities,
+                    "confirmAdministration": administration.confirm_on_consent,
+                    "tenantTitle": tenant_title,
+                    "selectedTenantId": selected_tenant_id,
+                    "selectWorkspace": select_workspace,
+                    "workspaces": workspaces_json
+                }))
+            })
+        })
+        .await;
     result.map_err(|cause| failed("could not present the consent", cause))
 }
 
 /// Who is signed in, as people know themselves: `name` (their display name,
 /// when it is more than their username), `username` and `email`, never their
 /// principal ID, which is only the last fallback for a name.
-pub(super) fn signed_in_as(
-    connection: &super::super::sqlite::Connection,
+pub(super) async fn signed_in_as(
+    conn: &mut PgConnection,
     principal: &str,
-) -> Result<Value, super::super::AuthError> {
-    let username: Option<String> = connection
-        .query_row(
-            "SELECT normalized_username FROM auth_local_credentials WHERE principal_id=?1",
-            [principal],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let profile = super::super::profiles::read(connection, principal)?;
+) -> Result<Value, AuthError> {
+    let username: Option<String> = sqlx::query_scalar(
+        "SELECT normalized_username FROM trellis_platform.local_credentials WHERE principal_id = $1",
+    )
+    .bind(principal)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let profile = super::super::profiles::read(conn, principal).await?;
     let name = Some(profile.display_name)
         .filter(|name| name != principal && Some(name) != username.as_ref());
     Ok(serde_json::json!({"name": name, "username": username, "email": profile.email}))
@@ -1549,14 +1645,11 @@ async fn approve(
         return error(ErrorCode::InvalidRequest);
     }
     let now = crate::clock::unix_now();
-    let engine = engine.resolve_transaction_engine(transaction).await;
     let (login, flow) =
         match login_and_flow(&engine, cookie.clone(), csrf.clone(), transaction, now).await {
             Ok(found) => found,
             Err(code) => return error(code),
         };
-    // A device is approved or refused here only once its code was entered and
-    // the person confirmed it; until then the device page owns the decision.
     if !flow.request.consentable() {
         return error(ErrorCode::InvalidRequest);
     }
@@ -1565,9 +1658,10 @@ async fn approve(
         Err(response) => return error(response.error),
     };
     if decision == "deny" {
-        let store = engine.server.store().clone();
-        let (transaction, session) = (transaction.clone(), login.session_id.clone());
-        if blocking(move || store.take_authorization(&transaction, &session, now))
+        if engine
+            .server
+            .store()
+            .take_authorization(transaction, &login.session_id, now)
             .await
             .is_err()
         {
@@ -1615,8 +1709,32 @@ async fn approve(
         None => false,
         _ => return error(ErrorCode::InvalidRequest),
     };
-    // Every answer given here is remembered: what the person approved and
-    // what they left unselected alike.
+    // Resolve the chosen workspace tenant from form input or single-workspace default.
+    let selected_tenant = match form.get("tenant_id").map(String::as_str) {
+        Some(requested_tenant) if !requested_tenant.is_empty() => {
+            let workspaces = match engine
+                .server
+                .store()
+                .authority
+                .workspace_tenants_for_user(&login.principal_id, now)
+                .await
+            {
+                Ok(ws) => ws,
+                Err(cause) => return error(failed("could not verify selected workspace", cause)),
+            };
+            if workspaces.iter().any(|(tid, _)| tid == requested_tenant)
+                || (workspaces.is_empty() && requested_tenant == DEFAULT_TENANT_ID)
+            {
+                requested_tenant.to_owned()
+            } else {
+                return error(ErrorCode::AccessDenied);
+            }
+        }
+        _ => flow
+            .selected_tenant_id
+            .clone()
+            .unwrap_or_else(|| DEFAULT_TENANT_ID.to_owned()),
+    };
     complete_approval(
         &engine,
         transaction,
@@ -1628,13 +1746,14 @@ async fn approve(
         Vec::new(),
         true,
         administration_confirmed,
+        &selected_tenant,
     )
     .await
 }
 
 /// Records an approval of `presentation` and returns the response that
 /// finishes the authorization: back to the app, or the device's result page.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn complete_approval(
     engine: &OAuthEngine,
     transaction: &str,
@@ -1646,34 +1765,27 @@ async fn complete_approval(
     reused_remembered: Vec<String>,
     remember: bool,
     administration_confirmed: bool,
+    tenant_id: &str,
 ) -> Response {
     let requested = match super::RequestedAuthority::parse(&validated.authorization_details) {
         Ok(request) => request,
         Err(_) => return error(ErrorCode::InvalidRequest),
     };
-    let client_kind = {
-        let store = engine.server.store().clone();
-        let client = validated.client_id.as_str().to_owned();
-        let kind = blocking(move || {
-            store.authority.read(|connection| {
-                Ok(connection.query_row(
-                    "SELECT kind FROM auth_oauth_clients \
-                    WHERE client_id=?1 AND state='active' \
-                    UNION ALL SELECT kind \
-                    FROM auth_cimd_clients \
-                    WHERE client_id=?1 AND NOT EXISTS(SELECT 1 \
-                    FROM auth_oauth_clients \
-                    WHERE client_id=?1)",
-                    [&client],
-                    |row| row.get::<_, String>(0),
-                )?)
-            })
-        })
-        .await;
-        match kind {
-            Ok(kind) => kind,
-            Err(_) => return error(ErrorCode::UnauthorizedClient),
-        }
+    let client_kind: String = match sqlx::query_scalar(
+        "SELECT kind FROM trellis_platform.oauth_clients \
+         WHERE client_id = $1 AND state = 'active' \
+         UNION ALL \
+         SELECT kind FROM trellis_platform.cimd_clients \
+         WHERE client_id = $1 \
+           AND NOT EXISTS(SELECT 1 FROM trellis_platform.oauth_clients WHERE client_id = $1) \
+         LIMIT 1",
+    )
+    .bind(validated.client_id.as_str())
+    .fetch_optional(engine.server.store().authority.pool())
+    .await
+    {
+        Ok(Some(kind)) => kind,
+        _ => return error(ErrorCode::UnauthorizedClient),
     };
     let jkt = validated.dpop_jkt;
     let binding = if client_kind == "browser" {
@@ -1720,14 +1832,14 @@ async fn complete_approval(
             super::portal::ConsentRequest::Device { .. } => None,
         },
     };
-    let digest = match super::super::sqlite::digest(&approval) {
+    let request_digest = match digest(&approval) {
         Ok(digest) => digest,
         Err(cause) => return error(failed("could not digest the consent decision", cause)),
     };
-    let identity = super::super::Mutation {
+    let identity = Mutation {
         actor: login.principal_id,
         request_id: presentation.id.clone(),
-        request_digest: digest,
+        request_digest,
         session: None,
     };
     match flow.request {
@@ -1737,7 +1849,10 @@ async fn complete_approval(
                     .iter()
                     .map(|(key, value)| (key.as_str(), value.as_str())),
             );
-            match engine.approve(&request, &identity, &approval).await {
+            match engine
+                .approve_for_tenant(&request, &identity, &approval, tenant_id)
+                .await
+            {
                 Ok(response) => Redirect::to(
                     &response.location(validated.redirect_uri.as_deref().unwrap_or_default()),
                 )
@@ -1758,7 +1873,7 @@ async fn complete_approval(
                 _ => return error(ErrorCode::InvalidRequest),
             };
             match engine
-                .approve_device(&device.user_code, &identity, &approval)
+                .approve_device_for_tenant(&device.user_code, &identity, &approval, tenant_id)
                 .await
             {
                 Ok(()) => Redirect::to("/device/complete?decision=approved").into_response(),
@@ -1832,13 +1947,18 @@ async fn portal_session(State(engine): State<Arc<OAuthEngine>>, headers: HeaderM
         return error(ErrorCode::InvalidRequest);
     }
     let now = crate::clock::unix_now();
-    let authority = engine.server.store().authority.clone();
-    match blocking(move || authority.create_portal_session(now)).await {
+    match engine
+        .server
+        .store()
+        .authority
+        .create_portal_session(now)
+        .await
+    {
         Ok(session) => cookie_response(
             &session.cookie,
             Some(&session.csrf),
             600,
-            Json(serde_json::json!({"sessionId":session.session_id})).into_response(),
+            Json(serde_json::json!({"sessionId": session.session_id})).into_response(),
         ),
         Err(cause) => error(failed("could not open a Portal session", cause)),
     }
@@ -1867,8 +1987,6 @@ async fn portal_login(
     ) else {
         return error(ErrorCode::InvalidRequest);
     };
-    // The Portal names the sign-in by its OAuth transaction; a sign-in of
-    // its own names its request.
     if trellis_protocol::model::parse_id(
         request_id,
         &[
@@ -1885,14 +2003,6 @@ async fn portal_login(
         return error(failed("could not make a Portal login cookie", cause));
     }
     let replacement = URL_SAFE_NO_PAD.encode(replacement);
-    let (csrf, username, password, request_id) = (
-        csrf.clone(),
-        username.clone(),
-        password.clone(),
-        request_id.clone(),
-    );
-    let csrf_cookie = csrf.clone();
-    let transaction = request_id.clone();
     let html = headers
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok())
@@ -1901,46 +2011,38 @@ async fn portal_login(
                 .split(',')
                 .any(|part| part.split(';').next().map(str::trim) == Some("text/html"))
         });
-    let lifetime = engine
-        .server
-        .store()
-        .authority
-        .settings
-        .login_lifetime_seconds;
-    let authority = engine.server.store().authority.clone();
-    let new_cookie = replacement.clone();
-    let result = blocking(move || {
-        let now = crate::clock::unix_now();
-        authority.portal_local_login(
+    let authority = &engine.server.store().authority;
+    let lifetime = authority.settings.login_lifetime_seconds;
+    let now = crate::clock::unix_now();
+    let result = authority
+        .portal_local_login(
             &cookie,
-            &csrf,
-            &new_cookie,
-            (&username, &password),
-            &request_id,
+            csrf,
+            &replacement,
+            (username, password),
+            request_id,
             now,
         )
-    })
-    .await;
+        .await;
     match result {
         Ok(login) => {
             let response = if html {
-                Redirect::to(&format!("/consent?transaction={transaction}")).into_response()
+                Redirect::to(&format!("/consent?transaction={request_id}")).into_response()
             } else {
-                Json(serde_json::json!({"sessionId":login.session_id})).into_response()
+                Json(serde_json::json!({"sessionId": login.session_id})).into_response()
             };
-            cookie_response(&replacement, Some(&csrf_cookie), lifetime, response)
+            cookie_response(&replacement, Some(csrf), lifetime, response)
         }
-        Err(super::super::AuthError::Denied) if html => Redirect::to(&format!(
-            "/login?transaction={transaction}&error=login_failed"
+        Err(AuthError::Denied) if html => Redirect::to(&format!(
+            "/login?transaction={request_id}&error=login_failed"
         ))
         .into_response(),
-        Err(super::super::AuthError::Denied) => error(ErrorCode::AccessDenied),
+        Err(AuthError::Denied) => error(ErrorCode::AccessDenied),
         Err(cause) => {
             let code = failed("could not sign in", cause);
             match crate::http_failure::reference("server_error") {
-                // The sign-in page names the reference.
                 Some(reference) if html => Redirect::to(&format!(
-                    "/login?transaction={transaction}&error=unavailable&reference={reference}"
+                    "/login?transaction={request_id}&error=unavailable&reference={reference}"
                 ))
                 .into_response(),
                 _ => error(code),
@@ -1995,32 +2097,25 @@ async fn portal_sign_up(
         return error(failed("could not make a Portal login cookie", cause));
     }
     let replacement = URL_SAFE_NO_PAD.encode(replacement);
-    let new_cookie = replacement.clone();
-    let lifetime = engine
-        .server
-        .store()
-        .authority
-        .settings
-        .login_lifetime_seconds;
-    let (login_csrf, login_transaction) = (csrf.clone(), transaction.clone());
-    let target = engine.resolve_transaction_engine(&transaction).await;
-    let portal_authority = Arc::clone(target.portal_authority());
-    let result = super::with_store(&target, move |store| {
-        let now = crate::clock::unix_now();
+    let store = engine.server.store();
+    let authority = &store.authority;
+    let lifetime = authority.settings.login_lifetime_seconds;
+    let now = crate::clock::unix_now();
+    let result: Result<super::portal::PortalLogin, AuthError> = async {
         if !store
-            .authorization_sign_up(&login_transaction, now)?
+            .authorization_sign_up(&transaction, now)
+            .await?
             .password
         {
-            return Err(super::super::AuthError::Denied);
+            return Err(AuthError::Denied);
         }
-        // A Device Code sign-in learns its app only from the code, so it
-        // records the account it is creating before creating it, for the
-        // code step to check.
         let principal = IdKind::User.generate();
-        let session = portal_authority.portal_session_identity(&cookie, &login_csrf, now)?;
+        let session = authority
+            .portal_session_identity(&cookie, &csrf, now)
+            .await?;
         store
             .note_device_sign_up(
-                &login_transaction,
+                &transaction,
                 &session,
                 super::portal::DeviceSignUp {
                     principal_id: principal.clone(),
@@ -2028,17 +2123,22 @@ async fn portal_sign_up(
                 },
                 now,
             )
-            .map_err(|_| super::super::AuthError::Unavailable)?;
-        portal_authority.portal_local_sign_up(&cookie, &login_csrf, &account, &principal, now)?;
-        portal_authority.portal_local_login(
-            &cookie,
-            &login_csrf,
-            &new_cookie,
-            (&account.username, &account.password),
-            &login_transaction,
-            now,
-        )
-    })
+            .await
+            .map_err(|_| AuthError::Unavailable)?;
+        authority
+            .portal_local_sign_up(&cookie, &csrf, &account, &principal, now)
+            .await?;
+        authority
+            .portal_local_login(
+                &cookie,
+                &csrf,
+                &replacement,
+                (&account.username, &account.password),
+                &transaction,
+                now,
+            )
+            .await
+    }
     .await;
     let problem = match result {
         Ok(_) => {
@@ -2050,9 +2150,9 @@ async fn portal_sign_up(
                 response.into_response(),
             );
         }
-        Err(super::super::AuthError::Conflict(_)) => "sign_up_taken",
-        Err(super::super::AuthError::Invalid(_)) => "sign_up_invalid",
-        Err(super::super::AuthError::Denied) => "sign_up_failed",
+        Err(AuthError::Conflict(_)) => "sign_up_taken",
+        Err(AuthError::Invalid(_)) => "sign_up_invalid",
+        Err(AuthError::Denied) => "sign_up_failed",
         Err(cause) => {
             crate::http_failure::record("could not create the account", cause);
             let reference = crate::http_failure::reference("server_error").unwrap_or_default();
@@ -2092,60 +2192,36 @@ async fn portal_logout(
         return error(ErrorCode::InvalidRequest);
     }
     let now = crate::clock::unix_now();
-    let authority = engine.server.store().authority.clone();
-    let (csrf, request_id) = (csrf.clone(), request_id.clone());
-    let logged_out = blocking(move || {
-        // Only a login that is gone is answered `access_denied`, which the
-        // Portal takes as signed out. A login the server failed to end stays
-        // valid, so the sign-out reports the failure and can be retried. A
-        // login that is still there, sent without its CSRF token, is refused
-        // as an invalid request: it was not ended.
-        let login = authority
-            .portal_login(&cookie, &csrf, now)
-            .map_err(|cause| match cause {
-                super::super::AuthError::Denied => {
-                    match authority.portal_cookie_signed_in(&cookie, now) {
-                        Ok(false) => ErrorCode::AccessDenied,
-                        Ok(true) => ErrorCode::InvalidRequest,
-                        Err(cause) => failed("could not read the Portal login", cause),
-                    }
-                }
-                cause => failed("could not read the Portal login", cause),
-            })?;
-        let identity = super::super::Mutation {
-            actor: login.principal_id.clone(),
-            request_id,
-            request_digest: super::super::sqlite::digest(&login.login_session_id)
-                .map_err(|cause| failed("could not digest the sign-out", cause))?,
-            session: None,
-        };
-        authority
-            .portal_logout(&identity, &login, now)
-            .map_err(|cause| match cause {
-                super::super::AuthError::Denied => ErrorCode::AccessDenied,
-                super::super::AuthError::Conflict(_) => ErrorCode::InvalidRequest,
-                cause => failed("could not end the Portal login", cause),
-            })?;
-        Ok(login.principal_id)
-    })
-    .await;
-    match logged_out {
-        Ok(principal_id) => {
-            if let Some(cells) = engine.tenant_cells() {
-                cells.revoke_principal(&principal_id).await;
-            }
-            cookie_response("", Some(""), 0, Json(serde_json::json!({})).into_response())
-        }
-        Err(code) => error(code),
+    let authority = &engine.server.store().authority;
+    let login = match authority.portal_login(&cookie, csrf, now).await {
+        Ok(login) => login,
+        Err(AuthError::Denied) => match authority.portal_cookie_signed_in(&cookie, now).await {
+            Ok(false) => return error(ErrorCode::AccessDenied),
+            Ok(true) => return error(ErrorCode::InvalidRequest),
+            Err(cause) => return error(failed("could not read the Portal login", cause)),
+        },
+        Err(cause) => return error(failed("could not read the Portal login", cause)),
+    };
+    let request_digest = match digest(&login.login_session_id) {
+        Ok(d) => d,
+        Err(cause) => return error(failed("could not digest the sign-out", cause)),
+    };
+    let identity = Mutation {
+        actor: login.principal_id.clone(),
+        request_id: request_id.clone(),
+        request_digest,
+        session: None,
+    };
+    match authority.portal_logout(&identity, &login, now).await {
+        Ok(()) => cookie_response("", Some(""), 0, Json(serde_json::json!({})).into_response()),
+        Err(AuthError::Denied) => error(ErrorCode::AccessDenied),
+        Err(AuthError::Conflict(_)) => error(ErrorCode::InvalidRequest),
+        Err(cause) => error(failed("could not end the Portal login", cause)),
     }
 }
 
 /// `POST /portal/csrf`: a new CSRF cookie for this browser's live login, so
-/// a browser that lost only its CSRF cookie can still sign out. Only the
-/// Portal's own pages can ask (the `Origin` check, and the login cookie is
-/// `SameSite=Lax`), and the token comes back only as a cookie that a page on
-/// another origin cannot read. A cookie naming no live login is refused as
-/// `access_denied`.
+/// a browser that lost only its CSRF cookie can still sign out.
 async fn portal_csrf(State(engine): State<Arc<OAuthEngine>>, headers: HeaderMap) -> Response {
     if !portal_origin(&engine, &headers) {
         return error(ErrorCode::InvalidRequest);
@@ -2154,25 +2230,26 @@ async fn portal_csrf(State(engine): State<Arc<OAuthEngine>>, headers: HeaderMap)
         return error(ErrorCode::AccessDenied);
     };
     let now = crate::clock::unix_now();
-    let authority = engine.server.store().authority.clone();
-    let bearer = cookie.clone();
-    match blocking(move || authority.portal_renew_csrf(&bearer, now)).await {
+    match engine
+        .server
+        .store()
+        .authority
+        .portal_renew_csrf(&cookie, now)
+        .await
+    {
         Ok((csrf, expires_at)) => cookie_response(
             &cookie,
             Some(&csrf),
             u32::try_from(expires_at.saturating_sub(now)).unwrap_or(0),
             Json(serde_json::json!({})).into_response(),
         ),
-        Err(super::super::AuthError::Denied) => error(ErrorCode::AccessDenied),
+        Err(AuthError::Denied) => error(ErrorCode::AccessDenied),
         Err(cause) => error(failed("could not renew the Portal CSRF token", cause)),
     }
 }
 
 /// "Use a different account": takes this browser's Portal session off the
-/// signed-in login and sends it back to sign in for the same flow, which keeps
-/// its original request. The flow is an authorization (`transaction`), a device
-/// review (`review`) or an identity link (`link`). The login itself stays, so
-/// what was signed in with it keeps working.
+/// signed-in login and sends it back to sign in for the same flow.
 async fn switch_account(
     State(engine): State<Arc<OAuthEngine>>,
     headers: HeaderMap,
@@ -2211,15 +2288,19 @@ async fn switch_account(
         (None, None, Some(link)) => format!("/account/link?token={}", encode(link)),
         _ => return error(ErrorCode::InvalidRequest),
     };
-    let Some(csrf) = form.get("csrf").cloned() else {
+    let Some(csrf) = form.get("csrf") else {
         return error(ErrorCode::InvalidRequest);
     };
-    let authority = engine.server.store().authority.clone();
     let now = crate::clock::unix_now();
-    let session = match blocking(move || authority.portal_switch_account(&cookie, &csrf, now)).await
+    let session = match engine
+        .server
+        .store()
+        .authority
+        .portal_switch_account(&cookie, csrf, now)
+        .await
     {
         Ok(session) => session,
-        Err(super::super::AuthError::Denied) => return error(ErrorCode::AccessDenied),
+        Err(AuthError::Denied) => return error(ErrorCode::AccessDenied),
         Err(cause) => return error(failed("could not switch the Portal account", cause)),
     };
     let mut response = cookie_response(
@@ -2228,8 +2309,6 @@ async fn switch_account(
         600,
         Redirect::to(&destination).into_response(),
     );
-    // The OIDC provider's own session would sign the same person straight
-    // back in, so the next OIDC sign-in asks it as after a sign-out.
     response.headers_mut().append(
         header::SET_COOKIE,
         HeaderValue::from_static(
@@ -2240,13 +2319,7 @@ async fn switch_account(
     response
 }
 
-/// The answer to a Portal step the store refused: `access_denied` when the
-/// person's login, link or flow is not one that permits it, which the Portal
-/// shows as such, and otherwise the server's own failure with its reference,
-/// as [`failed`] gives it. A store that could not answer never reads as a
-/// denial.
-pub(super) fn denied_or_failed(error: &str, cause: super::super::AuthError) -> ErrorCode {
-    use super::super::AuthError;
+pub(super) fn denied_or_failed(error: &str, cause: AuthError) -> ErrorCode {
     match cause {
         AuthError::Denied
         | AuthError::DeniedNeeding(_)
@@ -2258,8 +2331,6 @@ pub(super) fn denied_or_failed(error: &str, cause: super::super::AuthError) -> E
     }
 }
 
-/// Records what the server could not do for the current request, and why
-/// (see [`crate::http_failure::record`]), and answers `server_error`.
 pub(super) fn failed(error: &str, cause: impl std::fmt::Display) -> ErrorCode {
     crate::http_failure::record(error, cause);
     ErrorCode::ServerError
@@ -2269,11 +2340,6 @@ pub(super) fn error(code: ErrorCode) -> Response {
     described_error(&oauth_as::error::ErrorResponse::new(code))
 }
 
-/// Reply with an OAuth error and its developer-facing `error_description`.
-///
-/// A `server_error` is the server's own failure: its description gives the
-/// request's reference, which finds the request's log line (see
-/// [`crate::http_failure`]). The error code stays the standard one.
 pub(super) fn described_error(error: &oauth_as::error::ErrorResponse) -> Response {
     let status = StatusCode::from_u16(error.error.http_status()).unwrap_or(StatusCode::BAD_REQUEST);
     let referenced;
@@ -2433,7 +2499,7 @@ async fn token(
         Ok(Err(super::engine::TokenError::UseDpopNonce(nonce))) => {
             let mut response = (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error":"use_dpop_nonce"})),
+                Json(serde_json::json!({"error": "use_dpop_nonce"})),
             )
                 .into_response();
             let Ok(nonce) = HeaderValue::from_str(&nonce) else {
@@ -2483,13 +2549,6 @@ async fn revoke(
     };
     let (client, token) = (ClientId::new(client), token.clone());
     match tokio::spawn(crate::http_failure::carry(async move {
-        // The library takes the refresh token even when revoking its family
-        // failed, which leaves a retry nothing to revoke while the family's
-        // sessions stay live. So the family is revoked here first, and the
-        // token is left in place when that fails: the caller is told the
-        // sign-out failed, and trying again revokes the family. Only a public
-        // client revokes with no credential; anything else is left to the
-        // library, which refuses it.
         let store = engine.server.store();
         let public = store
             .get_client(&client)
@@ -2507,8 +2566,6 @@ async fn revoke(
         if let Some(record) = record.filter(|record| record.client_id == client) {
             let config = engine.server.config();
             let recorded_at = std::time::SystemTime::now();
-            // The barrier outlives every token the family could still hold,
-            // as the library's own revocation records it.
             let window = oauth_as::store::RevocationWindow {
                 recorded_at,
                 until: recorded_at

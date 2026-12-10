@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            DELETE FROM trellis_events.consumer_dlq_commands\n            WHERE tenant_id = $1 AND dead_letter_id = $2\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dda6a534467f274c122f3e607b836f32ea5eb9c6fe2fc3625dbc56e88ed0633a"
+}

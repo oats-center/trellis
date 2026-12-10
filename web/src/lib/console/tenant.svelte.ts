@@ -7,9 +7,12 @@ import {
 import {
   ADMIN_SCOPE_EXTENSION,
   isSystemOnlyRoute,
+  loadAllTenants,
   parseAdminScope,
+  parseSessionTenant,
   routeUsesTenantScope,
   SYSTEM_ONLY_ROUTE_PREFIXES,
+  TENANT_EXTENSION,
   type AdminScope,
   type TenantSummary,
 } from "./tenant.ts";
@@ -18,8 +21,10 @@ export {
   ADMIN_SCOPE_EXTENSION,
   isSystemOnlyRoute,
   parseAdminScope,
+  parseSessionTenant,
   routeUsesTenantScope,
   SYSTEM_ONLY_ROUTE_PREFIXES,
+  TENANT_EXTENSION,
   type AdminScope,
   type TenantSummary,
 };
@@ -67,7 +72,8 @@ export class TenantController {
     { tenantId: "default", title: "Default", state: "active" },
   ]);
   #scope = $state.raw<AdminScope | null>(null);
-  #loaded = false;
+  #loaded = $state(false);
+  #incomplete = $state(false);
 
   constructor() {
     setActiveConsoleTenant(this.#activeTenantId);
@@ -126,11 +132,19 @@ export class TenantController {
   syncAuthority(authority: Authority | null): void {
     const parsed = parseAdminScope(authority);
     this.#scope = parsed;
+    const sessionTenant = parseSessionTenant(authority);
     if (parsed && !parsed.system) {
       const allowed = Object.keys(parsed.tenants);
       if (allowed.length > 0 && !allowed.includes(this.#activeTenantId)) {
-        this.selectTenant(allowed[0]!);
+        this.selectTenant(
+          sessionTenant && allowed.includes(sessionTenant)
+            ? sessionTenant
+            : allowed[0]!,
+        );
       }
+    } else if (!parsed && sessionTenant && sessionTenant !== "system") {
+      this.#activeTenantId = sessionTenant;
+      setActiveConsoleTenant(sessionTenant);
     }
   }
 
@@ -146,29 +160,22 @@ export class TenantController {
   }
 
   async refresh(trellis: TrellisConsoleClient): Promise<void> {
-    try {
-      const response = await trellis
-        .tenantsList({ page: { limit: 100 } })
-        .orThrow();
-      const loaded = response.items
-        .filter((t) => t.tenantId !== "system")
-        .map((t) => ({
-          tenantId: t.tenantId,
-          title: t.title || t.tenantId,
-          state: t.state ?? "active",
-        }));
-      if (loaded.length > 0) {
-        this.#tenants = loaded;
-      }
-      this.#loaded = true;
-    } catch {
-      // Non-admin or restricted sessions keep default / scope-derived entries.
-      this.#loaded = true;
+    const result = await loadAllTenants((page) =>
+      trellis.tenantsList({ page }).orThrow(),
+    );
+    if (result.tenants.length > 0) {
+      this.#tenants = result.tenants;
     }
+    this.#incomplete = !result.complete && result.tenants.length > 0;
+    this.#loaded = true;
   }
 
   get loaded(): boolean {
     return this.#loaded;
+  }
+
+  get incomplete(): boolean {
+    return this.#incomplete;
   }
 }
 

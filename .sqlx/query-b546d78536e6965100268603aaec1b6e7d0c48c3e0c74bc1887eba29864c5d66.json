@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT dlq_stream_sequence\n        FROM trellis_events.projection_checkpoints\n        WHERE tenant_id = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "dlq_stream_sequence",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.projection_checkpoints",
+            "name": "dlq_stream_sequence"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b546d78536e6965100268603aaec1b6e7d0c48c3e0c74bc1887eba29864c5d66"
+}

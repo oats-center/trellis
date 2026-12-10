@@ -1,0 +1,113 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT fingerprint, message, first_seen, last_seen, occurrence_count,\n                   sample_service, sample_job_type, sample_state\n            FROM trellis_jobs.jobs_error_projection\n            WHERE tenant_id = $1 AND fingerprint = $2\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "fingerprint",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_error_projection",
+            "name": "fingerprint"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_error_projection",
+            "name": "message"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "first_seen",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_error_projection",
+            "name": "first_seen"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "last_seen",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_error_projection",
+            "name": "last_seen"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "occurrence_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_error_projection",
+            "name": "occurrence_count"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "sample_service",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_error_projection",
+            "name": "sample_service"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "sample_job_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_error_projection",
+            "name": "sample_job_type"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "sample_state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_error_projection",
+            "name": "sample_state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d4a622df7e023806727b34ed45436a98f4632e71b745096e4360982dbe472893"
+}

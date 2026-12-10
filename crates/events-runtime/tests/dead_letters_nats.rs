@@ -12,9 +12,11 @@ use trellis_events_runtime::dead_letters::{
     REPLAY_STREAM, REPLAY_SUBJECTS,
 };
 use trellis_events_runtime::{
-    start_dead_letter_projector, start_exhaustion_advisory_loop, start_replay_dispatcher,
+    migrate, start_dead_letter_projector, start_exhaustion_advisory_loop, start_replay_dispatcher,
     ConsumerBinding, ConsumerBindingResolver, DeadLetterJournal, DeliveryReporter, EventsStore,
+    DEFAULT_TENANT_ID,
 };
+use trellis_local_postgres::test_harness::TestPostgres;
 use trellis_rs::service::EventVerificationFailure;
 
 mod common;
@@ -80,15 +82,19 @@ async fn truncated_stream_bounds_leave_durable_gap_evidence() {
         .first_sequence;
     assert_eq!(first_sequence, 2);
 
-    let projection_directory = tempfile::tempdir().expect("temporary projection");
-    let path = projection_directory.path().join("events.sqlite");
-    EventsStore::open(&path, std::time::Duration::from_secs(5))
+    let pg = TestPostgres::new().await;
+    migrate(pg.pool()).await.expect("migrate trellis_events");
+    EventsStore::open(pg.pool().clone(), DEFAULT_TENANT_ID)
+        .await
         .expect("open projection")
         .record_stream_bounds(first_sequence)
+        .await
         .expect("record stream bounds");
-    let diagnostics = EventsStore::open(&path, std::time::Duration::from_secs(5))
+    let diagnostics = EventsStore::open(pg.second_pool().await, DEFAULT_TENANT_ID)
+        .await
         .expect("reopen projection")
         .diagnostics()
+        .await
         .expect("read diagnostics");
     assert_eq!(diagnostics["gapDetected"], true);
 }
@@ -156,7 +162,11 @@ async fn exhaustion_advisory_journals_before_ack_and_records_expired_source_gap(
             Box::pin(async { Err(EventVerificationFailure::Rejected("unverified".to_owned())) })
         }),
     );
-    let store = EventsStore::open_in_memory().expect("open projection");
+    let pg = TestPostgres::new().await;
+    migrate(pg.pool()).await.expect("migrate trellis_events");
+    let store = EventsStore::open(pg.pool().clone(), DEFAULT_TENANT_ID)
+        .await
+        .expect("open projection");
     let mut advisory_loop = start_exhaustion_advisory_loop(
         client.clone(),
         "EVENTS_ADVISORY_CAPTURE",
@@ -230,7 +240,7 @@ async fn exhaustion_advisory_journals_before_ack_and_records_expired_source_gap(
         .await
         .expect("confirm expired-source advisory");
     for _ in 0..100 {
-        if store.diagnostics().expect("diagnostics")["gapDetected"] == true {
+        if store.diagnostics().await.expect("diagnostics")["gapDetected"] == true {
             advisory_loop.stop().await;
             return;
         }
@@ -379,13 +389,18 @@ async fn retained_replay_survives_process_boundaries() {
     assert_eq!(retained.payload_bytes, envelope.original_payload_bytes);
     assert!(replay.time > raw.time);
 
-    let store = EventsStore::open_in_memory().expect("open projection");
+    let pg = TestPostgres::new().await;
+    migrate(pg.pool()).await.expect("migrate trellis_events");
+    let store = EventsStore::open(pg.pool().clone(), DEFAULT_TENANT_ID)
+        .await
+        .expect("open projection");
     let projector = start_dead_letter_projector(client, store.clone())
         .await
         .expect("catch up journal projection");
     assert_eq!(
         store
             .inspect_dead_letter(&created.id)
+            .await
             .expect("inspect projected replay")
             .expect("projected replay")["deadLetter"]["state"],
         "replaying"
@@ -403,6 +418,7 @@ async fn retained_replay_survives_process_boundaries() {
     for _ in 0..100 {
         if store
             .inspect_dead_letter(&created.id)
+            .await
             .expect("inspect resolved replay")
             .is_some_and(|detail| detail["deadLetter"]["state"] == "resolved")
         {
@@ -475,7 +491,11 @@ async fn retention_purges_settled_dead_letters_and_keeps_open_ones() {
         .await
         .expect("dismiss");
 
-    let store = EventsStore::open_in_memory().expect("open projection");
+    let pg = TestPostgres::new().await;
+    migrate(pg.pool()).await.expect("migrate trellis_events");
+    let store = EventsStore::open(pg.pool().clone(), DEFAULT_TENANT_ID)
+        .await
+        .expect("open projection");
     let projector = start_dead_letter_projector(client.clone(), store.clone())
         .await
         .expect("project journal");
@@ -485,7 +505,7 @@ async fn retention_purges_settled_dead_letters_and_keeps_open_ones() {
         (open, "dead"),
     ] {
         assert_eq!(
-            store.inspect_dead_letter(id).unwrap().unwrap()["deadLetter"]["state"],
+            store.inspect_dead_letter(id).await.unwrap().unwrap()["deadLetter"]["state"],
             state
         );
     }
@@ -502,10 +522,10 @@ async fn retention_purges_settled_dead_letters_and_keeps_open_ones() {
     assert_eq!(pass.dead_letters, 2);
     for id in [resolved, dismissed] {
         assert!(journal.latest(id).await.unwrap().is_none());
-        assert!(store.inspect_dead_letter(id).unwrap().is_none());
+        assert!(store.inspect_dead_letter(id).await.unwrap().is_none());
     }
     assert!(journal.latest(open).await.unwrap().is_some());
-    assert!(store.inspect_dead_letter(open).unwrap().is_some());
+    assert!(store.inspect_dead_letter(open).await.unwrap().is_some());
     assert!(matches!(
         journal
             .request_replay(dismissed, 2, "late".to_owned(), "digest".to_owned())
@@ -515,12 +535,20 @@ async fn retention_purges_settled_dead_letters_and_keeps_open_ones() {
     projector.stop().await;
 
     // A projection rebuilt from the purged journal catches up past the gaps.
-    let rebuilt = EventsStore::open_in_memory().expect("open rebuilt projection");
+    let rebuilt = store.for_tenant("rebuilt");
+    rebuilt
+        .initialize_tenant()
+        .await
+        .expect("open rebuilt projection");
     let rebuilt_projector = start_dead_letter_projector(client, rebuilt.clone())
         .await
         .expect("rebuild projection");
-    assert!(rebuilt.inspect_dead_letter(open).unwrap().is_some());
-    assert!(rebuilt.inspect_dead_letter(resolved).unwrap().is_none());
+    assert!(rebuilt.inspect_dead_letter(open).await.unwrap().is_some());
+    assert!(rebuilt
+        .inspect_dead_letter(resolved)
+        .await
+        .unwrap()
+        .is_none());
     rebuilt_projector.stop().await;
 }
 
@@ -579,12 +607,20 @@ async fn a_replay_accepted_during_a_retention_sweep_settles_as_unreplayable() {
         .dismiss(&created.id, 1, "dismiss".to_owned(), "digest".to_owned())
         .await
         .expect("dismiss");
-    let store = EventsStore::open_in_memory().expect("open projection");
+    let pg = TestPostgres::new().await;
+    migrate(pg.pool()).await.expect("migrate trellis_events");
+    let store = EventsStore::open(pg.pool().clone(), DEFAULT_TENANT_ID)
+        .await
+        .expect("open projection");
     let projector = start_dead_letter_projector(client.clone(), store.clone())
         .await
         .expect("project journal");
     assert_eq!(
-        store.inspect_dead_letter(&created.id).unwrap().unwrap()["deadLetter"]["state"],
+        store
+            .inspect_dead_letter(&created.id)
+            .await
+            .unwrap()
+            .unwrap()["deadLetter"]["state"],
         "dismissed"
     );
 
@@ -634,6 +670,7 @@ async fn a_replay_accepted_during_a_retention_sweep_settles_as_unreplayable() {
     for _ in 0..100 {
         live = store
             .inspect_dead_letter(&created.id)
+            .await
             .unwrap()
             .filter(|detail| detail["deadLetter"]["revision"] == settled.revision);
         if live.is_some() {
@@ -661,12 +698,16 @@ async fn a_replay_accepted_during_a_retention_sweep_settles_as_unreplayable() {
     dispatcher.stop().await;
     projector.stop().await;
 
-    let rebuilt = EventsStore::open_in_memory().expect("open rebuilt projection");
+    let rebuilt = store.for_tenant("rebuilt");
+    rebuilt
+        .initialize_tenant()
+        .await
+        .expect("open rebuilt projection");
     let rebuilt_projector = start_dead_letter_projector(client, rebuilt.clone())
         .await
         .expect("rebuild projection from the purged journal");
     assert_eq!(
-        rebuilt.inspect_dead_letter(&created.id).unwrap(),
+        rebuilt.inspect_dead_letter(&created.id).await.unwrap(),
         Some(live),
         "a rebuild holds the entry the live projection does"
     );

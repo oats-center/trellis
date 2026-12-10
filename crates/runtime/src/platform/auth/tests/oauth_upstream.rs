@@ -328,7 +328,7 @@ staticPasswords:
         .as_str()
         .to_owned();
 
-    let mut f = fixture();
+    let mut f = fixture().await;
     Arc::get_mut(&mut f.store).unwrap().settings.oauth_issuer = origin.clone();
     let authority = f.store;
     let storage = OAuthStorage::new(authority.clone(), &[19; 32]).unwrap();
@@ -388,6 +388,7 @@ staticPasswords:
         &account,
         NOW,
     )
+    .await
     .unwrap()
     .user
     .principal_id
@@ -414,6 +415,7 @@ staticPasswords:
         &shadow,
         NOW,
     )
+    .await
     .unwrap()
     .user
     .principal_id;
@@ -426,6 +428,7 @@ staticPasswords:
         expected_revision: 0,
     };
     crate::platform::auth::tests::apply_policy(&authority, &mutation(&f.admin, &role), &role, NOW)
+        .await
         .unwrap();
     let reader_role = trellis_protocol::model::IdKind::Role.generate();
     let reader = PolicyMutation::RolePut {
@@ -441,6 +444,7 @@ staticPasswords:
         &reader,
         NOW,
     )
+    .await
     .unwrap();
     let mapping_id = trellis_protocol::model::IdKind::OidcRoleMapping.generate();
     let mapping = PolicyMutation::OidcMappingPut {
@@ -457,8 +461,9 @@ staticPasswords:
         &mapping,
         NOW,
     )
+    .await
     .unwrap();
-    let engine = Arc::new(OAuthEngine::new(storage).unwrap());
+    let engine = Arc::new(OAuthEngine::new(storage).await.unwrap());
     let listener = crate::listener::LoadedListener::load(
         portal_socket,
         &url::Url::parse(&origin).unwrap(),
@@ -495,6 +500,7 @@ staticPasswords:
         &browser_request,
         current,
     )
+    .await
     .unwrap();
     let admin_request = trellis_runtime_apis::__types::trellis::AuthIdentityLinkCreateRequest {
         provider_id: provider.parse().unwrap(),
@@ -510,6 +516,7 @@ staticPasswords:
         &admin_request,
         current,
     )
+    .await
     .unwrap();
     let browser = tokio::process::Command::new("node")
         .args(["--test", "ts/browser/oauth_account_link.browser_driver.ts"])
@@ -536,17 +543,16 @@ staticPasswords:
         String::from_utf8_lossy(&browser.stdout),
         String::from_utf8_lossy(&browser.stderr)
     );
-    let linked: String = authority
-        .transaction(|connection| {
-            Ok(connection.query_row(
-                "SELECT principal_id \
-                FROM auth_provider_identities \
-                WHERE provider=?1 AND provider_subject=?2",
-                rusqlite::params![provider, subject],
-                |row| row.get(0),
-            )?)
-        })
-        .unwrap();
+    let linked: String = sqlx::query_scalar(
+        "SELECT principal_id \
+         FROM trellis_platform.provider_identities \
+         WHERE provider = $1 AND provider_subject = $2",
+    )
+    .bind(&provider)
+    .bind(&subject)
+    .fetch_one(authority.pool())
+    .await
+    .unwrap();
     assert_eq!(linked, f.principal);
     for (actor, username, password, success) in [
         (&f.principal, "alice", "initial alice password", true),
@@ -566,6 +572,7 @@ staticPasswords:
             &request,
             current,
         )
+        .await
         .unwrap();
         let page = http.get(&created.authorization_url).send().await.unwrap();
         assert!(page.status().is_success());
@@ -612,6 +619,7 @@ staticPasswords:
                 &wrong,
                 current,
             )
+            .await
             .unwrap();
             // Another person's link can't be continued; the page says so and
             // offers only signing in as someone else.
@@ -682,38 +690,35 @@ staticPasswords:
                 http.get(callback_url).send().await.unwrap().status(),
                 reqwest::StatusCode::BAD_REQUEST
             );
-            let linked: String = authority
-                .transaction(|connection| {
-                    Ok(connection.query_row(
-                        "SELECT principal_id \
-                        FROM auth_provider_identities \
-                        WHERE provider=?1 AND provider_subject=?2",
-                        rusqlite::params![provider, subject],
-                        |row| row.get(0),
-                    )?)
-                })
-                .unwrap();
+            let linked: String = sqlx::query_scalar(
+                "SELECT principal_id \
+                 FROM trellis_platform.provider_identities \
+                 WHERE provider = $1 AND provider_subject = $2",
+            )
+            .bind(&provider)
+            .bind(&subject)
+            .fetch_one(authority.pool())
+            .await
+            .unwrap();
             assert_eq!(linked, f.principal);
-            let profile = authority
-                .transaction(|connection| {
-                    super::super::rpc_users::read_user(&authority, connection, &linked, true)
-                })
+            let mut conn = authority.pool().acquire().await.unwrap();
+            let profile = super::super::rpc_users::read_user(&authority, &mut conn, &linked, true)
+                .await
                 .unwrap();
             assert_eq!(profile.given_name.as_deref(), Some("UserInfo given"));
             assert_eq!(profile.display_name, "Alice");
         } else {
             assert_eq!(completed.status(), reqwest::StatusCode::BAD_REQUEST);
-            let unchanged: String = authority
-                .transaction(|connection| {
-                    Ok(connection.query_row(
-                        "SELECT principal_id \
-                        FROM auth_provider_identities \
-                        WHERE provider=?1 AND provider_subject=?2",
-                        rusqlite::params![provider, subject],
-                        |row| row.get(0),
-                    )?)
-                })
-                .unwrap();
+            let unchanged: String = sqlx::query_scalar(
+                "SELECT principal_id \
+                 FROM trellis_platform.provider_identities \
+                 WHERE provider = $1 AND provider_subject = $2",
+            )
+            .bind(&provider)
+            .bind(&subject)
+            .fetch_one(authority.pool())
+            .await
+            .unwrap();
             assert_eq!(unchanged, f.principal);
             // Reset uses a real admitted administrative session, the native HTTP
             // form, and real Argon2 credentials, not a fake verified context.
@@ -727,15 +732,19 @@ staticPasswords:
                 metadata: serde_json::json!({}),
                 expected_revision: 1,
             };
+            let client_mutation = mutation(&f.admin, &client);
             authority
-                .transaction(|connection| {
-                    authority.register_client_in_transaction(
-                        connection,
-                        &mutation(&f.admin, &client),
-                        &client,
-                        current,
-                    )
+                .transaction("test_register_client", |tx| {
+                    let authority = Arc::clone(&authority);
+                    let client = &client;
+                    let client_mutation = &client_mutation;
+                    Box::pin(async move {
+                        authority
+                            .register_client_in_transaction(tx, client_mutation, client, current)
+                            .await
+                    })
                 })
+                .await
                 .unwrap();
             let cookies = jar.cookies(&portal).unwrap();
             let cookie = cookies
@@ -744,7 +753,10 @@ staticPasswords:
                 .split("; ")
                 .find_map(|value| value.strip_prefix("__Host-trellis-portal="))
                 .unwrap();
-            let login = authority.portal_login(cookie, &csrf, current).unwrap();
+            let login = authority
+                .portal_login(cookie, &csrf, current)
+                .await
+                .unwrap();
             let mut approval = grant_request(&f.admin, &login.login_session_id, "", "", current);
             let manage = crate::platform::auth::Administration::ManageAccounts.capability_id();
             approval.selection.required = vec![manage.into()];
@@ -754,16 +766,14 @@ staticPasswords:
             approval.remember = false;
             let grant = authority
                 .approve_grant(&mutation(&f.admin, &approval), &approval, current)
+                .await
                 .unwrap();
             let admitted = crate::platform::auth::tests::issue_authority(
                 &authority,
                 &AdmissionIdentity {
-                    refresh_family_id: Some(super::oauth_family(
-                        &authority,
-                        &grant,
-                        current,
-                        current + 86400,
-                    )),
+                    refresh_family_id: Some(
+                        super::oauth_family(&authority, &grant, current, current + 86400).await,
+                    ),
                     credential: Credential::OAuthGrant(grant),
                     runtime_id: URL_SAFE_NO_PAD.encode([22; 16]),
                     session_public_key: URL_SAFE_NO_PAD.encode(
@@ -776,6 +786,7 @@ staticPasswords:
                 None,
                 current,
             )
+            .await
             .unwrap();
             let reset_request =
                 trellis_runtime_apis::__types::trellis::AuthPasswordResetCreateRequest {
@@ -795,8 +806,9 @@ staticPasswords:
                 &admitted.authority.unsigned.authorization_session_id,
                 current,
             )
+            .await
             .unwrap();
-            let before = authority.create_portal_session(current).unwrap();
+            let before = authority.create_portal_session(current).await.unwrap();
             authority
                 .portal_local_login(
                     &before.cookie,
@@ -806,6 +818,7 @@ staticPasswords:
                     &trellis_protocol::model::IdKind::Request.generate(),
                     current,
                 )
+                .await
                 .unwrap();
             assert!(http
                 .get(format!("{origin}/account/reset?token={}", reset.token))
@@ -902,8 +915,9 @@ staticPasswords:
             );
             assert!(authority
                 .portal_login(&"r".repeat(43), &before.csrf, current + 1)
+                .await
                 .is_err());
-            let after = authority.create_portal_session(current).unwrap();
+            let after = authority.create_portal_session(current).await.unwrap();
             assert!(authority
                 .portal_local_login(
                     &after.cookie,
@@ -913,6 +927,7 @@ staticPasswords:
                     &trellis_protocol::model::IdKind::Request.generate(),
                     current
                 )
+                .await
                 .is_ok());
         }
         let cookies = jar.cookies(&portal).unwrap();
@@ -1113,19 +1128,18 @@ staticPasswords:
     .await;
     let logged_in = http.get(verified).send().await.unwrap();
     assert_eq!(logged_in.status(), reqwest::StatusCode::SEE_OTHER);
-    let profile = authority
-        .transaction(|connection| {
-            super::super::rpc_users::read_user(&authority, connection, &f.principal, true)
-        })
+    let mut conn = authority.pool().acquire().await.unwrap();
+    let profile = super::super::rpc_users::read_user(&authority, &mut conn, &f.principal, true)
+        .await
         .unwrap();
     assert_eq!(profile.principal_id.to_string(), f.principal);
     assert_eq!(profile.email.as_deref(), Some("admin@example.com"));
     assert!(profile.email_verified);
-    let separate = authority
-        .transaction(|connection| {
-            super::super::rpc_users::read_user(&authority, connection, &shadow.to_string(), true)
-        })
-        .unwrap();
+    let separate =
+        super::super::rpc_users::read_user(&authority, &mut conn, &shadow.to_string(), true)
+            .await
+            .unwrap();
+    drop(conn);
     assert_ne!(separate.principal_id.to_string(), f.principal);
     assert_eq!(separate.email.as_deref(), Some("admin@example.com"));
     assert!(!separate.email_verified);
@@ -1299,6 +1313,7 @@ staticPasswords:
         &ephemeral.public_key(),
         now,
     )
+    .await
     .unwrap();
     assert_eq!(admitted.authority.unsigned.principal_id, f.principal);
     assert_eq!(
@@ -1312,24 +1327,25 @@ staticPasswords:
         vec![f.write.as_str()]
     );
     // Both mapped roles contribute only through claims verified by the real IdP flow.
-    let login: String = authority
-        .transaction(|connection| {
-            Ok(connection.query_row(
-                "SELECT login_session_id \
-                FROM auth_login_sessions \
-                WHERE principal_id=?1 \
-                AND provider_id=?2 ORDER BY observation_order DESC \
-                LIMIT 1",
-                rusqlite::params![f.principal, provider],
-                |row| row.get(0),
-            )?)
-        })
-        .unwrap();
-    let access = authority
-        .transaction(|connection| {
-            crate::platform::auth::policy::entitlements(connection, &f.principal, Some(&login), now)
-        })
-        .unwrap();
+    let login: String = sqlx::query_scalar(
+        "SELECT login_session_id \
+         FROM trellis_platform.login_sessions \
+         WHERE principal_id = $1 \
+           AND provider_id = $2 \
+         ORDER BY observation_order DESC \
+         LIMIT 1",
+    )
+    .bind(&f.principal)
+    .bind(&provider)
+    .fetch_one(authority.pool())
+    .await
+    .unwrap();
+    let mut conn = authority.pool().acquire().await.unwrap();
+    let access =
+        crate::platform::auth::policy::entitlements(&mut conn, &f.principal, Some(&login), now)
+            .await
+            .unwrap();
+    drop(conn);
     assert!(access.contains_key(&f.read));
     assert!(access.contains_key(&f.write));
     let delete = trellis_runtime_apis::__types::trellis::AuthOIDCRoleMappingDeleteRequest {
@@ -1348,12 +1364,14 @@ staticPasswords:
         &delete,
         now,
     )
+    .await
     .unwrap();
-    let access = authority
-        .transaction(|connection| {
-            crate::platform::auth::policy::entitlements(connection, &f.principal, Some(&login), now)
-        })
-        .unwrap();
+    let mut conn = authority.pool().acquire().await.unwrap();
+    let access =
+        crate::platform::auth::policy::entitlements(&mut conn, &f.principal, Some(&login), now)
+            .await
+            .unwrap();
+    drop(conn);
     assert!(!access.contains_key(&f.read));
     assert!(!access.contains_key(&f.write));
     assert_eq!(
@@ -1363,6 +1381,7 @@ staticPasswords:
             &delete,
             now + 1
         )
+        .await
         .unwrap(),
         deleted
     );
@@ -1437,19 +1456,20 @@ staticPasswords:
         (transaction, response, newcomer_http)
     };
     let newcomer = || {
-        authority
-            .read(|connection| {
-                use rusqlite::OptionalExtension as _;
-                Ok(connection
-                    .query_row(
-                        "SELECT principal_id FROM auth_provider_identities \
-                        WHERE provider=?1 AND principal_id!=?2",
-                        rusqlite::params![provider, f.principal],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?)
-            })
+        let pool = authority.pool().clone();
+        let provider = provider.clone();
+        let principal = f.principal.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT principal_id FROM trellis_platform.provider_identities \
+                 WHERE provider = $1 AND principal_id != $2",
+            )
+            .bind(&provider)
+            .bind(&principal)
+            .fetch_optional(&pool)
+            .await
             .unwrap()
+        }
     };
     let (transaction, refused, browser) = company_sign_in().await;
     assert_eq!(
@@ -1470,13 +1490,13 @@ staticPasswords:
         sign_in["refusal"]["error"], "no_linked_account",
         "{sign_in}"
     );
-    assert_eq!(newcomer(), None);
-    let revision = authority
-        .transaction(|connection| {
-            super::super::rpc_credentials::read_client(connection, "native-client")
-        })
+    assert_eq!(newcomer().await, None);
+    let mut conn = authority.pool().acquire().await.unwrap();
+    let revision = super::super::rpc_credentials::read_client(&mut conn, "native-client")
+        .await
         .unwrap()
         .revision;
+    drop(conn);
     let allow = trellis_runtime_apis::__types::trellis::AuthOAuthClientSignUpUpdateRequest {
         client_id: "native-client".to_string().into(),
         sign_up: trellis_runtime_apis::__types::trellis::AuthOAuthClientSignUp {
@@ -1497,23 +1517,26 @@ staticPasswords:
         &allow,
         now,
     )
+    .await
     .unwrap();
     let (transaction, signed_up, _) = company_sign_in().await;
     assert_eq!(
         signed_up.headers()["location"].to_str().unwrap(),
         format!("/consent?transaction={transaction}")
     );
-    let created = newcomer().expect("the OIDC sign-in created a linked account");
-    let profile = authority
-        .transaction(|connection| {
-            super::super::rpc_users::read_user(&authority, connection, &created, true)
-        })
+    let created = newcomer()
+        .await
+        .expect("the OIDC sign-in created a linked account");
+    let mut conn = authority.pool().acquire().await.unwrap();
+    let profile = super::super::rpc_users::read_user(&authority, &mut conn, &created, true)
+        .await
         .unwrap();
+    drop(conn);
     assert_eq!(profile.email.as_deref(), Some("newcomer@example.com"));
     // Signing in again finds the same account rather than creating another.
     let (_, again, _) = company_sign_in().await;
     assert!(again.status().is_redirection());
-    assert_eq!(newcomer(), Some(created.clone()));
+    assert_eq!(newcomer().await, Some(created.clone()));
     // A service that deletes people upstream finds the account by the subject
     // the IdP issues, deletes it, and the person's next sign-in starts over.
     let (challenge, pkce) = openidconnect::PkceCodeChallenge::new_random_sha256();
@@ -1561,25 +1584,31 @@ staticPasswords:
         .as_str()
         .to_owned();
     let find_newcomer = || {
-        let input = trellis_runtime_apis::__types::trellis::AuthUserFindRequest {
-            user_id: None,
-            identity: Some(
-                trellis_runtime_apis::__types::trellis::AuthUserFindIdentity {
-                    provider_id: provider.parse().unwrap(),
-                    subject: newcomer_subject.clone(),
-                    extra: Default::default(),
-                },
-            ),
-            extra: Default::default(),
-        };
-        authority
-            .transaction(|connection| {
-                super::super::rpc_users::find_user(&authority, connection, &input)
-            })
-            .unwrap()
-            .found
+        let authority = Arc::clone(&authority);
+        let provider = provider.clone();
+        let newcomer_subject = newcomer_subject.clone();
+        async move {
+            let input = trellis_runtime_apis::__types::trellis::AuthUserFindRequest {
+                user_id: None,
+                identity: Some(
+                    trellis_runtime_apis::__types::trellis::AuthUserFindIdentity {
+                        provider_id: provider.parse().unwrap(),
+                        subject: newcomer_subject,
+                        extra: Default::default(),
+                    },
+                ),
+                extra: Default::default(),
+            };
+            let mut conn = authority.pool().acquire().await.unwrap();
+            super::super::rpc_users::find_user(&authority, &mut conn, &input)
+                .await
+                .unwrap()
+                .found
+        }
     };
-    let found = find_newcomer().expect("the sign-in's subject finds its account");
+    let found = find_newcomer()
+        .await
+        .expect("the sign-in's subject finds its account");
     assert_eq!(found.user.principal_id.to_string(), created);
     assert_eq!(found.identities.len(), 1);
     assert_eq!(found.identities[0].subject, newcomer_subject);
@@ -1593,8 +1622,9 @@ staticPasswords:
         extra: Default::default(),
     };
     super::super::rpc_users::delete_user(&authority, &mutation(&f.admin, &delete), &delete, now)
+        .await
         .unwrap();
-    assert!(find_newcomer().is_none());
+    assert!(find_newcomer().await.is_none());
     let retry = trellis_runtime_apis::__types::trellis::AuthUserDeleteRequest {
         idempotency_key: trellis_protocol::model::Ulid::generate_for(
             trellis_protocol::model::IdKind::IdempotencyKey,
@@ -1603,7 +1633,8 @@ staticPasswords:
         ..delete
     };
     assert!(matches!(
-        super::super::rpc_users::delete_user(&authority, &mutation(&f.admin, &retry), &retry, now),
+        super::super::rpc_users::delete_user(&authority, &mutation(&f.admin, &retry), &retry, now)
+            .await,
         Err(AuthError::NotFound(_))
     ));
     let (transaction, signed_up, _) = company_sign_in().await;
@@ -1611,18 +1642,22 @@ staticPasswords:
         signed_up.headers()["location"].to_str().unwrap(),
         format!("/consent?transaction={transaction}")
     );
-    let recreated = newcomer().expect("the next sign-in creates a new account");
+    let recreated = newcomer()
+        .await
+        .expect("the next sign-in creates a new account");
     assert_ne!(recreated, created);
     assert_eq!(
-        find_newcomer().unwrap().user.principal_id.to_string(),
+        find_newcomer().await.unwrap().user.principal_id.to_string(),
         recreated
     );
     // An administrator can withdraw the pin while the issuer still needs the
     // private CA (issue #59). The removal is saved, and later sign-ins reach
     // the issuer through the system store alone, which refuses it.
-    let before_unpin = authority
-        .read(|connection| super::super::rpc_users::read_provider(connection, &provider))
+    let mut conn = authority.pool().acquire().await.unwrap();
+    let before_unpin = super::super::rpc_users::read_provider(&mut conn, &provider)
+        .await
         .unwrap();
+    drop(conn);
     let pin_change = |fingerprint, expected_revision: u64| {
         trellis_runtime_apis::__types::trellis::AuthOIDCProviderPutRequest {
             client_secret: None,
@@ -1703,6 +1738,7 @@ staticPasswords:
     let off = state_change(repinned.provider.revision);
     let off =
         super::super::rpc_users::disable_provider(&authority, &mutation(&f.admin, &off), &off, now)
+            .await
             .unwrap();
     let returned = dex_login(
         &browser,
@@ -1745,6 +1781,7 @@ staticPasswords:
     // Turned back on, the Portal offers it again.
     let on = state_change(off.revision);
     super::super::rpc_users::enable_provider(&authority, &mutation(&f.admin, &on), &on, now)
+        .await
         .unwrap();
     assert_eq!(
         offered().await[0]["providerId"],
@@ -1778,35 +1815,44 @@ staticPasswords:
     );
 }
 
-#[test]
-fn a_deleted_provider_frees_its_issuer_for_a_new_provider() {
-    let f = fixture();
+#[tokio::test]
+async fn a_deleted_provider_frees_its_issuer_for_a_new_provider() {
+    let f = fixture().await;
     let authority = f.store.clone();
     let register = |provider_id: String| {
-        let registration = super::super::lifecycle::OidcProviderRegistration {
-            provider_id,
-            issuer: "https://tenant.example.com/".into(),
-            display_name: "Company identity".into(),
-            client_id: "trellis".into(),
-            sealed_client_secret: None,
-            issuer_certificate: None,
-            config: serde_json::json!({"scopes": []}),
-            claim_freshness_seconds: 300,
-            expected_revision: 0,
-        };
-        authority.transaction(|connection| {
-            authority.register_oidc_provider_in_transaction(
-                connection,
-                &mutation(&f.admin, &registration),
-                &registration,
-                NOW,
-            )
-        })
+        let authority = Arc::clone(&authority);
+        let admin = f.admin.clone();
+        async move {
+            let registration = super::super::lifecycle::OidcProviderRegistration {
+                provider_id,
+                issuer: "https://tenant.example.com/".into(),
+                display_name: "Company identity".into(),
+                client_id: "trellis".into(),
+                sealed_client_secret: None,
+                issuer_certificate: None,
+                config: serde_json::json!({"scopes": []}),
+                claim_freshness_seconds: 300,
+                expected_revision: 0,
+            };
+            let identity = mutation(&admin, &registration);
+            authority
+                .transaction("test_register_oidc_provider", |tx| {
+                    let authority = Arc::clone(&authority);
+                    let registration = &registration;
+                    let identity = &identity;
+                    Box::pin(async move {
+                        authority
+                            .register_oidc_provider_in_transaction(tx, identity, registration, NOW)
+                            .await
+                    })
+                })
+                .await
+        }
     };
     let first = trellis_protocol::model::IdKind::OidcProvider.generate();
-    register(first.clone()).unwrap();
+    register(first.clone()).await.unwrap();
     // Two live providers cannot share an issuer, and the refusal says why.
-    match register(trellis_protocol::model::IdKind::OidcProvider.generate()) {
+    match register(trellis_protocol::model::IdKind::OidcProvider.generate()).await {
         Err(AuthError::Invalid(detail)) => assert!(detail.contains("already uses this issuer")),
         other => panic!("a second live provider with the same issuer: {other:?}"),
     }
@@ -1825,6 +1871,9 @@ fn a_deleted_provider_frees_its_issuer_for_a_new_provider() {
         &delete,
         NOW + 1,
     )
+    .await
     .unwrap();
-    register(trellis_protocol::model::IdKind::OidcProvider.generate()).unwrap();
+    register(trellis_protocol::model::IdKind::OidcProvider.generate())
+        .await
+        .unwrap();
 }

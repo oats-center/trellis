@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO trellis_health.health_rejections (\n                tenant_id, stream_sequence, subject, observed_at_ns, reason\n            ) VALUES ($1, $2, $3, $4, $5)\n            ON CONFLICT (tenant_id, stream_sequence) DO NOTHING\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Text",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6e4b665426da4367839013a58022b209c5090c64a6d5a8ba37f5a99e94fbdcee"
+}

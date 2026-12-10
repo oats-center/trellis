@@ -3,19 +3,20 @@
 //! their verifiers read. Intake reads all of it as one [`WebhookEndpointRecord`]
 //! per endpoint the installed build declares.
 
-use crate::platform::auth::rpc::{requested_id, DEPLOYMENT_KINDS};
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{params, OptionalExtension};
+use sqlx::PgConnection;
 use trellis_idl::{ResourceDefinition, WebhookDefinition, WebhookVerifier};
 use trellis_runtime_apis::__types::trellis::{
     AuthWebhookChange, AuthWebhookSetting, AuthWebhooksUpdateRequest, AuthWebhooksUpdateResponse,
 };
 
+use crate::platform::auth::rpc::{requested_id, DEPLOYMENT_KINDS};
+
 use super::administration::Administration;
 use super::config::WebhookSettingValue;
 use super::oauth::storage::OAuthStorage;
-use super::sqlite::{decode, Connection, Mutation, SqliteAuthorizationStore};
+use super::postgres::{decode, Mutation, PostgresAuthorizationStore};
 use super::AuthError;
 
 /// A new random URL ID: `WH`, then 128 random bits.
@@ -47,28 +48,47 @@ pub(super) fn service_name(title: &str) -> String {
 
 /// Record an endpoint the deployment's build declares, giving it a URL the
 /// first time. An endpoint declared again keeps its URL and enabled state.
-pub(super) fn declare_endpoint(
-    connection: &Connection,
+pub(super) async fn declare_endpoint(
+    conn: &mut PgConnection,
     deployment: &str,
     endpoint: &str,
     now: i64,
 ) -> Result<(), AuthError> {
-    let title: String = connection.query_row(
-        "SELECT title FROM auth_deployments WHERE deployment_id=?1",
-        [deployment],
-        |row| row.get(0),
-    )?;
-    let inserted = connection.execute(
-        "INSERT INTO auth_webhook_endpoints(deployment_id,endpoint,service_name,enabled,created_at) \
-        VALUES(?1,?2,?3,1,?4) ON CONFLICT(deployment_id,endpoint) DO NOTHING",
-        params![deployment, endpoint, service_name(&title), now],
-    )?;
+    let (tenant_id, title): (String, String) = sqlx::query_as(
+        "SELECT tenant_id, title FROM trellis_platform.deployments WHERE deployment_id = $1",
+    )
+    .bind(deployment)
+    .fetch_one(&mut *conn)
+    .await?;
+    let inserted = sqlx::query(
+        "INSERT INTO trellis_platform.webhook_endpoints ( \
+             deployment_id, tenant_id, endpoint, service_name, enabled, created_at \
+         ) \
+         VALUES ($1, $2, $3, $4, TRUE, $5) \
+         ON CONFLICT (deployment_id, endpoint) DO NOTHING",
+    )
+    .bind(deployment)
+    .bind(&tenant_id)
+    .bind(endpoint)
+    .bind(service_name(&title))
+    .bind(now)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
     if inserted == 1 {
-        connection.execute(
-            "INSERT INTO auth_webhook_urls(url_id,deployment_id,endpoint,current,created_at) \
-            VALUES(?1,?2,?3,1,?4)",
-            params![url_id()?, deployment, endpoint, now],
-        )?;
+        sqlx::query(
+            "INSERT INTO trellis_platform.webhook_urls ( \
+                 url_id, tenant_id, deployment_id, endpoint, current, created_at \
+             ) \
+             VALUES ($1, $2, $3, $4, TRUE, $5)",
+        )
+        .bind(url_id()?)
+        .bind(&tenant_id)
+        .bind(deployment)
+        .bind(endpoint)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(())
 }
@@ -102,105 +122,179 @@ pub(crate) fn setting_name(
 /// `Auth.Webhooks.Update`: enable, disable, rotate or retire a URL, or set a
 /// runtime setting. Each takes the capability that changes a service's
 /// resources.
-pub(super) fn update(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn update(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthWebhooksUpdateRequest,
     now: i64,
 ) -> Result<AuthWebhooksUpdateResponse, AuthError> {
-    store.mutate(identity, "rpc.webhooks.update", input, now, |connection| {
-        SqliteAuthorizationStore::require_administration(
-            connection,
-            &identity.actor,
-            Administration::ManagePrincipals,
-        )?;
-        let deployment = requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?;
-        let endpoint = input.endpoint.as_str();
-        let enabled: bool = connection
-            .query_row(
-                "SELECT enabled FROM auth_webhook_endpoints WHERE deployment_id=?1 AND endpoint=?2",
-                params![deployment, endpoint],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| {
-                AuthError::NotFound(format!(
-                    "deployment {deployment} has no webhook endpoint {endpoint}"
-                ))
-            })?;
-        let enabled = match &input.change {
-            AuthWebhookChange::Enable | AuthWebhookChange::Disable => {
-                let enable = input.change == AuthWebhookChange::Enable;
-                connection.execute(
-                    "UPDATE auth_webhook_endpoints SET enabled=?3 WHERE deployment_id=?1 AND endpoint=?2",
-                    params![deployment, endpoint, enable],
-                )?;
-                enable
-            }
-            AuthWebhookChange::RotateUrl => {
-                connection.execute(
-                    "UPDATE auth_webhook_urls SET current=0 WHERE deployment_id=?1 AND endpoint=?2",
-                    params![deployment, endpoint],
-                )?;
-                connection.execute(
-                    "INSERT INTO auth_webhook_urls(url_id,deployment_id,endpoint,current,created_at) \
-                    VALUES(?1,?2,?3,1,?4)",
-                    params![url_id()?, deployment, endpoint, now],
-                )?;
-                enabled
-            }
-            AuthWebhookChange::RetireUrl => {
-                let retired = connection.execute(
-                    "DELETE FROM auth_webhook_urls WHERE deployment_id=?1 AND endpoint=?2 AND current=0",
-                    params![deployment, endpoint],
-                )?;
-                if retired == 0 {
-                    return Err(AuthError::Invalid(
-                        "the endpoint has no earlier URL to retire; rotate it first".into(),
-                    ));
-                }
-                enabled
-            }
-            AuthWebhookChange::Set => {
-                let setting = input
-                    .setting
-                    .as_ref()
-                    .ok_or_else(|| AuthError::Invalid("set needs a setting".into()))?;
-                let (name, deployment_wide) = setting_name(setting)?;
-                let scope = if deployment_wide { DEPLOYMENT_WIDE } else { endpoint };
-                match &input.value {
-                    Some(trellis_protocol::model::Nullable::Value(value)) => {
-                        let value = value.0;
-                        let value = i64::try_from(value)
-                            .map_err(|_| AuthError::Invalid("value is too large".into()))?;
-                        check_setting(name, value)?;
-                        connection.execute(
-                            "INSERT INTO auth_webhook_settings(deployment_id,endpoint,setting,value) \
-                            VALUES(?1,?2,?3,?4) ON CONFLICT(deployment_id,endpoint,setting) \
-                            DO UPDATE SET value=excluded.value",
-                            params![deployment, scope, name, value],
-                        )?;
+    store
+        .mutate("rpc.webhooks.update", identity, input, now, |tx| {
+            Box::pin(async move {
+                PostgresAuthorizationStore::require_administration(
+                    tx.conn(),
+                    &identity.actor,
+                    Administration::ManagePrincipals,
+                )
+                .await?;
+                let deployment = requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?;
+                let endpoint = input.endpoint.as_str();
+                let row: Option<(String, bool)> = sqlx::query_as(
+                    "SELECT tenant_id, enabled \
+                 FROM trellis_platform.webhook_endpoints \
+                 WHERE deployment_id = $1 \
+                   AND endpoint = $2",
+                )
+                .bind(&deployment)
+                .bind(endpoint)
+                .fetch_optional(tx.conn())
+                .await?;
+                let (tenant_id, enabled) = row.ok_or_else(|| {
+                    AuthError::NotFound(format!(
+                        "deployment {deployment} has no webhook endpoint {endpoint}"
+                    ))
+                })?;
+                let enabled = match &input.change {
+                    AuthWebhookChange::Enable | AuthWebhookChange::Disable => {
+                        let enable = input.change == AuthWebhookChange::Enable;
+                        sqlx::query(
+                            "UPDATE trellis_platform.webhook_endpoints \
+                         SET enabled = $3 \
+                         WHERE deployment_id = $1 \
+                           AND endpoint = $2",
+                        )
+                        .bind(&deployment)
+                        .bind(endpoint)
+                        .bind(enable)
+                        .execute(tx.conn())
+                        .await?;
+                        enable
                     }
-                    Some(trellis_protocol::model::Nullable::Null) | None => {
-                        connection.execute(
-                            "DELETE FROM auth_webhook_settings \
-                            WHERE deployment_id=?1 AND endpoint=?2 AND setting=?3",
-                            params![deployment, scope, name],
-                        )?;
+                    AuthWebhookChange::RotateUrl => {
+                        sqlx::query(
+                            "UPDATE trellis_platform.webhook_urls \
+                         SET current = FALSE \
+                         WHERE deployment_id = $1 \
+                           AND endpoint = $2",
+                        )
+                        .bind(&deployment)
+                        .bind(endpoint)
+                        .execute(tx.conn())
+                        .await?;
+                        sqlx::query(
+                            "INSERT INTO trellis_platform.webhook_urls ( \
+                             url_id, tenant_id, deployment_id, endpoint, current, created_at \
+                         ) \
+                         VALUES ($1, $2, $3, $4, TRUE, $5)",
+                        )
+                        .bind(url_id()?)
+                        .bind(&tenant_id)
+                        .bind(&deployment)
+                        .bind(endpoint)
+                        .bind(now)
+                        .execute(tx.conn())
+                        .await?;
+                        enabled
                     }
-                }
-                enabled
-            }
-            AuthWebhookChange::Unknown(_) => {
-                return Err(AuthError::Invalid("unknown webhook change".into()))
-            }
-        };
-        Ok(AuthWebhooksUpdateResponse {
-            endpoint: endpoint.to_owned(),
-            enabled,
-            extra: Default::default(),
+                    AuthWebhookChange::RetireUrl => {
+                        let retired = sqlx::query(
+                            "DELETE FROM trellis_platform.webhook_urls \
+                         WHERE deployment_id = $1 \
+                           AND endpoint = $2 \
+                           AND current = FALSE",
+                        )
+                        .bind(&deployment)
+                        .bind(endpoint)
+                        .execute(tx.conn())
+                        .await?
+                        .rows_affected();
+                        if retired == 0 {
+                            return Err(AuthError::Invalid(
+                                "the endpoint has no earlier URL to retire; rotate it first".into(),
+                            ));
+                        }
+                        enabled
+                    }
+                    AuthWebhookChange::Set => {
+                        let setting = input
+                            .setting
+                            .as_ref()
+                            .ok_or_else(|| AuthError::Invalid("set needs a setting".into()))?;
+                        let (name, deployment_wide) = setting_name(setting)?;
+                        match &input.value {
+                            Some(trellis_protocol::model::Nullable::Value(value)) => {
+                                let value = i64::try_from(value.0)
+                                    .map_err(|_| AuthError::Invalid("value is too large".into()))?;
+                                check_setting(name, value)?;
+                                if deployment_wide {
+                                    sqlx::query(
+                                        "UPDATE trellis_platform.deployments \
+                                     SET webhook_settings_json = webhook_settings_json || \
+                                         jsonb_build_object($2::text, to_jsonb($3::bigint)) \
+                                     WHERE deployment_id = $1",
+                                    )
+                                    .bind(&deployment)
+                                    .bind(name)
+                                    .bind(value)
+                                    .execute(tx.conn())
+                                    .await?;
+                                } else {
+                                    sqlx::query(
+                                        "UPDATE trellis_platform.webhook_endpoints \
+                                     SET settings_json = settings_json || \
+                                         jsonb_build_object($3::text, to_jsonb($4::bigint)) \
+                                     WHERE deployment_id = $1 \
+                                       AND endpoint = $2",
+                                    )
+                                    .bind(&deployment)
+                                    .bind(endpoint)
+                                    .bind(name)
+                                    .bind(value)
+                                    .execute(tx.conn())
+                                    .await?;
+                                }
+                            }
+                            Some(trellis_protocol::model::Nullable::Null) | None => {
+                                if deployment_wide {
+                                    sqlx::query(
+                                        "UPDATE trellis_platform.deployments \
+                                     SET webhook_settings_json = webhook_settings_json - $2::text \
+                                     WHERE deployment_id = $1",
+                                    )
+                                    .bind(&deployment)
+                                    .bind(name)
+                                    .execute(tx.conn())
+                                    .await?;
+                                } else {
+                                    sqlx::query(
+                                        "UPDATE trellis_platform.webhook_endpoints \
+                                     SET settings_json = settings_json - $3::text \
+                                     WHERE deployment_id = $1 \
+                                       AND endpoint = $2",
+                                    )
+                                    .bind(&deployment)
+                                    .bind(endpoint)
+                                    .bind(name)
+                                    .execute(tx.conn())
+                                    .await?;
+                                }
+                            }
+                        }
+                        enabled
+                    }
+                    AuthWebhookChange::Unknown(_) => {
+                        return Err(AuthError::Invalid("unknown webhook change".into()))
+                    }
+                };
+                tx.mark_webhooks_changed();
+                Ok(AuthWebhooksUpdateResponse {
+                    endpoint: endpoint.to_owned(),
+                    enabled,
+                    extra: Default::default(),
+                })
+            })
         })
-    })
+        .await
 }
 
 /// Bounds a deployment's value must respect, so a setting cannot disable a
@@ -227,42 +321,50 @@ fn check_setting(name: &str, value: i64) -> Result<(), AuthError> {
     Ok(())
 }
 
+/// Decodes a JSONB settings object into a `BTreeMap<String, u64>`.
+fn decode_settings_map(value: &serde_json::Value) -> BTreeMap<String, u64> {
+    let mut map = BTreeMap::new();
+    if let Some(obj) = value.as_object() {
+        for (k, v) in obj {
+            if let Some(n) = v.as_u64() {
+                map.insert(k.clone(), n);
+            }
+        }
+    }
+    map
+}
+
 /// The deployments an administrator removed. Removal is final, so their
 /// intake streams can go.
-pub(crate) fn removed_deployments(storage: &OAuthStorage) -> Result<Vec<String>, AuthError> {
-    storage.authority.read(|connection| {
-        Ok(connection
-            .prepare("SELECT deployment_id FROM auth_deployments WHERE state='revoked'")?
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
-    })
+pub(crate) async fn removed_deployments(storage: &OAuthStorage) -> Result<Vec<String>, AuthError> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT deployment_id FROM trellis_platform.deployments WHERE state = 'revoked'",
+    )
+    .fetch_all(storage.authority.pool())
+    .await?;
+    Ok(rows)
 }
 
 /// Every deployment's own deployment-wide webhook settings, by deployment,
 /// whether or not it still has an endpoint, so its records keep expiring.
-pub(crate) fn load_retention(
+pub(crate) async fn load_retention(
     storage: &OAuthStorage,
 ) -> Result<BTreeMap<String, BTreeMap<String, u64>>, AuthError> {
-    storage.authority.read(|connection| {
-        let mut statement = connection.prepare(
-            "SELECT deployment_id,setting,value FROM auth_webhook_settings WHERE endpoint=?1",
-        )?;
-        let mut settings: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
-        for row in statement.query_map([DEPLOYMENT_WIDE], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u64>(2)?,
-            ))
-        })? {
-            let (deployment, setting, value) = row?;
-            settings
-                .entry(deployment)
-                .or_default()
-                .insert(setting, value);
+    let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT deployment_id, webhook_settings_json \
+         FROM trellis_platform.deployments \
+         WHERE webhook_settings_json != '{}'::jsonb",
+    )
+    .fetch_all(storage.authority.pool())
+    .await?;
+    let mut settings: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    for (deployment, raw) in rows {
+        let map = decode_settings_map(&raw);
+        if !map.is_empty() {
+            settings.insert(deployment, map);
         }
-        Ok(settings)
-    })
+    }
+    Ok(settings)
 }
 
 /// One endpoint as intake serves it.
@@ -287,132 +389,149 @@ pub(crate) struct WebhookEndpointRecord {
 /// Every endpoint an installed build of a deployment that still exists
 /// declares. Endpoints a newer build dropped are left out, so their URLs
 /// answer 404 until a build declares them again.
-pub(crate) fn load_endpoints(
+pub(crate) async fn load_endpoints(
     storage: &OAuthStorage,
 ) -> Result<Vec<WebhookEndpointRecord>, AuthError> {
-    storage.authority.read(|connection| {
-        let mut statement = connection.prepare(
-            "SELECT e.deployment_id,e.endpoint,e.service_name,e.enabled,d.state,\
-            d.participant_id,b.installed_revision,p.projection_json \
-            FROM auth_webhook_endpoints e \
-            JOIN auth_deployments d USING(deployment_id) \
-            JOIN auth_deployment_bindings b USING(deployment_id) \
-            JOIN auth_installed_participants p \
-            ON p.participant_id=d.participant_id AND p.revision=b.installed_revision \
-            WHERE d.state!='revoked' ORDER BY e.deployment_id,e.endpoint",
-        )?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, bool>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, u64>(6)?,
-                    row.get::<_, String>(7)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut graphs = BTreeMap::new();
-        let mut records = Vec::new();
-        for (deployment, endpoint, name, enabled, state, participant, revision, evidence) in rows {
-            let graph = match graphs.entry((participant.clone(), revision)) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                    trellis_idl::compile_evidence(decode(&evidence)?)
-                        .map_err(|error| AuthError::Invalid(error.to_string()))?,
-                ),
-            };
-            let Some(definition) = graph
-                .root_package()
-                .participants()
-                .values()
-                .find(|definition| definition.identity().as_str() == participant)
-            else {
-                continue;
-            };
-            let Some((docs, declared)) =
-                definition
-                    .resources()
-                    .iter()
-                    .find_map(|(local, resource)| match resource {
-                        ResourceDefinition::Webhook {
-                            docs,
-                            endpoint: declared,
-                        } if local.as_str() == endpoint => Some((docs, declared)),
-                        _ => None,
-                    })
-            else {
-                continue;
-            };
-            let mut urls = connection.prepare(
-                "SELECT url_id,current FROM auth_webhook_urls \
-                WHERE deployment_id=?1 AND endpoint=?2 ORDER BY created_at DESC",
-            )?;
-            let mut current_url = None;
-            let mut previous_urls = Vec::new();
-            for url in urls.query_map(params![deployment, endpoint], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-            })? {
-                let (url, current) = url?;
-                if current {
-                    current_url = Some(url);
-                } else {
-                    previous_urls.push(url);
-                }
+    use sqlx::{Connection, Executor};
+    let mut conn = storage.authority.pool().acquire().await?;
+    let mut tx = conn.begin().await?;
+    tx.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    type EndpointRow = (
+        String,
+        String,
+        String,
+        bool,
+        String,
+        String,
+        i64,
+        String,
+        serde_json::Value,
+        serde_json::Value,
+    );
+    let rows: Vec<EndpointRow> = sqlx::query_as(
+        "SELECT e.deployment_id, e.endpoint, e.service_name, e.enabled, d.state, \
+                d.participant_id, d.binding_installed_revision, p.projection_json, \
+                e.settings_json, d.webhook_settings_json \
+         FROM trellis_platform.webhook_endpoints e \
+         JOIN trellis_platform.deployments d ON d.deployment_id = e.deployment_id \
+         JOIN trellis_platform.installed_participants p \
+           ON p.tenant_id = d.tenant_id \
+          AND p.participant_id = d.participant_id \
+          AND p.revision = d.binding_installed_revision \
+         WHERE d.state != 'revoked' \
+           AND d.binding_installed_revision IS NOT NULL \
+         ORDER BY e.deployment_id, e.endpoint",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut graphs = BTreeMap::new();
+    let mut records = Vec::new();
+    for (
+        deployment,
+        endpoint,
+        name,
+        enabled,
+        state,
+        participant,
+        revision,
+        evidence,
+        endpoint_settings,
+        deployment_settings,
+    ) in rows
+    {
+        let graph = match graphs.entry((participant.clone(), revision)) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                trellis_idl::compile_evidence(decode(&evidence)?)
+                    .map_err(|error| AuthError::Invalid(error.to_string()))?,
+            ),
+        };
+        let Some(definition) = graph
+            .root_package()
+            .participants()
+            .values()
+            .find(|definition| definition.identity().as_str() == participant)
+        else {
+            continue;
+        };
+        let Some((docs, declared)) =
+            definition
+                .resources()
+                .iter()
+                .find_map(|(local, resource)| match resource {
+                    ResourceDefinition::Webhook {
+                        docs,
+                        endpoint: declared,
+                    } if local.as_str() == endpoint => Some((docs, declared)),
+                    _ => None,
+                })
+        else {
+            continue;
+        };
+        let urls: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT url_id, current \
+             FROM trellis_platform.webhook_urls \
+             WHERE deployment_id = $1 \
+               AND endpoint = $2 \
+             ORDER BY created_at DESC",
+        )
+        .bind(&deployment)
+        .bind(&endpoint)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut current_url = None;
+        let mut previous_urls = Vec::new();
+        for (url, current) in urls {
+            if current {
+                current_url = Some(url);
+            } else {
+                previous_urls.push(url);
             }
-            let Some(current_url) = current_url else {
-                continue;
-            };
-            let mut settings = BTreeMap::new();
-            let mut stored = connection.prepare(
-                "SELECT setting,value FROM auth_webhook_settings \
-                WHERE deployment_id=?1 AND endpoint IN (?2,'') ORDER BY endpoint DESC",
-            )?;
-            for setting in stored.query_map(params![deployment, endpoint], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
-            })? {
-                let (setting, value) = setting?;
-                settings.entry(setting).or_insert(value);
-            }
-            let mut fields = BTreeSet::new();
-            for verifier in &declared.verifiers {
-                match verifier {
-                    WebhookVerifier::Hmac(hmac) => {
-                        fields.insert(hmac.key.clone());
-                    }
-                    WebhookVerifier::Token { secret, .. } => {
-                        fields.insert(secret.clone());
-                    }
-                    WebhookVerifier::Basic { username, password } => {
-                        fields.insert(username.clone());
-                        fields.insert(password.clone());
-                    }
-                    WebhookVerifier::Address { ranges } => {
-                        fields.insert(ranges.clone());
-                    }
-                    WebhookVerifier::None => {}
-                }
-            }
-            let values =
-                super::config::webhook_settings(connection, storage, &deployment, &fields)?;
-            records.push(WebhookEndpointRecord {
-                deployment_id: deployment,
-                service_name: name,
-                endpoint,
-                title: docs.title.clone(),
-                description: docs.description.clone(),
-                definition: (**declared).clone(),
-                deployment_enabled: state == "active",
-                endpoint_enabled: enabled,
-                current_url,
-                previous_urls,
-                settings,
-                values,
-            });
         }
-        Ok(records)
-    })
+        let Some(current_url) = current_url else {
+            continue;
+        };
+        let mut settings = decode_settings_map(&deployment_settings);
+        for (k, v) in decode_settings_map(&endpoint_settings) {
+            settings.insert(k, v);
+        }
+        let mut fields = BTreeSet::new();
+        for verifier in &declared.verifiers {
+            match verifier {
+                WebhookVerifier::Hmac(hmac) => {
+                    fields.insert(hmac.key.clone());
+                }
+                WebhookVerifier::Token { secret, .. } => {
+                    fields.insert(secret.clone());
+                }
+                WebhookVerifier::Basic { username, password } => {
+                    fields.insert(username.clone());
+                    fields.insert(password.clone());
+                }
+                WebhookVerifier::Address { ranges } => {
+                    fields.insert(ranges.clone());
+                }
+                WebhookVerifier::None => {}
+            }
+        }
+        let values =
+            super::config::webhook_settings(&mut tx, storage, &deployment, &fields).await?;
+        records.push(WebhookEndpointRecord {
+            deployment_id: deployment,
+            service_name: name,
+            endpoint,
+            title: docs.title.clone(),
+            description: docs.description.clone(),
+            definition: (**declared).clone(),
+            deployment_enabled: state == "active",
+            endpoint_enabled: enabled,
+            current_url,
+            previous_urls,
+            settings,
+            values,
+        });
+    }
+    tx.commit().await?;
+    Ok(records)
 }

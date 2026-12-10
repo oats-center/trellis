@@ -1,5 +1,5 @@
-//! Resource lifecycle at the real SQLite and JetStream boundaries.
-use super::super::tests::{fixture, mutation, open, NOW};
+//! Resource lifecycle at the real PostgreSQL and JetStream boundaries.
+use super::super::tests::{fixture, mutation, open_on_pool, NOW};
 use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::SigningKey;
@@ -71,9 +71,10 @@ async fn detached_state_retains_values_and_delayed_destroy_cannot_erase_replacem
     use std::time::Duration;
     use tokio::io::AsyncBufReadExt;
     use trellis_runtime_apis::participants::trellis_platform::Participant;
-    let f = fixture();
+    let f = fixture().await;
     f.store
         .initialize_builtin_provider::<Participant>(&URL_SAFE_NO_PAD.encode([91; 32]), NOW)
+        .await
         .unwrap();
     let package: trellis_idl::PackageEvidence =
         serde_json::from_value(serde_json::to_value(Participant::package_evidence()).unwrap())
@@ -92,13 +93,15 @@ async fn detached_state_retains_values_and_delayed_destroy_cannot_erase_replacem
         "idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
-    let store = Arc::new(open(&f.directory, SigningKey::from_bytes(&[42; 32])));
+    let store =
+        Arc::new(open_on_pool(f.store.pool().clone(), SigningKey::from_bytes(&[42; 32]), 1).await);
     let deployment = super::super::rpc_deployments::create_deployment(
         &store,
         &mutation(&f.admin, &create),
         &create,
         NOW,
     )
+    .await
     .unwrap()
     .deployment
     .deployment_id
@@ -116,6 +119,7 @@ async fn detached_state_retains_values_and_delayed_destroy_cannot_erase_replacem
         "device",
         NOW,
     )
+    .await
     .unwrap();
     let directory = tempfile::tempdir().unwrap();
     // Held until the broker's listener is up; see ReservedPort.
@@ -158,15 +162,13 @@ async fn detached_state_retains_values_and_delayed_destroy_cannot_erase_replacem
         .await
         .unwrap();
     let id = &bindings.state["saved"];
-    let physical: String = store
-        .transaction(|connection| {
-            Ok(connection.query_row(
-                "SELECT physical_id FROM auth_resources WHERE resource_id=?1",
-                [id],
-                |row| row.get(0),
-            )?)
-        })
-        .unwrap();
+    let physical: String = sqlx::query_scalar(
+        "SELECT physical_id FROM trellis_platform.resources WHERE resource_id = $1",
+    )
+    .bind(id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
     for key in [
         format!("{physical}.device-a"),
         format!("{physical}.device-b"),
@@ -176,14 +178,19 @@ async fn detached_state_retains_values_and_delayed_destroy_cannot_erase_replacem
     }
     // Omission and approved reattachment retain both device namespaces.
     store
-        .transaction(|connection| {
-            super::super::resources::detach_deployment_resources(
-                connection,
-                &deployment,
-                &Default::default(),
-                NOW + 1,
-            )
+        .transaction("test_detach_state_1", |tx| {
+            let deployment = &deployment;
+            Box::pin(async move {
+                super::super::resources::detach_deployment_resources(
+                    tx.conn(),
+                    deployment,
+                    &Default::default(),
+                    NOW + 1,
+                )
+                .await
+            })
         })
+        .await
         .unwrap();
     assert_eq!(
         state
@@ -207,18 +214,25 @@ async fn detached_state_retains_values_and_delayed_destroy_cannot_erase_replacem
         b"retained"
     );
     store
-        .transaction(|connection| {
-            super::super::resources::detach_deployment_resources(
-                connection,
-                &deployment,
-                &Default::default(),
-                NOW + 3,
-            )
+        .transaction("test_detach_state_2", |tx| {
+            let deployment = &deployment;
+            Box::pin(async move {
+                super::super::resources::detach_deployment_resources(
+                    tx.conn(),
+                    deployment,
+                    &Default::default(),
+                    NOW + 3,
+                )
+                .await
+            })
         })
+        .await
         .unwrap();
-    let resource = store
-        .transaction(|connection| read_resource(connection, id))
+    let mut conn = store.pool().acquire().await.unwrap();
+    let resource = read_resource(&mut conn, store.tenant_id(), id)
+        .await
         .unwrap();
+    drop(conn);
     let removal = AuthResourceRemoveRequest {
         resource_id: resource.resource_id,
         expected_revision: resource.revision,
@@ -269,15 +283,13 @@ async fn detached_state_retains_values_and_delayed_destroy_cannot_erase_replacem
     super::super::resources::materialize_native_kv(&store, &nats, &deployment, NOW + 36)
         .await
         .unwrap();
-    let replacement: String = store
-        .transaction(|connection| {
-            Ok(connection.query_row(
-                "SELECT physical_id FROM auth_resources WHERE resource_id=?1",
-                [id],
-                |row| row.get(0),
-            )?)
-        })
-        .unwrap();
+    let replacement: String = sqlx::query_scalar(
+        "SELECT physical_id FROM trellis_platform.resources WHERE resource_id = $1",
+    )
+    .bind(id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
     state
         .put(
             format!("{replacement}.device-a"),
@@ -318,10 +330,11 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
     use std::time::Duration;
     use tokio::io::AsyncBufReadExt;
     use trellis_runtime_apis::participants::trellis_platform::Participant;
-    let f = fixture();
+    let f = fixture().await;
     let provider = f
         .store
         .initialize_builtin_provider::<Participant>(&URL_SAFE_NO_PAD.encode([71; 32]), NOW)
+        .await
         .unwrap();
     let original: trellis_idl::PackageEvidence =
         serde_json::from_value(serde_json::to_value(Participant::package_evidence()).unwrap())
@@ -411,18 +424,28 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
         page: None,
         extra: Default::default(),
     };
-    let active = store
-        .transaction(|connection| Ok(list_resources(connection, &query)?.items.remove(0)))
-        .unwrap();
+    let active = {
+        let mut conn = store.pool().acquire().await.unwrap();
+        list_resources(&mut conn, store.tenant_id(), &query)
+            .await
+            .unwrap()
+            .items
+            .remove(0)
+    };
     let detached_query = AuthResourcesListRequest {
         state: Some(AuthResourceState::Detached),
         ..query.clone()
     };
-    assert!(store
-        .transaction(|connection| list_resources(connection, &detached_query))
-        .unwrap()
-        .items
-        .is_empty());
+    {
+        let mut conn = store.pool().acquire().await.unwrap();
+        assert!(
+            list_resources(&mut conn, store.tenant_id(), &detached_query)
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+    }
     let active_remove = AuthResourceRemoveRequest {
         resource_id: active.resource_id.clone(),
         expected_revision: active.revision,
@@ -445,11 +468,12 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
             if message.ends_with("only a detached resource can be removed")
     ));
     // Apply a new native participant version which omits the allocation.
-    let current = store
-        .transaction(|connection| {
-            super::super::rpc_deployments::read_deployment(connection, &provider.deployment_id)
-        })
-        .unwrap();
+    let current = {
+        let mut conn = store.pool().acquire().await.unwrap();
+        super::super::rpc_deployments::read_deployment(&mut conn, &provider.deployment_id)
+            .await
+            .unwrap()
+    };
     let apply = AuthDeploymentApplyRequest {
         acknowledge_shared_apis: None,
         acknowledge_unauthenticated_webhooks: None,
@@ -468,33 +492,44 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
         &apply,
         NOW + 1,
     )
+    .await
     .unwrap();
-    let detached = store
-        .transaction(|connection| Ok(list_resources(connection, &detached_query)?.items.remove(0)))
-        .unwrap();
+    let detached = {
+        let mut conn = store.pool().acquire().await.unwrap();
+        list_resources(&mut conn, store.tenant_id(), &detached_query)
+            .await
+            .unwrap()
+            .items
+            .remove(0)
+    };
     assert_eq!(detached.state, AuthResourceState::Detached);
     assert_eq!(
         bucket.get("retained").await.unwrap().unwrap().as_ref(),
         b"version-a-data"
     );
+    let pool = store.pool().clone();
     drop(store);
-    let store = Arc::new(open(&f.directory, SigningKey::from_bytes(&[42; 32])));
-    assert_eq!(
-        store
-            .transaction(|connection| read_resource(connection, detached.resource_id.as_ref()))
-            .unwrap()
-            .state,
-        AuthResourceState::Detached
-    );
+    let store = Arc::new(open_on_pool(pool, SigningKey::from_bytes(&[42; 32]), 1).await);
+    {
+        let mut conn = store.pool().acquire().await.unwrap();
+        assert_eq!(
+            read_resource(&mut conn, store.tenant_id(), detached.resource_id.as_ref())
+                .await
+                .unwrap()
+                .state,
+            AuthResourceState::Detached
+        );
+    }
     assert_eq!(
         bucket.get("retained").await.unwrap().unwrap().as_ref(),
         b"version-a-data"
     );
-    let current = store
-        .transaction(|connection| {
-            super::super::rpc_deployments::read_deployment(connection, &provider.deployment_id)
-        })
-        .unwrap();
+    let current = {
+        let mut conn = store.pool().acquire().await.unwrap();
+        super::super::rpc_deployments::read_deployment(&mut conn, &provider.deployment_id)
+            .await
+            .unwrap()
+    };
     let readd = AuthDeploymentApplyRequest {
         acknowledge_shared_apis: None,
         acknowledge_unauthenticated_webhooks: None,
@@ -512,6 +547,7 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
         &readd,
         NOW + 2,
     )
+    .await
     .unwrap();
     let provision = AuthInstanceProvisionRequest {
         deployment_id: current.deployment_id,
@@ -534,6 +570,7 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
         "service",
         NOW + 2,
     )
+    .await
     .unwrap();
     let reattached = super::super::resources::materialize_native_kv(
         &store,
@@ -559,11 +596,12 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
         &source[..ttl_start],
         &source[ttl_end..]
     ));
-    let current = store
-        .transaction(|connection| {
-            super::super::rpc_deployments::read_deployment(connection, &provider.deployment_id)
-        })
-        .unwrap();
+    let current = {
+        let mut conn = store.pool().acquire().await.unwrap();
+        super::super::rpc_deployments::read_deployment(&mut conn, &provider.deployment_id)
+            .await
+            .unwrap()
+    };
     let shrink = AuthDeploymentApplyRequest {
         acknowledge_shared_apis: None,
         acknowledge_unauthenticated_webhooks: None,
@@ -581,7 +619,8 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
             &mutation(&f.admin, &shrink),
             &shrink,
             NOW + 3
-        ),
+        )
+        .await,
         Err(AuthError::Invalid(code)) if code=="potential_data_loss"
     ));
     let detach = AuthDeploymentApplyRequest {
@@ -600,10 +639,14 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
         &detach,
         NOW + 3,
     )
+    .await
     .unwrap();
-    let resource = store
-        .transaction(|connection| read_resource(connection, detached.resource_id.as_ref()))
-        .unwrap();
+    let resource = {
+        let mut conn = store.pool().acquire().await.unwrap();
+        read_resource(&mut conn, store.tenant_id(), detached.resource_id.as_ref())
+            .await
+            .unwrap()
+    };
     let removal = AuthResourceRemoveRequest {
         resource_id: resource.resource_id.clone(),
         expected_revision: resource.revision,
@@ -710,18 +753,24 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
         .get_key_value(&bindings.kv["connections"].bucket)
         .await
         .is_err());
-    assert!(store
-        .transaction(|connection| Ok(list_resources(connection, &query)?.items.is_empty()))
-        .unwrap());
+    {
+        let mut conn = store.pool().acquire().await.unwrap();
+        assert!(list_resources(&mut conn, store.tenant_id(), &query)
+            .await
+            .unwrap()
+            .items
+            .is_empty());
+    }
     assert_eq!(
         unrelated.get("untouched").await.unwrap().unwrap().as_ref(),
         b"unrelated-data"
     );
-    let current = store
-        .transaction(|connection| {
-            super::super::rpc_deployments::read_deployment(connection, &provider.deployment_id)
-        })
-        .unwrap();
+    let current = {
+        let mut conn = store.pool().acquire().await.unwrap();
+        super::super::rpc_deployments::read_deployment(&mut conn, &provider.deployment_id)
+            .await
+            .unwrap()
+    };
     let restore = AuthDeploymentApplyRequest {
         acknowledge_shared_apis: None,
         acknowledge_unauthenticated_webhooks: None,
@@ -738,6 +787,7 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
         &restore,
         NOW + 36,
     )
+    .await
     .unwrap();
     let replacement = super::super::resources::materialize_native_kv(
         &store,
@@ -793,11 +843,12 @@ blobs\"; ttl 0; }}{}",
         &source[..start],
         &source[end..]
     ));
-    let current = store
-        .transaction(|connection| {
-            super::super::rpc_deployments::read_deployment(connection, &provider.deployment_id)
-        })
-        .unwrap();
+    let current = {
+        let mut conn = store.pool().acquire().await.unwrap();
+        super::super::rpc_deployments::read_deployment(&mut conn, &provider.deployment_id)
+            .await
+            .unwrap()
+    };
     let change_kind = AuthDeploymentApplyRequest {
         acknowledge_shared_apis: None,
         acknowledge_unauthenticated_webhooks: None,
@@ -817,10 +868,16 @@ blobs\"; ttl 0; }}{}",
         &change_kind,
         NOW + 38,
     )
+    .await
     .unwrap();
-    let retained = store
-        .transaction(|connection| Ok(list_resources(connection, &detached_query)?.items.remove(0)))
-        .unwrap();
+    let retained = {
+        let mut conn = store.pool().acquire().await.unwrap();
+        list_resources(&mut conn, store.tenant_id(), &detached_query)
+            .await
+            .unwrap()
+            .items
+            .remove(0)
+    };
     assert_eq!(
         retained.resource_id.to_string(),
         active.resource_id.to_string()
@@ -855,6 +912,7 @@ blobs\"; ttl 0; }}{}",
         "service",
         NOW + 38,
     )
+    .await
     .unwrap();
     let changed = super::super::resources::materialize_native_kv(
         &store,
@@ -907,7 +965,7 @@ blobs\"; ttl 0; }}{}",
 async fn removal_during_operation_storage_preparation_leaves_no_storage_behind() {
     use std::time::Duration;
     use tokio::io::AsyncBufReadExt;
-    let f = fixture();
+    let f = fixture().await;
     let package = super::super::tests::package_evidence(
         "works",
         "model WorkValue { value: string; } api work@v1 { title \"Work\"; \
@@ -927,44 +985,54 @@ async fn removal_during_operation_storage_preparation_leaves_no_storage_behind()
     // Two deployments of a service that provides Operations, each with an
     // instance, as enrollment leaves them.
     let deploy = |title: &str, key: u8| {
-        let create: AuthDeploymentCreateRequest = serde_json::from_value(serde_json::json!({
-            "packageEvidence": package,
-            "participantId": participant,
-            "kind": "service",
-            "acknowledgeSharedApis": true,
-            "title": title,
-            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
-        }))
-        .unwrap();
-        let created = super::super::rpc_deployments::create_deployment(
-            &f.store,
-            &mutation(&f.admin, &create),
-            &create,
-            NOW,
-        )
-        .unwrap()
-        .deployment;
-        let provision: AuthInstanceProvisionRequest = serde_json::from_value(serde_json::json!({
-            "deploymentId": created.deployment_id,
-            "identityPublicKey": URL_SAFE_NO_PAD.encode(
-                SigningKey::from_bytes(&[key; 32]).verifying_key().as_bytes()
-            ),
-            "title": title,
-            "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
-        }))
-        .unwrap();
-        super::super::rpc_deployments::provision_instance(
-            &f.store,
-            &mutation(&f.admin, &provision),
-            &provision,
-            "service",
-            NOW,
-        )
-        .unwrap();
-        created
+        let store = Arc::clone(&f.store);
+        let admin = f.admin.clone();
+        let package = package.clone();
+        let participant = participant.clone();
+        let title = title.to_owned();
+        async move {
+            let create: AuthDeploymentCreateRequest = serde_json::from_value(serde_json::json!({
+                "packageEvidence": package,
+                "participantId": participant,
+                "kind": "service",
+                "acknowledgeSharedApis": true,
+                "title": title,
+                "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
+            }))
+            .unwrap();
+            let created = super::super::rpc_deployments::create_deployment(
+                &store,
+                &mutation(&admin, &create),
+                &create,
+                NOW,
+            )
+            .await
+            .unwrap()
+            .deployment;
+            let provision: AuthInstanceProvisionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "deploymentId": created.deployment_id,
+                    "identityPublicKey": URL_SAFE_NO_PAD.encode(
+                        SigningKey::from_bytes(&[key; 32]).verifying_key().as_bytes()
+                    ),
+                    "title": title,
+                    "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
+                }))
+                .unwrap();
+            super::super::rpc_deployments::provision_instance(
+                &store,
+                &mutation(&admin, &provision),
+                &provision,
+                "service",
+                NOW,
+            )
+            .await
+            .unwrap();
+            created
+        }
     };
-    let removed = deploy("Removed", 93);
-    let kept = deploy("Kept", 94);
+    let removed = deploy("Removed", 93).await;
+    let kept = deploy("Kept", 94).await;
     let streams = |deployment: &str| {
         [
             format!("KV_trellis_operations_{deployment}"),
@@ -1072,6 +1140,7 @@ async fn removal_during_operation_storage_preparation_leaves_no_storage_behind()
         "revoked",
         NOW + 2,
     )
+    .await
     .unwrap();
     drain(NOW + 2).await;
     // The preparation creates the buckets, then finds the deployment removed.

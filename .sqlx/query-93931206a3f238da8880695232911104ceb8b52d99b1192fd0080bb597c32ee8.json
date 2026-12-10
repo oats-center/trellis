@@ -1,0 +1,65 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT service, job_type, id, wait_edge_json\n        FROM trellis_jobs.jobs_wait_projection\n        WHERE tenant_id = $1 AND id = $2\n        ORDER BY started_at ASC, wait_id ASC\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "service",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_wait_projection",
+            "name": "service"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "job_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_wait_projection",
+            "name": "job_type"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_wait_projection",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "wait_edge_json",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_wait_projection",
+            "name": "wait_edge_json"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "93931206a3f238da8880695232911104ceb8b52d99b1192fd0080bb597c32ee8"
+}

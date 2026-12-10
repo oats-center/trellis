@@ -3,12 +3,14 @@ use trellis_protocol::{
     verify_issuer_metadata, IssuerMetadataQuery, IssuerMetadataRequest, ISSUER_METADATA_SUBJECT,
 };
 
-#[test]
-fn public_metadata_retains_signed_cutoff_and_authenticates_rotated_issuer_without_new_trust() {
-    let f = fixture();
-    let issued =
-        crate::platform::auth::tests::issue_authority(&f.store, &f.admission, None, NOW).unwrap();
-    let original = f.store.issuer().unwrap();
+#[tokio::test]
+async fn public_metadata_retains_signed_cutoff_and_authenticates_rotated_issuer_without_new_trust()
+{
+    let f = fixture().await;
+    let issued = crate::platform::auth::tests::issue_authority(&f.store, &f.admission, None, NOW)
+        .await
+        .unwrap();
+    let original = f.store.issuer().await.unwrap();
     let scope =
         EnforcementScope::Session(issued.authority.unsigned.authorization_session_id.clone());
     crate::platform::auth::tests::revoke_root(
@@ -17,6 +19,7 @@ fn public_metadata_retains_signed_cutoff_and_authenticates_rotated_issuer_withou
         &scope,
         NOW + 1,
     )
+    .await
     .unwrap();
     let request = IssuerMetadataRequest {
         trellis_instance_id: f.store.settings.instance_id.clone(),
@@ -35,6 +38,7 @@ fn public_metadata_retains_signed_cutoff_and_authenticates_rotated_issuer_withou
             reply,
             NOW + 2,
         )
+        .await
         .unwrap();
     let verified = verify_issuer_metadata(
         &bytes,
@@ -83,12 +87,15 @@ fn public_metadata_retains_signed_cutoff_and_authenticates_rotated_issuer_withou
             "rpc.v1.control.Destroy",
             NOW + 2
         )
+        .await
         .is_err());
-    let rotation =
-        crate::platform::auth::tests::rotate_issuer(&f.store, &f.admin, NOW + 3).unwrap();
+    let rotation = crate::platform::auth::tests::rotate_issuer(&f.store, &f.admin, NOW + 3)
+        .await
+        .unwrap();
     // Restart with the original bootstrap key; committed successor custody wins.
-    let store = open(&f.directory, SigningKey::from_bytes(&[42; 32]));
-    let current = store.issuer().unwrap();
+    let pool = f.store.pool().clone();
+    let store = open_on_pool(pool, SigningKey::from_bytes(&[42; 32]), 1).await;
+    let current = store.issuer().await.unwrap();
     let chain_request = IssuerMetadataRequest {
         query: IssuerMetadataQuery::IssuerChain {
             pinned_key_id: original.key_id.clone(),
@@ -103,6 +110,7 @@ fn public_metadata_retains_signed_cutoff_and_authenticates_rotated_issuer_withou
             reply,
             NOW + 4,
         )
+        .await
         .unwrap();
     assert!(verify_issuer_metadata(
         &bytes,

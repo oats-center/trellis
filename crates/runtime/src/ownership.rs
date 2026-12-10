@@ -15,25 +15,30 @@
 //! that loses its lease stops its work and returns here, while the other groups
 //! carry on, so the process never exits over ownership.
 
-use std::collections::{hash_map::DefaultHasher, BTreeMap};
+use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 use async_nats::jetstream;
+#[cfg(test)]
 use futures_util::stream::FuturesUnordered;
+#[cfg(test)]
 use futures_util::StreamExt;
-use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::leases::{
-    ExpiryCheck, LeaseError, LeaseFence, LeaseGuard, LeaseKey, LeaseManager, Renewal,
-};
+#[cfg(test)]
+use crate::leases::Renewal;
+use crate::leases::{ExpiryCheck, LeaseError, LeaseFence, LeaseGuard, LeaseKey, LeaseManager};
 use crate::shutdown::StopHandle;
-use crate::supervisor::{RuntimeError, OWNERSHIP_SHUTDOWN_TIMEOUT};
+use crate::supervisor::RuntimeError;
 use crate::{ResolvedLeasesConfig, RuntimeMode, SubsystemName};
 
 /// Pause between renewal attempts within one round after a backend failure.
 const RENEWAL_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// Minimum interval between repeated error logs when NATS stops expiring leases.
+const STALL_LOG_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const OWNERSHIP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Stable runtime singleton owner group.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -55,6 +60,7 @@ impl OwnerGroup {
         }
     }
 
+    #[cfg(test)]
     pub(crate) const fn key(self) -> &'static str {
         match self {
             Self::Platform => "platform.owner",
@@ -82,20 +88,16 @@ pub(crate) struct OwnerContext {
     pub(crate) fence: LeaseFence,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct HeldLease {
     group: OwnerGroup,
     guard: LeaseGuard,
 }
 
-/// Owns all selected runtime leases and their renewal tasks.
+/// Owns runtime lease bucket opening and singleton lease acquisition helpers.
 #[derive(Debug)]
-pub(crate) struct RuntimeOwnership {
-    owner_id: String,
-    owners: BTreeMap<OwnerGroup, OwnerContext>,
-    stop: StopHandle,
-    leases: JoinSet<Result<(), RuntimeError>>,
-}
+pub(crate) struct RuntimeOwnership;
 
 impl RuntimeOwnership {
     /// Opens the runtime lease bucket for this process's owner identity.
@@ -128,6 +130,7 @@ impl RuntimeOwnership {
     /// expiring the records again; one that fails, times out or can't date
     /// the records keeps the last reason. Without a stall found, a held lease
     /// reads as held by another runtime.
+    #[cfg(test)]
     pub(crate) async fn acquire_when_free(
         manager: &LeaseManager,
         groups: &[OwnerGroup],
@@ -221,24 +224,16 @@ impl RuntimeOwnership {
         }
     }
 
+    #[cfg(test)]
     async fn acquire(manager: &LeaseManager, groups: &[OwnerGroup]) -> Result<Self, RuntimeError> {
         let owner_id = manager.owner_id.clone();
         let mut held = Vec::new();
-        let mut owners = BTreeMap::new();
 
         for &group in groups {
             let key = LeaseKey::new(group.key());
             match manager.acquire(key.clone()).await {
                 Ok(guard) => {
                     record_runtime_lease_event(group, "acquire", "ok");
-                    owners.insert(
-                        group,
-                        OwnerContext {
-                            group,
-                            key,
-                            fence: guard.fence(),
-                        },
-                    );
                     held.push(HeldLease { group, guard });
                 }
                 Err(source) => {
@@ -261,9 +256,8 @@ impl RuntimeOwnership {
         }
 
         let stop = StopHandle::new();
-        let mut leases = JoinSet::new();
         for lease in held {
-            leases.spawn(run_owned_lease(
+            tokio::spawn(run_owned_lease(
                 manager.clone(),
                 owner_id.clone(),
                 lease,
@@ -272,80 +266,268 @@ impl RuntimeOwnership {
             ));
         }
 
-        Ok(Self {
-            owner_id,
-            owners,
-            stop,
-            leases,
-        })
-    }
-
-    pub(crate) fn contexts(&self) -> BTreeMap<OwnerGroup, OwnerContext> {
-        self.owners.clone()
-    }
-
-    pub(crate) async fn wait_for_renewal_failure(&mut self) -> RuntimeError {
-        match self.leases.join_next().await {
-            Some(Ok(Err(error))) => error,
-            Some(Ok(Ok(()))) | None => RuntimeError::OwnerRenewalTaskExited {
-                owner_id: self.owner_id.clone(),
-            },
-            Some(Err(source)) => RuntimeError::OwnerRenewalTaskFailed {
-                owner_id: self.owner_id.clone(),
-                source,
-            },
-        }
-    }
-
-    /// A renewal failure that has already ended a lease's task, without waiting.
-    pub(crate) fn renewal_failure_now(&mut self) -> Option<RuntimeError> {
-        Some(match self.leases.try_join_next()? {
-            Ok(Err(error)) => error,
-            Ok(Ok(())) => RuntimeError::OwnerRenewalTaskExited {
-                owner_id: self.owner_id.clone(),
-            },
-            Err(source) => RuntimeError::OwnerRenewalTaskFailed {
-                owner_id: self.owner_id.clone(),
-                source,
-            },
-        })
-    }
-
-    pub(crate) async fn shutdown(mut self) -> Result<(), RuntimeError> {
-        self.stop.stop();
-        let deadline = Instant::now() + OWNERSHIP_SHUTDOWN_TIMEOUT;
-        let mut first_error = None;
-
-        while !self.leases.is_empty() {
-            match tokio::time::timeout_at(deadline, self.leases.join_next()).await {
-                Ok(Some(Ok(Ok(())))) => {}
-                Ok(Some(Ok(Err(error)))) => record_error(&mut first_error, error),
-                Ok(Some(Err(source))) => record_error(
-                    &mut first_error,
-                    RuntimeError::OwnerRenewalTaskFailed {
-                        owner_id: self.owner_id.clone(),
-                        source,
-                    },
-                ),
-                Ok(None) => break,
-                Err(_) => {
-                    self.leases.abort_all();
-                    while self.leases.join_next().await.is_some() {}
-                    record_error(
-                        &mut first_error,
-                        RuntimeError::OwnerRenewalShutdownTimeout {
-                            owner_id: self.owner_id.clone(),
-                        },
-                    );
-                    break;
-                }
-            }
-        }
-
-        first_error.map_or(Ok(()), Err)
+        Ok(Self)
     }
 }
 
+/// Releases a held lease guard, logging a warning if JetStream lacks room.
+async fn release_guard(manager: &LeaseManager, key: &str, guard: LeaseGuard) {
+    if let Err(error) = manager.release(guard).await {
+        if let Some(exhaustion) = crate::capacity::exhaustion_in(&error.to_string()) {
+            tracing::warn!(
+                key = %key,
+                reason = exhaustion.describe(),
+                ttl_secs = manager.ttl.as_secs(),
+                "could not release a runtime owner lease for lack of room; it lapses at the \
+                end of its term"
+            );
+        }
+    }
+}
+
+/// Checks whether NATS has stopped expiring lease records while a lease is held,
+/// logging a rate-limited error while stalled and recovery once expiry resumes.
+async fn observe_lease_expiry(
+    manager: &LeaseManager,
+    key: &str,
+    stalled: &mut Option<(String, Option<Instant>)>,
+) {
+    match manager.check_expiry().await {
+        Ok(ExpiryCheck::Stalled(expiry)) => {
+            let reason = expiry.to_string();
+            let now = Instant::now();
+            let should_log = match stalled {
+                Some((_, Some(last))) => now.duration_since(*last) >= STALL_LOG_INTERVAL,
+                _ => true,
+            };
+            if should_log {
+                tracing::error!(key = %key, "{reason}");
+                *stalled = Some((reason, Some(now)));
+            } else if let Some((existing, _)) = stalled {
+                *existing = reason;
+            }
+        }
+        Ok(ExpiryCheck::Expiring) => {
+            if stalled.take().is_some() {
+                tracing::info!(key = %key, "NATS expires the runtime lease records again");
+            }
+        }
+        Ok(ExpiryCheck::Unknown) | Err(_) => {
+            if let Some((reason, last)) = stalled {
+                let now = Instant::now();
+                if last.is_none_or(|at| now.duration_since(at) >= STALL_LOG_INTERVAL) {
+                    tracing::error!(key = %key, "{reason}");
+                    *last = Some(now);
+                }
+            }
+        }
+    }
+}
+
+/// Runs a short startup reconciliation operation under a shared NATS KV lease
+/// (`bootstrap.broker_reconcile`), releasing the lease as soon as `work` finishes.
+pub(crate) async fn with_bootstrap_lease<T, F, Fut>(
+    manager: &LeaseManager,
+    key: &str,
+    stop: &StopHandle,
+    work: F,
+) -> Result<Option<T>, RuntimeError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, RuntimeError>>,
+{
+    let lease_key = LeaseKey::new(key.to_owned());
+    let mut stalled: Option<(String, Option<Instant>)> = None;
+    let mut guard = loop {
+        if stop.is_stopped() {
+            return Ok(None);
+        }
+        match manager.acquire(lease_key.clone()).await {
+            Ok(guard) => {
+                if stalled.take().is_some() {
+                    tracing::info!(key = %key, "NATS expires the runtime lease records again");
+                }
+                break guard;
+            }
+            Err(LeaseError::Held { .. }) => {
+                observe_lease_expiry(manager, key, &mut stalled).await;
+                let wait =
+                    manager.renew + renewal_jitter(&manager.owner_id, manager.renew, manager.ttl);
+                tokio::select! {
+                    () = stop.stopped() => return Ok(None),
+                    () = tokio::time::sleep(wait) => {}
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, key, "bootstrap lease acquisition failed; retrying");
+                let wait = manager.renew;
+                tokio::select! {
+                    () = stop.stopped() => return Ok(None),
+                    () = tokio::time::sleep(wait) => {}
+                }
+            }
+        }
+    };
+
+    let renew_stop = StopHandle::new();
+    let renew_stop_clone = renew_stop.clone();
+    let renew_manager = manager.clone();
+    let renew_task = tokio::spawn(async move {
+        let mut confirmed = Instant::now();
+        loop {
+            let next = confirmed + renew_manager.renew;
+            tokio::select! {
+                () = renew_stop_clone.stopped() => break guard,
+                () = tokio::time::sleep_until(next) => {
+                    match renew_manager.renew(&mut guard).await {
+                        Ok(_) => confirmed = Instant::now(),
+                        Err(error) => {
+                            tracing::warn!(%error, "bootstrap lease renewal failed");
+                            break guard;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let outcome = work().await;
+    renew_stop.stop();
+    if let Ok(guard) = renew_task.await {
+        release_guard(manager, key, guard).await;
+    }
+    outcome.map(Some)
+}
+
+/// Runs a single-writer background loop (such as a per-`(tenant, stream)` JetStream projector)
+/// under a NATS KV lease. If another replica holds the lease, this task stands by and takes
+/// over automatically when the lease is released (`SIGTERM`) or expires (`SIGKILL`).
+pub(crate) async fn run_leased_singleton<F, Fut>(
+    manager: LeaseManager,
+    key: String,
+    stop: StopHandle,
+    mut run_work: F,
+) where
+    F: FnMut(StopHandle) -> Fut,
+    Fut: std::future::Future<Output = Result<(), RuntimeError>>,
+{
+    let lease_key = LeaseKey::new(key.clone());
+    let jitter = renewal_jitter(&manager.owner_id, manager.renew, manager.ttl);
+    let mut stalled: Option<(String, Option<Instant>)> = None;
+    loop {
+        if stop.is_stopped() {
+            return;
+        }
+        let mut guard = match manager.acquire(lease_key.clone()).await {
+            Ok(guard) => {
+                if stalled.take().is_some() {
+                    tracing::info!(key = %key, "NATS expires the runtime lease records again");
+                }
+                tracing::debug!(key = %key, owner = %manager.owner_id, "acquired singleton projector lease");
+                guard
+            }
+            Err(LeaseError::Held { .. }) => {
+                observe_lease_expiry(&manager, &key, &mut stalled).await;
+                tokio::select! {
+                    () = stop.stopped() => return,
+                    () = tokio::time::sleep(manager.renew + jitter) => continue,
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, key = %key, "singleton lease acquire failed; standing by");
+                tokio::select! {
+                    () = stop.stopped() => return,
+                    () = tokio::time::sleep(manager.renew + jitter) => continue,
+                }
+            }
+        };
+
+        let work_stop = StopHandle::new();
+        let renew_stop = work_stop.clone();
+        let renew_manager = manager.clone();
+        let renew_key = key.clone();
+        let mut renew_task = tokio::spawn(async move {
+            let mut confirmed = Instant::now();
+            loop {
+                let next = confirmed + renew_manager.renew + jitter;
+                tokio::select! {
+                    () = renew_stop.stopped() => return (guard, true),
+                    () = tokio::time::sleep_until(next) => {}
+                }
+                let give_up = confirmed + renew_manager.ttl.saturating_sub(renew_manager.renew);
+                let first_attempt = Instant::now();
+                let mut renewed = false;
+                loop {
+                    match renew_manager.renew(&mut guard).await {
+                        Ok(_) => {
+                            confirmed = first_attempt;
+                            renewed = true;
+                            break;
+                        }
+                        Err(
+                            LeaseError::Held { .. }
+                            | LeaseError::NotHeld { .. }
+                            | LeaseError::Stale { .. },
+                        ) => {
+                            tracing::warn!(key = %renew_key, "lost singleton projector lease");
+                            break;
+                        }
+                        Err(error) => {
+                            if Instant::now() >= give_up || renew_stop.is_stopped() {
+                                tracing::warn!(%error, key = %renew_key, "giving up singleton projector lease after renewal failures");
+                                break;
+                            }
+                            tokio::select! {
+                                () = renew_stop.stopped() => return (guard, true),
+                                () = tokio::time::sleep(RENEWAL_RETRY_DELAY) => {}
+                            }
+                        }
+                    }
+                }
+                if !renewed {
+                    renew_stop.stop();
+                    return (guard, false);
+                }
+            }
+        });
+
+        let work_fut = run_work(work_stop.clone());
+        tokio::pin!(work_fut);
+        tokio::select! {
+            biased;
+            () = stop.stopped() => {
+                work_stop.stop();
+                let _ = work_fut.await;
+            }
+            result = &mut work_fut => {
+                work_stop.stop();
+                if let Err(error) = result {
+                    tracing::warn!(%error, key = %key, "leased singleton work exited with error; releasing lease");
+                }
+            }
+            _ = &mut renew_task => {
+                work_stop.stop();
+                let _ = work_fut.await;
+            }
+        }
+
+        if let Ok((guard, still_owned)) = renew_task.await {
+            if still_owned {
+                release_guard(&manager, &key, guard).await;
+            }
+        }
+
+        if stop.is_stopped() {
+            return;
+        }
+        tokio::select! {
+            () = stop.stopped() => return,
+            () = tokio::time::sleep(RENEWAL_RETRY_DELAY) => {}
+        }
+    }
+}
+
+#[cfg(test)]
 async fn verify_held(
     manager: &LeaseManager,
     owner_id: &str,
@@ -391,6 +573,7 @@ async fn verify_held(
 /// on a loaded host has not extended the lease. A renewal adopted after an
 /// unknown outcome may have been written by any attempt of the round, so it
 /// counts from the round's first attempt.
+#[cfg(test)]
 async fn run_owned_lease(
     manager: LeaseManager,
     owner_id: String,
@@ -492,6 +675,7 @@ async fn run_owned_lease(
     }
 }
 
+#[cfg(test)]
 async fn release_one(
     manager: &LeaseManager,
     owner_id: &str,
@@ -541,6 +725,7 @@ async fn release_one(
 }
 
 /// Records one completed singleton lease action with its bounded outcome.
+#[cfg(test)]
 fn record_runtime_lease_event(group: OwnerGroup, action: &'static str, outcome: &'static str) {
     let component = match group {
         OwnerGroup::Platform => "platform",
@@ -559,6 +744,7 @@ fn record_runtime_lease_event(group: OwnerGroup, action: &'static str, outcome: 
     );
 }
 
+#[cfg(test)]
 async fn release_held(
     manager: &LeaseManager,
     owner_id: &str,
@@ -573,6 +759,7 @@ async fn release_held(
     first_error.map_or(Ok(()), Err)
 }
 
+#[cfg(test)]
 fn record_error(first_error: &mut Option<RuntimeError>, error: RuntimeError) {
     if first_error.is_some() {
         tracing::error!(error = %error, "additional runtime ownership failure");
@@ -581,6 +768,7 @@ fn record_error(first_error: &mut Option<RuntimeError>, error: RuntimeError) {
     }
 }
 
+#[cfg(test)]
 fn map_acquisition_error(
     group: OwnerGroup,
     key: LeaseKey,
@@ -604,6 +792,7 @@ fn map_acquisition_error(
     }
 }
 
+#[cfg(test)]
 fn map_renewal_error(
     group: OwnerGroup,
     key: LeaseKey,
@@ -618,6 +807,7 @@ fn map_renewal_error(
     }
 }
 
+#[cfg(test)]
 fn renewal_timeout(owner_id: &str, renew: Duration, ttl: Duration) -> Duration {
     ttl.saturating_sub(renew + renewal_jitter(owner_id, renew, ttl))
 }

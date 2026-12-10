@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT stream_sequence, event_time\n        FROM trellis_events.events\n        WHERE tenant_id = $1 AND stream_sequence >= $2\n        ORDER BY stream_sequence\n        LIMIT 1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "stream_sequence",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "stream_sequence"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "event_time",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "event_time"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "9e9f5899ebc528bc93c10e44d4232a22db15653583de211e64e281e63271a712"
+}

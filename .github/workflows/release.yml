@@ -438,6 +438,7 @@ jobs:
           cp "$RUNNER_TEMP/release/trellis" "$RUNNER_TEMP/release/trellis-server" "$staging/"
           printf '%s\n' "$RUNTIME_PROFILE" > "$staging/runtime-profile"
           bash scripts/acquire-test-nats.sh --dest "$staging/nats"
+          bash scripts/acquire-test-postgres.sh --dest "$staging/postgres"
           tar -C "$staging" -czf "$RUNNER_TEMP/runtime-binaries.tar.gz" .
           version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f 2)"
           target="x86_64-unknown-linux-gnu"
@@ -586,6 +587,7 @@ jobs:
       NATS_SERVER_BIN: ${{ github.workspace }}/dist/runtime-binaries/nats/nats-server
       TRELLIS_CACHE_DIR: ${{ github.workspace }}/target/trellis-nats-cache
       TRELLIS_TEST_NATS_BIN: ${{ github.workspace }}/dist/runtime-binaries/nats/nats-server
+      TRELLIS_TEST_POSTGRES_DIR: ${{ github.workspace }}/dist/runtime-binaries/postgres
       TRELLIS_NATS_SERVER_BIN: ${{ github.workspace }}/dist/runtime-binaries/nats/nats-server
       TRELLIS_TEST_CLI_BIN: ${{ github.workspace }}/dist/runtime-binaries/trellis
       TRELLIS_TEST_SERVER_BIN: ${{ github.workspace }}/dist/runtime-binaries/trellis-server
@@ -720,7 +722,7 @@ jobs:
           path: dist
 
       - name: Extract producer-built adapter-test runtime
-        run: mkdir -p dist/runtime-binaries && tar -xzf dist/runtime-binaries.tar.gz -C dist/runtime-binaries ./trellis ./trellis-server
+        run: mkdir -p dist/runtime-binaries && tar -xzf dist/runtime-binaries.tar.gz -C dist/runtime-binaries ./trellis ./trellis-server ./nats ./postgres
 
       - name: Install Node workspace dependencies
         run: npm ci
@@ -730,6 +732,8 @@ jobs:
         env:
           TRELLIS_TEST_CLI_BIN: ${{ github.workspace }}/dist/runtime-binaries/trellis
           TRELLIS_TEST_SERVER_BIN: ${{ github.workspace }}/dist/runtime-binaries/trellis-server
+          TRELLIS_TEST_NATS_BIN: ${{ github.workspace }}/dist/runtime-binaries/nats/nats-server
+          TRELLIS_TEST_POSTGRES_DIR: ${{ github.workspace }}/dist/runtime-binaries/postgres
         run: |
           bash scripts/check.sh typescript-checks
           bash scripts/run-sdk-tests.sh
@@ -826,6 +830,8 @@ jobs:
         env:
           TRELLIS_TEST_CLI_BIN: ${{ github.workspace }}/target/debug/trellis
           TRELLIS_TEST_SERVER_BIN: ${{ github.workspace }}/target/debug/trellis-server
+          TRELLIS_TEST_NATS_BIN: ${{ github.workspace }}/target/debug/nats/nats-server
+          TRELLIS_TEST_POSTGRES_DIR: ${{ github.workspace }}/target/debug/postgres
         run: bash scripts/run-ts-integration.sh
 
   testkit-tests:
@@ -864,6 +870,9 @@ jobs:
         run: npm ci
 
       - name: Run Rust testkit tests
+        env:
+          TRELLIS_TEST_NATS_BIN: ${{ github.workspace }}/target/debug/nats/nats-server
+          TRELLIS_TEST_POSTGRES_DIR: ${{ github.workspace }}/target/debug/postgres
         run: bash scripts/check.sh testkit-tests
 
   # The candidate starts on an installation the previous
@@ -907,6 +916,7 @@ jobs:
           TRELLIS_TEST_SERVER_BIN: ${{ runner.temp }}/staged/trellis-server
           TRELLIS_TEST_CLI_BIN: ${{ runner.temp }}/staged/trellis
           TRELLIS_TEST_NATS_BIN: ${{ runner.temp }}/staged/nats/nats-server
+          TRELLIS_TEST_POSTGRES_DIR: ${{ runner.temp }}/staged/postgres
           TRELLIS_TESTKIT_TESTS_DIR: ${{ runner.temp }}/staged/testkit-tests
         run: bash scripts/check.sh upgrade
 
@@ -941,6 +951,8 @@ jobs:
       - name: Verify documented Orders service
         env:
           TRELLIS_TEST_SERVER_BIN: ${{ github.workspace }}/target/debug/trellis-server
+          TRELLIS_TEST_NATS_BIN: ${{ github.workspace }}/target/debug/nats/nats-server
+          TRELLIS_TEST_POSTGRES_DIR: ${{ github.workspace }}/target/debug/postgres
         run: |
           npm ci
           bash scripts/check.sh examples
@@ -995,6 +1007,8 @@ jobs:
         env:
           TRELLIS_TEST_SERVER_BIN: ${{ github.workspace }}/target/debug/trellis-server
           TRELLIS_TEST_CLI_BIN: ${{ github.workspace }}/target/debug/trellis
+          TRELLIS_TEST_NATS_BIN: ${{ github.workspace }}/target/debug/nats/nats-server
+          TRELLIS_TEST_POSTGRES_DIR: ${{ github.workspace }}/target/debug/postgres
         run: bash scripts/check.sh browser
 
       - name: Upload sanitized failure artifacts

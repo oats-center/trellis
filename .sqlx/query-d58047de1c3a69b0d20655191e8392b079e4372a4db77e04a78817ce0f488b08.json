@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT transitions\n            FROM trellis_events.consumer_dead_letters\n            WHERE tenant_id = $1 AND id = $2\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "transitions",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.consumer_dead_letters",
+            "name": "transitions"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d58047de1c3a69b0d20655191e8392b079e4372a4db77e04a78817ce0f488b08"
+}

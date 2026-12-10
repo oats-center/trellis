@@ -4,16 +4,18 @@ use trellis_protocol::model::IdKind;
 
 use argon2::{Argon2, PasswordHasher};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+use sqlx::PgConnection;
 use trellis_protocol::CapabilityAuthority;
 
 use super::authorization_sessions::GrantConsentBasis;
 use super::policy::{capability, entitlements, CapabilitySelection};
+use super::postgres::{
+    expect_revision, json, AuthError, Mutation, PgTx, PostgresAuthorizationStore, SYSTEM_TENANT_ID,
+};
 use super::revocation::{enqueue_scope, EnforcementScope};
-use super::sqlite::{decode, json, AuthError, Connection, Mutation, SqliteAuthorizationStore};
 
 /// Client metadata marking that someone who manages the platform allowed its
 /// administrative capabilities without asking.
@@ -24,33 +26,32 @@ pub(super) const IMPLIED_ADMINISTRATION: &str = "trellis_implied_administration"
 /// counts only where someone who manages the platform allowed it, which the
 /// client's saved mark records. `None` when the client is not an active
 /// registered web app.
-pub(super) fn implied_capabilities(
-    connection: &Connection,
+pub(super) async fn implied_capabilities(
+    conn: &mut PgConnection,
     client_id: &str,
 ) -> Result<Option<Vec<String>>, AuthError> {
-    let client: Option<(String, String)> = connection
-        .query_row(
-            "SELECT implied_capabilities_json,metadata_json FROM auth_oauth_clients \
-            WHERE client_id=?1 AND state='active' AND kind='browser'",
-            [client_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
+    let client: Option<(Value, Value)> = sqlx::query_as(
+        "SELECT implied_capabilities_json, metadata_json \
+         FROM trellis_platform.oauth_clients \
+         WHERE client_id = $1 AND state = 'active' AND kind = 'browser'",
+    )
+    .bind(client_id)
+    .fetch_optional(&mut *conn)
+    .await?;
     let Some((implied, metadata)) = client else {
         return Ok(None);
     };
-    let mut implied: Vec<String> = decode(&implied)?;
-    let metadata: Value = decode(&metadata)?;
+    let mut implied: Vec<String> = serde_json::from_value(implied)?;
     if metadata.get(IMPLIED_ADMINISTRATION) != Some(&Value::Bool(true)) {
         let mut kept = Vec::new();
         for id in implied {
-            if !super::administration::administrative(connection, &id)? {
+            if !super::administration::administrative(conn, &id).await? {
                 kept.push(id);
             }
         }
         implied = kept;
     }
-    super::policy::with_members(connection, implied).map(Some)
+    super::policy::with_members(conn, implied).await.map(Some)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -124,9 +125,9 @@ pub(crate) struct GrantApproval {
     pub(crate) extends: Option<String>,
 }
 
-impl SqliteAuthorizationStore {
-    pub(super) fn bootstrap_administrator_in_transaction(
-        connection: &crate::platform::auth::sqlite::Connection,
+impl PostgresAuthorizationStore {
+    pub(super) async fn bootstrap_administrator_in_transaction(
+        conn: &mut PgConnection,
         principal: &str,
         username: &str,
         password: Option<&str>,
@@ -137,7 +138,7 @@ impl SqliteAuthorizationStore {
                 "invalid administrator credentials".into(),
             ));
         }
-        let minimum = super::sign_in::read(connection)?.password_min_length.0;
+        let minimum = super::sign_in::read(conn).await?.password_min_length.0;
         if password.is_some_and(|password| password.chars().count() < minimum as usize) {
             return Err(AuthError::Invalid(format!(
                 "the administrator password must be at least {minimum} characters"
@@ -153,64 +154,80 @@ impl SqliteAuthorizationStore {
         } else {
             None
         };
-        let exists: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_bootstrap_administrator)",
-            [],
-            |row| row.get(0),
-        )?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT bootstrap_admin_principal_id IS NOT NULL \
+             FROM trellis_platform.installation WHERE id = 1",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
         if exists {
             return Err(AuthError::Conflict(
                 "Trellis already has its first administrator".into(),
             ));
         }
-        connection.execute(
-            "INSERT INTO auth_principals(principal_id,kind,state,created_at,\
-            updated_at,version) \
-            VALUES(?1,'user','active',?2,?2,1)",
-            params![principal, now],
-        )?;
-        connection.execute(
-            "INSERT INTO auth_local_credentials(principal_id,normalized_username,\
-            password_hash,hash_profile,password_changed_at,updated_at,version) \
-            VALUES(?1,?2,?3,1,?4,?4,1)",
-            params![principal, username.to_lowercase(), hash, now],
-        )?;
-        connection.execute(
-            "INSERT INTO auth_bootstrap_administrator VALUES(1,?1,?2)",
-            params![principal, now],
-        )?;
-        connection.execute(
-            "INSERT INTO auth_security_audit(audit_id,actor_principal_id,kind,\
-            target_id,data_json,created_at,tenant_id) \
-            VALUES(?1,?2,'administrator.bootstrap',?2,'{}',?3,'system')",
-            params![
-                trellis_protocol::model::IdKind::Audit.generate(),
-                principal,
-                now
-            ],
-        )?;
+        sqlx::query(
+            "INSERT INTO trellis_platform.principals \
+             (principal_id, kind, state, created_at, updated_at, version) \
+             VALUES ($1, 'user', 'active', $2, $2, 1)",
+        )
+        .bind(principal)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO trellis_platform.local_credentials \
+             (principal_id, normalized_username, password_hash, hash_profile, \
+              password_changed_at, updated_at, version) \
+             VALUES ($1, $2, $3, 1, $4, $4, 1)",
+        )
+        .bind(principal)
+        .bind(username.to_lowercase())
+        .bind(hash)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "UPDATE trellis_platform.installation \
+             SET bootstrap_admin_principal_id = $1, bootstrap_admin_created_at = $2 \
+             WHERE id = 1",
+        )
+        .bind(principal)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO trellis_platform.security_audit \
+             (audit_id, actor_principal_id, kind, target_id, data_json, created_at, tenant_id) \
+             VALUES ($1, $2, 'administrator.bootstrap', $2, '{}'::jsonb, $3, 'system')",
+        )
+        .bind(IdKind::Audit.generate())
+        .bind(principal)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
         Ok(())
     }
 
-    pub(super) fn register_client_in_transaction(
+    pub(super) async fn register_client_in_transaction(
         &self,
-        connection: &crate::platform::auth::sqlite::Connection,
+        tx: &mut PgTx<'_>,
         identity: &Mutation,
         registration: &ClientRegistration,
         now: i64,
     ) -> Result<u64, AuthError> {
         self.mutate_in_transaction(
-            connection,
+            tx,
             identity,
             "client.register",
             registration,
             now,
-            |connection| {
+            |tx| Box::pin(async move {
                 Self::require_administration(
-                    connection,
+                    tx.conn(),
                     &identity.actor,
                     Administration::ManageClients,
-                )?;
+                )
+                .await?;
                 if let Some(grants) = registration.metadata.get("grant_types") {
                     let grants = grants
                         .as_array()
@@ -301,21 +318,23 @@ impl SqliteAuthorizationStore {
                     );
                 }
                 for name in &registration.implied_capabilities {
-                    capability(connection, name)?;
+                    capability(tx.conn(), name).await?;
                 }
                 // Allowing administration without asking hands it to whatever
                 // answers the client's callbacks, so saving such a client is
                 // itself managing the platform. The saved mark is what lets
                 // sign-in skip asking for it.
                 Self::require_platform_for(
-                    connection,
+                    tx.conn(),
                     &identity.actor,
                     registration.implied_capabilities.iter().map(String::as_str),
-                )?;
+                )
+                .await?;
                 let mut metadata = registration.metadata.clone();
                 let mut administrative = false;
                 for name in &registration.implied_capabilities {
-                    administrative |= super::administration::administrative(connection, name)?;
+                    administrative |=
+                        super::administration::administrative(tx.conn(), name).await?;
                 }
                 if let Some(fields) = metadata.as_object_mut() {
                     fields.remove(IMPLIED_ADMINISTRATION);
@@ -323,16 +342,17 @@ impl SqliteAuthorizationStore {
                         fields.insert(IMPLIED_ADMINISTRATION.into(), Value::Bool(true));
                     }
                 }
-                let current: Option<(u64, String)> = connection
-                    .query_row(
-                        "SELECT revision,kind FROM auth_oauth_clients WHERE client_id=?1",
-                        [&registration.client_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
-                super::sqlite::expect_revision(
+                let current: Option<(i64, String)> = sqlx::query_as(
+                    "SELECT revision, kind FROM trellis_platform.oauth_clients WHERE client_id = $1",
+                )
+                .bind(&registration.client_id)
+                .fetch_optional(tx.conn())
+                .await?;
+                expect_revision(
                     &format!("app {}", registration.client_id),
-                    current.as_ref().map(|(revision, _)| *revision),
+                    current
+                        .as_ref()
+                        .map(|(revision, _)| u64::try_from(*revision).unwrap_or(0)),
                     registration.expected_revision,
                 )?;
                 if current
@@ -347,75 +367,83 @@ impl SqliteAuthorizationStore {
                     registration.client_id.as_str(),
                     super::initialization::CONSOLE_CLIENT_ID | super::initialization::CLI_CLIENT_ID
                 ) {
-                    super::tenants::SYSTEM_TENANT_ID
+                    SYSTEM_TENANT_ID
                 } else {
-                    super::tenants::DEFAULT_TENANT_ID
+                    self.tenant_id()
                 };
-                connection.execute(
-                    "INSERT INTO auth_oauth_clients(\
-                    client_id,kind,display_name,redirect_uris_json,development,\
-                    implied_capabilities_json,metadata_json,state,revision,\
-                    created_at,updated_at,tenant_id) \
-                VALUES(?1,?2,?3,?4,?5,?6,?7,'active',?8,?9,?9,?10) \
-                ON CONFLICT(client_id) \
-                DO UPDATE SET kind=excluded.kind,display_name=excluded.display_name,\
-                redirect_uris_json=excluded.redirect_uris_json,\
-                development=excluded.development,\
-                implied_capabilities_json=excluded.implied_capabilities_json,\
-                metadata_json=excluded.metadata_json,revision=excluded.revision,\
-                updated_at=excluded.updated_at",
-                    params![
-                        registration.client_id,
-                        registration.kind,
-                        registration.display_name,
-                        json(&registration.redirect_uris)?,
-                        registration.development,
-                        json(&registration.implied_capabilities)?,
-                        json(&metadata)?,
-                        registration.expected_revision + 1,
-                        now,
-                        client_tenant_id
-                    ],
-                )?;
+                let next_rev = registration.expected_revision + 1;
+                let next_rev_i64 = i64::try_from(next_rev).map_err(|_| AuthError::Unavailable)?;
+                sqlx::query(
+                    "INSERT INTO trellis_platform.oauth_clients ( \
+                        client_id, kind, display_name, redirect_uris_json, development, \
+                        implied_capabilities_json, metadata_json, state, revision, \
+                        created_at, updated_at, tenant_id \
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, $9, $9, $10) \
+                     ON CONFLICT (client_id) DO UPDATE SET \
+                        kind = EXCLUDED.kind, \
+                        display_name = EXCLUDED.display_name, \
+                        redirect_uris_json = EXCLUDED.redirect_uris_json, \
+                        development = EXCLUDED.development, \
+                        implied_capabilities_json = EXCLUDED.implied_capabilities_json, \
+                        metadata_json = EXCLUDED.metadata_json, \
+                        revision = EXCLUDED.revision, \
+                        updated_at = EXCLUDED.updated_at",
+                )
+                .bind(&registration.client_id)
+                .bind(&registration.kind)
+                .bind(&registration.display_name)
+                .bind(serde_json::to_value(&registration.redirect_uris)?)
+                .bind(registration.development)
+                .bind(serde_json::to_value(&registration.implied_capabilities)?)
+                .bind(metadata)
+                .bind(next_rev_i64)
+                .bind(now)
+                .bind(client_tenant_id)
+                .execute(tx.conn())
+                .await?;
+                tx.mark_clients_changed();
                 enqueue_scope(
-                    connection,
+                    tx,
+                    self.tenant_id(),
                     &EnforcementScope::Client(registration.client_id.clone()),
                     now,
-                )?;
-                Ok(registration.expected_revision + 1)
-            },
+                )
+                .await?;
+                Ok(next_rev)
+            }),
         )
+        .await
     }
 
-    pub(super) fn record_verified_login_in(
-        connection: &crate::platform::auth::sqlite::Connection,
+    pub(super) async fn record_verified_login_in(
+        tx: &mut PgTx<'_>,
+        tenant_id: &str,
         login: &VerifiedLogin,
         now: i64,
     ) -> Result<String, AuthError> {
-        let active: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 \
-            FROM auth_principals \
-            WHERE principal_id=?1 \
-            AND kind='user' AND state='active')",
-            [&login.principal_id],
-            |row| row.get(0),
-        )?;
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                SELECT 1 FROM trellis_platform.principals \
+                WHERE principal_id = $1 AND kind = 'user' AND state = 'active' \
+            )",
+        )
+        .bind(&login.principal_id)
+        .fetch_one(tx.conn())
+        .await?;
         if !active || login.expires_at <= now {
             return Err(AuthError::Denied);
         }
         let mut fresh_until = None;
         if let Some(provider) = &login.provider_id {
-            let (issuer, freshness): (String, i64) = connection
-                .query_row(
-                    "SELECT issuer,claim_freshness_seconds \
-                    FROM auth_oidc_providers \
-                    WHERE provider_id=?1 \
-                    AND state='active'",
-                    [provider],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?
-                .ok_or(AuthError::Denied)?;
+            let row: Option<(String, i64)> = sqlx::query_as(
+                "SELECT issuer, claim_freshness_seconds \
+                 FROM trellis_platform.oidc_providers \
+                 WHERE provider_id = $1 AND state = 'active'",
+            )
+            .bind(provider)
+            .fetch_optional(tx.conn())
+            .await?;
+            let (issuer, freshness) = row.ok_or(AuthError::Denied)?;
             if login.upstream_issuer.as_deref() != Some(&issuer)
                 || login.upstream_subject.as_ref().is_none_or(String::is_empty)
                 || login
@@ -426,15 +454,15 @@ impl SqliteAuthorizationStore {
                 return Err(AuthError::Denied);
             }
             fresh_until = Some(now.saturating_add(freshness).min(login.expires_at));
-            let mapped: Option<String> = connection
-                .query_row(
-                    "SELECT principal_id \
-                    FROM auth_provider_identities \
-                    WHERE provider=?1 AND provider_subject=?2",
-                    params![provider, login.upstream_subject],
-                    |row| row.get(0),
-                )
-                .optional()?;
+            let mapped: Option<String> = sqlx::query_scalar(
+                "SELECT principal_id \
+                 FROM trellis_platform.provider_identities \
+                 WHERE provider = $1 AND provider_subject = $2",
+            )
+            .bind(provider)
+            .bind(&login.upstream_subject)
+            .fetch_optional(tx.conn())
+            .await?;
             if mapped.as_deref() != Some(&login.principal_id) {
                 return Err(AuthError::Denied);
             }
@@ -444,67 +472,67 @@ impl SqliteAuthorizationStore {
         {
             return Err(AuthError::Denied);
         }
-        let order: u64 = connection.query_row(
-            "SELECT coalesce(max(observation_order),0)+1 \
-            FROM auth_login_sessions \
-            WHERE principal_id=?1",
-            [&login.principal_id],
-            |row| row.get(0),
-        )?;
+        let order: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(observation_order), 0) + 1 \
+             FROM trellis_platform.login_sessions \
+             WHERE principal_id = $1",
+        )
+        .bind(&login.principal_id)
+        .fetch_one(tx.conn())
+        .await?;
         let session = IdKind::Session.generate();
-        connection.execute(
-            "INSERT INTO auth_login_sessions(login_session_id,principal_id,method,\
-            provider_id,upstream_issuer,upstream_subject,verified_claims_json,\
-            verified_roles_json,observed_at,observation_order,fresh_until,\
-            expires_at,created_at,revision) \
-            VALUES(?1,?2,?3,?4,?5,?6,?7,'[]',?8,?9,?10,?11,?8,1)",
-            params![
-                session,
-                login.principal_id,
-                if login.provider_id.is_some() {
-                    "oidc"
-                } else {
-                    "local"
-                },
-                login.provider_id,
-                login.upstream_issuer,
-                login.upstream_subject,
-                login.verified_claims.as_ref().map(json).transpose()?,
-                now,
-                order,
-                fresh_until,
-                login.expires_at
-            ],
-        )?;
+        sqlx::query(
+            "INSERT INTO trellis_platform.login_sessions ( \
+                login_session_id, principal_id, method, provider_id, \
+                upstream_issuer, upstream_subject, verified_claims_json, \
+                verified_roles_json, observed_at, observation_order, fresh_until, \
+                expires_at, created_at, revision \
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, '[]'::jsonb, $8, $9, $10, $11, $8, 1)",
+        )
+        .bind(&session)
+        .bind(&login.principal_id)
+        .bind(if login.provider_id.is_some() {
+            "oidc"
+        } else {
+            "local"
+        })
+        .bind(&login.provider_id)
+        .bind(&login.upstream_issuer)
+        .bind(&login.upstream_subject)
+        .bind(&login.verified_claims)
+        .bind(now)
+        .bind(order)
+        .bind(fresh_until)
+        .bind(login.expires_at)
+        .execute(tx.conn())
+        .await?;
         if login.provider_id.is_some() {
             enqueue_scope(
-                connection,
+                tx,
+                tenant_id,
                 &EnforcementScope::Principal(login.principal_id.clone()),
                 now,
-            )?;
+            )
+            .await?;
         }
         Ok(session)
     }
 
-    pub(super) fn register_oidc_provider_in_transaction(
+    pub(super) async fn register_oidc_provider_in_transaction(
         &self,
-        connection: &crate::platform::auth::sqlite::Connection,
+        tx: &mut PgTx<'_>,
         identity: &Mutation,
         registration: &OidcProviderRegistration,
         now: i64,
     ) -> Result<u64, AuthError> {
-        self.mutate_in_transaction(
-            connection,
-            identity,
-            "oidc.register",
-            registration,
-            now,
-            |connection| {
+        self.mutate_in_transaction(tx, identity, "oidc.register", registration, now, |tx| {
+            Box::pin(async move {
                 Self::require_administration(
-                    connection,
+                    tx.conn(),
                     &identity.actor,
                     Administration::ManagePrincipals,
-                )?;
+                )
+                .await?;
                 let invalid = |detail: &str| Err(AuthError::Invalid(detail.into()));
                 let issuer = url::Url::parse(&registration.issuer).ok();
                 let Some(issuer) = issuer
@@ -540,25 +568,23 @@ impl SqliteAuthorizationStore {
                 if !registration.config.is_object() {
                     return invalid("provider settings must be an object");
                 }
-                let current: Option<u64> = connection
-                    .query_row(
-                        "SELECT revision FROM auth_oidc_providers WHERE provider_id=?1",
-                        [&registration.provider_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                super::sqlite::expect_revision(
+                let current: Option<i64> = sqlx::query_scalar(
+                    "SELECT revision FROM trellis_platform.oidc_providers WHERE provider_id = $1",
+                )
+                .bind(&registration.provider_id)
+                .fetch_optional(tx.conn())
+                .await?;
+                expect_revision(
                     &format!("OIDC provider {}", registration.provider_id),
-                    current,
+                    current.map(|r| u64::try_from(r).unwrap_or(0)),
                     registration.expected_revision,
                 )?;
-                let old_issuer: Option<String> = connection
-                    .query_row(
-                        "SELECT issuer FROM auth_oidc_providers WHERE provider_id=?1",
-                        [&registration.provider_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
+                let old_issuer: Option<String> = sqlx::query_scalar(
+                    "SELECT issuer FROM trellis_platform.oidc_providers WHERE provider_id = $1",
+                )
+                .bind(&registration.provider_id)
+                .fetch_optional(tx.conn())
+                .await?;
                 if old_issuer
                     .as_ref()
                     .is_some_and(|issuer| issuer != &registration.issuer)
@@ -567,114 +593,128 @@ impl SqliteAuthorizationStore {
                         "provider identity cannot change issuer".into(),
                     ));
                 }
-                let taken: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM auth_oidc_providers \
-                    WHERE issuer=?1 AND provider_id!=?2 AND state!='deleted')",
-                    params![registration.issuer, registration.provider_id],
-                    |row| row.get(0),
-                )?;
+                let taken: bool = sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                        SELECT 1 FROM trellis_platform.oidc_providers \
+                        WHERE issuer = $1 AND provider_id != $2 AND state != 'deleted' \
+                    )",
+                )
+                .bind(&registration.issuer)
+                .bind(&registration.provider_id)
+                .fetch_one(tx.conn())
+                .await?;
                 if taken {
                     return Err(AuthError::Invalid(
                         "another sign-in provider already uses this issuer".into(),
                     ));
                 }
-                connection.execute(
-                    "INSERT INTO auth_oidc_providers(provider_id,issuer,display_name,\
-                    client_id,sealed_client_secret,config_json,claim_freshness_seconds,\
-                    state,revision,created_at,updated_at,issuer_certificate) \
-                    VALUES(?1,?2,?3,?4,?5,?6,?7,'active',?8,?9,?9,?10) \
-                    ON CONFLICT(provider_id) \
-                    DO UPDATE SET display_name=excluded.display_name,\
-                    client_id=excluded.client_id,\
-                    sealed_client_secret=excluded.sealed_client_secret,\
-                    issuer_certificate=excluded.issuer_certificate,\
-                    config_json=excluded.config_json,\
-                    claim_freshness_seconds=excluded.claim_freshness_seconds,\
-                    revision=excluded.revision,updated_at=excluded.updated_at",
-                    params![
-                        registration.provider_id,
-                        registration.issuer,
-                        registration.display_name,
-                        registration.client_id,
-                        registration.sealed_client_secret,
-                        json(&registration.config)?,
-                        registration.claim_freshness_seconds,
-                        registration.expected_revision + 1,
-                        now,
-                        registration.issuer_certificate
-                    ],
-                )?;
+                let next_rev = registration.expected_revision + 1;
+                let next_rev_i64 = i64::try_from(next_rev).map_err(|_| AuthError::Unavailable)?;
+                sqlx::query(
+                    "INSERT INTO trellis_platform.oidc_providers ( \
+                        provider_id, issuer, display_name, client_id, \
+                        sealed_client_secret, config_json, claim_freshness_seconds, \
+                        state, revision, created_at, updated_at, issuer_certificate \
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, $9, $9, $10) \
+                     ON CONFLICT (provider_id) DO UPDATE SET \
+                        display_name = EXCLUDED.display_name, \
+                        client_id = EXCLUDED.client_id, \
+                        sealed_client_secret = EXCLUDED.sealed_client_secret, \
+                        issuer_certificate = EXCLUDED.issuer_certificate, \
+                        config_json = EXCLUDED.config_json, \
+                        claim_freshness_seconds = EXCLUDED.claim_freshness_seconds, \
+                        revision = EXCLUDED.revision, \
+                        updated_at = EXCLUDED.updated_at",
+                )
+                .bind(&registration.provider_id)
+                .bind(&registration.issuer)
+                .bind(&registration.display_name)
+                .bind(&registration.client_id)
+                .bind(&registration.sealed_client_secret)
+                .bind(&registration.config)
+                .bind(i64::from(registration.claim_freshness_seconds))
+                .bind(next_rev_i64)
+                .bind(now)
+                .bind(&registration.issuer_certificate)
+                .execute(tx.conn())
+                .await?;
+                tx.mark_oidc_changed();
                 enqueue_scope(
-                    connection,
+                    tx,
+                    self.tenant_id(),
                     &EnforcementScope::OidcProvider(registration.provider_id.clone()),
                     now,
-                )?;
-                Ok(registration.expected_revision + 1)
-            },
-        )
+                )
+                .await?;
+                Ok(next_rev)
+            })
+        })
+        .await
     }
 
     /// Persist a verified upstream link inside its owning account transaction.
     /// A subject already owned by another user cannot be reassigned.
-    pub(super) fn link_oidc_identity_in(
-        connection: &Connection,
+    pub(super) async fn link_oidc_identity_in(
+        conn: &mut PgConnection,
         principal: &str,
         provider: &str,
         subject: &str,
         now: i64,
     ) -> Result<bool, AuthError> {
-        let valid: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 \
-            FROM auth_principals p,auth_oidc_providers o \
-            WHERE p.principal_id=?1 \
-            AND p.kind='user' AND p.state='active' \
-            AND o.provider_id=?2 \
-            AND o.state='active')",
-            params![principal, provider],
-            |row| row.get(0),
-        )?;
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                SELECT 1 \
+                FROM trellis_platform.principals p, trellis_platform.oidc_providers o \
+                WHERE p.principal_id = $1 AND p.kind = 'user' AND p.state = 'active' \
+                  AND o.provider_id = $2 AND o.state = 'active' \
+            )",
+        )
+        .bind(principal)
+        .bind(provider)
+        .fetch_one(&mut *conn)
+        .await?;
         if !valid || subject.is_empty() {
             return Err(AuthError::Denied);
         }
-        let existing: Option<String> = connection
-            .query_row(
-                "SELECT principal_id \
-                FROM auth_provider_identities \
-                WHERE provider=?1 AND provider_subject=?2",
-                params![provider, subject],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT principal_id \
+             FROM trellis_platform.provider_identities \
+             WHERE provider = $1 AND provider_subject = $2",
+        )
+        .bind(provider)
+        .bind(subject)
+        .fetch_optional(&mut *conn)
+        .await?;
         if existing.as_ref().is_some_and(|owner| owner != principal) {
             return Err(AuthError::IdentityTaken);
         }
         if existing.is_some() {
             return Ok(true);
         }
-        connection.execute(
-            "INSERT INTO auth_provider_identities(identity_id,principal_id,\
-            provider,provider_subject,linked_at,last_seen_at) \
-            VALUES(?1,?2,?3,?4,?5,?5)",
-            params![
-                IdKind::LinkedSignIn.generate(),
-                principal,
-                provider,
-                subject,
-                now
-            ],
-        )?;
+        sqlx::query(
+            "INSERT INTO trellis_platform.provider_identities \
+             (identity_id, principal_id, provider, provider_subject, linked_at, last_seen_at) \
+             VALUES ($1, $2, $3, $4, $5, $5)",
+        )
+        .bind(IdKind::LinkedSignIn.generate())
+        .bind(principal)
+        .bind(provider)
+        .bind(subject)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
         Ok(false)
     }
 
     /// The OAuth adapter supplies authenticated client/binding and DPoP proof.
     /// Auth rereads all principal, entitlement, consent and privilege policy here.
-    pub(crate) fn approve_grant(
+    pub(crate) async fn approve_grant(
         &self,
         identity: &Mutation,
         approval: &GrantApproval,
         now: i64,
     ) -> Result<String, AuthError> {
-        self.mutate(identity, "oauth.approve", approval, now, |connection| {
+        self.mutate("oauth.approve", identity, approval, now, |tx| Box::pin(async move {
             if identity.actor != approval.principal_id
                 || approval.expires_at <= now
                 || approval.remember_until.is_some_and(|expiry| expiry <= now)
@@ -682,37 +722,38 @@ impl SqliteAuthorizationStore {
                 return Err(AuthError::Denied);
             }
             super::oauth::enrollment::validate_selection(
-                connection,
+                tx.conn(),
                 &approval.client_id,
                 &approval.selection.required,
                 &approval.selection.optional,
-            )?;
-            let login_expiry: Option<i64> = connection
-                .query_row(
-                    "SELECT l.expires_at \
-                    FROM auth_login_sessions l \
-                    JOIN auth_principals p USING(principal_id) \
-                    WHERE l.login_session_id=?1 \
-                    AND l.principal_id=?2 \
-                    AND l.revoked_at IS NULL \
-                    AND l.expires_at>?3 \
-                    AND p.state='active'",
-                    params![approval.login_session_id, approval.principal_id, now],
-                    |row| row.get(0),
-                )
-                .optional()?;
+            )
+            .await?;
+            let login_expiry: Option<i64> = sqlx::query_scalar(
+                "SELECT l.expires_at \
+                 FROM trellis_platform.login_sessions l \
+                 JOIN trellis_platform.principals p ON p.principal_id = l.principal_id \
+                 WHERE l.login_session_id = $1 \
+                   AND l.principal_id = $2 \
+                   AND l.revoked_at IS NULL \
+                   AND l.expires_at > $3 \
+                   AND p.state = 'active'",
+            )
+            .bind(&approval.login_session_id)
+            .bind(&approval.principal_id)
+            .bind(now)
+            .fetch_optional(tx.conn())
+            .await?;
             let login_expiry = login_expiry.ok_or(AuthError::Denied)?;
             if let Some(presentation) = &approval.presentation {
-                let sealed: Option<Vec<u8>> = connection
-                    .query_row(
-                        "SELECT sealed_record \
-                        FROM auth_oauth_artifacts \
-                        WHERE kind='authorization' \
-                        AND lookup_hash=?1 AND expires_at>?2",
-                        params![presentation.lookup_hash, now],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
+                let sealed: Option<Vec<u8>> = sqlx::query_scalar(
+                    "SELECT sealed_record \
+                     FROM trellis_platform.oauth_artifacts \
+                     WHERE kind = 'authorization' AND lookup_hash = $1 AND expires_at > $2",
+                )
+                .bind(&presentation.lookup_hash)
+                .bind(now)
+                .fetch_optional(tx.conn())
+                .await?;
                 if sealed
                     .as_ref()
                     .map(|bytes| URL_SAFE_NO_PAD.encode(Sha256::digest(bytes)))
@@ -731,7 +772,7 @@ impl SqliteAuthorizationStore {
                     return Err(AuthError::Denied);
                 }
                 for (name, displayed) in &presentation.capabilities {
-                    let current = match capability(connection, name) {
+                    let current = match capability(tx.conn(), name).await {
                         Ok(value) => Some(value),
                         Err(AuthError::NotFound(_)) => None,
                         Err(error) => return Err(error),
@@ -741,14 +782,18 @@ impl SqliteAuthorizationStore {
                     }
                 }
                 for (api, generation) in &presentation.api_generations {
-                    let current: Option<u64> = connection
-                        .query_row(
-                            "SELECT generation FROM auth_accepted_apis WHERE api_id=?1",
-                            [api],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    if current != Some(*generation) {
+                    let current: Option<i64> = sqlx::query_scalar(
+                        "SELECT generation \
+                         FROM trellis_platform.accepted_apis \
+                         WHERE api_id = $1 AND tenant_id IN ($2, 'system') \
+                         ORDER BY CASE WHEN tenant_id = $2 THEN 0 ELSE 1 END \
+                         LIMIT 1",
+                    )
+                    .bind(api)
+                    .bind(self.tenant_id())
+                    .fetch_optional(tx.conn())
+                    .await?;
+                    if current.map(|g| u64::try_from(g).unwrap_or(0)) != Some(*generation) {
                         return Err(AuthError::ConsentChanged);
                     }
                 }
@@ -761,10 +806,10 @@ impl SqliteAuthorizationStore {
                 return Err(AuthError::Denied);
             }
             let thumbprint = serde_json::json!({
-                "crv":"P-256",
-                "kty":"EC",
-                "x":public.get("x").ok_or(AuthError::Denied)?,
-                "y":public.get("y").ok_or(AuthError::Denied)?
+                "crv": "P-256",
+                "kty": "EC",
+                "x": public.get("x").ok_or(AuthError::Denied)?,
+                "y": public.get("y").ok_or(AuthError::Denied)?
             });
             if URL_SAFE_NO_PAD.encode(Sha256::digest(json(&thumbprint)?.as_bytes()))
                 != approval.durable_dpop_jkt
@@ -790,43 +835,43 @@ impl SqliteAuthorizationStore {
                     return Err(AuthError::Denied);
                 }
             }
-            let client: Option<(String, String)> = connection
-                .query_row(
-                    "SELECT state,kind FROM auth_oauth_clients WHERE client_id=?1",
-                    [&approval.client_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
+            let client: Option<(String, String)> = sqlx::query_as(
+                "SELECT state, kind FROM trellis_platform.oauth_clients WHERE client_id = $1",
+            )
+            .bind(&approval.client_id)
+            .fetch_optional(tx.conn())
+            .await?;
             let registered = client.is_some();
             let kind = match client {
                 Some((state, kind)) if state == "active" => kind,
                 Some(_) => return Err(AuthError::Denied),
-                None => connection
-                    .query_row(
-                        "SELECT kind FROM auth_cimd_clients WHERE client_id=?1",
-                        [&approval.client_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .ok_or(AuthError::Denied)?,
+                None => sqlx::query_scalar::<_, String>(
+                    "SELECT kind FROM trellis_platform.cimd_clients WHERE client_id = $1",
+                )
+                .bind(&approval.client_id)
+                .fetch_optional(tx.conn())
+                .await?
+                .ok_or(AuthError::Denied)?,
             };
             if kind != approval.binding_kind {
                 return Err(AuthError::Denied);
             }
             // Registered browser trust cannot stand in for a native user's
             // explicit approval, including Device Authorization Grant consent.
-            let implied =
-                implied_capabilities(connection, &approval.client_id)?.unwrap_or_default();
+            let implied = implied_capabilities(tx.conn(), &approval.client_id)
+                .await?
+                .unwrap_or_default();
             let safeguards = self.settings.administration;
             let entitled = entitlements(
-                connection,
+                tx.conn(),
                 &approval.principal_id,
                 Some(&approval.login_session_id),
                 now,
-            )?;
+            )
+            .await?;
             if approval.presentation.is_some() {
                 for name in &approval.selection.required {
-                    if !super::policy::covers(connection, &entitled, name, true)? {
+                    if !super::policy::covers(tx.conn(), &entitled, name, true).await? {
                         return Err(AuthError::ConsentChanged);
                     }
                 }
@@ -852,9 +897,9 @@ impl SqliteAuthorizationStore {
             let mut consent_basis = BTreeMap::new();
             for name in &selected {
                 let required = approval.selection.required.contains(name);
-                let covered = super::policy::covers(connection, &entitled, name, required)?;
+                let covered = super::policy::covers(tx.conn(), &entitled, name, required).await?;
                 let allowed = implied.contains(name);
-                let administrative = super::administration::administrative(connection, name)?;
+                let administrative = super::administration::administrative(tx.conn(), name).await?;
                 // Optional access the person can't have yet is never offered,
                 // so nothing about it was answered. What the app may have
                 // without asking is kept in the grant all the same: evaluation
@@ -878,7 +923,7 @@ impl SqliteAuthorizationStore {
                 if !accepted && required {
                     return Err(AuthError::RequiredMissing);
                 }
-                let cap = match capability(connection, name) {
+                let cap = match capability(tx.conn(), name).await {
                     Ok(cap) => cap,
                     Err(AuthError::NotFound(_)) if !approval.selection.required.contains(name) => {
                         continue
@@ -897,6 +942,22 @@ impl SqliteAuthorizationStore {
                 {
                     return Err(AuthError::Denied);
                 }
+                let cap_gen =
+                    i64::try_from(cap.identity_generation.get()).map_err(|_| AuthError::Denied)?;
+                let cap_consent_rev =
+                    i64::try_from(cap.consent_revision.get()).map_err(|_| AuthError::Denied)?;
+                let cap_tenant_id: String = sqlx::query_scalar(
+                    "SELECT tenant_id FROM trellis_platform.capability_identities \
+                     WHERE capability_id = $1 AND identity_generation = $2 \
+                       AND tenant_id IN ($3, 'system') \
+                     ORDER BY CASE WHEN tenant_id = $3 THEN 0 ELSE 1 END \
+                     LIMIT 1",
+                )
+                .bind(name)
+                .bind(cap_gen)
+                .bind(self.tenant_id())
+                .fetch_one(tx.conn())
+                .await?;
                 // Every answer on the page is remembered, declines included,
                 // except an approval of administration: each delegation of it
                 // is confirmed.
@@ -905,60 +966,72 @@ impl SqliteAuthorizationStore {
                     && !reused.contains(name)
                     && !(accepted && administrative)
                 {
-                    connection.execute(
-                        "INSERT INTO auth_remembered_consent \
-                        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10) \
-                        ON CONFLICT(principal_id,client_id,binding_kind,binding_value,\
-                        capability_id,capability_generation,consent_revision) \
-                        DO UPDATE SET decision=excluded.decision,\
-                        expires_at=excluded.expires_at,revision=revision+1,\
-                        updated_at=excluded.updated_at",
-                        params![
-                            approval.principal_id,
-                            approval.client_id,
-                            approval.binding_kind,
-                            approval.binding_value,
-                            name,
-                            cap.identity_generation.get(),
-                            cap.consent_revision.get(),
-                            if accepted { "approved" } else { "declined" },
-                            approval.remember_until,
-                            now
-                        ],
-                    )?;
+                    sqlx::query(
+                        "INSERT INTO trellis_platform.remembered_consent ( \
+                            tenant_id, principal_id, client_id, binding_kind, binding_value, \
+                            capability_tenant_id, capability_id, capability_generation, \
+                            consent_revision, decision, expires_at, revision, updated_at \
+                         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12) \
+                         ON CONFLICT ( \
+                            tenant_id, principal_id, client_id, binding_kind, binding_value, \
+                            capability_tenant_id, capability_id, capability_generation, consent_revision \
+                         ) DO UPDATE SET \
+                            decision = EXCLUDED.decision, \
+                            expires_at = EXCLUDED.expires_at, \
+                            revision = trellis_platform.remembered_consent.revision + 1, \
+                            updated_at = EXCLUDED.updated_at",
+                    )
+                    .bind(self.tenant_id())
+                    .bind(&approval.principal_id)
+                    .bind(&approval.client_id)
+                    .bind(&approval.binding_kind)
+                    .bind(&approval.binding_value)
+                    .bind(&cap_tenant_id)
+                    .bind(name)
+                    .bind(cap_gen)
+                    .bind(cap_consent_rev)
+                    .bind(if accepted { "approved" } else { "declined" })
+                    .bind(approval.remember_until)
+                    .bind(now)
+                    .execute(tx.conn())
+                    .await?;
                 }
                 if accepted {
-                    let consent: Option<(String, Option<i64>, u64)> = connection
-                        .query_row(
-                            "SELECT decision,expires_at,revision \
-                            FROM auth_remembered_consent \
-                            WHERE principal_id=?1 \
-                            AND client_id=?2 AND binding_kind=?3 \
-                            AND binding_value=?4 \
-                            AND capability_id=?5 \
-                            AND capability_generation=?6 \
-                            AND consent_revision=?7",
-                            params![
-                                approval.principal_id,
-                                approval.client_id,
-                                approval.binding_kind,
-                                approval.binding_value,
-                                name,
-                                cap.identity_generation.get(),
-                                cap.consent_revision.get()
-                            ],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )
-                        .optional()?;
+                    let consent: Option<(String, Option<i64>, i64)> = sqlx::query_as(
+                        "SELECT decision, expires_at, revision \
+                         FROM trellis_platform.remembered_consent \
+                         WHERE tenant_id = $1 \
+                           AND principal_id = $2 \
+                           AND client_id = $3 \
+                           AND binding_kind = $4 \
+                           AND binding_value = $5 \
+                           AND capability_tenant_id = $6 \
+                           AND capability_id = $7 \
+                           AND capability_generation = $8 \
+                           AND consent_revision = $9",
+                    )
+                    .bind(self.tenant_id())
+                    .bind(&approval.principal_id)
+                    .bind(&approval.client_id)
+                    .bind(&approval.binding_kind)
+                    .bind(&approval.binding_value)
+                    .bind(&cap_tenant_id)
+                    .bind(name)
+                    .bind(cap_gen)
+                    .bind(cap_consent_rev)
+                    .fetch_optional(tx.conn())
+                    .await?;
                     let (revision, expires_at) = if reused.contains(name) {
                         let (decision, expires, revision) = consent.ok_or(AuthError::Denied)?;
                         if decision != "approved" || expires.is_some_and(|expiry| expiry <= now) {
                             return Err(AuthError::Denied);
                         }
-                        (revision, expires)
+                        (u64::try_from(revision).unwrap_or(0), expires)
                     } else {
                         (
-                            consent.map_or(0, |(_, _, revision)| revision),
+                            consent.map_or(0, |(_, _, revision)| {
+                                u64::try_from(revision).unwrap_or(0)
+                            }),
                             if approval.remember {
                                 approval.remember_until
                             } else {
@@ -977,112 +1050,120 @@ impl SqliteAuthorizationStore {
                 }
             }
             let grant = if let Some(extended) = &approval.extends {
-                let current: Option<(String, String, String, String)> = connection
-                    .query_row(
-                        "SELECT required_capabilities_json,optional_capabilities_json,\
-                        approved_capabilities_json,consent_basis_json \
-                        FROM auth_oauth_grants \
-                        WHERE oauth_grant_id=?1 AND principal_id=?2 \
-                        AND login_session_id=?3 AND client_id=?4 \
-                        AND binding_kind=?5 AND binding_value=?6 \
-                        AND durable_dpop_jkt=?7 AND revoked_at IS NULL \
-                        AND expires_at>?8",
-                        params![
-                            extended,
-                            approval.principal_id,
-                            approval.login_session_id,
-                            approval.client_id,
-                            approval.binding_kind,
-                            approval.binding_value,
-                            approval.durable_dpop_jkt,
-                            now
-                        ],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                    )
-                    .optional()?;
+                let current: Option<(Value, Value, Value, Value)> = sqlx::query_as(
+                    "SELECT required_capabilities_json, optional_capabilities_json, \
+                            approved_capabilities_json, consent_basis_json \
+                     FROM trellis_platform.oauth_grants \
+                     WHERE oauth_grant_id = $1 AND principal_id = $2 \
+                       AND login_session_id = $3 AND client_id = $4 \
+                       AND binding_kind = $5 AND binding_value = $6 \
+                       AND durable_dpop_jkt = $7 AND revoked_at IS NULL \
+                       AND expires_at > $8",
+                )
+                .bind(extended)
+                .bind(&approval.principal_id)
+                .bind(&approval.login_session_id)
+                .bind(&approval.client_id)
+                .bind(&approval.binding_kind)
+                .bind(&approval.binding_value)
+                .bind(&approval.durable_dpop_jkt)
+                .bind(now)
+                .fetch_optional(tx.conn())
+                .await?;
                 let (required, optional, held, basis) = current.ok_or(AuthError::Denied)?;
                 // Extending only adds. Everything the grant held stays, so its
                 // live sessions renew into wider authority and never lose any;
                 // disconnecting the app is how a user narrows it.
-                let mut required: Vec<String> = decode(&required)?;
+                let mut required: Vec<String> = serde_json::from_value(required)?;
                 for name in &approval.selection.required {
                     if !required.contains(name) {
                         required.push(name.clone());
                     }
                 }
-                let mut optional: Vec<String> = decode(&optional)?;
+                let mut optional: Vec<String> = serde_json::from_value(optional)?;
                 optional.extend(approval.selection.optional.iter().cloned());
                 optional.retain(|name| !required.contains(name));
                 optional.sort();
                 optional.dedup();
-                let mut held: Vec<CapabilityAuthority> = decode(&held)?;
+                let mut held: Vec<CapabilityAuthority> = serde_json::from_value(held)?;
                 held.retain(|cap| {
                     !approved
                         .iter()
                         .any(|added| added.capability_id == cap.capability_id)
                 });
                 held.extend(approved.iter().cloned());
-                let mut basis: BTreeMap<String, GrantConsentBasis> = decode(&basis)?;
+                let mut basis: BTreeMap<String, GrantConsentBasis> =
+                    serde_json::from_value(basis)?;
                 basis.extend(consent_basis);
-                connection.execute(
-                    "UPDATE auth_oauth_grants \
-                    SET required_capabilities_json=?1,optional_capabilities_json=?2,\
-                    approved_capabilities_json=?3,consent_basis_json=?4,\
-                    revision=revision+1 \
-                    WHERE oauth_grant_id=?5",
-                    params![
-                        json(&required)?,
-                        json(&optional)?,
-                        json(&held)?,
-                        json(&basis)?,
-                        extended
-                    ],
-                )?;
+                sqlx::query(
+                    "UPDATE trellis_platform.oauth_grants \
+                     SET required_capabilities_json = $1, \
+                         optional_capabilities_json = $2, \
+                         approved_capabilities_json = $3, \
+                         consent_basis_json = $4, \
+                         revision = revision + 1 \
+                     WHERE oauth_grant_id = $5",
+                )
+                .bind(serde_json::to_value(&required)?)
+                .bind(serde_json::to_value(&optional)?)
+                .bind(serde_json::to_value(&held)?)
+                .bind(serde_json::to_value(&basis)?)
+                .bind(extended)
+                .execute(tx.conn())
+                .await?;
                 extended.clone()
             } else {
-                let grant = trellis_protocol::model::IdKind::OauthGrant.generate();
-                connection.execute(
-                    "INSERT INTO auth_oauth_grants(oauth_grant_id,principal_id,\
-                    login_session_id,client_id,binding_kind,binding_value,\
-                    durable_dpop_jkt,public_jwk_json,required_capabilities_json,\
-                    optional_capabilities_json,approved_capabilities_json,\
-                    consent_basis_json,created_at,expires_at,revoked_at,revision) \
-                    VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,1)",
-                    params![
-                        grant,
-                        approval.principal_id,
-                        approval.login_session_id,
-                        approval.client_id,
-                        approval.binding_kind,
-                        approval.binding_value,
-                        approval.durable_dpop_jkt,
-                        json(&approval.public_jwk)?,
-                        json(&approval.selection.required)?,
-                        json(&approval.selection.optional)?,
-                        json(&approved)?,
-                        json(&consent_basis)?,
-                        now,
-                        approval.expires_at.min(login_expiry)
-                    ],
-                )?;
+                let grant = IdKind::OauthGrant.generate();
+                sqlx::query(
+                    "INSERT INTO trellis_platform.oauth_grants ( \
+                        oauth_grant_id, tenant_id, principal_id, login_session_id, \
+                        client_id, binding_kind, binding_value, durable_dpop_jkt, \
+                        public_jwk_json, required_capabilities_json, \
+                        optional_capabilities_json, approved_capabilities_json, \
+                        consent_basis_json, created_at, expires_at, revoked_at, revision \
+                     ) VALUES ( \
+                        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NULL, 1 \
+                     )",
+                )
+                .bind(&grant)
+                .bind(self.tenant_id())
+                .bind(&approval.principal_id)
+                .bind(&approval.login_session_id)
+                .bind(&approval.client_id)
+                .bind(&approval.binding_kind)
+                .bind(&approval.binding_value)
+                .bind(&approval.durable_dpop_jkt)
+                .bind(&approval.public_jwk)
+                .bind(serde_json::to_value(&approval.selection.required)?)
+                .bind(serde_json::to_value(&approval.selection.optional)?)
+                .bind(serde_json::to_value(&approved)?)
+                .bind(serde_json::to_value(&consent_basis)?)
+                .bind(now)
+                .bind(approval.expires_at.min(login_expiry))
+                .execute(tx.conn())
+                .await?;
                 grant
             };
             if approval.remember {
                 enqueue_scope(
-                    connection,
+                    tx,
+                    self.tenant_id(),
                     &EnforcementScope::Principal(approval.principal_id.clone()),
                     now,
-                )?;
+                )
+                .await?;
             }
             if let Some(presentation) = &approval.presentation {
-                connection.execute(
-                    "DELETE FROM auth_oauth_artifacts \
-                    WHERE kind='authorization' \
-                    AND lookup_hash=?1",
-                    [&presentation.lookup_hash],
-                )?;
+                sqlx::query(
+                    "DELETE FROM trellis_platform.oauth_artifacts \
+                     WHERE kind = 'authorization' AND lookup_hash = $1",
+                )
+                .bind(&presentation.lookup_hash)
+                .execute(tx.conn())
+                .await?;
             }
             Ok(grant)
-        })
+        }))
+        .await
     }
 }

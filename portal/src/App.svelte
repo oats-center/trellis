@@ -9,12 +9,14 @@
     type Refusal,
     type SignIn,
     type Theme,
+    type WorkspaceSelection,
   } from "./portal_types";
   import ConsentView from "./lib/ConsentView.svelte";
   import DeviceActivationView from "./lib/DeviceActivationView.svelte";
   import EnrollmentView from "./lib/EnrollmentView.svelte";
   import SignInView from "./lib/SignInView.svelte";
   import SignOutView from "./lib/SignOutView.svelte";
+  import WorkspaceSelectView from "./lib/WorkspaceSelectView.svelte";
   import { readCsrf } from "./lib/portal_helpers";
 
   const query = new URL(window.location.href).searchParams;
@@ -28,6 +30,7 @@
     signIn?: SignIn | null;
     consent?: Consent;
     device?: DeviceStep;
+    workspaceSelection?: WorkspaceSelection;
     theme?: Theme | null;
     /** Someone was already signed in: ask before continuing as them. */
     confirmAccount?: boolean;
@@ -43,6 +46,9 @@
 
   const transaction = query.get("transaction") ?? "";
   const login = path === "/login";
+  const workspaceSelection = served.workspaceSelection ?? null;
+  const selectingWorkspace =
+    path === "/select-workspace" || workspaceSelection !== null;
   const device = path === "/device";
   const deviceStep = served.device ?? null;
   const deviceComplete = path === "/device/complete";
@@ -137,6 +143,15 @@
       if (!deviceStep || !csrf) error = true;
       return;
     }
+    if (selectingWorkspace) {
+      if (
+        !workspaceSelection ||
+        !csrf ||
+        (!transaction && !workspaceSelection.transaction)
+      )
+        error = true;
+      return;
+    }
     if (!transaction || !csrf) {
       error = true;
       return;
@@ -158,9 +173,11 @@
         ? "Sign out"
         : login
           ? "Sign in"
-          : confirmAccount
-            ? "Continue"
-            : "Allow access"} · {brand}</title
+          : selectingWorkspace
+            ? "Choose a workspace"
+            : confirmAccount
+              ? "Continue"
+              : "Allow access"} · {brand}</title
   ></svelte:head
 >
 
@@ -235,6 +252,14 @@
     {signUp}
     {passwordMinLength}
     {providerError}
+  />
+{:else if selectingWorkspace && workspaceSelection}
+  <WorkspaceSelectView
+    {csrf}
+    {transaction}
+    {query}
+    {failureReference}
+    selection={workspaceSelection}
   />
 {:else if view}
   <ConsentView {csrf} {transaction} {query} {view} {confirmAccount} />

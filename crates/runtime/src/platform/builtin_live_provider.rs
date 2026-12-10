@@ -13,7 +13,7 @@ use trellis_rs::client::{
 };
 use trellis_rs::generated::ParticipantDescriptor;
 
-use super::auth::{ProvisionedDeployment, SqliteAuthorizationStore};
+use super::auth::{PostgresAuthorizationStore, ProvisionedDeployment};
 use super::live_provider::{load_live_provider_seed, LiveProviderRole};
 use super::RuntimeError;
 use crate::shutdown::StopHandle;
@@ -126,7 +126,7 @@ pub(crate) async fn request_builtin_preparation(
 pub(crate) struct BuiltinPreparation {
     requests: async_nats::Subscriber,
     client: async_nats::Client,
-    store: Arc<SqliteAuthorizationStore>,
+    store: Arc<PostgresAuthorizationStore>,
     config: crate::RuntimeConfig,
 }
 
@@ -135,7 +135,7 @@ impl BuiltinPreparation {
     /// finds it running finds this answering.
     pub(crate) async fn start(
         client: async_nats::Client,
-        store: Arc<SqliteAuthorizationStore>,
+        store: Arc<PostgresAuthorizationStore>,
         config: crate::RuntimeConfig,
     ) -> Result<Self, RuntimeError> {
         let failed = |error: &dyn std::fmt::Display| RuntimeError::Platform(error.to_string());
@@ -247,7 +247,7 @@ impl BuiltinPreparation {
 /// declaration materialization, before its Callout admission is attempted.
 pub(crate) async fn prepare_builtin_live_provider(
     role: LiveProviderRole,
-    store: &std::sync::Arc<super::auth::SqliteAuthorizationStore>,
+    store: &std::sync::Arc<super::auth::PostgresAuthorizationStore>,
     operational: &async_nats::Client,
     identity_seed: &str,
 ) -> Result<super::auth::ProvisionedDeployment, RuntimeError> {

@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n            COUNT(*) AS \"total!\",\n            COUNT(DISTINCT subject) AS \"unique_subjects!\",\n            COALESCE(SUM(payload_size_bytes), 0)::BIGINT AS \"payload_bytes!\",\n            COUNT(*) FILTER (\n                WHERE resolution != 'resolved' OR verification_status != 'verified'\n            ) AS \"integrity_exceptions!\"\n        FROM trellis_events.events\n        WHERE tenant_id = $1\n          AND ($2::BIGINT IS NULL OR event_time_ns >= $2)\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "total!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "unique_subjects!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "payload_bytes!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "integrity_exceptions!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "b4c909d085b4f0c43a639cef85da22afa031a675c526c3ceb3c3854a4d0ff974"
+}

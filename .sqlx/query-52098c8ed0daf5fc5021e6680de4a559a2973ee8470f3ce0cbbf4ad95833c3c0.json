@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                DELETE FROM trellis_jobs.jobs_wait_projection\n                WHERE tenant_id = $1\n                  AND (service, job_type, id) IN (\n                      SELECT * FROM UNNEST($2::text[], $3::text[], $4::text[])\n                  )\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "52098c8ed0daf5fc5021e6680de4a559a2973ee8470f3ce0cbbf4ad95833c3c0"
+}

@@ -19,11 +19,11 @@ mod request;
 mod verify;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use base64::Engine as _;
+use sqlx::PgPool;
 use tokio::sync::watch;
 
 use super::auth::webhooks::WebhookEndpointRecord;
@@ -456,14 +456,13 @@ impl std::fmt::Display for StoreFailure {
 }
 
 impl Webhooks {
-    /// Open the records database and the dedupe bucket and load the endpoints.
-    /// The records database waits up to `busy_timeout` for a lock, as the
-    /// Auth database beside it does. Endpoints are served on `config`'s
-    /// Trellis origin, never on the Console's own.
+    /// Open the tenant-scoped webhook records store and the dedupe bucket and
+    /// load the endpoints. Endpoints are served on `config`'s Trellis origin,
+    /// never on the Console's own.
     pub(crate) async fn open(
         storage: OAuthStorage,
-        records_path: &Path,
-        busy_timeout: Duration,
+        pool: PgPool,
+        tenant_id: impl Into<String>,
         nats: async_nats::Client,
         publisher: watch::Receiver<Option<trellis_rs::service::EventPublisher>>,
         config: &crate::RuntimeConfig,
@@ -475,12 +474,7 @@ impl Webhooks {
             .resolve_console_origin()
             .map_err(|error| platform(&error))?;
         let console_origin = console_origin.as_str();
-        let path = records_path.to_owned();
-        let records =
-            tokio::task::spawn_blocking(move || records::Records::open(&path, busy_timeout))
-                .await
-                .map_err(|error| platform(&error))?
-                .map_err(|error| platform(&error))?;
+        let records = records::Records::new(pool, tenant_id);
         let jetstream = async_nats::jetstream::new(nats.clone());
         let replicas = config.jetstream_replicas();
         let dedupe = match jetstream.get_key_value(DEDUPE_BUCKET).await {
@@ -549,9 +543,7 @@ impl Webhooks {
     }
 
     async fn reload(&self) -> Result<(), RuntimeError> {
-        let storage = self.inner.storage.clone();
-        let records =
-            super::auth::blocking(move || super::auth::webhooks::load_endpoints(&storage)).await?;
+        let records = super::auth::webhooks::load_endpoints(&self.inner.storage).await?;
         let directory = Arc::new(Directory::build(records));
         if let Ok(mut current) = self.inner.directory.write() {
             *current = Arc::clone(&directory);
@@ -965,9 +957,7 @@ impl Webhooks {
     /// records past their retention, per deployment. Retention is the
     /// deployment's setting even once it has no endpoint left.
     async fn sweep(&self) {
-        let storage = self.inner.storage.clone();
-        let stored =
-            super::auth::blocking(move || super::auth::webhooks::load_retention(&storage)).await;
+        let stored = super::auth::webhooks::load_retention(&self.inner.storage).await;
         let stored = match stored {
             Ok(stored) => stored,
             Err(error) => {
@@ -1012,12 +1002,7 @@ impl Webhooks {
     /// pointing into the deleted stream after the next.
     async fn release_removed(&self) {
         use futures_util::TryStreamExt as _;
-        let storage = self.inner.storage.clone();
-        let removed = match super::auth::blocking(move || {
-            super::auth::webhooks::removed_deployments(&storage)
-        })
-        .await
-        {
+        let removed = match super::auth::webhooks::removed_deployments(&self.inner.storage).await {
             Ok(removed) => removed,
             Err(error) => {
                 tracing::warn!(%error, "removed deployments could not be read");
@@ -1275,7 +1260,7 @@ mod tests {
         use std::time::Duration;
         use tokio::io::AsyncBufReadExt;
         let (directory, store, removed, kept) =
-            crate::platform::auth::tests::removed_and_kept_deployments();
+            crate::platform::auth::tests::removed_and_kept_deployments().await;
         // Held until the broker's listener is up; see ReservedPort.
         let reservation = trellis_local_nats::ReservedPort::reserve().unwrap();
         let port = reservation.port();
@@ -1308,19 +1293,9 @@ mod tests {
         // and stopped before it updated the deployment's records. Each
         // deployment has one request stored in its stream, waiting for
         // verification.
-        let platform = crate::storage::SqliteStore::new(
-            crate::SubsystemName::Platform,
-            crate::SqliteStorageConfig {
-                path: directory.path().join("platform.sqlite"),
-                journal_mode: None,
-                busy_timeout_ms: None,
-                single_writer: None,
-            },
-        );
-        let database = crate::storage::SqliteStore::webhooks_beside(&platform);
-        database.migrate().unwrap();
-        let path = database.path().to_owned();
-        let records = super::records::Records::open(&path, Duration::from_secs(5)).unwrap();
+        let pg = trellis_local_postgres::test_harness::TestPostgres::new().await;
+        crate::storage::migrate_webhooks(pg.pool()).await.unwrap();
+        let records = super::records::Records::new(pg.pool().clone(), "default");
         for (attempt, deployment) in [
             ("WA01JA0000000000000000000001", &removed),
             ("WA01JA0000000000000000000002", &kept),
@@ -1350,9 +1325,11 @@ mod tests {
 
         // The restarted server's first pass finishes the removal.
         let webhooks = super::Webhooks::open(
-            crate::platform::auth::OAuthStorage::open(store, &[7; 32]).unwrap(),
-            &path,
-            Duration::from_secs(5),
+            crate::platform::auth::OAuthStorage::open(store, &[7; 32])
+                .await
+                .unwrap(),
+            pg.pool().clone(),
+            "default",
             nats,
             tokio::sync::watch::channel(None).1,
             &crate::RuntimeConfig::from_toml_str(

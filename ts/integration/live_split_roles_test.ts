@@ -109,15 +109,8 @@ async function startSplitRole(
       runtime: join(root, "runtime"),
       logs: join(root, "logs"),
     };
-    for (const subsystem of ["platform", "health", "jobs", "events"])
-      delete config[subsystem];
-    config[role] = {
-      storage: {
-        kind: "sqlite",
-        path: join(root, `${role}.sqlite`),
-        journal_mode: "wal",
-        single_writer: true,
-      },
+    config.storage = {
+      url: runtime.postgresUrl,
     };
     const auth = config.auth;
     assert(auth && typeof auth === "object" && !Array.isArray(auth));

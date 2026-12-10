@@ -1,0 +1,43 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT current_run_enqueued_at, current_run_started_at\n        FROM trellis_jobs.jobs_projection\n        WHERE tenant_id = $1 AND service = $2 AND job_type = $3 AND id = $4\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "current_run_enqueued_at",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection",
+            "name": "current_run_enqueued_at"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "current_run_started_at",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection",
+            "name": "current_run_started_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "ecb87d526dfe50edb15a2cf73fb549b88eec45b854851537bcb979ced52ce9b9"
+}

@@ -392,6 +392,16 @@ async fn websocket_through(port: u16, ca: &Path) -> Vec<u8> {
     .await
 }
 
+fn start_test_postgres(root: &Path) -> trellis_local_postgres::ManagedPostgresServer {
+    let dist = trellis_local_postgres::PostgresDistribution::ensure_default()
+        .expect("resolve test PostgreSQL distribution");
+    let opts = trellis_local_postgres::ManagedPostgresOptions::dev(
+        root.join("postgres"),
+        root.join("postgres.log"),
+    );
+    trellis_local_postgres::ManagedPostgresServer::start(dist, opts).expect("start test PostgreSQL")
+}
+
 /// Trellis creates its accounts on NATS servers it doesn't run, sends
 /// browsers to its own address for NATS, and relays their WebSocket upgrades
 /// to those servers.
@@ -399,6 +409,7 @@ async fn websocket_through(port: u16, ca: &Path) -> Vec<u8> {
 async fn trellis_relays_websockets_to_nats_it_does_not_run() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let directory = tempfile::tempdir().unwrap();
+    let pg = start_test_postgres(directory.path());
     let certificates = directory.path().join("certificates");
     std::fs::create_dir(&certificates).unwrap();
     issue_certificates(&certificates, &["localhost"], &["unused.example.test"]);
@@ -410,9 +421,11 @@ async fn trellis_relays_websockets_to_nats_it_does_not_run() {
     std::fs::write(
         folder.join("config.toml"),
         format!(
-            "[http]\npublic_origin = \"https://localhost:{port}\"\nport = {port}\n\
+            "[storage]\nurl = \"{}\"\n\n\
+            [http]\npublic_origin = \"https://localhost:{port}\"\nport = {port}\n\
             nats_websocket_upstream = \"127.0.0.1:{websocket}\"\n\n\
             [http.transport]\nmode = \"tls\"\ncertificate_chain = {chain}\nprivate_key = {key}\n\n{nats}",
+            pg.url_without_password(),
             websocket = nats.ports[1],
             chain = quoted(&certificates.join("trellis.crt")),
             key = quoted(&certificates.join("trellis.key")),
@@ -474,6 +487,7 @@ async fn trellis_relays_websockets_to_nats_it_does_not_run() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trellis_reaches_nats_through_the_proxy() {
     let directory = tempfile::tempdir().unwrap();
+    let pg = start_test_postgres(directory.path());
     let certificates = directory.path().join("certificates");
     std::fs::create_dir(&certificates).unwrap();
     issue_certificates(&certificates, &["localhost"], &["unused.example.test"]);
@@ -488,9 +502,11 @@ async fn trellis_reaches_nats_through_the_proxy() {
     std::fs::write(
         folder.join("config.toml"),
         format!(
-            "[http]\npublic_origin = \"https://localhost:{proxy}\"\nport = {port}\n\n\
+            "[storage]\nurl = \"{}\"\n\n\
+            [http]\npublic_origin = \"https://localhost:{proxy}\"\nport = {port}\n\n\
             [http.transport]\nmode = \"proxy\"\ntrusted_proxies = [\"127.0.0.0/8\", \"::1/128\"]\n\n{}\n\
             [client]\nnats_servers = []\nws_nats_servers = [\"{websocket}\"]\n",
+            pg.url_without_password(),
             nats.section(&websocket),
         ),
     )
@@ -699,6 +715,7 @@ async fn three_node_cluster_replicates_all_streams_and_survives_node_loss() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    let pg = start_test_postgres(directory.path());
     let folder = directory.path().join("trellis");
     std::fs::create_dir(&folder).unwrap();
     let servers = (0..3)
@@ -708,10 +725,12 @@ async fn three_node_cluster_replicates_all_streams_and_survives_node_loss() {
     std::fs::write(
         folder.join("config.toml"),
         format!(
-            "[http]\npublic_origin = \"https://localhost:{http_port}\"\nport = {http_port}\n\n\
+            "[storage]\nurl = \"{}\"\n\n\
+            [http]\npublic_origin = \"https://localhost:{http_port}\"\nport = {http_port}\n\n\
             [http.transport]\nmode = \"tls\"\ncertificate_chain = {chain}\nprivate_key = {key}\n\n\
             [nats]\nservers = \"{servers}\"\nreplicas = 3\nsystem_credentials = {creds}\n\
             operator_signing_key = {signing}\n",
+            pg.url_without_password(),
             chain = quoted(&certificates.join("trellis.crt")),
             key = quoted(&certificates.join("trellis.key")),
             creds = quoted(&nats_dir.join("system.creds")),

@@ -1,7 +1,5 @@
 //! Shared adapters from verified RPC openings to authoritative Auth operations.
 
-use super::Administration;
-use crate::platform::auth::blocking;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -11,12 +9,16 @@ use trellis_rs::{
 };
 use trellis_runtime_apis::apis::trellis_auth_v1::errors;
 
-use super::{sqlite::digest, AuthError, Mutation, SqliteAuthorizationStore};
+use super::postgres::{
+    digest, timestamp, AuthError, Mutation, PostgresAuthorizationStore, DEFAULT_TENANT_ID,
+    SYSTEM_TENANT_ID,
+};
+use super::Administration;
 
 /// Register native Auth handlers on the normally connected platform provider.
 pub(crate) fn register_rpc<P: trellis_rs::generated::ParticipantDescriptor>(
     provider: &mut trellis_runtime_apis::apis::trellis_auth_v1::Provider<'_, P>,
-    store: Arc<SqliteAuthorizationStore>,
+    store: Arc<PostgresAuthorizationStore>,
     oauth: Arc<super::OAuthEngine>,
     operational: async_nats::Client,
 ) {
@@ -59,80 +61,95 @@ pub(crate) fn register_rpc<P: trellis_rs::generated::ParticipantDescriptor>(
     );
     super::service_bundles::register(provider, oauth.clone(), operational.clone());
     super::rpc_deployments::register_deployment_rpc(provider, store.clone(), operational, oauth);
+
     let users = store.clone();
     provider.register_users_list(move |context, input| {
         let store = users.clone();
         async move {
             let actor = caller(&context, None).map_err(rpc_error)?;
             let delegated = caller(&context, Some(Administration::ManageAccounts)).is_ok();
-            blocking(move || {
-                store.transaction(|connection| {
-                    let administrative =
-                        super::rpc_users::directory_account_access(connection, &actor, delegated)?;
-                    let limit = input
-                        .page
-                        .as_ref()
-                        .and_then(|page| page.limit)
-                        .unwrap_or(50);
-                    if !(1..=200).contains(&limit) {
-                        return Err(AuthError::Invalid("invalid page limit".into()));
-                    }
-                    let cursor = input
-                        .page
-                        .as_ref()
-                        .and_then(|page| page.cursor.as_deref())
-                        .unwrap_or("");
-                    let mut statement = connection.prepare(
-                        "SELECT p.principal_id \
-                        FROM auth_principals p \
-                        LEFT JOIN auth_user_profiles u USING(principal_id) \
-                        LEFT JOIN auth_local_credentials c USING(principal_id) \
-                        WHERE p.kind='user' AND p.state!='revoked' \
-                        AND p.principal_id>?1 \
-                        AND (?4 OR p.state='active') \
-                        AND (?2 IS NULL OR (?4 \
-                        AND instr(lower(coalesce(c.normalized_username,(SELECT \
-                        i.provider_subject \
-                        FROM auth_provider_identities i \
-                        WHERE i.principal_id=p.principal_id \
-                        AND i.provider='local'),'')),lower(?2))>0) \
-                        OR instr(lower(coalesce(u.display_name,p.principal_id)),lower(?2))>0 \
-                        OR instr(lower(coalesce(u.given_name,'')),lower(?2))>0 \
-                        OR instr(lower(coalesce(u.family_name,'')),lower(?2))>0 \
-                        OR instr(lower(coalesce(u.email,'')),lower(?2))>0) \
-                        ORDER BY p.principal_id \
-                        LIMIT ?3",
-                    )?;
-                    let mut rows = statement
-                        .query_map(
-                            rusqlite::params![
-                                cursor,
-                                input.search.as_ref().map(|search| search.as_ref()),
-                                limit + 1,
-                                administrative
-                            ],
-                            |row| row.get::<_, String>(0),
-                        )?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    let next_cursor =
-                        (rows.len() > limit as usize).then(|| rows[limit as usize - 1].clone());
-                    rows.truncate(limit as usize);
-                    let items = rows
-                        .into_iter()
-                        .map(|id| {
-                            super::rpc_users::read_user(&store, connection, &id, administrative)
+            let limit = input
+                .page
+                .as_ref()
+                .and_then(|page| page.limit)
+                .unwrap_or(50);
+            if !(1..=200).contains(&limit) {
+                return Err(rpc_error(AuthError::Invalid("invalid page limit".into())));
+            }
+            let cursor = input
+                .page
+                .as_ref()
+                .and_then(|page| page.cursor.as_deref())
+                .unwrap_or("")
+                .to_owned();
+            let search = input.search.as_ref().map(|s| s.as_ref().to_owned());
+            store
+                .transaction("rpc_users_list", |tx| {
+                    let store = store.clone();
+                    let actor = actor.clone();
+                    let cursor = cursor.clone();
+                    let search = search.clone();
+                    Box::pin(async move {
+                        let administrative = super::rpc_users::directory_account_access(
+                            tx.conn(),
+                            &actor,
+                            delegated,
+                        )
+                        .await?;
+                        let mut rows: Vec<String> = sqlx::query_scalar(
+                            "SELECT p.principal_id \
+                             FROM trellis_platform.principals p \
+                             LEFT JOIN trellis_platform.local_credentials c USING (principal_id) \
+                             WHERE p.kind = 'user' AND p.state != 'revoked' \
+                               AND p.principal_id > $1 \
+                               AND ($4 OR p.state = 'active') \
+                               AND ( \
+                                   $2::TEXT IS NULL \
+                                   OR ($4 AND strpos(lower(COALESCE(c.normalized_username, ( \
+                                       SELECT i.provider_subject \
+                                       FROM trellis_platform.provider_identities i \
+                                       WHERE i.principal_id = p.principal_id AND i.provider = 'local' \
+                                   ), '')), lower($2)) > 0) \
+                                   OR strpos(lower(COALESCE(p.profile_json->>'displayName', p.principal_id)), lower($2)) > 0 \
+                                   OR strpos(lower(COALESCE(p.profile_json->>'givenName', '')), lower($2)) > 0 \
+                                   OR strpos(lower(COALESCE(p.profile_json->>'familyName', '')), lower($2)) > 0 \
+                                   OR strpos(lower(COALESCE(p.profile_json->>'email', '')), lower($2)) > 0 \
+                               ) \
+                             ORDER BY p.principal_id \
+                             LIMIT $3",
+                        )
+                        .bind(&cursor)
+                        .bind(search.as_deref())
+                        .bind(i64::from(limit) + 1)
+                        .bind(administrative)
+                        .fetch_all(tx.conn())
+                        .await?;
+                        let next_cursor =
+                            (rows.len() > limit as usize).then(|| rows[limit as usize - 1].clone());
+                        rows.truncate(limit as usize);
+                        let mut items = Vec::with_capacity(rows.len());
+                        for id in rows {
+                            items.push(
+                                super::rpc_users::read_user(
+                                    &store,
+                                    tx.conn(),
+                                    &id,
+                                    administrative,
+                                )
+                                .await?,
+                            );
+                        }
+                        Ok(trellis_runtime_apis::__types::CursorPage {
+                            items,
+                            page: trellis_runtime_apis::__types::CursorPageInfo { next_cursor },
                         })
-                        .collect::<Result<Vec<_>, AuthError>>()?;
-                    Ok(trellis_runtime_apis::__types::CursorPage {
-                        items,
-                        page: trellis_runtime_apis::__types::CursorPageInfo { next_cursor },
                     })
                 })
-            })
-            .await
-            .map_err(rpc_error)
+                .await
+                .map_err(rpc_error)
         }
     });
+
     let sessions = store.clone();
     provider.register_sessions_me(move |context, _input| {
         let store = sessions.clone();
@@ -144,68 +161,67 @@ pub(crate) fn register_rpc<P: trellis_rs::generated::ParticipantDescriptor>(
                 .ok_or_else(|| rpc_error(AuthError::Denied))?
                 .caller()
                 .clone();
-            blocking(move || {
-                store.transaction(|connection| {
-                    let now = crate::clock::unix_now();
-                    let principal = super::rpc_policy::read_effective_access(
-                        connection,
-                        &caller.principal_id,
-                        now,
-                    )?
-                    .principal;
-                    let login = if let Some(login) = &caller.login_session_id {
-                        use rusqlite::OptionalExtension;
-                        let row = connection
-                            .query_row(
-                                "SELECT method,provider_id,created_at,expires_at,fresh_until,\
-                            revoked_at FROM auth_login_sessions \
-                            WHERE login_session_id=?1 AND principal_id=?2",
-                                rusqlite::params![login, caller.principal_id],
-                                |row| {
-                                    Ok((
-                                        row.get::<_, String>(0)?,
-                                        row.get::<_, Option<String>>(1)?,
-                                        row.get::<_, i64>(2)?,
-                                        row.get::<_, i64>(3)?,
-                                        row.get::<_, Option<i64>>(4)?,
-                                        row.get::<_, Option<i64>>(5)?,
-                                    ))
-                                },
+            store
+                .transaction("rpc_sessions_me", |tx| {
+                    let caller = caller.clone();
+                    Box::pin(async move {
+                        let now = crate::clock::unix_now();
+                        let principal = super::rpc_policy::read_effective_access(
+                            tx.conn(),
+                            &caller.principal_id,
+                            now,
+                        )
+                        .await?
+                        .principal;
+                        let login = if let Some(login) = &caller.login_session_id {
+                            type LoginRow =
+                                (String, Option<String>, i64, i64, Option<i64>, Option<i64>);
+                            let row: Option<LoginRow> = sqlx::query_as(
+                                "SELECT method, provider_id, created_at, expires_at, \
+                                        fresh_until, revoked_at \
+                                 FROM trellis_platform.login_sessions \
+                                 WHERE login_session_id = $1 AND principal_id = $2",
                             )
-                            .optional()?
-                            .ok_or_else(|| AuthError::NotFound(format!("no sign-in {login}")))?;
-                        let ulid = |value: &str| value.parse().map_err(|_| AuthError::Unavailable);
-                        Some(trellis_runtime_apis::types::AuthLoginSession {
-                            login_session_id: ulid(login)?,
-                            principal_id: ulid(&caller.principal_id)?,
-                            method: row.0.into(),
-                            provider_id: row.1.as_deref().map(ulid).transpose()?,
-                            created_at: super::sqlite::timestamp(row.2)?,
-                            expires_at: super::sqlite::timestamp(row.3)?,
-                            claim_fresh_until: row.4.map(super::sqlite::timestamp).transpose()?,
-                            state: if row.5.is_some() {
-                                trellis_runtime_apis::types::AuthLoginState::Revoked
-                            } else {
-                                trellis_runtime_apis::types::AuthLoginState::Active
-                            },
+                            .bind(login)
+                            .bind(&caller.principal_id)
+                            .fetch_optional(tx.conn())
+                            .await?;
+                            let row = row.ok_or_else(|| {
+                                AuthError::NotFound(format!("no sign-in {login}"))
+                            })?;
+                            let ulid =
+                                |value: &str| value.parse().map_err(|_| AuthError::Unavailable);
+                            Some(trellis_runtime_apis::types::AuthLoginSession {
+                                login_session_id: ulid(login)?,
+                                principal_id: ulid(&caller.principal_id)?,
+                                method: row.0.into(),
+                                provider_id: row.1.as_deref().map(ulid).transpose()?,
+                                created_at: timestamp(row.2)?,
+                                expires_at: timestamp(row.3)?,
+                                claim_fresh_until: row.4.map(timestamp).transpose()?,
+                                state: if row.5.is_some() {
+                                    trellis_runtime_apis::types::AuthLoginState::Revoked
+                                } else {
+                                    trellis_runtime_apis::types::AuthLoginState::Active
+                                },
+                                extra: Default::default(),
+                            })
+                        } else {
+                            None
+                        };
+                        Ok(trellis_runtime_apis::types::AuthSessionsMeResponse {
+                            principal,
+                            login,
+                            authorization_session_id: caller
+                                .authorization_session_id
+                                .parse()
+                                .map_err(|_| AuthError::Unavailable)?,
                             extra: Default::default(),
                         })
-                    } else {
-                        None
-                    };
-                    Ok(trellis_runtime_apis::types::AuthSessionsMeResponse {
-                        principal,
-                        login,
-                        authorization_session_id: caller
-                            .authorization_session_id
-                            .parse()
-                            .map_err(|_| AuthError::Unavailable)?,
-                        extra: Default::default(),
                     })
                 })
-            })
-            .await
-            .map_err(rpc_error)
+                .await
+                .map_err(rpc_error)
         }
     });
 }
@@ -237,7 +253,6 @@ pub(super) fn mutation(
     administration: Option<Administration>,
     input: &impl Serialize,
 ) -> Result<Mutation, AuthError> {
-    // Callers make idempotency keys; only an `IK` one names a mutation.
     let request_id = idempotency_key.to_string();
     trellis_protocol::model::parse_id(
         &request_id,
@@ -350,8 +365,6 @@ pub(super) fn rpc_error(error: AuthError) -> ServerError {
             "Request failed",
         ),
     };
-    // The request loop logs this failure once, under the error ID the caller
-    // receives, with the internal cause the reply leaves out.
     ServerError::DeclaredRpc(
         DeclaredRpcError::new(
             error_type,
@@ -362,36 +375,12 @@ pub(super) fn rpc_error(error: AuthError) -> ServerError {
     )
 }
 
-/// Resolved target store & NATS account for an operator control-plane call.
+/// Resolved tenant-scoped target store & NATS connection for an operator control-plane call.
 pub(crate) struct OperatorTenantTarget {
     pub(crate) tenant_id: String,
-    pub(crate) actor: String,
-    pub(crate) capability: String,
     pub(crate) is_system_admin: bool,
-    pub(crate) root_store: Arc<SqliteAuthorizationStore>,
-    pub(crate) store: Arc<SqliteAuthorizationStore>,
+    pub(crate) store: Arc<PostgresAuthorizationStore>,
     pub(crate) nats: async_nats::Client,
-    pub(crate) cell: Option<Arc<crate::tenant_cells::TenantCell>>,
-}
-
-impl OperatorTenantTarget {
-    /// Runs a synchronous operation against the resolved target store, applying
-    /// the scoped delegated tenant authorization guard when targeting a `TenantCell`.
-    pub(crate) fn run_sync<T>(
-        &self,
-        f: impl FnOnce(&Arc<SqliteAuthorizationStore>) -> Result<T, AuthError>,
-    ) -> Result<T, AuthError> {
-        if self.cell.is_some() {
-            super::administration::with_delegated_tenant_auth(
-                &self.actor,
-                &self.capability,
-                self.is_system_admin,
-                || f(&self.store),
-            )
-        } else {
-            f(&self.store)
-        }
-    }
 }
 
 /// Extracts `tenantId` from either an explicit typed field or `extra["tenantId"]`.
@@ -412,10 +401,12 @@ pub(crate) fn requested_tenant<'a>(
 }
 
 /// Authorizes `actor` for `capability` in `requested_tenant` (defaulting to
-/// `"default"`) and returns either the root target or the active `TenantCell`.
-pub(crate) fn resolve_operator_tenant_capability(
-    root_store: &Arc<SqliteAuthorizationStore>,
-    oauth: &super::OAuthEngine,
+/// `"default"`) and returns a tenant-scoped `PostgresAuthorizationStore`.
+/// Non-administrators or administrators without scope over `requested_tenant`
+/// are refused with `AuthError::Denied`.
+pub(crate) async fn resolve_operator_tenant_capability(
+    root_store: &Arc<PostgresAuthorizationStore>,
+    _oauth: &super::OAuthEngine,
     root_nats: &async_nats::Client,
     actor: &str,
     requested_tenant: Option<&str>,
@@ -424,42 +415,38 @@ pub(crate) fn resolve_operator_tenant_capability(
     let tid = requested_tenant
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("default");
-    let is_system_admin = root_store.read(|conn| {
-        SqliteAuthorizationStore::require_tenant_capability(conn, actor, tid, capability)
-    })?;
-    if tid == "default" || tid == "system" {
-        return Ok(OperatorTenantTarget {
-            tenant_id: tid.to_owned(),
-            actor: actor.to_owned(),
-            capability: capability.to_owned(),
-            is_system_admin,
-            root_store: Arc::clone(root_store),
-            store: Arc::clone(root_store),
-            nats: root_nats.clone(),
-            cell: None,
-        });
+        .unwrap_or(DEFAULT_TENANT_ID);
+    let mut conn = root_store.pool().acquire().await?;
+    let is_system_admin =
+        PostgresAuthorizationStore::require_tenant_capability(&mut conn, actor, tid, capability)
+            .await?;
+    if tid != DEFAULT_TENANT_ID && tid != SYSTEM_TENANT_ID {
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                SELECT 1 FROM trellis_platform.tenants \
+                WHERE tenant_id = $1 AND state = 'active' \
+            )",
+        )
+        .bind(tid)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !active {
+            return Err(AuthError::NotFound(format!("tenant '{tid}' is not active")));
+        }
     }
-    let Some(cell) = oauth.tenant_cells().and_then(|cells| cells.get(tid)) else {
-        return Err(AuthError::NotFound(format!("tenant '{tid}' is not active")));
-    };
-    cell.store.sync_user_from(root_store, actor, None)?;
+    let scoped = Arc::new(root_store.for_tenant(tid));
     Ok(OperatorTenantTarget {
         tenant_id: tid.to_owned(),
-        actor: actor.to_owned(),
-        capability: capability.to_owned(),
         is_system_admin,
-        root_store: Arc::clone(root_store),
-        store: Arc::clone(&cell.store),
-        nats: cell.nats.clone(),
-        cell: Some(cell),
+        store: scoped,
+        nats: root_nats.clone(),
     })
 }
 
 /// Authorizes `actor` for `administration` in `requested_tenant` (defaulting to
-/// `"default"`) and returns either the root target or the active `TenantCell`.
-pub(crate) fn resolve_operator_tenant(
-    root_store: &Arc<SqliteAuthorizationStore>,
+/// `"default"`) and returns a tenant-scoped `PostgresAuthorizationStore`.
+pub(crate) async fn resolve_operator_tenant(
+    root_store: &Arc<PostgresAuthorizationStore>,
     oauth: &super::OAuthEngine,
     root_nats: &async_nats::Client,
     actor: &str,
@@ -474,4 +461,5 @@ pub(crate) fn resolve_operator_tenant(
         requested_tenant,
         administration.capability_id(),
     )
+    .await
 }

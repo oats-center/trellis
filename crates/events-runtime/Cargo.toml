@@ -12,8 +12,7 @@ async-nats.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 base64.workspace = true
-rusqlite.workspace = true
-refinery.workspace = true
+sqlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -22,7 +21,7 @@ tokio.workspace = true
 time.workspace = true
 tracing.workspace = true
 trellis-rs = { path = "../trellis", version = "0.103.1" }
-trellis-runtime-support.workspace = true
+trellis-runtime-support = { workspace = true, features = ["postgres"] }
 trellis-protocol.workspace = true
 trellis-runtime-apis = { path = "../runtime-apis", version = "0.103.1" }
 
@@ -30,6 +29,7 @@ trellis-runtime-apis = { path = "../runtime-apis", version = "0.103.1" }
 tempfile.workspace = true
 trellis-testkit = { path = "../trellis-testkit" }
 trellis-local-nats = { path = "../local-nats" }
+trellis-local-postgres = { path = "../local-postgres", features = ["test-harness"] }
 ulid.workspace = true
 
 [lints]

@@ -2,7 +2,7 @@ use super::*;
 use crate::platform::auth::{
     oauth::{OAuthEngine, OAuthStorage},
     rpc_users,
-    tests::{mutation, open},
+    tests::{mutation, open, open_on_pool},
 };
 use ed25519_dalek::SigningKey;
 use serde_json::json;
@@ -54,24 +54,26 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
 ) {
     let directory = tempfile::tempdir().unwrap();
     let mut now = crate::clock::unix_now();
-    let mut store = open(&directory, SigningKey::from_bytes(&[37; 32]));
+    let mut store = open(&directory, SigningKey::from_bytes(&[37; 32])).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     store.settings.oauth_issuer = origin.clone();
-    store.initialize_issuer(now).unwrap();
+    store.initialize_issuer(now).await.unwrap();
     let principal = store
         .initialize_administrator("admin", None, None, None, now)
+        .await
         .unwrap()
         .principal_id;
     let store = Arc::new(store);
     let storage = OAuthStorage::new(store.clone(), &[19; 32]).unwrap();
-    let engine = Arc::new(OAuthEngine::new(storage).unwrap());
+    let engine = Arc::new(OAuthEngine::new(storage).await.unwrap());
     let avatars = Avatars::new(store.clone()).unwrap();
     let create: AuthUserCreateRequest = serde_json::from_value(
         json!({"username":"photo-owner","displayName":"Photo Owner","idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()}),
     )
     .unwrap();
     let user = rpc_users::create_user(&store, &mutation(&principal, &create), &create, now)
+        .await
         .unwrap()
         .user;
     let owner = user.principal_id.to_string();
@@ -87,36 +89,57 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
         claim_freshness_seconds: 3600,
         expected_revision: 0,
     };
+    let registration_mutation = mutation(&principal, &registration);
     store
-        .transaction(|connection| {
-            store.register_oidc_provider_in_transaction(
-                connection,
-                &mutation(&principal, &registration),
-                &registration,
-                now,
-            )?;
-            SqliteAuthorizationStore::link_oidc_identity_in(
-                connection, &owner, &provider, "subject", now,
-            )?;
-            profiles::ingest(
-                connection,
-                &owner,
-                &provider,
-                "subject",
-                &profiles::VerifiedProfile::from_claims(&json!({
-                    "picture":"https://images.example.com/first.png",
-                    "email":"verified@example.com",
-                    "email_verified":true
-                })),
-                now,
-            )?;
-            Ok(())
+        .transaction("test_avatars_link_and_ingest", |tx| {
+            let store = Arc::clone(&store);
+            let registration = &registration;
+            let registration_mutation = &registration_mutation;
+            let owner = &owner;
+            let provider = &provider;
+            Box::pin(async move {
+                store
+                    .register_oidc_provider_in_transaction(
+                        tx,
+                        registration_mutation,
+                        registration,
+                        now,
+                    )
+                    .await?;
+                PostgresAuthorizationStore::link_oidc_identity_in(
+                    tx.conn(),
+                    owner,
+                    provider,
+                    "subject",
+                    now,
+                )
+                .await?;
+                profiles::ingest(
+                    tx.conn(),
+                    owner,
+                    provider,
+                    "subject",
+                    &profiles::VerifiedProfile::from_claims(&json!({
+                        "picture":"https://images.example.com/first.png",
+                        "email":"verified@example.com",
+                        "email_verified":true
+                    })),
+                    now,
+                )
+                .await?;
+                Ok(())
+            })
         })
+        .await
         .unwrap();
     // An account an administrator created shows its Gravatar until its owner
     // picks a linked provider's picture.
     let revision = store
-        .transaction(|connection| profiles::read(connection, &owner))
+        .transaction("test_avatars_read_revision", |tx| {
+            let owner = &owner;
+            Box::pin(async move { profiles::read(tx.conn(), owner).await })
+        })
+        .await
         .unwrap()
         .revision;
     let choose: AuthUserProfileUpdateRequest = serde_json::from_value(json!({
@@ -125,12 +148,23 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
         "idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
-    rpc_users::update_profile(&store, &mutation(&owner, &choose), &choose, now).unwrap();
+    rpc_users::update_profile(&store, &mutation(&owner, &choose), &choose, now)
+        .await
+        .unwrap();
     let user = store
-        .transaction(|connection| rpc_users::read_user(&store, connection, &owner, true))
+        .transaction("test_avatars_read_user", |tx| {
+            let store = Arc::clone(&store);
+            let owner = &owner;
+            Box::pin(async move { rpc_users::read_user(&store, tx.conn(), owner, true).await })
+        })
+        .await
         .unwrap();
     let profile = store
-        .transaction(|connection| profiles::read(connection, &owner))
+        .transaction("test_avatars_read_profile", |tx| {
+            let owner = &owner;
+            Box::pin(async move { profiles::read(tx.conn(), owner).await })
+        })
+        .await
         .unwrap();
     assert_eq!(
         sources(&profile).len(),
@@ -140,7 +174,12 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
     let url = user.avatar_url.unwrap();
     now = crate::clock::unix_now();
     let encoded = url.rsplit('/').next().unwrap();
-    let token = store.avatar_signer.get().unwrap().verify(encoded).unwrap();
+    let token = store
+        .avatar_signer()
+        .get()
+        .unwrap()
+        .verify(encoded)
+        .unwrap();
     let source = sources(&profile).remove(0);
     let fallback = sources(&profile).remove(1);
     avatars.save(&token, &source, Err(()), now).await.unwrap();
@@ -152,15 +191,17 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
         matches!(avatars.get(encoded, now).await, Ok(None)),
         "negative caches do not trigger another outbound fetch"
     );
-    let without_image = |store: &SqliteAuthorizationStore| {
-        store
-            .transaction(|connection| rpc_users::read_user(store, connection, &owner, true))
-            .unwrap()
-            .avatar_url
-    };
+    let without_image = store
+        .transaction("test_avatars_without_image", |tx| {
+            let store = Arc::clone(&store);
+            let owner = &owner;
+            Box::pin(async move { rpc_users::read_user(&store, tx.conn(), owner, true).await })
+        })
+        .await
+        .unwrap()
+        .avatar_url;
     assert_eq!(
-        without_image(&store),
-        None,
+        without_image, None,
         "with every source known to have no image, clients get no URL to request"
     );
     assert!(avatars
@@ -218,7 +259,8 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
         Some(bytes.to_vec()),
         "the same URL keeps serving the retained sanitized image a day later"
     );
-    let reopened = Arc::new(open(&directory, SigningKey::from_bytes(&[37; 32])));
+    let reopened =
+        Arc::new(open_on_pool(store.pool().clone(), SigningKey::from_bytes(&[37; 32]), 1).await);
     let retained_custody = OAuthStorage::new(reopened.clone(), &[19; 32]).unwrap();
     assert_eq!(
         Avatars::new(reopened.clone())
@@ -231,7 +273,8 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
     );
     drop(retained_custody);
     drop(reopened);
-    let mut disabled = open(&directory, SigningKey::from_bytes(&[37; 32]));
+    let mut disabled =
+        open_on_pool(store.pool().clone(), SigningKey::from_bytes(&[37; 32]), 1).await;
     disabled.settings.avatar_external_fetch_enabled = false;
     let disabled = Arc::new(disabled);
     let disabled_custody = OAuthStorage::new(disabled.clone(), &[19; 32]).unwrap();
@@ -246,7 +289,12 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
         "operator disable fences already cached remote images"
     );
     assert!(disabled
-        .transaction(|connection| rpc_users::read_user(&disabled, connection, &owner, true))
+        .transaction("test_avatars_disabled_read", |tx| {
+            let disabled = Arc::clone(&disabled);
+            let owner = &owner;
+            Box::pin(async move { rpc_users::read_user(&disabled, tx.conn(), owner, true).await })
+        })
+        .await
         .unwrap()
         .avatar_url
         .is_none());
@@ -314,6 +362,7 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
         }))
         .unwrap();
         revision = rpc_users::update_user(&store, &mutation(&principal, &update), &update, now)
+            .await
             .unwrap()
             .user
             .account
@@ -332,7 +381,9 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
         "idempotencyKey":trellis_protocol::model::IdKind::IdempotencyKey.generate()
     }))
     .unwrap();
-    rpc_users::update_profile(&store, &mutation(&owner, &changed), &changed, now + 1).unwrap();
+    rpc_users::update_profile(&store, &mutation(&owner, &changed), &changed, now + 1)
+        .await
+        .unwrap();
     assert_eq!(
         http.get(&url).send().await.unwrap().status(),
         404,
@@ -341,29 +392,39 @@ async fn cached_image_delivery_is_bound_to_profile_and_installation_without_remo
     shutdown.cancel();
     server.await.unwrap().unwrap();
     app_server.await.unwrap().unwrap();
+    let pool = store.pool().clone();
     drop(engine);
     drop(store);
-    let store = open(&directory, SigningKey::from_bytes(&[37; 32]));
+    let store = open_on_pool(pool, SigningKey::from_bytes(&[37; 32]), 1).await;
     assert_eq!(
         store
-            .transaction(|connection| profiles::read(connection, &owner))
+            .transaction("test_avatars_reopened_profile", |tx| {
+                let owner = &owner;
+                Box::pin(async move { profiles::read(tx.conn(), owner).await })
+            })
+            .await
             .unwrap()
             .display_name,
         "Renamed owner"
     );
 }
 
-#[test]
-fn any_email_falls_back_to_its_official_gravatar_after_the_chosen_picture() {
+#[tokio::test]
+async fn any_email_falls_back_to_its_official_gravatar_after_the_chosen_picture() {
     let directory = tempfile::tempdir().unwrap();
-    let store = open(&directory, SigningKey::from_bytes(&[37; 32]));
-    store.initialize_issuer(1).unwrap();
+    let store = open(&directory, SigningKey::from_bytes(&[37; 32])).await;
+    store.initialize_issuer(1).await.unwrap();
     let principal = store
         .initialize_administrator("admin", None, None, None, 1)
+        .await
         .unwrap()
         .principal_id;
     let mut profile = store
-        .transaction(|connection| profiles::read(connection, &principal))
+        .transaction("test_avatars_gravatar_read", |tx| {
+            let principal = &principal;
+            Box::pin(async move { profiles::read(tx.conn(), principal).await })
+        })
+        .await
         .unwrap();
     assert!(sources(&profile).is_empty());
     // A typed-in, unverified email still has its Gravatar.

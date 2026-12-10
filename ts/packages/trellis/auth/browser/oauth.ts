@@ -23,6 +23,62 @@ import {
   type RuntimeAuthorizationTrust,
 } from "../authority.ts";
 
+/** Signed session authority extension naming the session's active workspace tenant. */
+export const TENANT_EXTENSION = "trellis.tenant.v1";
+
+/**
+ * Extracts the active workspace tenant ID from a signed session authority's
+ * `trellis.tenant.v1` extension, supporting both `{ tenantId }` objects and
+ * plain string values.
+ */
+export function parseTenantExtension(
+  extensions: Readonly<Record<string, unknown>> | undefined,
+): string | undefined {
+  const raw = extensions?.[TENANT_EXTENSION];
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed || undefined;
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const record = raw as Record<string, unknown>;
+    const value =
+      typeof record.tenantId === "string"
+        ? record.tenantId
+        : typeof record.tenant_id === "string"
+          ? record.tenant_id
+          : undefined;
+    const trimmed = value?.trim();
+    return trimmed || undefined;
+  }
+  return undefined;
+}
+
+function admissionTransportAudience(
+  admissionJson: string,
+  fallback: string,
+): string {
+  try {
+    const parsed: unknown = JSON.parse(admissionJson);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const credential = (parsed as { credential?: unknown }).credential;
+      if (
+        credential &&
+        typeof credential === "object" &&
+        !Array.isArray(credential)
+      ) {
+        const audience = (credential as { transportAudience?: unknown })
+          .transportAudience;
+        if (typeof audience === "string" && audience.length > 0) {
+          return audience;
+        }
+      }
+    }
+  } catch {
+    // Signature verification below rejects malformed admission JSON.
+  }
+  return fallback;
+}
+
 const metadataSchema = z.object({
   issuer: z.string().url(),
   authorization_endpoint: z.string().url(),
@@ -53,6 +109,7 @@ const tokenSchema = z.object({
   refresh_token: z.string().min(1),
   expires_in: z.number().int().positive(),
   trellis_admission: z.string().min(1),
+  trellis_tenant_id: z.string().min(1).optional(),
   authorization_details: z
     .array(
       z.object({
@@ -81,6 +138,8 @@ export type BrowserOAuthAdmission = {
     typeof tokenSchema
   >["authorization_details"];
   readonly metadata: BrowserOAuthMetadata;
+  /** Active workspace tenant ID reported by the token response, when present. */
+  readonly tenantId?: string;
 };
 /** Generated application selection, not uploaded participant IDL. */
 export type BrowserCapabilityRequest = {
@@ -108,6 +167,9 @@ export class BrowserOAuthClient {
   // The user this document signed in as. Another tab can rebind a lapsed
   // stored session to someone else; this document never follows it.
   #principal?: string;
+  // The active workspace tenant ID reported by token metadata or signed
+  // `trellis.tenant.v1` session authority extensions.
+  #tenantId?: string;
   // Discovery read while opening. The refresh a page load starts with
   // authenticates it instead of reading the same document again.
   #discovered?: { metadata: BrowserOAuthMetadata; at: number };
@@ -224,6 +286,11 @@ export class BrowserOAuthClient {
     }
   }
 
+  /** Active workspace tenant ID from the latest token exchange or authority, if known. */
+  get activeTenantId(): string | undefined {
+    return this.#tenantId ?? this.store.grant?.tenantId;
+  }
+
   /** Revoke this app's refresh family and clear custody; does not log out of the Portal. */
   async revoke(): Promise<Result<void, AuthError>> {
     return this.store.clear(async (token) => {
@@ -253,12 +320,18 @@ export class BrowserOAuthClient {
    * With `extendGrant`, approval widens that grant of this app instead of
    * creating another, so its live session gains what the user approves. With
    * `askAgain`, the approval page also asks about choices the user declined
-   * before, which sign-in otherwise leaves declined without asking.
+   * before, which sign-in otherwise leaves declined without asking. With
+   * `prompt: "select_account"`, the Portal lets the signed-in user choose
+   * another workspace tenant or account.
    */
   async authorize(
     redirectUri: string,
     capabilities: BrowserCapabilityRequest,
-    options: { extendGrant?: string; askAgain?: boolean } = {},
+    options: {
+      extendGrant?: string;
+      askAgain?: boolean;
+      prompt?: "consent" | "login" | "select_account";
+    } = {},
   ): Promise<Result<string, AuthError>> {
     try {
       const redirect = new URL(redirectUri);
@@ -291,6 +364,8 @@ export class BrowserOAuthClient {
           createdAt: Date.now(),
         }),
       );
+      const prompt =
+        options.prompt ?? (options.askAgain ? "consent" : undefined);
       const url = new URL(this.metadata.authorization_endpoint);
       url.search = new URLSearchParams({
         response_type: "code",
@@ -309,7 +384,7 @@ export class BrowserOAuthClient {
           },
         ]),
         ...(options.extendGrant ? { trellis_grant: options.extendGrant } : {}),
-        ...(options.askAgain ? { prompt: "consent" } : {}),
+        ...(prompt ? { prompt } : {}),
       }).toString();
       return ok(url.href);
     } catch {
@@ -441,6 +516,17 @@ export class BrowserOAuthClient {
   async bindOwner(owner: SessionAuthorityOwner): Promise<void> {
     await this.store.retainTrust(owner);
     this.#owner = owner;
+    try {
+      const lease = owner.own();
+      try {
+        const tenantId = parseTenantExtension(lease.authority.extensions);
+        if (tenantId) this.#tenantId = tenantId;
+      } finally {
+        lease.release();
+      }
+    } catch {
+      // Authority may not yet be installed when binding.
+    }
   }
 
   #pendingKey(): string {
@@ -569,11 +655,15 @@ export class BrowserOAuthClient {
       // Recheck the authenticated chain after network I/O; an issuer retired
       // while the request was in flight must not mint a newly installed grant.
       if (this.#owner) await this.store.retainTrust(this.#owner);
+      const targetAudience = admissionTransportAudience(
+        token.trellis_admission,
+        this.store.trust.account,
+      );
       const verified = await verifyAdmission({
         admission: token.trellis_admission,
         transportPublicKey: nkeyTransportPublicKey(auth.sessionNkey),
         nowUnixSeconds: () => auth.currentIat(),
-        trust: () => this.store.trust,
+        trust: () => ({ ...this.store.trust, account: targetAudience }),
         refreshTrust: async () => await this.#prepareTrust(),
       });
       if (!verified.ok)
@@ -598,11 +688,16 @@ export class BrowserOAuthClient {
           grant &&
           (body.principalId !== grant.principalId ||
             body.oauthGrantId !== grant.oauthGrantId ||
-            body.loginSessionId !== grant.loginSessionId))
+            body.loginSessionId !== grant.loginSessionId ||
+            (grant.transportAudience !== undefined &&
+              body.transportAudience !== grant.transportAudience)))
       )
         return err(new AuthError({ reason: "OAuthRecoveryRequired" }));
       // A new sign-in as someone else takes over a stored session only once
       // that session can no longer renew; a live one stays its user's.
+      // Re-authorizing as the SAME principal (for example via
+      // `prompt=select_account` to switch workspace tenants) is allowed even
+      // when the grant ID or tenant transport audience changes.
       if (
         !refresh &&
         grant &&
@@ -611,6 +706,11 @@ export class BrowserOAuthClient {
       )
         return err(new AuthError({ reason: "OAuthAccountChanged" }));
       this.#principal = body.principalId;
+      if (token.trellis_tenant_id !== undefined) {
+        this.#tenantId = token.trellis_tenant_id;
+      } else if (!refresh) {
+        this.#tenantId = undefined;
+      }
       return ok({
         value: {
           auth,
@@ -622,6 +722,9 @@ export class BrowserOAuthClient {
           expiresIn: token.expires_in,
           authorizationDetails: token.authorization_details,
           metadata: this.metadata,
+          ...(token.trellis_tenant_id !== undefined
+            ? { tenantId: token.trellis_tenant_id }
+            : {}),
         },
         refreshToken: token.refresh_token,
       });

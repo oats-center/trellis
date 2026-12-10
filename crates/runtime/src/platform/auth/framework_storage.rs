@@ -2,14 +2,16 @@
 
 use std::sync::Arc;
 
-use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use trellis_protocol::ApiSurfaceKind;
 
 use super::{
-    authorization_sessions::ProviderImplementation,
-    sqlite::{decode, digest, json, AuthError, SqliteAuthorizationStore},
+    deployments::DeploymentBinding,
+    postgres::{digest, AuthError, PostgresAuthorizationStore},
 };
+
+/// Lease duration in seconds for the cross-replica `preparing_operations` fence.
+const PREPARING_LEASE_SECONDS: i64 = 120;
 
 /// Committed framework storage; these are not participant-declared resources.
 #[derive(Deserialize, Serialize)]
@@ -40,65 +42,27 @@ fn marker(deployment: &str, object_store: bool) -> String {
     )
 }
 
-/// Marks a deployment's Operation storage as being prepared until dropped.
-///
-/// Preparation checks that the deployment is active, then creates its
-/// buckets, then checks again. A removal can commit in between, and its
-/// deletion could then find no buckets and finish before they are created, so
-/// [`delete_operations`] waits while this is held. Removal is final, so a
-/// preparation that starts after the removal commits creates nothing. A server
-/// that stops mid-preparation holds nothing after it starts again, and the
-/// removal's deletion, retried until done, finds what was created.
-struct Preparing<'a> {
-    store: &'a SqliteAuthorizationStore,
-    deployment: &'a str,
-}
-
-impl<'a> Preparing<'a> {
-    fn start(store: &'a SqliteAuthorizationStore, deployment: &'a str) -> Self {
-        *store
-            .preparing_operations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(deployment.to_owned())
-            .or_default() += 1;
-        Self { store, deployment }
-    }
-}
-
-impl Drop for Preparing<'_> {
-    fn drop(&mut self) {
-        let mut preparing = self
-            .store
-            .preparing_operations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = preparing.get_mut(self.deployment) {
-            *count -= 1;
-            if *count == 0 {
-                preparing.remove(self.deployment);
-            }
-        }
-    }
-}
-
 /// Delete the Operation storage Trellis made for a removed deployment: its
 /// Operation records and staged uploads. A bucket already gone counts as
 /// deleted; one Trellis did not make is left in place. While the deployment's
-/// storage is still being prepared this fails, to be retried, so a bucket
-/// created after the removal is not left behind.
+/// storage is still being prepared on any replica this fails, to be retried,
+/// so a bucket created after the removal is not left behind.
 pub(super) async fn delete_operations(
-    store: &SqliteAuthorizationStore,
+    store: &PostgresAuthorizationStore,
     operational: &async_nats::Client,
     deployment: &str,
 ) -> Result<(), AuthError> {
     use async_nats::jetstream::context::GetStreamErrorKind;
-    if store
-        .preparing_operations
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains_key(deployment)
-    {
+    let now = crate::clock::unix_now();
+    let preparing_until: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT preparing_operations_until \
+         FROM trellis_platform.deployments \
+         WHERE deployment_id = $1",
+    )
+    .bind(deployment)
+    .fetch_optional(store.pool())
+    .await?;
+    if preparing_until.flatten().is_some_and(|until| until > now) {
         return Err(AuthError::Unavailable);
     }
     let mut jetstream = async_nats::jetstream::new(operational.clone());
@@ -112,7 +76,7 @@ pub(super) async fn delete_operations(
                 if matches!(
                     error.kind(),
                     GetStreamErrorKind::JetStream(error)
-                        if error.error_code()==async_nats::jetstream::ErrorCode::STREAM_NOT_FOUND
+                        if error.error_code() == async_nats::jetstream::ErrorCode::STREAM_NOT_FOUND
                 ) =>
             {
                 continue;
@@ -139,74 +103,139 @@ pub(super) async fn delete_operations(
 
 /// Provision existing Operation storage before admitting an implemented provider.
 pub(super) async fn materialize_operations(
-    store: &Arc<SqliteAuthorizationStore>,
+    store: &Arc<PostgresAuthorizationStore>,
     operational: &async_nats::Client,
     deployment: &str,
     now: i64,
 ) -> Result<(), AuthError> {
-    // Held from before the first check until the last.
-    let _preparing = Preparing::start(store, deployment);
-    let selected = deployment.to_owned();
+    let token = ulid::Ulid::generate().to_string();
+    let lease_until = now.saturating_add(PREPARING_LEASE_SECONDS);
+    let result =
+        materialize_operations_fenced(store, operational, deployment, &token, lease_until, now)
+            .await;
+    // Always release the cross-replica preparation fence when this replica finishes.
+    let _ = sqlx::query(
+        "UPDATE trellis_platform.deployments \
+         SET preparing_operations_token = NULL, \
+             preparing_operations_until = NULL \
+         WHERE deployment_id = $1 \
+           AND preparing_operations_token = $2",
+    )
+    .bind(deployment)
+    .bind(&token)
+    .execute(store.pool())
+    .await;
+    result
+}
+
+async fn materialize_operations_fenced(
+    store: &Arc<PostgresAuthorizationStore>,
+    operational: &async_nats::Client,
+    deployment: &str,
+    token: &str,
+    lease_until: i64,
+    now: i64,
+) -> Result<(), AuthError> {
     let plan = store
-        .transaction_blocking(move |connection| {
-            let deployment = selected.as_str();
-            let (participant, installed_revision, binding_revision, implementations): (
-                String,
-                u64,
-                u64,
-                String,
-            ) = connection.query_row(
-                "SELECT d.participant_id,b.installed_revision,b.revision,\
-            b.provided_apis_json \
-            FROM auth_deployment_bindings b \
-            JOIN auth_deployments d USING(deployment_id) \
-            WHERE d.deployment_id=?1 \
-            AND d.state='active' \
-            AND EXISTS(SELECT 1 \
-            FROM auth_instances i \
-            JOIN auth_principals p ON p.principal_id=i.principal_id \
-            WHERE i.deployment_id=b.deployment_id \
-            AND i.state='active' \
-            AND p.state='active')",
-                [deployment],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?;
-            let implementations: Vec<ProviderImplementation> = decode(&implementations)?;
-            if !implementations.iter().any(|implementation| {
-                implementation
-                    .implemented_actions
-                    .iter()
-                    .any(|action| action.kind == ApiSurfaceKind::Operation)
-            }) {
-                return Ok(None);
-            }
-            // An admission must not use an earlier preparation while this startup
-            // owner is checking durable, externally persisted storage ownership.
-            let materialized: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 \
-            FROM auth_resource_binding_evidence \
-            WHERE owner_kind='deployment' \
-            AND owner_id=?1 AND resource_kind='framework_operation')",
-                [deployment],
-                |row| row.get(0),
-            )?;
-            connection.execute(
-                "UPDATE auth_resource_binding_evidence \
-            SET state='unavailable' \
-            WHERE owner_kind='deployment' \
-            AND owner_id=?1 AND participant_id=?2 \
-            AND resource_kind='framework_operation'",
-                params![deployment, participant],
-            )?;
-            Ok(Some((
-                participant,
-                installed_revision,
-                binding_revision,
-                materialized,
-            )))
+        .transaction("materialize_operations_plan", |tx| {
+            let deployment = deployment.to_owned();
+            let token = token.to_owned();
+            Box::pin(async move {
+                type DeploymentPlanRow = (
+                    String,
+                    String,
+                    Option<i64>,
+                    Option<i64>,
+                    Option<serde_json::Value>,
+                );
+                let row: Option<DeploymentPlanRow> = sqlx::query_as(
+                    "SELECT d.tenant_id, d.participant_id, d.binding_installed_revision, \
+                            d.binding_revision, d.binding_json \
+                     FROM trellis_platform.deployments d \
+                     WHERE d.deployment_id = $1 \
+                       AND d.state = 'active' \
+                       AND EXISTS( \
+                           SELECT 1 \
+                           FROM trellis_platform.instances i \
+                           JOIN trellis_platform.principals p ON p.principal_id = i.principal_id \
+                           WHERE i.deployment_id = d.deployment_id \
+                             AND i.state = 'active' \
+                             AND p.state = 'active' \
+                       )",
+                )
+                .bind(&deployment)
+                .fetch_optional(tx.conn())
+                .await?;
+                let (tenant_id, participant, installed_revision, binding_revision, binding_json) =
+                    row.ok_or_else(|| {
+                        AuthError::NotFound(format!("no active deployment {deployment}"))
+                    })?;
+                let installed_revision = installed_revision.ok_or(AuthError::Denied)?;
+                let binding_revision = binding_revision.ok_or(AuthError::Denied)?;
+                let binding: DeploymentBinding =
+                    serde_json::from_value(binding_json.ok_or(AuthError::Denied)?)?;
+                if !binding.provided_apis.iter().any(|implementation| {
+                    implementation
+                        .implemented_actions
+                        .iter()
+                        .any(|action| action.kind == ApiSurfaceKind::Operation)
+                }) {
+                    return Ok(None);
+                }
+                // Record the cross-replica preparing fence before creating any buckets.
+                sqlx::query(
+                    "UPDATE trellis_platform.deployments \
+                     SET preparing_operations_token = $2, \
+                         preparing_operations_until = $3 \
+                     WHERE deployment_id = $1",
+                )
+                .bind(&deployment)
+                .bind(&token)
+                .bind(lease_until)
+                .execute(tx.conn())
+                .await?;
+                // An admission must not use an earlier preparation while this startup
+                // owner is checking durable, externally persisted storage ownership.
+                let materialized: bool = sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                         SELECT 1 \
+                         FROM trellis_platform.resource_binding_evidence \
+                         WHERE tenant_id = $1 \
+                           AND owner_kind = 'deployment' \
+                           AND owner_id = $2 \
+                           AND resource_kind = 'framework_operation' \
+                     )",
+                )
+                .bind(&tenant_id)
+                .bind(&deployment)
+                .fetch_one(tx.conn())
+                .await?;
+                sqlx::query(
+                    "UPDATE trellis_platform.resource_binding_evidence \
+                     SET state = 'unavailable' \
+                     WHERE tenant_id = $1 \
+                       AND owner_kind = 'deployment' \
+                       AND owner_id = $2 \
+                       AND participant_id = $3 \
+                       AND resource_kind = 'framework_operation'",
+                )
+                .bind(&tenant_id)
+                .bind(&deployment)
+                .bind(&participant)
+                .execute(tx.conn())
+                .await?;
+                Ok(Some((
+                    tenant_id,
+                    participant,
+                    installed_revision,
+                    binding_revision,
+                    materialized,
+                )))
+            })
         })
         .await?;
-    let Some((participant, installed_revision, binding_revision, materialized)) = plan else {
+    let Some((tenant_id, participant, installed_revision, binding_revision, materialized)) = plan
+    else {
         return Ok(());
     };
     let bindings = OperationStorage::of(deployment);
@@ -222,7 +251,7 @@ pub(super) async fn materialize_operations(
                 if matches!(
                     error.kind(),
                     async_nats::jetstream::context::GetStreamErrorKind::JetStream(error)
-                        if error.error_code()==async_nats::jetstream::ErrorCode::STREAM_NOT_FOUND
+                        if error.error_code() == async_nats::jetstream::ErrorCode::STREAM_NOT_FOUND
                 ) =>
             {
                 if materialized {
@@ -297,47 +326,60 @@ pub(super) async fn materialize_operations(
                 .map_err(|error| AuthError::Broker(error.to_string()))?;
         }
     }
-    let selected = deployment.to_owned();
+    let binding_id = digest(&("framework_operation", deployment))?;
+    let actual_json = serde_json::to_value(&bindings)?;
     store
-        .transaction_blocking(move |connection| {
-            let deployment = selected.as_str();
-            let current: Option<(u64, u64)> = connection
-                .query_row(
-                    "SELECT b.installed_revision,b.revision \
-                FROM auth_deployment_bindings b \
-                JOIN auth_deployments d USING(deployment_id) \
-                WHERE b.deployment_id=?1 \
-                AND d.state='active'",
-                    [deployment],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+        .transaction("materialize_operations_commit", |tx| {
+            let deployment = deployment.to_owned();
+            let tenant_id = tenant_id.clone();
+            let participant = participant.clone();
+            let binding_id = binding_id.clone();
+            let actual_json = actual_json.clone();
+            Box::pin(async move {
+                let current: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+                    "SELECT binding_installed_revision, binding_revision \
+                     FROM trellis_platform.deployments \
+                     WHERE deployment_id = $1 \
+                       AND state = 'active'",
                 )
-                .optional()?;
-            if current != Some((installed_revision, binding_revision)) {
-                return Err(AuthError::Conflict(format!(
-                    "deployment {deployment} changed while Trellis was preparing its storage; try \
-                    again"
-                )));
-            }
-            connection.execute(
-                "INSERT INTO auth_resource_binding_evidence(owner_kind,owner_id,\
-            participant_id,installed_revision,resource_kind,local_name,binding_id,\
-            provider_identity,actual_json,state,materialized_at) \
-            VALUES('deployment',?1,?2,?3,'framework_operation','operations',?4,?1,\
-            ?5,'available',?6) \
-            ON CONFLICT(owner_kind,owner_id,participant_id,installed_revision,\
-            resource_kind,local_name) \
-            DO UPDATE SET actual_json=excluded.actual_json,state='available',\
-            materialized_at=excluded.materialized_at",
-                params![
-                    deployment,
-                    participant,
-                    installed_revision,
-                    digest(&("framework_operation", deployment))?,
-                    json(&bindings)?,
-                    now
-                ],
-            )?;
-            Ok(())
+                .bind(&deployment)
+                .fetch_optional(tx.conn())
+                .await?;
+                if current != Some((Some(installed_revision), Some(binding_revision))) {
+                    return Err(AuthError::Conflict(format!(
+                        "deployment {deployment} changed while Trellis was preparing its storage; try \
+                        again"
+                    )));
+                }
+                sqlx::query(
+                    "INSERT INTO trellis_platform.resource_binding_evidence ( \
+                         tenant_id, owner_kind, owner_id, participant_tenant_id, participant_id, \
+                         installed_revision, resource_kind, local_name, binding_id, \
+                         provider_identity, actual_json, state, materialized_at \
+                     ) \
+                     VALUES ( \
+                         $1, 'deployment', $2, $1, $3, $4, 'framework_operation', 'operations', \
+                         $5, $2, $6, 'available', $7 \
+                     ) \
+                     ON CONFLICT ( \
+                         tenant_id, owner_kind, owner_id, participant_id, installed_revision, \
+                         resource_kind, local_name \
+                     ) \
+                     DO UPDATE SET actual_json = EXCLUDED.actual_json, \
+                                   state = 'available', \
+                                   materialized_at = EXCLUDED.materialized_at",
+                )
+                .bind(&tenant_id)
+                .bind(&deployment)
+                .bind(&participant)
+                .bind(installed_revision)
+                .bind(&binding_id)
+                .bind(&actual_json)
+                .bind(now)
+                .execute(tx.conn())
+                .await?;
+                Ok(())
+            })
         })
         .await
 }

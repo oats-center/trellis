@@ -1,0 +1,117 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                SELECT\n                    bucket_start_ns,\n                    check_name,\n                    sample_count,\n                    ok_count,\n                    degraded_count,\n                    failed_count,\n                    latency_sum_ms,\n                    latency_max_ms\n                FROM trellis_health.health_check_metric_buckets\n                WHERE tenant_id = $1\n                  AND participant_kind = $2\n                  AND contract_id = $3\n                  AND instance_id = $4\n                  AND bucket_start_ns >= $5\n                  AND bucket_start_ns < $6\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "bucket_start_ns",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_check_metric_buckets",
+            "name": "bucket_start_ns"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "check_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_check_metric_buckets",
+            "name": "check_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "sample_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_check_metric_buckets",
+            "name": "sample_count"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "ok_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_check_metric_buckets",
+            "name": "ok_count"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "degraded_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_check_metric_buckets",
+            "name": "degraded_count"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "failed_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_check_metric_buckets",
+            "name": "failed_count"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "latency_sum_ms",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_check_metric_buckets",
+            "name": "latency_sum_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "latency_max_ms",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_check_metric_buckets",
+            "name": "latency_max_ms"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "9c53a1ad47429c5de55cd743bcf27c3ee86f949f4d6bd077ccb599852aad2d6d"
+}

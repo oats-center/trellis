@@ -14,7 +14,6 @@ use oauth_as::{
     jwt::{EcdsaP256Key, JwsSigner},
     server::TokenRequest,
 };
-use rusqlite::OptionalExtension;
 use sha2::{Digest as _, Sha256};
 use trellis_runtime_apis::__types::trellis::{
     AuthOAuthClientSignUp, AuthOAuthClientSignUpUpdateRequest, AuthRevision, AuthRolePutRequest,
@@ -23,7 +22,7 @@ use trellis_runtime_apis::__types::trellis::{
 
 #[tokio::test]
 async fn managed_client_updates_select_flows_and_redeem_native_and_browser_codes() {
-    let mut f = fixture();
+    let mut f = fixture().await;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -35,8 +34,9 @@ async fn managed_client_updates_select_flows_and_redeem_native_and_browser_codes
         expires_at: None,
     };
     crate::platform::auth::tests::apply_policy(&f.store, &mutation(&f.admin, &grant), &grant, now)
+        .await
         .unwrap();
-    let guest = f.store.create_portal_session(now).unwrap();
+    let guest = f.store.create_portal_session(now).await.unwrap();
     let login = f
         .store
         .portal_local_login(
@@ -47,13 +47,16 @@ async fn managed_client_updates_select_flows_and_redeem_native_and_browser_codes
             &trellis_protocol::model::IdKind::Request.generate(),
             now,
         )
+        .await
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     Arc::get_mut(&mut f.store).unwrap().settings.oauth_issuer = origin.clone();
     let authority = f.store;
     let engine = Arc::new(
-        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[13; 32]).unwrap()).unwrap(),
+        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[13; 32]).unwrap())
+            .await
+            .unwrap(),
     );
     let router = super::super::oauth::router(engine.clone(), vec!["nats://127.0.0.1:4222".into()]);
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -94,7 +97,8 @@ async fn managed_client_updates_select_flows_and_redeem_native_and_browser_codes
                     &mutation(&f.admin, &input),
                     &input,
                     now
-                ),
+                )
+                .await,
                 Err(AuthError::Invalid(_))
             ));
             // Kind fixes credential binding semantics; use a separate browser
@@ -108,6 +112,7 @@ async fn managed_client_updates_select_flows_and_redeem_native_and_browser_codes
             &input,
             now,
         )
+        .await
         .unwrap();
         revision = updated.client.revision.0 .0;
         let key = EcdsaP256Key::generate("managed-client");
@@ -210,6 +215,7 @@ async fn managed_client_updates_select_flows_and_redeem_native_and_browser_codes
                 .unwrap()
                 .as_secs() as i64,
         )
+        .await
         .unwrap();
         assert_eq!(issued.authority.unsigned.principal_id.to_string(), f.admin);
     }
@@ -220,7 +226,7 @@ async fn managed_client_updates_select_flows_and_redeem_native_and_browser_codes
 #[tokio::test]
 async fn cimd_client_cannot_receive_administrative_delegation_from_a_privileged_user() {
     use oauth_as::cimd::{CimdPolicy, ClientIdUrl, ValidatedClientIdDocument};
-    let f = fixture();
+    let f = fixture().await;
     let client_id = "https://public.example/client.json";
     // Public metadata cannot assert an Auth-owned companion enrollment binding.
     let metadata = serde_json::json!({
@@ -248,22 +254,31 @@ async fn cimd_client_cannot_receive_administrative_delegation_from_a_privileged_
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
+    let tenant_id = f.store.tenant_id().to_owned();
+    let admin_id = f.admin.clone();
     let login = f
         .store
-        .transaction(|connection| {
-            SqliteAuthorizationStore::record_verified_login_in(
-                connection,
-                &VerifiedLogin {
-                    principal_id: f.admin.clone(),
-                    provider_id: None,
-                    upstream_issuer: None,
-                    upstream_subject: None,
-                    verified_claims: None,
-                    expires_at: now + 3600,
-                },
-                now,
-            )
+        .transaction("test_record_verified_login", |tx| {
+            let tenant_id = tenant_id.clone();
+            let admin_id = admin_id.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::record_verified_login_in(
+                    tx,
+                    &tenant_id,
+                    &VerifiedLogin {
+                        principal_id: admin_id,
+                        provider_id: None,
+                        upstream_issuer: None,
+                        upstream_subject: None,
+                        verified_claims: None,
+                        expires_at: now + 3600,
+                    },
+                    now,
+                )
+                .await
+            })
         })
+        .await
         .unwrap();
     let mut approval = grant_request(&f.admin, &login, &f.read, &f.write, now);
     approval.client_id = client_id.into();
@@ -271,20 +286,19 @@ async fn cimd_client_cannot_receive_administrative_delegation_from_a_privileged_
     approval.selection.optional.clear();
     approval.approved.clear();
     let storage = OAuthStorage::new(f.store, &[17; 32]).unwrap();
-    storage.install_client_document(&document).unwrap();
+    storage.install_client_document(&document).await.unwrap();
     // The same installed CIMD client works for ordinary consent, ruling out an
     // unrelated metadata, login or binding failure as the reason for denial.
     let grant = storage
         .authority
         .approve_grant(&mutation(&f.admin, &approval), &approval, now)
+        .await
         .unwrap();
     let mut admission = f.admission.clone();
-    admission.refresh_family_id = Some(crate::platform::auth::tests::oauth_family(
-        &storage.authority,
-        &grant,
-        now,
-        now + 3600,
-    ));
+    admission.refresh_family_id = Some(
+        crate::platform::auth::tests::oauth_family(&storage.authority, &grant, now, now + 3600)
+            .await,
+    );
     admission.credential = Credential::OAuthGrant(grant);
     let manage = crate::platform::auth::Administration::ManagePrincipals.capability_id();
     assert!(!crate::platform::auth::tests::issue_authority(
@@ -293,6 +307,7 @@ async fn cimd_client_cannot_receive_administrative_delegation_from_a_privileged_
         None,
         now
     )
+    .await
     .unwrap()
     .authority
     .unsigned
@@ -305,7 +320,8 @@ async fn cimd_client_cannot_receive_administrative_delegation_from_a_privileged_
     assert!(matches!(
         storage
             .authority
-            .approve_grant(&mutation(&f.admin, &approval), &approval, now),
+            .approve_grant(&mutation(&f.admin, &approval), &approval, now)
+            .await,
         Err(AuthError::Denied)
     ));
 }
@@ -317,28 +333,37 @@ async fn provisional_client_capacity_recovers_without_breaking_an_approved_refre
         client::ClientId,
         store::Storage as _,
     };
-    let f = fixture();
+    let f = fixture().await;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
     let key = EcdsaP256Key::generate("cimd-custody");
+    let tenant_id = f.store.tenant_id().to_owned();
+    let principal_id = f.principal.clone();
     let login = f
         .store
-        .transaction(|connection| {
-            SqliteAuthorizationStore::record_verified_login_in(
-                connection,
-                &VerifiedLogin {
-                    principal_id: f.principal.clone(),
-                    provider_id: None,
-                    upstream_issuer: None,
-                    upstream_subject: None,
-                    verified_claims: None,
-                    expires_at: now + 3600,
-                },
-                now,
-            )
+        .transaction("test_record_verified_login", |tx| {
+            let tenant_id = tenant_id.clone();
+            let principal_id = principal_id.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::record_verified_login_in(
+                    tx,
+                    &tenant_id,
+                    &VerifiedLogin {
+                        principal_id,
+                        provider_id: None,
+                        upstream_issuer: None,
+                        upstream_subject: None,
+                        verified_claims: None,
+                        expires_at: now + 3600,
+                    },
+                    now,
+                )
+                .await
+            })
         })
+        .await
         .unwrap();
     let document = |client_id: &str| {
         let metadata = serde_json::json!({
@@ -374,11 +399,14 @@ async fn provisional_client_capacity_recovers_without_breaking_an_approved_refre
     approval.binding_value = approval.durable_dpop_jkt.clone();
     approval.approved = vec![f.read.clone()];
     approval.declined = vec![f.write.clone()];
-    let engine = OAuthEngine::new(OAuthStorage::new(f.store, &[17; 32]).unwrap()).unwrap();
+    let engine = OAuthEngine::new(OAuthStorage::new(f.store, &[17; 32]).unwrap())
+        .await
+        .unwrap();
     engine
         .server
         .store()
         .install_client_document(&document(&approved_id))
+        .await
         .unwrap();
     let verifier = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
     let request = AuthorizationRequest::from_pairs(vec![
@@ -444,6 +472,7 @@ async fn provisional_client_capacity_recovers_without_breaking_an_approved_refre
             .server
             .store()
             .install_client_document(&document(&client_id))
+            .await
             .unwrap();
         let invalid = AuthorizationRequest::from_pairs(vec![
             ("client_id", client_id.clone()),
@@ -468,7 +497,8 @@ async fn provisional_client_capacity_recovers_without_breaking_an_approved_refre
         engine
             .server
             .store()
-            .install_client_document(&document(&next_id)),
+            .install_client_document(&document(&next_id))
+            .await,
         Err(AuthError::ResourceLimit)
     ));
     assert!(engine
@@ -486,6 +516,7 @@ async fn provisional_client_capacity_recovers_without_breaking_an_approved_refre
         .server
         .store()
         .cleanup_expired(after_intake + 301)
+        .await
         .unwrap()
         > 0
     {}
@@ -509,6 +540,7 @@ async fn provisional_client_capacity_recovers_without_breaking_an_approved_refre
         .server
         .store()
         .install_client_document(&document(&next_id))
+        .await
         .unwrap();
     let fresh = AuthorizationRequest::from_pairs(vec![
         ("response_type", "code".to_owned()),
@@ -555,17 +587,21 @@ async fn provisional_client_capacity_recovers_without_breaking_an_approved_refre
             .unwrap()
             .as_secs() as i64
     )
+    .await
     .is_ok());
 }
 
 #[tokio::test]
 async fn oauth_preflight_uses_validated_callbacks_and_origin_rotation_cannot_evade_peer_limits() {
-    let mut f = fixture();
+    let mut f = fixture().await;
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", socket.local_addr().unwrap());
     Arc::get_mut(&mut f.store).unwrap().settings.oauth_issuer = origin.clone();
-    let engine =
-        Arc::new(OAuthEngine::new(OAuthStorage::new(f.store, &[17; 32]).unwrap()).unwrap());
+    let engine = Arc::new(
+        OAuthEngine::new(OAuthStorage::new(f.store, &[17; 32]).unwrap())
+            .await
+            .unwrap(),
+    );
     let listener = crate::listener::LoadedListener::load(
         socket,
         &url::Url::parse(&origin).unwrap(),
@@ -648,12 +684,15 @@ async fn oauth_preflight_uses_validated_callbacks_and_origin_rotation_cannot_eva
 
 #[tokio::test]
 async fn portal_sign_out_returns_only_to_an_origin_the_client_registered() {
-    let mut f = fixture();
+    let mut f = fixture().await;
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", socket.local_addr().unwrap());
     Arc::get_mut(&mut f.store).unwrap().settings.oauth_issuer = origin.clone();
-    let engine =
-        Arc::new(OAuthEngine::new(OAuthStorage::new(f.store, &[17; 32]).unwrap()).unwrap());
+    let engine = Arc::new(
+        OAuthEngine::new(OAuthStorage::new(f.store, &[17; 32]).unwrap())
+            .await
+            .unwrap(),
+    );
     let listener = crate::listener::LoadedListener::load(
         socket,
         &url::Url::parse(&origin).unwrap(),
@@ -718,12 +757,15 @@ async fn portal_sign_out_returns_only_to_an_origin_the_client_registered() {
 
 #[tokio::test]
 async fn trusted_proxy_clients_without_origin_have_independent_budgets() {
-    let mut f = fixture();
+    let mut f = fixture().await;
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", socket.local_addr().unwrap());
     Arc::get_mut(&mut f.store).unwrap().settings.oauth_issuer = origin.clone();
-    let engine =
-        Arc::new(OAuthEngine::new(OAuthStorage::new(f.store, &[17; 32]).unwrap()).unwrap());
+    let engine = Arc::new(
+        OAuthEngine::new(OAuthStorage::new(f.store, &[17; 32]).unwrap())
+            .await
+            .unwrap(),
+    );
     // Sign-in is served the way the Trellis listener serves it.
     let stop = tokio_util::sync::CancellationToken::new();
     let stopped = stop.clone();
@@ -768,7 +810,7 @@ async fn trusted_proxy_clients_without_origin_have_independent_budgets() {
 
 #[tokio::test]
 async fn chromium_portal_device_approval_produces_usable_bound_admission() {
-    let mut f = fixture();
+    let mut f = fixture().await;
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", socket.local_addr().unwrap());
     Arc::get_mut(&mut f.store).unwrap().settings.oauth_issuer = origin.clone();
@@ -786,10 +828,13 @@ async fn chromium_portal_device_approval_produces_usable_bound_admission() {
             expires_at: None,
         },
         now,
-    );
+    )
+    .await;
     let authority = f.store;
     let engine = Arc::new(
-        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[17; 32]).unwrap()).unwrap(),
+        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[17; 32]).unwrap())
+            .await
+            .unwrap(),
     );
     let listener = crate::listener::LoadedListener::load(
         socket,
@@ -904,6 +949,7 @@ async fn chromium_portal_device_approval_produces_usable_bound_admission() {
             .unwrap()
             .as_secs() as i64,
     )
+    .await
     .unwrap();
     assert_eq!(admitted.authority.unsigned.principal_id, f.admin);
     stop.cancel();
@@ -935,7 +981,7 @@ pub(in crate::platform::auth) async fn dpop_with_nonce(
         "jti":ulid::Ulid::generate().to_string(),
         "trellis_runtime_id":runtime,
         "trellis_nats_jkt": URL_SAFE_NO_PAD.encode(Sha256::digest(
-                super::super::sqlite::json(&public).unwrap().as_bytes(),
+                super::super::postgres::json(&public).unwrap().as_bytes(),
             ))
     });
     if let Some(nonce) = nonce {
@@ -954,7 +1000,7 @@ pub(in crate::platform::auth) async fn dpop_with_nonce(
 
 #[tokio::test]
 async fn device_code_login_confirmation_and_poll_keep_the_approved_key_and_capability_selection() {
-    let mut f = fixture();
+    let mut f = fixture().await;
     let registration = ClientRegistration {
         client_id: "native-client".into(),
         kind: "native".into(),
@@ -965,16 +1011,22 @@ async fn device_code_login_confirmation_and_poll_keep_the_approved_key_and_capab
         metadata: serde_json::json!({}),
         expected_revision: 1,
     };
-    f.store
-        .transaction(|connection| {
-            f.store.register_client_in_transaction(
-                connection,
-                &mutation(&f.admin, &registration),
-                &registration,
-                NOW,
-            )
+    let reg_mutation = mutation(&f.admin, &registration);
+    let store = Arc::clone(&f.store);
+    store
+        .transaction("test_register_client", |tx| {
+            let store = Arc::clone(&store);
+            let registration = &registration;
+            let reg_mutation = &reg_mutation;
+            Box::pin(async move {
+                store
+                    .register_client_in_transaction(tx, reg_mutation, registration, NOW)
+                    .await
+            })
         })
+        .await
         .unwrap();
+    drop(store);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     Arc::get_mut(&mut f.store).unwrap().settings.oauth_issuer = origin.clone();
@@ -993,11 +1045,14 @@ async fn device_code_login_confirmation_and_poll_keep_the_approved_key_and_capab
                 expires_at: None,
             },
             now,
-        );
+        )
+        .await;
     }
     let authority = f.store;
     let engine = Arc::new(
-        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[17; 32]).unwrap()).unwrap(),
+        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[17; 32]).unwrap())
+            .await
+            .unwrap(),
     );
     let router = super::super::oauth::router(engine.clone(), vec!["nats://127.0.0.1:4222".into()]);
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -1300,7 +1355,7 @@ async fn device_code_login_confirmation_and_poll_keep_the_approved_key_and_capab
     let changed = SOURCE
         .replace("Read documents.", "Read confidential documents.")
         .replace("Sees contents.", "Sees confidential contents.");
-    accept(&authority, &f.admin, &changed, false, now);
+    accept(&authority, &f.admin, &changed, false, now).await;
     let stale = http
         .post(format!("{origin}/portal/approve"))
         .header("Origin", &origin)
@@ -1387,6 +1442,7 @@ async fn device_code_login_confirmation_and_poll_keep_the_approved_key_and_capab
             .unwrap()
             .as_secs() as i64,
     )
+    .await
     .unwrap();
     assert_eq!(admitted.authority.unsigned.principal_id, f.admin);
     assert_eq!(
@@ -1419,7 +1475,7 @@ async fn device_code_login_confirmation_and_poll_keep_the_approved_key_and_capab
 
 #[tokio::test]
 async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regranting_declines() {
-    let mut f = fixture();
+    let mut f = fixture().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let token_uri = format!("{origin}/token");
@@ -1429,22 +1485,31 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         .unwrap()
         .as_secs() as i64;
     let key = EcdsaP256Key::generate("native-key");
+    let tenant_id = f.store.tenant_id().to_owned();
+    let principal_id = f.principal.clone();
     let login = f
         .store
-        .transaction(|connection| {
-            SqliteAuthorizationStore::record_verified_login_in(
-                connection,
-                &VerifiedLogin {
-                    principal_id: f.principal.clone(),
-                    provider_id: None,
-                    upstream_issuer: None,
-                    upstream_subject: None,
-                    verified_claims: None,
-                    expires_at: now + 35 * 24 * 60 * 60,
-                },
-                now,
-            )
+        .transaction("test_record_verified_login", |tx| {
+            let tenant_id = tenant_id.clone();
+            let principal_id = principal_id.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::record_verified_login_in(
+                    tx,
+                    &tenant_id,
+                    &VerifiedLogin {
+                        principal_id,
+                        provider_id: None,
+                        upstream_issuer: None,
+                        upstream_subject: None,
+                        verified_claims: None,
+                        expires_at: now + 35 * 24 * 60 * 60,
+                    },
+                    now,
+                )
+                .await
+            })
         })
+        .await
         .unwrap();
     let mut approval = grant_request(&f.principal, &login, &f.read, &f.write, now);
     approval.expires_at = now + 35 * 24 * 60 * 60;
@@ -1472,7 +1537,9 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
     ]);
     let authority = f.store;
     let engine = Arc::new(
-        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[13; 32]).unwrap()).unwrap(),
+        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[13; 32]).unwrap())
+            .await
+            .unwrap(),
     );
     let router = super::super::oauth::router(engine.clone(), vec!["nats://127.0.0.1:4222".into()]);
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -1730,6 +1797,7 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         &ephemeral.public_key(),
         now,
     )
+    .await
     .unwrap();
     assert_eq!(
         initial
@@ -1747,6 +1815,7 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         &nkeys::KeyPair::new_user().public_key(),
         now
     )
+    .await
     .is_err());
     assert!(crate::platform::auth::tests::admit_credential(
         &authority,
@@ -1754,6 +1823,7 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         &ephemeral.public_key(),
         now + 300
     )
+    .await
     .is_err());
     let refresh = tokens.oauth.refresh_token.unwrap();
     use oauth_as::store::Storage as _;
@@ -1771,13 +1841,16 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         .as_secs() as i64;
     stop.send(()).unwrap();
     host.await.unwrap();
+    let pool = authority.pool().clone();
     drop(engine);
     drop(authority);
-    let mut reopened = open(&f.directory, SigningKey::from_bytes(&[42; 32]));
+    let mut reopened = open_on_pool(pool.clone(), SigningKey::from_bytes(&[42; 32]), 1).await;
     reopened.settings.oauth_issuer = origin.clone();
     let authority = Arc::new(reopened);
     let engine = Arc::new(
-        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[13; 32]).unwrap()).unwrap(),
+        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[13; 32]).unwrap())
+            .await
+            .unwrap(),
     );
     let listener = tokio::net::TcpListener::bind(origin.strip_prefix("http://").unwrap())
         .await
@@ -1810,30 +1883,31 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         ("trellis_runtime_id", next_runtime.clone()),
         ("trellis_session_nkey", next_ephemeral.public_key()),
     ];
-    // A restart loses only process-local nonces, never the durable refresh.
-    let proof = dpop_with_nonce(
+    // A forged/stale nonce is still challenged with `use_dpop_nonce`, while a
+    // valid pre-restart nonce remains valid across active-active replicas and
+    // restarts via the DB-backed shared HMAC nonce secret.
+    let bad_proof = dpop_with_nonce(
         &key,
         &next_runtime,
         &next_ephemeral,
         &token_uri,
-        Some(&nonce),
+        Some("forged-stale-nonce"),
     )
     .await;
-    let response = http
+    let challenge = http
         .post(&token_uri)
-        .header("DPoP", &proof)
+        .header("DPoP", &bad_proof)
         .form(&refresh_form)
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-    let restarted_nonce = response.headers()["dpop-nonce"]
+    assert_eq!(challenge.status(), reqwest::StatusCode::BAD_REQUEST);
+    let restarted_nonce = challenge.headers()["dpop-nonce"]
         .to_str()
         .unwrap()
         .to_owned();
-    assert_ne!(nonce, restarted_nonce);
     assert_eq!(
-        response.json::<serde_json::Value>().await.unwrap(),
+        challenge.json::<serde_json::Value>().await.unwrap(),
         serde_json::json!({"error":"use_dpop_nonce"})
     );
     let nonce = restarted_nonce;
@@ -1864,6 +1938,7 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         &next_ephemeral.public_key(),
         now,
     )
+    .await
     .unwrap();
     assert_ne!(
         initial.authority.unsigned.authorization_session_id,
@@ -1914,6 +1989,7 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         Some(&resumed.authority.unsigned.authorization_session_id),
         absolute_expiry - 1,
     )
+    .await
     .unwrap();
     assert_eq!(renewed.authority.unsigned.expires_at, absolute_expiry);
     assert!(crate::platform::auth::tests::issue_authority(
@@ -1922,6 +1998,7 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         Some(&resumed.authority.unsigned.authorization_session_id),
         absolute_expiry
     )
+    .await
     .is_err());
     assert!(crate::platform::auth::tests::issue_authority(
         &authority,
@@ -1929,6 +2006,7 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         None,
         absolute_expiry
     )
+    .await
     .is_err());
     // A proof replay is refused, without spending the replacement refresh token.
     let replacement = TokenRequest::RefreshToken {
@@ -1977,7 +2055,12 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    engine.server.store().cleanup_expired(expired_at).unwrap();
+    engine
+        .server
+        .store()
+        .cleanup_expired(expired_at)
+        .await
+        .unwrap();
     assert!(engine
         .server
         .store()
@@ -2009,6 +2092,7 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         &next_ephemeral.public_key(),
         now
     )
+    .await
     .is_err());
     assert!(crate::platform::auth::tests::admit_credential(
         &authority,
@@ -2016,8 +2100,9 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         &ephemeral.public_key(),
         now
     )
+    .await
     .is_err());
-    while authority.enforce_next_page(now).unwrap().is_some() {}
+    while authority.enforce_next_page(now).await.unwrap().is_some() {}
     assert!(crate::platform::auth::tests::issue_authority(
         &authority,
         &AdmissionIdentity {
@@ -2030,26 +2115,29 @@ async fn oauth_code_refresh_and_runtime_admission_survive_restart_without_regran
         None,
         now
     )
+    .await
     .is_err());
     // Reopen again: no process-local revocation state can account for this denial.
     stop.send(()).unwrap();
     host.await.unwrap();
     drop(engine);
     drop(authority);
-    let reopened = open(&f.directory, SigningKey::from_bytes(&[42; 32]));
+    let reopened = open_on_pool(pool, SigningKey::from_bytes(&[42; 32]), 1).await;
     assert!(crate::platform::auth::tests::admit_credential(
         &reopened,
         next.trellis_admission.as_bytes(),
         &next_ephemeral.public_key(),
         now
     )
+    .await
     .is_err());
 }
 
-#[test]
-fn portal_local_login_rotates_cookie_survives_restart_and_logout_invalidates_retained_cookie() {
-    let f = fixture();
-    let guest = f.store.create_portal_session(NOW).unwrap();
+#[tokio::test]
+async fn portal_local_login_rotates_cookie_survives_restart_and_logout_invalidates_retained_cookie()
+{
+    let f = fixture().await;
+    let guest = f.store.create_portal_session(NOW).await.unwrap();
     let replacement = URL_SAFE_NO_PAD.encode([19; 32]);
     let request_id = trellis_protocol::model::IdKind::Request.generate();
     assert!(f
@@ -2062,6 +2150,7 @@ fn portal_local_login_rotates_cookie_survives_restart_and_logout_invalidates_ret
             &request_id,
             NOW
         )
+        .await
         .is_err());
     assert!(f
         .store
@@ -2073,6 +2162,7 @@ fn portal_local_login_rotates_cookie_survives_restart_and_logout_invalidates_ret
             &request_id,
             NOW
         )
+        .await
         .is_err());
     let login = f
         .store
@@ -2084,12 +2174,14 @@ fn portal_local_login_rotates_cookie_survives_restart_and_logout_invalidates_ret
             &request_id,
             NOW,
         )
+        .await
         .unwrap();
     assert_eq!(login.principal_id, f.admin);
     assert_eq!(login.session_id, guest.session_id);
     assert!(f
         .store
         .portal_login(&guest.cookie, &guest.csrf, NOW)
+        .await
         .is_err());
     assert!(f
         .store
@@ -2101,23 +2193,32 @@ fn portal_local_login_rotates_cookie_survives_restart_and_logout_invalidates_ret
             &request_id,
             NOW
         )
+        .await
         .is_err());
+    let pool = f.store.pool().clone();
     drop(f.store);
-    let store = open(&f.directory, SigningKey::from_bytes(&[42; 32]));
-    let restored = store.portal_login(&replacement, &guest.csrf, NOW).unwrap();
+    let store = open_on_pool(pool, SigningKey::from_bytes(&[42; 32]), 1).await;
+    let restored = store
+        .portal_login(&replacement, &guest.csrf, NOW)
+        .await
+        .unwrap();
     assert_eq!(restored.login_session_id, login.login_session_id);
     assert!(store
         .portal_login(&replacement, &guest.csrf, restored.expires_at)
+        .await
         .is_err());
     let logout = mutation(&f.admin, &restored.login_session_id);
-    store.portal_logout(&logout, &restored, NOW).unwrap();
-    store.portal_logout(&logout, &restored, NOW).unwrap();
-    assert!(store.portal_login(&replacement, &guest.csrf, NOW).is_err());
+    store.portal_logout(&logout, &restored, NOW).await.unwrap();
+    store.portal_logout(&logout, &restored, NOW).await.unwrap();
+    assert!(store
+        .portal_login(&replacement, &guest.csrf, NOW)
+        .await
+        .is_err());
 }
 
 #[tokio::test]
 async fn oauth_authorization_redirect_login_consent_and_redemption_bind_the_same_user_session() {
-    let mut f = fixture();
+    let mut f = fixture().await;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -2129,13 +2230,16 @@ async fn oauth_authorization_redirect_login_consent_and_redemption_bind_the_same
         expires_at: None,
     };
     crate::platform::auth::tests::apply_policy(&f.store, &mutation(&f.admin, &grant), &grant, now)
+        .await
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     Arc::get_mut(&mut f.store).unwrap().settings.oauth_issuer = origin.clone();
     let authority = f.store;
     let engine = Arc::new(
-        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[13; 32]).unwrap()).unwrap(),
+        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[13; 32]).unwrap())
+            .await
+            .unwrap(),
     );
     let router = super::super::oauth::router(engine, vec!["nats://127.0.0.1:4222".into()]);
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -2277,7 +2381,7 @@ async fn oauth_authorization_redirect_login_consent_and_redemption_bind_the_same
     let changed = SOURCE
         .replace("Read documents.", "Read confidential documents.")
         .replace("Sees contents.", "Sees confidential contents.");
-    accept(&authority, &f.admin, &changed, false, now);
+    accept(&authority, &f.admin, &changed, false, now).await;
     let stale = http
         .post(format!("{origin}/portal/approve"))
         .header("Origin", &origin)
@@ -2323,6 +2427,7 @@ async fn oauth_authorization_redirect_login_consent_and_redemption_bind_the_same
         &unrelated,
         now,
     )
+    .await
     .unwrap();
     let callback = http
         .post(format!("{origin}/portal/approve"))
@@ -2391,6 +2496,7 @@ async fn oauth_authorization_redirect_login_consent_and_redemption_bind_the_same
         &ephemeral.public_key(),
         now,
     )
+    .await
     .unwrap();
     assert_eq!(issued.authority.unsigned.principal_id, f.admin);
     assert_eq!(
@@ -2419,6 +2525,7 @@ async fn oauth_authorization_redirect_login_consent_and_redemption_bind_the_same
         &grant_write,
         now,
     )
+    .await
     .unwrap();
     for answered in [false, true] {
         let response = http
@@ -2512,6 +2619,7 @@ async fn oauth_authorization_redirect_login_consent_and_redemption_bind_the_same
         &ephemeral.public_key(),
         now
     )
+    .await
     .is_err());
     stop.send(()).unwrap();
     host.await.unwrap();
@@ -2520,7 +2628,7 @@ async fn oauth_authorization_redirect_login_consent_and_redemption_bind_the_same
 #[tokio::test]
 async fn people_create_their_own_account_only_where_the_installation_and_the_app_allow_it() {
     for installation in [false, true] {
-        let mut f = fixture();
+        let mut f = fixture().await;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -2540,6 +2648,7 @@ async fn people_create_their_own_account_only_where_the_installation_and_the_app
             extra: Default::default(),
         };
         super::super::rpc_policy::put_role(&f.store, &mutation(&f.admin, &members), &members, now)
+            .await
             .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -2557,11 +2666,14 @@ async fn people_create_their_own_account_only_where_the_installation_and_the_app
                 extra: Default::default(),
             };
             super::super::sign_in::update(&f.store, &mutation(&f.admin, &open), &open, now)
+                .await
                 .unwrap();
         }
         let authority = f.store;
         let engine = Arc::new(
-            OAuthEngine::new(OAuthStorage::new(authority.clone(), &[13; 32]).unwrap()).unwrap(),
+            OAuthEngine::new(OAuthStorage::new(authority.clone(), &[13; 32]).unwrap())
+                .await
+                .unwrap(),
         );
         let router = super::super::oauth::router(engine, vec!["nats://127.0.0.1:4222".into()]);
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -2650,19 +2762,14 @@ async fn people_create_their_own_account_only_where_the_installation_and_the_app
                 ])
                 .send()
         };
-        let created = || {
-            authority
-                .read(|connection| {
-                    Ok(connection
-                        .query_row(
-                            "SELECT principal_id FROM auth_local_credentials \
-                            WHERE normalized_username='newcomer'",
-                            [],
-                            |row| row.get::<_, String>(0),
-                        )
-                        .optional()?)
-                })
-                .unwrap()
+        let created = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT principal_id FROM trellis_platform.local_credentials \
+                 WHERE normalized_username = 'newcomer'",
+            )
+            .fetch_optional(authority.pool())
+            .await
+            .unwrap()
         };
         let refused = |location: &str| location.contains("error=sign_up_failed");
 
@@ -2670,7 +2777,7 @@ async fn people_create_their_own_account_only_where_the_installation_and_the_app
         let (transaction, cookie, csrf) = begin().await;
         let response = sign_up(transaction, cookie, csrf).await.unwrap();
         assert!(refused(response.headers()["location"].to_str().unwrap()));
-        assert_eq!(created(), None);
+        assert_eq!(created().await, None);
 
         let allow = AuthOAuthClientSignUpUpdateRequest {
             client_id: "native-client".to_string().into(),
@@ -2692,6 +2799,7 @@ async fn people_create_their_own_account_only_where_the_installation_and_the_app
             &allow,
             now,
         )
+        .await
         .unwrap();
         assert!(allowed.client.sign_up.password);
 
@@ -2713,7 +2821,7 @@ async fn people_create_their_own_account_only_where_the_installation_and_the_app
         let location = response.headers()["location"].to_str().unwrap().to_owned();
         if !installation {
             assert!(refused(&location));
-            assert_eq!(created(), None);
+            assert_eq!(created().await, None);
         } else {
             // The new account is signed in to the consent it was creating, and
             // holds the roles marked for new users.
@@ -2740,12 +2848,12 @@ async fn people_create_their_own_account_only_where_the_installation_and_the_app
                 .unwrap();
             assert_eq!(view["username"], "newcomer");
             assert_eq!(view["capabilities"][0]["available"], true);
-            let principal = created().unwrap();
-            let profile = authority
-                .transaction(|connection| {
-                    super::super::rpc_users::read_user(&authority, connection, &principal, true)
-                })
-                .unwrap();
+            let principal = created().await.unwrap();
+            let mut conn = authority.pool().acquire().await.unwrap();
+            let profile =
+                super::super::rpc_users::read_user(&authority, &mut conn, &principal, true)
+                    .await
+                    .unwrap();
             assert_eq!(profile.display_name, "New Person");
             // The username is taken now.
             let (transaction, cookie, csrf) = begin().await;

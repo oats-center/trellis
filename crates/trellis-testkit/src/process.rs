@@ -77,10 +77,18 @@ impl Process {
     }
 
     pub async fn stop(&mut self, timeout: Duration) -> Result<(), TrellisTestError> {
+        self.stop_with_signal(timeout, libc::SIGTERM).await
+    }
+
+    pub async fn stop_with_signal(
+        &mut self,
+        timeout: Duration,
+        signal: i32,
+    ) -> Result<(), TrellisTestError> {
         let child = self.child.get_mut().expect("process owner poisoned");
         if child.try_wait()?.is_none() {
-            // SAFETY: this is our unreaped child PID; SIGTERM takes no pointers.
-            if unsafe { libc::kill(child.id() as i32, libc::SIGTERM) } != 0 {
+            // SAFETY: this is our unreaped child PID; sending a signal takes no pointers.
+            if unsafe { libc::kill(child.id() as i32, signal) } != 0 {
                 let cause = std::io::Error::last_os_error();
                 if cause.raw_os_error() != Some(libc::ESRCH) {
                     return Err(cause.into());

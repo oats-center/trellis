@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO trellis_jobs.jobs_events_projection\n            (tenant_id, service, job_type, id, sequence, event_type, state, previous_state,\n             timestamp, timestamp_nanos, tries, message, error_message, progress_json,\n             logs_json, worker_instance_id, raw_event_json, projected, reason,\n             source_sequence)\n        VALUES ($1, $2, $3, $4, $5, $6, $7, $8,\n                $9, $10, $11, $12, $13, $14,\n                $15, $16, $17, $18, $19, $20)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Bool",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "83a6da1858b868b8078cd7c7e13c2dc52ec079345d0fbbbc1bfaf418dfb2d259"
+}

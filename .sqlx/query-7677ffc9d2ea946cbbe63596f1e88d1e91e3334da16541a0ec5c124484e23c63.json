@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO trellis_jobs.jobs_error_projection\n            (tenant_id, fingerprint, message, first_seen, first_seen_nanos,\n             last_seen, last_seen_nanos, occurrence_count,\n             sample_service, sample_job_type, sample_state)\n        VALUES ($1, $2, $3, $4, $5, $4, $5, 1, $6, $7, $8)\n        ON CONFLICT (tenant_id, fingerprint) DO UPDATE SET\n            last_seen = EXCLUDED.last_seen,\n            last_seen_nanos = EXCLUDED.last_seen_nanos,\n            occurrence_count = trellis_jobs.jobs_error_projection.occurrence_count + 1,\n            sample_service = EXCLUDED.sample_service,\n            sample_job_type = EXCLUDED.sample_job_type,\n            sample_state = EXCLUDED.sample_state\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7677ffc9d2ea946cbbe63596f1e88d1e91e3334da16541a0ec5c124484e23c63"
+}

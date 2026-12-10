@@ -8,9 +8,10 @@ use trellis_runtime_apis::__types::trellis::{
 };
 
 /// Ask Auth to build evidence from `request`, with every package it holds now.
-fn resolve_with(f: &Fixture, request: serde_json::Value) -> AuthPackageResolveResponse {
+async fn resolve_with(f: &Fixture, request: serde_json::Value) -> AuthPackageResolveResponse {
     let request: AuthPackageResolveRequest = serde_json::from_value(request).unwrap();
-    let held = f.store.transaction(held_evidence).unwrap();
+    let mut conn = f.store.pool().acquire().await.unwrap();
+    let held = held_evidence(&mut conn).await.unwrap();
     resolve(held, &request).unwrap()
 }
 
@@ -22,7 +23,7 @@ fn package(manifest: &str, path: &str, source: &str) -> serde_json::Value {
     })
 }
 
-fn create(
+async fn create(
     f: &Fixture,
     title: &str,
     participant: &str,
@@ -42,12 +43,14 @@ fn create(
         .into(),
         extra: Default::default(),
     };
-    create_deployment(&f.store, &mutation(&f.admin, &input), &input, NOW).unwrap()
+    create_deployment(&f.store, &mutation(&f.admin, &input), &input, NOW)
+        .await
+        .unwrap()
 }
 
-#[test]
-fn a_project_depending_on_trellis_resolves_to_the_evidence_the_cli_builds() {
-    let f = fixture();
+#[tokio::test]
+async fn a_project_depending_on_trellis_resolves_to_the_evidence_the_cli_builds() {
+    let f = fixture().await;
     let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../integration/fixtures/runtime")
         .canonicalize()
@@ -58,7 +61,8 @@ fn a_project_depending_on_trellis_resolves_to_the_evidence_the_cli_builds() {
         serde_json::json!({
             "root": package(&read("trellis.toml"), "contract.trellis", &read("contract.trellis")),
         }),
-    );
+    )
+    .await;
     assert!(resolved.missing.is_empty(), "{:?}", resolved.missing);
     let [trellis] = resolved.dependencies.as_slice() else {
         panic!("{:?}", resolved.dependencies)
@@ -88,7 +92,8 @@ fn a_project_depending_on_trellis_resolves_to_the_evidence_the_cli_builds() {
         "Live",
         "localhost/runtime-trellis.LiveV1Provider",
         evidence,
-    );
+    )
+    .await;
     assert_eq!(
         created.deployment.implementation_digest.0,
         built.participant_digest
@@ -124,31 +129,39 @@ import { inventory } from inventory;
 service Shop { use inventory { capability inventory.read; } }
 "#;
 
-#[test]
-fn a_dependency_on_an_installed_service_package_takes_the_highest_matching_installed_version() {
-    let f = fixture();
-    let install = |version: &str, source: &str| {
-        resolve_with(
-            &f,
-            serde_json::json!({
-                "root": package(&inventory_manifest(version), "inventory.trellis", source),
-            }),
-        )
-        .package_evidence
-        .unwrap()
-    };
-    let first = install("1.0.0", INVENTORY);
+#[tokio::test]
+async fn a_dependency_on_an_installed_service_package_takes_the_highest_matching_installed_version()
+{
+    let f = fixture().await;
+    let first = resolve_with(
+        &f,
+        serde_json::json!({
+            "root": package(&inventory_manifest("1.0.0"), "inventory.trellis", INVENTORY),
+        }),
+    )
+    .await
+    .package_evidence
+    .unwrap();
     let warehouse = create(
         &f,
         "Warehouse",
         "ghcr.io/example/inventory.Warehouse",
         first.clone(),
-    );
+    )
+    .await;
     let newer = INVENTORY.replace(
         "rpc Get { input Item; output Item; }",
         "rpc Get { input Item; output Item; }\n  rpc Count { input Item; output Item; }",
     );
-    let second = install("1.2.0", &newer);
+    let second = resolve_with(
+        &f,
+        serde_json::json!({
+            "root": package(&inventory_manifest("1.2.0"), "inventory.trellis", &newer),
+        }),
+    )
+    .await
+    .package_evidence
+    .unwrap();
     let apply = AuthDeploymentApplyRequest {
         acknowledge_shared_apis: None,
         acknowledge_unauthenticated_webhooks: None,
@@ -161,16 +174,16 @@ fn a_dependency_on_an_installed_service_package_takes_the_highest_matching_insta
         .into(),
         extra: Default::default(),
     };
-    apply_deployment(&f.store, &mutation(&f.admin, &apply), &apply, NOW + 1).unwrap();
+    apply_deployment(&f.store, &mutation(&f.admin, &apply), &apply, NOW + 1)
+        .await
+        .unwrap();
 
     // The file sits in a folder; its name alone finds it.
-    let shop = |requirement: &str| {
-        resolve_with(
-            &f,
-            serde_json::json!({ "root": package(&shop_manifest(requirement), "shop.trellis", SHOP) }),
-        )
-    };
-    let highest = shop("^1.0.0");
+    let highest = resolve_with(
+        &f,
+        serde_json::json!({ "root": package(&shop_manifest("^1.0.0"), "shop.trellis", SHOP) }),
+    )
+    .await;
     assert!(highest.missing.is_empty(), "{:?}", highest.missing);
     let [chosen] = highest.dependencies.as_slice() else {
         panic!("{:?}", highest.dependencies)
@@ -202,10 +215,14 @@ fn a_dependency_on_an_installed_service_package_takes_the_highest_matching_insta
         .find(|package| package.name.0 == "ghcr.io/example/inventory")
         .unwrap();
     assert!(evidence.packages.contains(installed));
-    create(&f, "Shop", "localhost/shop.Shop", evidence);
+    create(&f, "Shop", "localhost/shop.Shop", evidence).await;
 
     // The requirement decides, not recency.
-    let pinned = shop("=1.0.0");
+    let pinned = resolve_with(
+        &f,
+        serde_json::json!({ "root": package(&shop_manifest("=1.0.0"), "shop.trellis", SHOP) }),
+    )
+    .await;
     assert_eq!(pinned.dependencies[0].version.0, "1.0.0");
     assert!(pinned
         .package_evidence
@@ -242,9 +259,9 @@ api units@v1 {
 }
 "#;
 
-#[test]
-fn a_dependency_nothing_holds_is_reported_by_name_until_its_files_are_supplied() {
-    let f = fixture();
+#[tokio::test]
+async fn a_dependency_nothing_holds_is_reported_by_name_until_its_files_are_supplied() {
+    let f = fixture().await;
     let root = package(
         "[package]\nname = \"gauges\"\nversion = \"1.0.0\"\n\n[sources]\ngauges = \"gauges.trellis\"\n\n\
         [dependencies]\nunits = { package = \"units\", workspace = \"ghcr.io/example\", version = \"^2.1.0\" }\n",
@@ -260,7 +277,7 @@ fn a_dependency_nothing_holds_is_reported_by_name_until_its_files_are_supplied()
     };
     let units = |version: &str| units_in("ghcr.io/example", version);
 
-    let alone = resolve_with(&f, serde_json::json!({ "root": root }));
+    let alone = resolve_with(&f, serde_json::json!({ "root": root })).await;
     assert!(alone.package_evidence.is_none());
     let [missing] = alone.missing.as_slice() else {
         panic!("{:?}", alone.missing)
@@ -273,7 +290,8 @@ fn a_dependency_nothing_holds_is_reported_by_name_until_its_files_are_supplied()
     let elsewhere = resolve_with(
         &f,
         serde_json::json!({ "root": root, "packages": [units_in("ghcr.io/other", "2.1.3")] }),
-    );
+    )
+    .await;
     assert!(elsewhere.package_evidence.is_none());
     assert_eq!(elsewhere.missing[0].name.0, "ghcr.io/example/units");
 
@@ -281,7 +299,8 @@ fn a_dependency_nothing_holds_is_reported_by_name_until_its_files_are_supplied()
     let old = resolve_with(
         &f,
         serde_json::json!({ "root": root, "packages": [units("2.0.0")] }),
-    );
+    )
+    .await;
     assert!(old.package_evidence.is_none());
     assert_eq!(old.missing[0].available_versions[0].0, "2.0.0");
 
@@ -294,7 +313,8 @@ fn a_dependency_nothing_holds_is_reported_by_name_until_its_files_are_supplied()
             "units.trellis",
             "model Measure { value: }",
         )] }),
-    );
+    )
+    .await;
     assert!(broken.package_evidence.is_none());
     let [rejected] = broken.rejected.as_slice() else {
         panic!("{:?}", broken.rejected)
@@ -305,7 +325,8 @@ fn a_dependency_nothing_holds_is_reported_by_name_until_its_files_are_supplied()
     let supplied = resolve_with(
         &f,
         serde_json::json!({ "root": root, "packages": [units("2.1.3")] }),
-    );
+    )
+    .await;
     assert!(supplied.missing.is_empty(), "{:?}", supplied.missing);
     assert_eq!(supplied.dependencies[0].origin, AuthPackageOrigin::Supplied);
     let evidence = supplied.package_evidence.unwrap();
@@ -320,12 +341,12 @@ fn a_dependency_nothing_holds_is_reported_by_name_until_its_files_are_supplied()
             ("localhost/gauges", "1.0.0")
         ]
     );
-    create(&f, "Gauge", "localhost/gauges.Gauge", evidence);
+    create(&f, "Gauge", "localhost/gauges.Gauge", evidence).await;
 }
 
-#[test]
-fn without_a_manifest_imports_name_their_packages_only_when_trellis_holds_them() {
-    let f = fixture();
+#[tokio::test]
+async fn without_a_manifest_imports_name_their_packages_only_when_trellis_holds_them() {
+    let f = fixture().await;
     let files = |source: &str| {
         serde_json::json!({
             "root": {
@@ -338,7 +359,8 @@ fn without_a_manifest_imports_name_their_packages_only_when_trellis_holds_them()
     let known = resolve_with(
         &f,
         files("import { health } from trellis;\nservice Plain { use health { capability health.query; } }"),
-    );
+    )
+    .await;
     assert!(known.unknown_imports.is_empty());
     assert_eq!(known.dependencies[0].origin, AuthPackageOrigin::Builtin);
     assert!(known.package_evidence.is_some());
@@ -346,7 +368,8 @@ fn without_a_manifest_imports_name_their_packages_only_when_trellis_holds_them()
     let unknown = resolve_with(
         &f,
         files("import { Thing } from elsewhere;\nservice Plain { }"),
-    );
+    )
+    .await;
     assert_eq!(unknown.unknown_imports, ["elsewhere"]);
     assert!(unknown.package_evidence.is_none());
 }
@@ -363,9 +386,9 @@ api samples@v1 {
 }
 "#;
 
-#[test]
-fn same_named_packages_from_two_workspaces_install_with_their_own_api_identities() {
-    let f = fixture();
+#[tokio::test]
+async fn same_named_packages_from_two_workspaces_install_with_their_own_api_identities() {
+    let f = fixture().await;
     let theirs_manifest = "[package]\nname = \"krishi\"\nworkspace = \"ghcr.io/qlever-llc\"\n\
         version = \"1.0.0\"\n\n[sources]\nsamples = \"samples.trellis\"\n";
     let theirs_source = format!(
@@ -375,13 +398,15 @@ fn same_named_packages_from_two_workspaces_install_with_their_own_api_identities
     let theirs = resolve_with(
         &f,
         serde_json::json!({ "root": package(theirs_manifest, "samples.trellis", &theirs_source) }),
-    );
+    )
+    .await;
     create(
         &f,
         "QLever lab",
         "ghcr.io/qlever-llc/krishi.Lab",
         theirs.package_evidence.unwrap(),
-    );
+    )
+    .await;
 
     // Krishi's own `krishi` depends on the other one under the alias qlever.
     let ours = resolve_with(
@@ -400,7 +425,8 @@ fn same_named_packages_from_two_workspaces_install_with_their_own_api_identities
                 ),
             ),
         }),
-    );
+    )
+    .await;
     assert!(ours.missing.is_empty(), "{:?}", ours.missing);
     let [qlever] = ours.dependencies.as_slice() else {
         panic!("{:?}", ours.dependencies)
@@ -427,20 +453,15 @@ fn same_named_packages_from_two_workspaces_install_with_their_own_api_identities
         "Sherpa",
         "ghcr.io/krishi-diagnostics/krishi.SherpaService",
         evidence,
-    );
-    let accepted = f
-        .store
-        .transaction(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT api_id FROM auth_accepted_apis WHERE api_id LIKE 'ghcr.io/%' \
-                ORDER BY api_id",
-            )?;
-            let rows = statement
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        })
-        .unwrap();
+    )
+    .await;
+    let accepted: Vec<String> = sqlx::query_scalar(
+        "SELECT api_id FROM trellis_platform.accepted_apis WHERE api_id LIKE 'ghcr.io/%' \
+        ORDER BY api_id",
+    )
+    .fetch_all(f.store.pool())
+    .await
+    .unwrap();
     assert_eq!(
         accepted,
         [

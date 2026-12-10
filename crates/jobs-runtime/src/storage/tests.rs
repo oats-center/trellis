@@ -1,5 +1,8 @@
-use rusqlite::params;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use serde_json::json;
+use trellis_local_postgres::test_harness::TestPostgres;
 use trellis_rs::jobs::types::{
     JobContext, JobEvent, JobEventType, JobLineage, JobLogEntry, JobLogLevel, JobWaitEdge,
     JobWaitTarget, JobWaitTargetKind,
@@ -7,7 +10,36 @@ use trellis_rs::jobs::types::{
 
 use super::projector::MAX_FTS_SEARCH_CHARS;
 use super::*;
+use crate::bindings::ScheduledJobBinding;
 use crate::worker_presence::WorkerPresenceRecord;
+
+static SHARED_TEST_DB_URL: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+
+pub(crate) async fn shared_test_db_url() -> &'static str {
+    SHARED_TEST_DB_URL
+        .get_or_init(|| async {
+            let pg = TestPostgres::new().await;
+            migrate(pg.pool()).await.expect("migrate trellis_jobs");
+            let url = pg.url().to_owned();
+            pg.pool().close().await;
+            url
+        })
+        .await
+        .as_str()
+}
+
+pub(crate) async fn test_store() -> (PgPool, JobsStore) {
+    let url = shared_test_db_url().await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(url)
+        .await
+        .expect("connect test pool");
+    let tenant_id = format!("t-{}", ulid::Ulid::generate());
+    let store = JobsStore::new(pool.clone(), tenant_id);
+    (pool, store)
+}
 
 fn job(id: &str, service: &str, job_type: &str, updated_at: &str, state: JobState) -> Job {
     Job {
@@ -114,94 +146,97 @@ fn worker(
     }
 }
 
-fn temp_db_path(name: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "trellis-jobs-runtime-{name}-{}-{}.sqlite3",
-        std::process::id(),
-        OffsetDateTime::now_utc().unix_timestamp_nanos()
-    ));
-    let _ = std::fs::remove_file(&path);
-    path
-}
-
-fn insert_raw_projected_job_json(
-    store: &SqliteJobsStore,
+async fn insert_raw_projected_job_json(
+    store: &JobsStore,
     service: &str,
     job_type: &str,
     id: &str,
     state: JobState,
     updated_at: &str,
-    job_json: &str,
-) -> Result<(), SqliteJobsStoreError> {
-    let connection = store
-        .connection
-        .lock()
-        .map_err(|_| SqliteJobsStoreError::Poisoned)?;
-    connection.execute(
-r#"
-        INSERT INTO jobs_projection
-            (service, job_type, id, state, created_at, updated_at, updated_at_nanos, deadline, deadline_nanos, payload_json, job_json)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9)
+    job_json: serde_json::Value,
+) -> Result<(), JobsStoreError> {
+    let updated_at_nanos = timestamp_str_nanos(updated_at);
+    let empty = json!({});
+    sqlx::query!(
+        r#"
+        INSERT INTO trellis_jobs.jobs_projection
+            (tenant_id, service, job_type, id, state, created_at, updated_at, updated_at_nanos,
+             deadline, deadline_nanos, payload_json, job_json)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, $10)
         "#,
-params![
-    service,
-    job_type,
-    id,
-    job_state_token(state),
-    "2026-01-01T00:00:00Z",
-    updated_at,
-    timestamp_str_nanos(updated_at),
-    "{}",
-    job_json,
-],
-    )?;
+        store.tenant_id(),
+        service,
+        job_type,
+        id,
+        job_state_token(state),
+        "2026-01-01T00:00:00Z",
+        updated_at,
+        updated_at_nanos,
+        &empty,
+        &job_json,
+    )
+    .execute(store.pool())
+    .await?;
     Ok(())
 }
 
-#[test]
-fn schema_init_is_idempotent() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
-    store
-        .initialize_schema()
-        .expect("schema init should be idempotent");
-    let connection = store.connection.lock().expect("connection lock");
-    let tables: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master \
-            WHERE type = 'table' \
-            AND name IN ('jobs_projection', 'jobs_events_projection', \
-            'projection_metadata')",
-            [],
-            |row| row.get(0),
-        )
-        .expect("schema tables");
-    assert_eq!(tables, 3);
+#[tokio::test]
+async fn schema_migration_is_idempotent() {
+    let (pool, _store) = test_store().await;
+    migrate(&pool)
+        .await
+        .expect("re-running migration should be idempotent");
+    let tables: i64 = sqlx::query_scalar!(
+        r#"
+        SELECT COUNT(*) AS "count!"
+        FROM information_schema.tables
+        WHERE table_schema = 'trellis_jobs'
+          AND table_name IN (
+              'jobs_projection_checkpoint',
+              'jobs_projection',
+              'worker_presence_projection',
+              'jobs_events_projection',
+              'jobs_wait_projection',
+              'jobs_error_projection',
+              'jobs_schedules'
+          )
+        "#,
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query schema tables");
+    assert_eq!(tables, 7);
 }
 
-#[test]
-fn projection_id_is_stable_for_one_database() {
-    let path = temp_db_path("projection-id");
-    let _ = std::fs::remove_file(&path);
-    let first =
-        SqliteJobsStore::open(&path, std::time::Duration::from_secs(5)).expect("store should open");
-    let first_id = first.projection_id().expect("projection id should exist");
-    drop(first);
+#[tokio::test]
+async fn projection_id_is_stable_across_reopens_and_isolated_by_tenant() {
+    let (pool, first) = test_store().await;
+    let first_id = first
+        .projection_id()
+        .await
+        .expect("projection id should exist");
 
-    let second = SqliteJobsStore::open(&path, std::time::Duration::from_secs(5))
-        .expect("store should reopen");
+    let second = JobsStore::new(pool, first.tenant_id());
     let second_id = second
         .projection_id()
+        .await
         .expect("projection id should persist");
 
     assert_eq!(first_id, second_id);
     assert_eq!(first_id.len(), 32);
     assert!(first_id.chars().all(|value| value.is_ascii_hexdigit()));
-    let _ = std::fs::remove_file(path);
+
+    let other_tenant = first.for_tenant(format!("{}-other", first.tenant_id()));
+    let other_id = other_tenant
+        .projection_id()
+        .await
+        .expect("other tenant projection id");
+    assert_ne!(first_id, other_id);
 }
 
-#[test]
-fn upsert_and_get_job() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn upsert_and_get_job() {
+    let (_pg, store) = test_store().await;
     let mut projected = job(
         "job-1",
         "svc",
@@ -209,22 +244,29 @@ fn upsert_and_get_job() {
         "2026-01-01T00:00:00Z",
         JobState::Pending,
     );
-    store.upsert_job(&projected).expect("insert should succeed");
+    store
+        .upsert_job(&projected)
+        .await
+        .expect("insert should succeed");
     projected.state = JobState::Active;
     projected.updated_at = "2026-01-01T00:01:00Z".to_string();
-    store.upsert_job(&projected).expect("update should succeed");
+    store
+        .upsert_job(&projected)
+        .await
+        .expect("update should succeed");
 
     let fetched = store
         .get_job("svc", "import", "job-1")
+        .await
         .expect("get should succeed")
         .expect("job should exist");
     assert_eq!(fetched.state, JobState::Active);
     assert_eq!(fetched.updated_at, "2026-01-01T00:01:00Z");
 }
 
-#[test]
-fn list_jobs_applies_filters() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn list_jobs_applies_filters() {
+    let (_pg, store) = test_store().await;
     for projected in [
         job(
             "a",
@@ -242,7 +284,10 @@ fn list_jobs_applies_filters() {
             JobState::Pending,
         ),
     ] {
-        store.upsert_job(&projected).expect("insert should succeed");
+        store
+            .upsert_job(&projected)
+            .await
+            .expect("insert should succeed");
     }
 
     let page = store
@@ -252,6 +297,7 @@ fn list_jobs_applies_filters() {
             since: Some(parse_timestamp("2026-01-01T00:00:30Z")),
             ..Default::default()
         })
+        .await
         .expect("list should succeed");
     assert_eq!(
         page.jobs
@@ -262,9 +308,9 @@ fn list_jobs_applies_filters() {
     );
 }
 
-#[test]
-fn list_jobs_filters_in_sql_before_decoding_job_json() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn list_jobs_filters_in_sql_before_decoding_job_json() {
+    let (_pg, store) = test_store().await;
     store
         .upsert_job(&job(
             "valid",
@@ -273,6 +319,7 @@ fn list_jobs_filters_in_sql_before_decoding_job_json() {
             "2026-01-01T00:01:00Z",
             JobState::Pending,
         ))
+        .await
         .expect("valid job should insert");
     insert_raw_projected_job_json(
         &store,
@@ -281,8 +328,9 @@ fn list_jobs_filters_in_sql_before_decoding_job_json() {
         "invalid-json",
         JobState::Pending,
         "2026-01-01T00:02:00Z",
-        "not valid json",
+        json!({ "not": "a valid Job shape" }),
     )
+    .await
     .expect("raw invalid row should insert");
 
     let filtered = store
@@ -290,6 +338,7 @@ fn list_jobs_filters_in_sql_before_decoding_job_json() {
             service: Some("svc".to_string()),
             ..Default::default()
         })
+        .await
         .expect("filtered list should not decode unrelated rows");
 
     assert_eq!(
@@ -302,14 +351,14 @@ fn list_jobs_filters_in_sql_before_decoding_job_json() {
     );
     assert_eq!(filtered.count, 1);
     assert!(matches!(
-        store.list_jobs(&ListJobsFilter::default()),
-        Err(SqliteJobsStoreError::DecodeJson { .. })
+        store.list_jobs(&ListJobsFilter::default()).await,
+        Err(JobsStoreError::DecodeJson { .. })
     ));
 }
 
-#[test]
-fn list_jobs_since_compares_equivalent_offset_timestamps() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn list_jobs_since_compares_equivalent_offset_timestamps() {
+    let (_pg, store) = test_store().await;
     for projected in [
         job(
             "before",
@@ -340,7 +389,10 @@ fn list_jobs_since_compares_equivalent_offset_timestamps() {
             JobState::Pending,
         ),
     ] {
-        store.upsert_job(&projected).expect("insert should succeed");
+        store
+            .upsert_job(&projected)
+            .await
+            .expect("insert should succeed");
     }
 
     let page = store
@@ -348,6 +400,7 @@ fn list_jobs_since_compares_equivalent_offset_timestamps() {
             since: Some(parse_timestamp("2025-12-31T19:00:30-05:00")),
             ..Default::default()
         })
+        .await
         .expect("list should succeed");
 
     assert_eq!(
@@ -359,9 +412,9 @@ fn list_jobs_since_compares_equivalent_offset_timestamps() {
     );
 }
 
-#[test]
-fn list_jobs_order_by_compares_equivalent_timestamp_variants() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn list_jobs_order_by_compares_equivalent_timestamp_variants() {
+    let (_pg, store) = test_store().await;
     for projected in [
         job(
             "same-z",
@@ -392,11 +445,15 @@ fn list_jobs_order_by_compares_equivalent_timestamp_variants() {
             JobState::Pending,
         ),
     ] {
-        store.upsert_job(&projected).expect("insert should succeed");
+        store
+            .upsert_job(&projected)
+            .await
+            .expect("insert should succeed");
     }
 
     let page = store
         .list_jobs(&ListJobsFilter::default())
+        .await
         .expect("list should succeed");
 
     assert_eq!(
@@ -408,9 +465,9 @@ fn list_jobs_order_by_compares_equivalent_timestamp_variants() {
     );
 }
 
-#[test]
-fn list_jobs_uses_mutation_safe_keyset_pagination() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn list_jobs_uses_mutation_safe_keyset_pagination() {
+    let (_pg, store) = test_store().await;
     for projected in [
         job(
             "a",
@@ -434,7 +491,10 @@ fn list_jobs_uses_mutation_safe_keyset_pagination() {
             JobState::Pending,
         ),
     ] {
-        store.upsert_job(&projected).expect("insert should succeed");
+        store
+            .upsert_job(&projected)
+            .await
+            .expect("insert should succeed");
     }
 
     let first = store
@@ -442,6 +502,7 @@ fn list_jobs_uses_mutation_safe_keyset_pagination() {
             limit: 2,
             ..Default::default()
         })
+        .await
         .expect("first page should succeed");
     assert_eq!(
         first
@@ -462,6 +523,7 @@ fn list_jobs_uses_mutation_safe_keyset_pagination() {
             "2026-01-03T00:00:00Z",
             JobState::Pending,
         ))
+        .await
         .expect("concurrent insert should succeed");
     let second = store
         .list_jobs(&ListJobsFilter {
@@ -469,6 +531,7 @@ fn list_jobs_uses_mutation_safe_keyset_pagination() {
             limit: 2,
             ..Default::default()
         })
+        .await
         .expect("second page should succeed");
     assert_eq!(
         second
@@ -483,9 +546,9 @@ fn list_jobs_uses_mutation_safe_keyset_pagination() {
     assert_eq!(second.next_after, None);
 }
 
-#[test]
-fn workbench_keyset_uses_equal_sort_tie_breakers_across_mutation() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn workbench_keyset_uses_equal_sort_tie_breakers_across_mutation() {
+    let (_pg, store) = test_store().await;
     for id in ["b", "c", "d"] {
         store
             .upsert_job(&job(
@@ -495,6 +558,7 @@ fn workbench_keyset_uses_equal_sort_tie_breakers_across_mutation() {
                 "2026-01-01T00:00:00Z",
                 JobState::Pending,
             ))
+            .await
             .unwrap();
     }
     let mut filter = JobsWorkbenchFilter {
@@ -511,7 +575,7 @@ fn workbench_keyset_uses_equal_sort_tie_breakers_across_mutation() {
         after: None,
         limit: 2,
     };
-    let first = store.query_jobs(&filter).unwrap();
+    let first = store.query_jobs(&filter).await.unwrap();
     assert_eq!(
         first
             .entries
@@ -528,9 +592,10 @@ fn workbench_keyset_uses_equal_sort_tie_breakers_across_mutation() {
             "2026-01-01T00:00:00Z",
             JobState::Pending,
         ))
+        .await
         .unwrap();
     filter.after = first.next_after;
-    let second = store.query_jobs(&filter).unwrap();
+    let second = store.query_jobs(&filter).await.unwrap();
     assert_eq!(
         second
             .entries
@@ -541,9 +606,9 @@ fn workbench_keyset_uses_equal_sort_tie_breakers_across_mutation() {
     );
 }
 
-#[test]
-fn query_jobs_sanitizes_fts_search() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn query_jobs_sanitizes_fts_search() {
+    let (_pg, store) = test_store().await;
     let mut projected = job(
         "job-1",
         "svc",
@@ -557,7 +622,10 @@ fn query_jobs_sanitizes_fts_search() {
         level: JobLogLevel::Error,
         message: "operator-visible log text".to_string(),
     }]);
-    store.upsert_job(&projected).expect("insert should succeed");
+    store
+        .upsert_job(&projected)
+        .await
+        .expect("insert should succeed");
 
     let page = store
         .query_jobs(&JobsWorkbenchFilter {
@@ -574,7 +642,8 @@ fn query_jobs_sanitizes_fts_search() {
             trigger: None,
             group_by: None,
         })
-        .expect("sanitized search should not leak sqlite syntax errors");
+        .await
+        .expect("sanitized search should not leak syntax errors");
 
     assert_eq!(page.count, 1);
     assert_eq!(page.entries[0].job.id, "job-1");
@@ -593,32 +662,35 @@ fn query_jobs_sanitizes_fts_search() {
             trigger: None,
             group_by: None,
         })
+        .await
         .expect("quote-only search should behave as absent");
     assert!(matches!(
-        store.query_jobs(&JobsWorkbenchFilter {
-            search: Some("x".repeat(MAX_FTS_SEARCH_CHARS + 1)),
-            sort: JobsWorkbenchSort::default(),
-            after: None,
-            limit: 10,
-            service: None,
-            job_type: None,
-            states: None,
-            since: None,
-            queue_key: None,
-            runtime_band: None,
-            trigger: None,
-            group_by: None,
-        }),
-        Err(SqliteJobsStoreError::Validation {
+        store
+            .query_jobs(&JobsWorkbenchFilter {
+                search: Some("x".repeat(MAX_FTS_SEARCH_CHARS + 1)),
+                sort: JobsWorkbenchSort::default(),
+                after: None,
+                limit: 10,
+                service: None,
+                job_type: None,
+                states: None,
+                since: None,
+                queue_key: None,
+                runtime_band: None,
+                trigger: None,
+                group_by: None,
+            })
+            .await,
+        Err(JobsStoreError::Validation {
             field: "search",
             ..
         })
     ));
 }
 
-#[test]
-fn wait_projection_tracks_current_wait_by_job_and_wait_id() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn wait_projection_tracks_current_wait_by_job_and_wait_id() {
+    let (_pg, store) = test_store().await;
     let current = job(
         "current",
         "svc",
@@ -636,10 +708,12 @@ fn wait_projection_tracks_current_wait_by_job_and_wait_id() {
 
     store
         .project_wait_edge(&waiting)
+        .await
         .expect("wait should project");
 
     let waits = store
         .list_current_waits("current")
+        .await
         .expect("waits should list");
     assert_eq!(waits.len(), 1);
     assert_eq!(waits[0].job_id, "current");
@@ -647,6 +721,7 @@ fn wait_projection_tracks_current_wait_by_job_and_wait_id() {
     assert_eq!(
         store
             .get_current_wait("current", "wait-1")
+            .await
             .expect("wait should read")
             .expect("wait should exist")
             .wait_edge
@@ -664,16 +739,18 @@ fn wait_projection_tracks_current_wait_by_job_and_wait_id() {
     );
     store
         .project_wait_edge(&terminal)
+        .await
         .expect("terminal should clear waits");
     assert!(store
         .list_current_waits("current")
+        .await
         .expect("waits should list")
         .is_empty());
 }
 
-#[test]
-fn query_jobs_groups_and_sorts() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn query_jobs_groups_and_sorts() {
+    let (_pg, store) = test_store().await;
     let mut active = job(
         "active",
         "svc",
@@ -698,7 +775,10 @@ fn query_jobs_groups_and_sorts() {
         JobState::Pending,
     );
     for projected in [active, failed, pending] {
-        store.upsert_job(&projected).expect("insert should succeed");
+        store
+            .upsert_job(&projected)
+            .await
+            .expect("insert should succeed");
     }
 
     let filter = JobsWorkbenchFilter {
@@ -718,9 +798,13 @@ fn query_jobs_groups_and_sorts() {
         runtime_band: None,
         trigger: None,
     };
-    let page = store.query_jobs(&filter).expect("query should succeed");
+    let page = store
+        .query_jobs(&filter)
+        .await
+        .expect("query should succeed");
     let groups = store
         .query_job_groups(&filter)
+        .await
         .expect("group query should succeed");
 
     assert_eq!(page.entries[0].job.id, "active");
@@ -735,9 +819,9 @@ fn query_jobs_groups_and_sorts() {
     );
 }
 
-#[test]
-fn query_metrics_groups_by_job_type_and_buckets_events() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn query_metrics_groups_by_job_type_and_buckets_events() {
+    let (_pg, store) = test_store().await;
     let mut completed = job(
         "completed-import",
         "svc",
@@ -765,7 +849,7 @@ fn query_metrics_groups_by_job_type_and_buckets_events() {
     );
 
     for job in [&completed, &failed, &queued] {
-        store.upsert_job(job).expect("job should project");
+        store.upsert_job(job).await.expect("job should project");
     }
     store
         .project_timeline_event(
@@ -779,6 +863,7 @@ fn query_metrics_groups_by_job_type_and_buckets_events() {
             None,
             None,
         )
+        .await
         .expect("created event should project");
     store
         .project_timeline_event(
@@ -792,6 +877,7 @@ fn query_metrics_groups_by_job_type_and_buckets_events() {
             None,
             None,
         )
+        .await
         .expect("started event should project");
     store
         .project_timeline_event(
@@ -805,6 +891,7 @@ fn query_metrics_groups_by_job_type_and_buckets_events() {
             None,
             None,
         )
+        .await
         .expect("failed event should project");
 
     let metrics = store
@@ -819,6 +906,7 @@ fn query_metrics_groups_by_job_type_and_buckets_events() {
             trigger: None,
             group_by: JobsWorkbenchGroupBy::Type,
         })
+        .await
         .expect("metrics should query");
 
     let import = metrics
@@ -841,9 +929,9 @@ fn query_metrics_groups_by_job_type_and_buckets_events() {
     assert_eq!(first_bucket_import.failed, 1);
 }
 
-#[test]
-fn duplicate_global_id_is_rejected() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn duplicate_global_id_is_rejected_within_tenant_but_allowed_across_tenants() {
+    let (_pg, store) = test_store().await;
     store
         .upsert_job(&job(
             "job-1",
@@ -852,6 +940,7 @@ fn duplicate_global_id_is_rejected() {
             "2026-01-01T00:00:00Z",
             JobState::Pending,
         ))
+        .await
         .expect("insert should succeed");
     let error = store
         .upsert_job(&job(
@@ -861,13 +950,45 @@ fn duplicate_global_id_is_rejected() {
             "2026-01-01T00:00:00Z",
             JobState::Pending,
         ))
-        .expect_err("duplicate global id should fail");
-    assert!(matches!(error, SqliteJobsStoreError::Sqlite(_)));
+        .await
+        .expect_err("duplicate global id in same tenant should fail");
+    assert!(matches!(error, JobsStoreError::Sqlx(_)));
+
+    // Another tenant on the same database may reuse the same ID independently.
+    let tenant_b = store.for_tenant(format!("{}-b", store.tenant_id()));
+    tenant_b
+        .upsert_job(&job(
+            "job-1",
+            "svc-b",
+            "import",
+            "2026-01-01T00:00:00Z",
+            JobState::Pending,
+        ))
+        .await
+        .expect("different tenant should isolate job IDs");
+    assert_eq!(
+        store
+            .get_job_by_global_id("job-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .service,
+        "svc-a"
+    );
+    assert_eq!(
+        tenant_b
+            .get_job_by_global_id("job-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .service,
+        "svc-b"
+    );
 }
 
-#[test]
-fn deadline_scan_returns_expirable_jobs_only() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn deadline_scan_returns_expirable_jobs_only() {
+    let (_pg, store) = test_store().await;
     let mut expired = job(
         "expired",
         "svc",
@@ -893,11 +1014,15 @@ fn deadline_scan_returns_expirable_jobs_only() {
     );
     terminal.deadline = Some("2026-01-01T00:01:00Z".to_string());
     for projected in [expired, future, terminal] {
-        store.upsert_job(&projected).expect("insert should succeed");
+        store
+            .upsert_job(&projected)
+            .await
+            .expect("insert should succeed");
     }
 
     let jobs = store
         .scan_expired_jobs("2026-01-01T00:02:00Z")
+        .await
         .expect("scan should succeed");
     assert_eq!(
         jobs.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(),
@@ -905,9 +1030,9 @@ fn deadline_scan_returns_expirable_jobs_only() {
     );
 }
 
-#[test]
-fn deadline_scan_compares_equivalent_timestamp_variants() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn deadline_scan_compares_equivalent_timestamp_variants() {
+    let (_pg, store) = test_store().await;
     let mut at_millis = job(
         "at-millis",
         "svc",
@@ -933,11 +1058,15 @@ fn deadline_scan_compares_equivalent_timestamp_variants() {
     );
     future_offset.deadline = Some("2025-12-31T19:01:01-05:00".to_string());
     for projected in [at_millis, at_offset, future_offset] {
-        store.upsert_job(&projected).expect("insert should succeed");
+        store
+            .upsert_job(&projected)
+            .await
+            .expect("insert should succeed");
     }
 
     let jobs = store
         .scan_expired_jobs("2026-01-01T00:01:00Z")
+        .await
         .expect("scan should succeed");
     assert_eq!(
         jobs.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(),
@@ -945,9 +1074,9 @@ fn deadline_scan_compares_equivalent_timestamp_variants() {
     );
 }
 
-#[test]
-fn projected_key_uses_job_states_and_metadata() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn projected_key_uses_job_states_and_metadata() {
+    let (_pg, store) = test_store().await;
     let mut active = job(
         "active",
         "svc",
@@ -963,8 +1092,14 @@ fn projected_key_uses_job_states_and_metadata() {
         "2026-01-01T00:01:00Z",
         JobState::Pending,
     );
-    store.upsert_job(&active).expect("active job should insert");
-    store.upsert_job(&queued).expect("queued job should insert");
+    store
+        .upsert_job(&active)
+        .await
+        .expect("active job should insert");
+    store
+        .upsert_job(&queued)
+        .await
+        .expect("queued job should insert");
     store
         .apply_job_metadata_patch(
             "svc",
@@ -983,6 +1118,7 @@ fn projected_key_uses_job_states_and_metadata() {
                 queue_policy: None,
             },
         )
+        .await
         .expect("active metadata should insert");
     store
         .apply_job_metadata_patch(
@@ -1004,10 +1140,12 @@ fn projected_key_uses_job_states_and_metadata() {
                 }),
             },
         )
+        .await
         .expect("queued metadata should insert");
 
     let key = store
         .get_projected_key("svc", "sync", "tenant-1")
+        .await
         .expect("key query should succeed")
         .expect("key should exist");
 
@@ -1021,9 +1159,9 @@ fn projected_key_uses_job_states_and_metadata() {
     assert_eq!(key.queued[0].job_id, "queued");
 }
 
-#[test]
-fn list_related_jobs_ignores_same_service_and_type_without_relation() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn list_related_jobs_ignores_same_service_and_type_without_relation() {
+    let (_pg, store) = test_store().await;
     let mut current = job(
         "current",
         "svc",
@@ -1050,20 +1188,28 @@ fn list_related_jobs_ignores_same_service_and_type_without_relation() {
     set_trace(&mut peer_two, "00000000000000000000000000000003");
     store
         .upsert_job(&current)
+        .await
         .expect("current job should insert");
-    store.upsert_job(&peer_one).expect("peer one should insert");
-    store.upsert_job(&peer_two).expect("peer two should insert");
+    store
+        .upsert_job(&peer_one)
+        .await
+        .expect("peer one should insert");
+    store
+        .upsert_job(&peer_two)
+        .await
+        .expect("peer two should insert");
 
     let related = store
         .list_related_jobs(&current, 10)
+        .await
         .expect("related query should succeed");
 
     assert!(related.is_empty());
 }
 
-#[test]
-fn list_related_jobs_marks_trace_match() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn list_related_jobs_marks_trace_match() {
+    let (_pg, store) = test_store().await;
     let mut current = job(
         "current",
         "svc",
@@ -1082,11 +1228,16 @@ fn list_related_jobs_marks_trace_match() {
     set_trace(&mut peer, "0000000000000000000000000000000a");
     store
         .upsert_job(&current)
+        .await
         .expect("current job should insert");
-    store.upsert_job(&peer).expect("peer job should insert");
+    store
+        .upsert_job(&peer)
+        .await
+        .expect("peer job should insert");
 
     let related = store
         .list_related_jobs(&current, 10)
+        .await
         .expect("related query should succeed");
 
     assert_eq!(related.len(), 1);
@@ -1094,9 +1245,9 @@ fn list_related_jobs_marks_trace_match() {
     assert_eq!(related[0].matched_by.as_deref(), Some("trace"));
 }
 
-#[test]
-fn list_related_jobs_prefers_trace_over_parent_match() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn list_related_jobs_prefers_trace_over_parent_match() {
+    let (_pg, store) = test_store().await;
     let mut current = job(
         "current",
         "svc",
@@ -1127,17 +1278,24 @@ fn list_related_jobs_prefers_trace_over_parent_match() {
     });
     store
         .upsert_job(&current)
+        .await
         .expect("current job should insert");
-    store.upsert_job(&peer).expect("peer job should insert");
+    store
+        .upsert_job(&peer)
+        .await
+        .expect("peer job should insert");
     store
         .upsert_job_lineage(&current)
+        .await
         .expect("current lineage should insert");
     store
         .upsert_job_lineage(&peer)
+        .await
         .expect("peer lineage should insert");
 
     let related = store
         .list_related_jobs(&current, 10)
+        .await
         .expect("related query should succeed");
 
     assert_eq!(related.len(), 1);
@@ -1145,9 +1303,9 @@ fn list_related_jobs_prefers_trace_over_parent_match() {
     assert_eq!(related[0].matched_by.as_deref(), Some("trace"));
 }
 
-#[test]
-fn list_related_jobs_marks_concurrency_match() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn list_related_jobs_marks_concurrency_match() {
+    let (_pg, store) = test_store().await;
     let mut current = job(
         "current",
         "svc",
@@ -1166,8 +1324,12 @@ fn list_related_jobs_marks_concurrency_match() {
     set_trace(&mut peer, "0000000000000000000000000000000d");
     store
         .upsert_job(&current)
+        .await
         .expect("current job should insert");
-    store.upsert_job(&peer).expect("peer job should insert");
+    store
+        .upsert_job(&peer)
+        .await
+        .expect("peer job should insert");
     for job_id in ["current", "peer"] {
         store
             .apply_job_metadata_patch(
@@ -1184,11 +1346,13 @@ fn list_related_jobs_marks_concurrency_match() {
                     queue_policy: None,
                 },
             )
+            .await
             .expect("metadata should insert");
     }
 
     let related = store
         .list_related_jobs(&current, 10)
+        .await
         .expect("related query should succeed");
 
     assert_eq!(related.len(), 1);
@@ -1196,9 +1360,9 @@ fn list_related_jobs_marks_concurrency_match() {
     assert_eq!(related[0].matched_by.as_deref(), Some("concurrency"));
 }
 
-#[test]
-fn list_related_jobs_marks_wait_matches() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn list_related_jobs_marks_wait_matches() {
+    let (_pg, store) = test_store().await;
     let mut current = job(
         "current",
         "svc",
@@ -1217,8 +1381,12 @@ fn list_related_jobs_marks_wait_matches() {
     set_trace(&mut child, "0000000000000000000000000000000f");
     store
         .upsert_job(&current)
+        .await
         .expect("current job should insert");
-    store.upsert_job(&child).expect("child job should insert");
+    store
+        .upsert_job(&child)
+        .await
+        .expect("child job should insert");
     let mut waiting = event(
         &current,
         JobEventType::Waiting,
@@ -1228,10 +1396,12 @@ fn list_related_jobs_marks_wait_matches() {
     waiting.wait_edge = Some(wait_edge("wait-1", "child"));
     store
         .project_wait_edge(&waiting)
+        .await
         .expect("wait should project");
 
     let related = store
         .list_related_jobs(&current, 10)
+        .await
         .expect("related query should succeed");
 
     assert_eq!(related.len(), 1);
@@ -1239,19 +1409,22 @@ fn list_related_jobs_marks_wait_matches() {
     assert_eq!(related[0].matched_by.as_deref(), Some("wait"));
 }
 
-#[test]
-fn fresh_worker_listing_excludes_stale_records() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn fresh_worker_listing_excludes_stale_records() {
+    let (_pg, store) = test_store().await;
     store
         .upsert_worker_presence(&worker("svc", "import", "fresh", "2026-01-01T00:00:30Z"))
+        .await
         .expect("insert should succeed");
     store
         .upsert_worker_presence(&worker("svc", "import", "stale", "2025-12-31T23:58:00Z"))
+        .await
         .expect("insert should succeed");
 
     let now = OffsetDateTime::parse("2026-01-01T00:01:00Z", &Rfc3339).expect("valid timestamp");
     let workers = store
         .list_fresh_workers(now, Duration::from_secs(90))
+        .await
         .expect("fresh listing should succeed");
     assert_eq!(
         workers
@@ -1262,7 +1435,7 @@ fn fresh_worker_listing_excludes_stale_records() {
     );
 }
 
-fn search(store: &SqliteJobsStore, text: &str) -> Vec<String> {
+async fn search(store: &JobsStore, text: &str) -> Vec<String> {
     store
         .query_jobs(&JobsWorkbenchFilter {
             search: Some(text.to_string()),
@@ -1278,6 +1451,7 @@ fn search(store: &SqliteJobsStore, text: &str) -> Vec<String> {
             trigger: None,
             group_by: None,
         })
+        .await
         .expect("search jobs")
         .entries
         .into_iter()
@@ -1285,9 +1459,9 @@ fn search(store: &SqliteJobsStore, text: &str) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn pruning_removes_settled_jobs_in_batches_and_keeps_replayable_ones() {
-    let store = SqliteJobsStore::open_in_memory().expect("store should open");
+#[tokio::test]
+async fn pruning_removes_settled_jobs_in_batches_and_keeps_replayable_ones() {
+    let (_pg, store) = test_store().await;
     let old = "2026-01-01T00:00:00Z";
     let cutoff = OffsetDateTime::parse("2026-02-01T00:00:00Z", &Rfc3339).unwrap();
     for (id, state) in [
@@ -1298,6 +1472,7 @@ fn pruning_removes_settled_jobs_in_batches_and_keeps_replayable_ones() {
     ] {
         store
             .upsert_job(&job(id, "svc", "import", old, state))
+            .await
             .expect("insert job");
     }
     store
@@ -1308,6 +1483,7 @@ fn pruning_removes_settled_jobs_in_batches_and_keeps_replayable_ones() {
             "2026-03-01T00:00:00Z",
             JobState::Completed,
         ))
+        .await
         .expect("insert fresh job");
     let mut completed = job("completed", "svc", "import", old, JobState::Completed);
     completed.logs = Some(vec![JobLogEntry {
@@ -1315,7 +1491,10 @@ fn pruning_removes_settled_jobs_in_batches_and_keeps_replayable_ones() {
         level: JobLogLevel::Info,
         message: "obsoletetoken".to_string(),
     }]);
-    store.upsert_job(&completed).expect("insert completed job");
+    store
+        .upsert_job(&completed)
+        .await
+        .expect("insert completed job");
     let timeline = event(
         &completed,
         JobEventType::Completed,
@@ -1324,32 +1503,48 @@ fn pruning_removes_settled_jobs_in_batches_and_keeps_replayable_ones() {
     );
     store
         .project_timeline_event(&timeline, &json!({}), Some(true), None)
+        .await
         .expect("project timeline");
     store
         .upsert_worker_presence(&worker("svc", "import", "gone", old))
+        .await
         .expect("old worker");
     store
         .upsert_worker_presence(&worker("svc", "import", "live", "2026-03-01T00:00:00Z"))
+        .await
         .expect("live worker");
-    assert_eq!(search(&store, "obsoletetoken"), vec!["completed"]);
+    assert_eq!(search(&store, "obsoletetoken").await, vec!["completed"]);
 
-    assert_eq!(store.prune_settled_jobs(cutoff, 1).expect("first batch"), 1);
     assert_eq!(
-        store.prune_settled_jobs(cutoff, 1).expect("second batch"),
+        store
+            .prune_settled_jobs(cutoff, 1)
+            .await
+            .expect("first batch"),
         1
     );
     assert_eq!(
-        store.prune_settled_jobs(cutoff, 1).expect("nothing older"),
+        store
+            .prune_settled_jobs(cutoff, 1)
+            .await
+            .expect("second batch"),
+        1
+    );
+    assert_eq!(
+        store
+            .prune_settled_jobs(cutoff, 1)
+            .await
+            .expect("nothing older"),
         0
     );
 
     let remaining = store
         .list_jobs(&ListJobsFilter::default())
+        .await
         .expect("list jobs")
         .jobs
         .into_iter()
         .map(|job| job.id)
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
     assert_eq!(
         remaining,
         ["active", "dead", "failed", "fresh"]
@@ -1359,10 +1554,9 @@ fn pruning_removes_settled_jobs_in_batches_and_keeps_replayable_ones() {
     );
     assert!(store
         .list_timeline_events("completed", 10)
+        .await
         .expect("timeline")
         .is_empty());
-    // A new job that takes the removed row's place is not found by the
-    // removed job's search text.
     store
         .upsert_job(&job(
             "next",
@@ -1371,34 +1565,104 @@ fn pruning_removes_settled_jobs_in_batches_and_keeps_replayable_ones() {
             "2026-03-02T00:00:00Z",
             JobState::Pending,
         ))
+        .await
         .expect("insert next job");
-    assert!(search(&store, "obsoletetoken").is_empty());
+    assert!(search(&store, "obsoletetoken").await.is_empty());
     assert!(store
         .get_worker_presence("svc", "import", "gone")
+        .await
         .expect("read old worker")
         .is_none());
     assert!(store
         .get_worker_presence("svc", "import", "live")
+        .await
         .expect("read live worker")
         .is_some());
 }
 
-#[test]
-fn opened_file_store_configures_wal_normal_synchronous_and_foreign_keys() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    let path = directory.path().join("jobs.sqlite");
-    let store = SqliteJobsStore::open(&path, std::time::Duration::from_secs(5)).expect("open");
-    let connection = store.connection.lock().expect("lock");
-    let journal_mode: String = connection
-        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-        .expect("journal_mode");
-    let synchronous: i64 = connection
-        .query_row("PRAGMA synchronous", [], |row| row.get(0))
-        .expect("synchronous");
-    let foreign_keys: i64 = connection
-        .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
-        .expect("foreign_keys");
-    assert!(journal_mode.eq_ignore_ascii_case("wal"), "{journal_mode}");
-    assert_eq!(synchronous, 1, "expected PRAGMA synchronous = NORMAL (1)");
-    assert_eq!(foreign_keys, 1, "expected PRAGMA foreign_keys = ON (1)");
+#[tokio::test]
+async fn concurrent_two_pool_claim_due_schedules_produces_zero_duplicates() {
+    let pg = TestPostgres::new().await;
+    migrate(pg.pool()).await.expect("migrate trellis_jobs");
+    let race = pg.two_pool_race().await;
+    let store_a = JobsStore::new(race.pool_a.clone(), DEFAULT_TENANT_ID);
+    let store_b = JobsStore::new(race.pool_b.clone(), DEFAULT_TENANT_ID);
+
+    let base_ms: i64 = 1_800_000_000_000;
+    let schedule_count = 20usize;
+    let bindings: Vec<ScheduledJobBinding> = (0..schedule_count)
+        .map(|i| ScheduledJobBinding {
+            deployment_id: format!("dep_{i}"),
+            resource_id: format!("res_{i}"),
+            service: "acme/maintenance.Worker".to_owned(),
+            job_type: format!("tick-{i}"),
+            publish_prefix: format!("trellis.jobs.ns1.tick-{i}"),
+            max_deliver: 5,
+            default_deadline_ms: Some(30_000),
+            cron: None,
+            timezone: None,
+            every_ms: Some(60_000),
+            overlap: "queue".to_owned(),
+            misfire: "coalesce".to_owned(),
+            payload: json!({ "idx": i }),
+        })
+        .collect();
+    store_a
+        .sync_schedules(&bindings, base_ms)
+        .await
+        .expect("sync schedules");
+
+    // Advance clock past the first due slot so all 20 schedules are due simultaneously.
+    let fire_ms = base_ms + 65_000;
+    let barrier_a = Arc::clone(&race.barrier);
+    let barrier_b = Arc::clone(&race.barrier);
+
+    let (res_a, res_b) = tokio::join!(
+        async move {
+            barrier_a.wait().await;
+            store_a
+                .claim_due_schedules(fire_ms, 64)
+                .await
+                .expect("pool A claim")
+        },
+        async move {
+            barrier_b.wait().await;
+            store_b
+                .claim_due_schedules(fire_ms, 64)
+                .await
+                .expect("pool B claim")
+        }
+    );
+
+    let mut all_job_ids = BTreeSet::new();
+    let mut all_keys = BTreeSet::new();
+    for item in res_a.iter().chain(res_b.iter()) {
+        assert!(
+            all_job_ids.insert(item.job_id.clone()),
+            "duplicate job_id claimed across active-active pools: {}",
+            item.job_id
+        );
+        assert!(
+            all_keys.insert((
+                item.schedule.deployment_id.clone(),
+                item.schedule.job_type.clone()
+            )),
+            "duplicate schedule claimed across active-active pools: {}:{}",
+            item.schedule.deployment_id,
+            item.schedule.job_type
+        );
+    }
+    assert_eq!(
+        all_keys.len(),
+        schedule_count,
+        "every due schedule must be claimed exactly once across both pools"
+    );
+
+    // A subsequent claim at the same timestamp must return nothing.
+    let store_check = JobsStore::new(pg.pool().clone(), DEFAULT_TENANT_ID);
+    assert!(store_check
+        .claim_due_schedules(fire_ms, 64)
+        .await
+        .expect("follow-up claim")
+        .is_empty());
 }

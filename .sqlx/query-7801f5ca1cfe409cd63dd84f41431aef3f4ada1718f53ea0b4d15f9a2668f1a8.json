@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                UPDATE trellis_webhooks.webhook_attempts\n                SET outcome = 'expired',\n                    stream_sequence = NULL,\n                    claimed_until = NULL,\n                    updated_at = $4\n                WHERE tenant_id = $1\n                  AND deployment_id = $2\n                  AND outcome = 'pending'\n                  AND received_at < $3\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7801f5ca1cfe409cd63dd84f41431aef3f4ada1718f53ea0b4d15f9a2668f1a8"
+}

@@ -1,9 +1,9 @@
 use super::*;
 
-#[test]
-fn shortened_deadline_retires_outstanding_context_unless_another_path_preserves_it() {
+#[tokio::test]
+async fn shortened_deadline_retires_outstanding_context_unless_another_path_preserves_it() {
     for alternative in [false, true] {
-        let f = fixture();
+        let f = fixture().await;
         if alternative {
             let role_id = trellis_protocol::model::IdKind::Role.generate();
             policy(
@@ -17,7 +17,8 @@ fn shortened_deadline_retires_outstanding_context_unless_another_path_preserves_
                     capabilities: vec![f.read.clone()],
                 },
                 NOW,
-            );
+            )
+            .await;
             policy(
                 &f.store,
                 &f.admin,
@@ -28,10 +29,13 @@ fn shortened_deadline_retires_outstanding_context_unless_another_path_preserves_
                     expires_at: None,
                 },
                 NOW,
-            );
+            )
+            .await;
         }
-        while f.store.enforce_next_page(NOW).unwrap().is_some() {}
-        let issued = issue_authority(&f.store, &f.admission, None, NOW).unwrap();
+        while f.store.enforce_next_page(NOW).await.unwrap().is_some() {}
+        let issued = issue_authority(&f.store, &f.admission, None, NOW)
+            .await
+            .unwrap();
         let session = &issued.authority.unsigned.authorization_session_id;
         policy(
             &f.store,
@@ -43,24 +47,29 @@ fn shortened_deadline_retires_outstanding_context_unless_another_path_preserves_
                 expires_at: Some(NOW + 10),
             },
             NOW + 1,
-        );
-        while f.store.enforce_next_page(NOW + 1).unwrap().is_some() {}
+        )
+        .await;
+        while f.store.enforce_next_page(NOW + 1).await.unwrap().is_some() {}
         if alternative {
-            assert!(f.store.resolve_revocation(session).unwrap().is_none());
-            let renewed = issue_authority(&f.store, &f.admission, Some(session), NOW + 2).unwrap();
+            assert!(f.store.resolve_revocation(session).await.unwrap().is_none());
+            let renewed = issue_authority(&f.store, &f.admission, Some(session), NOW + 2)
+                .await
+                .unwrap();
             assert_eq!(
                 renewed.authority.unsigned.authorization_session_id,
                 *session
             );
             assert!(renewed.authority.unsigned.expires_at > NOW + 10);
         } else {
-            let cutoff = f.store.resolve_revocation(session).unwrap().unwrap();
+            let cutoff = f.store.resolve_revocation(session).await.unwrap().unwrap();
             assert_eq!(cutoff.effective_cutoff, NOW + 1);
             assert!(matches!(
-                issue_authority(&f.store, &f.admission, Some(session), NOW + 2),
+                issue_authority(&f.store, &f.admission, Some(session), NOW + 2).await,
                 Err(AuthError::Retired)
             ));
-            let replacement = issue_authority(&f.store, &f.admission, None, NOW + 2).unwrap();
+            let replacement = issue_authority(&f.store, &f.admission, None, NOW + 2)
+                .await
+                .unwrap();
             assert_ne!(
                 replacement.authority.unsigned.authorization_session_id,
                 *session
@@ -70,42 +79,56 @@ fn shortened_deadline_retires_outstanding_context_unless_another_path_preserves_
     }
 }
 
-#[test]
-fn remembered_decline_enforces_existing_sessions_without_a_renewal() {
-    let f = fixture();
-    let issued = issue_authority(&f.store, &f.admission, None, NOW).unwrap();
-    while f.store.enforce_next_page(NOW).unwrap().is_some() {}
+#[tokio::test]
+async fn remembered_decline_enforces_existing_sessions_without_a_renewal() {
+    let f = fixture().await;
+    let issued = issue_authority(&f.store, &f.admission, None, NOW)
+        .await
+        .unwrap();
+    while f.store.enforce_next_page(NOW).await.unwrap().is_some() {}
+    let tenant_id = f.store.tenant_id().to_owned();
+    let principal = f.principal.clone();
     let login = f
         .store
-        .transaction(|connection| {
-            SqliteAuthorizationStore::record_verified_login_in(
-                connection,
-                &VerifiedLogin {
-                    principal_id: f.principal.clone(),
-                    provider_id: None,
-                    upstream_issuer: None,
-                    upstream_subject: None,
-                    verified_claims: None,
-                    expires_at: NOW + 3600,
-                },
-                NOW + 1,
-            )
+        .transaction("test_record_login", |tx| {
+            let tenant_id = tenant_id.clone();
+            let principal = principal.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::record_verified_login_in(
+                    tx,
+                    &tenant_id,
+                    &VerifiedLogin {
+                        principal_id: principal,
+                        provider_id: None,
+                        upstream_issuer: None,
+                        upstream_subject: None,
+                        verified_claims: None,
+                        expires_at: NOW + 3600,
+                    },
+                    NOW + 1,
+                )
+                .await
+            })
         })
+        .await
         .unwrap();
     let mut approval = grant_request(&f.principal, &login, &f.read, &f.write, NOW + 1);
     approval.approved = vec![f.read.clone()];
     approval.declined = vec![f.write.clone()];
     f.store
         .approve_grant(&mutation(&f.principal, &approval), &approval, NOW + 1)
+        .await
         .unwrap();
-    while f.store.enforce_next_page(NOW + 1).unwrap().is_some() {}
+    while f.store.enforce_next_page(NOW + 1).await.unwrap().is_some() {}
     let session = &issued.authority.unsigned.authorization_session_id;
-    assert!(f.store.resolve_revocation(session).unwrap().is_some());
+    assert!(f.store.resolve_revocation(session).await.unwrap().is_some());
     assert!(matches!(
-        issue_authority(&f.store, &f.admission, Some(session), NOW + 1),
+        issue_authority(&f.store, &f.admission, Some(session), NOW + 1).await,
         Err(AuthError::Retired)
     ));
-    let replacement = issue_authority(&f.store, &f.admission, None, NOW + 1).unwrap();
+    let replacement = issue_authority(&f.store, &f.admission, None, NOW + 1)
+        .await
+        .unwrap();
     assert!(!replacement
         .authority
         .unsigned
@@ -114,26 +137,35 @@ fn remembered_decline_enforces_existing_sessions_without_a_renewal() {
         .any(|cap| cap.capability_id == f.write));
 }
 
-#[test]
-fn fresh_approval_overrides_old_choices_but_honors_later_withdrawal() {
+#[tokio::test]
+async fn fresh_approval_overrides_old_choices_but_honors_later_withdrawal() {
     for expired in [false, true] {
-        let f = fixture();
+        let f = fixture().await;
+        let tenant_id = f.store.tenant_id().to_owned();
+        let principal = f.principal.clone();
         let login = f
             .store
-            .transaction(|connection| {
-                SqliteAuthorizationStore::record_verified_login_in(
-                    connection,
-                    &VerifiedLogin {
-                        principal_id: f.principal.clone(),
-                        provider_id: None,
-                        upstream_issuer: None,
-                        upstream_subject: None,
-                        verified_claims: None,
-                        expires_at: NOW + 3600,
-                    },
-                    NOW,
-                )
+            .transaction("test_record_login", |tx| {
+                let tenant_id = tenant_id.clone();
+                let principal = principal.clone();
+                Box::pin(async move {
+                    PostgresAuthorizationStore::record_verified_login_in(
+                        tx,
+                        &tenant_id,
+                        &VerifiedLogin {
+                            principal_id: principal,
+                            provider_id: None,
+                            upstream_issuer: None,
+                            upstream_subject: None,
+                            verified_claims: None,
+                            expires_at: NOW + 3600,
+                        },
+                        NOW,
+                    )
+                    .await
+                })
             })
+            .await
             .unwrap();
         let mut remembered = grant_request(&f.principal, &login, &f.read, &f.write, NOW);
         if expired {
@@ -144,6 +176,7 @@ fn fresh_approval_overrides_old_choices_but_honors_later_withdrawal() {
         }
         f.store
             .approve_grant(&mutation(&f.principal, &remembered), &remembered, NOW + 1)
+            .await
             .unwrap();
         // The decline case shares a timestamp with the fresh approval: consent
         // provenance must not depend on wall-clock ordering within a second.
@@ -155,17 +188,21 @@ fn fresh_approval_overrides_old_choices_but_honors_later_withdrawal() {
         invalid_reuse.reused_remembered = vec![f.write.clone()];
         assert!(matches!(
             f.store
-                .approve_grant(&mutation(&f.principal, &invalid_reuse), &invalid_reuse, now),
+                .approve_grant(&mutation(&f.principal, &invalid_reuse), &invalid_reuse, now)
+                .await,
             Err(AuthError::Denied)
         ));
         let grant = f
             .store
             .approve_grant(&mutation(&f.principal, &explicit), &explicit, now)
+            .await
             .unwrap();
         let mut admission = f.admission.clone();
-        admission.refresh_family_id = Some(oauth_family(&f.store, &grant, NOW, NOW + 86400));
+        admission.refresh_family_id = Some(oauth_family(&f.store, &grant, NOW, NOW + 86400).await);
         admission.credential = Credential::OAuthGrant(grant);
-        let issued = issue_authority(&f.store, &admission, None, now).unwrap();
+        let issued = issue_authority(&f.store, &admission, None, now)
+            .await
+            .unwrap();
         assert!(issued
             .authority
             .unsigned
@@ -177,17 +214,20 @@ fn fresh_approval_overrides_old_choices_but_honors_later_withdrawal() {
         // Every answer is remembered, so the fresh approval is the binding's
         // latest decision and reaches the earlier grant too, whatever it held
         // before: a decline or an approval that expired.
-        let previous = issue_authority(&f.store, &previous, None, now).unwrap();
+        let previous = issue_authority(&f.store, &previous, None, now)
+            .await
+            .unwrap();
         assert!(previous
             .authority
             .unsigned
             .capabilities
             .iter()
             .any(|cap| cap.capability_id == f.write));
-        while f.store.enforce_next_page(now).unwrap().is_some() {}
+        while f.store.enforce_next_page(now).await.unwrap().is_some() {}
         assert!(f
             .store
             .resolve_revocation(&issued.authority.unsigned.authorization_session_id)
+            .await
             .unwrap()
             .is_none());
         remembered.approved = vec![f.read.clone()];
@@ -195,20 +235,26 @@ fn fresh_approval_overrides_old_choices_but_honors_later_withdrawal() {
         remembered.remember_until = None;
         f.store
             .approve_grant(&mutation(&f.principal, &remembered), &remembered, now)
+            .await
             .unwrap();
-        while f.store.enforce_next_page(now).unwrap().is_some() {}
+        while f.store.enforce_next_page(now).await.unwrap().is_some() {}
         assert!(f
             .store
             .resolve_revocation(&issued.authority.unsigned.authorization_session_id)
+            .await
             .unwrap()
             .is_some());
         let fresh_grant = f
             .store
             .approve_grant(&mutation(&f.principal, &explicit), &explicit, now)
+            .await
             .unwrap();
-        admission.refresh_family_id = Some(oauth_family(&f.store, &fresh_grant, NOW, NOW + 86400));
+        admission.refresh_family_id =
+            Some(oauth_family(&f.store, &fresh_grant, NOW, NOW + 86400).await);
         admission.credential = Credential::OAuthGrant(fresh_grant);
-        let fresh = issue_authority(&f.store, &admission, None, now).unwrap();
+        let fresh = issue_authority(&f.store, &admission, None, now)
+            .await
+            .unwrap();
         policy(
             &f.store,
             &f.admin,
@@ -220,40 +266,52 @@ fn fresh_approval_overrides_old_choices_but_honors_later_withdrawal() {
                 capability_id: Some(f.write.clone()),
             },
             now,
-        );
-        while f.store.enforce_next_page(now).unwrap().is_some() {}
+        )
+        .await;
+        while f.store.enforce_next_page(now).await.unwrap().is_some() {}
         assert!(f
             .store
             .resolve_revocation(&fresh.authority.unsigned.authorization_session_id)
+            .await
             .unwrap()
             .is_some());
     }
 }
 
-#[test]
-fn reused_remembered_approval_keeps_its_deadline_and_cannot_be_renewed_after_expiry() {
-    let f = fixture();
+#[tokio::test]
+async fn reused_remembered_approval_keeps_its_deadline_and_cannot_be_renewed_after_expiry() {
+    let f = fixture().await;
+    let tenant_id = f.store.tenant_id().to_owned();
+    let principal = f.principal.clone();
     let login = f
         .store
-        .transaction(|connection| {
-            SqliteAuthorizationStore::record_verified_login_in(
-                connection,
-                &VerifiedLogin {
-                    principal_id: f.principal.clone(),
-                    provider_id: None,
-                    upstream_issuer: None,
-                    upstream_subject: None,
-                    verified_claims: None,
-                    expires_at: NOW + 3600,
-                },
-                NOW,
-            )
+        .transaction("test_record_login", |tx| {
+            let tenant_id = tenant_id.clone();
+            let principal = principal.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::record_verified_login_in(
+                    tx,
+                    &tenant_id,
+                    &VerifiedLogin {
+                        principal_id: principal,
+                        provider_id: None,
+                        upstream_issuer: None,
+                        upstream_subject: None,
+                        verified_claims: None,
+                        expires_at: NOW + 3600,
+                    },
+                    NOW,
+                )
+                .await
+            })
         })
+        .await
         .unwrap();
     let mut approval = grant_request(&f.principal, &login, &f.read, &f.write, NOW);
     approval.remember_until = Some(NOW + 10);
     f.store
         .approve_grant(&mutation(&f.principal, &approval), &approval, NOW)
+        .await
         .unwrap();
     approval.remember = false;
     approval.remember_until = None;
@@ -261,16 +319,20 @@ fn reused_remembered_approval_keeps_its_deadline_and_cannot_be_renewed_after_exp
     let grant = f
         .store
         .approve_grant(&mutation(&f.principal, &approval), &approval, NOW)
+        .await
         .unwrap();
     let mut admission = f.admission.clone();
-    admission.refresh_family_id = Some(oauth_family(&f.store, &grant, NOW, NOW + 86400));
+    admission.refresh_family_id = Some(oauth_family(&f.store, &grant, NOW, NOW + 86400).await);
     admission.credential = Credential::OAuthGrant(grant);
-    let issued = issue_authority(&f.store, &admission, None, NOW).unwrap();
+    let issued = issue_authority(&f.store, &admission, None, NOW)
+        .await
+        .unwrap();
     assert_eq!(issued.authority.unsigned.expires_at, NOW + 10);
-    while f.store.enforce_next_page(NOW + 1).unwrap().is_some() {}
+    while f.store.enforce_next_page(NOW + 1).await.unwrap().is_some() {}
     assert!(f
         .store
         .resolve_revocation(&issued.authority.unsigned.authorization_session_id)
+        .await
         .unwrap()
         .is_none());
     assert!(matches!(
@@ -279,15 +341,18 @@ fn reused_remembered_approval_keeps_its_deadline_and_cannot_be_renewed_after_exp
             &admission,
             Some(&issued.authority.unsigned.authorization_session_id),
             NOW + 11
-        ),
+        )
+        .await,
         Err(AuthError::Retired)
     ));
 }
 
-#[test]
-fn declined_and_unknown_optional_capabilities_do_not_expand_at_renewal() {
-    let f = fixture();
-    let original = issue_authority(&f.store, &f.admission, None, NOW).unwrap();
+#[tokio::test]
+async fn declined_and_unknown_optional_capabilities_do_not_expand_at_renewal() {
+    let f = fixture().await;
+    let original = issue_authority(&f.store, &f.admission, None, NOW)
+        .await
+        .unwrap();
     let mut request = grant_request(
         &f.principal,
         original
@@ -309,12 +374,15 @@ fn declined_and_unknown_optional_capabilities_do_not_expand_at_renewal() {
     let grant = f
         .store
         .approve_grant(&mutation(&f.principal, &request), &request, NOW)
+        .await
         .unwrap();
     let mut admission = f.admission.clone();
-    admission.refresh_family_id = Some(oauth_family(&f.store, &grant, NOW, NOW + 86400));
+    admission.refresh_family_id = Some(oauth_family(&f.store, &grant, NOW, NOW + 86400).await);
     admission.credential = Credential::OAuthGrant(grant);
     admission.runtime_id = URL_SAFE_NO_PAD.encode([8; 16]);
-    let first = issue_authority(&f.store, &admission, None, NOW).unwrap();
+    let first = issue_authority(&f.store, &admission, None, NOW)
+        .await
+        .unwrap();
     assert_eq!(
         first
             .authority
@@ -331,6 +399,7 @@ fn declined_and_unknown_optional_capabilities_do_not_expand_at_renewal() {
         Some(&first.authority.unsigned.authorization_session_id),
         NOW + 1,
     )
+    .await
     .unwrap();
     assert_eq!(
         renewed.authority.unsigned.capabilities,
@@ -338,10 +407,11 @@ fn declined_and_unknown_optional_capabilities_do_not_expand_at_renewal() {
     );
 }
 
-#[test]
-fn trusted_browser_preapproval_is_subset_bound_and_native_clients_need_explicit_choices() {
-    let f = fixture();
+#[tokio::test]
+async fn trusted_browser_preapproval_is_subset_bound_and_native_clients_need_explicit_choices() {
+    let f = fixture().await;
     let login = issue_authority(&f.store, &f.admission, None, NOW)
+        .await
         .unwrap()
         .authority
         .unsigned
@@ -357,22 +427,27 @@ fn trusted_browser_preapproval_is_subset_bound_and_native_clients_need_explicit_
         metadata: serde_json::json!({}),
         expected_revision: 1,
     };
+    let identity = mutation(&f.admin, &client);
     f.store
-        .transaction(|connection| {
-            f.store.register_client_in_transaction(
-                connection,
-                &mutation(&f.admin, &client),
-                &client,
-                NOW,
-            )
+        .transaction("test_register_client", |tx| {
+            let store = Arc::clone(&f.store);
+            let client = &client;
+            let identity = &identity;
+            Box::pin(async move {
+                store
+                    .register_client_in_transaction(tx, identity, client, NOW)
+                    .await
+            })
         })
+        .await
         .unwrap();
     let mut request = grant_request(&f.principal, &login, &f.read, &f.write, NOW);
     request.approved.clear();
     assert!(
         matches!(
             f.store
-                .approve_grant(&mutation(&f.principal, &request), &request, NOW),
+                .approve_grant(&mutation(&f.principal, &request), &request, NOW)
+                .await,
             Err(AuthError::RequiredMissing)
         ),
         "a registered native client cannot substitute preapproval for user consent"
@@ -382,15 +457,19 @@ fn trusted_browser_preapproval_is_subset_bound_and_native_clients_need_explicit_
     client.kind = "browser".into();
     client.redirect_uris = vec!["https://trusted.example/callback".into()];
     client.expected_revision = 0;
+    let identity = mutation(&f.admin, &client);
     f.store
-        .transaction(|connection| {
-            f.store.register_client_in_transaction(
-                connection,
-                &mutation(&f.admin, &client),
-                &client,
-                NOW,
-            )
+        .transaction("test_register_client", |tx| {
+            let store = Arc::clone(&f.store);
+            let client = &client;
+            let identity = &identity;
+            Box::pin(async move {
+                store
+                    .register_client_in_transaction(tx, identity, client, NOW)
+                    .await
+            })
         })
+        .await
         .unwrap();
     request.client_id = client.client_id;
     request.binding_kind = "browser".into();
@@ -398,11 +477,14 @@ fn trusted_browser_preapproval_is_subset_bound_and_native_clients_need_explicit_
     let grant = f
         .store
         .approve_grant(&mutation(&f.principal, &request), &request, NOW)
+        .await
         .unwrap();
     let mut admission = f.admission.clone();
-    admission.refresh_family_id = Some(oauth_family(&f.store, &grant, NOW, NOW + 86400));
+    admission.refresh_family_id = Some(oauth_family(&f.store, &grant, NOW, NOW + 86400).await);
     admission.credential = Credential::OAuthGrant(grant);
-    let issued = issue_authority(&f.store, &admission, None, NOW).unwrap();
+    let issued = issue_authority(&f.store, &admission, None, NOW)
+        .await
+        .unwrap();
     assert!(issued
         .authority
         .unsigned
@@ -420,63 +502,88 @@ fn trusted_browser_preapproval_is_subset_bound_and_native_clients_need_explicit_
     );
 }
 
-#[test]
-fn extending_a_grant_widens_its_live_session_only_from_the_same_login() {
-    let f = fixture();
+#[tokio::test]
+async fn extending_a_grant_widens_its_live_session_only_from_the_same_login() {
+    let f = fixture().await;
     let login = |principal: &str, now: i64| {
-        f.store
-            .transaction(|connection| {
-                SqliteAuthorizationStore::record_verified_login_in(
-                    connection,
-                    &VerifiedLogin {
-                        principal_id: principal.into(),
-                        provider_id: None,
-                        upstream_issuer: None,
-                        upstream_subject: None,
-                        verified_claims: None,
-                        expires_at: NOW + 3600,
-                    },
-                    now,
-                )
-            })
-            .unwrap()
+        let store = Arc::clone(&f.store);
+        let tenant_id = f.store.tenant_id().to_owned();
+        let principal = principal.to_owned();
+        async move {
+            store
+                .transaction("test_record_login", |tx| {
+                    let tenant_id = tenant_id.clone();
+                    let principal = principal.clone();
+                    Box::pin(async move {
+                        PostgresAuthorizationStore::record_verified_login_in(
+                            tx,
+                            &tenant_id,
+                            &VerifiedLogin {
+                                principal_id: principal,
+                                provider_id: None,
+                                upstream_issuer: None,
+                                upstream_subject: None,
+                                verified_claims: None,
+                                expires_at: NOW + 3600,
+                            },
+                            now,
+                        )
+                        .await
+                    })
+                })
+                .await
+                .unwrap()
+        }
     };
-    let first = login(&f.principal, NOW);
+    let first = login(&f.principal, NOW).await;
     let mut request = grant_request(&f.principal, &first, &f.read, &f.write, NOW);
     request.approved = vec![f.read.clone()];
     request.declined = vec![f.write.clone()];
     let grant = f
         .store
         .approve_grant(&mutation(&f.principal, &request), &request, NOW)
+        .await
         .unwrap();
     let mut admission = f.admission.clone();
-    admission.refresh_family_id = Some(oauth_family(&f.store, &grant, NOW, NOW + 86400));
+    admission.refresh_family_id = Some(oauth_family(&f.store, &grant, NOW, NOW + 86400).await);
     admission.credential = Credential::OAuthGrant(grant.clone());
-    let issued = issue_authority(&f.store, &admission, None, NOW).unwrap();
+    let issued = issue_authority(&f.store, &admission, None, NOW)
+        .await
+        .unwrap();
     let session = issued.authority.unsigned.authorization_session_id.clone();
     let holds_write = |capabilities: &[trellis_protocol::CapabilityAuthority]| {
         capabilities.iter().any(|cap| cap.capability_id == f.write)
     };
     assert!(!holds_write(&issued.authority.unsigned.capabilities));
     let widen = |principal: &str, login: &str| {
+        let store = Arc::clone(&f.store);
         let mut wider = grant_request(principal, login, &f.read, &f.write, NOW + 1);
         wider.extends = Some(grant.clone());
-        f.store
-            .approve_grant(&mutation(principal, &wider), &wider, NOW + 1)
+        let principal = principal.to_owned();
+        async move {
+            store
+                .approve_grant(&mutation(&principal, &wider), &wider, NOW + 1)
+                .await
+        }
     };
     // A later sign-in of the same person can't widen it, nor can another
     // person, and the session gains nothing from either attempt.
-    let later = login(&f.principal, NOW + 1);
+    let later = login(&f.principal, NOW + 1).await;
     assert!(matches!(
-        widen(&f.principal, &later),
+        widen(&f.principal, &later).await,
         Err(AuthError::Denied)
     ));
-    assert!(widen(&f.admin, &login(&f.admin, NOW + 1)).is_err());
-    let unchanged = issue_authority(&f.store, &admission, Some(&session), NOW + 1).unwrap();
+    let admin_login = login(&f.admin, NOW + 1).await;
+    assert!(widen(&f.admin, &admin_login).await.is_err());
+    let unchanged = issue_authority(&f.store, &admission, Some(&session), NOW + 1)
+        .await
+        .unwrap();
     assert!(!holds_write(&unchanged.authority.unsigned.capabilities));
-    assert_eq!(widen(&f.principal, &first).unwrap(), grant);
+    assert_eq!(widen(&f.principal, &first).await.unwrap(), grant);
     // The same logical session renews into the wider authority.
-    let renewed = issue_authority(&f.store, &admission, Some(&session), NOW + 1).unwrap();
+    let renewed = issue_authority(&f.store, &admission, Some(&session), NOW + 1)
+        .await
+        .unwrap();
     assert_eq!(renewed.authority.unsigned.authorization_session_id, session);
     assert!(holds_write(&renewed.authority.unsigned.capabilities));
 }

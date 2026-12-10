@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT COUNT(*) AS \"ready!\", MIN(queue_age_anchor_nanos) AS oldest_anchor\n            FROM trellis_jobs.jobs_projection\n            WHERE tenant_id = $1\n              AND state = 'pending'\n              AND queue_age_anchor_nanos IS NOT NULL\n              AND queue_age_anchor_nanos <= $2\n              AND (deadline_nanos IS NULL OR deadline_nanos > $2)\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ready!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "oldest_anchor",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "c0673609a406e6dcdf7562064415d98525f101d26333e7863398840bc894a5f9"
+}

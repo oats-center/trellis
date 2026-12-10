@@ -25,14 +25,15 @@ test("Console creates a workspace tenant, isolates roles via the top-bar workspa
       await page.getByLabel("Tenant ID").fill("krishi-dev");
       await page.getByLabel("Display name").fill("Krishi Dev");
       await page.getByLabel("Description").fill("Staging workspace");
-      await page.getByLabel("Max storage (MiB)").fill("64");
+      await page.getByLabel("Max storage", { exact: true }).fill("64");
       await page
         .getByRole("button", { name: "Create tenant", exact: true })
         .click();
 
       const devRow = page.getByRole("row").filter({ hasText: "krishi-dev" });
       await devRow.waitFor();
-      await devRow.getByText("/t/krishi-dev").waitFor();
+      await devRow.getByText("Active", { exact: true }).waitFor();
+      await devRow.getByText("Staging workspace", { exact: true }).waitFor();
 
       // 2. Top-bar workspace switcher appears and switches to `krishi-dev`.
       const switcher = page.getByTestId("tenant-switcher").locator("select");

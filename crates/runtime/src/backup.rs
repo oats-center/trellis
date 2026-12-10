@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::config::{ConfigError, ListenerTransport, RuntimeConfig, RuntimePathDefaults};
-use crate::config::{Secrets, StorageBackend, SECRETS_FILE};
+use crate::config::{Secrets, SECRETS_FILE};
 
 /// The file in a backup that names everything in it.
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -71,15 +71,9 @@ pub enum BackupError {
     /// The configuration could not be loaded.
     #[error(transparent)]
     Config(#[from] ConfigError),
-    /// SQLite could not copy a database.
-    #[error("SQLite backup of '{path}': {source}")]
-    Sqlite {
-        /// The database.
-        path: PathBuf,
-        /// Underlying failure.
-        #[source]
-        source: rusqlite::Error,
-    },
+    /// PostgreSQL could not dump or restore the installation schemas.
+    #[error("PostgreSQL backup/restore: {0}")]
+    Postgres(String),
     /// NATS could not be reached or refused a snapshot or restore.
     #[error("NATS: {0}")]
     Nats(String),
@@ -311,36 +305,354 @@ fn instance_id(config: &RuntimeConfig) -> Option<String> {
         .or_else(|| config.secrets.instance_id.clone())
 }
 
-/// Each subsystem's SQLite database, by name.
-fn databases(
-    config: &RuntimeConfig,
-) -> Result<Vec<(&'static str, PathBuf, Duration)>, BackupError> {
-    let mut databases = Vec::new();
-    for (name, backend) in [
-        ("platform", config.platform_storage_backend()),
-        ("jobs", config.jobs_storage_backend()),
-        ("health", config.health_storage_backend()),
-        ("events", config.events_storage_backend()),
-    ] {
-        let StorageBackend::Sqlite(storage) = backend?;
-        let busy_timeout = storage.busy_timeout();
-        if name == "platform" {
-            databases.push((
-                "webhooks",
-                storage
-                    .path
-                    .with_file_name(crate::storage::WEBHOOKS_DATABASE),
-                busy_timeout,
-            ));
-        }
-        databases.push((name, storage.path, busy_timeout));
-    }
-    Ok(databases)
+/// The 5 fixed PostgreSQL schemas owned by Trellis.
+const POSTGRES_SCHEMAS: [&str; 5] = [
+    "trellis_platform",
+    "trellis_webhooks",
+    "trellis_health",
+    "trellis_events",
+    "trellis_jobs",
+];
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PostgresLogicalDump {
+    format: u32,
+    tables: Vec<PostgresTableDump>,
+    sequences: Vec<PostgresSequenceState>,
 }
 
-/// The folder of signing keys Auth keeps beside its database.
-fn issuer_keys(platform: &Path) -> PathBuf {
-    platform.with_extension("issuer-keys")
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PostgresTableDump {
+    schema: String,
+    table: String,
+    rows: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PostgresSequenceState {
+    sequence: String,
+    last_value: i64,
+    is_called: bool,
+}
+
+/// Dumps all 5 Trellis PostgreSQL schemas inside a single `REPEATABLE READ READ ONLY`
+/// transaction (`bytea_output = 'hex'`), returning `trellis_platform.installation.jetstream_id`.
+async fn dump_postgres_schemas(
+    pool: &sqlx::PgPool,
+    destination: &Path,
+) -> Result<Option<String>, BackupError> {
+    let pg_err = |action: &'static str| {
+        move |err: sqlx::Error| BackupError::Postgres(format!("{action}: {err}"))
+    };
+    let mut tx = pool.begin().await.map_err(pg_err("begin transaction"))?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(pg_err("set repeatable read"))?;
+    sqlx::query("SET LOCAL bytea_output = 'hex'")
+        .execute(&mut *tx)
+        .await
+        .map_err(pg_err("set bytea_output"))?;
+
+    let schemas_slice: Vec<String> = POSTGRES_SCHEMAS.iter().map(|s| (*s).to_owned()).collect();
+    let table_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT schemaname, tablename \
+         FROM pg_catalog.pg_tables \
+         WHERE schemaname = ANY($1) AND tablename != '_sqlx_migrations' \
+         ORDER BY schemaname, tablename",
+    )
+    .bind(&schemas_slice)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(pg_err("list tables"))?;
+
+    let mut jetstream_identity: Option<String> = None;
+    let has_installation = table_rows
+        .iter()
+        .any(|(s, t)| s == "trellis_platform" && t == "installation");
+    if has_installation {
+        jetstream_identity = sqlx::query_scalar(
+            "SELECT jetstream_id FROM trellis_platform.installation WHERE id = 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(pg_err("read installation jetstream_id"))?;
+    }
+
+    let mut tables = Vec::with_capacity(table_rows.len());
+    for (schema, table) in table_rows {
+        let sql = format!(
+            "SELECT COALESCE(jsonb_agg(to_jsonb(t)), '[]'::jsonb) FROM \"{schema}\".\"{table}\" t"
+        );
+        let rows: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(pg_err("dump table rows"))?;
+        tables.push(PostgresTableDump {
+            schema,
+            table,
+            rows,
+        });
+    }
+
+    let identity_cols: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT table_schema, table_name, column_name \
+         FROM information_schema.columns \
+         WHERE table_schema = ANY($1) AND is_identity = 'YES' \
+         ORDER BY table_schema, table_name, ordinal_position",
+    )
+    .bind(&schemas_slice)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(pg_err("list identity columns"))?;
+
+    let mut sequences = Vec::new();
+    for (schema, table, col) in identity_cols {
+        let qualified = format!("\"{schema}\".\"{table}\"");
+        let seq: Option<String> = sqlx::query_scalar("SELECT pg_get_serial_sequence($1, $2)")
+            .bind(&qualified)
+            .bind(&col)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(pg_err("resolve identity sequence"))?;
+        if let Some(sequence) = seq {
+            let sql = format!("SELECT last_value, is_called FROM {sequence}");
+            let (last_value, is_called): (i64, bool) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(pg_err("read identity sequence"))?;
+            sequences.push(PostgresSequenceState {
+                sequence,
+                last_value,
+                is_called,
+            });
+        }
+    }
+
+    tx.commit().await.map_err(pg_err("commit snapshot"))?;
+
+    let dump = PostgresLogicalDump {
+        format: FORMAT,
+        tables,
+        sequences,
+    };
+    let bytes = serde_json::to_vec(&dump)
+        .map_err(|err| BackupError::Postgres(format!("serialize dump: {err}")))?;
+    trellis_bootstrap::write_private_file(destination, bytes)
+        .map_err(|err| file_error("write", destination)(std::io::Error::other(err.to_string())))?;
+    Ok(jetstream_identity)
+}
+
+/// Restores a pure-Rust logical PostgreSQL dump across all 5 Trellis schemas
+/// in FK topological order.
+async fn restore_postgres_schemas(pool: &sqlx::PgPool, source: &Path) -> Result<(), BackupError> {
+    let pg_err = |action: &'static str| {
+        move |err: sqlx::Error| BackupError::Postgres(format!("{action}: {err}"))
+    };
+    let bytes = fs::read(source).map_err(file_error("read", source))?;
+    let dump: PostgresLogicalDump = serde_json::from_slice(&bytes)
+        .map_err(|err| BackupError::Damaged(format!("postgres dump is invalid JSON: {err}")))?;
+    if dump.format != FORMAT {
+        return Err(BackupError::Damaged(format!(
+            "unsupported postgres dump format {}",
+            dump.format
+        )));
+    }
+
+    crate::storage::migrate_all(pool)
+        .await
+        .map_err(|err| BackupError::Postgres(format!("migrate target schemas: {err}")))?;
+
+    let schemas_slice: Vec<String> = POSTGRES_SCHEMAS.iter().map(|s| (*s).to_owned()).collect();
+    // Query all FK edges within our 5 schemas so parent tables are always inserted before children.
+    let fk_edges: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT child_ns.nspname, child.relname, parent_ns.nspname, parent.relname \
+         FROM pg_catalog.pg_constraint con \
+         JOIN pg_catalog.pg_class child ON child.oid = con.conrelid \
+         JOIN pg_catalog.pg_namespace child_ns ON child_ns.oid = child.relnamespace \
+         JOIN pg_catalog.pg_class parent ON parent.oid = con.confrelid \
+         JOIN pg_catalog.pg_namespace parent_ns ON parent_ns.oid = parent.relnamespace \
+         WHERE con.contype = 'f' \
+           AND child_ns.nspname = ANY($1) \
+           AND parent_ns.nspname = ANY($1)",
+    )
+    .bind(&schemas_slice)
+    .fetch_all(pool)
+    .await
+    .map_err(pg_err("query foreign keys"))?;
+
+    let mut table_map: std::collections::BTreeMap<(String, String), &PostgresTableDump> =
+        std::collections::BTreeMap::new();
+    for entry in &dump.tables {
+        if !POSTGRES_SCHEMAS.contains(&entry.schema.as_str()) {
+            return Err(BackupError::Damaged(format!(
+                "unexpected schema '{}' in postgres dump",
+                entry.schema
+            )));
+        }
+        table_map.insert((entry.schema.clone(), entry.table.clone()), entry);
+    }
+
+    // Kahn's topological sort over `(schema, table)` nodes.
+    let mut in_degree: std::collections::BTreeMap<(String, String), usize> =
+        table_map.keys().map(|k| (k.clone(), 0usize)).collect();
+    let mut dependents: std::collections::BTreeMap<(String, String), BTreeSet<(String, String)>> =
+        std::collections::BTreeMap::new();
+    for (cs, ct, ps, pt) in fk_edges {
+        let child = (cs, ct);
+        let parent = (ps, pt);
+        if child == parent || !table_map.contains_key(&child) || !table_map.contains_key(&parent) {
+            continue;
+        }
+        if dependents.entry(parent).or_default().insert(child.clone()) {
+            if let Some(deg) = in_degree.get_mut(&child) {
+                *deg += 1;
+            }
+        }
+    }
+    let mut ready: BTreeSet<(String, String)> = in_degree
+        .iter()
+        .filter_map(|(k, &deg)| (deg == 0).then_some(k.clone()))
+        .collect();
+    let mut ordered = Vec::with_capacity(table_map.len());
+    while let Some(node) = ready.pop_first() {
+        ordered.push(node.clone());
+        if let Some(children) = dependents.get(&node) {
+            for child in children {
+                if let Some(deg) = in_degree.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert(child.clone());
+                    }
+                }
+            }
+        }
+    }
+    // Append any cyclic nodes (none expected, but keeps restore total).
+    for key in table_map.keys() {
+        if !ordered.contains(key) {
+            ordered.push(key.clone());
+        }
+    }
+
+    let mut tx = pool.begin().await.map_err(pg_err("begin restore tx"))?;
+    sqlx::query("SET CONSTRAINTS ALL DEFERRED")
+        .execute(&mut *tx)
+        .await
+        .map_err(pg_err("defer constraints"))?;
+
+    if !ordered.is_empty() {
+        let truncate_list: Vec<String> = ordered
+            .iter()
+            .map(|(s, t)| format!("\"{s}\".\"{t}\""))
+            .collect();
+        let truncate_sql = format!(
+            "TRUNCATE TABLE {} RESTART IDENTITY CASCADE",
+            truncate_list.join(", ")
+        );
+        sqlx::query(sqlx::AssertSqlSafe(truncate_sql))
+            .execute(&mut *tx)
+            .await
+            .map_err(pg_err("truncate target tables"))?;
+    }
+
+    for (schema, table) in &ordered {
+        let Some(entry) = table_map.get(&(schema.clone(), table.clone())) else {
+            continue;
+        };
+        if entry.rows.as_array().is_none_or(Vec::is_empty) {
+            continue;
+        }
+        let cols: Vec<String> = sqlx::query_scalar(
+            "SELECT column_name \
+             FROM information_schema.columns \
+             WHERE table_schema = $1 AND table_name = $2 AND is_generated = 'NEVER' \
+             ORDER BY ordinal_position",
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(pg_err("list table columns"))?;
+        if cols.is_empty() {
+            continue;
+        }
+        let quoted_cols = cols
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let insert_sql = format!(
+            "INSERT INTO \"{schema}\".\"{table}\" ({quoted_cols}) OVERRIDING SYSTEM VALUE \
+             SELECT {quoted_cols} FROM jsonb_populate_recordset(NULL::\"{schema}\".\"{table}\", $1)"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(insert_sql))
+            .bind(&entry.rows)
+            .execute(&mut *tx)
+            .await
+            .map_err(pg_err("insert table rows"))?;
+    }
+
+    for seq in &dump.sequences {
+        sqlx::query("SELECT setval($1::regclass, $2, $3)")
+            .bind(&seq.sequence)
+            .bind(seq.last_value)
+            .bind(seq.is_called)
+            .execute(&mut *tx)
+            .await
+            .map_err(pg_err("restore identity sequence"))?;
+    }
+
+    tx.commit().await.map_err(pg_err("commit restore"))?;
+    Ok(())
+}
+
+/// Reads workspace tenant NATS accounts (and default quotas) from PostgreSQL.
+async fn load_tenant_accounts_from_postgres(
+    config: &RuntimeConfig,
+    pool: &sqlx::PgPool,
+) -> Result<
+    (
+        trellis_bootstrap::TenantNatsQuotas,
+        Vec<crate::platform::auth::tenants::LoadedTenantNats>,
+    ),
+    BackupError,
+> {
+    let Ok(keys) = crate::platform::callout_keys(config) else {
+        return Ok((Default::default(), Vec::new()));
+    };
+    let mut effective = config.clone();
+    if let Some(instance) = effective.secrets.instance_id.clone() {
+        effective
+            .auth
+            .get_or_insert_with(Default::default)
+            .instance_id
+            .get_or_insert(instance);
+    }
+    let auth = std::sync::Arc::new(
+        crate::platform::auth::PostgresAuthorizationStore::open(
+            pool.clone(),
+            &effective,
+            keys.target_account(),
+        )
+        .await
+        .map_err(|err| {
+            BackupError::Refused(format!("opening platform store for tenants: {err}"))
+        })?,
+    );
+    let storage = crate::platform::auth::OAuthStorage::open_from_config(auth.clone(), &effective)
+        .await
+        .map_err(|err| BackupError::Refused(format!("opening OAuth storage for tenants: {err}")))?;
+    let quotas = crate::platform::auth::tenants::default_tenant_quotas(&auth)
+        .await
+        .map_err(|err| BackupError::Refused(format!("reading default tenant quotas: {err}")))?;
+    let accounts = crate::platform::auth::tenants::list_workspace_tenant_accounts(&storage)
+        .await
+        .map_err(|err| BackupError::Refused(format!("reading tenant accounts: {err}")))?;
+    Ok((quotas, accounts))
 }
 
 /// The regular files directly in `folder`, by name; none when it is missing.
@@ -386,41 +698,6 @@ async fn connect_with_creds(
             nats.servers
         ))
     })
-}
-
-fn is_safe_tenant_id(tenant_id: &str) -> bool {
-    !tenant_id.is_empty()
-        && tenant_id != "."
-        && tenant_id != ".."
-        && !tenant_id.contains('/')
-        && !tenant_id.contains('\\')
-}
-
-/// Reads workspace tenant NATS accounts (and default quotas) from `platform_db`
-/// by unsealing their stored credentials with the installation's OAuth storage key.
-fn load_tenant_accounts_from_platform_db(
-    config: &RuntimeConfig,
-    platform_db: &Path,
-) -> Result<
-    (
-        trellis_bootstrap::TenantNatsQuotas,
-        Vec<crate::platform::auth::tenants::LoadedTenantNats>,
-    ),
-    BackupError,
-> {
-    if !platform_db.is_file() {
-        return Ok((Default::default(), Vec::new()));
-    }
-    let Ok(oauth_key) = crate::platform::auth::oauth_storage_key(config) else {
-        return Ok((Default::default(), Vec::new()));
-    };
-    let conn = rusqlite::Connection::open_with_flags(
-        platform_db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|err| BackupError::Refused(format!("opening platform database for tenants: {err}")))?;
-    crate::platform::auth::tenants::load_tenant_accounts_from_conn(&conn, &oauth_key, &[])
-        .map_err(|err| BackupError::Refused(format!("reading tenant accounts: {err}")))
 }
 
 /// Sends one JetStream API request and returns its JSON answer, refusing an
@@ -629,47 +906,6 @@ async fn restore_stream_from(
     Ok(())
 }
 
-/// Copies a SQLite database with SQLite's online backup, so a database a
-/// running server writes is copied as one consistent state.
-fn copy_database(from: &Path, to: &Path, busy_timeout: Duration) -> Result<(), BackupError> {
-    let sqlite = |source| BackupError::Sqlite {
-        path: from.to_path_buf(),
-        source,
-    };
-    let source =
-        rusqlite::Connection::open_with_flags(from, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(sqlite)?;
-    source.busy_timeout(busy_timeout).map_err(sqlite)?;
-    let mut target = rusqlite::Connection::open(to).map_err(sqlite)?;
-    {
-        let backup = rusqlite::backup::Backup::new(&source, &mut target).map_err(sqlite)?;
-        // All pages in one step, under one read transaction: a step that
-        // copies part of the database restarts when another connection
-        // writes, and could restart for as long as the server is busy.
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        loop {
-            match backup.step(-1).map_err(sqlite)? {
-                rusqlite::backup::StepResult::Done => break,
-                _ if std::time::Instant::now() >= deadline => {
-                    return Err(BackupError::Refused(format!(
-                        "'{}' stayed locked for a minute; try the backup again",
-                        from.display()
-                    )));
-                }
-                _ => std::thread::sleep(Duration::from_millis(50)),
-            }
-        }
-    }
-    drop(target);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(to, fs::Permissions::from_mode(0o600))
-            .map_err(file_error("set permissions of", to))?;
-    }
-    Ok(())
-}
-
 /// Confirms that `jetstream` is this installation's, and its platform
 /// database's when `identity` (the database's JetStream identity) is given,
 /// as a start confirms it, before a command reads or writes data there.
@@ -851,91 +1087,21 @@ pub async fn backup(
         }
     }
 
-    // The databases, then what Auth keeps beside them.
-    let databases = databases(config)?;
+    // Logical PostgreSQL dump across all 5 Trellis schemas inside one REPEATABLE READ snapshot.
     private_directory(&destination.join("databases"))?;
-    let mut jetstream_identity = None;
-    for (subsystem, path, busy_timeout) in &databases {
-        if !path.is_file() {
-            continue;
-        }
-        let relative = PathBuf::from(format!("databases/{subsystem}.sqlite"));
-        copy_database(path, &destination.join(&relative), *busy_timeout)?;
-        if *subsystem == "platform" {
-            let copy = destination.join(&relative);
-            jetstream_identity = Some(
-                rusqlite::Connection::open(&copy)
-                    .and_then(|copy| {
-                        copy.query_row(
-                            "SELECT jetstream_id FROM trellis_platform_store_marker WHERE id=1",
-                            [],
-                            |row| row.get::<_, String>(0),
-                        )
-                    })
-                    .map_err(|source| BackupError::Sqlite { path: copy, source })?,
-            );
-        }
-        add(
-            EntryKind::Database {
-                subsystem: (*subsystem).to_owned(),
-                tenant_id: None,
-            },
-            relative,
-            None,
-        )?;
-    }
-    // Workspace tenant SQLite databases under `<data_dir>/tenants/<tenant_id>/`.
-    let tenants_dir = data_dir.join("tenants");
-    if tenants_dir.is_dir() {
-        let mut tenant_ids = Vec::new();
-        for entry in fs::read_dir(&tenants_dir).map_err(file_error("read", &tenants_dir))? {
-            let entry = entry.map_err(file_error("read", &tenants_dir))?;
-            if entry.path().is_dir() {
-                if let Some(tid) = entry.file_name().to_str() {
-                    if is_safe_tenant_id(tid) {
-                        tenant_ids.push(tid.to_owned());
-                    }
-                }
-            }
-        }
-        tenant_ids.sort();
-        for tid in tenant_ids {
-            let dir = tenants_dir.join(&tid);
-            for subsystem in ["platform", "jobs", "health", "events", "webhooks"] {
-                let db_path = dir.join(format!("{subsystem}.sqlite"));
-                if !db_path.is_file() {
-                    continue;
-                }
-                let relative = PathBuf::from(format!("databases/tenants/{tid}/{subsystem}.sqlite"));
-                if let Some(parent) = destination.join(&relative).parent() {
-                    private_directory(parent)?;
-                }
-                copy_database(
-                    &db_path,
-                    &destination.join(&relative),
-                    Duration::from_secs(5),
-                )?;
-                add(
-                    EntryKind::Database {
-                        subsystem: subsystem.to_owned(),
-                        tenant_id: Some(tid.clone()),
-                    },
-                    relative,
-                    None,
-                )?;
-            }
-        }
-    }
-    if let Some((_, platform, _)) = databases.iter().find(|(name, ..)| *name == "platform") {
-        let keys = issuer_keys(platform);
-        for name in files_in(&keys)? {
-            add(
-                EntryKind::IssuerKey { name: name.clone() },
-                Path::new("issuer-keys").join(&name),
-                Some(&keys.join(&name)),
-            )?;
-        }
-    }
+    let pool = crate::storage::connect(config)
+        .await
+        .map_err(|err| BackupError::Postgres(err.to_string()))?;
+    let pg_relative = PathBuf::from("databases/postgres.json");
+    let jetstream_identity = dump_postgres_schemas(&pool, &destination.join(&pg_relative)).await?;
+    add(
+        EntryKind::Database {
+            subsystem: "postgres".to_owned(),
+            tenant_id: None,
+        },
+        pg_relative,
+        None,
+    )?;
     let tls = data_dir.join("tls");
     for name in files_in(&tls)? {
         add(
@@ -945,10 +1111,7 @@ pub async fn backup(
         )?;
     }
 
-    // The streams last, so they hold everything the databases refer to. They
-    // must be this installation's, and its platform database's: the pair is
-    // checked as a start checks it, or the backup would put together data
-    // that no start of Trellis accepts.
+    // The streams last, so they hold everything the database refers to.
     let client = connect(config).await?;
     let nats_server = Some(client.server_info().version);
     let leases = format!("KV_{}", config.resolve_leases()?.bucket);
@@ -983,15 +1146,8 @@ pub async fn backup(
     }
     let _ = client.drain().await;
 
-    // Snapshot JetStream streams for every workspace tenant's NATS account
-    // (including disabled tenants, whose accounts and streams remain in NATS).
-    let copied_platform = destination.join("databases/platform.sqlite");
-    let tenant_cfg = config.clone();
-    let (_, tenant_accounts) = crate::blocking::spawn(move || {
-        load_tenant_accounts_from_platform_db(&tenant_cfg, &copied_platform)
-    })
-    .await
-    .map_err(|err| BackupError::Refused(format!("reading tenant accounts: {err}")))??;
+    // Snapshot JetStream streams for every workspace tenant's NATS account.
+    let (_, tenant_accounts) = load_tenant_accounts_from_postgres(config, &pool).await?;
     for account in tenant_accounts {
         let tenant_client = connect_with_creds(config, &account.user_creds)
             .await
@@ -1122,7 +1278,7 @@ pub fn verify(source: &Path) -> Result<Manifest, BackupError> {
 ///
 /// Returns [`BackupError`] when the backup is damaged, the restore is refused,
 /// or a file can't be written.
-pub fn restore(
+pub async fn restore(
     source: &Path,
     config_file: &Path,
     defaults: RuntimePathDefaults,
@@ -1188,73 +1344,21 @@ pub fn restore(
         place(&source.join(&entry.path), &target, entry.mode)?;
     }
 
-    // The restored configuration says where its data goes.
+    // The restored configuration says where its PostgreSQL database and data folder are.
     let (config, paths) = RuntimeConfig::load_from_path_with_defaults(config_file, defaults)?;
-    let restored_config = config.clone();
-    let databases = databases(&config)?;
+    let pool = crate::storage::connect(&config)
+        .await
+        .map_err(|err| BackupError::Postgres(err.to_string()))?;
     for entry in &manifest.entries {
-        let EntryKind::Database {
-            subsystem,
-            tenant_id,
-        } = &entry.kind
-        else {
+        let EntryKind::Database { subsystem, .. } = &entry.kind else {
             continue;
         };
-        let owned_target;
-        let target: &Path = match tenant_id.as_deref() {
-            None => {
-                let Some((_, target, _)) = databases.iter().find(|(name, ..)| name == subsystem)
-                else {
-                    return Err(BackupError::Damaged(format!(
-                        "unknown database {subsystem}"
-                    )));
-                };
-                target.as_path()
-            }
-            Some(tid) => {
-                if !is_safe_tenant_id(tid)
-                    || !matches!(
-                        subsystem.as_str(),
-                        "platform" | "jobs" | "health" | "events" | "webhooks"
-                    )
-                {
-                    return Err(BackupError::Damaged(format!(
-                        "invalid tenant database {tid}/{subsystem}"
-                    )));
-                }
-                owned_target = paths
-                    .data
-                    .join("tenants")
-                    .join(tid)
-                    .join(format!("{subsystem}.sqlite"));
-                &owned_target
-            }
-        };
-        // A journal left by the database this replaces would be applied to
-        // the restored one.
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let mut journal = target.as_os_str().to_owned();
-            journal.push(suffix);
-            let journal = PathBuf::from(journal);
-            if journal.exists() {
-                fs::remove_file(&journal).map_err(file_error("remove", &journal))?;
-            }
+        if subsystem != "postgres" {
+            return Err(BackupError::Damaged(format!(
+                "unsupported legacy database entry '{subsystem}' (PostgreSQL 18+ logical dump required)"
+            )));
         }
-        place(&source.join(&entry.path), target, Some(0o600))?;
-    }
-    if let Some((_, platform, _)) = databases.iter().find(|(name, ..)| *name == "platform") {
-        let keys = issuer_keys(platform);
-        if keys.exists() {
-            fs::remove_dir_all(&keys).map_err(file_error("remove", &keys))?;
-        }
-        for entry in &manifest.entries {
-            if let EntryKind::IssuerKey { name } = &entry.kind {
-                if !keys.exists() {
-                    private_directory(&keys)?;
-                }
-                place(&source.join(&entry.path), &keys.join(name), Some(0o600))?;
-            }
-        }
+        restore_postgres_schemas(&pool, &source.join(&entry.path)).await?;
     }
     for entry in &manifest.entries {
         if let EntryKind::GeneratedTls { name } = &entry.kind {
@@ -1326,7 +1430,9 @@ pub fn restore(
     )
     .map_err(|error| file_error("write", &path)(std::io::Error::other(error.to_string())))?;
     if migrate {
-        migrate_restored(&restored_config)?;
+        crate::storage::migrate_all(&pool).await.map_err(|error| {
+            BackupError::Postgres(format!("migrating restored schemas: {error}"))
+        })?;
     }
     Ok(manifest)
 }
@@ -1379,13 +1485,6 @@ fn restorable(taken: &str, running: &str) -> Result<bool, BackupError> {
             own exports. Restore it with trellis-server {taken}"
         ))),
     }
-}
-
-/// Bring restored databases up to this release's schema, as a start does.
-fn migrate_restored(config: &RuntimeConfig) -> Result<(), BackupError> {
-    crate::storage::RuntimeStores::from_config(config, crate::RuntimeMode::All)?
-        .migrate_all()
-        .map_err(|error| BackupError::Refused(format!("migrating the restored databases: {error}")))
 }
 
 /// Loads the streams a restore left in `data_dir` into the installation's
@@ -1544,16 +1643,11 @@ pub async fn apply_staged_restore(
         )
     });
     if has_tenant_streams {
-        let platform_db = config
-            .platform_storage_backend()
-            .map(|crate::StorageBackend::Sqlite(cfg)| cfg.path)
-            .unwrap_or_else(|_| data_dir.join("platform.sqlite"));
-        let tenant_cfg = config.clone();
-        let (default_quotas, tenant_accounts) = crate::blocking::spawn(move || {
-            load_tenant_accounts_from_platform_db(&tenant_cfg, &platform_db)
-        })
-        .await
-        .map_err(|err| BackupError::Refused(format!("reading tenant accounts: {err}")))??;
+        let pool = crate::storage::connect(config)
+            .await
+            .map_err(|err| BackupError::Postgres(err.to_string()))?;
+        let (default_quotas, tenant_accounts) =
+            load_tenant_accounts_from_postgres(config, &pool).await?;
         if !tenant_accounts.is_empty() {
             crate::installation::push_tenant_nats_accounts(
                 config,
@@ -1599,22 +1693,40 @@ pub async fn apply_staged_restore(
                     "the staged snapshot of tenant {tid} stream {name} does not match its checksum"
                 )));
             }
-            let tenant_client = connect_with_creds(config, creds).await?;
-            let mut restore_config = stream_config.clone();
-            if let Some(object) = restore_config.as_object_mut() {
-                object.insert(
-                    "num_replicas".to_owned(),
-                    serde_json::json!(config.jetstream_replicas()),
-                );
+            let backup_id = manifest.created_at.as_str();
+            let already_restored =
+                crate::platform::auth::tenants::load_restored_streams(&pool, tid)
+                    .await
+                    .map_err(|err| BackupError::Postgres(err.to_string()))?
+                    .get(name)
+                    .and_then(|entry| entry.get("backupId"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(backup_id);
+            if !already_restored {
+                let tenant_client = connect_with_creds(config, creds).await?;
+                let mut restore_config = stream_config.clone();
+                if let Some(object) = restore_config.as_object_mut() {
+                    object.insert(
+                        "num_replicas".to_owned(),
+                        serde_json::json!(config.jetstream_replicas()),
+                    );
+                }
+                restore_stream(&tenant_client, name, &restore_config, state, &file).await?;
+                crate::platform::auth::tenants::record_restored_stream(
+                    &pool,
+                    tid,
+                    name,
+                    backup_id,
+                    crate::clock::unix_now(),
+                )
+                .await
+                .map_err(|err| BackupError::Postgres(err.to_string()))?;
+                let _ = tenant_client.drain().await;
             }
-            restore_stream(&tenant_client, name, &restore_config, state, &file).await?;
-            // Keep staged snapshot files until the entire staged restore
-            // finishes so an interrupted restore can resume cleanly.
             restored_by_tenant
                 .entry(tid.clone())
                 .or_default()
                 .push(name.clone());
-            let _ = tenant_client.drain().await;
         }
         for (tid, names) in restored_by_tenant {
             let Some(creds) = creds_by_tenant.get(&tid) else {
@@ -1622,8 +1734,8 @@ pub async fn apply_staged_restore(
             };
             let tenant_client = connect_with_creds(config, creds).await?;
             let tenant_js = async_nats::jetstream::new(tenant_client.clone());
-            for name in names {
-                if let Ok(stream) = tenant_js.get_stream(&name).await {
+            for name in &names {
+                if let Ok(stream) = tenant_js.get_stream(name).await {
                     let mut consumers = Vec::new();
                     let mut listing = stream.consumer_names();
                     while let Some(consumer) = listing.next().await {
@@ -1639,6 +1751,8 @@ pub async fn apply_staged_restore(
                         let _ = stream.delete_consumer(consumer).await;
                     }
                 }
+                let _ =
+                    crate::platform::auth::tenants::clear_restored_stream(&pool, &tid, name).await;
             }
             let _ = tenant_client.drain().await;
         }
@@ -1653,10 +1767,10 @@ mod tests {
     use super::*;
 
     /// A backup of an installation made of just its config and secrets.
-    fn backup_of(folder: &Path, instance: &str) {
+    fn backup_of(folder: &Path, instance: &str, config_toml: &str) {
         let mut entries = Vec::new();
         for (kind, name, contents) in [
-            (EntryKind::Config, "config.toml", String::new()),
+            (EntryKind::Config, "config.toml", config_toml.to_owned()),
             (
                 EntryKind::Installation {
                     relative: SECRETS_FILE.into(),
@@ -1704,10 +1818,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_restore_refuses_a_folder_holding_another_installation_unless_forced() {
+    #[tokio::test]
+    async fn a_restore_refuses_a_folder_holding_another_installation_unless_forced() {
+        let pg = trellis_local_postgres::test_harness::TestPostgres::new().await;
+        let config_toml = format!("[storage]\nurl = \"{}\"\n", pg.url());
         let backup = tempfile::tempdir().unwrap();
-        backup_of(backup.path(), "01KBACKUPINSTALLATION0000000");
+        backup_of(backup.path(), "01KBACKUPINSTALLATION0000000", &config_toml);
         let installation = tempfile::tempdir().unwrap();
         let secrets = installation.path().join(SECRETS_FILE);
         trellis_bootstrap::write_private_file(
@@ -1717,14 +1833,16 @@ mod tests {
         .unwrap();
         let config = installation.path().join("config.toml");
 
-        let refused = restore(backup.path(), &config, defaults(installation.path()), false);
+        let refused = restore(backup.path(), &config, defaults(installation.path()), false).await;
         assert!(
             matches!(refused, Err(BackupError::Refused(_))),
             "{refused:?}"
         );
         assert!(!config.exists(), "a refused restore wrote the config");
 
-        restore(backup.path(), &config, defaults(installation.path()), true).unwrap();
+        restore(backup.path(), &config, defaults(installation.path()), true)
+            .await
+            .unwrap();
         assert_eq!(
             Secrets::load(&secrets).unwrap().instance_id.as_deref(),
             Some("01KBACKUPINSTALLATION0000000")
@@ -1771,10 +1889,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_damaged_backup_is_refused_before_anything_is_written() {
+    #[tokio::test]
+    async fn a_damaged_backup_is_refused_before_anything_is_written() {
         let backup = tempfile::tempdir().unwrap();
-        backup_of(backup.path(), "01KBACKUPINSTALLATION0000000");
+        backup_of(backup.path(), "01KBACKUPINSTALLATION0000000", "");
         fs::write(
             backup.path().join("installation/config.toml"),
             "# changed\n",
@@ -1783,7 +1901,7 @@ mod tests {
         let installation = tempfile::tempdir().unwrap();
         let config = installation.path().join("fresh/config.toml");
 
-        let damaged = restore(backup.path(), &config, defaults(installation.path()), false);
+        let damaged = restore(backup.path(), &config, defaults(installation.path()), false).await;
         assert!(
             matches!(damaged, Err(BackupError::Damaged(_))),
             "{damaged:?}"
@@ -1793,16 +1911,18 @@ mod tests {
 
     /// An installation's ID can be in its `config.toml` alone, as
     /// `[auth] instance_id`, which a start uses before `secrets.toml`'s.
-    #[test]
-    fn a_restore_refuses_a_folder_whose_config_names_another_installation_unless_forced() {
+    #[tokio::test]
+    async fn a_restore_refuses_a_folder_whose_config_names_another_installation_unless_forced() {
+        let pg = trellis_local_postgres::test_harness::TestPostgres::new().await;
+        let config_toml = format!("[storage]\nurl = \"{}\"\n", pg.url());
         let backup = tempfile::tempdir().unwrap();
-        backup_of(backup.path(), "01KBACKUPINSTALLATION0000000");
+        backup_of(backup.path(), "01KBACKUPINSTALLATION0000000", &config_toml);
         let installation = tempfile::tempdir().unwrap();
         let config = installation.path().join("config.toml");
         let present = "[auth]\ninstance_id = \"01KOTHERINSTALLATION00000000\"\n";
         fs::write(&config, present).unwrap();
 
-        let refused = restore(backup.path(), &config, defaults(installation.path()), false);
+        let refused = restore(backup.path(), &config, defaults(installation.path()), false).await;
         assert!(
             matches!(&refused, Err(BackupError::Refused(reason))
                 if reason.contains("01KOTHERINSTALLATION00000000")),
@@ -1810,7 +1930,9 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&config).unwrap(), present);
 
-        restore(backup.path(), &config, defaults(installation.path()), true).unwrap();
+        restore(backup.path(), &config, defaults(installation.path()), true)
+            .await
+            .unwrap();
         let (restored, _) =
             RuntimeConfig::load_from_path_with_defaults(&config, defaults(installation.path()))
                 .unwrap();
@@ -1821,24 +1943,28 @@ mod tests {
     }
 
     /// An installation whose ID can't be read may be another one.
-    #[test]
-    fn a_restore_refuses_a_folder_whose_config_cant_be_read_unless_forced() {
+    #[tokio::test]
+    async fn a_restore_refuses_a_folder_whose_config_cant_be_read_unless_forced() {
+        let pg = trellis_local_postgres::test_harness::TestPostgres::new().await;
+        let config_toml = format!("[storage]\nurl = \"{}\"\n", pg.url());
         let backup = tempfile::tempdir().unwrap();
-        backup_of(backup.path(), "01KBACKUPINSTALLATION0000000");
+        backup_of(backup.path(), "01KBACKUPINSTALLATION0000000", &config_toml);
         let installation = tempfile::tempdir().unwrap();
         let config = installation.path().join("config.toml");
         let present = "[auth\ninstance_id = \"01KOTHERINSTALLATION00000000\"\n";
         fs::write(&config, present).unwrap();
 
-        let refused = restore(backup.path(), &config, defaults(installation.path()), false);
+        let refused = restore(backup.path(), &config, defaults(installation.path()), false).await;
         assert!(
             matches!(refused, Err(BackupError::Refused(_))),
             "{refused:?}"
         );
         assert_eq!(fs::read_to_string(&config).unwrap(), present);
 
-        restore(backup.path(), &config, defaults(installation.path()), true).unwrap();
-        assert_eq!(fs::read_to_string(&config).unwrap(), "");
+        restore(backup.path(), &config, defaults(installation.path()), true)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&config).unwrap(), config_toml);
     }
 
     /// Starts `config`'s installation once, so it binds its broker, and
@@ -1978,7 +2104,9 @@ mod tests {
             .unwrap();
             (restored, paths.data)
         };
-        restore(&saved, &config_file, defaults(&fresh), false).unwrap();
+        restore(&saved, &config_file, defaults(&fresh), false)
+            .await
+            .unwrap();
         let _broker = start_broker(
             &fresh,
             &fresh.join("config"),
@@ -2025,11 +2153,15 @@ mod tests {
 
         // A restore again that stops while copying snapshots leaves the list
         // of loaded streams and no manifest, which is written last.
-        restore(&saved, &config_file, defaults(&fresh), false).unwrap();
+        restore(&saved, &config_file, defaults(&fresh), false)
+            .await
+            .unwrap();
         fs::remove_file(staged.join(MANIFEST_FILE)).unwrap();
 
         // Restored again, over the same installation, without --force.
-        restore(&saved, &config_file, defaults(&fresh), false).unwrap();
+        restore(&saved, &config_file, defaults(&fresh), false)
+            .await
+            .unwrap();
         let (restored, data) = prepared().await;
 
         // A stream no restore loaded is not deleted for it.
@@ -2105,8 +2237,5 @@ mod tests {
         };
         let db_json = serde_json::to_value(&tenant_db).unwrap();
         assert_eq!(db_json["tenantId"], "krishi-dev");
-        assert!(is_safe_tenant_id("krishi-dev"));
-        assert!(!is_safe_tenant_id("../escape"));
-        assert!(!is_safe_tenant_id("a/b"));
     }
 }

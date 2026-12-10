@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO trellis_health.health_latest (\n                tenant_id, participant_kind, contract_id, instance_id, deployment_id, session_key,\n                participant_name, contract_digest, reported_status, effective_status,\n                observed_at_ns, projected_at_ns, heartbeat_deadline_ns, started_at,\n                publish_interval_ms, runtime, runtime_version, version, latest_sample_json,\n                stream_sequence\n            ) VALUES (\n                $1, $2, $3, $4, $5, $6, $7, $8, $9, $9,\n                $10, $11, $12, $13, $14, $15, $16, $17, $18, $19\n            )\n            ON CONFLICT (tenant_id, participant_kind, contract_id, instance_id) DO UPDATE SET\n                deployment_id = EXCLUDED.deployment_id,\n                session_key = EXCLUDED.session_key,\n                participant_name = EXCLUDED.participant_name,\n                contract_digest = EXCLUDED.contract_digest,\n                reported_status = EXCLUDED.reported_status,\n                effective_status = EXCLUDED.effective_status,\n                observed_at_ns = EXCLUDED.observed_at_ns,\n                projected_at_ns = EXCLUDED.projected_at_ns,\n                heartbeat_deadline_ns = EXCLUDED.heartbeat_deadline_ns,\n                started_at = EXCLUDED.started_at,\n                publish_interval_ms = EXCLUDED.publish_interval_ms,\n                runtime = EXCLUDED.runtime,\n                runtime_version = EXCLUDED.runtime_version,\n                version = EXCLUDED.version,\n                latest_sample_json = EXCLUDED.latest_sample_json,\n                stream_sequence = EXCLUDED.stream_sequence\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8633ebd67cb15c5daa2039f7a0bbd24ff8ce298558b02825ca44f7e9690dee52"
+}

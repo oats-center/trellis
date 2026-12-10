@@ -1,0 +1,116 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n                ((event_time_ns / $3) * $3) AS \"start_ns!\",\n                COUNT(*) AS \"total!\",\n                COALESCE(SUM(payload_size_bytes), 0)::BIGINT AS \"payload_size_bytes!\",\n                COUNT(*) FILTER (\n                    WHERE resolution != 'resolved' OR verification_status != 'verified'\n                ) AS \"integrity_exceptions!\",\n                COUNT(*) FILTER (WHERE resolution = 'resolved') AS \"resolved!\",\n                COUNT(*) FILTER (WHERE resolution = 'unresolved') AS \"unresolved!\",\n                COUNT(*) FILTER (WHERE resolution = 'malformed') AS \"malformed!\",\n                COUNT(*) FILTER (WHERE verification_status = 'verified') AS \"verified!\",\n                COUNT(*) FILTER (WHERE verification_status = 'missing-proof') AS \"missing_proof!\",\n                COUNT(*) FILTER (WHERE verification_status = 'invalid-signature') AS \"invalid_signature!\",\n                COUNT(*) FILTER (WHERE verification_status = 'missing-session') AS \"missing_session!\",\n                COUNT(*) FILTER (WHERE verification_status = 'subject-denied') AS \"subject_denied!\",\n                COUNT(*) FILTER (WHERE verification_status = 'outside-session-window') AS \"outside_session_window!\",\n                COUNT(*) FILTER (WHERE verification_status = 'auth-unavailable') AS \"auth_unavailable!\"\n            FROM trellis_events.events\n            WHERE tenant_id = $1 AND event_time_ns >= $2\n            GROUP BY 1\n            ORDER BY 1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "start_ns!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "total!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "payload_size_bytes!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "integrity_exceptions!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "resolved!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "unresolved!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "malformed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "verified!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "missing_proof!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "invalid_signature!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "missing_session!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "subject_denied!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "outside_session_window!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "auth_unavailable!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "5c7541da64362d73186aabf92105946d08e272242afa76450646ac8c321ff331"
+}

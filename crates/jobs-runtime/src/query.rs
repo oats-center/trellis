@@ -1,4 +1,4 @@
-//! SQLite-backed query and mutation helpers for the Jobs admin service.
+//! PostgreSQL-backed query and mutation helpers for the Jobs admin service.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -37,10 +37,9 @@ mod state;
 mod wire;
 use crate::storage::{
     JobProjectionMetadata, JobTimelineEvent, JobsMetricsBucket, JobsMetricsBucketGroup,
-    JobsMetricsFilter, JobsMetricsLatency, JobsMetricsSummaryGroup, JobsWorkbenchEntry,
-    JobsWorkbenchFilter, JobsWorkbenchGroup, JobsWorkbenchGroupBy, JobsWorkbenchSort,
-    JobsWorkbenchSortField, JobsWorkbenchStats, ListJobsFilter, SqliteJobsStore,
-    SqliteJobsStoreError,
+    JobsMetricsFilter, JobsMetricsLatency, JobsMetricsSummaryGroup, JobsStore, JobsStoreError,
+    JobsWorkbenchEntry, JobsWorkbenchFilter, JobsWorkbenchGroup, JobsWorkbenchGroupBy,
+    JobsWorkbenchSort, JobsWorkbenchSortField, JobsWorkbenchStats, ListJobsFilter,
 };
 use crate::worker_presence::WORKER_PRESENCE_FRESH_FOR;
 use crate::JobResourceResolver;
@@ -68,7 +67,7 @@ pub enum JobsQueryError {
     EncodeEvent { key: String, details: String },
     #[error("failed to publish job event on subject '{subject}': {details}")]
     PublishEvent { subject: String, details: String },
-    #[error("failed to read Jobs SQLite projection: {details}")]
+    #[error("failed to read Jobs PostgreSQL projection: {details}")]
     ProjectionStore { details: String },
     #[error("failed to convert {model} between internal and generated wire shapes: {details}")]
     ConvertWireModel {
@@ -101,15 +100,15 @@ pub struct JobsRetentionPass {
 #[derive(Clone)]
 pub struct JobsQuery {
     pub(crate) jobs_runtime: JobsRuntime,
-    pub(crate) store: SqliteJobsStore,
+    pub(crate) store: JobsStore,
     pub(crate) resource_resolver: Arc<dyn JobResourceResolver>,
 }
 
 impl JobsQuery {
-    /// Create a SQLite-backed Jobs query adapter with an already-open store.
+    /// Create a PostgreSQL-backed Jobs query adapter with an already-open store.
     pub fn with_store(
         jobs_runtime: JobsRuntime,
-        store: SqliteJobsStore,
+        store: JobsStore,
         resource_resolver: Arc<dyn JobResourceResolver>,
     ) -> Self {
         Self {
@@ -151,15 +150,14 @@ impl JobsQuery {
         let mut after = Some((cutoff_nanos, String::new(), String::new(), String::new()));
         while let Some(position) = after.take() {
             let page = self
-                .with_projection(move |store| {
-                    Ok(store.list_jobs(&ListJobsFilter {
-                        service: None,
-                        job_type: None,
-                        states: Some(vec![JobState::Pending]),
-                        since: None,
-                        after: Some(position),
-                        limit: RETENTION_BATCH,
-                    })?)
+                .store
+                .list_jobs(&ListJobsFilter {
+                    service: None,
+                    job_type: None,
+                    states: Some(vec![JobState::Pending]),
+                    since: None,
+                    after: Some(position),
+                    limit: RETENTION_BATCH,
                 })
                 .await?;
             for job in &page.jobs {
@@ -195,9 +193,8 @@ impl JobsQuery {
         }
         loop {
             let removed = self
-                .with_projection(
-                    move |store| Ok(store.prune_settled_jobs(cutoff, RETENTION_BATCH)?),
-                )
+                .store
+                .prune_settled_jobs(cutoff, RETENTION_BATCH)
                 .await?;
             pass.removed += removed;
             if removed < RETENTION_BATCH {
@@ -214,19 +211,6 @@ impl JobsQuery {
             tracing::warn!(%error, "failed to trim superseded worker heartbeats from JOBS stream");
         }
         Ok(pass)
-    }
-
-    async fn with_projection<T, F>(&self, f: F) -> Result<T, JobsQueryError>
-    where
-        T: Send + 'static,
-        F: FnOnce(SqliteJobsStore) -> Result<T, JobsQueryError> + Send + 'static,
-    {
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || f(store))
-            .await
-            .map_err(|error| JobsQueryError::ProjectionStore {
-                details: format!("projection task failed: {error}"),
-            })?
     }
 
     /// List registered service instances grouped by service name.
@@ -265,9 +249,8 @@ impl JobsQuery {
         tracing::debug!(after = ?after, limit, "jobs rpc list_services started");
         let now = OffsetDateTime::now_utc();
         let workers = self
-            .with_projection(move |store| {
-                Ok(store.list_fresh_workers(now, WORKER_PRESENCE_FRESH_FOR)?)
-            })
+            .store
+            .list_fresh_workers(now, WORKER_PRESENCE_FRESH_FOR)
             .await?;
 
         let mut grouped =
@@ -392,9 +375,7 @@ impl JobsQuery {
             after,
             limit,
         };
-        let page = self
-            .with_projection(move |store| Ok(store.query_jobs(&filter)?))
-            .await?;
+        let page = self.store.query_jobs(&filter).await?;
         let next_cursor = page
             .next_after
             .as_ref()
@@ -444,11 +425,8 @@ impl JobsQuery {
             after: None,
             limit: 1,
         };
-        let (page, groups) = self
-            .with_projection(move |store| {
-                Ok((store.query_jobs(&filter)?, store.query_job_groups(&filter)?))
-            })
-            .await?;
+        let page = self.store.query_jobs(&filter).await?;
+        let groups = self.store.query_job_groups(&filter).await?;
         wire::decode_wire(
             json!({
                 "count": page.count,
@@ -496,9 +474,7 @@ impl JobsQuery {
             trigger: request.trigger.clone(),
             group_by: parse_metrics_group_by(&wire_token(&request.group_by))?,
         };
-        let page = self
-            .with_projection(move |store| Ok(store.query_metrics(&filter)?))
-            .await?;
+        let page = self.store.query_metrics(&filter).await?;
         tracing::debug!(
             buckets = page.buckets.len(),
             summary = page.summary.len(),
@@ -541,33 +517,30 @@ impl JobsQuery {
     ) -> Result<JobsInspectResponse, JobsQueryError> {
         let started = Instant::now();
         tracing::debug!(job_id = %request.id.0, "jobs rpc inspect started");
-        let request_id = request.id.0.clone();
         let job = self
-            .with_projection(move |store| {
-                store
-                    .get_job_by_global_id(&request_id)?
-                    .ok_or(JobsQueryError::JobNotFound { key: request_id })
-            })
-            .await?;
+            .store
+            .get_job_by_global_id(&request.id.0)
+            .await?
+            .ok_or_else(|| JobsQueryError::JobNotFound {
+                key: request.id.0.clone(),
+            })?;
 
         let metadata = self.job_metadata(&job).await?;
         let errors = self.error_details(&job).await?;
-        let job_id = job.id.clone();
-        let related_job = job.clone();
-        let (lineage, related, timeline, waiting_on) = self
-            .with_projection(move |store| {
-                Ok((
-                    store.get_job_lineage_by_global_id(&job_id)?,
-                    store.list_related_jobs(&related_job, 10)?,
-                    store.list_timeline_events(&job_id, 200)?,
-                    store
-                        .list_current_waits(&job_id)?
-                        .into_iter()
-                        .map(|wait| wait.wait_edge)
-                        .collect::<Vec<_>>(),
-                ))
-            })
+        let lineage = self.store.get_job_lineage_by_global_id(&job.id).await?;
+        let run_timestamps = self
+            .store
+            .get_job_run_timestamps_by_global_id(&job.id)
             .await?;
+        let related = self.store.list_related_jobs(&job, 10).await?;
+        let timeline = self.store.list_timeline_events(&job.id, 200).await?;
+        let waiting_on = self
+            .store
+            .list_current_waits(&job.id)
+            .await?
+            .into_iter()
+            .map(|wait| wait.wait_edge)
+            .collect::<Vec<_>>();
         let mut response_job = job.clone();
         response_job.waiting_on = (!waiting_on.is_empty()).then_some(waiting_on);
         tracing::debug!(
@@ -588,7 +561,7 @@ impl JobsQuery {
             .iter()
             .map(timeline_event_to_wire)
             .collect::<Result<Vec<_>, _>>()?;
-        wire::decode_wire(
+        let mut response: JobsInspectResponse = wire::decode_wire(
             json!({
                 "attempts": [],
                 "errors": errors,
@@ -599,7 +572,22 @@ impl JobsQuery {
                 "trigger": lineage.trigger,
             }),
             "jobs inspect response",
-        )
+        )?;
+        if let Some(ts) = run_timestamps {
+            if let Some(enqueued_at) = ts.current_run_enqueued_at {
+                response.extra.insert(
+                    "currentRunEnqueuedAt".to_owned(),
+                    serde_json::Value::String(enqueued_at),
+                );
+            }
+            if let Some(started_at) = ts.current_run_started_at {
+                response.extra.insert(
+                    "currentRunStartedAt".to_owned(),
+                    serde_json::Value::String(started_at),
+                );
+            }
+        }
+        Ok(response)
     }
 
     /// Fetch horizon-consistent keyed-concurrency state by service, job type, and display key.
@@ -690,17 +678,8 @@ impl JobsQuery {
         let started = Instant::now();
         let mut horizon = snapshot.jobs_horizon;
         loop {
-            let query_service = service.to_owned();
-            let query_job_type = job_type.to_owned();
-            let query_key = key.to_owned();
-            let (projected_sequence, projected) = self
-                .with_projection(move |store| {
-                    Ok((
-                        store.projected_sequence()?,
-                        store.get_projected_key(&query_service, &query_job_type, &query_key)?,
-                    ))
-                })
-                .await?;
+            let projected_sequence = self.store.projected_sequence().await?;
+            let projected = self.store.get_projected_key(service, job_type, key).await?;
             let projected_ids = projected
                 .as_ref()
                 .map(|key| {
@@ -751,14 +730,13 @@ impl JobsQuery {
     ) -> Result<JobsCancelResponse, JobsQueryError> {
         let started = Instant::now();
         tracing::debug!(job_id = %request.id.0, "jobs rpc cancel started");
-        let request_id = request.id.0.clone();
         let existing = self
-            .with_projection(move |store| {
-                store
-                    .get_job_by_global_id(&request_id)?
-                    .ok_or(JobsQueryError::JobNotFound { key: request_id })
-            })
-            .await?;
+            .store
+            .get_job_by_global_id(&request.id.0)
+            .await?
+            .ok_or_else(|| JobsQueryError::JobNotFound {
+                key: request.id.0.clone(),
+            })?;
         let job = if is_terminal(existing.state) {
             existing
         } else {
@@ -868,15 +846,14 @@ impl JobsQuery {
         let service = request.service.as_ref().map(|value| value.0.clone());
         let job_type = request.r#type.as_ref().map(|value| value.0.clone());
         let page = self
-            .with_projection(move |store| {
-                Ok(store.list_jobs(&ListJobsFilter {
-                    service,
-                    job_type,
-                    states: Some(vec![JobState::Dead]),
-                    since,
-                    after,
-                    limit,
-                })?)
+            .store
+            .list_jobs(&ListJobsFilter {
+                service,
+                job_type,
+                states: Some(vec![JobState::Dead]),
+                since,
+                after,
+                limit,
             })
             .await?;
         let mut entries = Vec::new();
@@ -1017,15 +994,11 @@ impl JobsQuery {
     }
 
     async fn job_metadata(&self, job: &Job) -> Result<JobProjectionMetadata, JobsQueryError> {
-        let service = job.service.clone();
-        let job_type = job.job_type.clone();
-        let id = job.id.clone();
-        self.with_projection(move |store| {
-            Ok(store
-                .get_job_metadata(&service, &job_type, &id)?
-                .unwrap_or_default())
-        })
-        .await
+        Ok(self
+            .store
+            .get_job_metadata(&job.service, &job.job_type, &job.id)
+            .await?
+            .unwrap_or_default())
     }
 
     async fn error_details(
@@ -1039,10 +1012,7 @@ impl JobsQuery {
         let Some(detail) = job.error_detail.as_ref().or(fallback_detail.as_ref()) else {
             return Ok(Vec::new());
         };
-        let fingerprint = detail.fingerprint.clone();
-        let projection = self
-            .with_projection(move |store| Ok(store.get_error_projection(&fingerprint)?))
-            .await?;
+        let projection = self.store.get_error_projection(&detail.fingerprint).await?;
         let mut detail = detail.clone();
         if let Some(projection) = projection {
             detail.first_seen = Some(projection.first_seen);
@@ -1066,14 +1036,11 @@ impl JobsQuery {
     where
         F: FnOnce(&Job, &str) -> Option<JobEvent>,
     {
-        let id_string = id.to_string();
         let job = self
-            .with_projection(move |store| {
-                store
-                    .get_job_by_global_id(&id_string)?
-                    .ok_or(JobsQueryError::JobNotFound { key: id_string })
-            })
-            .await?;
+            .store
+            .get_job_by_global_id(id)
+            .await?
+            .ok_or_else(|| JobsQueryError::JobNotFound { key: id.to_owned() })?;
         let key = projection_key(&job);
 
         let now = now_timestamp_string();
@@ -1126,23 +1093,18 @@ impl JobsQuery {
 
     async fn transition_event_subject(&self, job: &Job, event: &JobEvent) -> String {
         let fallback = job_event_subject(&job.service, &job.job_type, &job.id, event.event_type);
-        let job_id = job.id.clone();
-        let event_type = event.event_type.as_token().to_string();
-        self.with_projection(move |store| {
-            Ok(store
-                .list_timeline_events(&job_id, 1)
-                .ok()
-                .and_then(|events| {
-                    events.first().and_then(|timeline_event| {
-                        raw_event_subject(&timeline_event.raw_event_json)
-                    })
-                })
-                .and_then(|subject| sibling_event_subject(&subject, &event_type)))
-        })
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(fallback)
+        let event_type = event.event_type.as_token();
+        self.store
+            .list_timeline_events(&job.id, 1)
+            .await
+            .ok()
+            .and_then(|events| {
+                events
+                    .first()
+                    .and_then(|timeline_event| raw_event_subject(&timeline_event.raw_event_json))
+            })
+            .and_then(|subject| sibling_event_subject(&subject, event_type))
+            .unwrap_or(fallback)
     }
 
     async fn await_job_projection(
@@ -1152,11 +1114,9 @@ impl JobsQuery {
     ) -> Result<Job, JobsQueryError> {
         let started = Instant::now();
         for attempt in 0..20 {
-            let service = predicted.service.clone();
-            let job_type = predicted.job_type.clone();
-            let id = predicted.id.clone();
             if let Some(job) = self
-                .with_projection(move |store| Ok(store.get_job(&service, &job_type, &id)?))
+                .store
+                .get_job(&predicted.service, &predicted.job_type, &predicted.id)
                 .await?
             {
                 if plan_mutation_response(Some(&job), predicted, event, false)
@@ -1226,12 +1186,10 @@ fn job_event_headers(event: &JobEvent) -> trellis_rs::jobs::JobEventHeaders {
     trellis_rs::jobs::JobEventHeaders::from(&event.context)
 }
 
-impl From<SqliteJobsStoreError> for JobsQueryError {
-    fn from(error: SqliteJobsStoreError) -> Self {
+impl From<JobsStoreError> for JobsQueryError {
+    fn from(error: JobsStoreError) -> Self {
         match error {
-            SqliteJobsStoreError::Validation { field, details } => {
-                Self::Validation { field, details }
-            }
+            JobsStoreError::Validation { field, details } => Self::Validation { field, details },
             other => Self::ProjectionStore {
                 details: other.to_string(),
             },

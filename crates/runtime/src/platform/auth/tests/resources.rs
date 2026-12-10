@@ -4,30 +4,34 @@ use super::*;
 use trellis_protocol::model::IdKind;
 use trellis_runtime_apis::participants::{trellis_health_runtime, trellis_platform};
 
-#[test]
-fn builtin_provider_replay_preserves_independent_roles_and_refuses_disabled_or_retired_identity() {
+#[tokio::test]
+async fn builtin_provider_replay_preserves_roles_and_refuses_disabled_or_retired() {
     use trellis_runtime_apis::participants::{
         trellis_events_runtime, trellis_health_runtime, trellis_jobs_runtime, trellis_platform,
     };
-    let f = fixture();
+    let f = fixture().await;
     let seeds: Vec<_> = (51..55)
         .map(|byte| URL_SAFE_NO_PAD.encode([byte; 32]))
         .collect();
     let platform = f
         .store
         .initialize_builtin_provider::<trellis_platform::Participant>(&seeds[0], NOW)
+        .await
         .unwrap();
     let health = f
         .store
         .initialize_builtin_provider::<trellis_health_runtime::Participant>(&seeds[1], NOW)
+        .await
         .unwrap();
     let jobs = f
         .store
         .initialize_builtin_provider::<trellis_jobs_runtime::Participant>(&seeds[2], NOW)
+        .await
         .unwrap();
     let events = f
         .store
         .initialize_builtin_provider::<trellis_events_runtime::Participant>(&seeds[3], NOW)
+        .await
         .unwrap();
     let deployments: std::collections::BTreeSet<_> = [&platform, &health, &jobs, &events]
         .map(|provider| provider.deployment_id.clone())
@@ -40,7 +44,8 @@ fn builtin_provider_replay_preserves_independent_roles_and_refuses_disabled_or_r
     );
     assert!(matches!(
         f.store
-            .initialize_builtin_provider::<trellis_health_runtime::Participant>(&seeds[0], NOW),
+            .initialize_builtin_provider::<trellis_health_runtime::Participant>(&seeds[0], NOW)
+            .await,
         Err(AuthError::Denied)
     ));
     assert!(matches!(
@@ -48,7 +53,8 @@ fn builtin_provider_replay_preserves_independent_roles_and_refuses_disabled_or_r
             .initialize_builtin_provider::<trellis_health_runtime::Participant>(
                 &URL_SAFE_NO_PAD.encode([61; 32]),
                 NOW
-            ),
+            )
+            .await,
         Err(AuthError::Conflict(_))
     ));
     let disabled = PolicyMutation::PrincipalState {
@@ -62,6 +68,7 @@ fn builtin_provider_replay_preserves_independent_roles_and_refuses_disabled_or_r
         &disabled,
         NOW + 1,
     )
+    .await
     .unwrap();
     let retired = EnforcementScope::Identity(events.identity_key_id.clone());
     crate::platform::auth::tests::revoke_root(
@@ -70,13 +77,17 @@ fn builtin_provider_replay_preserves_independent_roles_and_refuses_disabled_or_r
         &retired,
         NOW + 1,
     )
+    .await
     .unwrap();
-    let reopened = open(&f.directory, SigningKey::from_bytes(&[42; 32]));
+    let pool = f.store.pool().clone();
+    let reopened = open_on_pool(pool, SigningKey::from_bytes(&[42; 32]), 1).await;
     let platform_replay = reopened
         .initialize_builtin_provider::<trellis_platform::Participant>(&seeds[0], NOW + 2)
+        .await
         .unwrap();
     let jobs_replay = reopened
         .initialize_builtin_provider::<trellis_jobs_runtime::Participant>(&seeds[2], NOW + 2)
+        .await
         .unwrap();
     assert_eq!(platform_replay.deployment_id, platform.deployment_id);
     assert_eq!(platform_replay.instance_id, platform.instance_id);
@@ -84,12 +95,14 @@ fn builtin_provider_replay_preserves_independent_roles_and_refuses_disabled_or_r
     assert_eq!(jobs_replay.identity_key_id, jobs.identity_key_id);
     assert!(matches!(
         reopened
-            .initialize_builtin_provider::<trellis_health_runtime::Participant>(&seeds[1], NOW + 2),
+            .initialize_builtin_provider::<trellis_health_runtime::Participant>(&seeds[1], NOW + 2)
+            .await,
         Err(AuthError::Denied)
     ));
     assert!(matches!(
         reopened
-            .initialize_builtin_provider::<trellis_events_runtime::Participant>(&seeds[3], NOW + 2),
+            .initialize_builtin_provider::<trellis_events_runtime::Participant>(&seeds[3], NOW + 2)
+            .await,
         Err(AuthError::Denied)
     ));
 }
@@ -98,11 +111,12 @@ fn builtin_provider_replay_preserves_independent_roles_and_refuses_disabled_or_r
 async fn native_resource_materialization_preserves_data_delivery_and_rejects_foreign_ownership() {
     use std::{sync::Arc, time::Duration};
     use tokio::io::AsyncBufReadExt;
-    let f = fixture();
+    let f = fixture().await;
     let seed = URL_SAFE_NO_PAD.encode([41; 32]);
     let deployment = f
         .store
         .initialize_builtin_provider::<trellis_platform::Participant>(&seed, NOW)
+        .await
         .unwrap();
     let directory = tempfile::tempdir().unwrap();
     // Held until the broker's listener is up; see ReservedPort.
@@ -138,6 +152,7 @@ async fn native_resource_materialization_preserves_data_delivery_and_rejects_for
     let health_seed = URL_SAFE_NO_PAD.encode([42; 32]);
     let health = store
         .initialize_builtin_provider::<trellis_health_runtime::Participant>(&health_seed, NOW)
+        .await
         .unwrap();
     let health_bindings =
         super::super::resources::materialize_native_kv(&store, &nats, &health.deployment_id, NOW)
@@ -146,8 +161,9 @@ async fn native_resource_materialization_preserves_data_delivery_and_rejects_for
     let mut admission = f.admission.clone();
     admission.credential = Credential::ProvisionedIdentity(health.identity_key_id.clone());
     admission.refresh_family_id = None;
-    let issued =
-        crate::platform::auth::tests::issue_authority(&store, &admission, None, NOW).unwrap();
+    let issued = crate::platform::auth::tests::issue_authority(&store, &admission, None, NOW)
+        .await
+        .unwrap();
     assert_eq!(
         issued.authority.unsigned.binding,
         trellis_protocol::SessionBinding::Service {
@@ -312,6 +328,7 @@ async fn native_resource_materialization_preserves_data_delivery_and_rejects_for
         &create,
         NOW,
     )
+    .await
     .unwrap();
     let provision: AuthInstanceProvisionRequest = serde_json::from_value(serde_json::json!({
             "deploymentId": deployed.deployment.deployment_id,
@@ -458,14 +475,19 @@ async fn native_resource_materialization_preserves_data_delivery_and_rejects_for
         .await
         .unwrap();
     store
-        .transaction(|connection| {
-            super::super::resources::detach_deployment_resources(
-                connection,
-                &deployment,
-                &std::collections::BTreeSet::from([("state".into(), "other".into())]),
-                NOW + 5,
-            )
+        .transaction("test_detach_deployment_resources", |tx| {
+            let deployment = deployment.clone();
+            Box::pin(async move {
+                super::super::resources::detach_deployment_resources(
+                    tx.conn(),
+                    &deployment,
+                    &std::collections::BTreeSet::from([("state".into(), "other".into())]),
+                    NOW + 5,
+                )
+                .await
+            })
         })
+        .await
         .unwrap();
     assert!(
         objects.get("retained").await.is_ok(),
@@ -476,16 +498,21 @@ async fn native_resource_materialization_preserves_data_delivery_and_rejects_for
         .await
         .unwrap();
     for name in ["files", "changes", "work"] {
-        let resource = store
-            .transaction(|connection| {
-                let id: String = connection.query_row(
-                    "SELECT resource_id FROM auth_resources WHERE owner_id=?1 AND local_name=?2",
-                    rusqlite::params![deployment, name],
-                    |row| row.get(0),
-                )?;
-                super::super::rpc_resources::read_resource(connection, &id)
-            })
-            .unwrap();
+        let mut conn = store.pool().acquire().await.unwrap();
+        let id: String = sqlx::query_scalar(
+            "SELECT resource_id FROM trellis_platform.resources \
+             WHERE owner_id = $1 AND local_name = $2",
+        )
+        .bind(&deployment)
+        .bind(name)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        let resource =
+            super::super::rpc_resources::read_resource(&mut conn, store.tenant_id(), &id)
+                .await
+                .unwrap();
+        drop(conn);
         let input: trellis_runtime_apis::types::AuthResourceRemoveRequest =
             serde_json::from_value(serde_json::json!({
                 "resourceId":resource.resource_id,
@@ -577,18 +604,16 @@ async fn native_resource_materialization_preserves_data_delivery_and_rejects_for
         .as_ref()
         .unwrap()
         .starts_with(&format!("{}.other.", jobs.namespace))));
-    let saved_purges: serde_json::Value = store
-        .transaction(|connection| {
-            let encoded: String = connection.query_row(
-                "SELECT physical_id FROM auth_resource_removals \
-                WHERE json_valid(physical_id) \
-                AND json_extract(physical_id,'$.owned.namespace')=?1",
-                [&jobs.namespace],
-                |row| row.get(0),
-            )?;
-            Ok(serde_json::from_str(&encoded)?)
-        })
-        .unwrap();
+    let saved_purges: serde_json::Value = sqlx::query_scalar::<_, String>(
+        "SELECT physical_id FROM trellis_platform.resource_removals",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap()
+    .into_iter()
+    .filter_map(|encoded| serde_json::from_str::<serde_json::Value>(&encoded).ok())
+    .find(|value| value["owned"]["namespace"].as_str() == Some(jobs.namespace.as_str()))
+    .unwrap();
     let replacement =
         super::super::resources::materialize_native_kv(&store, &nats, &deployment, NOW + 8)
             .await
@@ -694,13 +719,14 @@ async fn native_resource_materialization_preserves_data_delivery_and_rejects_for
     server.kill().await.unwrap();
 }
 
-#[test]
-fn typed_status_reports_committed_retirement_and_keeps_issued_authority() {
-    let f = fixture();
-    let issued =
-        crate::platform::auth::tests::issue_authority(&f.store, &f.admission, None, NOW).unwrap();
+#[tokio::test]
+async fn typed_status_reports_committed_retirement_and_keeps_issued_authority() {
+    let f = fixture().await;
+    let issued = crate::platform::auth::tests::issue_authority(&f.store, &f.admission, None, NOW)
+        .await
+        .unwrap();
     let session = issued.authority.unsigned.authorization_session_id.clone();
-    let before = crate::platform::auth::tests::session_status(&f.store, &session);
+    let before = crate::platform::auth::tests::session_status(&f.store, &session).await;
     assert_eq!(
         before.state,
         trellis_protocol::AuthorizationSessionState::Active
@@ -712,9 +738,10 @@ fn typed_status_reports_committed_retirement_and_keeps_issued_authority() {
         &scope,
         NOW + 1,
     )
+    .await
     .unwrap();
-    while f.store.enforce_next_page(NOW + 1).unwrap().is_some() {}
-    let status = crate::platform::auth::tests::session_status(&f.store, &session);
+    while f.store.enforce_next_page(NOW + 1).await.unwrap().is_some() {}
+    let status = crate::platform::auth::tests::session_status(&f.store, &session).await;
     let evidence = status.revocation.unwrap();
     let cutoff: trellis_protocol::SignedSessionRevocation =
         serde_json::from_str(&evidence).unwrap();
@@ -724,7 +751,9 @@ fn typed_status_reports_committed_retirement_and_keeps_issued_authority() {
         trellis_protocol::AuthorizationSessionState::Revoked
     );
     assert_eq!(
-        crate::platform::auth::tests::resolve_authority(&f.store, &issued.digest).unwrap(),
+        crate::platform::auth::tests::resolve_authority(&f.store, &issued.digest)
+            .await
+            .unwrap(),
         issued.authority
     );
 }
@@ -866,7 +895,7 @@ async fn three_node_cluster_replicates_provisioned_service_and_operation_stores_
         .unwrap();
     let jetstream = async_nats::jetstream::new(nats.clone());
 
-    let f = fixture();
+    let f = fixture().await;
     // Converge JOBS_WORK at R=3 so job consumer materialization works against the cluster.
     let jobs_config = crate::RuntimeConfig::from_toml_str(&format!(
         "[nats]\nservers = \"nats://127.0.0.1:{}\"\nreplicas = 3\n",
@@ -974,6 +1003,7 @@ async fn three_node_cluster_replicates_provisioned_service_and_operation_stores_
         &create,
         NOW,
     )
+    .await
     .unwrap();
     let deployment = deployed.deployment.deployment_id.to_string();
     let provision: AuthInstanceProvisionRequest = serde_json::from_value(serde_json::json!({
@@ -1022,12 +1052,12 @@ async fn three_node_cluster_replicates_provisioned_service_and_operation_stores_
         assert_eq!(replicas, 1, "{stream_name} should initially be R=1");
     }
 
+    let pool = store_r1.pool().clone();
     drop(store_r1);
-    let store_r3 = Arc::new(crate::platform::auth::tests::open_with_replicas(
-        &f.directory,
-        SigningKey::from_bytes(&[42; 32]),
-        3,
-    ));
+    let store_r3 = Arc::new(
+        crate::platform::auth::tests::open_on_pool(pool, SigningKey::from_bytes(&[42; 32]), 3)
+            .await,
+    );
     let bindings_r3 =
         super::super::resources::materialize_native_kv(&store_r3, &nats, &deployment, NOW + 2)
             .await

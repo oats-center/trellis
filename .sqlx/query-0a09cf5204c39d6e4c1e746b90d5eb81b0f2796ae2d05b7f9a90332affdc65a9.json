@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO trellis_jobs.jobs_projection_checkpoint (tenant_id, projection_id)\n            VALUES ($1, $2)\n            ON CONFLICT (tenant_id) DO UPDATE SET\n                projection_id = COALESCE(\n                    trellis_jobs.jobs_projection_checkpoint.projection_id,\n                    EXCLUDED.projection_id\n                )\n            RETURNING projection_id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "projection_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection_checkpoint",
+            "name": "projection_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "0a09cf5204c39d6e4c1e746b90d5eb81b0f2796ae2d05b7f9a90332affdc65a9"
+}

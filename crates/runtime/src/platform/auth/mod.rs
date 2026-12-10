@@ -1,8 +1,8 @@
 //! Authoritative capability policy, catalog acceptance, and logical sessions.
 //!
-//! All signing and policy mutations share the platform SQLite transaction.
-//! Broker effects are durable outbox work; no distributed policy ancestry is
-//! required to verify the resulting authority.
+//! All signing and policy mutations share the PostgreSQL `trellis_platform`
+//! schema at `SERIALIZABLE` isolation. Broker effects are durable outbox work;
+//! no distributed policy ancestry is required to verify the resulting authority.
 
 mod access_records;
 pub(crate) mod administration;
@@ -56,7 +56,8 @@ mod sign_in;
 pub(crate) mod webhooks;
 pub(crate) use resources::materialize_native_kv;
 pub(crate) use rpc::register_rpc;
-mod sqlite;
+pub(crate) mod postgres;
+pub(crate) mod queries;
 mod telemetry;
 pub(crate) use telemetry::AuthorizationTelemetrySnapshot;
 mod transport;
@@ -72,11 +73,11 @@ pub(crate) use installation_export::{
 pub(crate) use lifecycle::{ClientRegistration, GrantApproval, VerifiedLogin};
 pub(crate) use oauth::{OAuthEngine, OAuthStorage};
 pub(crate) use policy::{CapabilitySelection, PolicyMutation};
-pub(crate) use revocation::EnforcementScope;
-pub(crate) use sqlite::{blocking, issuer_signing_key, oauth_storage_key};
 #[cfg(test)]
-pub(crate) use sqlite::{digest, AuthSettings};
-pub(crate) use sqlite::{AuthError, Mutation, SqliteAuthorizationStore};
+pub(crate) use postgres::AuthSettings;
+pub(crate) use postgres::{issuer_signing_key, oauth_storage_key};
+pub(crate) use postgres::{AuthError, Mutation, PostgresAuthorizationStore};
+pub(crate) use revocation::EnforcementScope;
 
 use crate::config::warn_oauth_cookie_isolation;
 

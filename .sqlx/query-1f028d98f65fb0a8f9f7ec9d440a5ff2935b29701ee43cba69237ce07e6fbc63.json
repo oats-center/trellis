@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT state AS \"state!\", COUNT(*) AS \"count!\"\n        FROM trellis_events.consumer_dead_letters\n        WHERE tenant_id = $1\n          AND ($2::TEXT IS NULL OR resource_id = $2)\n        GROUP BY state\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.consumer_dead_letters",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "1f028d98f65fb0a8f9f7ec9d440a5ff2935b29701ee43cba69237ce07e6fbc63"
+}

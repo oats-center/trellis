@@ -1,0 +1,118 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n                interval_id,\n                instance_id,\n                started_at_ns,\n                ended_at_ns,\n                reported_status,\n                effective_status,\n                checks_json,\n                reason\n            FROM trellis_health.health_status_intervals\n            WHERE tenant_id = $1\n              AND participant_kind = $2\n              AND contract_id = $3\n              AND ($4::TEXT IS NULL OR instance_id = $4)\n              AND COALESCE(ended_at_ns, $5) >= $6\n            ORDER BY started_at_ns DESC, interval_id DESC\n            LIMIT $7\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "interval_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_status_intervals",
+            "name": "interval_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "instance_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_status_intervals",
+            "name": "instance_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "started_at_ns",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_status_intervals",
+            "name": "started_at_ns"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "ended_at_ns",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_status_intervals",
+            "name": "ended_at_ns"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "reported_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_status_intervals",
+            "name": "reported_status"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "effective_status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_status_intervals",
+            "name": "effective_status"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "checks_json",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_status_intervals",
+            "name": "checks_json"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_status_intervals",
+            "name": "reason"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "b09697e711d571ad61244bc8501a5e16a078e7b14bb70eb7b3b18316be402d00"
+}

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO trellis_events.projection_checkpoints (\n            tenant_id, events_stream_sequence, dlq_stream_sequence, metadata\n        )\n        VALUES ($1, 0, 0, $2)\n        ON CONFLICT (tenant_id) DO NOTHING\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "22d44cc03b09ffc051e4b2a92c19448d6bddef485539cd525a17881ce14ea028"
+}

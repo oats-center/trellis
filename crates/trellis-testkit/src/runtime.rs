@@ -14,7 +14,9 @@ use crate::error::{TrellisTestError, TrellisTestErrorKind, TrellisTestStage};
 use crate::identity::{
     TestClientIdentity, TestRegisteredNativeClient, TestServiceIdentity, TestUserIdentity,
 };
-use crate::sandbox::{ensure_supported_platform, PortLease, Sandbox, WorkdirRetention};
+use crate::sandbox::{
+    create_private_dir, ensure_supported_platform, PortLease, Sandbox, WorkdirRetention,
+};
 
 /// Where the real managed NATS executable comes from.
 #[derive(Clone, Debug)]
@@ -218,8 +220,9 @@ impl TrellisTestRuntimeBuilder {
 /// Also owns partially initialized resources when startup or shutdown is cancelled.
 struct Infrastructure {
     sandbox: Option<Sandbox>,
+    postgres: Option<Process>,
     nats: Option<Process>,
-    port_ownership: Option<[UdpSocket; 4]>,
+    port_ownership: Option<[UdpSocket; 5]>,
     server: Option<Process>,
     starting: bool,
 }
@@ -254,6 +257,18 @@ impl Infrastructure {
             }
         }
         self.nats = None;
+        if let Some(postgres) = self.postgres.as_mut() {
+            if let Err(error) = postgres
+                .stop_with_signal(
+                    deadline.saturating_duration_since(Instant::now()),
+                    libc::SIGINT,
+                )
+                .await
+            {
+                failure = Some(merge_failure(failure, error));
+            }
+        }
+        self.postgres = None;
         if failure.is_some() {
             self.mark_failed();
         }
@@ -282,9 +297,10 @@ impl Drop for Infrastructure {
         if self.starting || std::thread::panicking() {
             self.mark_failed();
         }
-        // Reap both children before any sandbox cleanup, including cancelled startup.
+        // Reap all children before any sandbox cleanup, including cancelled startup.
         self.server = None;
         self.nats = None;
+        self.postgres = None;
         if let Some(sandbox) = self.sandbox.as_mut() {
             let _ = sandbox.cleanup();
         }
@@ -352,6 +368,137 @@ async fn start_broker(
     }
 }
 
+fn postgres_library_env(postgres_dir: &Path) -> Option<(&'static str, std::ffi::OsString)> {
+    let lib = postgres_dir.join("lib");
+    if !lib.is_dir() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    let key = "DYLD_LIBRARY_PATH";
+    #[cfg(not(target_os = "macos"))]
+    let key = "LD_LIBRARY_PATH";
+    let value = match std::env::var_os(key) {
+        Some(existing) if !existing.is_empty() => {
+            let mut combined = lib.into_os_string();
+            combined.push(":");
+            combined.push(existing);
+            combined
+        }
+        _ => lib.into_os_string(),
+    };
+    Some((key, value))
+}
+
+/// Initializes PGDATA, starts PostgreSQL on `port`, waits for readiness, and creates `trellis`.
+async fn start_postgres(
+    infrastructure: &mut Infrastructure,
+    postgres_dir: &Path,
+    workdir: &Path,
+    port: u16,
+) -> Result<(), TrellisTestError> {
+    let pgdata = workdir.join("postgres");
+    create_private_dir(&pgdata)?;
+    let lib_env = postgres_library_env(postgres_dir);
+
+    let mut initdb = Command::new(postgres_dir.join("bin/initdb"));
+    initdb.arg("-D").arg(&pgdata).args([
+        "-U",
+        "trellis",
+        "--auth=trust",
+        "--encoding=UTF8",
+        "--locale=C",
+        "--no-instructions",
+    ]);
+    if let Some((key, value)) = &lib_env {
+        initdb.env(key, value);
+    }
+    crate::process::run(
+        &mut initdb,
+        &workdir.join("logs/postgres-initdb.log"),
+        None,
+        TrellisTestStage::ConfigGeneration,
+    )
+    .await?;
+
+    std::fs::write(
+        pgdata.join("postgresql.auto.conf"),
+        format!(
+            "listen_addresses = '127.0.0.1'\n\
+             port = {port}\n\
+             unix_socket_directories = ''\n\
+             max_connections = 200\n\
+             fsync = off\n\
+             synchronous_commit = off\n\
+             logging_collector = off\n"
+        ),
+    )?;
+
+    let mut postgres = Command::new(postgres_dir.join("bin/postgres"));
+    postgres.arg("-D").arg(&pgdata).stdin(Stdio::null());
+    if let Some((key, value)) = &lib_env {
+        postgres.env(key, value);
+    }
+    infrastructure.postgres = Some(Process::spawn(
+        &mut postgres,
+        &workdir.join("logs/postgres.log"),
+    )?);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let port_str = port.to_string();
+    loop {
+        infrastructure
+            .postgres
+            .as_mut()
+            .expect("owned postgres")
+            .check_startup()?;
+        let mut ready_cmd = tokio::process::Command::new(postgres_dir.join("bin/pg_isready"));
+        ready_cmd
+            .args(["-h", "127.0.0.1", "-p", &port_str, "-U", "trellis", "-q"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some((key, value)) = &lib_env {
+            ready_cmd.env(key, value);
+        }
+        if ready_cmd
+            .status()
+            .await
+            .is_ok_and(|status| status.success())
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(request_timeout(
+                "PostgreSQL readiness",
+                TrellisTestStage::RuntimeStart,
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut createdb = Command::new(postgres_dir.join("bin/createdb"));
+    createdb.args([
+        "-h",
+        "127.0.0.1",
+        "-p",
+        &port_str,
+        "-U",
+        "trellis",
+        "trellis",
+    ]);
+    if let Some((key, value)) = &lib_env {
+        createdb.env(key, value);
+    }
+    crate::process::run(
+        &mut createdb,
+        &workdir.join("logs/postgres-createdb.log"),
+        None,
+        TrellisTestStage::RuntimeStart,
+    )
+    .await?;
+    Ok(())
+}
+
 /// What the generated server configuration varies on.
 struct ServerSettings {
     websocket_only: bool,
@@ -370,6 +517,7 @@ async fn start_once(
 ) -> Result<TrellisTestRuntime, TrellisTestError> {
     let mut infrastructure = Infrastructure {
         sandbox: Some(sandbox),
+        postgres: None,
         nats: None,
         port_ownership: None,
         server: None,
@@ -390,6 +538,7 @@ async fn start_once(
         let trellis_url = format!("https://127.0.0.1:{}", ports.trellis);
         let nats_url = format!("tls://127.0.0.1:{}", ports.nats);
         let websocket_url = format!("wss://127.0.0.1:{}", ports.websocket);
+        let postgres_url = format!("postgres://trellis@127.0.0.1:{}/trellis", ports.postgres);
         let config_dir = infrastructure
             .sandbox
             .as_ref()
@@ -452,6 +601,7 @@ async fn start_once(
                 "[http]\npublic_origin = \"{trellis_url}\"\nport = {port}\n\
                 bind_address = \"127.0.0.1\"\n\n[http.transport]\nmode = \"tls\"\n\
                 certificate_chain = {chain}\nprivate_key = {key}\n\n\
+                [storage]\nurl = \"{postgres_url}\"\n\n\
                 [nats]\nservers = \"{nats_url}\"\nca_certificate = {ca}\n\
                 system_credentials = \"nats/system.creds\"\n\
                 operator_signing_key = \"nats/trellis-operator.nk\"\n\n\
@@ -471,6 +621,13 @@ async fn start_once(
             ),
         )?;
         infrastructure.port_ownership = Some(lease.release_for_spawn());
+        start_postgres(
+            &mut infrastructure,
+            &distribution.postgres_dir,
+            &workdir,
+            ports.postgres,
+        )
+        .await?;
         start_broker(
             &mut infrastructure,
             &distribution.nats,
@@ -522,6 +679,7 @@ async fn start_once(
             trust_roots,
             nats_url,
             websocket_url,
+            postgres_url,
             BrokerPorts {
                 nats: ports.nats,
                 monitor: ports.monitor,
@@ -542,6 +700,7 @@ async fn start_once(
             trust_roots,
             nats_url,
             websocket_url,
+            postgres_url,
             broker_ports,
             admin,
             admin_principal_id,
@@ -556,6 +715,7 @@ async fn start_once(
                 trust_roots,
                 nats_url,
                 websocket_url,
+                postgres_url,
                 monitor_url: format!("http://127.0.0.1:{}", broker_ports.monitor),
                 broker_ports,
                 admin: Some(admin),
@@ -626,7 +786,11 @@ async fn wait_for_readyz(
             )
         })?;
     loop {
-        for process in [&mut infrastructure.nats, &mut infrastructure.server] {
+        for process in [
+            &mut infrastructure.postgres,
+            &mut infrastructure.nats,
+            &mut infrastructure.server,
+        ] {
             process
                 .as_mut()
                 .ok_or_else(|| {
@@ -694,6 +858,7 @@ pub struct TrellisTestRuntime {
     trust_roots: Vec<PathBuf>,
     nats_url: String,
     websocket_url: String,
+    postgres_url: String,
     monitor_url: String,
     broker_ports: BrokerPorts,
     admin: Option<AdminSession>,
@@ -1122,6 +1287,11 @@ impl TrellisTestRuntime {
     #[must_use]
     pub fn monitor_url(&self) -> &str {
         &self.monitor_url
+    }
+    /// PostgreSQL connection URL for the managed database.
+    #[must_use]
+    pub fn postgres_url(&self) -> &str {
+        &self.postgres_url
     }
     /// The version of the running `trellis-server`, as it reports it,
     /// without build metadata.

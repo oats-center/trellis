@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT job_json\n            FROM trellis_jobs.jobs_projection\n            WHERE tenant_id = $1 AND service = $2 AND job_type = $3 AND id = $4\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_json",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection",
+            "name": "job_json"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f32851fee214161d147eee0acea60f6ddbca5080e6f633b77b16030cb4c44f9a"
+}

@@ -20,30 +20,40 @@ fn editor(f: &Fixture) -> String {
     f.read.replace(":documents.read", ":editor")
 }
 
-fn holds(f: &Fixture, principal: &str, capability: &str) -> bool {
-    f.store
-        .read(|connection| super::super::policy::entitlements(connection, principal, None, NOW))
+async fn holds(f: &Fixture, principal: &str, capability: &str) -> bool {
+    let mut conn = f.store.pool().acquire().await.unwrap();
+    super::super::policy::entitlements(&mut conn, principal, None, NOW)
+        .await
         .unwrap()
         .contains_key(capability)
 }
 
-fn approve_editor(f: &Fixture, principal: &str, now: i64) -> String {
+async fn approve_editor(f: &Fixture, principal: &str, now: i64) -> String {
+    let tenant_id = f.store.tenant_id().to_owned();
+    let principal_owned = principal.to_owned();
     let login = f
         .store
-        .transaction(|connection| {
-            SqliteAuthorizationStore::record_verified_login_in(
-                connection,
-                &VerifiedLogin {
-                    principal_id: principal.into(),
-                    provider_id: None,
-                    upstream_issuer: None,
-                    upstream_subject: None,
-                    verified_claims: None,
-                    expires_at: now + 3600,
-                },
-                now,
-            )
+        .transaction("test_record_login", |tx| {
+            let tenant_id = tenant_id.clone();
+            let principal = principal_owned.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::record_verified_login_in(
+                    tx,
+                    &tenant_id,
+                    &VerifiedLogin {
+                        principal_id: principal,
+                        provider_id: None,
+                        upstream_issuer: None,
+                        upstream_subject: None,
+                        verified_claims: None,
+                        expires_at: now + 3600,
+                    },
+                    now,
+                )
+                .await
+            })
         })
+        .await
         .unwrap();
     let mut approval = grant_request(principal, &login, &f.read, &f.write, now);
     approval.selection.required.clear();
@@ -52,15 +62,17 @@ fn approve_editor(f: &Fixture, principal: &str, now: i64) -> String {
     approval.remember = false;
     f.store
         .approve_grant(&mutation(principal, &approval), &approval, now)
+        .await
         .unwrap()
 }
 
-fn app_holds(f: &Fixture, grant: String, now: i64) -> Vec<String> {
+async fn app_holds(f: &Fixture, grant: String, now: i64) -> Vec<String> {
     let mut admission = f.admission.clone();
     admission.runtime_id = URL_SAFE_NO_PAD.encode(ulid::Ulid::generate().to_bytes());
-    admission.refresh_family_id = Some(oauth_family(&f.store, &grant, now, now + 86400));
+    admission.refresh_family_id = Some(oauth_family(&f.store, &grant, now, now + 86400).await);
     admission.credential = Credential::OAuthGrant(grant);
     issue_authority(&f.store, &admission, None, now)
+        .await
         .unwrap()
         .authority
         .unsigned
@@ -70,11 +82,11 @@ fn app_holds(f: &Fixture, grant: String, now: i64) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn holding_a_group_follows_its_membership_live() {
-    let f = fixture();
-    accept(&f.store, &f.admin, &grouped(&["read", "write"]), false, NOW);
-    let user = create_user(&f.store, &f.admin, NOW);
+#[tokio::test]
+async fn holding_a_group_follows_its_membership_live() {
+    let f = fixture().await;
+    accept(&f.store, &f.admin, &grouped(&["read", "write"]), false, NOW).await;
+    let user = create_user(&f.store, &f.admin, NOW).await;
     policy(
         &f.store,
         &f.admin,
@@ -85,12 +97,13 @@ fn holding_a_group_follows_its_membership_live() {
             expires_at: None,
         },
         NOW,
-    );
-    assert!(holds(&f, &user, &f.read) && holds(&f, &user, &f.write));
+    )
+    .await;
+    assert!(holds(&f, &user, &f.read).await && holds(&f, &user, &f.write).await);
     // Removing a member reaches holders at once.
-    accept(&f.store, &f.admin, &grouped(&["read"]), false, NOW + 1);
-    assert!(holds(&f, &user, &f.read));
-    assert!(!holds(&f, &user, &f.write));
+    accept(&f.store, &f.admin, &grouped(&["read"]), false, NOW + 1).await;
+    assert!(holds(&f, &user, &f.read).await);
+    assert!(!holds(&f, &user, &f.write).await);
     // So does adding one.
     accept(
         &f.store,
@@ -98,13 +111,14 @@ fn holding_a_group_follows_its_membership_live() {
         &grouped(&["read", "write"]),
         false,
         NOW + 2,
-    );
-    assert!(holds(&f, &user, &f.write));
+    )
+    .await;
+    assert!(holds(&f, &user, &f.write).await);
 }
 
 /// Grant `editor` to a new user and approve an app for it.
-fn approved_editor(f: &Fixture) -> (String, String) {
-    let user = create_user(&f.store, &f.admin, NOW);
+async fn approved_editor(f: &Fixture) -> (String, String) {
+    let user = create_user(&f.store, &f.admin, NOW).await;
     policy(
         &f.store,
         &f.admin,
@@ -115,18 +129,19 @@ fn approved_editor(f: &Fixture) -> (String, String) {
             expires_at: None,
         },
         NOW,
-    );
-    let grant = approve_editor(f, &user, NOW);
+    )
+    .await;
+    let grant = approve_editor(f, &user, NOW).await;
     (user, grant)
 }
 
-#[test]
-fn an_approved_app_gets_a_group_s_new_members_while_its_grants_hold() {
-    let f = fixture();
-    accept(&f.store, &f.admin, &grouped(&["read"]), false, NOW);
-    let (_, grant) = approved_editor(&f);
+#[tokio::test]
+async fn an_approved_app_gets_a_group_s_new_members_while_its_grants_hold() {
+    let f = fixture().await;
+    accept(&f.store, &f.admin, &grouped(&["read"]), false, NOW).await;
+    let (_, grant) = approved_editor(&f).await;
     assert_eq!(
-        app_holds(&f, grant.clone(), NOW),
+        app_holds(&f, grant.clone(), NOW).await,
         std::slice::from_ref(&f.read)
     );
     accept(
@@ -135,44 +150,48 @@ fn an_approved_app_gets_a_group_s_new_members_while_its_grants_hold() {
         &grouped(&["read", "write"]),
         false,
         NOW + 1,
-    );
+    )
+    .await;
     let mut both = vec![f.read.clone(), f.write.clone()];
     both.sort();
-    assert_eq!(app_holds(&f, grant, NOW + 1), both);
+    assert_eq!(app_holds(&f, grant, NOW + 1).await, both);
 }
 
-#[test]
-fn changing_a_group_s_grants_needs_the_user_to_approve_again() {
-    let f = fixture();
-    accept(&f.store, &f.admin, &grouped(&["read"]), false, NOW);
-    let (user, grant) = approved_editor(&f);
+#[tokio::test]
+async fn changing_a_group_s_grants_needs_the_user_to_approve_again() {
+    let f = fixture().await;
+    accept(&f.store, &f.admin, &grouped(&["read"]), false, NOW).await;
+    let (user, grant) = approved_editor(&f).await;
     let regranted = grouped(&["read"]).replace("Changes documents.", "Publishes documents.");
-    accept(&f.store, &f.admin, &regranted, false, NOW + 1);
+    accept(&f.store, &f.admin, &regranted, false, NOW + 1).await;
     // The user still holds the group; the app's approval no longer covers it.
-    assert!(holds(&f, &user, &f.read));
-    assert!(app_holds(&f, grant, NOW + 1).is_empty());
-    let renewed = approve_editor(&f, &user, NOW + 2);
+    assert!(holds(&f, &user, &f.read).await);
+    assert!(app_holds(&f, grant, NOW + 1).await.is_empty());
+    let renewed = approve_editor(&f, &user, NOW + 2).await;
     assert_eq!(
-        app_holds(&f, renewed, NOW + 2),
+        app_holds(&f, renewed, NOW + 2).await,
         std::slice::from_ref(&f.read)
     );
 }
 
-#[test]
-fn a_member_s_new_grants_do_not_reopen_an_approved_group() {
-    let f = fixture();
-    accept(&f.store, &f.admin, &grouped(&["read"]), false, NOW);
-    let (_, grant) = approved_editor(&f);
+#[tokio::test]
+async fn a_member_s_new_grants_do_not_reopen_an_approved_group() {
+    let f = fixture().await;
+    accept(&f.store, &f.admin, &grouped(&["read"]), false, NOW).await;
+    let (_, grant) = approved_editor(&f).await;
     let reworded = grouped(&["read"]).replace("Sees contents.", "Sees confidential contents.");
-    accept(&f.store, &f.admin, &reworded, false, NOW + 1);
-    assert_eq!(app_holds(&f, grant, NOW + 1), std::slice::from_ref(&f.read));
+    accept(&f.store, &f.admin, &reworded, false, NOW + 1).await;
+    assert_eq!(
+        app_holds(&f, grant, NOW + 1).await,
+        std::slice::from_ref(&f.read)
+    );
 }
 
-#[test]
-fn effective_access_traces_a_group_s_members_to_the_group_s_grant() {
-    let f = fixture();
-    accept(&f.store, &f.admin, &grouped(&["read", "write"]), false, NOW);
-    let user = create_user(&f.store, &f.admin, NOW);
+#[tokio::test]
+async fn effective_access_traces_a_group_s_members_to_the_group_s_grant() {
+    let f = fixture().await;
+    accept(&f.store, &f.admin, &grouped(&["read", "write"]), false, NOW).await;
+    let user = create_user(&f.store, &f.admin, NOW).await;
     policy(
         &f.store,
         &f.admin,
@@ -183,13 +202,14 @@ fn effective_access_traces_a_group_s_members_to_the_group_s_grant() {
             expires_at: None,
         },
         NOW,
-    );
-    let access = f
-        .store
-        .transaction(|connection| {
-            super::super::rpc_policy::read_effective_access(connection, &user, NOW)
-        })
-        .unwrap();
+    )
+    .await;
+    let access = {
+        let mut conn = f.store.pool().acquire().await.unwrap();
+        super::super::rpc_policy::read_effective_access(&mut conn, &user, NOW)
+            .await
+            .unwrap()
+    };
     let grant = |capability: &str| {
         access
             .capabilities
@@ -202,28 +222,29 @@ fn effective_access_traces_a_group_s_members_to_the_group_s_grant() {
     assert_eq!(grant(&f.write), grant(&editor(&f)));
 }
 
-#[test]
-fn an_accepted_api_describes_its_actions_and_their_schemas() {
-    let f = fixture();
+#[tokio::test]
+async fn an_accepted_api_describes_its_actions_and_their_schemas() {
+    let f = fixture().await;
     let described = SOURCE
         .replace(
             "model Document { id: string; }",
             "/// A stored document.\nmodel Document {\n  /// Its unique name.\n  id: string;\n}",
         )
         .replace(" rpc Get {", " /// Fetch one document.\n rpc Get {");
-    accept(&f.store, &f.admin, &described, false, NOW);
-    let api = f
-        .store
-        .read(|connection| {
-            super::super::rpc_deployments::read_api(
-                connection,
-                &trellis_runtime_apis::__types::trellis::AuthApiGetRequest {
-                    api_id: f.api.clone().into(),
-                    extra: Default::default(),
-                },
-            )
-        })
-        .unwrap();
+    accept(&f.store, &f.admin, &described, false, NOW).await;
+    let api = {
+        let mut conn = f.store.pool().acquire().await.unwrap();
+        super::super::rpc_deployments::read_api(
+            &mut conn,
+            f.store.tenant_id(),
+            &trellis_runtime_apis::__types::trellis::AuthApiGetRequest {
+                api_id: f.api.clone().into(),
+                extra: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+    };
     assert_eq!(api.api.title, "Documents");
     let get = api
         .actions
@@ -247,9 +268,9 @@ fn an_accepted_api_describes_its_actions_and_their_schemas() {
     assert_eq!(put.description, None);
 }
 
-#[test]
-fn deploying_a_service_that_uses_an_unaccepted_api_accepts_it_once() {
-    let f = fixture();
+#[tokio::test]
+async fn deploying_a_service_that_uses_an_unaccepted_api_accepts_it_once() {
+    let f = fixture().await;
     // An API of its own that no provider has brought yet.
     let source = SOURCE
         .replace("documents", "notes")
@@ -266,27 +287,23 @@ fn deploying_a_service_that_uses_an_unaccepted_api_accepts_it_once() {
         .find(|participant| participant.name() == "Reader")
         .unwrap();
     let accepted = || {
-        f.store
-            .transaction(|connection| {
-                Ok(rusqlite::OptionalExtension::optional(
-                    connection.query_row(
-                        "SELECT definition_digest,generation,accepted_revision \
-                        FROM auth_accepted_apis WHERE api_id=?1",
-                        [&api],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, u64>(1)?,
-                                row.get::<_, u64>(2)?,
-                            ))
-                        },
-                    ),
-                )?)
-            })
+        let pool = f.store.pool().clone();
+        let api = api.clone();
+        async move {
+            sqlx::query_as::<_, (String, i64, i64)>(
+                "SELECT definition_digest, generation, accepted_revision \
+                 FROM trellis_platform.accepted_apis WHERE api_id = $1",
+            )
+            .bind(&api)
+            .fetch_optional(&pool)
+            .await
             .unwrap()
+        }
     };
-    assert_eq!(accepted(), None);
+    assert_eq!(accepted().await, None);
     let create = |title: &str, now: i64| {
+        let store = Arc::clone(&f.store);
+        let admin = f.admin.clone();
         let input: trellis_runtime_apis::types::AuthDeploymentCreateRequest =
             serde_json::from_value(serde_json::json!({
                 "packageEvidence": evidence,
@@ -296,20 +313,23 @@ fn deploying_a_service_that_uses_an_unaccepted_api_accepts_it_once() {
                 "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
             }))
             .unwrap();
-        super::super::rpc_deployments::create_deployment(
-            &f.store,
-            &mutation(&f.admin, &input),
-            &input,
-            now,
-        )
-        .unwrap();
+        async move {
+            super::super::rpc_deployments::create_deployment(
+                &store,
+                &mutation(&admin, &input),
+                &input,
+                now,
+            )
+            .await
+            .unwrap();
+        }
     };
     // Deploying the consumer accepts the API from the consumer's own evidence.
-    create("Reader", NOW);
-    let first = accepted().expect("the used API was accepted");
+    create("Reader", NOW).await;
+    let first = accepted().await.expect("the used API was accepted");
     assert_eq!(first.0, trellis_idl::api_digest(&graph, api_id).unwrap());
     // A second consumer finds it accepted and leaves it alone: accepting it
     // again would advance its revision under every session that pins it.
-    create("Second reader", NOW + 1);
-    assert_eq!(accepted(), Some(first));
+    create("Second reader", NOW + 1).await;
+    assert_eq!(accepted().await, Some(first));
 }

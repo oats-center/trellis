@@ -28,6 +28,7 @@ import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
 
 import type { participants as FixtureParticipants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
+import { queryPostgresJson } from "../packages/trellis-testkit/src/postgres.ts";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
 import { TrellisService } from "../packages/trellis/service/mod.ts";
 import {
@@ -636,16 +637,37 @@ test("Auth signs in to a private registry with the sealed secret an administrato
         USERNAME,
       );
       assert.doesNotMatch(JSON.stringify(listed), new RegExp(PASSWORD));
-      const stores = (
-        await readdir(runtime.workdir, { recursive: true })
-      ).filter((entry) => /\.sqlite(-wal)?$/.test(entry));
-      assert.ok(stores.length > 0, "the runtime keeps its state in SQLite");
-      for (const entry of stores)
-        assert.equal(
-          (await readFile(join(runtime.workdir, entry))).includes(PASSWORD),
-          false,
-          entry,
-        );
+      const [stored] = await queryPostgresJson<{
+        sealed_len: number;
+        leaks_password: boolean;
+      }>(
+        runtime.postgresUrl,
+        `SELECT octet_length(sealed_secret)::int AS sealed_len, ` +
+          `position(convert_to('${PASSWORD}', 'UTF8') in sealed_secret) > 0 AS leaks_password ` +
+          `FROM trellis_platform.package_registries WHERE name = 'private'`,
+      );
+      assert.ok(
+        stored && stored.sealed_len > 0,
+        "the registry secret is stored sealed",
+      );
+      assert.equal(
+        stored.leaks_password,
+        false,
+        "the sealed column must not contain plaintext",
+      );
+      const pgBase = join(runtime.workdir, "postgres", "base");
+      const pgFiles = await readdir(pgBase, {
+        recursive: true,
+        withFileTypes: true,
+      });
+      let checkedFiles = 0;
+      for (const entry of pgFiles) {
+        if (!entry.isFile()) continue;
+        checkedFiles += 1;
+        const full = join(entry.parentPath, entry.name);
+        assert.equal((await readFile(full)).includes(PASSWORD), false, full);
+      }
+      assert.ok(checkedFiles > 0, "the runtime keeps its state in PostgreSQL");
     } finally {
       await stopRegistry();
     }

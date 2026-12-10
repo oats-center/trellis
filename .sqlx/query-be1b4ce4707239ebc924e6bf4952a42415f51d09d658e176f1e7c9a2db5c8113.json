@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            DELETE FROM trellis_jobs.worker_presence_projection\n            WHERE tenant_id = $1 AND heartbeat_at::timestamptz < ($2::text)::timestamptz\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "be1b4ce4707239ebc924e6bf4952a42415f51d09d658e176f1e7c9a2db5c8113"
+}

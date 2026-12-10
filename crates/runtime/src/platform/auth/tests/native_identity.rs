@@ -1,8 +1,8 @@
 use super::*;
 
-#[test]
-fn trusted_native_device_provisioning_issues_authority_and_replays_its_identity() {
-    let f = fixture();
+#[tokio::test]
+async fn trusted_native_device_provisioning_issues_authority_and_replays_its_identity() {
+    let f = fixture().await;
     let proposed = evidence(&SOURCE.replace("service Reader", "device Reader"));
     let graph = trellis_idl::compile_evidence(proposed.clone()).unwrap();
     let participant = graph
@@ -25,22 +25,27 @@ fn trusted_native_device_provisioning_issues_authority_and_replays_its_identity(
     let provisioned = f
         .store
         .provision_deployment(&command, &provisioning, NOW)
+        .await
         .unwrap();
     let replayed = f
         .store
         .provision_deployment(&command, &provisioning, NOW)
+        .await
         .unwrap();
     assert_eq!(replayed.identity_key_id, provisioned.identity_key_id);
     // A distinct provisioning command cannot make the same key select between
     // multiple independently owned bindings. The original remains usable below.
     assert!(f
         .store
-        .provision_deployment(&mutation(&f.admin, &provisioning), &provisioning, NOW,)
+        .provision_deployment(&mutation(&f.admin, &provisioning), &provisioning, NOW)
+        .await
         .is_err());
     let mut admission = f.admission.clone();
     admission.credential = Credential::ProvisionedIdentity(provisioned.identity_key_id.clone());
     admission.refresh_family_id = None;
-    let issued = issue_authority(&f.store, &admission, None, NOW).unwrap();
+    let issued = issue_authority(&f.store, &admission, None, NOW)
+        .await
+        .unwrap();
     assert_eq!(
         issued.authority.unsigned.principal_kind,
         trellis_protocol::PrincipalKind::Device
@@ -76,8 +81,9 @@ fn trusted_native_device_provisioning_issues_authority_and_replays_its_identity(
     .unwrap();
     let bytes = serde_json::to_vec(&signed).unwrap();
     let (_, public) = nkeys::from_public_key(&ephemeral.public_key()).unwrap();
-    let admitted =
-        issue_provisioned_authority(&f.store, &bytes, &ephemeral.public_key(), NOW).unwrap();
+    let admitted = issue_provisioned_authority(&f.store, &bytes, &ephemeral.public_key(), NOW)
+        .await
+        .unwrap();
     assert_eq!(
         admitted.authority.unsigned.principal_id,
         provisioned.principal_id
@@ -103,6 +109,7 @@ fn trusted_native_device_provisioning_issues_authority_and_replays_its_identity(
         &ephemeral.public_key(),
         NOW,
     )
+    .await
     .is_err());
     let mut wrong_installation = signed.credential.clone();
     wrong_installation.trellis_instance_id =
@@ -118,6 +125,7 @@ fn trusted_native_device_provisioning_issues_authority_and_replays_its_identity(
         &ephemeral.public_key(),
         NOW,
     )
+    .await
     .is_err());
     assert!(issue_provisioned_authority(
         &f.store,
@@ -125,6 +133,7 @@ fn trusted_native_device_provisioning_issues_authority_and_replays_its_identity(
         &nkeys::KeyPair::new_user().public_key(),
         NOW
     )
+    .await
     .is_err());
     let mut forged = signed.clone();
     forged.credential.runtime_id = URL_SAFE_NO_PAD.encode([18; 16]);
@@ -134,17 +143,24 @@ fn trusted_native_device_provisioning_issues_authority_and_replays_its_identity(
         &ephemeral.public_key(),
         NOW
     )
+    .await
     .is_err());
     assert!(
-        issue_provisioned_authority(&f.store, &bytes, &ephemeral.public_key(), NOW + 60).is_err()
+        issue_provisioned_authority(&f.store, &bytes, &ephemeral.public_key(), NOW + 60)
+            .await
+            .is_err()
     );
     let scope = EnforcementScope::Identity(provisioned.identity_key_id);
-    revoke_root(&f.store, &mutation(&f.admin, &scope), &scope, NOW + 1).unwrap();
+    revoke_root(&f.store, &mutation(&f.admin, &scope), &scope, NOW + 1)
+        .await
+        .unwrap();
     assert!(matches!(
-        issue_authority(&f.store, &admission, None, NOW + 1),
+        issue_authority(&f.store, &admission, None, NOW + 1).await,
         Err(AuthError::Denied)
     ));
     assert!(
-        issue_provisioned_authority(&f.store, &bytes, &ephemeral.public_key(), NOW + 1).is_err()
+        issue_provisioned_authority(&f.store, &bytes, &ephemeral.public_key(), NOW + 1)
+            .await
+            .is_err()
     );
 }

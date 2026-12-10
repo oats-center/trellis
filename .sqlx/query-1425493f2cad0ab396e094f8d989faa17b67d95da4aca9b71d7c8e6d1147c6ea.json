@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            DELETE FROM trellis_jobs.jobs_error_projection\n            WHERE tenant_id = $1 AND last_seen_nanos < $2\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1425493f2cad0ab396e094f8d989faa17b67d95da4aca9b71d7c8e6d1147c6ea"
+}

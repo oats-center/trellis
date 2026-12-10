@@ -123,11 +123,17 @@ mod tests {
         assert_eq!(diagnostics.last_stream_sequence.0, 42);
     }
 
-    #[test]
-    fn projected_metrics_match_final_summary_contract() {
-        let store = EventsStore::open_in_memory().expect("open store");
+    #[tokio::test]
+    async fn projected_metrics_match_final_summary_contract() {
+        let pg = trellis_local_postgres::test_harness::TestPostgres::new().await;
+        crate::migrate(pg.pool())
+            .await
+            .expect("migrate trellis_events");
+        let store = EventsStore::open(pg.pool().clone(), crate::DEFAULT_TENANT_ID)
+            .await
+            .expect("open store");
         let output: rpc::MetricsOutput = generated_output(
-            store.metrics(None, None).expect("query metrics"),
+            store.metrics(None, None).await.expect("query metrics"),
             &[
                 "authUnavailable",
                 "count",

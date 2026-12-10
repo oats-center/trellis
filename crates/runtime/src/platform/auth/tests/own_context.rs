@@ -1,8 +1,8 @@
 use super::*;
 
-#[test]
-fn oversized_provider_authority_is_rejected_during_admission() {
-    let f = fixture();
+#[tokio::test]
+async fn oversized_provider_authority_is_rejected_during_admission() {
+    let f = fixture().await;
     let mut source = String::from("model Document { id: string; }\n");
     for index in 0..200 {
         source.push_str(&format!(
@@ -30,6 +30,7 @@ api a{index:06}@v1 {{
         let review = f
             .store
             .review_api(&f.admin, proposed.clone(), &api.to_string(), NOW)
+            .await
             .unwrap();
         let acceptance = ApiAcceptance {
             review_id: review.review_id,
@@ -43,6 +44,7 @@ api a{index:06}@v1 {{
         let accepted = f
             .store
             .accept_api(&mutation(&f.admin, &acceptance), &acceptance, NOW)
+            .await
             .unwrap();
         expected_api_generations.insert(accepted.api_id, accepted.generation.get());
     }
@@ -64,6 +66,7 @@ api a{index:06}@v1 {{
     let provisioned = f
         .store
         .provision_deployment(&mutation(&f.admin, &provisioning), &provisioning, NOW)
+        .await
         .unwrap();
     let ephemeral = nkeys::KeyPair::new_user();
     let credential = trellis_protocol::sign_provisioned_admission(
@@ -82,14 +85,17 @@ api a{index:06}@v1 {{
         &identity,
     )
     .unwrap();
-    let admitted = f.store.admit_connection(
-        &serde_json::to_vec(&credential).unwrap(),
-        &ephemeral.public_key(),
-        &ephemeral.public_key(),
-        "broker",
-        1,
-        NOW,
-    );
+    let admitted = f
+        .store
+        .admit_connection(
+            &serde_json::to_vec(&credential).unwrap(),
+            &ephemeral.public_key(),
+            &ephemeral.public_key(),
+            "broker",
+            1,
+            NOW,
+        )
+        .await;
     assert!(
         matches!(
             &admitted,
@@ -104,12 +110,12 @@ api a{index:06}@v1 {{
     );
 }
 
-#[test]
-fn overlapping_callout_attachments_resolve_only_the_signed_exact_socket() {
+#[tokio::test]
+async fn overlapping_callout_attachments_resolve_only_the_signed_exact_socket() {
     use trellis_protocol::{
         admission_get_subject, sign_admission_get, verify_admission_context, AdmissionGet,
     };
-    let mut f = fixture();
+    let mut f = fixture().await;
     f.admission.inbox_prefix =
         trellis_protocol::admission_inbox_prefix(&f.admission.session_public_key).unwrap();
     let key = SigningKey::from_bytes(&[9; 32]);
@@ -118,24 +124,30 @@ fn overlapping_callout_attachments_resolve_only_the_signed_exact_socket() {
         .public_key();
     let admission = f
         .store
-        .transaction(|connection| {
-            f.store.sign_oauth_admission_in(
-                connection,
-                &f.admission,
-                &nkey,
-                &super::super::policy::evaluate(connection, &f.admission.credential, NOW)?,
-                NOW,
-            )
+        .transaction("test_sign_oauth_admission", |tx| {
+            let store = Arc::clone(&f.store);
+            let admission = &f.admission;
+            let nkey = &nkey;
+            Box::pin(async move {
+                let eval =
+                    super::super::policy::evaluate(tx.conn(), &admission.credential, NOW).await?;
+                store
+                    .sign_oauth_admission_in(tx.conn(), admission, nkey, &eval, NOW)
+                    .await
+            })
         })
+        .await
         .unwrap();
     let bytes = serde_json::to_vec(&admission).unwrap();
     let (older, _) = f
         .store
         .admit_connection(&bytes, &nkey, &nkey, "broker", 1, NOW)
+        .await
         .unwrap();
     let (newer, _) = f
         .store
         .admit_connection(&bytes, &nkey, &nkey, "broker", 2, NOW + 1)
+        .await
         .unwrap();
     assert_eq!(
         older.authorization_session_id,
@@ -165,10 +177,11 @@ fn overlapping_callout_attachments_resolve_only_the_signed_exact_socket() {
                 &reply,
                 NOW + 2,
             )
+            .await
             .unwrap();
         let verified = verify_admission_context(
             &serde_json::to_vec(&response).unwrap(),
-            &f.store.issuer().unwrap(),
+            &f.store.issuer().await.unwrap(),
             &request,
             &subject,
             &reply,
@@ -190,7 +203,7 @@ fn overlapping_callout_attachments_resolve_only_the_signed_exact_socket() {
         };
         assert!(verify_admission_context(
             &serde_json::to_vec(&response).unwrap(),
-            &f.store.issuer().unwrap(),
+            &f.store.issuer().await.unwrap(),
             &other,
             &subject,
             &reply,
@@ -208,6 +221,7 @@ fn overlapping_callout_attachments_resolve_only_the_signed_exact_socket() {
                 &reply,
                 NOW + 2
             )
+            .await
             .is_err());
     }
     for bad in [
@@ -229,6 +243,7 @@ fn overlapping_callout_attachments_resolve_only_the_signed_exact_socket() {
                 &reply,
                 NOW + 2
             )
+            .await
             .is_err());
     }
     let foreign = SigningKey::from_bytes(&[88; 32]);
@@ -256,9 +271,11 @@ fn overlapping_callout_attachments_resolve_only_the_signed_exact_socket() {
             &foreign_reply,
             NOW + 2
         )
+        .await
         .is_err());
     f.store
         .disconnect_attachment("broker", 1, &nkey, NOW + 3)
+        .await
         .unwrap();
     let signed = sign_admission_get(request, &subject, &reply, &key).unwrap();
     assert!(f
@@ -269,20 +286,23 @@ fn overlapping_callout_attachments_resolve_only_the_signed_exact_socket() {
             &reply,
             NOW + 3
         )
+        .await
         .is_err());
 }
 
-#[test]
-fn context_get_retires_expired_or_revoked_credentials_before_the_enforcement_worker() {
+#[tokio::test]
+async fn context_get_retires_expired_or_revoked_credentials_before_the_enforcement_worker() {
     for (revoked, family_expired) in [(false, false), (true, false), (false, true)] {
-        let mut f = fixture();
+        let mut f = fixture().await;
         if family_expired {
-            f.admission.refresh_family_id = Some(oauth_family(&f.store, &f.grant, NOW, NOW + 20));
+            f.admission.refresh_family_id =
+                Some(oauth_family(&f.store, &f.grant, NOW, NOW + 20).await);
         }
         f.admission.inbox_prefix =
             trellis_protocol::admission_inbox_prefix(&f.admission.session_public_key).unwrap();
         let issued =
             crate::platform::auth::tests::issue_authority(&f.store, &f.admission, None, NOW)
+                .await
                 .unwrap();
         let session = &issued.authority.unsigned.authorization_session_id;
         let key = nkeys::KeyPair::new_from_raw(nkeys::KeyPairType::User, [9; 32])
@@ -290,15 +310,20 @@ fn context_get_retires_expired_or_revoked_credentials_before_the_enforcement_wor
             .public_key();
         let admission = f
             .store
-            .transaction(|connection| {
-                f.store.sign_oauth_admission_in(
-                    connection,
-                    &f.admission,
-                    &key,
-                    &super::super::policy::evaluate(connection, &f.admission.credential, NOW)?,
-                    NOW,
-                )
+            .transaction("test_sign_oauth_admission", |tx| {
+                let store = Arc::clone(&f.store);
+                let admission = &f.admission;
+                let key = &key;
+                Box::pin(async move {
+                    let eval =
+                        super::super::policy::evaluate(tx.conn(), &admission.credential, NOW)
+                            .await?;
+                    store
+                        .sign_oauth_admission_in(tx.conn(), admission, key, &eval, NOW)
+                        .await
+                })
             })
+            .await
             .unwrap();
         let (attachment, _) = f
             .store
@@ -310,6 +335,7 @@ fn context_get_retires_expired_or_revoked_credentials_before_the_enforcement_wor
                 8,
                 NOW,
             )
+            .await
             .unwrap();
         assert_eq!(&attachment.authorization_session_id, session);
         let attachment = attachment.attachment_id;
@@ -321,6 +347,7 @@ fn context_get_retires_expired_or_revoked_credentials_before_the_enforcement_wor
                 &scope,
                 NOW + 1,
             )
+            .await
             .unwrap();
             NOW + 1
         } else if family_expired {
@@ -347,13 +374,13 @@ fn context_get_retires_expired_or_revoked_credentials_before_the_enforcement_wor
         .unwrap();
         let bytes = serde_json::to_vec(&request).unwrap();
         assert!(matches!(
-            f.store.own_context(&bytes, &subject, &reply, now),
+            f.store.own_context(&bytes, &subject, &reply, now).await,
             Err(AuthError::Retired)
         ));
-        let cutoff = f.store.resolve_revocation(session).unwrap().unwrap();
+        let cutoff = f.store.resolve_revocation(session).await.unwrap().unwrap();
         cutoff
             .verify(
-                &f.store.issuer().unwrap(),
+                &f.store.issuer().await.unwrap(),
                 &f.store.settings.instance_id,
                 &f.store.settings.account,
             )
@@ -361,26 +388,39 @@ fn context_get_retires_expired_or_revoked_credentials_before_the_enforcement_wor
         assert_eq!(cutoff.effective_cutoff, now);
         if revoked {
             assert_eq!(
-                crate::platform::auth::tests::session_status(&f.store, session).state,
+                crate::platform::auth::tests::session_status(&f.store, session)
+                    .await
+                    .state,
                 trellis_protocol::AuthorizationSessionState::Revoked,
             );
         }
         assert_eq!(
-            crate::platform::auth::tests::resolve_authority(&f.store, &issued.digest).unwrap(),
+            crate::platform::auth::tests::resolve_authority(&f.store, &issued.digest)
+                .await
+                .unwrap(),
             issued.authority
         );
 
         // Denial must commit across restart, retain immutable verification
         // evidence, and publish the cutoff before kicking the admitted socket.
+        let pool = f.store.pool().clone();
         drop(f.store);
-        let store = open(&f.directory, SigningKey::from_bytes(&[42; 32]));
-        assert!(store.own_context(&bytes, &subject, &reply, now).is_err());
-        assert_eq!(store.resolve_revocation(session).unwrap().unwrap(), cutoff);
+        let store = open_on_pool(pool, SigningKey::from_bytes(&[42; 32]), 1).await;
+        assert!(store
+            .own_context(&bytes, &subject, &reply, now)
+            .await
+            .is_err());
         assert_eq!(
-            crate::platform::auth::tests::resolve_authority(&store, &issued.digest).unwrap(),
+            store.resolve_revocation(session).await.unwrap().unwrap(),
+            cutoff
+        );
+        assert_eq!(
+            crate::platform::auth::tests::resolve_authority(&store, &issued.digest)
+                .await
+                .unwrap(),
             issued.authority
         );
-        let effects = store.claim_effects(256, now, 10, false).unwrap();
+        let effects = store.claim_effects(256, now, 10, false).await.unwrap();
         assert!(!effects.iter().any(|effect| effect.kind == "kick"));
         let revoke = effects
             .iter()
@@ -389,31 +429,35 @@ fn context_get_retires_expired_or_revoked_credentials_before_the_enforcement_wor
                     && effect.payload["authorizationSessionId"] == *session
             })
             .unwrap();
-        store.complete_effect(revoke, now).unwrap();
-        let effects = store.claim_effects(256, now, 10, false).unwrap();
+        store.complete_effect(revoke, now).await.unwrap();
+        let effects = store.claim_effects(256, now, 10, false).await.unwrap();
         let kick = effects
             .iter()
             .find(|effect| effect.kind == "kick" && effect.payload["attachmentId"] == attachment)
             .unwrap();
-        store.complete_effect(kick, now).unwrap();
-        while store.enforce_next_page(now).unwrap().is_some() {}
+        store.complete_effect(kick, now).await.unwrap();
+        while store.enforce_next_page(now).await.unwrap().is_some() {}
         assert!(store
             .claim_effects(256, now, 10, false)
+            .await
             .unwrap()
             .iter()
             .all(|effect| effect.kind != "session_revoke" && effect.kind != "kick"));
     }
 }
 
-#[test]
-fn own_context_requires_an_admitted_runtime_and_binds_the_exact_reply_before_policy_recheck() {
+#[tokio::test]
+async fn own_context_requires_an_admitted_runtime_and_binds_the_exact_reply_before_policy_recheck()
+{
     use trellis_protocol::{
         admission_get_subject, sign_admission_get, verify_admission_context, AdmissionGet,
     };
-    let mut f = fixture();
+    let mut f = fixture().await;
     f.admission.inbox_prefix =
         trellis_protocol::admission_inbox_prefix(&f.admission.session_public_key).unwrap();
-    let issued = issue_authority(&f.store, &f.admission, None, NOW).unwrap();
+    let issued = issue_authority(&f.store, &f.admission, None, NOW)
+        .await
+        .unwrap();
     let subject = admission_get_subject(&f.admission.session_public_key).unwrap();
     let reply = format!("{}.initial", f.admission.inbox_prefix);
     let attachment_id = trellis_protocol::model::IdKind::Attachment.generate();
@@ -433,19 +477,25 @@ fn own_context_requires_an_admitted_runtime_and_binds_the_exact_reply_before_pol
     )
     .unwrap();
     let bytes = serde_json::to_vec(&signed).unwrap();
-    assert!(f.store.own_context(&bytes, &subject, &reply, NOW).is_err());
+    assert!(f
+        .store
+        .own_context(&bytes, &subject, &reply, NOW)
+        .await
+        .is_err());
     let attachment_id = {
         let nkey = nkeys::KeyPair::new_from_raw(nkeys::KeyPairType::User, [9; 32])
             .unwrap()
             .public_key();
-        f.store.admit_connection(
-            &fixture_admission(&f, &nkey, NOW),
-            &nkey,
-            &nkey,
-            "broker",
-            1,
-            NOW,
-        )
+        f.store
+            .admit_connection(
+                &fixture_admission(&f, &nkey, NOW).await,
+                &nkey,
+                &nkey,
+                "broker",
+                1,
+                NOW,
+            )
+            .await
     }
     .unwrap()
     .0
@@ -465,12 +515,17 @@ fn own_context_requires_an_admitted_runtime_and_binds_the_exact_reply_before_pol
     assert!(f
         .store
         .own_context(&bytes, &subject, "_INBOX.attacker.reply", NOW)
+        .await
         .is_err());
-    let response = f.store.own_context(&bytes, &subject, &reply, NOW).unwrap();
+    let response = f
+        .store
+        .own_context(&bytes, &subject, &reply, NOW)
+        .await
+        .unwrap();
     let encoded = serde_json::to_vec(&response).unwrap();
     let verified = verify_admission_context(
         &encoded,
-        &f.store.issuer().unwrap(),
+        &f.store.issuer().await.unwrap(),
         &request,
         &subject,
         &reply,
@@ -486,7 +541,7 @@ fn own_context_requires_an_admitted_runtime_and_binds_the_exact_reply_before_pol
     assert_eq!(context.digest().unwrap(), issued.digest);
     assert!(verify_admission_context(
         &encoded,
-        &f.store.issuer().unwrap(),
+        &f.store.issuer().await.unwrap(),
         &request,
         &subject,
         "_INBOX.attacker.reply",
@@ -498,7 +553,7 @@ fn own_context_requires_an_admitted_runtime_and_binds_the_exact_reply_before_pol
     other_nonce.request_nonce = URL_SAFE_NO_PAD.encode([24; 16]);
     assert!(verify_admission_context(
         &encoded,
-        &f.store.issuer().unwrap(),
+        &f.store.issuer().await.unwrap(),
         &other_nonce,
         &subject,
         &reply,
@@ -508,7 +563,7 @@ fn own_context_requires_an_admitted_runtime_and_binds_the_exact_reply_before_pol
     .is_err());
     assert!(verify_admission_context(
         &encoded,
-        &f.store.issuer().unwrap(),
+        &f.store.issuer().await.unwrap(),
         &request,
         &subject,
         &reply,
@@ -520,7 +575,7 @@ fn own_context_requires_an_admitted_runtime_and_binds_the_exact_reply_before_pol
     forged.response.session_authority.push(' ');
     assert!(verify_admission_context(
         &serde_json::to_vec(&forged).unwrap(),
-        &f.store.issuer().unwrap(),
+        &f.store.issuer().await.unwrap(),
         &request,
         &subject,
         &reply,
@@ -537,14 +592,16 @@ fn own_context_requires_an_admitted_runtime_and_binds_the_exact_reply_before_pol
             expected_revision: 1,
         },
         NOW + 1,
-    );
+    )
+    .await;
     assert!(matches!(
-        f.store.own_context(&bytes, &subject, &reply, NOW + 1),
+        f.store.own_context(&bytes, &subject, &reply, NOW + 1).await,
         Err(AuthError::Retired)
     ));
     assert!(f
         .store
         .resolve_revocation(&issued.authority.unsigned.authorization_session_id)
+        .await
         .unwrap()
         .is_some());
 }
@@ -558,7 +615,7 @@ async fn own_context_errors_never_publish_to_another_keys_reply_namespace() {
         admission_get_subject, admission_inbox_prefix, sign_admission_get, AdmissionGet,
     };
 
-    let f = fixture();
+    let f = fixture().await;
     let instance_id = f.store.settings.instance_id.clone();
     let jetstream_directory = f.directory.path().join("nats");
     let binary =

@@ -4,33 +4,39 @@
 
 use std::sync::Arc;
 
-use rusqlite::params;
+use sqlx::PgConnection;
 use trellis_rs::generated::ParticipantDescriptor;
 use trellis_runtime_apis::{__types::trellis::*, apis::trellis_auth_v1::Provider};
 
+use super::postgres::{changed_since, AuthError, Mutation, PostgresAuthorizationStore};
 use super::{
-    blocking,
     rpc::{caller, mutation, rpc_error},
-    sqlite::Connection,
-    Administration, AuthError, Mutation, SqliteAuthorizationStore,
+    Administration,
 };
 
 /// The installation's current sign-in settings.
-pub(super) fn read(connection: &Connection) -> Result<AuthSignInSettings, AuthError> {
-    Ok(connection.query_row(
-        "SELECT local_users,local_sign_up,password_min_length,revision \
-        FROM auth_sign_in_settings WHERE singleton=1",
-        [],
-        |row| {
-            Ok(AuthSignInSettings {
-                local_users: row.get(0)?,
-                local_sign_up: row.get(1)?,
-                password_min_length: AuthPasswordMinLength(row.get::<_, u32>(2)?),
-                revision: AuthRevision(row.get::<_, u64>(3)?.into()),
-                extra: Default::default(),
-            })
-        },
-    )?)
+pub(super) async fn read(conn: &mut PgConnection) -> Result<AuthSignInSettings, AuthError> {
+    let (local_users, local_sign_up, password_min_length, revision): (bool, bool, i32, i64) =
+        sqlx::query_as(
+            "SELECT local_users, local_sign_up, password_min_length, sign_in_revision \
+             FROM trellis_platform.installation \
+             WHERE id = 1",
+        )
+        .fetch_one(conn)
+        .await?;
+    Ok(AuthSignInSettings {
+        local_users,
+        local_sign_up,
+        password_min_length: AuthPasswordMinLength(
+            u32::try_from(password_min_length).map_err(|_| AuthError::Unavailable)?,
+        ),
+        revision: AuthRevision(
+            u64::try_from(revision)
+                .map_err(|_| AuthError::Unavailable)?
+                .into(),
+        ),
+        extra: Default::default(),
+    })
 }
 
 /// The change that [`require_a_way_in`] judges, for an error that names it.
@@ -43,15 +49,18 @@ pub(super) enum Change {
 /// off, some OIDC provider must stay active. Run it in the transaction making
 /// the change, after the change, so concurrent edits to settings and providers
 /// cannot each pass alone and together lock everyone out.
-pub(super) fn require_a_way_in(connection: &Connection, change: Change) -> Result<(), AuthError> {
-    if read(connection)?.local_users {
+pub(super) async fn require_a_way_in(
+    conn: &mut PgConnection,
+    change: Change,
+) -> Result<(), AuthError> {
+    if read(conn).await?.local_users {
         return Ok(());
     }
-    let providers: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM auth_oidc_providers WHERE state='active')",
-        [],
-        |row| row.get(0),
-    )?;
+    let providers: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM trellis_platform.oidc_providers WHERE state = 'active')",
+    )
+    .fetch_one(conn)
+    .await?;
     if providers {
         return Ok(());
     }
@@ -70,8 +79,8 @@ pub(super) fn require_a_way_in(connection: &Connection, change: Change) -> Resul
     ))
 }
 
-pub(super) fn update(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn update(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthSignInSettingsUpdateRequest,
     now: i64,
@@ -80,48 +89,51 @@ pub(super) fn update(
     if input.local_sign_up && !input.local_users {
         return Err(AuthError::Invalid("local sign-up needs local users".into()));
     }
-    store.mutate(
-        identity,
-        "rpc.signInSettings.update",
-        input,
-        now,
-        |connection| {
-            SqliteAuthorizationStore::require_administration(
-                connection,
-                &identity.actor,
-                Administration::ManagePlatform,
-            )?;
-            if connection.execute(
-                "UPDATE auth_sign_in_settings \
-            SET local_users=?1,local_sign_up=?2,password_min_length=?3,\
-            revision=revision+1,updated_at=?4 \
-            WHERE singleton=1 AND revision=?5",
-                params![
-                    input.local_users,
-                    input.local_sign_up,
-                    input.password_min_length.0,
-                    now,
-                    input.expected_revision.0 .0
-                ],
-            )? != 1
-            {
-                return Err(super::sqlite::changed_since(
-                    "sign-in settings",
-                    input.expected_revision.0 .0,
-                ));
-            }
-            require_a_way_in(connection, Change::Settings)?;
-            Ok(AuthSignInSettingsGetResponse {
-                settings: read(connection)?,
-                extra: Default::default(),
+    let password_min_length = i32::try_from(input.password_min_length.0)
+        .map_err(|_| AuthError::Invalid("password minimum length out of range".into()))?;
+    let expected_revision = i64::try_from(input.expected_revision.0 .0)
+        .map_err(|_| AuthError::Invalid("expected revision out of range".into()))?;
+    store
+        .mutate("rpc.signInSettings.update", identity, input, now, |tx| {
+            Box::pin(async move {
+                PostgresAuthorizationStore::require_administration(
+                    tx.conn(),
+                    &identity.actor,
+                    Administration::ManagePlatform,
+                )
+                .await?;
+                let updated = sqlx::query(
+                    "UPDATE trellis_platform.installation \
+                     SET local_users = $1, local_sign_up = $2, password_min_length = $3, \
+                         sign_in_revision = sign_in_revision + 1, sign_in_updated_at = $4 \
+                     WHERE id = 1 AND sign_in_revision = $5",
+                )
+                .bind(input.local_users)
+                .bind(input.local_sign_up)
+                .bind(password_min_length)
+                .bind(now)
+                .bind(expected_revision)
+                .execute(tx.conn())
+                .await?;
+                if updated.rows_affected() != 1 {
+                    return Err(changed_since(
+                        "sign-in settings",
+                        input.expected_revision.0 .0,
+                    ));
+                }
+                require_a_way_in(tx.conn(), Change::Settings).await?;
+                Ok(AuthSignInSettingsGetResponse {
+                    settings: read(tx.conn()).await?,
+                    extra: Default::default(),
+                })
             })
-        },
-    )
+        })
+        .await
 }
 
 pub(super) fn register_rpc<P: ParticipantDescriptor>(
     provider: &mut Provider<'_, P>,
-    store: Arc<SqliteAuthorizationStore>,
+    store: Arc<PostgresAuthorizationStore>,
 ) {
     let getter = store.clone();
     provider.register_sign_in_settings_get(move |context, _| {
@@ -129,21 +141,23 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
         async move {
             let actor =
                 caller(&context, Some(Administration::ManagePlatform)).map_err(rpc_error)?;
-            blocking(move || {
-                store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManagePlatform,
-                    )?;
-                    Ok(AuthSignInSettingsGetResponse {
-                        settings: read(connection)?,
-                        extra: Default::default(),
-                    })
-                })
-            })
+            let mut conn = store
+                .pool()
+                .acquire()
+                .await
+                .map_err(|e| rpc_error(e.into()))?;
+            PostgresAuthorizationStore::require_administration(
+                &mut conn,
+                &actor,
+                Administration::ManagePlatform,
+            )
             .await
-            .map_err(rpc_error)
+            .map_err(rpc_error)?;
+            let settings = read(&mut conn).await.map_err(rpc_error)?;
+            Ok(AuthSignInSettingsGetResponse {
+                settings,
+                extra: Default::default(),
+            })
         }
     });
     provider.register_sign_in_settings_update(move |context, input| {
@@ -156,7 +170,7 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            blocking(move || update(&store, &identity, &input, crate::clock::unix_now()))
+            update(&store, &identity, &input, crate::clock::unix_now())
                 .await
                 .map_err(rpc_error)
         }

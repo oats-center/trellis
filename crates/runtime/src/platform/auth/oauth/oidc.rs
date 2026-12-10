@@ -1,7 +1,7 @@
 //! Upstream identity is verified by openidconnect, never by unverified JWT
 //! projection. Additional claims stay intact for Auth's normal claim evaluator.
 
-use super::super::AuthError;
+use super::super::postgres::{digest, AuthError, Mutation, PostgresAuthorizationStore};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use openidconnect::OAuth2TokenResponse as _;
 use openidconnect::{
@@ -9,7 +9,6 @@ use openidconnect::{
     EmptyExtraTokenFields, EndpointMaybeSet, EndpointNotSet, EndpointSet, IdTokenFields, IssuerUrl,
     Nonce, RedirectUrl, StandardErrorResponse, StandardTokenResponse, TokenResponse as _,
 };
-use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -191,6 +190,7 @@ impl UpstreamClients {
 }
 
 /// What a provider Put does with the issuer certificate pinned for it.
+#[derive(Clone)]
 pub(in crate::platform::auth) enum IssuerPin {
     /// Keep whatever the provider has pinned now.
     Keep,
@@ -386,20 +386,20 @@ impl ProviderSnapshot {
         let claims = id_token
             .claims(&verifier, &Nonce::new(nonce.into()))
             .map_err(|error| {
-                use openidconnect::{ClaimsVerificationError as C,SignatureVerificationError as S};
-                let reason=match error {
-                    C::Expired(_)=>"expired",
-                    C::InvalidAudience(_)=>"audience",
-                    C::InvalidAuthContext(_)=>"authentication_context",
-                    C::InvalidAuthTime(_)=>"authentication_time",
-                    C::InvalidIssuer(_)=>"issuer",
-                    C::InvalidNonce(_)=>"nonce",
-                    C::InvalidSubject(_)=>"subject",
-                    C::SignatureVerification(S::NoMatchingKey)=>"signing_key_unavailable",
-                    C::SignatureVerification(_)=>"signature",
-                    _=>"unsupported_claims",
+                use openidconnect::{ClaimsVerificationError as C, SignatureVerificationError as S};
+                let reason = match error {
+                    C::Expired(_) => "expired",
+                    C::InvalidAudience(_) => "audience",
+                    C::InvalidAuthContext(_) => "authentication_context",
+                    C::InvalidAuthTime(_) => "authentication_time",
+                    C::InvalidIssuer(_) => "issuer",
+                    C::InvalidNonce(_) => "nonce",
+                    C::InvalidSubject(_) => "subject",
+                    C::SignatureVerification(S::NoMatchingKey) => "signing_key_unavailable",
+                    C::SignatureVerification(_) => "signature",
+                    _ => "unsupported_claims",
                 };
-                tracing::warn!(provider_id=%self.identity.provider_id,reason,"upstream OIDC claims rejected");
+                tracing::warn!(provider_id = %self.identity.provider_id, reason, "upstream OIDC claims rejected");
                 AuthError::Denied
             })?;
         if let Some(expected) = claims.access_token_hash() {
@@ -412,7 +412,7 @@ impl ProviderSnapshot {
             )
             .map_err(|_| AuthError::Denied)?;
             if &actual != expected {
-                tracing::warn!(provider_id=%self.identity.provider_id,"upstream OIDC access-token hash rejected");
+                tracing::warn!(provider_id = %self.identity.provider_id, "upstream OIDC access-token hash rejected");
                 return Err(AuthError::Denied);
             }
         }
@@ -529,38 +529,23 @@ pub(super) struct ConfiguredProvider {
     pub(super) authorization_parameters: Vec<AuthOIDCAuthorizationParameter>,
 }
 
-impl super::super::SqliteAuthorizationStore {
-    pub(super) fn upstream_provider(
+impl PostgresAuthorizationStore {
+    pub(super) async fn upstream_provider(
         &self,
         provider: &str,
     ) -> Result<ConfiguredProvider, AuthError> {
-        let connection = self.reader()?;
-        let (configured, config) = connection
-            .query_row(
-                "SELECT issuer,client_id,revision,sealed_client_secret,config_json,\
-                issuer_certificate \
-                FROM auth_oidc_providers \
-                WHERE provider_id=?1 \
-                AND state='active'",
-                [provider],
-                |row| {
-                    Ok((
-                        ConfiguredProvider {
-                            issuer: row.get(0)?,
-                            client_id: row.get(1)?,
-                            revision: row.get(2)?,
-                            secret: row.get(3)?,
-                            issuer_certificate: row.get(5)?,
-                            scopes: Vec::new(),
-                            sign_out_prompt: None,
-                            authorization_parameters: Vec::new(),
-                        },
-                        row.get::<_, String>(4)?,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or(AuthError::Denied)?;
+        type Row = (String, String, i64, Option<Vec<u8>>, Value, Option<Vec<u8>>);
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT issuer, client_id, revision, sealed_client_secret, config_json, \
+                    issuer_certificate \
+             FROM trellis_platform.oidc_providers \
+             WHERE provider_id = $1 AND state = 'active'",
+        )
+        .bind(provider)
+        .fetch_optional(self.pool())
+        .await?;
+        let (issuer, client_id, revision, secret, config, issuer_certificate) =
+            row.ok_or(AuthError::Denied)?;
         #[derive(Deserialize)]
         struct Options {
             #[serde(default)]
@@ -570,7 +555,7 @@ impl super::super::SqliteAuthorizationStore {
             #[serde(default, rename = "authorizationParameters")]
             authorization_parameters: Vec<AuthOIDCAuthorizationParameter>,
         }
-        let options: Options = serde_json::from_str(&config)?;
+        let options: Options = serde_json::from_value(config)?;
         if options.scopes.len() > 32
             || options.scopes.iter().any(|scope| {
                 scope.is_empty()
@@ -583,6 +568,11 @@ impl super::super::SqliteAuthorizationStore {
             return Err(AuthError::Denied);
         }
         Ok(ConfiguredProvider {
+            issuer,
+            client_id,
+            revision: u64::try_from(revision).map_err(|_| AuthError::Unavailable)?,
+            secret,
+            issuer_certificate,
             scopes: options.scopes,
             authorization_parameters: options.authorization_parameters,
             sign_out_prompt: match options
@@ -595,7 +585,6 @@ impl super::super::SqliteAuthorizationStore {
                 AuthOIDCSignOutPrompt::Consent => Some("consent"),
                 AuthOIDCSignOutPrompt::None => None,
             },
-            ..configured
         })
     }
 
@@ -603,8 +592,8 @@ impl super::super::SqliteAuthorizationStore {
     /// link; matching an email never selects another user. With `sign_up`, an
     /// unlinked subject gets a new account with that principal ID, linked to
     /// it, instead of a refusal.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn portal_upstream_login(
+    #[expect(clippy::too_many_arguments)]
+    pub(super) async fn portal_upstream_login(
         &self,
         flow: &UpstreamFlow,
         identity: &VerifiedIdentity,
@@ -614,18 +603,15 @@ impl super::super::SqliteAuthorizationStore {
         sign_up: Option<&str>,
         now: i64,
     ) -> Result<super::portal::PortalLogin, AuthError> {
-        let linked = {
-            let connection = self.reader()?;
-            connection
-                .query_row(
-                    "SELECT principal_id \
-                    FROM auth_provider_identities \
-                    WHERE provider=?1 AND provider_subject=?2",
-                    params![flow.provider.provider_id, identity.subject],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-        };
+        let linked: Option<String> = sqlx::query_scalar(
+            "SELECT principal_id \
+             FROM trellis_platform.provider_identities \
+             WHERE provider = $1 AND provider_subject = $2",
+        )
+        .bind(&flow.provider.provider_id)
+        .bind(&identity.subject)
+        .fetch_optional(self.pool())
+        .await?;
         let created = linked.is_none();
         let principal = match (linked, sign_up) {
             (Some(principal), _) => principal,
@@ -646,99 +632,118 @@ impl super::super::SqliteAuthorizationStore {
             &identity.claims,
             &identity.profile,
         );
-        let mutation = super::super::Mutation {
+        let mutation = Mutation {
             actor: principal.clone(),
             request_id: flow.request_id.clone(),
-            request_digest: super::super::sqlite::digest(&input)?,
+            request_digest: digest(&input)?,
             session: None,
         };
         let cookie_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes()));
         let csrf_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(csrf.as_bytes()));
         let replacement_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(replacement.as_bytes()));
-        self.mutate(&mutation, "login.oidc", &input, now, |connection| {
-            let current: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 \
-                FROM auth_oidc_providers \
-                WHERE provider_id=?1 \
-                AND issuer=?2 AND client_id=?3 \
-                AND revision=?4 AND state='active')",
-                params![
-                    flow.provider.provider_id,
-                    flow.provider.issuer,
-                    flow.provider.client_id,
-                    flow.provider.revision
-                ],
-                |row| row.get(0),
-            )?;
-            // The provider was edited or turned off.
-            if !current {
-                return Err(AuthError::Conflict(format!(
-                    "OIDC provider {} changed or was turned off during the sign-in",
-                    flow.provider.provider_id
-                )));
-            }
-            if created {
-                super::super::rpc_users::insert_user(connection, &principal, now)?;
-                // The primary key refuses a subject another sign-up linked first.
-                connection.execute(
-                    "INSERT INTO auth_provider_identities(identity_id,provider,\
-                    provider_subject,principal_id,linked_at,last_seen_at) \
-                    VALUES(?1,?2,?3,?4,?5,?5)",
-                    params![
-                        IdKind::LinkedSignIn.generate(),
-                        flow.provider.provider_id,
-                        identity.subject,
-                        principal,
-                        now
-                    ],
-                )?;
-            }
-            let expires_at = identity
-                .expires_at
-                .min(now.saturating_add(i64::from(self.settings.login_lifetime_seconds)));
-            let login = super::super::VerifiedLogin {
-                principal_id: principal.clone(),
-                provider_id: Some(flow.provider.provider_id.clone()),
-                upstream_issuer: Some(flow.provider.issuer.clone()),
-                upstream_subject: Some(identity.subject.clone()),
-                verified_claims: Some(identity.claims.clone()),
-                expires_at,
-            };
-            let login_session_id = Self::record_verified_login_in(connection, &login, now)?;
-            super::super::profiles::ingest(
-                connection,
-                &principal,
-                &flow.provider.provider_id,
-                &identity.subject,
-                &identity.profile,
-                now,
-            )?;
-            if connection.execute(
-                "UPDATE auth_portal_sessions \
-                SET cookie_hash=?1,login_session_id=?2,expires_at=?3 \
-                WHERE portal_session_id=?4 \
-                AND cookie_hash=?5 AND csrf_hash=?6 \
-                AND expires_at>?7 AND login_session_id IS NULL",
-                params![
-                    replacement_hash,
+        let login_lifetime = i64::from(self.settings.login_lifetime_seconds);
+        let provider_rev =
+            i64::try_from(flow.provider.revision).map_err(|_| AuthError::Unavailable)?;
+        let tenant_id = self.tenant_id().to_owned();
+
+        self.mutate("login.oidc", &mutation, &input, now, |tx| {
+            let tenant_id = tenant_id.clone();
+            let principal = principal.clone();
+            let provider_id = flow.provider.provider_id.clone();
+            let issuer = flow.provider.issuer.clone();
+            let client_id = flow.provider.client_id.clone();
+            let subject = identity.subject.clone();
+            let claims = identity.claims.clone();
+            let profile = identity.profile.clone();
+            let session_id = flow.session_id.clone();
+            let cookie_hash = cookie_hash.clone();
+            let csrf_hash = csrf_hash.clone();
+            let replacement_hash = replacement_hash.clone();
+            let id_expires = identity.expires_at;
+            Box::pin(async move {
+                let current: bool = sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                        SELECT 1 FROM trellis_platform.oidc_providers \
+                        WHERE provider_id = $1 AND issuer = $2 AND client_id = $3 \
+                          AND revision = $4 AND state = 'active' \
+                    )",
+                )
+                .bind(&provider_id)
+                .bind(&issuer)
+                .bind(&client_id)
+                .bind(provider_rev)
+                .fetch_one(tx.conn())
+                .await?;
+                // The provider was edited or turned off.
+                if !current {
+                    return Err(AuthError::Conflict(format!(
+                        "OIDC provider {provider_id} changed or was turned off during the sign-in"
+                    )));
+                }
+                if created {
+                    super::super::rpc_users::insert_user(tx.conn(), &principal, now).await?;
+                    // The primary key refuses a subject another sign-up linked first.
+                    sqlx::query(
+                        "INSERT INTO trellis_platform.provider_identities \
+                         (identity_id, provider, provider_subject, principal_id, linked_at, last_seen_at) \
+                         VALUES ($1, $2, $3, $4, $5, $5)",
+                    )
+                    .bind(IdKind::LinkedSignIn.generate())
+                    .bind(&provider_id)
+                    .bind(&subject)
+                    .bind(&principal)
+                    .bind(now)
+                    .execute(tx.conn())
+                    .await?;
+                }
+                let expires_at = id_expires.min(now.saturating_add(login_lifetime));
+                let login = super::super::VerifiedLogin {
+                    principal_id: principal.clone(),
+                    provider_id: Some(provider_id.clone()),
+                    upstream_issuer: Some(issuer),
+                    upstream_subject: Some(subject.clone()),
+                    verified_claims: Some(claims),
+                    expires_at,
+                };
+                let login_session_id =
+                    Self::record_verified_login_in(tx, &tenant_id, &login, now).await?;
+                super::super::profiles::ingest(
+                    tx.conn(),
+                    &principal,
+                    &provider_id,
+                    &subject,
+                    &profile,
+                    now,
+                )
+                .await?;
+                let updated = sqlx::query(
+                    "UPDATE trellis_platform.portal_sessions \
+                     SET cookie_hash = $1, login_session_id = $2, expires_at = $3 \
+                     WHERE portal_session_id = $4 AND cookie_hash = $5 AND csrf_hash = $6 \
+                       AND expires_at > $7 AND login_session_id IS NULL",
+                )
+                .bind(&replacement_hash)
+                .bind(&login_session_id)
+                .bind(expires_at)
+                .bind(&session_id)
+                .bind(&cookie_hash)
+                .bind(&csrf_hash)
+                .bind(now)
+                .execute(tx.conn())
+                .await?
+                .rows_affected();
+                if updated != 1 {
+                    return Err(AuthError::Denied);
+                }
+                Ok(super::portal::PortalLogin {
+                    session_id,
+                    principal_id: principal,
                     login_session_id,
                     expires_at,
-                    flow.session_id,
-                    cookie_hash,
-                    csrf_hash,
-                    now
-                ],
-            )? != 1
-            {
-                return Err(AuthError::Denied);
-            }
-            Ok(super::portal::PortalLogin {
-                session_id: flow.session_id.clone(),
-                principal_id: principal.clone(),
-                login_session_id,
-                expires_at,
+                })
             })
         })
+        .await
     }
 }
 

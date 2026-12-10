@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO trellis_events.projection_checkpoints (tenant_id, metadata)\n        VALUES ($1, $2)\n        ON CONFLICT (tenant_id) DO UPDATE\n        SET metadata = jsonb_set(\n            trellis_events.projection_checkpoints.metadata,\n            '{observed_sequence}',\n            to_jsonb(\n                GREATEST(\n                    COALESCE(\n                        (trellis_events.projection_checkpoints.metadata->>'observed_sequence')::BIGINT,\n                        0\n                    ),\n                    $3\n                )::TEXT\n            ),\n            true\n        )\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ed613141a53ed7064b136f67e4910ce24a7769158c373a642f6862e381222444"
+}

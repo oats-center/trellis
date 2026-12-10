@@ -302,12 +302,6 @@ impl LeaseGuard {
         &self.key
     }
 
-    /// Returns the immutable acquisition fence for this ownership generation.
-    #[must_use]
-    pub(crate) fn fence(&self) -> LeaseFence {
-        self.fence
-    }
-
     /// Returns the current NATS KV revision used for renewal and release.
     #[must_use]
     pub fn current_revision(&self) -> u64 {

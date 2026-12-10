@@ -37,11 +37,7 @@ pub(super) async fn view(
     State(engine): State<std::sync::Arc<super::OAuthEngine>>,
     Query(query): Query<ThemeQuery>,
 ) -> Response {
-    let target = match query.transaction.as_deref() {
-        Some(tx) => engine.resolve_transaction_engine(tx).await,
-        None => engine,
-    };
-    let Some(theme) = portal_theme(&target, query.transaction).await else {
+    let Some(theme) = portal_theme(&engine, query.transaction).await else {
         crate::http_failure::reference("unavailable");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -58,19 +54,23 @@ pub(super) async fn portal_theme(
     engine: &super::OAuthEngine,
     transaction: Option<String>,
 ) -> Option<ThemeView> {
-    let store = engine.server.store().clone();
-    let theme = crate::blocking::spawn(move || {
-        let now = crate::clock::unix_now();
-        let client = transaction
-            .and_then(|transaction| store.authorization_client(&transaction, now).ok())
-            .flatten();
-        portal_themes::portal_view(&*store.authority.reader()?, client.as_deref())
-    })
-    .await
-    .map_err(|cause| crate::http_failure::record("could not read the Portal theme", cause))
-    .ok()?
-    .map_err(|cause| crate::http_failure::record("could not read the Portal theme", cause))
-    .ok()?;
+    let store = engine.server.store();
+    let now = crate::clock::unix_now();
+    let client = match transaction {
+        Some(tx) => store.authorization_client(&tx, now).await.ok().flatten(),
+        None => None,
+    };
+    let mut conn = store
+        .authority
+        .pool()
+        .acquire()
+        .await
+        .map_err(|cause| crate::http_failure::record("could not read the Portal theme", cause))
+        .ok()?;
+    let theme = portal_themes::portal_view(&mut conn, client.as_deref())
+        .await
+        .map_err(|cause| crate::http_failure::record("could not read the Portal theme", cause))
+        .ok()?;
     let logo = theme.logo_owner.map(|owner| match owner {
         Some(client) => format!(
             "/portal-theme/logo?client={}",
@@ -92,15 +92,13 @@ pub(super) async fn logo(
     State(engine): State<std::sync::Arc<super::OAuthEngine>>,
     Query(query): Query<ThemeQuery>,
 ) -> Response {
-    let store = engine.server.store().clone();
-    let logo = crate::blocking::spawn(move || {
-        portal_themes::portal_logo(&*store.authority.reader()?, query.client.as_deref())
-    })
-    .await;
-    match logo {
-        Ok(Ok(Some((content_type, bytes)))) => sandboxed(content_type, bytes),
-        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
-        Ok(Err(cause)) => unavailable("could not read the Portal logo", &cause),
+    let mut conn = match engine.server.store().authority.pool().acquire().await {
+        Ok(conn) => conn,
+        Err(cause) => return unavailable("could not read the Portal logo", &cause),
+    };
+    match portal_themes::portal_logo(&mut conn, query.client.as_deref()).await {
+        Ok(Some((content_type, bytes))) => sandboxed(content_type, bytes),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(cause) => unavailable("could not read the Portal logo", &cause),
     }
 }
@@ -110,17 +108,15 @@ pub(super) async fn logo(
 pub(super) async fn stylesheet(
     State(engine): State<std::sync::Arc<super::OAuthEngine>>,
 ) -> Response {
-    let store = engine.server.store().clone();
-    let stylesheet = crate::blocking::spawn(move || {
-        portal_themes::portal_stylesheet(&*store.authority.reader()?)
-    })
-    .await;
-    match stylesheet {
-        Ok(Ok(stylesheet)) => sandboxed(
+    let mut conn = match engine.server.store().authority.pool().acquire().await {
+        Ok(conn) => conn,
+        Err(cause) => return unavailable("could not read the Portal stylesheet", &cause),
+    };
+    match portal_themes::portal_stylesheet(&mut conn).await {
+        Ok(stylesheet) => sandboxed(
             "text/css; charset=utf-8",
             stylesheet.unwrap_or_default().into_bytes(),
         ),
-        Ok(Err(cause)) => unavailable("could not read the Portal stylesheet", &cause),
         Err(cause) => unavailable("could not read the Portal stylesheet", &cause),
     }
 }

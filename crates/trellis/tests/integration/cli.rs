@@ -475,21 +475,14 @@ async fn cli_server_managed_nats() {
         "managed NATS stdout and stderr must be captured in its dedicated log"
     );
     assert!(effective_root.join("nats/nats.conf").is_file());
-    for database in [
-        "platform.sqlite",
-        "jobs.sqlite",
-        "health.sqlite",
-        "events.sqlite",
-    ] {
-        assert!(
-            effective_root.join(database).is_file(),
-            "omitted {database} path must use the bundle's var folder"
-        );
-        assert!(
-            !bundle.join(database).exists(),
-            "mutable {database} must not land under the config root"
-        );
-    }
+    assert!(
+        effective_root.join("postgres").is_dir(),
+        "managed PostgreSQL data directory must live under the bundle's var folder"
+    );
+    assert!(
+        !bundle.join("postgres").exists(),
+        "mutable PostgreSQL data must not land under the config root"
+    );
     assert_eq!(
         fs::read(bundle.join("nats.conf")).expect("reread authored nats.conf"),
         authored_nats,
@@ -720,12 +713,26 @@ async fn cli_server_managed_nats() {
     .await
     .expect("connect to external NATS");
     let jetstream = jetstream::new(nats);
-    // Dropping `managed` hands NATS to the operator: the same installation
-    // now connects to the servers listed in [nats] servers. The first is
-    // down, so the runtime only starts if it moves on to the second.
+    // Dropping `managed` hands NATS and PostgreSQL to the operator: the same
+    // installation now connects to the external PostgreSQL cluster initialized
+    // above and the NATS servers listed in [nats] servers. The first NATS server
+    // is down, so the runtime only starts if it moves on to the second.
+    let external_pg = trellis_local_postgres::ManagedPostgresServer::start(
+        trellis_local_postgres::PostgresDistribution::ensure_default()
+            .expect("resolve test PostgreSQL distribution"),
+        trellis_local_postgres::ManagedPostgresOptions::dev(
+            effective_root.join("postgres"),
+            workdir.0.join("external-postgres.log"),
+        ),
+    )
+    .expect("start external PostgreSQL on existing dev data directory");
     let external_config = fs::read_to_string(&config_path)
         .expect("read bundle config")
         .replace("managed = true\n", "")
+        .replace(
+            "url = \"postgres://trellis@127.0.0.1:5432/trellis\"",
+            &format!("url = \"{}\"", external_pg.url_without_password()),
+        )
         .replace(
             &format!("servers = \"{BOGUS_NATS_URL}\""),
             &format!("servers = \"nats://127.0.0.2:1,nats://localhost:{nats_port}\""),
@@ -1035,18 +1042,29 @@ async fn server_serves_generated_installation_tls() {
         "{}",
         String::from_utf8_lossy(&made.stderr)
     );
+    let pg = trellis_local_postgres::ManagedPostgresServer::start(
+        trellis_local_postgres::PostgresDistribution::ensure_default()
+            .expect("resolve test PostgreSQL distribution"),
+        trellis_local_postgres::ManagedPostgresOptions::dev(
+            workdir.0.join("postgres"),
+            workdir.0.join("postgres.log"),
+        ),
+    )
+    .expect("start test PostgreSQL");
     fs::create_dir(&bundle).unwrap();
     let config = bundle.join("config.toml");
     let quoted = |path: PathBuf| serde_json::to_string(&path.display().to_string()).unwrap();
     fs::write(
         &config,
         format!(
-            "[http]\npublic_origin = \"https://localhost:{oauth}\"\nport = {oauth}\n\
+            "[storage]\nurl = \"{}\"\n\n\
+            [http]\npublic_origin = \"https://localhost:{oauth}\"\nport = {oauth}\n\
             nats_websocket_upstream = \"127.0.0.1:{websocket}\"\n\n\
             [http.transport]\nmode = \"generated\"\n\n\
             [console]\norigin = \"https://127.0.0.1:{oauth}\"\n\n\
             [nats]\nservers = \"nats://127.0.0.1:{nats}\"\nsystem_credentials = {}\n\
             operator_signing_key = {}\n",
+            pg.url_without_password(),
             quoted(nats_folder.join("system.creds")),
             quoted(nats_folder.join("trellis-operator.nk")),
         ),

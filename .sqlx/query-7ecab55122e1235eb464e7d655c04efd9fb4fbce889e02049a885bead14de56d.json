@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO trellis_events.consumer_dead_letters (\n                tenant_id, id, resource_id, revision, generation, state,\n                created_at, updated_at, updated_at_ns,\n                original_stream, original_sequence, original_record_sequence,\n                event_id, subject, payload_bytes, headers_json,\n                api_id, event_name, context_digest, verification_status,\n                deliveries, last_error, replay_stream_sequence, last_journal_sequence,\n                transitions\n            ) VALUES (\n                $1, $2, $3, $4, $5, $6,\n                $7, $7, $8,\n                $9, $10, $11,\n                $12, $13, $14, $15,\n                $16, $17, $18, $19,\n                $20, $21, $22, $23,\n                $24\n            )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Int8",
+        "Int8",
+        "Text",
+        "Text",
+        "Bytea",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Int8",
+        "Int8",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7ecab55122e1235eb464e7d655c04efd9fb4fbce889e02049a885bead14de56d"
+}

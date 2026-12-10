@@ -1,4 +1,4 @@
-//! Jobs retention against a real broker, lifecycle projector, and SQLite.
+//! Jobs retention against a real broker, lifecycle projector, and PostgreSQL.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -10,9 +10,10 @@ use serde_json::json;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use trellis_jobs_runtime::{
-    start_jobs_projector, JobKeySnapshot, JobResourceBinding, JobResourceResolver, JobsQuery,
-    SqliteJobsStore,
+    migrate, start_jobs_projector, JobKeySnapshot, JobResourceBinding, JobResourceResolver,
+    JobsQuery, JobsStore, DEFAULT_TENANT_ID,
 };
+use trellis_local_postgres::test_harness::TestPostgres;
 use trellis_rs::__internal::FromProviderNats as _;
 use trellis_rs::jobs::events::{created, EventMeta};
 use trellis_rs::jobs::types::{Job, JobContext, JobState};
@@ -98,7 +99,9 @@ async fn retention_expires_jobs_no_worker_claimed() {
         .expect("create work stream");
 
     let jobs_runtime = JobsRuntime::from_nats(client.clone());
-    let store = SqliteJobsStore::open_in_memory().expect("open projection");
+    let pg = TestPostgres::new().await;
+    migrate(pg.pool()).await.expect("migrate trellis_jobs");
+    let store = JobsStore::new(pg.pool().clone(), DEFAULT_TENANT_ID);
     let resolver: Arc<dyn JobResourceResolver> = Arc::new(Resolver);
     let projector = start_jobs_projector(
         jobs_runtime.clone(),
@@ -169,6 +172,7 @@ async fn retention_expires_jobs_no_worker_claimed() {
     assert_eq!(
         store
             .get_job("documents", "process", "recent")
+            .await
             .unwrap()
             .unwrap()
             .state,
@@ -177,10 +181,11 @@ async fn retention_expires_jobs_no_worker_claimed() {
     projector.stop().await;
 }
 
-async fn wait_for_job(store: &SqliteJobsStore, id: &str, state: JobState) -> Job {
+async fn wait_for_job(store: &JobsStore, id: &str, state: JobState) -> Job {
     for _ in 0..200 {
         if let Some(job) = store
             .get_job("documents", "process", id)
+            .await
             .expect("read projection")
             .filter(|job| job.state == state)
         {

@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE trellis_jobs.jobs_schedules\n            SET override_cron = $4,\n                override_timezone = $5,\n                override_every_ms = $6,\n                next_run_at_ms = $7,\n                updated_at_ms = $8\n            WHERE tenant_id = $1 AND deployment_id = $2 AND job_type = $3\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8fe6f037a07efbed67b699fb4c2edb111ef55fffa1f4fcd4e2987d82a0cceb30"
+}

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                INSERT INTO trellis_jobs.jobs_wait_projection\n                    (tenant_id, service, job_type, id, wait_id, started_at, target_kind,\n                     target_id, target_service, target_type, wait_edge_json)\n                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)\n                ON CONFLICT (tenant_id, service, job_type, id, wait_id) DO UPDATE SET\n                    started_at = EXCLUDED.started_at,\n                    target_kind = EXCLUDED.target_kind,\n                    target_id = EXCLUDED.target_id,\n                    target_service = EXCLUDED.target_service,\n                    target_type = EXCLUDED.target_type,\n                    wait_edge_json = EXCLUDED.wait_edge_json\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bc0ce38bb0ed487e5033cb428165195e2b58c7aa820f7f2f947d6dad44d125b2"
+}

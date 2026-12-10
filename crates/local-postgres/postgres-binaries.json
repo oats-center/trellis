@@ -1,0 +1,21 @@
+{
+  "default_version": "18.7.0",
+  "versions": {
+    "18.7.0": {
+      "sha256": {
+        "x86_64-unknown-linux-gnu": "53ca01952cb581145e4fb16b6b3b675da345a82879f350707b9f65863a0642f4",
+        "aarch64-unknown-linux-gnu": "6fcf45163aa044fe58597885b0e27c4b1614c53ad088d4d0ebbbfdf5df510eaf",
+        "x86_64-apple-darwin": "9cd649259d6bf4af60a235e772c83853df215b63f4c1967c2eed7f9376aefb89",
+        "aarch64-apple-darwin": "86456c0ed99d2466524eaa074db6580cf7d748b91042e252c83eaca9a9d216e7"
+      }
+    },
+    "19.0.0": {
+      "sha256": {
+        "x86_64-unknown-linux-gnu": "ec7044fb9e2f1126383a869e463c8028d403d161c6a4a88501f43ca64112b623",
+        "aarch64-unknown-linux-gnu": "256ae47d0e9e0e6e22586643e10ed554b54d5679b6f401ef63d09a0fbc3368d2",
+        "x86_64-apple-darwin": "f255a9c1a3489b4125794c7d2221ff6d82466d5da24876a3a9655c5a596e2efd",
+        "aarch64-apple-darwin": "3165a453906bb345f54e189f65db828a76d60e7696191afd26fca6dc73ba51a4"
+      }
+    }
+  }
+}

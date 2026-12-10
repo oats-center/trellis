@@ -1,0 +1,115 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT job_json, concurrency_key_hash, concurrency_instance_id,\n                   concurrency_heartbeat_at, concurrency_lease_expires_at,\n                   concurrency_stale_takeover_count, queue_policy_reason,\n                   updated_at_nanos\n            FROM trellis_jobs.jobs_projection\n            WHERE tenant_id = $1\n              AND service = $2\n              AND job_type = $3\n              AND concurrency_key = $4\n            ORDER BY updated_at_nanos DESC, id ASC\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_json",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection",
+            "name": "job_json"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "concurrency_key_hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection",
+            "name": "concurrency_key_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "concurrency_instance_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection",
+            "name": "concurrency_instance_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "concurrency_heartbeat_at",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection",
+            "name": "concurrency_heartbeat_at"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "concurrency_lease_expires_at",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection",
+            "name": "concurrency_lease_expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "concurrency_stale_takeover_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection",
+            "name": "concurrency_stale_takeover_count"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "queue_policy_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection",
+            "name": "queue_policy_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "updated_at_nanos",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection",
+            "name": "updated_at_nanos"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "5eb7baaa1393ce48fec6e4aa136e3d8d548500d65c8ccc580d8ef183f528f30b"
+}

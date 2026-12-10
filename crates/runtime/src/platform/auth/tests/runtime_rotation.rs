@@ -150,15 +150,19 @@ pub(crate) async fn installation(
         config_dir.join("nats.conf"),
     )
     .unwrap();
+    let pg = trellis_local_postgres::test_harness::TestPostgres::new().await;
+    crate::storage::migrate_all(pg.pool()).await.unwrap();
     std::fs::write(
         config_dir.join("config.toml"),
         format!(
-            "[http]\npublic_origin = \"{origin}\"\nport = {port}\nbind_address = \"127.0.0.1\"\n\
+            "[storage]\nurl = {:?}\n\n\
+            [http]\npublic_origin = \"{origin}\"\nport = {port}\nbind_address = \"127.0.0.1\"\n\
             nats_websocket_upstream = \"127.0.0.1:{websocket}\"\n\n\
             [http.transport]\nmode = \"{transport}\"\n\n\
             [nats]\nservers = {servers}\n\
             system_credentials = \"nats/system.creds\"\n\
             operator_signing_key = \"nats/trellis-operator.nk\"\n",
+            pg.url(),
             port = ports[0],
             websocket = ports[3],
         ),
@@ -298,12 +302,6 @@ async fn native_cold_rotation_resumes_custody_and_calls_signed_sessions_me() {
     .await
     .expect("replacement socket and authentic mirror coverage");
     assert!(baseline.flush().await.is_err());
-    let storage = crate::storage::SqliteStore::new(
-        crate::SubsystemName::Platform,
-        match config.platform_storage_backend().unwrap() {
-            crate::StorageBackend::Sqlite(storage) => storage,
-        },
-    );
     for step in 0..3 {
         assert_eq!(
             session.admission.credential.principal_id,
@@ -368,36 +366,28 @@ async fn native_cold_rotation_resumes_custody_and_calls_signed_sessions_me() {
         let _ = lost.drain().await;
         assert!(lost.flush().await.is_err());
         // Rotate offline through the store, as an operator tool would.
-        let (offline_storage, offline_config, account, principal, offline_pin) = (
-            storage.clone(),
-            config.clone(),
-            identity.transport_audience.clone(),
-            identity.principal_id.clone(),
-            pinned.clone(),
-        );
-        let expected = crate::platform::auth::blocking(move || {
-            let store = SqliteAuthorizationStore::open(&offline_storage, &offline_config, &account)
+        let pool = crate::storage::connect(&config).await.unwrap();
+        let store = PostgresAuthorizationStore::open(pool, &config, &identity.transport_audience)
+            .await
+            .unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let rotation =
+            crate::platform::auth::tests::rotate_issuer(&store, &identity.principal_id, now)
+                .await
                 .unwrap();
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
-            let rotation =
-                crate::platform::auth::tests::rotate_issuer(&store, &principal, now).unwrap();
-            Ok::<_, AuthError>(
-                rotation
-                    .verify_successor(
-                        &offline_pin.issuer,
-                        &offline_pin.instance_id,
-                        &offline_pin.account,
-                        offline_pin.rotation_sequence,
-                        now,
-                    )
-                    .unwrap(),
+        let expected = rotation
+            .verify_successor(
+                &pinned.issuer,
+                &pinned.instance_id,
+                &pinned.account,
+                pinned.rotation_sequence,
+                now,
             )
-        })
-        .await
-        .unwrap();
+            .unwrap();
+        drop(store);
         (stop, runtime) = start_runtime(&config, crate::RuntimeMode::All, &oauth_origin, &[]).await;
         warm.refresh_authorization_context().await.unwrap();
         let warm_renewed = tokio::time::timeout(Duration::from_secs(30), async {
@@ -725,316 +715,6 @@ async fn development_mode_signs_in_and_relays_nats_on_the_trellis_port() {
     drop(reserved);
 }
 
-/// A runtime that loses an owner lease keeps its process, and only that lease's
-/// work stops: with the lease free it takes it back; while another owner holds
-/// it, that work stands by and the rest keeps serving. Losing the platform's
-/// lease leaves the server unready until it has the lease again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_runtime_that_loses_a_lease_stands_by_for_that_work_alone() {
-    use futures_util::StreamExt as _;
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
-    let reserved: Vec<_> = (0..4)
-        .map(|_| trellis_local_nats::ReservedPort::reserve().unwrap())
-        .collect();
-    let ports: Vec<_> = reserved.iter().map(|reserved| reserved.port()).collect();
-    let origin = format!("http://127.0.0.1:{}", ports[0]);
-    let (mut config, mut broker) =
-        installation(root, &ports, &origin, "loopback_development", None).await;
-    let leases = config
-        .leases
-        .as_mut()
-        .expect("an installation configures leases");
-    leases.ttl_ms = Some(3_000);
-    leases.renew_ms = Some(1_000);
-    let (stop, mut runtime) = start_runtime(&config, crate::RuntimeMode::All, &origin, &[]).await;
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap();
-    let ready = || async {
-        http.get(format!("{origin}/readyz"))
-            .send()
-            .await
-            .is_ok_and(|response| response.status().is_success())
-    };
-    let nats = config.resolve_nats_runtime().unwrap();
-    let client = crate::supervisor::nats_connect_options(&nats, &nats.trellis_creds)
-        .unwrap()
-        .connect(nats.server_urls())
-        .await
-        .unwrap();
-    let leases = async_nats::jetstream::new(client)
-        .get_key_value(config.resolve_leases().unwrap().bucket)
-        .await
-        .unwrap();
-    let owner = leases.entry("jobs.owner").await.unwrap().unwrap().value;
-    // Restarting the platform would release its lease, which deletes the key.
-    let mut platform_history = leases.watch("platform.owner").await.unwrap();
-    // Keeps a lease held by another owner, as that owner's renewals would.
-    let hold = |key: &'static str| {
-        let leases = leases.clone();
-        AbortOnDropHandle::new(tokio::spawn(async move {
-            loop {
-                leases.put(key, "another-runtime".into()).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        }))
-    };
-    macro_rules! within {
-        ($what:literal, $done:expr) => {
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    tokio::select! {
-                        result = &mut runtime => panic!("runtime exited: {result:?}"),
-                        () = tokio::time::sleep(Duration::from_millis(200)) => {}
-                    }
-                    if $done {
-                        break;
-                    }
-                }
-            })
-            .await
-            .expect($what)
-        };
-    }
-    let owns = |key: &'static str| {
-        let leases = leases.clone();
-        let owner = owner.clone();
-        async move {
-            leases
-                .entry(key)
-                .await
-                .unwrap()
-                .is_some_and(|entry| entry.value == owner)
-        }
-    };
-
-    // The jobs lease vanishes with nobody else holding it: the runtime takes
-    // it back, and Auth keeps serving throughout.
-    let before = leases.entry("jobs.owner").await.unwrap().unwrap().revision;
-    leases.purge("jobs.owner").await.unwrap();
-    within!("the runtime took its jobs lease back", {
-        assert!(ready().await, "losing the jobs lease stopped Auth");
-        leases
-            .entry("jobs.owner")
-            .await
-            .unwrap()
-            .is_some_and(|entry| entry.value == owner && entry.revision > before)
-    });
-
-    // Another owner holds the jobs lease: jobs stands by, Auth keeps serving.
-    let other = hold("jobs.owner");
-    for _ in 0..20 {
-        tokio::select! {
-            result = &mut runtime => panic!("runtime exited while jobs stood by: {result:?}"),
-            () = tokio::time::sleep(Duration::from_millis(250)) => {}
-        }
-        assert!(ready().await, "jobs standing by stopped Auth");
-    }
-    drop(other);
-    within!("jobs resumed once the other owner's lease expired", {
-        owns("jobs.owner").await && ready().await
-    });
-
-    // Another owner holds the platform lease: the server is unready, while
-    // jobs keeps its own lease.
-    let other = hold("platform.owner");
-    within!("the server went unready without its platform lease", {
-        !ready().await
-    });
-    let jobs = leases.entry("jobs.owner").await.unwrap().unwrap().revision;
-    for _ in 0..20 {
-        tokio::select! {
-            result = &mut runtime => panic!("runtime exited while Auth stood by: {result:?}"),
-            () = tokio::time::sleep(Duration::from_millis(250)) => {}
-        }
-        assert!(!ready().await, "the server served Auth without its lease");
-    }
-    let renewed = leases.entry("jobs.owner").await.unwrap().unwrap();
-    assert!(
-        renewed.value == owner && renewed.revision > jobs,
-        "jobs stopped renewing while Auth stood by"
-    );
-    drop(other);
-    within!("Auth resumed once the other owner's lease expired", {
-        owns("platform.owner").await && ready().await
-    });
-
-    // Only the last phase took the platform's lease away; the jobs phases
-    // never restarted it.
-    let mut deleted_before_takeover = false;
-    while let Ok(Some(Ok(entry))) =
-        tokio::time::timeout(Duration::from_millis(100), platform_history.next()).await
-    {
-        if entry.value.as_ref() == b"another-runtime" {
-            break;
-        }
-        if entry.operation != async_nats::jetstream::kv::Operation::Put {
-            deleted_before_takeover = true;
-        }
-    }
-    assert!(
-        !deleted_before_takeover,
-        "losing the jobs lease restarted the platform"
-    );
-
-    stop.stop();
-    tokio::time::timeout(Duration::from_secs(30), &mut runtime)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    tokio::task::spawn_blocking(move || broker.stop().unwrap())
-        .await
-        .unwrap();
-    drop(reserved);
-}
-
-/// A role that takes its lease while Auth cannot admit its built-in provider,
-/// because another owner holds the platform's lease, stands by instead of
-/// ending the process: its provider never connects meanwhile, and connects
-/// once Auth serves here again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_role_whose_provider_auth_cannot_admit_stands_by_until_it_can() {
-    use futures_util::StreamExt as _;
-    use trellis_rs::generated::ParticipantDescriptor as _;
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
-    let reserved: Vec<_> = (0..4)
-        .map(|_| trellis_local_nats::ReservedPort::reserve().unwrap())
-        .collect();
-    let ports: Vec<_> = reserved.iter().map(|reserved| reserved.port()).collect();
-    let origin = format!("http://127.0.0.1:{}", ports[0]);
-    let (mut config, mut broker) =
-        installation(root, &ports, &origin, "loopback_development", None).await;
-    let leases = config
-        .leases
-        .as_mut()
-        .expect("an installation configures leases");
-    leases.ttl_ms = Some(3_000);
-    leases.renew_ms = Some(1_000);
-    let (stop, mut runtime) = start_runtime(&config, crate::RuntimeMode::All, &origin, &[]).await;
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap();
-    let ready = || async {
-        http.get(format!("{origin}/readyz"))
-            .send()
-            .await
-            .is_ok_and(|response| response.status().is_success())
-    };
-    let nats = config.resolve_nats_runtime().unwrap();
-    let client = crate::supervisor::nats_connect_options(&nats, &nats.trellis_creds)
-        .unwrap()
-        .connect(nats.server_urls())
-        .await
-        .unwrap();
-    let leases = async_nats::jetstream::new(client.clone())
-        .get_key_value(config.resolve_leases().unwrap().bucket)
-        .await
-        .unwrap();
-    let owner = leases.entry("jobs.owner").await.unwrap().unwrap().value;
-    macro_rules! within {
-        ($what:literal, $done:expr) => {
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    tokio::select! {
-                        result = &mut runtime => panic!("runtime exited: {result:?}"),
-                        () = tokio::time::sleep(Duration::from_millis(200)) => {}
-                    }
-                    if $done {
-                        break;
-                    }
-                }
-            })
-            .await
-            .expect($what)
-        };
-    }
-
-    // Another owner holds the platform lease, so nothing serves Auth.
-    let other = AbortOnDropHandle::new(tokio::spawn({
-        let leases = leases.clone();
-        async move {
-            loop {
-                leases
-                    .put("platform.owner", "another-runtime".into())
-                    .await
-                    .unwrap();
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        }
-    }));
-    within!("the server went unready without its platform lease", {
-        !ready().await
-    });
-
-    // Jobs loses its lease and takes it back, so it starts again and connects
-    // its provider while Auth cannot admit it.
-    let before = leases.entry("jobs.owner").await.unwrap().unwrap().revision;
-    leases.purge("jobs.owner").await.unwrap();
-    within!("the runtime took its jobs lease back", {
-        leases
-            .entry("jobs.owner")
-            .await
-            .unwrap()
-            .is_some_and(|entry| entry.value == owner && entry.revision > before)
-    });
-    // A connected provider reports to Health at once.
-    let jobs = <trellis_runtime_apis::participants::trellis_jobs_runtime::Participant>::ID;
-    let mut heartbeats = client
-        .subscribe(crate::health::HEALTH_SUBJECT)
-        .await
-        .unwrap()
-        .filter(|message| {
-            let heartbeat =
-                serde_json::from_slice::<serde_json::Value>(&message.payload).unwrap_or_default();
-            std::future::ready(heartbeat.pointer("/participant/contractId") == Some(&jobs.into()))
-        });
-    let waited = tokio::time::Instant::now();
-    while waited.elapsed() < Duration::from_secs(5) {
-        tokio::select! {
-            result = &mut runtime => panic!("runtime exited while Auth stood by: {result:?}"),
-            heartbeat = heartbeats.next() => {
-                panic!("jobs connected its provider without Auth: {heartbeat:?}")
-            }
-            () = tokio::time::sleep(Duration::from_millis(250)) => {}
-        }
-        assert!(!ready().await, "the server served Auth without its lease");
-    }
-
-    // Once Auth serves here again, jobs's provider connects.
-    drop(other);
-    tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::select! {
-            result = &mut runtime => panic!("runtime exited: {result:?}"),
-            heartbeat = heartbeats.next() => heartbeat.expect("heartbeat subscription"),
-        }
-    })
-    .await
-    .expect("jobs connected its provider once Auth served again");
-    within!("Auth resumed once the other owner's lease expired", {
-        ready().await
-    });
-
-    stop.stop();
-    tokio::time::timeout(Duration::from_secs(30), &mut runtime)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    tokio::task::spawn_blocking(move || broker.stop().unwrap())
-        .await
-        .unwrap();
-    drop(reserved);
-}
-
 /// An owner's stop request ends the runtime whenever it arrives during
 /// startup: one made before the runtime runs, and one made while it is still
 /// connecting and taking its leases. Either way it returns promptly and leaves
@@ -1300,7 +980,11 @@ async fn a_runtime_refuses_another_installations_broker_without_touching_it() {
             let Ok(leases) = leases.get_key_value(&bucket).await else {
                 continue;
             };
-            if leases.get("jobs.owner").await.unwrap().is_some()
+            if leases
+                .get("projector.jobs.default")
+                .await
+                .unwrap()
+                .is_some()
                 && http
                     .get(format!("http://127.0.0.1:{}/readyz", ports[8]))
                     .send()
@@ -1372,19 +1056,9 @@ async fn split_roles_have_auth_prepare_their_providers_and_serve() {
                 .is_ok_and(|response| response.status().is_success())
         }
     };
-    let role = |mode, port, database: &str| {
+    let role = |mode, port| {
         let mut role = config.clone();
         role.http.as_mut().unwrap().port = Some(port);
-        let storage = match mode {
-            crate::RuntimeMode::Jobs => &mut role.jobs,
-            crate::RuntimeMode::Health => &mut role.health,
-            _ => &mut role.events,
-        };
-        storage
-            .as_mut()
-            .and_then(|subsystem| subsystem.storage.as_mut())
-            .expect("an installation configures each role's storage")
-            .path = Some(root.join("roles").join(database));
         let stop = crate::shutdown::StopHandle::new();
         let runtime = AbortOnDropHandle::new(tokio::spawn(crate::run_with_stop(
             crate::RuntimeOptions {
@@ -1397,7 +1071,6 @@ async fn split_roles_have_auth_prepare_their_providers_and_serve() {
         )));
         (stop, runtime)
     };
-    std::fs::create_dir_all(root.join("roles")).unwrap();
 
     // A caller holding the Trellis NATS user but not the Jobs role's seed is
     // refused, and the Jobs provider stays unprovisioned: it cannot connect.
@@ -1440,9 +1113,9 @@ async fn split_roles_have_auth_prepare_their_providers_and_serve() {
     drop(unprovisioned);
 
     // Each role apart from the platform becomes ready.
-    let (jobs_stop, mut jobs) = role(crate::RuntimeMode::Jobs, ports[4], "jobs-a.sqlite");
-    let (health_stop, mut health) = role(crate::RuntimeMode::Health, ports[6], "health.sqlite");
-    let (events_stop, mut events) = role(crate::RuntimeMode::Events, ports[7], "events.sqlite");
+    let (jobs_stop, mut jobs) = role(crate::RuntimeMode::Jobs, ports[4]);
+    let (health_stop, mut health) = role(crate::RuntimeMode::Health, ports[6]);
+    let (events_stop, mut events) = role(crate::RuntimeMode::Events, ports[7]);
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             tokio::select! {
@@ -1460,16 +1133,26 @@ async fn split_roles_have_auth_prepare_their_providers_and_serve() {
     .await
     .expect("the Jobs, Health and Events roles became ready");
 
-    // A second Jobs runtime stands by while the first serves.
-    let (standby_stop, mut standby) = role(crate::RuntimeMode::Jobs, ports[5], "jobs-b.sqlite");
-    for _ in 0..12 {
-        tokio::select! {
-            result = &mut standby => panic!("the standby Jobs runtime exited: {result:?}"),
-            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+    // Active-active HA: a second Jobs runtime serves alongside the first while
+    // sharing PostgreSQL and coordinating the single-writer projector lease.
+    let (standby_stop, mut standby) = role(crate::RuntimeMode::Jobs, ports[5]);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            tokio::select! {
+                result = &mut standby => panic!("the second Jobs runtime exited: {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+            if ready(ports[5]).await {
+                break;
+            }
         }
-        assert!(!ready(ports[5]).await, "two Jobs runtimes ran at once");
-    }
-    assert!(ready(ports[4]).await, "the standby stopped the Jobs role");
+    })
+    .await
+    .expect("the second Jobs runtime became ready active-active");
+    assert!(
+        ready(ports[4]).await,
+        "the second Jobs runtime disrupted the first"
+    );
 
     // The Jobs role answers Jobs RPCs; the platform runs no Jobs of its own.
     let discovered = discover_native_oauth(&origin, &[]).await.unwrap();

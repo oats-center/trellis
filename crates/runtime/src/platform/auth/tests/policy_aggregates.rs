@@ -1,4 +1,4 @@
-//! Real SQLite aggregate replacement, CAS, identity, and replay behavior.
+//! Real PostgreSQL aggregate replacement, CAS, identity, and replay behavior.
 
 use super::{fixture, mutation, policy, AuthError, PolicyMutation, NOW};
 use crate::platform::auth::{
@@ -7,9 +7,9 @@ use crate::platform::auth::{
 };
 use trellis_runtime_apis::__types::trellis::*;
 
-#[test]
-fn multi_role_mapping_atomic_replace_delete_and_typed_replay() {
-    let f = fixture();
+#[tokio::test]
+async fn multi_role_mapping_atomic_replace_delete_and_typed_replay() {
+    let f = fixture().await;
     let provider_id = trellis_protocol::model::IdKind::OidcProvider.generate();
     let provider = crate::platform::auth::lifecycle::OidcProviderRegistration {
         provider_id: provider_id.clone(),
@@ -22,15 +22,19 @@ fn multi_role_mapping_atomic_replace_delete_and_typed_replay() {
         claim_freshness_seconds: 3600,
         expected_revision: 0,
     };
+    let provider_mutation = mutation(&f.admin, &provider);
     f.store
-        .transaction(|connection| {
-            f.store.register_oidc_provider_in_transaction(
-                connection,
-                &mutation(&f.admin, &provider),
-                &provider,
-                NOW,
-            )
+        .transaction("test_register_oidc_provider", |tx| {
+            let store = &f.store;
+            let provider = &provider;
+            let provider_mutation = &provider_mutation;
+            Box::pin(async move {
+                store
+                    .register_oidc_provider_in_transaction(tx, provider_mutation, provider, NOW)
+                    .await
+            })
         })
+        .await
         .unwrap();
     let roles = [
         trellis_protocol::model::IdKind::Role.generate(),
@@ -48,7 +52,8 @@ fn multi_role_mapping_atomic_replace_delete_and_typed_replay() {
                 expected_revision: 0,
             },
             NOW,
-        );
+        )
+        .await;
     }
     let input = AuthOIDCRoleMappingPutRequest {
         mapping_id: None,
@@ -63,7 +68,7 @@ fn multi_role_mapping_atomic_replace_delete_and_typed_replay() {
         extra: Default::default(),
     };
     let identity = mutation(&f.admin, &input);
-    let created = put_mapping(&f.store, &identity, &input, NOW).unwrap();
+    let created = put_mapping(&f.store, &identity, &input, NOW).await.unwrap();
     assert_eq!(created.mapping.role_ids.len(), 2);
     let update = AuthOIDCRoleMappingPutRequest {
         mapping_id: Some(created.mapping.mapping_id),
@@ -75,10 +80,12 @@ fn multi_role_mapping_atomic_replace_delete_and_typed_replay() {
         .into(),
         ..input.clone()
     };
-    let updated = put_mapping(&f.store, &mutation(&f.admin, &update), &update, NOW + 1).unwrap();
+    let updated = put_mapping(&f.store, &mutation(&f.admin, &update), &update, NOW + 1)
+        .await
+        .unwrap();
     assert_eq!(updated.mapping.role_ids, update.role_ids);
     assert!(matches!(
-        put_mapping(&f.store, &mutation(&f.admin, &update), &update, NOW + 1),
+        put_mapping(&f.store, &mutation(&f.admin, &update), &update, NOW + 1).await,
         Err(AuthError::Conflict(_))
     ));
     let invalid = AuthOIDCRoleMappingPutRequest {
@@ -97,15 +104,13 @@ fn multi_role_mapping_atomic_replace_delete_and_typed_replay() {
         ..update.clone()
     };
     assert!(matches!(
-        put_mapping(&f.store, &mutation(&f.admin, &invalid), &invalid, NOW + 2),
+        put_mapping(&f.store, &mutation(&f.admin, &invalid), &invalid, NOW + 2).await,
         Err(AuthError::NotFound(_))
     ));
+    let mut conn = f.store.pool().acquire().await.unwrap();
     assert_eq!(
-        f.store
-            .transaction(|connection| read_mapping(
-                connection,
-                &created.mapping.mapping_id.to_string()
-            ))
+        read_mapping(&mut conn, &created.mapping.mapping_id.to_string())
+            .await
             .unwrap(),
         updated.mapping
     );
@@ -119,18 +124,23 @@ fn multi_role_mapping_atomic_replace_delete_and_typed_replay() {
         extra: Default::default(),
     };
     let delete_identity = mutation(&f.admin, &delete);
-    let deleted = delete_mapping(&f.store, &delete_identity, &delete, NOW + 3).unwrap();
+    let deleted = delete_mapping(&f.store, &delete_identity, &delete, NOW + 3)
+        .await
+        .unwrap();
     assert_eq!(
-        delete_mapping(&f.store, &delete_identity, &delete, NOW + 4).unwrap(),
+        delete_mapping(&f.store, &delete_identity, &delete, NOW + 4)
+            .await
+            .unwrap(),
         deleted
     );
     assert_eq!(
-        put_mapping(&f.store, &identity, &input, NOW + 4).unwrap(),
+        put_mapping(&f.store, &identity, &input, NOW + 4)
+            .await
+            .unwrap(),
         created
     );
     assert!(matches!(
-        f.store
-            .transaction(|connection| read_mapping(connection, &delete.mapping_id.to_string())),
+        read_mapping(&mut conn, &delete.mapping_id.to_string()).await,
         Err(AuthError::NotFound(_))
     ));
 }

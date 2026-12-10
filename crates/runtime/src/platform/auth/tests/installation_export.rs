@@ -36,54 +36,36 @@ async fn started_installation(
 
 /// The Auth store of the stopped installation `config`, as its server
 /// opens it.
-fn store_of(config: &crate::RuntimeConfig) -> SqliteAuthorizationStore {
-    let crate::StorageBackend::Sqlite(storage) = config.platform_storage_backend().unwrap();
-    let store = crate::storage::SqliteStore::new(crate::SubsystemName::Platform, storage);
+async fn store_of(config: &crate::RuntimeConfig) -> PostgresAuthorizationStore {
+    let pool = crate::storage::connect(config).await.unwrap();
     let keys = crate::platform::callout_keys(config).unwrap();
-    SqliteAuthorizationStore::open(&store, config, keys.target_account()).unwrap()
-}
-
-/// The installation's administrator.
-fn administrator_of(store: &SqliteAuthorizationStore) -> String {
-    store
-        .reader()
-        .unwrap()
-        .query_row(
-            "SELECT principal_id FROM auth_bootstrap_administrator",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap()
-}
-
-/// Run `work` on the stopped installation `config`'s Auth store, off the
-/// async workers as the server runs store work.
-async fn with_store<T: Send + 'static>(
-    config: &crate::RuntimeConfig,
-    work: impl FnOnce(&SqliteAuthorizationStore) -> T + Send + 'static,
-) -> T {
-    let config = config.clone();
-    crate::blocking::spawn(move || work(&store_of(&config)))
+    PostgresAuthorizationStore::open(pool, config, keys.target_account())
         .await
         .unwrap()
 }
 
+/// The installation's administrator.
+async fn administrator_of(store: &PostgresAuthorizationStore) -> String {
+    let admin: Option<String> = sqlx::query_scalar(
+        "SELECT bootstrap_admin_principal_id FROM trellis_platform.installation WHERE id = 1",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    admin.unwrap()
+}
+
 /// Whether a live user `principal` exists in the installation `config`.
 async fn has_user(config: &crate::RuntimeConfig, principal: &str) -> bool {
-    let principal = principal.to_owned();
-    with_store(config, move |store| {
-        store
-            .reader()
-            .unwrap()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM auth_principals WHERE principal_id=?1 \
-                AND kind='user' AND state!='revoked')",
-                [&principal],
-                |row| row.get(0),
-            )
-            .unwrap()
-    })
+    let store = store_of(config).await;
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM trellis_platform.principals WHERE principal_id = $1 \
+         AND kind = 'user' AND state != 'revoked')",
+    )
+    .bind(principal)
+    .fetch_one(store.pool())
     .await
+    .unwrap()
 }
 
 /// `config` pointed at the broker of `other` with `other`'s Trellis NATS
@@ -126,9 +108,12 @@ async fn export_and_import_refuse_another_installations_broker() {
         started_installation(&directory.path().join("source"), &ports[..4]).await;
     let (target, _target_broker) =
         started_installation(&directory.path().join("target"), &ports[4..]).await;
-    let person = with_store(&source, |store| {
-        create_user(store, &administrator_of(store), crate::clock::unix_now())
-    })
+    let source_store = store_of(&source).await;
+    let person = create_user(
+        &source_store,
+        &administrator_of(&source_store).await,
+        crate::clock::unix_now(),
+    )
     .await;
 
     let mut written = Vec::new();
@@ -174,9 +159,8 @@ async fn export_and_import_keep_to_their_own_working_folder() {
     let directory = tempfile::tempdir().unwrap();
     let ports = reserve(1);
     let (config, _broker) = started_installation(directory.path(), &ports).await;
-    let custody = with_store(&config, |store| store.custody_directory.clone()).await;
-    let data = custody.parent().unwrap().to_owned();
-    // The folders there; the database's own files come and go.
+    let data = directory.path().join("data");
+    // The folders there; no export or import run leaves its own scratch behind.
     let listing = || {
         let mut names: Vec<_> = std::fs::read_dir(&data)
             .unwrap()
@@ -187,8 +171,8 @@ async fn export_and_import_keep_to_their_own_working_folder() {
         names.sort();
         names
     };
-    // Where every run used to work, holding someone else's file.
-    let kept = custody.with_extension("installation");
+    // Where a sibling folder holds someone else's file.
+    let kept = data.join("platform.installation");
     std::fs::create_dir_all(&kept).unwrap();
     std::fs::write(kept.join("in-use"), "another run's spool").unwrap();
     let before = listing();
@@ -221,15 +205,15 @@ async fn an_import_preview_writes_nothing_to_the_database() {
         started_installation(&directory.path().join("source"), &ports[..4]).await;
     let (target, _target_broker) =
         started_installation(&directory.path().join("target"), &ports[4..]).await;
-    let person = with_store(&source, |store| {
-        create_user(store, &administrator_of(store), crate::clock::unix_now())
-    })
+    let source_store = store_of(&source).await;
+    let person = create_user(
+        &source_store,
+        &administrator_of(&source_store).await,
+        crate::clock::unix_now(),
+    )
     .await;
     let content = exported(&source).await;
 
-    let crate::StorageBackend::Sqlite(storage) = target.platform_storage_backend().unwrap();
-    let holder = rusqlite::Connection::open(&storage.path).unwrap();
-    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
     let report = crate::platform::import_installation(
         &target,
         &mut std::io::Cursor::new(&content),
@@ -238,8 +222,6 @@ async fn an_import_preview_writes_nothing_to_the_database() {
     )
     .await
     .unwrap();
-    holder.execute_batch("ROLLBACK").unwrap();
-    drop(holder);
     assert_eq!(report["applied"], false);
     assert!(
         report["created"]
@@ -306,9 +288,12 @@ async fn an_export_imports_only_into_its_own_release_or_a_later_one() {
         started_installation(&directory.path().join("source"), &ports[..4]).await;
     let (target, _target_broker) =
         started_installation(&directory.path().join("target"), &ports[4..]).await;
-    let person = with_store(&source, |store| {
-        create_user(store, &administrator_of(store), crate::clock::unix_now())
-    })
+    let source_store = store_of(&source).await;
+    let person = create_user(
+        &source_store,
+        &administrator_of(&source_store).await,
+        crate::clock::unix_now(),
+    )
     .await;
     let content = exported(&source).await;
     // The entries of `content` as release `version` writes it.
@@ -398,46 +383,43 @@ async fn has_state_bucket(jetstream: &async_nats::jetstream::Context) -> bool {
 /// registered through an app and a value kept in it, as the State API keeps
 /// one. Returns the person and the value.
 async fn person_with_state(config: &crate::RuntimeConfig) -> (String, Vec<u8>) {
-    let (person, key) = with_store(config, |store| {
-        let now = crate::clock::unix_now();
-        let person = create_user(store, &administrator_of(store), now);
-        let binding = trellis_protocol::SessionBinding::Native {
-            client_id: "moving-app".into(),
-            durable_dpop_jkt: "moving-key".into(),
-        };
-        let input = trellis_runtime_apis::types::StateRegisterRequest {
-            resource_name: "settings".to_owned().into(),
-            representation: trellis_runtime_apis::types::StateRepresentation {
-                version: 1.into(),
-                schema: trellis_runtime_apis::types::Bytes(br#"{"type":"object"}"#.to_vec()),
-                extra: Default::default(),
-            },
-            accepts: vec![],
-            expected_revision: "0".to_owned().into(),
-            idempotency_key: trellis_protocol::model::IdKind::IdempotencyKey
-                .generate()
-                .parse()
-                .unwrap(),
+    let store = store_of(config).await;
+    let now = crate::clock::unix_now();
+    let admin = administrator_of(&store).await;
+    let person = create_user(&store, &admin, now).await;
+    let binding = trellis_protocol::SessionBinding::Native {
+        client_id: "moving-app".into(),
+        durable_dpop_jkt: "moving-key".into(),
+    };
+    let input = trellis_runtime_apis::types::StateRegisterRequest {
+        resource_name: "settings".to_owned().into(),
+        representation: trellis_runtime_apis::types::StateRepresentation {
+            version: 1.into(),
+            schema: trellis_runtime_apis::types::Bytes(br#"{"type":"object"}"#.to_vec()),
             extra: Default::default(),
-        };
-        store
-            .register_state(&person, &binding, &input, now)
-            .unwrap()
-            .unwrap();
-        let (resource, _) =
-            SqliteAuthorizationStore::state_namespace(&person, &binding, "settings").unwrap();
-        let key: String = store
-            .reader()
-            .unwrap()
-            .query_row(
-                "SELECT physical_id FROM auth_resources WHERE resource_id=?1",
-                [&resource],
-                |row| row.get(0),
-            )
-            .unwrap();
-        (person, key)
-    })
-    .await;
+        },
+        accepts: vec![],
+        expected_revision: "0".to_owned().into(),
+        idempotency_key: trellis_protocol::model::IdKind::IdempotencyKey
+            .generate()
+            .parse()
+            .unwrap(),
+        extra: Default::default(),
+    };
+    store
+        .register_state(&person, &binding, &input, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let (resource, _) =
+        PostgresAuthorizationStore::state_namespace(&person, &binding, "settings").unwrap();
+    let key: String = sqlx::query_scalar(
+        "SELECT physical_id FROM trellis_platform.resources WHERE resource_id = $1",
+    )
+    .bind(&resource)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
     let value = br#"{"value":"kept","representationVersion":1}"#.to_vec();
     crate::platform::state::open_store(&jetstream_of(config).await, config.jetstream_replicas())
         .await
@@ -542,17 +524,19 @@ async fn state_moves_only_from_and_into_a_bucket_that_keeps_it() {
 use super::super::installation_export::{apply, read_records, Outcome, Received};
 
 /// The Auth storage over `store`, sealing secrets with `key`.
-fn sealed(store: &Arc<SqliteAuthorizationStore>, key: u8) -> OAuthStorage {
-    OAuthStorage::open(Arc::clone(store), &[key; 32]).unwrap()
+async fn sealed(store: &Arc<PostgresAuthorizationStore>, key: u8) -> OAuthStorage {
+    OAuthStorage::open(Arc::clone(store), &[key; 32])
+        .await
+        .unwrap()
 }
 
 /// Another installation, set up with nothing but its own administrator and
 /// the fixture's API, whose `documents.read` capability tells people
 /// `read_grants`.
-fn destination(read_grants: &str) -> (tempfile::TempDir, OAuthStorage, String) {
+async fn destination(read_grants: &str) -> (tempfile::TempDir, OAuthStorage, String) {
     let directory = tempfile::tempdir().unwrap();
-    let store = Arc::new(open(&directory, SigningKey::from_bytes(&[43; 32])));
-    store.initialize_issuer(NOW).unwrap();
+    let store = Arc::new(open(&directory, SigningKey::from_bytes(&[43; 32])).await);
+    store.initialize_issuer(NOW).await.unwrap();
     let admin = store
         .initialize_administrator(
             "admin",
@@ -561,6 +545,7 @@ fn destination(read_grants: &str) -> (tempfile::TempDir, OAuthStorage, String) {
             None,
             NOW,
         )
+        .await
         .unwrap()
         .principal_id;
     accept(
@@ -569,15 +554,19 @@ fn destination(read_grants: &str) -> (tempfile::TempDir, OAuthStorage, String) {
         &SOURCE.replace("Sees contents.", read_grants),
         false,
         NOW,
-    );
-    (directory, sealed(&store, 8), admin)
+    )
+    .await;
+    (directory, sealed(&store, 8).await, admin)
 }
 
 /// What an export of `source` carries, as an import receives it.
-fn exported_records(source: &OAuthStorage, now: i64) -> Received {
+async fn exported_records(source: &OAuthStorage, now: i64) -> Received {
     let records = source
         .authority
-        .transaction(|connection| read_records(connection, source, now))
+        .transaction("test_read_records", |tx| {
+            Box::pin(async move { read_records(tx.conn(), source, now).await })
+        })
+        .await
         .unwrap();
     Received {
         meta: serde_json::json!({}),
@@ -590,10 +579,13 @@ fn exported_records(source: &OAuthStorage, now: i64) -> Received {
 }
 
 /// `received` imported into `destination`.
-fn imported(destination: &OAuthStorage, received: &Received) -> Outcome {
+async fn imported(destination: &OAuthStorage, received: &Received) -> Outcome {
     destination
         .authority
-        .transaction(|connection| apply(connection, destination, received, &[], NOW))
+        .transaction("test_apply_import", |tx| {
+            Box::pin(async move { apply(tx, destination, received, &[], NOW).await })
+        })
+        .await
         .unwrap()
 }
 
@@ -605,22 +597,8 @@ fn skipped(outcome: &Outcome, kind: &str, id: &str) -> bool {
         .any(|item| item["kind"] == kind && item["id"] == id)
 }
 
-/// A single value `sql` reads from `storage`'s database.
-fn read<T: rusqlite::types::FromSql>(
-    storage: &OAuthStorage,
-    sql: &str,
-    values: impl rusqlite::Params,
-) -> T {
-    storage
-        .authority
-        .reader()
-        .unwrap()
-        .query_row(sql, values, |row| row.get(0))
-        .unwrap()
-}
-
 /// Registers an OIDC provider for `issuer` on `store`, as `admin`.
-fn provider(store: &SqliteAuthorizationStore, admin: &str, issuer: &str) -> String {
+async fn provider(store: &PostgresAuthorizationStore, admin: &str, issuer: &str) -> String {
     let registration = super::super::lifecycle::OidcProviderRegistration {
         provider_id: trellis_protocol::model::IdKind::OidcProvider.generate(),
         issuer: issuer.into(),
@@ -632,15 +610,18 @@ fn provider(store: &SqliteAuthorizationStore, admin: &str, issuer: &str) -> Stri
         claim_freshness_seconds: 300,
         expected_revision: 0,
     };
+    let identity = mutation(admin, &registration);
     store
-        .transaction(|connection| {
-            store.register_oidc_provider_in_transaction(
-                connection,
-                &mutation(admin, &registration),
-                &registration,
-                NOW,
-            )
+        .transaction("test_register_oidc_provider", |tx| {
+            let registration = &registration;
+            let identity = &identity;
+            Box::pin(async move {
+                store
+                    .register_oidc_provider_in_transaction(tx, identity, registration, NOW)
+                    .await
+            })
         })
+        .await
         .unwrap();
     registration.provider_id
 }
@@ -650,11 +631,11 @@ fn provider(store: &SqliteAuthorizationStore, admin: &str, issuer: &str) -> Stri
 /// arrives with its role, and the provider arrives disabled, as it was. Only
 /// a mapping through a provider the old installation deleted, which the
 /// export does not have, stays behind and is reported.
-#[test]
-fn role_mappings_move_through_disabled_providers() {
-    let f = fixture();
-    let switched_off = provider(&f.store, &f.admin, "https://disabled.example.com/");
-    let gone = provider(&f.store, &f.admin, "https://deleted.example.com/");
+#[tokio::test]
+async fn role_mappings_move_through_disabled_providers() {
+    let f = fixture().await;
+    let switched_off = provider(&f.store, &f.admin, "https://disabled.example.com/").await;
+    let gone = provider(&f.store, &f.admin, "https://deleted.example.com/").await;
     let role = trellis_protocol::model::IdKind::Role.generate();
     policy(
         &f.store,
@@ -667,27 +648,27 @@ fn role_mappings_move_through_disabled_providers() {
             capabilities: vec![f.read.clone()],
         },
         NOW,
-    );
-    let mappings: Vec<String> = [&switched_off, &gone]
-        .into_iter()
-        .map(|provider| {
-            let mapping = trellis_protocol::model::IdKind::OidcRoleMapping.generate();
-            policy(
-                &f.store,
-                &f.admin,
-                PolicyMutation::OidcMappingPut {
-                    mapping_id: mapping.clone(),
-                    provider_id: provider.clone(),
-                    claim_name: "/groups".into(),
-                    claim_value: "readers".into(),
-                    role_ids: vec![role.clone()],
-                    expected_revision: 0,
-                },
-                NOW,
-            );
-            mapping
-        })
-        .collect();
+    )
+    .await;
+    let mut mappings = Vec::new();
+    for provider in [&switched_off, &gone] {
+        let mapping = trellis_protocol::model::IdKind::OidcRoleMapping.generate();
+        policy(
+            &f.store,
+            &f.admin,
+            PolicyMutation::OidcMappingPut {
+                mapping_id: mapping.clone(),
+                provider_id: provider.clone(),
+                claim_name: "/groups".into(),
+                claim_value: "readers".into(),
+                role_ids: vec![role.clone()],
+                expected_revision: 0,
+            },
+            NOW,
+        )
+        .await;
+        mappings.push(mapping);
+    }
     for (provider, delete) in [(&switched_off, false), (&gone, true)] {
         let request = trellis_runtime_apis::__types::trellis::AuthOIDCProviderMutationRequest {
             provider_id: provider.parse().unwrap(),
@@ -700,30 +681,55 @@ fn role_mappings_move_through_disabled_providers() {
         };
         let identity = mutation(&f.admin, &request);
         if delete {
-            super::super::rpc_users::delete_provider(&f.store, &identity, &request, NOW)
+            super::super::rpc_users::delete_provider(&f.store, &identity, &request, NOW).await
         } else {
-            super::super::rpc_users::disable_provider(&f.store, &identity, &request, NOW)
+            super::super::rpc_users::disable_provider(&f.store, &identity, &request, NOW).await
         }
         .unwrap();
     }
 
-    let source = sealed(&f.store, 7);
-    let (_directory, target, _) = destination("Sees contents.");
-    let outcome = imported(&target, &exported_records(&source, NOW));
+    let source = sealed(&f.store, 7).await;
+    let (_directory, target, _) = destination("Sees contents.").await;
+    let outcome = imported(&target, &exported_records(&source, NOW).await).await;
 
-    let state: String = read(
-        &target,
-        "SELECT state FROM auth_oidc_providers WHERE provider_id=?1",
-        [&switched_off],
-    );
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM trellis_platform.oidc_providers WHERE provider_id = $1",
+    )
+    .bind(&switched_off)
+    .fetch_one(target.authority.pool())
+    .await
+    .unwrap();
     assert_eq!(state, "disabled");
-    let mapped = |mapping: &str| -> i64 {
-        read(
-            &target,
-            "SELECT count(*) FROM auth_oidc_mapping_roles m JOIN auth_oidc_role_mappings o \
-            ON o.mapping_id=m.mapping_id WHERE m.mapping_id=?1 AND m.role_id=?2",
-            [mapping, role.as_str()],
-        )
+    let all_mappings: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT role_mappings_json FROM trellis_platform.oidc_providers")
+            .fetch_all(target.authority.pool())
+            .await
+            .unwrap();
+    let mapped = |mapping: &str| -> usize {
+        all_mappings
+            .iter()
+            .filter_map(|value| value.as_array())
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .get("mappingId")
+                    .or_else(|| entry.get("mapping_id"))
+                    .and_then(|v| v.as_str())
+                    == Some(mapping)
+            })
+            .filter(|entry| {
+                entry
+                    .get("roles")
+                    .or_else(|| entry.get("roleIds"))
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|roles| {
+                        roles.iter().any(|r| {
+                            r.as_str() == Some(role.as_str())
+                                || r.get("roleId").and_then(|v| v.as_str()) == Some(role.as_str())
+                        })
+                    })
+            })
+            .count()
     };
     assert_eq!(mapped(&mappings[0]), 1);
     assert!(
@@ -744,11 +750,11 @@ fn role_mappings_move_through_disabled_providers() {
 /// role's capability that the old catalog no longer has, stay behind, even
 /// where the new installation's catalog has that capability: the import
 /// cannot bring back what the old installation no longer gives.
-#[test]
-fn only_access_the_source_still_honours_moves() {
-    let f = fixture();
-    let later = create_user(&f.store, &f.admin, NOW);
-    let member = create_user(&f.store, &f.admin, NOW);
+#[tokio::test]
+async fn only_access_the_source_still_honours_moves() {
+    let f = fixture().await;
+    let later = create_user(&f.store, &f.admin, NOW).await;
+    let member = create_user(&f.store, &f.admin, NOW).await;
     policy(
         &f.store,
         &f.admin,
@@ -759,7 +765,8 @@ fn only_access_the_source_still_honours_moves() {
             expires_at: Some(NOW + 10),
         },
         NOW,
-    );
+    )
+    .await;
     let role = trellis_protocol::model::IdKind::Role.generate();
     policy(
         &f.store,
@@ -772,7 +779,8 @@ fn only_access_the_source_still_honours_moves() {
             capabilities: vec![f.read.clone(), f.write.clone()],
         },
         NOW,
-    );
+    )
+    .await;
     for (principal, expires_at) in [(&f.principal, None), (&member, Some(NOW + 10))] {
         policy(
             &f.store,
@@ -784,7 +792,8 @@ fn only_access_the_source_still_honours_moves() {
                 expires_at,
             },
             NOW,
-        );
+        )
+        .await;
     }
     // The old installation's next build of the API no longer has
     // `documents.write`; grants and role capabilities that name it remain
@@ -797,11 +806,11 @@ fn only_access_the_source_still_honours_moves() {
         )
         .replace(" capability documents.write;", "");
     assert_ne!(narrowed, SOURCE);
-    accept(&f.store, &f.admin, &narrowed, true, NOW + 1);
+    accept(&f.store, &f.admin, &narrowed, true, NOW + 1).await;
 
-    let source = sealed(&f.store, 7);
-    let (_directory, target, _) = destination("Sees contents.");
-    let outcome = imported(&target, &exported_records(&source, NOW + 20));
+    let source = sealed(&f.store, 7).await;
+    let (_directory, target, _) = destination("Sees contents.").await;
+    let outcome = imported(&target, &exported_records(&source, NOW + 20).await).await;
     assert!(
         outcome
             .created
@@ -810,41 +819,52 @@ fn only_access_the_source_still_honours_moves() {
         "{:?}",
         outcome.created
     );
-    let granted = |principal: &str, capability: &str| -> bool {
-        read(
-            &target,
-            "SELECT EXISTS(SELECT 1 FROM auth_direct_capabilities \
-            WHERE principal_id=?1 AND capability_id=?2)",
-            [principal, capability],
-        )
+    let granted = |principal: &str, capability: &str| {
+        let pool = target.authority.pool().clone();
+        let principal = principal.to_owned();
+        let capability = capability.to_owned();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM trellis_platform.direct_capabilities \
+                 WHERE principal_id = $1 AND capability_id = $2)",
+            )
+            .bind(&principal)
+            .bind(&capability)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
     };
-    assert!(granted(&f.principal, &f.read));
-    assert!(!granted(&f.principal, &f.write));
-    assert!(!granted(&later, &f.read));
-    let role_gives: Vec<String> = target
-        .authority
-        .reader()
-        .unwrap()
-        .prepare(
-            "SELECT rc.capability_id FROM auth_role_capabilities rc JOIN auth_roles r \
-            ON r.role_id=rc.role_id AND r.identity_generation=rc.role_generation \
-            WHERE r.role_id=?1 AND r.state='active' ORDER BY rc.capability_id",
-        )
-        .unwrap()
-        .query_map([&role], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
+    assert!(granted(&f.principal, &f.read).await);
+    assert!(!granted(&f.principal, &f.write).await);
+    assert!(!granted(&later, &f.read).await);
+    let role_gives: Vec<String> = sqlx::query_scalar(
+        "SELECT cap FROM trellis_platform.roles r, unnest(r.capability_ids) AS cap \
+         WHERE r.role_id = $1 AND r.state = 'active' ORDER BY cap",
+    )
+    .bind(&role)
+    .fetch_all(target.authority.pool())
+    .await
+    .unwrap();
     assert_eq!(role_gives, vec![f.read.clone()]);
-    let holds_role = |principal: &str| -> bool {
-        read(
-            &target,
-            "SELECT EXISTS(SELECT 1 FROM auth_role_assignments WHERE principal_id=?1 AND role_id=?2)",
-            [principal, role.as_str()],
-        )
+    let holds_role = |principal: &str| {
+        let pool = target.authority.pool().clone();
+        let principal = principal.to_owned();
+        let role = role.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM trellis_platform.role_assignments \
+                 WHERE principal_id = $1 AND role_id = $2)",
+            )
+            .bind(&principal)
+            .bind(&role)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
     };
-    assert!(holds_role(&f.principal));
-    assert!(!holds_role(&member));
+    assert!(holds_role(&f.principal).await);
+    assert!(!holds_role(&member).await);
 }
 
 /// Consent follows what a capability grants. A person's remembered answer
@@ -852,23 +872,31 @@ fn only_access_the_source_still_honours_moves() {
 /// old one did; where the new installation's wording of what it grants
 /// differs, the answer stays behind, reported, and the person is asked
 /// again there.
-#[test]
-fn consent_moves_only_where_the_new_installation_asks_the_same() {
-    let f = fixture();
-    let source = sealed(&f.store, 7);
-    let (_directory, target, _) = destination("Sees and copies contents.");
-    let outcome = imported(&target, &exported_records(&source, NOW));
+#[tokio::test]
+async fn consent_moves_only_where_the_new_installation_asks_the_same() {
+    let f = fixture().await;
+    let source = sealed(&f.store, 7).await;
+    let (_directory, target, _) = destination("Sees and copies contents.").await;
+    let outcome = imported(&target, &exported_records(&source, NOW).await).await;
 
-    let remembered = |capability: &str| -> bool {
-        read(
-            &target,
-            "SELECT EXISTS(SELECT 1 FROM auth_remembered_consent \
-            WHERE principal_id=?1 AND client_id='native-client' AND capability_id=?2)",
-            [f.principal.as_str(), capability],
-        )
+    let remembered = |capability: &str| {
+        let pool = target.authority.pool().clone();
+        let principal = f.principal.clone();
+        let capability = capability.to_owned();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM trellis_platform.remembered_consent \
+                 WHERE principal_id = $1 AND client_id = 'native-client' AND capability_id = $2)",
+            )
+            .bind(&principal)
+            .bind(&capability)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
     };
-    assert!(remembered(&f.write));
-    assert!(!remembered(&f.read));
+    assert!(remembered(&f.write).await);
+    assert!(!remembered(&f.read).await);
     assert!(
         skipped(
             &outcome,
@@ -894,9 +922,12 @@ async fn a_misshapen_export_is_refused_naming_where() {
         started_installation(&directory.path().join("source"), &ports[..4]).await;
     let (target, _target_broker) =
         started_installation(&directory.path().join("target"), &ports[4..]).await;
-    let person = with_store(&source, |store| {
-        create_user(store, &administrator_of(store), crate::clock::unix_now())
-    })
+    let source_store = store_of(&source).await;
+    let person = create_user(
+        &source_store,
+        &administrator_of(&source_store).await,
+        crate::clock::unix_now(),
+    )
     .await;
     let entries = export_entries(&exported(&source).await);
     // The export's entries with `entry` replaced by `document`.

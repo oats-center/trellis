@@ -1,15 +1,11 @@
-//! Typed account adapters over Auth's authoritative SQLite aggregates.
+//! Typed account adapters over Auth's authoritative PostgreSQL aggregates.
 
-use super::sqlite::timestamp;
-use super::Administration;
-use crate::platform::auth::blocking;
-use crate::platform::auth::rpc::requested_id;
 use std::sync::Arc;
-use trellis_protocol::model::IdKind;
 
-use crate::platform::auth::sqlite::Connection;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
-use rusqlite::{params, OptionalExtension};
+use serde_json::Value;
+use sqlx::PgConnection;
+use trellis_protocol::model::IdKind;
 use trellis_rs::generated::ParticipantDescriptor;
 use trellis_runtime_apis::{
     __types::{trellis::*, CursorPage, CursorPageInfo, CursorQuery},
@@ -17,17 +13,17 @@ use trellis_runtime_apis::{
 };
 
 use super::{
-    policy::apply_policy_in_transaction,
-    revocation::EnforcementScope,
-    rpc::{caller, mutation, rpc_error},
-    sqlite::{changed_since, digest},
-    AuthError, Mutation, PolicyMutation, SqliteAuthorizationStore,
+    policy::{apply_policy_in_transaction, StoredOidcRoleMapping},
+    postgres::{changed_since, digest, timestamp, PgTx, DEFAULT_TENANT_ID},
+    revocation::{enqueue_scope, EnforcementScope},
+    rpc::{caller, mutation, requested_id, rpc_error},
+    Administration, AuthError, Mutation, PolicyMutation, PostgresAuthorizationStore,
 };
 
 /// Register account/profile and configured upstream-provider management routes.
 pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
     provider: &mut Provider<'_, P>,
-    store: Arc<SqliteAuthorizationStore>,
+    store: Arc<PostgresAuthorizationStore>,
 ) {
     let users = Arc::clone(&store);
     provider.register_users_get(move |context, input| {
@@ -35,20 +31,20 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
         async move {
             let actor = caller(&context, None).map_err(rpc_error)?;
             let delegated = caller(&context, Some(Administration::ManageAccounts)).is_ok();
-            blocking(move || {
-                store.transaction(|connection| {
-                    let administrative = directory_account_access(connection, &actor, delegated)?;
-                    Ok(AuthUserGetResponse {
-                        user: read_user(
-                            &store,
-                            connection,
-                            &requested_id(&input.user_id, &[IdKind::User])?,
-                            administrative,
-                        )?,
-                        extra: Default::default(),
-                    })
+            async {
+                let mut conn = store.pool().acquire().await?;
+                let administrative = directory_account_access(&mut conn, &actor, delegated).await?;
+                Ok::<_, AuthError>(AuthUserGetResponse {
+                    user: read_user(
+                        &store,
+                        &mut conn,
+                        &requested_id(&input.user_id, &[IdKind::User])?,
+                        administrative,
+                    )
+                    .await?,
+                    extra: Default::default(),
                 })
-            })
+            }
             .await
             .map_err(rpc_error)
         }
@@ -59,16 +55,16 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
         async move {
             let actor =
                 caller(&context, Some(Administration::ManageAccounts)).map_err(rpc_error)?;
-            blocking(move || {
-                store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManageAccounts,
-                    )?;
-                    find_user(&store, connection, &input)
-                })
-            })
+            async {
+                let mut conn = store.pool().acquire().await?;
+                PostgresAuthorizationStore::require_administration(
+                    &mut conn,
+                    &actor,
+                    Administration::ManageAccounts,
+                )
+                .await?;
+                find_user(&store, &mut conn, &input).await
+            }
             .await
             .map_err(rpc_error)
         }
@@ -78,14 +74,13 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
         let store = Arc::clone(&users);
         async move {
             let actor = caller(&context, None).map_err(rpc_error)?;
-            blocking(move || {
-                store.transaction(|connection| {
-                    Ok(AuthUserGetResponse {
-                        user: read_user(&store, connection, &actor, true)?,
-                        extra: Default::default(),
-                    })
+            async {
+                let mut conn = store.pool().acquire().await?;
+                Ok::<_, AuthError>(AuthUserGetResponse {
+                    user: read_user(&store, &mut conn, &actor, true).await?,
+                    extra: Default::default(),
                 })
-            })
+            }
             .await
             .map_err(rpc_error)
         }
@@ -103,11 +98,9 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
                         &input,
                     )
                     .map_err(rpc_error)?;
-                    blocking(move || {
-                        $operation(&store, &identity, &input, crate::clock::unix_now())
-                    })
-                    .await
-                    .map_err(rpc_error)
+                    $operation(&store, &identity, &input, crate::clock::unix_now())
+                        .await
+                        .map_err(rpc_error)
                 }
             });
         }};
@@ -118,7 +111,7 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
         async move {
             let identity =
                 mutation(&context, &input.idempotency_key, None, &input).map_err(rpc_error)?;
-            blocking(move || create_user(&store, &identity, &input, crate::clock::unix_now()))
+            create_user(&store, &identity, &input, crate::clock::unix_now())
                 .await
                 .map_err(rpc_error)
         }
@@ -141,7 +134,7 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
         async move {
             let identity =
                 mutation(&context, &input.idempotency_key, None, &input).map_err(rpc_error)?;
-            blocking(move || update_profile(&store, &identity, &input, crate::clock::unix_now()))
+            update_profile(&store, &identity, &input, crate::clock::unix_now())
                 .await
                 .map_err(rpc_error)
         }
@@ -167,9 +160,12 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
         let store = Arc::clone(&links);
         async move {
             caller(&context, None).map_err(rpc_error)?;
-            blocking(move || store.read(read_link_providers))
-                .await
-                .map_err(rpc_error)
+            async {
+                let mut conn = store.pool().acquire().await?;
+                read_link_providers(&mut conn).await
+            }
+            .await
+            .map_err(rpc_error)
         }
     });
     let identities = Arc::clone(&store);
@@ -177,9 +173,10 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
         let store = Arc::clone(&identities);
         async move {
             let actor = caller(&context, None).map_err(rpc_error)?;
-            blocking(move || {
-                store.transaction(|connection| read_identities(connection, &actor, &input))
-            })
+            async {
+                let mut conn = store.pool().acquire().await?;
+                read_identities(&mut conn, &actor, &input).await
+            }
             .await
             .map_err(rpc_error)
         }
@@ -190,7 +187,7 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
         async move {
             let identity =
                 mutation(&context, &input.idempotency_key, None, &input).map_err(rpc_error)?;
-            blocking(move || unlink_identity(&store, &identity, &input, crate::clock::unix_now()))
+            unlink_identity(&store, &identity, &input, crate::clock::unix_now())
                 .await
                 .map_err(rpc_error)
         }
@@ -201,41 +198,41 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
         let store = Arc::clone(&mappings);
         async move {
             let actor = caller(&context, Some(Administration::ManageRoles)).map_err(rpc_error)?;
-            blocking(move || {
-                store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManageRoles,
-                    )?;
-                    let (cursor, limit) = page_bounds(input.page.as_ref())?;
-                    let mut statement = connection.prepare(
-                        "SELECT mapping_id FROM auth_oidc_role_mappings \
-                        WHERE provider_id=?1 \
-                        AND mapping_id>?2 ORDER BY mapping_id \
-                        LIMIT ?3",
-                    )?;
-                    let mut ids = statement
-                        .query_map(
-                            params![
-                                requested_id(&input.provider_id, &[IdKind::OidcProvider])?,
-                                cursor,
-                                limit + 1
-                            ],
-                            |row| row.get::<_, String>(0),
-                        )?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    let next_cursor = (ids.len() > limit).then(|| ids[limit - 1].clone());
-                    ids.truncate(limit);
-                    Ok(CursorPage {
-                        items: ids
-                            .iter()
-                            .map(|id| read_mapping(connection, id))
-                            .collect::<Result<Vec<_>, _>>()?,
-                        page: CursorPageInfo { next_cursor },
-                    })
+            async {
+                let mut conn = store.pool().acquire().await?;
+                PostgresAuthorizationStore::require_administration(
+                    &mut conn,
+                    &actor,
+                    Administration::ManageRoles,
+                )
+                .await?;
+                let (cursor, limit) = page_bounds(input.page.as_ref())?;
+                let provider_id = requested_id(&input.provider_id, &[IdKind::OidcProvider])?;
+                let mappings_json: Option<Value> = sqlx::query_scalar(
+                    "SELECT role_mappings_json FROM trellis_platform.oidc_providers \
+                     WHERE provider_id = $1",
+                )
+                .bind(&provider_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+                let mut stored: Vec<StoredOidcRoleMapping> = mappings_json
+                    .map(serde_json::from_value)
+                    .transpose()?
+                    .unwrap_or_default();
+                stored.retain(|m| m.mapping_id.as_str() > cursor);
+                stored.sort_by(|a, b| a.mapping_id.cmp(&b.mapping_id));
+                let next_cursor =
+                    (stored.len() > limit).then(|| stored[limit - 1].mapping_id.clone());
+                stored.truncate(limit);
+                let items = stored
+                    .into_iter()
+                    .map(|m| stored_mapping_to_api(&provider_id, m))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok::<_, AuthError>(CursorPage {
+                    items,
+                    page: CursorPageInfo { next_cursor },
                 })
-            })
+            }
             .await
             .map_err(rpc_error)
         }
@@ -251,7 +248,7 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            blocking(move || delete_mapping(&store, &identity, &input, crate::clock::unix_now()))
+            delete_mapping(&store, &identity, &input, crate::clock::unix_now())
                 .await
                 .map_err(rpc_error)
         }
@@ -268,11 +265,9 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
                 .verified_request()
                 .and_then(|request| request.caller().login_session_id.clone())
                 .ok_or_else(|| rpc_error(AuthError::Denied))?;
-            blocking(move || {
-                change_password(&store, &identity, &input, &login, crate::clock::unix_now())
-            })
-            .await
-            .map_err(rpc_error)
+            change_password(&store, &identity, &input, &login, crate::clock::unix_now())
+                .await
+                .map_err(rpc_error)
         }
     });
     let providers = Arc::clone(&store);
@@ -281,22 +276,23 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
         async move {
             let actor =
                 caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
-            blocking(move || {
-                store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManagePrincipals,
-                    )?;
-                    Ok(AuthOIDCProviderGetResponse {
-                        provider: read_provider(
-                            connection,
-                            &requested_id(&input.provider_id, &[IdKind::OidcProvider])?,
-                        )?,
-                        extra: Default::default(),
-                    })
+            async {
+                let mut conn = store.pool().acquire().await?;
+                PostgresAuthorizationStore::require_administration(
+                    &mut conn,
+                    &actor,
+                    Administration::ManagePrincipals,
+                )
+                .await?;
+                Ok::<_, AuthError>(AuthOIDCProviderGetResponse {
+                    provider: read_provider(
+                        &mut conn,
+                        &requested_id(&input.provider_id, &[IdKind::OidcProvider])?,
+                    )
+                    .await?,
+                    extra: Default::default(),
                 })
-            })
+            }
             .await
             .map_err(rpc_error)
         }
@@ -306,16 +302,16 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
         async move {
             let actor =
                 caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
-            blocking(move || {
-                store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManagePrincipals,
-                    )?;
-                    read_providers(connection, &input)
-                })
-            })
+            async {
+                let mut conn = store.pool().acquire().await?;
+                PostgresAuthorizationStore::require_administration(
+                    &mut conn,
+                    &actor,
+                    Administration::ManagePrincipals,
+                )
+                .await?;
+                read_providers(&mut conn, &input).await
+            }
             .await
             .map_err(rpc_error)
         }
@@ -340,16 +336,13 @@ pub(crate) fn register_user_provider_rpc<P: ParticipantDescriptor>(
                 .caller()
                 .authorization_session_id
                 .clone();
-            blocking(move || {
-                super::oauth::account::create_reset_with_cells(
-                    engine.server.store(),
-                    engine.tenant_cells(),
-                    &identity,
-                    &input,
-                    &requester_session,
-                    crate::clock::unix_now(),
-                )
-            })
+            super::oauth::account::create_reset(
+                engine.server.store(),
+                &identity,
+                &input,
+                &requester_session,
+                crate::clock::unix_now(),
+            )
             .await
             .map_err(rpc_error)
         }
@@ -360,14 +353,12 @@ pub(crate) fn register_user_provider_rpc<P: ParticipantDescriptor>(
         async move {
             let identity =
                 mutation(&context, &input.idempotency_key, None, &input).map_err(rpc_error)?;
-            blocking(move || {
-                super::oauth::account::create_link(
-                    engine.server.store(),
-                    &identity,
-                    &input,
-                    crate::clock::unix_now(),
-                )
-            })
+            super::oauth::account::create_link(
+                engine.server.store(),
+                &identity,
+                &input,
+                crate::clock::unix_now(),
+            )
             .await
             .map_err(rpc_error)
         }
@@ -407,22 +398,15 @@ pub(super) async fn put_oidc_provider(
     now: i64,
 ) -> Result<AuthOIDCProviderGetResponse, AuthError> {
     let audit = serde_json::json!({"requestDigest": identity.request_digest});
-    let recorded = {
-        let (storage, recorded_identity) = (
-            storage.clone(),
-            Mutation {
-                request_digest: digest(&audit)?,
-                ..identity.clone()
-            },
-        );
-        blocking(move || {
-            storage
-                .authority
-                .recorded(&recorded_identity, "rpc.oidcProviders.put")
-        })
-        .await?
+    let recorded_identity = Mutation {
+        request_digest: digest(&audit)?,
+        ..identity.clone()
     };
-    if let Some(recorded) = recorded {
+    if let Some(recorded) = storage
+        .authority
+        .recorded(&recorded_identity, "rpc.oidcProviders.put")
+        .await?
+    {
         return Ok(recorded);
     }
     let pin = super::oauth::oidc::issuer_pin(
@@ -431,12 +415,12 @@ pub(super) async fn put_oidc_provider(
         input.expected_revision.0 == 0,
     )
     .await?;
-    blocking(move || put_provider(&storage, &identity, &input, pin, now)).await
+    put_provider(&storage, &identity, &input, pin, now).await
 }
 
 /// Stores a provider Put. `pin` is the issuer certificate decision
 /// [`super::oauth::oidc::issuer_pin`] reached for the same input.
-pub(super) fn put_provider(
+pub(super) async fn put_provider(
     storage: &super::OAuthStorage,
     identity: &Mutation,
     input: &AuthOIDCProviderPutRequest,
@@ -537,102 +521,109 @@ pub(super) fn put_provider(
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_else(|| IdKind::OidcProvider.generate());
-    storage.authority.mutate(
-        &safe_identity,
-        "rpc.oidcProviders.put",
-        &audit,
-        now,
-        |connection| {
-            let sealed = input
-                .client_secret
-                .as_ref()
-                .map(|secret| {
-                    storage
-                        .seal_upstream_client_secret(&provider, secret)
-                        .map_err(|_| AuthError::Unavailable)
-                })
-                .transpose()?;
-            let previous = connection
-                .query_row(
-                    "SELECT sealed_client_secret,state,issuer_certificate \
-                    FROM auth_oidc_providers \
-                    WHERE provider_id=?1",
-                    [&provider],
-                    |row| {
-                        Ok((
-                            row.get::<_, Option<Vec<u8>>>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, Option<Vec<u8>>>(2)?,
-                        ))
-                    },
+    let parameters = parameters.to_vec();
+    let storage_for_tx = storage.clone();
+    storage
+        .authority
+        .mutate("rpc.oidcProviders.put", &safe_identity, &audit, now, |tx| {
+            let storage = storage_for_tx.clone();
+            let identity = identity.clone();
+            let input = input.clone();
+            let provider = provider.clone();
+            let parameters = parameters.clone();
+            let pin = pin.clone();
+            Box::pin(async move {
+                let sealed = input
+                    .client_secret
+                    .as_ref()
+                    .map(|secret| {
+                        storage
+                            .seal_upstream_client_secret(&provider, secret)
+                            .map_err(|_| AuthError::Unavailable)
+                    })
+                    .transpose()?;
+                type PreviousOidcRow = (Option<Vec<u8>>, String, Option<Vec<u8>>);
+                let previous: Option<PreviousOidcRow> = sqlx::query_as(
+                    "SELECT sealed_client_secret, state, issuer_certificate \
+                     FROM trellis_platform.oidc_providers \
+                     WHERE provider_id = $1",
                 )
-                .optional()?;
-            if previous
-                .as_ref()
-                .is_some_and(|(_, state, _)| state == "deleted")
-            {
-                return Err(AuthError::Invalid(format!(
-                    "OIDC provider {provider} is deleted; add a new provider instead"
-                )));
-            }
-            let (previous_secret, previous_certificate) = previous
-                .map(|(secret, _, certificate)| (secret, certificate))
-                .unwrap_or_default();
-            let registration = super::lifecycle::OidcProviderRegistration {
-                provider_id: provider.clone(),
-                issuer: input.issuer.clone(),
-                display_name: input.title.to_string(),
-                client_id: input.client_id.clone(),
-                sealed_client_secret: sealed.or(previous_secret),
-                issuer_certificate: match &pin {
-                    super::oauth::oidc::IssuerPin::Keep => previous_certificate,
-                    super::oauth::oidc::IssuerPin::Remove => None,
-                    super::oauth::oidc::IssuerPin::Set(certificate) => Some(certificate.clone()),
-                },
-                config: serde_json::json!({
-                    "scopes": input.scopes,
-                    "roleClaim": input.role_claim,
-                    "promptAfterSignOut": input
-                        .prompt_after_sign_out
-                        .clone()
-                        .unwrap_or(AuthOIDCSignOutPrompt::Login),
-                    "authorizationParameters": parameters,
-                }),
-                claim_freshness_seconds: input.claim_freshness_seconds.0,
-                expected_revision: input.expected_revision.0,
-            };
-            let registration_identity = Mutation {
-                request_digest: digest(&registration)?,
-                ..identity.clone()
-            };
-            storage.authority.register_oidc_provider_in_transaction(
-                connection,
-                &registration_identity,
-                &registration,
-                now,
-            )?;
-            Ok(AuthOIDCProviderGetResponse {
-                provider: read_provider(connection, &provider)?,
-                extra: Default::default(),
+                .bind(&provider)
+                .fetch_optional(tx.conn())
+                .await?;
+                if previous
+                    .as_ref()
+                    .is_some_and(|(_, state, _)| state == "deleted")
+                {
+                    return Err(AuthError::Invalid(format!(
+                        "OIDC provider {provider} is deleted; add a new provider instead"
+                    )));
+                }
+                let (previous_secret, previous_certificate) = previous
+                    .map(|(secret, _, certificate)| (secret, certificate))
+                    .unwrap_or_default();
+                let registration = super::lifecycle::OidcProviderRegistration {
+                    provider_id: provider.clone(),
+                    issuer: input.issuer.clone(),
+                    display_name: input.title.to_string(),
+                    client_id: input.client_id.clone(),
+                    sealed_client_secret: sealed.or(previous_secret),
+                    issuer_certificate: match &pin {
+                        super::oauth::oidc::IssuerPin::Keep => previous_certificate,
+                        super::oauth::oidc::IssuerPin::Remove => None,
+                        super::oauth::oidc::IssuerPin::Set(certificate) => {
+                            Some(certificate.clone())
+                        }
+                    },
+                    config: serde_json::json!({
+                        "scopes": input.scopes,
+                        "roleClaim": input.role_claim,
+                        "promptAfterSignOut": input
+                            .prompt_after_sign_out
+                            .clone()
+                            .unwrap_or(AuthOIDCSignOutPrompt::Login),
+                        "authorizationParameters": parameters,
+                    }),
+                    claim_freshness_seconds: input.claim_freshness_seconds.0,
+                    expected_revision: input.expected_revision.0,
+                };
+                let registration_identity = Mutation {
+                    request_digest: digest(&registration)?,
+                    ..identity.clone()
+                };
+                storage
+                    .authority
+                    .register_oidc_provider_in_transaction(
+                        tx,
+                        &registration_identity,
+                        &registration,
+                        now,
+                    )
+                    .await?;
+                tx.mark_oidc_changed();
+                Ok(AuthOIDCProviderGetResponse {
+                    provider: read_provider(tx.conn(), &provider).await?,
+                    extra: Default::default(),
+                })
             })
-        },
-    )
+        })
+        .await
 }
 
 /// The providers `Users.IdentityLink.Create` accepts, by name.
-pub(super) fn read_link_providers(
-    connection: &Connection,
+pub(super) async fn read_link_providers(
+    conn: &mut PgConnection,
 ) -> Result<AuthIdentityLinkProvidersResponse, AuthError> {
-    let mut statement = connection.prepare(
-        "SELECT provider_id,display_name FROM auth_oidc_providers \
-        WHERE state='active' ORDER BY display_name,provider_id",
-    )?;
-    let providers = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .map(|row| {
-            let (provider, title) = row?;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT provider_id, display_name FROM trellis_platform.oidc_providers \
+         WHERE state = 'active' \
+         ORDER BY display_name, provider_id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let providers = rows
+        .into_iter()
+        .map(|(provider, title)| {
             Ok(AuthIdentityLinkProvider {
                 provider_id: provider.parse().map_err(|_| AuthError::Unavailable)?,
                 title,
@@ -646,43 +637,33 @@ pub(super) fn read_link_providers(
     })
 }
 
-pub(super) fn read_identities(
-    connection: &Connection,
+pub(super) async fn read_identities(
+    conn: &mut PgConnection,
     actor: &str,
     input: &AuthPageRequest,
 ) -> Result<AuthUserIdentitiesListResponse, AuthError> {
     let (cursor, limit) = page_bounds(input.page.as_ref())?;
-    let mut statement = connection.prepare(
-        "SELECT i.identity_id,i.provider,o.issuer,i.provider_subject,i.linked_at \
-        FROM auth_provider_identities i \
-        JOIN auth_oidc_providers o ON o.provider_id=i.provider \
-        WHERE i.principal_id=?1 \
-        AND i.identity_id>?2 \
-        AND (?3 IS NULL OR instr(lower(i.provider_subject),lower(?3))>0 \
-        OR instr(lower(o.display_name),lower(?3))>0) \
-        ORDER BY i.identity_id \
-        LIMIT ?4",
-    )?;
-    let mut items = statement
-        .query_map(
-            params![
-                actor,
-                cursor,
-                input.search.as_ref().map(|value| value.as_ref()),
-                limit + 1
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            },
-        )?
-        .map(|row| {
-            let (identity, provider, issuer, subject, linked) = row?;
+    let rows: Vec<(String, String, String, String, i64)> = sqlx::query_as(
+        "SELECT i.identity_id, i.provider, o.issuer, i.provider_subject, i.linked_at \
+         FROM trellis_platform.provider_identities i \
+         JOIN trellis_platform.oidc_providers o ON o.provider_id = i.provider \
+         WHERE i.principal_id = $1 \
+           AND i.identity_id > $2 \
+           AND ($3::TEXT IS NULL \
+             OR strpos(lower(i.provider_subject), lower($3)) > 0 \
+             OR strpos(lower(o.display_name), lower($3)) > 0) \
+         ORDER BY i.identity_id \
+         LIMIT $4",
+    )
+    .bind(actor)
+    .bind(cursor)
+    .bind(input.search.as_deref())
+    .bind((limit + 1) as i64)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut items = rows
+        .into_iter()
+        .map(|(identity, provider, issuer, subject, linked)| {
             Ok(AuthUserIdentity {
                 identity_id: identity.parse().map_err(|_| AuthError::Unavailable)?,
                 provider_id: provider.parse().map_err(|_| AuthError::Unavailable)?,
@@ -701,93 +682,96 @@ pub(super) fn read_identities(
     })
 }
 
-pub(super) fn unlink_identity(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn unlink_identity(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthUserIdentityUnlinkRequest,
     now: i64,
 ) -> Result<AuthMutationResult, AuthError> {
-    store.mutate(
-        identity,
-        "rpc.userIdentities.unlink",
-        input,
-        now,
-        |connection| {
-            let (provider, subject): (String, String) = connection
-                .query_row(
-                    "SELECT provider,provider_subject \
-                    FROM auth_provider_identities \
-                    WHERE identity_id=?1 \
-                    AND principal_id=?2 \
-                    AND provider!='local'",
-                    params![
-                        requested_id(&input.identity_id, &[IdKind::LinkedSignIn])?,
-                        identity.actor
-                    ],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+    let store_for_tx = store.clone();
+    store
+        .mutate("rpc.userIdentities.unlink", identity, input, now, |tx| {
+            let store = store_for_tx.clone();
+            let identity = identity.clone();
+            let input = input.clone();
+            Box::pin(async move {
+                let identity_id = requested_id(&input.identity_id, &[IdKind::LinkedSignIn])?;
+                let row: Option<(String, String)> = sqlx::query_as(
+                    "SELECT provider, provider_subject \
+                     FROM trellis_platform.provider_identities \
+                     WHERE identity_id = $1 \
+                       AND principal_id = $2 \
+                       AND provider != 'local'",
                 )
-                .optional()?
-                .ok_or_else(|| {
+                .bind(&identity_id)
+                .bind(&identity.actor)
+                .fetch_optional(tx.conn())
+                .await?;
+                let (provider, subject) = row.ok_or_else(|| {
                     AuthError::NotFound(format!(
                         "your account has no OIDC sign-in {}",
                         input.identity_id
                     ))
                 })?;
-            let protected: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 \
-                FROM auth_bootstrap_administrator \
-                WHERE principal_id=?1)",
-                [&identity.actor],
-                |row| row.get(0),
-            )?;
-            if protected {
-                return Err(AuthError::Invalid(
-                    "the default administrator's OIDC sign-ins cannot be disconnected".into(),
-                ));
-            }
-            remove_identity(
-                store,
-                connection,
-                identity,
-                &identity.actor,
-                &requested_id(&input.identity_id, &[IdKind::LinkedSignIn])?,
-                (&provider, &subject),
-                now,
-            )?;
-            Ok(AuthMutationResult {
-                revision: AuthRevision(1.into()),
-                enforcement: None,
-                extra: Default::default(),
+                let protected: bool = sqlx::query_scalar(
+                    "SELECT COALESCE(bootstrap_admin_principal_id = $1, FALSE) \
+                     FROM trellis_platform.installation \
+                     WHERE id = 1",
+                )
+                .bind(&identity.actor)
+                .fetch_one(tx.conn())
+                .await?;
+                if protected {
+                    return Err(AuthError::Invalid(
+                        "the default administrator's OIDC sign-ins cannot be disconnected".into(),
+                    ));
+                }
+                remove_identity(
+                    &store,
+                    tx,
+                    &identity,
+                    &identity.actor,
+                    &identity_id,
+                    (&provider, &subject),
+                    now,
+                )
+                .await?;
+                Ok(AuthMutationResult {
+                    revision: AuthRevision(1.into()),
+                    enforcement: None,
+                    extra: Default::default(),
+                })
             })
-        },
-    )
+        })
+        .await
 }
 
 /// Remove one linked OIDC sign-in from `principal`, unless it is the account's
 /// only way to sign in: it then needs a password or another sign-in through an
 /// enabled provider. The sign-ins made with it end, and the profile drops what
 /// that provider said.
-fn remove_identity(
-    store: &SqliteAuthorizationStore,
-    connection: &Connection,
+async fn remove_identity(
+    store: &PostgresAuthorizationStore,
+    tx: &mut PgTx<'_>,
     identity: &Mutation,
     principal: &str,
     identity_id: &str,
     (provider, subject): (&str, &str),
     now: i64,
 ) -> Result<(), AuthError> {
-    let alternative: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 \
-        FROM auth_local_credentials \
-        WHERE principal_id=?1 \
-        UNION ALL SELECT 1 FROM auth_provider_identities i \
-        JOIN auth_oidc_providers o ON o.provider_id=i.provider \
-        WHERE i.principal_id=?1 \
-        AND i.identity_id!=?2 \
-        AND o.state='active')",
-        params![principal, identity_id],
-        |row| row.get(0),
-    )?;
+    let alternative: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 FROM trellis_platform.local_credentials WHERE principal_id = $1 \
+             UNION ALL \
+             SELECT 1 FROM trellis_platform.provider_identities i \
+             JOIN trellis_platform.oidc_providers o ON o.provider_id = i.provider \
+             WHERE i.principal_id = $1 AND i.identity_id != $2 AND o.state = 'active' \
+         )",
+    )
+    .bind(principal)
+    .bind(identity_id)
+    .fetch_one(tx.conn())
+    .await?;
     if !alternative {
         return Err(AuthError::Invalid(
             "this is the account's only way to sign in; set a password or connect \
@@ -795,48 +779,55 @@ fn remove_identity(
                 .into(),
         ));
     }
-    let mut statement = connection.prepare(
+    let logins: Vec<String> = sqlx::query_scalar(
         "SELECT login_session_id \
-        FROM auth_login_sessions \
-        WHERE principal_id=?1 \
-        AND provider_id=?2 AND upstream_subject=?3 \
-        AND revoked_at IS NULL",
-    )?;
-    let logins = statement
-        .query_map(params![principal, provider, subject], |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+         FROM trellis_platform.login_sessions \
+         WHERE principal_id = $1 \
+           AND provider_id = $2 \
+           AND upstream_subject = $3 \
+           AND revoked_at IS NULL",
+    )
+    .bind(principal)
+    .bind(provider)
+    .bind(subject)
+    .fetch_all(tx.conn())
+    .await?;
     for login in logins {
         let scope = EnforcementScope::Login(login);
         let root = Mutation {
             actor: identity.actor.clone(),
-            request_id: trellis_protocol::model::IdKind::Request.generate(),
+            request_id: IdKind::Request.generate(),
             request_digest: digest(&scope)?,
             session: identity.session.clone(),
         };
-        store.revoke_root_in_transaction(connection, &root, &scope, now)?;
+        store
+            .revoke_root_in_transaction(tx, &root, &scope, now)
+            .await?;
     }
-    connection.execute(
-        "DELETE FROM auth_provider_identities \
-        WHERE identity_id=?1 \
-        AND principal_id=?2",
-        params![identity_id, principal],
-    )?;
-    super::profiles::write(connection, principal, None, now)?;
-    SqliteAuthorizationStore::policy_changed(
-        connection,
+    sqlx::query(
+        "DELETE FROM trellis_platform.provider_identities \
+         WHERE identity_id = $1 AND principal_id = $2",
+    )
+    .bind(identity_id)
+    .bind(principal)
+    .execute(tx.conn())
+    .await?;
+    super::profiles::write(tx.conn(), principal, None, now).await?;
+    enqueue_scope(
+        tx,
+        store.tenant_id(),
         &EnforcementScope::Principal(principal.to_owned()),
         now,
-    )?;
+    )
+    .await?;
     Ok(())
 }
 
 /// Whether `principal` already has the OIDC sign-in `identity`, after checking
 /// that its provider is enabled and that no other account has it. The subject
 /// is matched exactly, as `Users.Find` and sign-in match it.
-fn has_identity(
-    connection: &Connection,
+async fn has_identity(
+    conn: &mut PgConnection,
     principal: &str,
     identity: &AuthUserFindIdentity,
 ) -> Result<bool, AuthError> {
@@ -844,13 +835,12 @@ fn has_identity(
         return Err(AuthError::Invalid("the subject must not be empty".into()));
     }
     let provider = identity.provider_id.to_string();
-    let state: Option<String> = connection
-        .query_row(
-            "SELECT state FROM auth_oidc_providers WHERE provider_id=?1",
-            [&provider],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let state: Option<String> = sqlx::query_scalar(
+        "SELECT state FROM trellis_platform.oidc_providers WHERE provider_id = $1",
+    )
+    .bind(&provider)
+    .fetch_optional(&mut *conn)
+    .await?;
     match state.as_deref() {
         Some("active") => {}
         Some("disabled") => {
@@ -860,14 +850,14 @@ fn has_identity(
         }
         _ => return Err(AuthError::Invalid("no OIDC provider has that ID".into())),
     }
-    let owner: Option<String> = connection
-        .query_row(
-            "SELECT principal_id FROM auth_provider_identities \
-            WHERE provider=?1 AND provider_subject=?2",
-            params![provider, identity.subject],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT principal_id FROM trellis_platform.provider_identities \
+         WHERE provider = $1 AND provider_subject = $2",
+    )
+    .bind(&provider)
+    .bind(&identity.subject)
+    .fetch_optional(&mut *conn)
+    .await?;
     match owner {
         Some(owner) if owner == principal => Ok(true),
         Some(_) => Err(AuthError::IdentityTaken),
@@ -877,26 +867,35 @@ fn has_identity(
 
 /// Check that an account is at `expected_revision` and move it on, so another
 /// change made against the same revision fails.
-fn advance_account_revision(
-    connection: &Connection,
+async fn advance_account_revision(
+    conn: &mut PgConnection,
     principal: &str,
     expected_revision: u64,
     now: i64,
 ) -> Result<(), AuthError> {
-    if connection.execute(
-        "UPDATE auth_principals SET version=version+1,updated_at=?1 \
-        WHERE principal_id=?2 AND kind='user' \
-        AND version=?3 AND state!='revoked'",
-        params![now, principal, expected_revision],
-    )? != 1
-    {
-        let state: Option<String> = connection
-            .query_row(
-                "SELECT state FROM auth_principals WHERE principal_id=?1 AND kind='user'",
-                [principal],
-                |row| row.get(0),
-            )
-            .optional()?;
+    let expected = i64::try_from(expected_revision).map_err(|_| AuthError::Denied)?;
+    let changed = sqlx::query(
+        "UPDATE trellis_platform.principals \
+         SET version = version + 1, updated_at = $1 \
+         WHERE principal_id = $2 \
+           AND kind = 'user' \
+           AND version = $3 \
+           AND state != 'revoked'",
+    )
+    .bind(now)
+    .bind(principal)
+    .bind(expected)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if changed != 1 {
+        let state: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM trellis_platform.principals \
+             WHERE principal_id = $1 AND kind = 'user'",
+        )
+        .bind(principal)
+        .fetch_optional(&mut *conn)
+        .await?;
         return Err(match state.as_deref() {
             None => AuthError::NotFound(format!("no user {principal}")),
             Some("revoked") => AuthError::Invalid(format!("user {principal} is deleted")),
@@ -908,17 +907,20 @@ fn advance_account_revision(
 
 /// An administrator changes the sign-ins of every account in reach but the
 /// default administrator's, their own included, as for password resets.
-fn require_identity_administration(
-    connection: &Connection,
+async fn require_identity_administration(
+    conn: &mut PgConnection,
     actor: &str,
     principal: &str,
 ) -> Result<(), AuthError> {
-    SqliteAuthorizationStore::require_account_access(connection, actor, principal)?;
-    let protected: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM auth_bootstrap_administrator WHERE principal_id=?1)",
-        [principal],
-        |row| row.get(0),
-    )?;
+    PostgresAuthorizationStore::require_account_access(&mut *conn, actor, principal).await?;
+    let protected: bool = sqlx::query_scalar(
+        "SELECT COALESCE(bootstrap_admin_principal_id = $1, FALSE) \
+         FROM trellis_platform.installation \
+         WHERE id = 1",
+    )
+    .bind(principal)
+    .fetch_one(&mut *conn)
+    .await?;
     if protected {
         return Err(AuthError::Denied);
     }
@@ -926,20 +928,21 @@ fn require_identity_administration(
 }
 
 /// The account and its linked sign-ins, as `Users.Find` returns them.
-fn account_with_identities(
-    store: &SqliteAuthorizationStore,
-    connection: &Connection,
+async fn account_with_identities(
+    store: &PostgresAuthorizationStore,
+    conn: &mut PgConnection,
     principal: &str,
 ) -> Result<AuthUserFindMatch, AuthError> {
     find_user(
         store,
-        connection,
+        conn,
         &AuthUserFindRequest {
             user_id: Some(principal.parse().map_err(|_| AuthError::Unavailable)?),
             identity: None,
             extra: Default::default(),
         },
-    )?
+    )
+    .await?
     .found
     .ok_or_else(|| AuthError::NotFound(format!("no user {principal}")))
 }
@@ -948,111 +951,124 @@ fn account_with_identities(
 /// a success that changes nothing, whatever revision it names, so a script can
 /// run again. The identity has no upstream claims until its first sign-in, so
 /// until then it adds no name, email or verification to the profile.
-pub(super) fn link_user_identity(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn link_user_identity(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthUserIdentitiesLinkRequest,
     now: i64,
 ) -> Result<AuthUserFindMatch, AuthError> {
-    store.mutate(
-        identity,
-        "rpc.users.identities.link",
-        input,
-        now,
-        |connection| {
-            let principal = requested_id(&input.user_id, &[IdKind::User])?;
-            require_identity_administration(connection, &identity.actor, &principal)?;
-            let user = read_user(store, connection, &principal, true)?;
-            if !user
-                .account
-                .as_ref()
-                .is_some_and(|account| account.principal.enabled)
-            {
-                return Err(AuthError::Invalid(
-                    "the account is turned off; turn it on first".into(),
-                ));
-            }
-            if !has_identity(connection, &principal, &input.identity)? {
-                advance_account_revision(
-                    connection,
-                    &principal,
-                    input.expected_revision.0 .0,
-                    now,
-                )?;
-                SqliteAuthorizationStore::link_oidc_identity_in(
-                    connection,
-                    &principal,
-                    &input.identity.provider_id.to_string(),
-                    &input.identity.subject,
-                    now,
-                )?;
-            }
-            account_with_identities(store, connection, &principal)
-        },
-    )
+    let store_for_tx = store.clone();
+    store
+        .mutate("rpc.users.identities.link", identity, input, now, |tx| {
+            let store = store_for_tx.clone();
+            let identity = identity.clone();
+            let input = input.clone();
+            Box::pin(async move {
+                let principal = requested_id(&input.user_id, &[IdKind::User])?;
+                require_identity_administration(tx.conn(), &identity.actor, &principal).await?;
+                let user = read_user(&store, tx.conn(), &principal, true).await?;
+                if !user
+                    .account
+                    .as_ref()
+                    .is_some_and(|account| account.principal.enabled)
+                {
+                    return Err(AuthError::Invalid(
+                        "the account is turned off; turn it on first".into(),
+                    ));
+                }
+                if !has_identity(tx.conn(), &principal, &input.identity).await? {
+                    advance_account_revision(
+                        tx.conn(),
+                        &principal,
+                        input.expected_revision.0 .0,
+                        now,
+                    )
+                    .await?;
+                    PostgresAuthorizationStore::link_oidc_identity_in(
+                        tx.conn(),
+                        &principal,
+                        &input.identity.provider_id.to_string(),
+                        &input.identity.subject,
+                        now,
+                    )
+                    .await?;
+                }
+                account_with_identities(&store, tx.conn(), &principal).await
+            })
+        })
+        .await
 }
 
 /// Remove an OIDC sign-in from an account, as its owner can, and end the
 /// sign-ins made with it.
-pub(super) fn unlink_user_identity(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn unlink_user_identity(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthUserIdentitiesUnlinkRequest,
     now: i64,
 ) -> Result<AuthUserFindMatch, AuthError> {
-    store.mutate(
-        identity,
-        "rpc.users.identities.unlink",
-        input,
-        now,
-        |connection| {
-            let principal = requested_id(&input.user_id, &[IdKind::User])?;
-            require_identity_administration(connection, &identity.actor, &principal)?;
-            read_user(store, connection, &principal, true)?;
-            let provider = input.identity.provider_id.to_string();
-            let identity_id: String = connection
-                .query_row(
-                    "SELECT identity_id FROM auth_provider_identities \
-                    WHERE principal_id=?1 AND provider=?2 \
-                    AND provider_subject=?3 AND provider!='local'",
-                    params![principal, provider, input.identity.subject],
-                    |row| row.get(0),
+    let store_for_tx = store.clone();
+    store
+        .mutate("rpc.users.identities.unlink", identity, input, now, |tx| {
+            let store = store_for_tx.clone();
+            let identity = identity.clone();
+            let input = input.clone();
+            Box::pin(async move {
+                let principal = requested_id(&input.user_id, &[IdKind::User])?;
+                require_identity_administration(tx.conn(), &identity.actor, &principal).await?;
+                read_user(&store, tx.conn(), &principal, true).await?;
+                let provider = input.identity.provider_id.to_string();
+                let identity_id: Option<String> = sqlx::query_scalar(
+                    "SELECT identity_id FROM trellis_platform.provider_identities \
+                     WHERE principal_id = $1 \
+                       AND provider = $2 \
+                       AND provider_subject = $3 \
+                       AND provider != 'local'",
                 )
-                .optional()?
-                .ok_or_else(|| {
+                .bind(&principal)
+                .bind(&provider)
+                .bind(&input.identity.subject)
+                .fetch_optional(tx.conn())
+                .await?;
+                let identity_id = identity_id.ok_or_else(|| {
                     AuthError::NotFound(format!(
                         "user {principal} has no OIDC sign-in {} from provider {provider}",
                         input.identity.subject
                     ))
                 })?;
-            advance_account_revision(connection, &principal, input.expected_revision.0 .0, now)?;
-            remove_identity(
-                store,
-                connection,
-                identity,
-                &principal,
-                &identity_id,
-                (&provider, &input.identity.subject),
-                now,
-            )?;
-            account_with_identities(store, connection, &principal)
-        },
-    )
+                advance_account_revision(tx.conn(), &principal, input.expected_revision.0 .0, now)
+                    .await?;
+                remove_identity(
+                    &store,
+                    tx,
+                    &identity,
+                    &principal,
+                    &identity_id,
+                    (&provider, &input.identity.subject),
+                    now,
+                )
+                .await?;
+                account_with_identities(&store, tx.conn(), &principal).await
+            })
+        })
+        .await
 }
 
-pub(super) fn directory_account_access(
-    connection: &Connection,
+pub(super) async fn directory_account_access(
+    conn: &mut PgConnection,
     actor: &str,
     delegated: bool,
 ) -> Result<bool, AuthError> {
     if !delegated {
         return Ok(false);
     }
-    match SqliteAuthorizationStore::require_administration(
-        connection,
+    match PostgresAuthorizationStore::require_administration(
+        conn,
         actor,
         Administration::ManageAccounts,
-    ) {
+    )
+    .await
+    {
         Ok(()) => Ok(true),
         Err(AuthError::Denied) => Ok(false),
         Err(error) => Err(error),
@@ -1061,33 +1077,39 @@ pub(super) fn directory_account_access(
 
 /// Find one user, enabled or not, by ID or by the exact provider and subject of
 /// a linked OIDC sign-in. A miss is an empty result, not an error.
-pub(super) fn find_user(
-    store: &SqliteAuthorizationStore,
-    connection: &Connection,
+pub(super) async fn find_user(
+    store: &PostgresAuthorizationStore,
+    conn: &mut PgConnection,
     input: &AuthUserFindRequest,
 ) -> Result<AuthUserFindResponse, AuthError> {
     let principal: Option<String> = match (&input.user_id, &input.identity) {
         (Some(user), None) => Some(requested_id(user, &[IdKind::User])?),
-        (None, Some(identity)) => connection
-            .query_row(
-                "SELECT principal_id FROM auth_provider_identities \
-                WHERE provider=?1 AND provider_subject=?2 AND provider!='local'",
-                params![
-                    requested_id(&identity.provider_id, &[IdKind::OidcProvider])?,
-                    identity.subject
-                ],
-                |row| row.get(0),
+        (None, Some(identity)) => {
+            sqlx::query_scalar(
+                "SELECT principal_id FROM trellis_platform.provider_identities \
+                 WHERE provider = $1 AND provider_subject = $2 AND provider != 'local'",
             )
-            .optional()?,
+            .bind(requested_id(
+                &identity.provider_id,
+                &[IdKind::OidcProvider],
+            )?)
+            .bind(&identity.subject)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
         _ => {
             return Err(AuthError::Invalid(
                 "give exactly one of userId and identity".into(),
             ))
         }
     };
-    let user = match principal.map(|principal| read_user(store, connection, &principal, true)) {
-        None | Some(Err(AuthError::NotFound(_))) => None,
-        Some(user) => Some(user?),
+    let user = match principal {
+        None => None,
+        Some(principal) => match read_user(store, &mut *conn, &principal, true).await {
+            Ok(user) => Some(user),
+            Err(AuthError::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        },
     };
     let Some(user) = user else {
         return Ok(AuthUserFindResponse {
@@ -1095,24 +1117,19 @@ pub(super) fn find_user(
             extra: Default::default(),
         });
     };
-    let mut statement = connection.prepare(
-        "SELECT i.identity_id,i.provider,o.issuer,i.provider_subject,i.linked_at \
-        FROM auth_provider_identities i \
-        JOIN auth_oidc_providers o ON o.provider_id=i.provider \
-        WHERE i.principal_id=?1 ORDER BY i.identity_id",
-    )?;
-    let identities = statement
-        .query_map([user.principal_id.to_string()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
-        })?
-        .map(|row| {
-            let (identity, provider, issuer, subject, linked) = row?;
+    let rows: Vec<(String, String, String, String, i64)> = sqlx::query_as(
+        "SELECT i.identity_id, i.provider, o.issuer, i.provider_subject, i.linked_at \
+         FROM trellis_platform.provider_identities i \
+         JOIN trellis_platform.oidc_providers o ON o.provider_id = i.provider \
+         WHERE i.principal_id = $1 \
+         ORDER BY i.identity_id",
+    )
+    .bind(user.principal_id.to_string())
+    .fetch_all(&mut *conn)
+    .await?;
+    let identities = rows
+        .into_iter()
+        .map(|(identity, provider, issuer, subject, linked)| {
             Ok(AuthUserIdentity {
                 identity_id: identity.parse().map_err(|_| AuthError::Unavailable)?,
                 provider_id: provider.parse().map_err(|_| AuthError::Unavailable)?,
@@ -1133,40 +1150,37 @@ pub(super) fn find_user(
     })
 }
 
-pub(super) fn read_user(
-    store: &SqliteAuthorizationStore,
-    connection: &Connection,
+pub(super) async fn read_user(
+    store: &PostgresAuthorizationStore,
+    conn: &mut PgConnection,
     principal: &str,
     account: bool,
 ) -> Result<AuthUser, AuthError> {
-    let (state, revision, created, username, password) = connection
-        .query_row(
-            "SELECT p.state,p.version,p.created_at,coalesce(c.normalized_username,\
-            (SELECT i.provider_subject \
-            FROM auth_provider_identities i \
-            WHERE i.principal_id=p.principal_id \
-            AND i.provider='local'),''),c.password_hash IS NOT NULL \
-            FROM auth_principals p \
-            LEFT JOIN auth_local_credentials c USING(principal_id) \
-            WHERE p.principal_id=?1 \
-            AND p.kind='user' AND p.state!='revoked' AND (?2 \
-            OR p.state='active')",
-            params![principal, account],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, u64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, bool>(4)?,
-                ))
-            },
-        )
-        .optional()?
-        .ok_or_else(|| AuthError::NotFound(format!("no user {principal}")))?;
-    let profile = super::profiles::read(connection, principal)?;
+    let row: Option<(String, i64, i64, String, bool)> = sqlx::query_as(
+        "SELECT p.state, p.version, p.created_at, \
+                COALESCE(c.normalized_username, \
+                    (SELECT i.provider_subject \
+                     FROM trellis_platform.provider_identities i \
+                     WHERE i.principal_id = p.principal_id AND i.provider = 'local'), \
+                    ''), \
+                c.password_hash IS NOT NULL \
+         FROM trellis_platform.principals p \
+         LEFT JOIN trellis_platform.local_credentials c USING (principal_id) \
+         WHERE p.principal_id = $1 \
+           AND p.kind = 'user' \
+           AND p.state != 'revoked' \
+           AND ($2 OR p.state = 'active')",
+    )
+    .bind(principal)
+    .bind(account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (state, revision, created, username, password) =
+        row.ok_or_else(|| AuthError::NotFound(format!("no user {principal}")))?;
+    let revision = u64::try_from(revision).map_err(|_| AuthError::Unavailable)?;
+    let profile = super::profiles::read(&mut *conn, principal).await?;
     let avatar_url = if state == "active" {
-        super::avatars::avatar_url(store, connection, principal, &profile)
+        super::avatars::avatar_url(store, &mut *conn, principal, &profile).await
     } else {
         None
     };
@@ -1209,63 +1223,67 @@ pub(super) fn read_user(
 
 /// Insert an active user and give it the roles an administrator marked for new
 /// users. Marking them was the policy decision, so this needs no role rights.
-pub(super) fn insert_user(
-    connection: &Connection,
+pub(super) async fn insert_user(
+    conn: &mut PgConnection,
     principal: &str,
     now: i64,
 ) -> Result<(), AuthError> {
-    connection.execute(
-        "INSERT INTO auth_principals(principal_id,kind,state,created_at,\
-        updated_at,version) \
-        VALUES(?1,'user','active',?2,?2,1)",
-        params![principal, now],
-    )?;
-    let defaults = connection
-        .prepare(
-            "SELECT role_id,identity_generation FROM auth_roles \
-            WHERE state='active' AND assign_to_new_users=1",
-        )?
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (role, generation) in defaults {
-        connection.execute(
-            "INSERT INTO auth_role_assignments(assignment_id,principal_id,role_id,\
-            role_generation,revision,expires_at,created_at) \
-            VALUES(?1,?2,?3,?4,1,NULL,?5)",
-            params![
-                IdKind::RoleAssignment.generate(),
-                principal,
-                role,
-                generation,
-                now
-            ],
-        )?;
+    sqlx::query(
+        "INSERT INTO trellis_platform.principals \
+             (principal_id, kind, state, created_at, updated_at, version) \
+         VALUES ($1, 'user', 'active', $2, $2, 1)",
+    )
+    .bind(principal)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    let defaults: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT tenant_id, role_id, identity_generation \
+         FROM trellis_platform.roles \
+         WHERE state = 'active' AND assign_to_new_users = TRUE",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for (tenant_id, role, generation) in defaults {
+        sqlx::query(
+            "INSERT INTO trellis_platform.role_assignments \
+                 (assignment_id, tenant_id, principal_id, role_id, role_generation, \
+                  revision, expires_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, 1, NULL, $6)",
+        )
+        .bind(IdKind::RoleAssignment.generate())
+        .bind(&tenant_id)
+        .bind(principal)
+        .bind(&role)
+        .bind(generation)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(())
 }
 
 /// Reserve a new user's normalized username, store its password hash when it
 /// has one, and write its profile. A taken username is a conflict.
-pub(super) fn insert_local_account(
-    connection: &Connection,
+pub(super) async fn insert_local_account(
+    conn: &mut PgConnection,
     principal: &str,
     username: &str,
     hash: Option<&str>,
     profile: &AuthUserProfileUpdateRequest,
     now: i64,
 ) -> Result<(), AuthError> {
-    let taken: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 \
-        FROM auth_local_credentials \
-        WHERE normalized_username=?1 \
-        UNION ALL SELECT 1 FROM auth_provider_identities \
-        WHERE provider='local' \
-        AND provider_subject=?1)",
-        [username],
-        |row| row.get(0),
-    )?;
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 FROM trellis_platform.local_credentials WHERE normalized_username = $1 \
+             UNION ALL \
+             SELECT 1 FROM trellis_platform.provider_identities \
+             WHERE provider = 'local' AND provider_subject = $1 \
+         )",
+    )
+    .bind(username)
+    .fetch_one(&mut *conn)
+    .await?;
     if taken {
         return Err(AuthError::Conflict(format!(
             "username {username} is already taken"
@@ -1273,34 +1291,46 @@ pub(super) fn insert_local_account(
     }
     let profile = AuthUserProfileUpdateRequest {
         expected_revision: AuthRevision(
-            super::profiles::read(connection, principal)?
+            super::profiles::read(&mut *conn, principal)
+                .await?
                 .revision
                 .into(),
         ),
         ..profile.clone()
     };
-    super::profiles::write(connection, principal, Some(&profile), now)?;
+    super::profiles::write(&mut *conn, principal, Some(&profile), now).await?;
     // The local identity reserves the normalized username even before an
     // account establishes a password. It is not itself a sign-in credential.
-    connection.execute(
-        "INSERT INTO auth_provider_identities(identity_id,provider,provider_subject,\
-        principal_id,linked_at,last_seen_at) \
-        VALUES(?1,'local',?2,?3,?4,?4)",
-        params![IdKind::LinkedSignIn.generate(), username, principal, now],
-    )?;
+    sqlx::query(
+        "INSERT INTO trellis_platform.provider_identities \
+             (identity_id, provider, provider_subject, principal_id, linked_at, last_seen_at) \
+         VALUES ($1, 'local', $2, $3, $4, $4)",
+    )
+    .bind(IdKind::LinkedSignIn.generate())
+    .bind(username)
+    .bind(principal)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
     if let Some(hash) = hash {
-        connection.execute(
-            "INSERT INTO auth_local_credentials(principal_id,normalized_username,\
-            password_hash,hash_profile,password_changed_at,updated_at,version) \
-            VALUES(?1,?2,?3,1,?4,?4,1)",
-            params![principal, username, hash, now],
-        )?;
+        sqlx::query(
+            "INSERT INTO trellis_platform.local_credentials \
+                 (principal_id, normalized_username, password_hash, hash_profile, \
+                  password_changed_at, updated_at, version) \
+             VALUES ($1, $2, $3, 1, $4, $4, 1)",
+        )
+        .bind(principal)
+        .bind(username)
+        .bind(hash)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(())
 }
 
-pub(super) fn create_user(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn create_user(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthUserCreateRequest,
     now: i64,
@@ -1337,279 +1367,358 @@ pub(super) fn create_user(
     // The caller is already authorized. A retry of a creation that completed
     // gets its recorded result before the password meets the current minimum,
     // which an administrator may have raised since. The write checks again.
-    if let Some(previous) = store.recorded(&safe_identity, "rpc.users.create")? {
+    if let Some(previous) = store.recorded(&safe_identity, "rpc.users.create").await? {
         return Ok(previous);
     }
     let hash = match &input.password {
         Some(password) => {
-            let minimum = super::sign_in::read(&*store.reader()?)?.password_min_length;
-            Some(hash_password(password.as_str(), minimum.0)?)
+            let minimum = {
+                let mut conn = store.pool().acquire().await?;
+                super::sign_in::read(&mut conn).await?.password_min_length.0
+            };
+            let password = password.as_str().to_owned();
+            let hashed = tokio::task::spawn_blocking(move || hash_password(&password, minimum))
+                .await
+                .map_err(|_| AuthError::Unavailable)??;
+            Some(hashed)
         }
         None => None,
     };
-    store.mutate(
-        &safe_identity,
-        "rpc.users.create",
-        &audit,
-        now,
-        |connection| {
-            let is_system_account_admin = SqliteAuthorizationStore::holds_system_administration(
-                connection,
-                &identity.actor,
-                Administration::ManageAccounts,
-            )?;
-            let allowed_tenants = if is_system_account_admin {
-                std::collections::BTreeSet::new()
-            } else {
-                let tenants = SqliteAuthorizationStore::administered_tenants_for(
-                    connection,
-                    &identity.actor,
-                    Administration::ManagePrincipals,
-                )?;
-                if tenants.is_empty() {
-                    return Err(AuthError::Denied);
-                }
-                if let Some(tid) = input.tenant_id.as_ref() {
-                    if !tenants.contains(tid.as_ref()) {
+    let store_for_tx = store.clone();
+    store
+        .mutate("rpc.users.create", &safe_identity, &audit, now, |tx| {
+            let store = store_for_tx.clone();
+            let identity = identity.clone();
+            let input = input.clone();
+            let username = username.clone();
+            let hash = hash.clone();
+            Box::pin(async move {
+                let is_system_account_admin =
+                    PostgresAuthorizationStore::holds_system_administration(
+                        tx.conn(),
+                        &identity.actor,
+                        Administration::ManageAccounts,
+                    )
+                    .await?;
+                let allowed_tenants = if is_system_account_admin {
+                    std::collections::BTreeSet::new()
+                } else {
+                    let tenants = PostgresAuthorizationStore::administered_tenants_for(
+                        tx.conn(),
+                        &identity.actor,
+                        Administration::ManagePrincipals,
+                    )
+                    .await?;
+                    if tenants.is_empty() {
                         return Err(AuthError::Denied);
                     }
-                }
-                tenants
-            };
-            // A chosen ID keeps a user's identity from another installation.
-            // A revoked principal's row stays as the audit's tombstone, so an
-            // ID any principal ever had is refused, never reused.
-            let principal = match &input.user_id {
-                Some(chosen) => {
-                    if !chosen.is_one_of(&[IdKind::User]) {
-                        return Err(AuthError::Invalid(format!("{chosen} is not a user ID")));
-                    }
-                    let chosen = chosen.to_string();
-                    let taken: bool = connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM auth_principals WHERE principal_id=?1)",
-                        [&chosen],
-                        |row| row.get(0),
-                    )?;
-                    if taken {
-                        return Err(AuthError::InUse(format!(
-                            "user ID {chosen} is already in use in this installation"
-                        )));
-                    }
-                    chosen
-                }
-                None => IdKind::User.generate(),
-            };
-            insert_user(connection, &principal, now)?;
-            insert_local_account(
-                connection,
-                &principal,
-                &username,
-                hash.as_deref(),
-                &AuthUserProfileUpdateRequest {
-                    display_name: Some(input.display_name.clone()),
-                    given_name: input.given_name.clone(),
-                    family_name: input.family_name.clone(),
-                    clear_given_name: None,
-                    clear_family_name: None,
-                    email: input.email.clone(),
-                    clear_email: None,
-                    picture_provider_id: None,
-                    use_gravatar: None,
-                    expected_revision: AuthRevision(1u64.into()),
-                    idempotency_key: input.idempotency_key.clone(),
-                    extra: Default::default(),
-                },
-                now,
-            )?;
-            // Any refused sign-in rolls the whole creation back.
-            for linked in input.identities.iter().flatten() {
-                if !has_identity(connection, &principal, linked)? {
-                    SqliteAuthorizationStore::link_oidc_identity_in(
-                        connection,
-                        &principal,
-                        &linked.provider_id.to_string(),
-                        &linked.subject,
-                        now,
-                    )?;
-                }
-            }
-            if let Some(initial_roles) = input.initial_role_ids.as_deref() {
-                if !initial_roles.is_empty() {
-                    let target_tenant = input
-                        .tenant_id
-                        .as_ref()
-                        .map(|t| t.as_ref().to_owned())
-                        .unwrap_or_else(|| "default".into());
-                    if !is_system_account_admin
-                        && (target_tenant == "system" || !allowed_tenants.contains(&target_tenant))
-                    {
-                        return Err(AuthError::Denied);
-                    }
-                    for role_id in initial_roles {
-                        let role_id_str = requested_id(role_id, &[IdKind::Role])?;
-                        let role_tenant: Option<String> = connection
-                            .query_row(
-                                "SELECT tenant_id FROM auth_roles WHERE role_id=?1 AND state='active'",
-                                [&role_id_str],
-                                |row| row.get(0),
-                            )
-                            .optional()?;
-                        let Some(role_tenant) = role_tenant else {
-                            return Err(AuthError::NotFound(format!("no active role {role_id_str}")));
-                        };
-                        if !is_system_account_admin && role_tenant != target_tenant {
+                    if let Some(tid) = input.tenant_id.as_ref() {
+                        if !tenants.contains(tid.as_ref()) {
                             return Err(AuthError::Denied);
                         }
-                        let (gen_id, _): (u64, u64) =
-                            super::policy::role(connection, &role_id_str)?;
-                        connection.execute(
-                            "INSERT OR IGNORE INTO auth_role_assignments(\
-                             principal_id, role_id, role_generation, revision, expires_at, created_at) \
-                             VALUES(?1, ?2, ?3, 1, NULL, ?4)",
-                            params![principal, role_id_str, gen_id, now],
-                        )?;
+                    }
+                    tenants
+                };
+                // A chosen ID keeps a user's identity from another installation.
+                // A revoked principal's row stays as the audit's tombstone, so an
+                // ID any principal ever had is refused, never reused.
+                let principal = match &input.user_id {
+                    Some(chosen) => {
+                        if !chosen.is_one_of(&[IdKind::User]) {
+                            return Err(AuthError::Invalid(format!("{chosen} is not a user ID")));
+                        }
+                        let chosen = chosen.to_string();
+                        let taken: bool = sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM trellis_platform.principals \
+                             WHERE principal_id = $1)",
+                        )
+                        .bind(&chosen)
+                        .fetch_one(tx.conn())
+                        .await?;
+                        if taken {
+                            return Err(AuthError::InUse(format!(
+                                "user ID {chosen} is already in use in this installation"
+                            )));
+                        }
+                        chosen
+                    }
+                    None => IdKind::User.generate(),
+                };
+                insert_user(tx.conn(), &principal, now).await?;
+                insert_local_account(
+                    tx.conn(),
+                    &principal,
+                    &username,
+                    hash.as_deref(),
+                    &AuthUserProfileUpdateRequest {
+                        display_name: Some(input.display_name.clone()),
+                        given_name: input.given_name.clone(),
+                        family_name: input.family_name.clone(),
+                        clear_given_name: None,
+                        clear_family_name: None,
+                        email: input.email.clone(),
+                        clear_email: None,
+                        picture_provider_id: None,
+                        use_gravatar: None,
+                        expected_revision: AuthRevision(1u64.into()),
+                        idempotency_key: input.idempotency_key.clone(),
+                        extra: Default::default(),
+                    },
+                    now,
+                )
+                .await?;
+                // Any refused sign-in rolls the whole creation back.
+                for linked in input.identities.iter().flatten() {
+                    if !has_identity(tx.conn(), &principal, linked).await? {
+                        PostgresAuthorizationStore::link_oidc_identity_in(
+                            tx.conn(),
+                            &principal,
+                            &linked.provider_id.to_string(),
+                            &linked.subject,
+                            now,
+                        )
+                        .await?;
                     }
                 }
-            }
-            Ok(AuthUserGetResponse {
-                user: read_user(store, connection, &principal, is_system_account_admin)?,
-                extra: Default::default(),
+                if let Some(initial_roles) = input.initial_role_ids.as_deref() {
+                    if !initial_roles.is_empty() {
+                        let target_tenant = input
+                            .tenant_id
+                            .as_ref()
+                            .map(|t| t.as_ref().to_owned())
+                            .unwrap_or_else(|| DEFAULT_TENANT_ID.into());
+                        if !is_system_account_admin
+                            && (target_tenant == "system"
+                                || !allowed_tenants.contains(&target_tenant))
+                        {
+                            return Err(AuthError::Denied);
+                        }
+                        for role_id in initial_roles {
+                            let role_id_str = requested_id(role_id, &[IdKind::Role])?;
+                            let role_tenant: Option<String> = sqlx::query_scalar(
+                                "SELECT tenant_id FROM trellis_platform.roles \
+                                 WHERE role_id = $1 AND state = 'active'",
+                            )
+                            .bind(&role_id_str)
+                            .fetch_optional(tx.conn())
+                            .await?;
+                            let Some(role_tenant) = role_tenant else {
+                                return Err(AuthError::NotFound(format!(
+                                    "no active role {role_id_str}"
+                                )));
+                            };
+                            if !is_system_account_admin && role_tenant != target_tenant {
+                                return Err(AuthError::Denied);
+                            }
+                            let (gen_id, _): (u64, u64) =
+                                super::policy::role(tx.conn(), &role_id_str).await?;
+                            let gen_id =
+                                i64::try_from(gen_id).map_err(|_| AuthError::Unavailable)?;
+                            sqlx::query(
+                                "INSERT INTO trellis_platform.role_assignments \
+                                     (assignment_id, tenant_id, principal_id, role_id, \
+                                      role_generation, revision, expires_at, created_at) \
+                                 VALUES ($1, $2, $3, $4, $5, 1, NULL, $6) \
+                                 ON CONFLICT (tenant_id, principal_id, role_id, role_generation) \
+                                 DO NOTHING",
+                            )
+                            .bind(IdKind::RoleAssignment.generate())
+                            .bind(&role_tenant)
+                            .bind(&principal)
+                            .bind(&role_id_str)
+                            .bind(gen_id)
+                            .bind(now)
+                            .execute(tx.conn())
+                            .await?;
+                        }
+                    }
+                }
+                Ok(AuthUserGetResponse {
+                    user: read_user(&store, tx.conn(), &principal, is_system_account_admin).await?,
+                    extra: Default::default(),
+                })
             })
-        },
-    )
+        })
+        .await
 }
 
-pub(super) fn update_user(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn update_user(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthUserUpdateRequest,
     now: i64,
 ) -> Result<AuthUserGetResponse, AuthError> {
-    store.mutate(identity, "rpc.users.update", input, now, |connection| {
-        let principal = requested_id(&input.user_id, &[IdKind::User])?;
-        read_user(store, connection, &principal, true)?;
-        apply_policy_in_transaction(
-            connection,
-            identity,
-            &PolicyMutation::PrincipalState {
-                principal_id: principal.clone(),
-                expected_revision: input.expected_revision.0 .0,
-                state: if input.enabled { "active" } else { "disabled" }.into(),
-            },
-            now,
-        )?;
-        if input.display_name.is_some()
-            || input.given_name.is_some()
-            || input.family_name.is_some()
-            || input.clear_given_name.is_some()
-            || input.clear_family_name.is_some()
-            || input.email.is_some()
-            || input.clear_email.is_some()
-        {
-            let patch = AuthUserProfileUpdateRequest {
-                display_name: input.display_name.clone(),
-                given_name: input.given_name.clone(),
-                family_name: input.family_name.clone(),
-                clear_given_name: input.clear_given_name,
-                clear_family_name: input.clear_family_name,
-                email: input.email.clone(),
-                clear_email: input.clear_email,
-                picture_provider_id: None,
-                use_gravatar: None,
-                expected_revision: input
-                    .expected_profile_revision
-                    .ok_or_else(|| AuthError::Invalid("profile revision required".into()))?,
-                idempotency_key: input.idempotency_key.clone(),
-                extra: Default::default(),
-            };
-            super::profiles::write(connection, &principal, Some(&patch), now)?;
-        }
-        Ok(AuthUserGetResponse {
-            user: read_user(store, connection, &principal, true)?,
-            extra: Default::default(),
+    let store_for_tx = store.clone();
+    store
+        .mutate("rpc.users.update", identity, input, now, |tx| {
+            let store = store_for_tx.clone();
+            let identity = identity.clone();
+            let input = input.clone();
+            Box::pin(async move {
+                let principal = requested_id(&input.user_id, &[IdKind::User])?;
+                read_user(&store, tx.conn(), &principal, true).await?;
+                apply_policy_in_transaction(
+                    tx,
+                    &identity,
+                    &PolicyMutation::PrincipalState {
+                        principal_id: principal.clone(),
+                        expected_revision: input.expected_revision.0 .0,
+                        state: if input.enabled { "active" } else { "disabled" }.into(),
+                    },
+                    now,
+                )
+                .await?;
+                if input.display_name.is_some()
+                    || input.given_name.is_some()
+                    || input.family_name.is_some()
+                    || input.clear_given_name.is_some()
+                    || input.clear_family_name.is_some()
+                    || input.email.is_some()
+                    || input.clear_email.is_some()
+                {
+                    let patch = AuthUserProfileUpdateRequest {
+                        display_name: input.display_name.clone(),
+                        given_name: input.given_name.clone(),
+                        family_name: input.family_name.clone(),
+                        clear_given_name: input.clear_given_name,
+                        clear_family_name: input.clear_family_name,
+                        email: input.email.clone(),
+                        clear_email: input.clear_email,
+                        picture_provider_id: None,
+                        use_gravatar: None,
+                        expected_revision: input.expected_profile_revision.ok_or_else(|| {
+                            AuthError::Invalid("profile revision required".into())
+                        })?,
+                        idempotency_key: input.idempotency_key.clone(),
+                        extra: Default::default(),
+                    };
+                    super::profiles::write(tx.conn(), &principal, Some(&patch), now).await?;
+                }
+                Ok(AuthUserGetResponse {
+                    user: read_user(&store, tx.conn(), &principal, true).await?,
+                    extra: Default::default(),
+                })
+            })
         })
-    })
+        .await
 }
 
 /// Delete an account: revoke the principal, which signs it out everywhere, then
 /// remove its sign-ins, profile and access. The principal row stays behind as
 /// a tombstone for the security audit that names it, and its username is free
 /// for a new account.
-pub(super) fn delete_user(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn delete_user(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthUserDeleteRequest,
     now: i64,
 ) -> Result<AuthMutationResult, AuthError> {
-    store.mutate(identity, "rpc.users.delete", input, now, |connection| {
-        let principal = requested_id(&input.user_id, &[IdKind::User])?;
-        read_user(store, connection, &principal, true)?;
-        let revision = apply_policy_in_transaction(
-            connection,
-            identity,
-            &PolicyMutation::PrincipalState {
-                principal_id: principal.clone(),
-                expected_revision: input.expected_revision.0 .0,
-                state: "revoked".into(),
-            },
-            now,
-        )?;
-        for table in [
-            "auth_local_credentials",
-            "auth_provider_identities",
-            "auth_user_profiles",
-            "auth_avatar_cache",
-            "auth_role_assignments",
-            "auth_direct_capabilities",
-            "auth_remembered_consent",
-        ] {
-            connection.execute(
-                &format!("DELETE FROM {table} WHERE principal_id=?1"),
-                [&principal],
-            )?;
-        }
-        connection.execute(
-            "DELETE FROM auth_account_flows WHERE target_principal_id=?1",
-            [&principal],
-        )?;
-        Ok(AuthMutationResult {
-            revision: AuthRevision(revision.into()),
-            enforcement: None,
-            extra: Default::default(),
+    let store_for_tx = store.clone();
+    store
+        .mutate("rpc.users.delete", identity, input, now, |tx| {
+            let store = store_for_tx.clone();
+            let identity = identity.clone();
+            let input = input.clone();
+            Box::pin(async move {
+                let principal = requested_id(&input.user_id, &[IdKind::User])?;
+                read_user(&store, tx.conn(), &principal, true).await?;
+                let revision = apply_policy_in_transaction(
+                    tx,
+                    &identity,
+                    &PolicyMutation::PrincipalState {
+                        principal_id: principal.clone(),
+                        expected_revision: input.expected_revision.0 .0,
+                        state: "revoked".into(),
+                    },
+                    now,
+                )
+                .await?;
+                sqlx::query(
+                    "UPDATE trellis_platform.principals \
+                     SET profile_json = NULL, avatar_cache_json = NULL, avatar_bytes = NULL \
+                     WHERE principal_id = $1",
+                )
+                .bind(&principal)
+                .execute(tx.conn())
+                .await?;
+                sqlx::query(
+                    "DELETE FROM trellis_platform.local_credentials WHERE principal_id = $1",
+                )
+                .bind(&principal)
+                .execute(tx.conn())
+                .await?;
+                sqlx::query(
+                    "DELETE FROM trellis_platform.provider_identities WHERE principal_id = $1",
+                )
+                .bind(&principal)
+                .execute(tx.conn())
+                .await?;
+                sqlx::query(
+                    "DELETE FROM trellis_platform.role_assignments WHERE principal_id = $1",
+                )
+                .bind(&principal)
+                .execute(tx.conn())
+                .await?;
+                sqlx::query(
+                    "DELETE FROM trellis_platform.direct_capabilities WHERE principal_id = $1",
+                )
+                .bind(&principal)
+                .execute(tx.conn())
+                .await?;
+                sqlx::query(
+                    "DELETE FROM trellis_platform.remembered_consent WHERE principal_id = $1",
+                )
+                .bind(&principal)
+                .execute(tx.conn())
+                .await?;
+                sqlx::query(
+                    "DELETE FROM trellis_platform.account_flows WHERE target_principal_id = $1",
+                )
+                .bind(&principal)
+                .execute(tx.conn())
+                .await?;
+                Ok(AuthMutationResult {
+                    revision: AuthRevision(revision.into()),
+                    enforcement: None,
+                    extra: Default::default(),
+                })
+            })
         })
-    })
+        .await
 }
 
-pub(super) fn update_profile(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn update_profile(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthUserProfileUpdateRequest,
     now: i64,
 ) -> Result<AuthUserGetResponse, AuthError> {
-    store.mutate(
-        identity,
-        "rpc.users.profile.update",
-        input,
-        now,
-        |connection| {
-            let active: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 \
-                FROM auth_principals \
-                WHERE principal_id=?1 \
-                AND kind='user' AND state='active')",
-                [&identity.actor],
-                |row| row.get(0),
-            )?;
-            if !active {
-                return Err(AuthError::Denied);
-            }
-            super::profiles::write(connection, &identity.actor, Some(input), now)?;
-            Ok(AuthUserGetResponse {
-                user: read_user(store, connection, &identity.actor, true)?,
-                extra: Default::default(),
+    let store_for_tx = store.clone();
+    store
+        .mutate("rpc.users.profile.update", identity, input, now, |tx| {
+            let store = store_for_tx.clone();
+            let identity = identity.clone();
+            let input = input.clone();
+            Box::pin(async move {
+                let active: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 \
+                     FROM trellis_platform.principals \
+                     WHERE principal_id = $1 AND kind = 'user' AND state = 'active')",
+                )
+                .bind(&identity.actor)
+                .fetch_one(tx.conn())
+                .await?;
+                if !active {
+                    return Err(AuthError::Denied);
+                }
+                super::profiles::write(tx.conn(), &identity.actor, Some(&input), now).await?;
+                Ok(AuthUserGetResponse {
+                    user: read_user(&store, tx.conn(), &identity.actor, true).await?,
+                    extra: Default::default(),
+                })
             })
-        },
-    )
+        })
+        .await
 }
 
 /// Hashes a new local password at least `minimum` characters long.
@@ -1626,8 +1735,8 @@ pub(super) fn hash_password(password: &str, minimum: u32) -> Result<String, Auth
         .to_string())
 }
 
-pub(super) fn change_password(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn change_password(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthPasswordChangeRequest,
     login: &str,
@@ -1643,134 +1752,180 @@ pub(super) fn change_password(
         request_digest: digest(&audit)?,
         ..identity.clone()
     };
-    if let Some(previous) = store.recorded(&safe_identity, "rpc.users.password.change")? {
+    if let Some(previous) = store
+        .recorded(&safe_identity, "rpc.users.password.change")
+        .await?
+    {
         return Ok(previous);
     }
-    let (hash, version): (String, u64) = store.transaction(|connection| {
-        connection
-            .query_row(
-                "SELECT c.password_hash,c.version \
-                FROM auth_local_credentials c \
-                JOIN auth_principals p USING(principal_id) \
-                JOIN auth_login_sessions l USING(principal_id) \
-                WHERE c.principal_id=?1 \
-                AND c.password_hash IS NOT NULL \
-                AND p.state='active' \
-                AND l.login_session_id=?2 \
-                AND l.revoked_at IS NULL \
-                AND l.expires_at>?3",
-                params![identity.actor, login, now],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-            .ok_or(AuthError::Denied)
-    })?;
+    let (hash, version): (String, u64) = {
+        let mut conn = store.pool().acquire().await?;
+        let row: Option<(String, i64)> = sqlx::query_as(
+            "SELECT c.password_hash, c.version \
+             FROM trellis_platform.local_credentials c \
+             JOIN trellis_platform.principals p USING (principal_id) \
+             JOIN trellis_platform.login_sessions l USING (principal_id) \
+             WHERE c.principal_id = $1 \
+               AND c.password_hash IS NOT NULL \
+               AND p.state = 'active' \
+               AND l.login_session_id = $2 \
+               AND l.revoked_at IS NULL \
+               AND l.expires_at > $3",
+        )
+        .bind(&identity.actor)
+        .bind(login)
+        .bind(now)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let (hash, version) = row.ok_or(AuthError::Denied)?;
+        let version = u64::try_from(version).map_err(|_| AuthError::Unavailable)?;
+        (hash, version)
+    };
     if input.current_password.len() > 4096 {
         return Err(AuthError::Denied);
     }
-    Argon2::default()
-        .verify_password(
-            input.current_password.as_bytes(),
-            &PasswordHash::new(&hash).map_err(|_| AuthError::Unavailable)?,
+    let current_password = input.current_password.as_str().to_owned();
+    let hash_for_verify = hash.clone();
+    tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .verify_password(
+                current_password.as_bytes(),
+                &PasswordHash::new(&hash_for_verify).map_err(|_| AuthError::Unavailable)?,
+            )
+            .map_err(|_| AuthError::Denied)
+    })
+    .await
+    .map_err(|_| AuthError::Unavailable)??;
+    let minimum = {
+        let mut conn = store.pool().acquire().await?;
+        super::sign_in::read(&mut conn).await?.password_min_length.0
+    };
+    let new_password = input.new_password.as_str().to_owned();
+    let replacement = tokio::task::spawn_blocking(move || hash_password(&new_password, minimum))
+        .await
+        .map_err(|_| AuthError::Unavailable)??;
+    let store_for_tx = store.clone();
+    let login_owned = login.to_owned();
+    store
+        .mutate(
+            "rpc.users.password.change",
+            &safe_identity,
+            &audit,
+            now,
+            |tx| {
+                let store = store_for_tx.clone();
+                let identity = identity.clone();
+                let login = login_owned.clone();
+                let replacement = replacement.clone();
+                let hash = hash.clone();
+                Box::pin(async move {
+                    let live: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 \
+                         FROM trellis_platform.login_sessions l \
+                         JOIN trellis_platform.principals p USING (principal_id) \
+                         WHERE l.login_session_id = $1 \
+                           AND l.principal_id = $2 \
+                           AND l.revoked_at IS NULL \
+                           AND l.expires_at > $3 \
+                           AND p.state = 'active')",
+                    )
+                    .bind(&login)
+                    .bind(&identity.actor)
+                    .bind(now)
+                    .fetch_one(tx.conn())
+                    .await?;
+                    if !live {
+                        return Err(AuthError::Denied);
+                    }
+                    let version_i64 = i64::try_from(version).map_err(|_| AuthError::Unavailable)?;
+                    let changed = sqlx::query(
+                        "UPDATE trellis_platform.local_credentials \
+                         SET password_hash = $1, \
+                             version = version + 1, \
+                             password_changed_at = $2, \
+                             updated_at = $2, \
+                             failed_attempts = 0, \
+                             locked_until = NULL \
+                         WHERE principal_id = $3 \
+                           AND version = $4 \
+                           AND password_hash = $5",
+                    )
+                    .bind(&replacement)
+                    .bind(now)
+                    .bind(&identity.actor)
+                    .bind(version_i64)
+                    .bind(&hash)
+                    .execute(tx.conn())
+                    .await?
+                    .rows_affected();
+                    if changed != 1 {
+                        return Err(AuthError::Conflict(
+                            "your password changed while this change was being made; try again"
+                                .into(),
+                        ));
+                    }
+                    let siblings: Vec<String> = sqlx::query_scalar(
+                        "SELECT login_session_id \
+                         FROM trellis_platform.login_sessions \
+                         WHERE principal_id = $1 \
+                           AND login_session_id != $2 \
+                           AND revoked_at IS NULL",
+                    )
+                    .bind(&identity.actor)
+                    .bind(&login)
+                    .fetch_all(tx.conn())
+                    .await?;
+                    for sibling in siblings {
+                        let scope = EnforcementScope::Login(sibling);
+                        let root = Mutation {
+                            actor: identity.actor.clone(),
+                            request_id: IdKind::Request.generate(),
+                            request_digest: digest(&scope)?,
+                            session: identity.session.clone(),
+                        };
+                        store
+                            .revoke_root_in_transaction(tx, &root, &scope, now)
+                            .await?;
+                    }
+                    Ok(AuthMutationResult {
+                        revision: AuthRevision((version + 1).into()),
+                        enforcement: None,
+                        extra: Default::default(),
+                    })
+                })
+            },
         )
-        .map_err(|_| AuthError::Denied)?;
-    let minimum = super::sign_in::read(&*store.reader()?)?.password_min_length;
-    let replacement = hash_password(input.new_password.as_str(), minimum.0)?;
-    store.mutate(
-        &safe_identity,
-        "rpc.users.password.change",
-        &audit,
-        now,
-        |connection| {
-            let live: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 \
-                FROM auth_login_sessions l \
-                JOIN auth_principals p USING(principal_id) \
-                WHERE l.login_session_id=?1 \
-                AND l.principal_id=?2 \
-                AND l.revoked_at IS NULL \
-                AND l.expires_at>?3 \
-                AND p.state='active')",
-                params![login, identity.actor, now],
-                |row| row.get(0),
-            )?;
-            if !live {
-                return Err(AuthError::Denied);
-            }
-            if connection.execute(
-                "UPDATE auth_local_credentials \
-                SET password_hash=?1,version=version+1,password_changed_at=?2,\
-                updated_at=?2,failed_attempts=0,locked_until=NULL \
-                WHERE principal_id=?3 \
-                AND version=?4 AND password_hash=?5",
-                params![replacement, now, identity.actor, version, hash],
-            )? != 1
-            {
-                return Err(AuthError::Conflict(
-                    "your password changed while this change was being made; try again".into(),
-                ));
-            }
-            let mut statement = connection.prepare(
-                "SELECT login_session_id \
-                FROM auth_login_sessions \
-                WHERE principal_id=?1 \
-                AND login_session_id!=?2 \
-                AND revoked_at IS NULL",
-            )?;
-            let siblings = statement
-                .query_map(params![identity.actor, login], |row| {
-                    row.get::<_, String>(0)
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for sibling in siblings {
-                let scope = EnforcementScope::Login(sibling);
-                let root = Mutation {
-                    actor: identity.actor.clone(),
-                    request_id: trellis_protocol::model::IdKind::Request.generate(),
-                    request_digest: digest(&scope)?,
-                    session: identity.session.clone(),
-                };
-                store.revoke_root_in_transaction(connection, &root, &scope, now)?;
-            }
-            Ok(AuthMutationResult {
-                revision: AuthRevision((version + 1).into()),
-                enforcement: None,
-                extra: Default::default(),
-            })
-        },
-    )
+        .await
 }
 
-pub(super) fn read_provider(
-    connection: &Connection,
+pub(super) async fn read_provider(
+    conn: &mut PgConnection,
     provider: &str,
 ) -> Result<AuthOIDCProvider, AuthError> {
+    #[expect(clippy::type_complexity)]
+    let row: Option<(
+        String,
+        String,
+        String,
+        bool,
+        Value,
+        i64,
+        String,
+        i64,
+        Option<Vec<u8>>,
+    )> = sqlx::query_as(
+        "SELECT issuer, display_name, client_id, sealed_client_secret IS NOT NULL, \
+                config_json, claim_freshness_seconds, state, revision, issuer_certificate \
+         FROM trellis_platform.oidc_providers \
+         WHERE provider_id = $1 AND state != 'deleted'",
+    )
+    .bind(provider)
+    .fetch_optional(&mut *conn)
+    .await?;
     let (issuer, title, client, secret, config, freshness, state, revision, certificate) =
-        connection
-            .query_row(
-                "SELECT issuer,display_name,client_id,sealed_client_secret IS NOT NULL,\
-                config_json,claim_freshness_seconds,state,revision,issuer_certificate \
-                FROM auth_oidc_providers \
-                WHERE provider_id=?1 \
-                AND state!='deleted'",
-                [provider],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, bool>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, u32>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, u64>(7)?,
-                        row.get::<_, Option<Vec<u8>>>(8)?,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or_else(|| AuthError::NotFound(format!("no OIDC provider {provider}")))?;
-    let config: serde_json::Value = serde_json::from_str(&config)?;
+        row.ok_or_else(|| AuthError::NotFound(format!("no OIDC provider {provider}")))?;
+    let freshness = u32::try_from(freshness).map_err(|_| AuthError::Unavailable)?;
+    let revision = u64::try_from(revision).map_err(|_| AuthError::Unavailable)?;
     Ok(AuthOIDCProvider {
         provider_id: provider.parse().map_err(|_| AuthError::Unavailable)?,
         issuer,
@@ -1786,7 +1941,7 @@ pub(super) fn read_provider(
             .unwrap_or_default(),
         role_claim: config
             .get("roleClaim")
-            .and_then(serde_json::Value::as_str)
+            .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
         prompt_after_sign_out: config
@@ -1806,138 +1961,157 @@ pub(super) fn read_provider(
     })
 }
 
-pub(super) fn read_providers(
-    connection: &Connection,
+pub(super) async fn read_providers(
+    conn: &mut PgConnection,
     input: &AuthPageRequest,
 ) -> Result<AuthOIDCProvidersListResponse, AuthError> {
     let (cursor, limit) = page_bounds(input.page.as_ref())?;
-    let mut statement = connection.prepare(
-        "SELECT provider_id FROM auth_oidc_providers \
-        WHERE state!='deleted' \
-        AND provider_id>?1 AND (?2 IS NULL \
-        OR instr(lower(display_name),lower(?2))>0 \
-        OR instr(lower(issuer),lower(?2))>0) \
-        ORDER BY provider_id \
-        LIMIT ?3",
-    )?;
-    let mut ids = statement
-        .query_map(
-            params![
-                cursor,
-                input.search.as_ref().map(|value| value.as_ref()),
-                limit + 1
-            ],
-            |row| row.get::<_, String>(0),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT provider_id FROM trellis_platform.oidc_providers \
+         WHERE state != 'deleted' \
+           AND provider_id > $1 \
+           AND ($2::TEXT IS NULL \
+             OR strpos(lower(display_name), lower($2)) > 0 \
+             OR strpos(lower(issuer), lower($2)) > 0) \
+         ORDER BY provider_id \
+         LIMIT $3",
+    )
+    .bind(cursor)
+    .bind(input.search.as_deref())
+    .bind((limit + 1) as i64)
+    .fetch_all(&mut *conn)
+    .await?;
     let next_cursor = (ids.len() > limit).then(|| ids[limit - 1].clone());
-    ids.truncate(limit);
+    let mut items = Vec::with_capacity(ids.len().min(limit));
+    for id in ids.into_iter().take(limit) {
+        items.push(read_provider(&mut *conn, &id).await?);
+    }
     Ok(CursorPage {
-        items: ids
-            .iter()
-            .map(|id| read_provider(connection, id))
-            .collect::<Result<Vec<_>, _>>()?,
+        items,
         page: CursorPageInfo { next_cursor },
     })
 }
 
-pub(super) fn enable_provider(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn enable_provider(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthOIDCProviderMutationRequest,
     now: i64,
 ) -> Result<AuthMutationResult, AuthError> {
-    set_provider_state(store, identity, input, "active", now)
+    set_provider_state(store, identity, input, "active", now).await
 }
 
-pub(super) fn disable_provider(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn disable_provider(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthOIDCProviderMutationRequest,
     now: i64,
 ) -> Result<AuthMutationResult, AuthError> {
-    set_provider_state(store, identity, input, "disabled", now)
+    set_provider_state(store, identity, input, "disabled", now).await
 }
 
-pub(super) fn delete_provider(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn delete_provider(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthOIDCProviderMutationRequest,
     now: i64,
 ) -> Result<AuthMutationResult, AuthError> {
-    set_provider_state(store, identity, input, "deleted", now)
+    set_provider_state(store, identity, input, "deleted", now).await
 }
 
-fn set_provider_state(
-    store: &SqliteAuthorizationStore,
+async fn set_provider_state(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthOIDCProviderMutationRequest,
     state: &str,
     now: i64,
 ) -> Result<AuthMutationResult, AuthError> {
-    store.mutate(
-        identity,
-        &format!("rpc.oidcProviders.{state}"),
-        input,
-        now,
-        |connection| {
-            SqliteAuthorizationStore::require_administration(
-                connection,
-                &identity.actor,
-                Administration::ManagePrincipals,
-            )?;
-            let provider = requested_id(&input.provider_id, &[IdKind::OidcProvider])?;
-            if connection.execute(
-                "UPDATE auth_oidc_providers \
-                SET state=?1,revision=revision+1,updated_at=?2 \
-                WHERE provider_id=?3 \
-                AND revision=?4 AND state!='deleted'",
-                params![state, now, provider, input.expected_revision.0 .0],
-            )? != 1
-            {
-                let current: Option<String> = connection
-                    .query_row(
-                        "SELECT state FROM auth_oidc_providers WHERE provider_id=?1",
-                        [&provider],
-                        |row| row.get(0),
+    let purpose = match state {
+        "active" => "rpc.oidcProviders.active",
+        "disabled" => "rpc.oidcProviders.disabled",
+        _ => "rpc.oidcProviders.deleted",
+    };
+    let tenant_id = store.tenant_id().to_owned();
+    let state_owned = state.to_owned();
+    store
+        .mutate(purpose, identity, input, now, |tx| {
+            let tenant_id = tenant_id.clone();
+            let identity = identity.clone();
+            let input = input.clone();
+            let state = state_owned.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::require_administration(
+                    tx.conn(),
+                    &identity.actor,
+                    Administration::ManagePrincipals,
+                )
+                .await?;
+                let provider = requested_id(&input.provider_id, &[IdKind::OidcProvider])?;
+                let expected =
+                    i64::try_from(input.expected_revision.0 .0).map_err(|_| AuthError::Denied)?;
+                let changed = sqlx::query(
+                    "UPDATE trellis_platform.oidc_providers \
+                     SET state = $1, revision = revision + 1, updated_at = $2 \
+                     WHERE provider_id = $3 \
+                       AND revision = $4 \
+                       AND state != 'deleted'",
+                )
+                .bind(&state)
+                .bind(now)
+                .bind(&provider)
+                .bind(expected)
+                .execute(tx.conn())
+                .await?
+                .rows_affected();
+                if changed != 1 {
+                    let current: Option<String> = sqlx::query_scalar(
+                        "SELECT state FROM trellis_platform.oidc_providers \
+                         WHERE provider_id = $1",
                     )
-                    .optional()?;
-                return Err(match current.as_deref() {
-                    None => AuthError::NotFound(format!("no OIDC provider {provider}")),
-                    Some("deleted") => {
-                        AuthError::Invalid(format!("OIDC provider {provider} is already deleted"))
-                    }
-                    Some(_) => changed_since(
-                        &format!("OIDC provider {provider}"),
-                        input.expected_revision.0 .0,
-                    ),
-                });
-            }
-            // The last active provider cannot go while it is the only way in.
-            super::sign_in::require_a_way_in(connection, super::sign_in::Change::Provider)?;
-            let mut statement = connection.prepare(
-                "SELECT DISTINCT principal_id \
-                FROM auth_provider_identities \
-                WHERE provider=?1",
-            )?;
-            let owners = statement
-                .query_map([&provider], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for owner in owners {
-                super::profiles::write(connection, &owner, None, now)?;
-            }
-            SqliteAuthorizationStore::policy_changed(
-                connection,
-                &EnforcementScope::OidcProvider(provider),
-                now,
-            )?;
-            Ok(AuthMutationResult {
-                revision: AuthRevision((input.expected_revision.0 .0 + 1).into()),
-                enforcement: None,
-                extra: Default::default(),
+                    .bind(&provider)
+                    .fetch_optional(tx.conn())
+                    .await?;
+                    return Err(match current.as_deref() {
+                        None => AuthError::NotFound(format!("no OIDC provider {provider}")),
+                        Some("deleted") => AuthError::Invalid(format!(
+                            "OIDC provider {provider} is already deleted"
+                        )),
+                        Some(_) => changed_since(
+                            &format!("OIDC provider {provider}"),
+                            input.expected_revision.0 .0,
+                        ),
+                    });
+                }
+                // The last active provider cannot go while it is the only way in.
+                super::sign_in::require_a_way_in(tx.conn(), super::sign_in::Change::Provider)
+                    .await?;
+                let owners: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT principal_id \
+                     FROM trellis_platform.provider_identities \
+                     WHERE provider = $1",
+                )
+                .bind(&provider)
+                .fetch_all(tx.conn())
+                .await?;
+                for owner in owners {
+                    super::profiles::write(tx.conn(), &owner, None, now).await?;
+                }
+                tx.mark_oidc_changed();
+                enqueue_scope(
+                    tx,
+                    &tenant_id,
+                    &EnforcementScope::OidcProvider(provider),
+                    now,
+                )
+                .await?;
+                Ok(AuthMutationResult {
+                    revision: AuthRevision((input.expected_revision.0 .0 + 1).into()),
+                    enforcement: None,
+                    extra: Default::default(),
+                })
             })
-        },
-    )
+        })
+        .await
 }
 
 fn page_bounds(page: Option<&CursorQuery>) -> Result<(&str, usize), AuthError> {
@@ -1951,73 +2125,78 @@ fn page_bounds(page: Option<&CursorQuery>) -> Result<(&str, usize), AuthError> {
     ))
 }
 
-pub(super) fn read_mapping(
-    connection: &Connection,
-    mapping: &str,
+fn stored_mapping_to_api(
+    provider_id: &str,
+    mapping: StoredOidcRoleMapping,
 ) -> Result<AuthOIDCRoleMapping, AuthError> {
-    let (provider, value, revision) = connection
-        .query_row(
-            "SELECT provider_id,claim_value,revision \
-            FROM auth_oidc_role_mappings \
-            WHERE mapping_id=?1",
-            [mapping],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, u64>(2)?,
-                ))
-            },
-        )
-        .optional()?
-        .ok_or_else(|| AuthError::NotFound(format!("no OIDC role mapping {mapping}")))?;
-    let roles = connection
-        .prepare(
-            "SELECT role_id FROM auth_oidc_mapping_roles WHERE mapping_id=?1 ORDER BY role_id",
-        )?
-        .query_map([mapping], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut role_ids: Vec<String> = mapping.roles.into_iter().map(|r| r.role_id).collect();
+    role_ids.sort();
     Ok(AuthOIDCRoleMapping {
-        mapping_id: mapping.parse().map_err(|_| AuthError::Unavailable)?,
-        provider_id: provider.parse().map_err(|_| AuthError::Unavailable)?,
-        external_role: value,
-        role_ids: roles
+        mapping_id: mapping
+            .mapping_id
+            .parse()
+            .map_err(|_| AuthError::Unavailable)?,
+        provider_id: provider_id.parse().map_err(|_| AuthError::Unavailable)?,
+        external_role: mapping.claim_value,
+        role_ids: role_ids
             .iter()
             .map(|role| role.parse().map_err(|_| AuthError::Unavailable))
             .collect::<Result<Vec<_>, _>>()?,
-        revision: AuthRevision(revision.into()),
+        revision: AuthRevision(mapping.revision.into()),
         extra: Default::default(),
     })
 }
 
-pub(super) fn delete_mapping(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn read_mapping(
+    conn: &mut PgConnection,
+    mapping: &str,
+) -> Result<AuthOIDCRoleMapping, AuthError> {
+    let providers: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT provider_id, role_mappings_json FROM trellis_platform.oidc_providers",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for (provider_id, mappings_json) in providers {
+        let stored: Vec<StoredOidcRoleMapping> = serde_json::from_value(mappings_json)?;
+        if let Some(found) = stored.into_iter().find(|m| m.mapping_id == mapping) {
+            return stored_mapping_to_api(&provider_id, found);
+        }
+    }
+    Err(AuthError::NotFound(format!(
+        "no OIDC role mapping {mapping}"
+    )))
+}
+
+pub(super) async fn delete_mapping(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     input: &AuthOIDCRoleMappingDeleteRequest,
     now: i64,
 ) -> Result<AuthMutationResult, AuthError> {
-    store.mutate(
-        identity,
-        "rpc.oidcRoleMappings.delete",
-        input,
-        now,
-        |connection| {
-            let revision = apply_policy_in_transaction(
-                connection,
-                identity,
-                &PolicyMutation::OidcMappingDelete {
-                    mapping_id: requested_id(&input.mapping_id, &[IdKind::OidcRoleMapping])?,
-                    expected_revision: input.expected_revision.0 .0,
-                },
-                now,
-            )?;
-            Ok(AuthMutationResult {
-                revision: AuthRevision(revision.into()),
-                enforcement: None,
-                extra: Default::default(),
+    store
+        .mutate("rpc.oidcRoleMappings.delete", identity, input, now, |tx| {
+            let identity = identity.clone();
+            let input = input.clone();
+            Box::pin(async move {
+                let revision = apply_policy_in_transaction(
+                    tx,
+                    &identity,
+                    &PolicyMutation::OidcMappingDelete {
+                        mapping_id: requested_id(&input.mapping_id, &[IdKind::OidcRoleMapping])?,
+                        expected_revision: input.expected_revision.0 .0,
+                    },
+                    now,
+                )
+                .await?;
+                tx.mark_oidc_changed();
+                Ok(AuthMutationResult {
+                    revision: AuthRevision(revision.into()),
+                    enforcement: None,
+                    extra: Default::default(),
+                })
             })
-        },
-    )
+        })
+        .await
 }
 
 #[cfg(test)]

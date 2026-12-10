@@ -1,27 +1,39 @@
+//! JetStream lifecycle projector that folds `trellis.jobs.>` events into PostgreSQL.
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
 use futures_util::{FutureExt, StreamExt};
-use rusqlite::Connection;
 use serde_json::Value;
+use sqlx::{Acquire as _, PgConnection};
 use trellis_rs::jobs::reduce_job_event;
 use trellis_rs::jobs::types::{Job, JobEvent, JobEventType};
 use trellis_rs::jobs::{JobsRuntime, JobsRuntimeMessage};
 use trellis_rs::service::ServerError;
+use trellis_runtime_support::postgres::sqlstate;
 
 use crate::bindings::{JobResourceBinding, JobResourceResolver};
 use crate::storage::{
-    apply_job_metadata_patch_on_connection, get_job_from_connection,
-    project_timeline_event_on_connection, project_wait_edge_on_connection,
-    upsert_error_projection_on_connection, upsert_job_lineage_on_connection,
-    upsert_job_on_connection, JobConcurrencyMetadata, JobProjectionMetadataPatch,
-    JobQueuePolicyMetadata, SqliteJobsStore, SqliteJobsStoreError,
+    get_job_from_tx, get_job_run_timestamps_from_tx, project_timeline_event_on_tx,
+    project_wait_edge_on_tx, upsert_error_projection_on_tx, upsert_job_on_tx,
+    JobConcurrencyMetadata, JobProjectionMetadataPatch, JobQueuePolicyMetadata, JobRunTimestamps,
+    JobsStore, JobsStoreError,
 };
 
 const JOBS_EVENTS_SUBJECT_WILDCARD: &str = "trellis.jobs.>";
 const PROJECTOR_CONSUMER_NAME: &str = "jobs-projector";
 const PROJECTOR_BATCH_SIZE: usize = 100;
+
+/// Callback invoked after a batch commits so cross-replica `Jobs.Watch` listeners
+/// can be notified on `trellis.internal.jobs.projected.<tenant_id>`.
+pub type ProjectionWakeupHook = Arc<dyn Fn(String, u64) + Send + Sync>;
+
+/// Returns the internal NATS wakeup subject for projected Jobs updates in `tenant_id`.
+#[must_use]
+pub fn jobs_projected_wakeup_subject(tenant_id: &str) -> String {
+    format!("trellis.internal.jobs.projected.{tenant_id}")
+}
 
 #[derive(Clone)]
 struct ProjectorEvent {
@@ -31,11 +43,13 @@ struct ProjectorEvent {
     stream_sequence: u64,
 }
 
+/// Handle to a running background Jobs projector task.
 pub struct JobsProjectorHandle {
     task: Option<tokio::task::JoinHandle<Result<(), ServerError>>>,
 }
 
 impl JobsProjectorHandle {
+    /// Aborts the background projector loop and waits for it to exit.
     pub async fn stop(self) {
         let Some(task) = self.task else {
             return;
@@ -44,6 +58,7 @@ impl JobsProjectorHandle {
         let _ = task.await;
     }
 
+    /// Waits for the background projector loop to exit and returns its result.
     pub async fn wait(&mut self) -> Result<(), ServerError> {
         let Some(task) = self.task.as_mut() else {
             return Ok(());
@@ -61,17 +76,31 @@ impl JobsProjectorHandle {
     }
 }
 
+/// Starts the background Jobs lifecycle projector for `store`'s tenant.
 pub async fn start_jobs_projector(
     jobs_runtime: JobsRuntime,
-    store: SqliteJobsStore,
+    store: JobsStore,
     jobs_stream: String,
     resolver: Arc<dyn JobResourceResolver>,
 ) -> Result<JobsProjectorHandle, ServerError> {
-    let consumer_name = projector_consumer_name(&store.projection_id().map_err(|error| {
+    start_jobs_projector_with_wakeup(jobs_runtime, store, jobs_stream, resolver, None).await
+}
+
+/// Starts the background Jobs lifecycle projector with an optional cross-replica
+/// projection wakeup callback invoked on `trellis.internal.jobs.projected.<tenant_id>`.
+pub async fn start_jobs_projector_with_wakeup(
+    jobs_runtime: JobsRuntime,
+    store: JobsStore,
+    jobs_stream: String,
+    resolver: Arc<dyn JobResourceResolver>,
+    on_projected: Option<ProjectionWakeupHook>,
+) -> Result<JobsProjectorHandle, ServerError> {
+    let projection_id = store.projection_id().await.map_err(|error| {
         ServerError::Internal(format!(
             "failed to resolve Jobs projection identity: {error}"
         ))
-    })?);
+    })?;
+    let consumer_name = projector_consumer_name(&projection_id);
     let mut messages = jobs_runtime
         .filtered_messages(&jobs_stream, &consumer_name, JOBS_EVENTS_SUBJECT_WILDCARD)
         .await
@@ -83,11 +112,13 @@ pub async fn start_jobs_projector(
     tracing::info!(
         stream = %jobs_stream,
         consumer = %consumer_name,
+        tenant_id = %store.tenant_id(),
         filter = JOBS_EVENTS_SUBJECT_WILDCARD,
         batch_size = PROJECTOR_BATCH_SIZE,
         "started jobs projector consumer"
     );
 
+    let wakeup_subject = jobs_projected_wakeup_subject(store.tenant_id());
     let task = tokio::spawn(async move {
         tracing::debug!(
             stream = %jobs_stream,
@@ -170,23 +201,16 @@ pub async fn start_jobs_projector(
                 .iter()
                 .map(|(_, event)| event.clone())
                 .collect::<Vec<_>>();
-            // A database another process holds locked, or a passing I/O
-            // error, fails the batch; projecting it again changes nothing
-            // already committed, so the same batch is retried.
+            // Transient PostgreSQL failures retry the batch; redelivering an
+            // already-committed event is a no-op via `source_sequence`.
             let mut backoff = trellis_runtime_support::Backoff::default();
             let projected = loop {
-                let (batch_store, events) = (store.clone(), events.clone());
-                let result = tokio::task::spawn_blocking(move || {
-                    let projected = project_job_events_with_payloads(&batch_store, &events)?;
-                    // Batches project in stream order, so no accepted event at
-                    // or below this horizon is left unprojected.
-                    batch_store.advance_projected_sequence(horizon)?;
-                    Ok::<_, SqliteJobsStoreError>(projected)
-                })
-                .await
-                .map_err(|error| {
-                    ServerError::Internal(format!("jobs projector task failed: {error}"))
-                })?;
+                let result = async {
+                    let projected = project_job_events_with_payloads(&store, &events).await?;
+                    store.advance_projected_sequence(horizon).await?;
+                    Ok::<_, JobsStoreError>(projected)
+                }
+                .await;
                 match result {
                     Ok(projected) => break projected,
                     Err(error) if error.database_unusable() => {
@@ -194,8 +218,6 @@ pub async fn start_jobs_projector(
                             "the Jobs database is unusable: {error}"
                         )));
                     }
-                    // An event that cannot be projected is rejected alone
-                    // inside the batch; what fails here is the batch itself.
                     Err(error) => {
                         let delay = backoff.failed();
                         if error.transient() {
@@ -216,6 +238,11 @@ pub async fn start_jobs_projector(
                 }
             };
             let projected_count = projected.iter().filter(|job| job.is_some()).count();
+            if projected_count > 0 {
+                if let Some(ref hook) = on_projected {
+                    hook(wakeup_subject.clone(), horizon);
+                }
+            }
             tracing::debug!(
                 stream = %jobs_stream,
                 consumer = %consumer_name,
@@ -314,111 +341,139 @@ fn owns(owner: &JobResourceBinding, event: &ProjectorEvent) -> bool {
 ///
 /// The runtime telemetry sampler uses this instead of enumerating every
 /// historical `jobs-projector-*` consumer.
+#[must_use]
 pub fn projector_consumer_name(projection_id: &str) -> String {
     format!("{PROJECTOR_CONSUMER_NAME}-{projection_id}")
 }
 
 #[cfg(test)]
-fn project_job_event(
-    store: &SqliteJobsStore,
+async fn project_job_event(
+    store: &JobsStore,
     event: &JobEvent,
-) -> Result<Option<Job>, SqliteJobsStoreError> {
-    let raw_event =
-        serde_json::to_value(event).map_err(|error| SqliteJobsStoreError::EncodeJson {
-            model: "job event",
-            details: error.to_string(),
-        })?;
-    project_job_event_with_payload(store, event, &raw_event)
+) -> Result<Option<Job>, JobsStoreError> {
+    let raw_event = serde_json::to_value(event).map_err(|error| JobsStoreError::EncodeJson {
+        model: "job event",
+        details: error.to_string(),
+    })?;
+    project_job_event_with_payload(store, event, &raw_event).await
 }
 
 #[cfg(test)]
-fn project_job_event_with_payload(
-    store: &SqliteJobsStore,
+async fn project_job_event_with_payload(
+    store: &JobsStore,
     event: &JobEvent,
     raw_event: &Value,
-) -> Result<Option<Job>, SqliteJobsStoreError> {
-    store.with_write_transaction(|connection| {
-        project_job_event_with_payload_on_connection(connection, event, raw_event, None)
-    })
+) -> Result<Option<Job>, JobsStoreError> {
+    let mut tx = store.begin_tx().await?;
+    let job =
+        project_job_event_with_payload_on_tx(&mut tx, store.tenant_id(), event, raw_event, None)
+            .await?;
+    tx.commit().await?;
+    Ok(job)
 }
 
-fn project_job_events_with_payloads(
-    store: &SqliteJobsStore,
+async fn project_job_events_with_payloads(
+    store: &JobsStore,
     events: &[ProjectorEvent],
-) -> Result<Vec<Option<Job>>, SqliteJobsStoreError> {
-    store.with_write_transaction(|connection| {
-        let mut projected = Vec::with_capacity(events.len());
-        for event in events {
-            let sequence = i64::try_from(event.stream_sequence).map_err(|_| {
-                SqliteJobsStoreError::Validation {
-                    field: "stream sequence",
-                    details: event.stream_sequence.to_string(),
-                }
+) -> Result<Vec<Option<Job>>, JobsStoreError> {
+    let mut tx = store.begin_tx().await?;
+    let tenant_id = store.tenant_id();
+    let mut projected = Vec::with_capacity(events.len());
+    for event in events {
+        let sequence =
+            i64::try_from(event.stream_sequence).map_err(|_| JobsStoreError::Validation {
+                field: "stream sequence",
+                details: event.stream_sequence.to_string(),
             })?;
-            // A redelivery after a commit whose acknowledgement was lost
-            // changes nothing.
-            let seen: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM jobs_events_projection WHERE source_sequence=?1)",
-                [sequence],
-                |row| row.get(0),
-            )?;
-            if seen {
-                projected.push(None);
-                continue;
-            }
-            // A permanently unprojectable event is rejected alone; it must not
-            // stop the projector or redeliver forever.
-            connection.execute_batch("SAVEPOINT projector_event")?;
-            match project_job_event_with_payload_on_connection(
-                connection,
-                &event.event,
-                &event.raw_event,
-                Some(sequence),
-            ) {
-                Ok(job) => {
-                    connection.execute_batch("RELEASE projector_event")?;
-                    projected.push(job);
-                }
-                Err(error) if is_permanent(&error) => {
-                    connection
-                        .execute_batch("ROLLBACK TO projector_event; RELEASE projector_event")?;
-                    tracing::warn!(
-                        subject = %event.subject,
-                        stream_sequence = event.stream_sequence,
-                        job_id = %event.event.job_id,
-                        error = %error,
-                        "rejected unprojectable jobs event"
-                    );
-                    projected.push(None);
-                }
-                Err(error) => return Err(error),
-            }
+        // A redelivery after a commit whose acknowledgement was lost changes nothing.
+        let seen: bool = sqlx::query_scalar!(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                FROM trellis_jobs.jobs_events_projection
+                WHERE tenant_id = $1 AND source_sequence = $2
+            ) AS "exists!"
+            "#,
+            tenant_id,
+            sequence,
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if seen {
+            projected.push(None);
+            continue;
         }
-        Ok(projected)
-    })
+        // A permanently unprojectable event is rejected alone via a SAVEPOINT;
+        // it must not stop the projector or redeliver forever.
+        let mut sp = tx.begin().await?;
+        match project_job_event_with_payload_on_tx(
+            &mut sp,
+            tenant_id,
+            &event.event,
+            &event.raw_event,
+            Some(sequence),
+        )
+        .await
+        {
+            Ok(job) => {
+                sp.commit().await?;
+                projected.push(job);
+            }
+            Err(error) if is_permanent(&error) => {
+                sp.rollback().await?;
+                tracing::warn!(
+                    subject = %event.subject,
+                    stream_sequence = event.stream_sequence,
+                    job_id = %event.event.job_id,
+                    error = %error,
+                    "rejected unprojectable jobs event"
+                );
+                projected.push(None);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    tx.commit().await?;
+    Ok(projected)
 }
 
 /// Whether projecting an event can never succeed, however often it is retried.
-fn is_permanent(error: &SqliteJobsStoreError) -> bool {
+fn is_permanent(error: &JobsStoreError) -> bool {
     match error {
-        SqliteJobsStoreError::Sqlite(rusqlite::Error::SqliteFailure(failure, _)) => {
-            failure.code == rusqlite::ErrorCode::ConstraintViolation
-        }
-        SqliteJobsStoreError::EncodeJson { .. }
-        | SqliteJobsStoreError::DecodeJson { .. }
-        | SqliteJobsStoreError::Validation { .. } => true,
-        _ => false,
+        JobsStoreError::Sqlx(sqlx_err) => sqlstate(sqlx_err)
+            .as_deref()
+            .is_some_and(|code| code.starts_with("23")),
+        JobsStoreError::EncodeJson { .. }
+        | JobsStoreError::DecodeJson { .. }
+        | JobsStoreError::Validation { .. } => true,
     }
 }
 
-fn project_job_event_with_payload_on_connection(
-    connection: &Connection,
+async fn project_job_event_with_payload_on_tx(
+    conn: &mut PgConnection,
+    tenant_id: &str,
     event: &JobEvent,
     raw_event: &Value,
     source_sequence: Option<i64>,
-) -> Result<Option<Job>, SqliteJobsStoreError> {
-    let current =
-        get_job_from_connection(connection, &event.service, &event.job_type, &event.job_id)?;
+) -> Result<Option<Job>, JobsStoreError> {
+    let current = get_job_from_tx(
+        conn,
+        tenant_id,
+        &event.service,
+        &event.job_type,
+        &event.job_id,
+    )
+    .await?;
+    let existing_run_ts = get_job_run_timestamps_from_tx(
+        conn,
+        tenant_id,
+        &event.service,
+        &event.job_type,
+        &event.job_id,
+    )
+    .await?
+    .unwrap_or_default();
+
     let next = reduce_job_event(current.as_ref(), event).or_else(|| job_from_terminal_event(event));
     let projected = next
         .as_ref()
@@ -438,15 +493,19 @@ fn project_job_event_with_payload_on_connection(
     } else {
         None
     };
-    project_timeline_event_on_connection(
-        connection,
+
+    project_timeline_event_on_tx(
+        conn,
+        tenant_id,
         event,
         raw_event,
         projected.or(Some(next.is_some())),
         reason,
         source_sequence,
-    )?;
-    project_wait_edge_on_connection(connection, event)?;
+    )
+    .await?;
+    project_wait_edge_on_tx(conn, tenant_id, event).await?;
+
     let fallback_detail = event.error.as_deref().map(|message| {
         trellis_rs::jobs::types::JobErrorDetail::from_message(
             &event.service,
@@ -455,30 +514,62 @@ fn project_job_event_with_payload_on_connection(
         )
     });
     if let Some(detail) = event.error_detail.as_ref().or(fallback_detail.as_ref()) {
-        upsert_error_projection_on_connection(
-            connection,
+        upsert_error_projection_on_tx(
+            conn,
+            tenant_id,
             &event.service,
             &event.job_type,
             event.state,
             &event.timestamp,
             detail,
-        )?;
+        )
+        .await?;
     }
+
     let Some(next) = next else {
         return Ok(None);
     };
-    upsert_job_on_connection(connection, &next)?;
-    upsert_job_lineage_on_connection(connection, &next)?;
+
+    let run_timestamps = next_run_timestamps(existing_run_ts, &next, event);
     let metadata = metadata_patch_from_event_payload(raw_event);
-    apply_job_metadata_patch_on_connection(
-        connection,
-        &event.service,
-        &event.job_type,
-        &event.job_id,
-        &event.timestamp,
-        &metadata,
-    )?;
+    upsert_job_on_tx(
+        conn,
+        tenant_id,
+        &next,
+        Some(&run_timestamps),
+        Some(&metadata),
+    )
+    .await?;
     Ok(Some(next))
+}
+
+fn next_run_timestamps(
+    existing: JobRunTimestamps,
+    next: &Job,
+    event: &JobEvent,
+) -> JobRunTimestamps {
+    match event.event_type {
+        JobEventType::Created | JobEventType::Retried => JobRunTimestamps {
+            current_run_enqueued_at: Some(event.timestamp.clone()),
+            current_run_started_at: None,
+        },
+        JobEventType::Started => JobRunTimestamps {
+            current_run_enqueued_at: existing
+                .current_run_enqueued_at
+                .or_else(|| Some(next.created_at.clone())),
+            current_run_started_at: existing
+                .current_run_started_at
+                .or_else(|| Some(event.timestamp.clone())),
+        },
+        _ => JobRunTimestamps {
+            current_run_enqueued_at: existing
+                .current_run_enqueued_at
+                .or_else(|| Some(next.created_at.clone())),
+            current_run_started_at: existing
+                .current_run_started_at
+                .or_else(|| next.started_at.clone()),
+        },
+    }
 }
 
 fn metadata_patch_from_event_payload(raw_event: &Value) -> JobProjectionMetadataPatch {
@@ -571,9 +662,17 @@ fn optional_string(value: &Value, field: &str) -> Option<String> {
 mod tests {
     use serde_json::json;
     use trellis_rs::jobs::events::{
-        cancelled_by_admin, created, failed, resumed, started, started_with_concurrency, waiting,
-        EventMeta,
+        cancelled_by_admin, created, dead, failed, resumed, retried_by_admin, started,
+        started_with_concurrency, waiting, EventMeta,
     };
+    use trellis_rs::jobs::types::{
+        JobConcurrency, JobContext, JobLineage, JobState, JobTrigger, JobTriggerKind, JobWaitEdge,
+        JobWaitTarget, JobWaitTargetKind,
+    };
+
+    use crate::storage::tests::test_store;
+
+    use super::*;
 
     fn meta<'a>(context: &'a JobContext, job_id: &'a str, timestamp: &'a str) -> EventMeta<'a> {
         EventMeta {
@@ -584,12 +683,6 @@ mod tests {
             timestamp,
         }
     }
-    use trellis_rs::jobs::types::{
-        JobConcurrency, JobContext, JobLineage, JobState, JobTrigger, JobTriggerKind, JobWaitEdge,
-        JobWaitTarget, JobWaitTargetKind,
-    };
-
-    use super::*;
 
     #[test]
     fn projector_consumer_name_includes_projection_identity() {
@@ -599,9 +692,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn project_job_event_upserts_sql_projection() {
-        let store = SqliteJobsStore::open_in_memory().expect("store should open");
+    #[tokio::test]
+    async fn project_job_event_upserts_sql_projection() {
+        let (_pg, store) = test_store().await;
         let event = created(
             meta(&context(), "job-1", "2026-03-28T12:00:00.000Z"),
             json!({ "documentId": "doc-1" }),
@@ -610,21 +703,23 @@ mod tests {
         );
 
         let projected = project_job_event(&store, &event)
+            .await
             .expect("projection should succeed")
             .expect("event should reduce");
 
         assert_eq!(projected.state, JobState::Pending);
         let stored = store
             .get_job("documents", "document-process", "job-1")
+            .await
             .expect("get should succeed")
             .expect("job should be stored");
         assert_eq!(stored.id, "job-1");
         assert_eq!(stored.payload, json!({ "documentId": "doc-1" }));
     }
 
-    #[test]
-    fn project_terminal_event_without_created_keeps_evidence_visible() {
-        let store = SqliteJobsStore::open_in_memory().expect("store should open");
+    #[tokio::test]
+    async fn project_terminal_event_without_created_keeps_evidence_visible() {
+        let (_pg, store) = test_store().await;
         let event = failed(
             meta(&context(), "old-job", "2026-03-28T12:05:00.000Z"),
             1,
@@ -633,6 +728,7 @@ mod tests {
         );
 
         let projected = project_job_event(&store, &event)
+            .await
             .expect("projection should succeed")
             .expect("terminal evidence should reduce");
 
@@ -642,14 +738,15 @@ mod tests {
         assert_eq!(projected.last_error.as_deref(), Some("boom"));
         let stored = store
             .get_job_by_global_id("old-job")
+            .await
             .expect("lookup should succeed")
             .expect("synthetic terminal job should be stored");
         assert_eq!(stored.state, JobState::Failed);
     }
 
-    #[test]
-    fn project_job_event_projects_keyed_concurrency_metadata() {
-        let store = SqliteJobsStore::open_in_memory().expect("store should open");
+    #[tokio::test]
+    async fn project_job_event_projects_keyed_concurrency_metadata() {
+        let (_pg, store) = test_store().await;
         let event = created(
             meta(&context(), "job-1", "2026-03-28T12:00:00.000Z"),
             json!({ "documentId": "doc-1" }),
@@ -667,10 +764,12 @@ mod tests {
         });
 
         project_job_event_with_payload(&store, &event, &raw_event)
+            .await
             .expect("projection should succeed");
 
         let metadata = store
             .get_job_metadata("documents", "document-process", "job-1")
+            .await
             .expect("metadata get should succeed")
             .expect("metadata should exist");
         let concurrency = metadata.concurrency.expect("concurrency should project");
@@ -680,9 +779,9 @@ mod tests {
         assert_eq!(concurrency.stale_takeover_count, Some(2));
     }
 
-    #[test]
-    fn project_job_event_projects_trigger_and_lineage() {
-        let store = SqliteJobsStore::open_in_memory().expect("store should open");
+    #[tokio::test]
+    async fn project_job_event_projects_trigger_and_lineage() {
+        let (_pg, store) = test_store().await;
         let mut event = created(
             meta(&context(), "child-job", "2026-03-28T12:00:00.000Z"),
             json!({ "documentId": "doc-1" }),
@@ -706,10 +805,13 @@ mod tests {
             related_keys: None,
         });
 
-        project_job_event(&store, &event).expect("projection should succeed");
+        project_job_event(&store, &event)
+            .await
+            .expect("projection should succeed");
 
         let projected = store
             .get_job_lineage_by_global_id("child-job")
+            .await
             .expect("lineage should read");
         assert_eq!(
             projected.trigger.map(|trigger| trigger.kind),
@@ -721,16 +823,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn project_started_event_projects_active_key_instance_id() {
-        let store = SqliteJobsStore::open_in_memory().expect("store should open");
+    #[tokio::test]
+    async fn project_started_event_projects_active_key_instance_id() {
+        let (_pg, store) = test_store().await;
         let created = created(
             meta(&context(), "job-1", "2026-03-28T12:00:00.000Z"),
             json!({ "documentId": "doc-1" }),
             3,
             None,
         );
-        project_job_event(&store, &created).expect("created projection should succeed");
+        project_job_event(&store, &created)
+            .await
+            .expect("created projection should succeed");
         let started = started_with_concurrency(
             meta(&context(), "job-1", "2026-03-28T12:01:00.000Z"),
             1,
@@ -746,10 +850,13 @@ mod tests {
             },
         );
 
-        project_job_event(&store, &started).expect("started projection should succeed");
+        project_job_event(&store, &started)
+            .await
+            .expect("started projection should succeed");
 
         let key = store
             .get_projected_key("documents", "document-process", "tenant-1:document:doc-1")
+            .await
             .expect("key query should succeed")
             .expect("key should exist");
         assert_eq!(key.active.len(), 1);
@@ -757,9 +864,9 @@ mod tests {
         assert_eq!(key.active[0].instance_id.as_deref(), Some("worker-1"));
     }
 
-    #[test]
-    fn project_job_event_records_timeline_in_sequence_order() {
-        let store = SqliteJobsStore::open_in_memory().expect("store should open");
+    #[tokio::test]
+    async fn project_job_event_records_timeline_in_sequence_order() {
+        let (_pg, store) = test_store().await;
         let created = created(
             meta(&context(), "job-1", "2026-03-28T12:00:00.000Z"),
             json!({ "documentId": "doc-1" }),
@@ -781,11 +888,16 @@ mod tests {
             },
         );
 
-        project_job_event(&store, &created).expect("created projection should succeed");
-        project_job_event(&store, &started).expect("started projection should succeed");
+        project_job_event(&store, &created)
+            .await
+            .expect("created projection should succeed");
+        project_job_event(&store, &started)
+            .await
+            .expect("started projection should succeed");
 
         let timeline = store
             .list_timeline_events("job-1", 10)
+            .await
             .expect("timeline should list");
         assert_eq!(timeline.len(), 2);
         assert_eq!(timeline[0].sequence, 1);
@@ -795,9 +907,9 @@ mod tests {
         assert_eq!(timeline[1].worker_instance_id.as_deref(), Some("worker-1"));
     }
 
-    #[test]
-    fn project_job_event_projects_and_clears_current_waits() {
-        let store = SqliteJobsStore::open_in_memory().expect("store should open");
+    #[tokio::test]
+    async fn project_job_event_projects_and_clears_current_waits() {
+        let (_pg, store) = test_store().await;
         let created = created(
             meta(&context(), "job-1", "2026-03-28T12:00:00.000Z"),
             json!({ "documentId": "doc-1" }),
@@ -835,8 +947,12 @@ mod tests {
             label: None,
         };
 
-        project_job_event(&store, &created).expect("created projection should succeed");
-        project_job_event(&store, &started).expect("started projection should succeed");
+        project_job_event(&store, &created)
+            .await
+            .expect("created projection should succeed");
+        project_job_event(&store, &started)
+            .await
+            .expect("started projection should succeed");
         project_job_event(
             &store,
             &waiting(
@@ -845,15 +961,18 @@ mod tests {
                 wait_edge.clone(),
             ),
         )
+        .await
         .expect("waiting projection should succeed");
 
         let waits = store
             .list_current_waits("job-1")
+            .await
             .expect("waits should list");
         assert_eq!(waits.len(), 1);
         assert_eq!(waits[0].wait_edge.id, "wait-1");
         let timeline = store
             .list_timeline_events("job-1", 10)
+            .await
             .expect("timeline should list");
         assert_eq!(timeline[2].event_type, "waiting");
         assert!(timeline[2].raw_event_json.contains("waitEdge"));
@@ -866,16 +985,18 @@ mod tests {
                 wait_edge,
             ),
         )
+        .await
         .expect("resumed projection should succeed");
         assert!(store
             .list_current_waits("job-1")
+            .await
             .expect("waits should list")
             .is_empty());
     }
 
-    #[test]
-    fn project_job_events_with_payloads_replays_many_events() {
-        let store = SqliteJobsStore::open_in_memory().expect("store should open");
+    #[tokio::test]
+    async fn project_job_events_with_payloads_replays_many_events() {
+        let (_pg, store) = test_store().await;
         let events = (0..500)
             .map(|index| {
                 let job_id = format!("job-{index}");
@@ -890,27 +1011,31 @@ mod tests {
             .collect::<Vec<_>>();
 
         let projected = project_job_events_with_payloads(&store, &events)
+            .await
             .expect("batch projection should succeed");
 
         assert_eq!(projected.len(), 500);
         assert!(projected.iter().all(Option::is_some));
         let stored = store
             .get_job("documents", "document-process", "job-499")
+            .await
             .expect("get should succeed")
             .expect("last job should be stored");
         assert_eq!(stored.payload, json!({ "documentId": "doc-499" }));
     }
 
-    #[test]
-    fn project_admin_reason_into_timeline_message() {
-        let store = SqliteJobsStore::open_in_memory().expect("store should open");
+    #[tokio::test]
+    async fn project_admin_reason_into_timeline_message() {
+        let (_pg, store) = test_store().await;
         let created = created(
             meta(&context(), "job-1", "2026-03-28T12:00:00.000Z"),
             json!({ "documentId": "doc-1" }),
             3,
             None,
         );
-        project_job_event(&store, &created).expect("created projection should succeed");
+        project_job_event(&store, &created)
+            .await
+            .expect("created projection should succeed");
         let cancelled = cancelled_by_admin(
             meta(&context(), "job-1", "2026-03-28T12:01:00.000Z"),
             0,
@@ -918,10 +1043,13 @@ mod tests {
             Some("operator requested maintenance"),
         );
 
-        project_job_event(&store, &cancelled).expect("cancelled projection should succeed");
+        project_job_event(&store, &cancelled)
+            .await
+            .expect("cancelled projection should succeed");
 
         let timeline = store
             .list_timeline_events("job-1", 10)
+            .await
             .expect("timeline should list");
         let admin_event = timeline
             .iter()
@@ -934,9 +1062,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn project_job_event_projects_queue_policy_reason_metadata() {
-        let store = SqliteJobsStore::open_in_memory().expect("store should open");
+    #[tokio::test]
+    async fn project_job_event_projects_queue_policy_reason_metadata() {
+        let (_pg, store) = test_store().await;
         let event = created(
             meta(&context(), "job-2", "2026-03-28T12:00:00.000Z"),
             json!({ "documentId": "doc-2" }),
@@ -951,10 +1079,12 @@ mod tests {
         });
 
         project_job_event_with_payload(&store, &event, &raw_event)
+            .await
             .expect("projection should succeed");
 
         let metadata = store
             .get_job_metadata("documents", "document-process", "job-2")
+            .await
             .expect("metadata get should succeed")
             .expect("metadata should exist");
         let queue_policy = metadata.queue_policy.expect("queue policy should project");
@@ -963,16 +1093,18 @@ mod tests {
         assert_eq!(queue_policy.existing_job_id.as_deref(), Some("job-1"));
     }
 
-    #[test]
-    fn project_job_event_projects_failed_error_detail_and_aggregate() {
-        let store = SqliteJobsStore::open_in_memory().expect("store should open");
+    #[tokio::test]
+    async fn project_job_event_projects_failed_error_detail_and_aggregate() {
+        let (_pg, store) = test_store().await;
         let created = created(
             meta(&context(), "job-1", "2026-03-28T12:00:00.000Z"),
             json!({ "documentId": "doc-1" }),
             3,
             None,
         );
-        project_job_event(&store, &created).expect("created projection should succeed");
+        project_job_event(&store, &created)
+            .await
+            .expect("created projection should succeed");
         let started = started_with_concurrency(
             meta(&context(), "job-1", "2026-03-28T12:01:00.000Z"),
             1,
@@ -987,7 +1119,9 @@ mod tests {
                 stale_takeover_count: None,
             },
         );
-        project_job_event(&store, &started).expect("started projection should succeed");
+        project_job_event(&store, &started)
+            .await
+            .expect("started projection should succeed");
         let failed = failed(
             meta(&context(), "job-1", "2026-03-28T12:02:00.000Z"),
             1,
@@ -996,6 +1130,7 @@ mod tests {
         );
 
         let projected = project_job_event(&store, &failed)
+            .await
             .expect("failed projection should succeed")
             .expect("failed event should reduce");
 
@@ -1003,10 +1138,99 @@ mod tests {
         assert_eq!(detail.message, "boom\njob id 123");
         let aggregate = store
             .get_error_projection(&detail.fingerprint)
+            .await
             .expect("error projection should read")
             .expect("error projection should exist");
         assert_eq!(aggregate.message, "boom\njob id 123");
         assert_eq!(aggregate.occurrence_count, 1);
+    }
+
+    #[tokio::test]
+    async fn current_run_timestamps_reset_on_replay_and_track_first_start() {
+        let (_pg, store) = test_store().await;
+        let ev_created = created(
+            meta(&context(), "job-replay", "2026-03-28T12:00:00.000Z"),
+            json!({ "documentId": "doc-1" }),
+            3,
+            None,
+        );
+        project_job_event(&store, &ev_created).await.unwrap();
+        let ts = store
+            .get_job_run_timestamps_by_global_id("job-replay")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ts.current_run_enqueued_at.as_deref(),
+            Some("2026-03-28T12:00:00.000Z")
+        );
+        assert_eq!(ts.current_run_started_at, None);
+
+        let ev_started_1 = started(
+            meta(&context(), "job-replay", "2026-03-28T12:01:00.000Z"),
+            1,
+            JobState::Pending,
+        );
+        project_job_event(&store, &ev_started_1).await.unwrap();
+        let ts = store
+            .get_job_run_timestamps_by_global_id("job-replay")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ts.current_run_started_at.as_deref(),
+            Some("2026-03-28T12:01:00.000Z")
+        );
+
+        let ev_dead = dead(
+            meta(&context(), "job-replay", "2026-03-28T12:02:00.000Z"),
+            1,
+            JobState::Active,
+            "exhausted",
+        );
+        project_job_event(&store, &ev_dead).await.unwrap();
+
+        // Replay from DLQ updates current_run_enqueued_at and clears current_run_started_at.
+        let ev_replayed = retried_by_admin(
+            meta(&context(), "job-replay", "2026-03-28T13:00:00.000Z"),
+            JobState::Dead,
+            Some(json!({ "documentId": "doc-1" })),
+            Some(3),
+            None,
+            Some("operator replay"),
+        );
+        project_job_event(&store, &ev_replayed).await.unwrap();
+        let ts = store
+            .get_job_run_timestamps_by_global_id("job-replay")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ts.current_run_enqueued_at.as_deref(),
+            Some("2026-03-28T13:00:00.000Z")
+        );
+        assert_eq!(ts.current_run_started_at, None);
+
+        // First start after replay records the new current_run_started_at.
+        let ev_started_2 = started(
+            meta(&context(), "job-replay", "2026-03-28T13:05:00.000Z"),
+            1,
+            JobState::Pending,
+        );
+        project_job_event(&store, &ev_started_2).await.unwrap();
+        let ts = store
+            .get_job_run_timestamps_by_global_id("job-replay")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ts.current_run_enqueued_at.as_deref(),
+            Some("2026-03-28T13:00:00.000Z")
+        );
+        assert_eq!(
+            ts.current_run_started_at.as_deref(),
+            Some("2026-03-28T13:05:00.000Z")
+        );
     }
 
     /// One event as the projector receives it on its queue's lifecycle subject.
@@ -1056,9 +1280,9 @@ mod tests {
         assert!(!owns(&owner, &retargeted));
     }
 
-    #[test]
-    fn redelivering_a_projected_batch_changes_nothing() {
-        let store = SqliteJobsStore::open_in_memory().expect("store should open");
+    #[tokio::test]
+    async fn redelivering_a_projected_batch_changes_nothing() {
+        let (_pg, store) = test_store().await;
         let batch = vec![
             delivered(
                 created(
@@ -1078,20 +1302,30 @@ mod tests {
                 2,
             ),
         ];
-        project_job_events_with_payloads(&store, &batch).expect("first delivery projects");
-        let once = store.list_timeline_events("job-1", 50).expect("timeline");
-        let again = project_job_events_with_payloads(&store, &batch).expect("redelivery");
+        project_job_events_with_payloads(&store, &batch)
+            .await
+            .expect("first delivery projects");
+        let once = store
+            .list_timeline_events("job-1", 50)
+            .await
+            .expect("timeline");
+        let again = project_job_events_with_payloads(&store, &batch)
+            .await
+            .expect("redelivery");
         assert!(again.iter().all(Option::is_none));
         assert_eq!(
-            store.list_timeline_events("job-1", 50).expect("timeline"),
+            store
+                .list_timeline_events("job-1", 50)
+                .await
+                .expect("timeline"),
             once
         );
         assert_eq!(once.len(), 2);
     }
 
-    #[test]
-    fn a_conflicting_job_id_is_rejected_without_stopping_the_batch() {
-        let store = SqliteJobsStore::open_in_memory().expect("store should open");
+    #[tokio::test]
+    async fn a_conflicting_job_id_is_rejected_without_stopping_the_batch() {
+        let (_pg, store) = test_store().await;
         let original = created(
             meta(&context(), "job-1", "2026-03-28T12:00:00.000Z"),
             json!({ "documentId": "doc-1" }),
@@ -1099,6 +1333,7 @@ mod tests {
             None,
         );
         project_job_events_with_payloads(&store, &[delivered(original, 1)])
+            .await
             .expect("original projects");
         // Another queue reuses the globally unique job ID.
         let conflicting = created(
@@ -1123,21 +1358,25 @@ mod tests {
             &store,
             &[delivered(conflicting, 2), delivered(following, 3)],
         )
+        .await
         .expect("a poison event does not fail the batch");
         assert!(projected[0].is_none());
         assert!(projected[1].is_some());
         let kept = store
             .get_job("documents", "document-process", "job-1")
+            .await
             .expect("get")
             .expect("original job is kept");
         assert_eq!(kept.payload, json!({ "documentId": "doc-1" }));
         assert!(store
             .get_job("documents", "document-archive", "job-1")
+            .await
             .expect("get")
             .is_none());
         assert_eq!(
             store
                 .list_timeline_events("job-1", 50)
+                .await
                 .expect("timeline")
                 .len(),
             1

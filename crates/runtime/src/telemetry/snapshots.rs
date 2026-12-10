@@ -14,10 +14,12 @@ use trellis_rs::telemetry::instruments::{self, ObservableFamily};
 use trellis_rs::telemetry::KeyValue;
 
 use crate::events::ConsumerBindingReader;
-use crate::platform::auth::{AuthError, AuthorizationTelemetrySnapshot, SqliteAuthorizationStore};
+use crate::platform::auth::{
+    AuthError, AuthorizationTelemetrySnapshot, PostgresAuthorizationStore,
+};
 use crate::shutdown::StopHandle;
 use trellis_events_runtime::storage::EventsStore;
-use trellis_jobs_runtime::storage::SqliteJobsStore;
+use trellis_jobs_runtime::storage::JobsStore;
 use trellis_rs::service::EventsRuntime;
 
 /// Snapshot poll interval.
@@ -225,7 +227,7 @@ fn record_failure(source: &'static str, reason: &'static str) {
 
 /// Runs the Jobs snapshot sampler until the runtime stops.
 pub(crate) async fn run_jobs_sampler(
-    store: SqliteJobsStore,
+    store: JobsStore,
     nats: async_nats::Client,
     jobs_stream: String,
     stop: StopHandle,
@@ -248,7 +250,7 @@ pub(crate) async fn run_jobs_sampler(
     );
     // Owner-established identities, read once from the live owners rather than
     // rediscovered by a mutating getter in a poll.
-    let Some(jobs_projection_id) = established_projection_id(&store) else {
+    let Some(jobs_projection_id) = established_projection_id(&store).await else {
         source.record_failure("jobs", "invalid");
         return;
     };
@@ -259,7 +261,7 @@ pub(crate) async fn run_jobs_sampler(
         OutstandingRead<
             Result<
                 trellis_jobs_runtime::telemetry::JobsTelemetrySnapshot,
-                trellis_jobs_runtime::storage::SqliteJobsStoreError,
+                trellis_jobs_runtime::storage::JobsStoreError,
             >,
         >,
     > = None;
@@ -286,8 +288,8 @@ pub(crate) async fn run_jobs_sampler(
         let now = time::OffsetDateTime::now_utc();
         let now_nanos = now.unix_timestamp_nanos() as i64;
         let snapshot_store = store.clone();
-        let Some(mut read) = start_bounded_read(&poll, move || {
-            snapshot_store.telemetry_snapshot(now_nanos, now)
+        let Some(mut read) = start_bounded_read(&poll, async move {
+            snapshot_store.telemetry_snapshot(now_nanos, now).await
         })
         .await
         else {
@@ -395,7 +397,7 @@ pub(crate) async fn run_events_sampler(store: EventsStore, stop: StopHandle) {
         let poll = SourcePoll::start();
         let read_store = store.clone();
         let Some(mut read) =
-            start_bounded_read(&poll, move || read_store.telemetry_snapshot()).await
+            start_bounded_read(&poll, async move { read_store.telemetry_snapshot().await }).await
         else {
             source.record_failure("events_dlq", "timeout");
             continue;
@@ -524,7 +526,7 @@ pub(crate) async fn run_consumer_sampler(
     );
     // Exact current projector identities from the live owner. A failure here is
     // not a configured absence: the sampler records it and publishes nothing.
-    let Ok(projection_id) = store.projection_id() else {
+    let Ok(projection_id) = store.projection_id().await else {
         source.record_failure("events", "invalid");
         return;
     };
@@ -700,7 +702,7 @@ pub(crate) async fn run_consumer_sampler(
 
 /// Runs the platform Auth snapshot sampler until the runtime stops.
 pub(crate) async fn run_auth_sampler(
-    store: Arc<SqliteAuthorizationStore>,
+    store: Arc<PostgresAuthorizationStore>,
     stop: StopHandle,
 ) -> Result<(), AuthError> {
     if !metrics_enabled() {
@@ -739,8 +741,10 @@ pub(crate) async fn run_auth_sampler(
         let poll = SourcePoll::start();
         let now = crate::clock::unix_now();
         let snapshot_store = Arc::clone(&store);
-        let Some(mut read) =
-            start_bounded_read(&poll, move || snapshot_store.telemetry_snapshot(now)).await
+        let Some(mut read) = start_bounded_read(&poll, async move {
+            snapshot_store.telemetry_snapshot(now).await
+        })
+        .await
         else {
             source.record_failure("auth", "timeout");
             continue;
@@ -842,6 +846,7 @@ pub(crate) async fn run_health_sampler(
 pub(crate) async fn run_storage_sampler(
     config: crate::RuntimeConfig,
     nats: async_nats::Client,
+    pool: sqlx::PgPool,
     stop: StopHandle,
 ) {
     if !metrics_enabled() {
@@ -862,7 +867,7 @@ pub(crate) async fn run_storage_sampler(
         }
         let poll = SourcePoll::start();
         let Some(classes) = poll
-            .within(crate::health::storage::collect(&config, &nats))
+            .within(crate::health::storage::collect(&config, &nats, &pool))
             .await
         else {
             source.record_failure("storage", "timeout");
@@ -1016,13 +1021,13 @@ impl<T> OutstandingRead<T> {
 ///
 /// Returns `None` when capacity or the deadline is unavailable; in that case no
 /// blocking work was started.
-pub(crate) async fn start_bounded_read<T, F>(
+pub(crate) async fn start_bounded_read<T, Fut>(
     poll: &SourcePoll,
-    read: F,
+    read: Fut,
 ) -> Option<OutstandingRead<T>>
 where
     T: Send + 'static,
-    F: FnOnce() -> T + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
 {
     let remaining = poll.remaining()?;
     let permit = match tokio::time::timeout(remaining, read_permits().clone().acquire_owned()).await
@@ -1030,9 +1035,8 @@ where
         Ok(Ok(permit)) => permit,
         _ => return None,
     };
-    let join = crate::blocking::spawn(move || {
-        let result = read();
-        // Held until the blocking work really finishes.
+    let join = tokio::spawn(async move {
+        let result = read.await;
         drop(permit);
         result
     });
@@ -1060,8 +1064,8 @@ where
 ///
 /// Identity comes from the owner's existing state, never from a mutating
 /// getter inside a poll.
-fn established_projection_id(store: &SqliteJobsStore) -> Option<String> {
-    store.established_projection_id().ok()
+async fn established_projection_id(store: &JobsStore) -> Option<String> {
+    store.established_projection_id().await.ok()
 }
 
 #[cfg(test)]

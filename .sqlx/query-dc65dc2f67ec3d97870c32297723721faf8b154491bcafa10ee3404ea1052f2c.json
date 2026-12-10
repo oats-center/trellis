@@ -1,0 +1,43 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT outcome, reason\n            FROM trellis_webhooks.webhook_attempts\n            WHERE tenant_id = $1\n              AND deployment_id = $2\n              AND endpoint = $3\n              AND received_at >= $4\n              AND reached_verification = TRUE\n            ORDER BY attempt_id DESC\n            LIMIT 1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "outcome",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_webhooks.webhook_attempts",
+            "name": "outcome"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_webhooks.webhook_attempts",
+            "name": "reason"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "dc65dc2f67ec3d97870c32297723721faf8b154491bcafa10ee3404ea1052f2c"
+}

@@ -51,6 +51,10 @@ import {
 import { NativeTransportGate, type SerialWriter } from "./native_gate.ts";
 import { NatsFrameParser } from "./nats_wire.ts";
 import { type ReservedPort, reserveLocalPort } from "./ports.ts";
+import {
+  type ManagedPostgresHandle,
+  startManagedPostgres,
+} from "./postgres.ts";
 import { sqliteMemoryUrl as sqliteMemoryUrlHelper } from "./temp.ts";
 import {
   type ResolvedTrellisProcessCommand,
@@ -532,6 +536,8 @@ export class TrellisTestRuntime implements AsyncDisposable {
   readonly natsUrl: string;
   /** NATS WebSocket endpoint for exercising the same broker with browser clients. */
   readonly natsWebsocketUrl: string;
+  /** PostgreSQL connection URL for the managed database. */
+  readonly postgresUrl: string;
   /**
    * PEM text of the CA that signs this runtime's HTTPS and NATS certificates,
    * ready for a TLS client's `ca` option: a client that trusts only this
@@ -610,6 +616,7 @@ export class TrellisTestRuntime implements AsyncDisposable {
     ): Promise<AdminRpc["eventsDeadLettersReplay"]["output"]>;
   };
   #controlPlane: TrellisProcessHandle | undefined;
+  #postgres: ManagedPostgresHandle | undefined;
   // Held for the runtime's life, so no other testkit process takes a port
   // while a restart has the server down.
   #portLeases: readonly ReservedPort[];
@@ -675,11 +682,13 @@ export class TrellisTestRuntime implements AsyncDisposable {
     launch: LaunchPlan;
     natsUrl: string;
     websocketUrl: string;
+    postgresUrl: string;
     websocketProxy?: TcpProxy;
     nativeProxy?: TcpProxy;
     nativeGate?: NativeTransportGate;
     nc: NatsConnection;
     controlPlane?: TrellisProcessHandle;
+    postgres?: ManagedPostgresHandle;
     portLeases: readonly ReservedPort[];
     admin: TrellisTestAdminAutomation;
     ownsWorkdir?: boolean;
@@ -690,6 +699,7 @@ export class TrellisTestRuntime implements AsyncDisposable {
     this.caCertificate = readFileSync(args.caCertificatePath, "utf8");
     this.natsUrl = args.natsUrl;
     this.natsWebsocketUrl = args.websocketProxy?.url ?? args.websocketUrl;
+    this.postgresUrl = args.postgresUrl;
     this.workdir = args.workdir;
     this.#deployment = args.deployment;
     this.#keepWorkdir = args.keepWorkdir;
@@ -699,6 +709,7 @@ export class TrellisTestRuntime implements AsyncDisposable {
     this.#timeouts = args.timeouts;
     this.#nc = args.nc;
     this.#controlPlane = args.controlPlane;
+    this.#postgres = args.postgres;
     this.#portLeases = args.portLeases;
     this.#launch = args.launch;
     this.#directWebsocket = args.websocketUrl;
@@ -794,6 +805,8 @@ export class TrellisTestRuntime implements AsyncDisposable {
     });
     let nc: NatsConnection | undefined;
     let controlPlane: TrellisProcessHandle | undefined;
+    let postgres: ManagedPostgresHandle | undefined;
+    let postgresPortLease: ReservedPort | undefined;
     const portLeases: ReservedPort[] = [];
     let websocketProxy: TcpProxy | undefined;
     let nativeProxy: TcpProxy | undefined;
@@ -836,8 +849,15 @@ export class TrellisTestRuntime implements AsyncDisposable {
       for (let index = 0; index < 4; index++) {
         portLeases.push(await reserveLocalPort());
       }
+      postgresPortLease = await reserveLocalPort();
       const [nativePort, monitorPort, websocketPort, trellisPort] =
         portLeases.map((lease) => lease.port);
+      postgres = await startManagedPostgres({
+        workdir,
+        portLease: postgresPortLease,
+        environment,
+        startupTimeoutMs: timeouts.startupMs,
+      });
       // A runtime serves certificates from its own test CA, as a production
       // installation serves ones browsers trust; this process trusts that CA
       // explicitly. Development mode generates its own instead, and serves
@@ -952,6 +972,7 @@ export class TrellisTestRuntime implements AsyncDisposable {
         ...(options.ownConsoleOrigin
           ? [`\n[console]\norigin = ${toml(consoleUrl)}`]
           : []),
+        `\n[storage]\nurl = ${toml(postgres.url)}`,
         `\n[nats]\nmanaged = true\nservers = ${toml(natsUrl)}`,
         ...(options.development
           ? []
@@ -1074,18 +1095,24 @@ export class TrellisTestRuntime implements AsyncDisposable {
         launch,
         natsUrl,
         websocketUrl,
+        postgresUrl: postgres.url,
         websocketProxy,
         nativeProxy,
         nativeGate,
         nc,
         controlPlane: startedControlPlane,
+        postgres,
         portLeases,
         admin,
       });
     } catch (error) {
-      for (const lease of portLeases) await lease.release();
       await nc?.close().catch(() => undefined);
       await controlPlane?.stop().catch(() => undefined);
+      await postgres?.stop().catch(() => undefined);
+      if (!postgres && postgresPortLease) {
+        await postgresPortLease.release().catch(() => undefined);
+      }
+      for (const lease of portLeases) await lease.release();
       await Promise.allSettled([websocketProxy?.stop(), nativeProxy?.stop()]);
       if (!options.keepWorkdir) {
         await rm(workdir, { recursive: true }).catch(() => undefined);
@@ -1546,6 +1573,11 @@ export class TrellisTestRuntime implements AsyncDisposable {
     }
     try {
       await this.#controlPlane?.stop();
+    } catch (error) {
+      failures.push(error);
+    }
+    try {
+      await this.#postgres?.stop(this.#timeouts.shutdownMs);
     } catch (error) {
       failures.push(error);
     }

@@ -10,9 +10,6 @@ import { TrellisService } from "@oatscenter/trellis/service";
 import { codecs } from "@oatscenter/trellis/generated";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { readdirSync } from "node:fs";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import nacl from "tweetnacl";
 
@@ -20,6 +17,7 @@ import {
   apis,
   participants,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
+import { queryPostgresJson } from "../packages/trellis-testkit/src/postgres.ts";
 import { withTrellisRuntime } from "./_support/runtime.ts";
 import { newId } from "@oatscenter/trellis";
 
@@ -129,31 +127,25 @@ test("a secret is shown only to a role that manages secrets, and every reveal is
 
       // Each reveal is on record with who asked, the target, and the field;
       // no audit record anywhere holds a secret's value.
-      const platform = readdirSync(runtime.workdir, { recursive: true })
-        .map(String)
-        .find((path) => path.endsWith("platform.sqlite"));
-      assert(platform, "the runtime keeps a platform database");
-      const audit = () => {
-        const database = new DatabaseSync(join(runtime.workdir, platform), {
-          readOnly: true,
-        });
-        try {
-          return database
-            .prepare(
-              "SELECT kind, actor_principal_id AS actor, target_id AS target, data_json AS data FROM auth_security_audit",
-            )
-            .all()
-            .map((row) => ({
-              kind: String(row.kind),
-              actor: String(row.actor),
-              target: String(row.target),
-              data: String(row.data),
-            }));
-        } finally {
-          database.close();
-        }
-      };
-      const records = audit();
+      const audit = async () =>
+        (
+          await queryPostgresJson<{
+            kind: string;
+            actor: string | null;
+            target: string;
+            data: string;
+          }>(
+            runtime.postgresUrl,
+            "SELECT kind, actor_principal_id AS actor, target_id AS target, data_json::text AS data " +
+              "FROM trellis_platform.security_audit ORDER BY created_at, audit_id",
+          )
+        ).map((row) => ({
+          kind: String(row.kind),
+          actor: String(row.actor),
+          target: String(row.target),
+          data: String(row.data),
+        }));
+      const records = await audit();
       const reveals = records.filter(
         (record) => record.kind === "rpc.config.secrets.reveal",
       );
@@ -192,8 +184,9 @@ test("a secret is shown only to a role that manages secrets, and every reveal is
         return true;
       });
       assert.equal(
-        audit().filter((record) => record.kind === "rpc.config.secrets.reveal")
-          .length,
+        (await audit()).filter(
+          (record) => record.kind === "rpc.config.secrets.reveal",
+        ).length,
         30,
       );
     } finally {

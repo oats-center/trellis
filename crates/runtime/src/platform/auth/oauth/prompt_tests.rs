@@ -25,8 +25,11 @@ async fn signed_in(mut f: Fixture) -> (Signed, Fixture) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     Arc::get_mut(&mut f.store).unwrap().settings.oauth_issuer = origin.clone();
-    let engine =
-        Arc::new(OAuthEngine::new(OAuthStorage::new(f.store.clone(), &[19; 32]).unwrap()).unwrap());
+    let engine = Arc::new(
+        OAuthEngine::new(OAuthStorage::new(f.store.clone(), &[19; 32]).unwrap())
+            .await
+            .unwrap(),
+    );
     let router = super::router(engine.clone(), vec![]);
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let host = tokio::spawn(async move {
@@ -38,7 +41,7 @@ async fn signed_in(mut f: Fixture) -> (Signed, Fixture) {
             .unwrap();
     });
     let now = crate::clock::unix_now();
-    let session = f.store.create_portal_session(now).unwrap();
+    let session = f.store.create_portal_session(now).await.unwrap();
     let signed_in = URL_SAFE_NO_PAD.encode([7u8; 32]);
     f.store
         .portal_local_login(
@@ -49,6 +52,7 @@ async fn signed_in(mut f: Fixture) -> (Signed, Fixture) {
             &trellis_protocol::model::IdKind::Request.generate(),
             now,
         )
+        .await
         .unwrap();
     let cookies = format!(
         "__Host-trellis-portal={signed_in}; __Host-trellis-portal-csrf={}",
@@ -113,7 +117,7 @@ fn request(
 
 #[tokio::test]
 async fn a_signed_in_person_is_asked_about_the_account_unless_the_app_asks_to_sign_in_again() {
-    let (signed, f) = signed_in(fixture()).await;
+    let (signed, f) = signed_in(fixture().await).await;
     let key = EcdsaP256Key::generate("prompt-flow");
     let authorize = |prompt: Option<&str>| {
         let mut url = url::Url::parse(&format!("{}/authorize", signed.origin)).unwrap();
@@ -173,7 +177,7 @@ async fn a_signed_in_person_is_asked_about_the_account_unless_the_app_asks_to_si
 #[tokio::test]
 async fn only_the_operators_own_apps_sign_a_signed_in_person_in_without_showing_the_account() {
     use oauth_as::cimd::{CimdPolicy, ClientIdUrl, ValidatedClientIdDocument};
-    let f = fixture();
+    let f = fixture().await;
     let now = crate::clock::unix_now();
     let grant = PolicyMutation::CapabilityGrant {
         principal_id: f.admin.clone(),
@@ -181,7 +185,9 @@ async fn only_the_operators_own_apps_sign_a_signed_in_person_in_without_showing_
         expected_revision: 0,
         expires_at: None,
     };
-    apply_policy(&f.store, &mutation(&f.admin, &grant), &grant, now).unwrap();
+    apply_policy(&f.store, &mutation(&f.admin, &grant), &grant, now)
+        .await
+        .unwrap();
     // The operator's app allows the capability without asking.
     let registered = ClientRegistration {
         client_id: "operator-app".into(),
@@ -193,16 +199,22 @@ async fn only_the_operators_own_apps_sign_a_signed_in_person_in_without_showing_
         metadata: serde_json::json!({}),
         expected_revision: 0,
     };
-    f.store
-        .transaction(|connection| {
-            f.store.register_client_in_transaction(
-                connection,
-                &mutation(&f.admin, &registered),
-                &registered,
-                now,
-            )
+    let reg_mutation = mutation(&f.admin, &registered);
+    let store = Arc::clone(&f.store);
+    store
+        .transaction("test_register_client", |tx| {
+            let store = Arc::clone(&store);
+            let registered = &registered;
+            let reg_mutation = &reg_mutation;
+            Box::pin(async move {
+                store
+                    .register_client_in_transaction(tx, reg_mutation, registered, now)
+                    .await
+            })
         })
+        .await
         .unwrap();
+    drop(store);
     let (signed, f) = signed_in(f).await;
     // A third-party app known only by its client metadata document.
     let third_party = "https://public.example/client.json";
@@ -230,29 +242,35 @@ async fn only_the_operators_own_apps_sign_a_signed_in_person_in_without_showing_
             kind: "browser".into(),
             observed_at: std::time::SystemTime::now(),
         })
+        .await
         .unwrap();
     let key = EcdsaP256Key::generate("account-flow");
-    let pending = |client: &str, redirect: &str, prompt: Option<&str>| {
-        let transaction = trellis_protocol::model::IdKind::OauthTransaction.generate();
-        signed
-            .engine
-            .server
-            .store()
-            .store_authorization(
-                &transaction,
-                &super::portal::PortalAuthorization {
-                    presentation: None,
-                    session_id: signed.session.session_id.clone(),
-                    request: super::portal::ConsentRequest::Authorization(request(
-                        &key, client, redirect, &f.read, prompt,
-                    )),
-                    public_jwk: serde_json::to_value(key.public_jwk()).unwrap(),
-                    expires_at: now + 600,
-                },
-                Some(client),
-            )
-            .unwrap();
-        transaction
+    let pending = |client: &'static str, redirect: &'static str, prompt: Option<&'static str>| {
+        let engine = Arc::clone(&signed.engine);
+        let session_id = signed.session.session_id.clone();
+        let params = request(&key, client, redirect, &f.read, prompt);
+        let public_jwk = serde_json::to_value(key.public_jwk()).unwrap();
+        async move {
+            let transaction = trellis_protocol::model::IdKind::OauthTransaction.generate();
+            engine
+                .server
+                .store()
+                .store_authorization(
+                    &transaction,
+                    &super::portal::PortalAuthorization {
+                        presentation: None,
+                        session_id,
+                        request: super::portal::ConsentRequest::Authorization(params),
+                        public_jwk,
+                        expires_at: now + 600,
+                        selected_tenant_id: None,
+                    },
+                    Some(client),
+                )
+                .await
+                .unwrap();
+            transaction
+        }
     };
     let consent = |transaction: String| {
         signed
@@ -267,7 +285,7 @@ async fn only_the_operators_own_apps_sign_a_signed_in_person_in_without_showing_
     let card = |page: &str| page.contains(r#""confirmAccount":true"#);
 
     // The third-party app's consent is remembered once the person allows it.
-    let first = pending(third_party, "https://public.example/callback", None);
+    let first = pending(third_party, "https://public.example/callback", None).await;
     let view: serde_json::Value = signed
         .http
         .get(format!("{}/portal/authorization/{first}", signed.origin))
@@ -300,7 +318,7 @@ async fn only_the_operators_own_apps_sign_a_signed_in_person_in_without_showing_
 
     // With nothing left to decide, the third-party app still shows which
     // account it gets; continuing finishes without asking again.
-    let returning = pending(third_party, "https://public.example/callback", None);
+    let returning = pending(third_party, "https://public.example/callback", None).await;
     let shown = consent(returning.clone()).await.unwrap();
     assert_eq!(shown.status(), reqwest::StatusCode::OK);
     assert!(card(&shown.text().await.unwrap()));
@@ -319,7 +337,7 @@ async fn only_the_operators_own_apps_sign_a_signed_in_person_in_without_showing_
     // The operator's registered app also confirms which account is signed in
     // when an existing Portal session is present, matching the device flow;
     // continuing signs the person straight in without asking for consent.
-    let operator_tx = pending("operator-app", "https://operator.example/callback", None);
+    let operator_tx = pending("operator-app", "https://operator.example/callback", None).await;
     let operator_confirm = consent(operator_tx.clone()).await.unwrap();
     assert_eq!(operator_confirm.status(), reqwest::StatusCode::OK);
     assert!(card(&operator_confirm.text().await.unwrap()));
@@ -339,11 +357,14 @@ async fn only_the_operators_own_apps_sign_a_signed_in_person_in_without_showing_
         .starts_with("https://operator.example/callback?code="));
 
     // Requesting `select_account` likewise shows the confirmation card.
-    let choosing = consent(pending(
-        "operator-app",
-        "https://operator.example/callback",
-        Some("select_account"),
-    ))
+    let choosing = consent(
+        pending(
+            "operator-app",
+            "https://operator.example/callback",
+            Some("select_account"),
+        )
+        .await,
+    )
     .await
     .unwrap();
     assert!(card(&choosing.text().await.unwrap()));

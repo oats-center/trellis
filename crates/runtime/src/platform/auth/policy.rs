@@ -1,19 +1,47 @@
-use super::Administration;
 use std::collections::{BTreeMap, BTreeSet};
-use trellis_protocol::model::IdKind;
 
-use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
+use trellis_protocol::model::IdKind;
 use trellis_protocol::{
     AuthorityApi, AuthorityProvider, CapabilityAuthority, SessionBinding, U64s,
 };
 
 use super::authorization_sessions::Credential;
-use super::revocation::EnforcementScope;
-use super::sqlite::{
-    changed_since, decode, expect_revision, json, AuthError, Connection, Mutation,
-    SqliteAuthorizationStore,
+use super::postgres::{
+    changed_since, expect_revision, AuthError, Mutation, PgTx, PostgresAuthorizationStore,
+    DEFAULT_TENANT_ID,
 };
+use super::revocation::EnforcementScope;
+use super::Administration;
+
+/// Stored capability reference inside `trellis_platform.roles.capabilities_json`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RoleCapabilityRef {
+    pub(super) tenant_id: String,
+    pub(super) capability_id: String,
+    pub(super) capability_generation: u64,
+}
+
+/// Stored OIDC role mapping entry inside `trellis_platform.oidc_providers.role_mappings_json`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StoredOidcRoleMapping {
+    pub(super) mapping_id: String,
+    pub(super) claim_name: String,
+    pub(super) claim_value: String,
+    pub(super) roles: Vec<StoredOidcMappingRole>,
+    pub(super) revision: u64,
+}
+
+/// Stored role reference inside [`StoredOidcRoleMapping`].
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StoredOidcMappingRole {
+    pub(super) role_id: String,
+    pub(super) role_generation: u64,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct CapabilitySelection {
@@ -108,39 +136,67 @@ pub(crate) enum PolicyMutation {
     },
 }
 
-pub(super) fn capability(
-    connection: &Connection,
-    capability_id: &str,
-) -> Result<CapabilityAuthority, AuthError> {
-    let row = connection
-        .query_row(
-            "SELECT identity_generation,consent_revision \
-            FROM auth_capability_identities \
-            WHERE capability_id=?1 \
-            AND state='active'",
-            [capability_id],
-            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
-        )
-        .optional()?
-        .ok_or_else(|| AuthError::NotFound(format!("no capability {capability_id}")))?;
-    Ok(CapabilityAuthority {
-        capability_id: capability_id.into(),
-        identity_generation: U64s::new(row.0),
-        consent_revision: U64s::new(row.1),
-    })
+fn to_u64(value: i64) -> Result<u64, AuthError> {
+    u64::try_from(value).map_err(|_| AuthError::Unavailable)
 }
 
-pub(super) fn role(connection: &Connection, role_id: &str) -> Result<(u64, u64), AuthError> {
-    connection
-        .query_row(
-            "SELECT identity_generation,revision \
-            FROM auth_roles WHERE role_id=?1 \
-            AND state='active'",
-            [role_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?
-        .ok_or_else(|| AuthError::NotFound(format!("no role {role_id}")))
+fn to_i64(value: u64) -> Result<i64, AuthError> {
+    i64::try_from(value).map_err(|_| AuthError::Invalid("numeric value out of range".into()))
+}
+
+pub(super) async fn capability_with_tenant(
+    conn: &mut PgConnection,
+    capability_id: &str,
+) -> Result<(String, CapabilityAuthority), AuthError> {
+    let row: Option<(String, i64, i64)> = sqlx::query_as(
+        "SELECT tenant_id, identity_generation, consent_revision \
+         FROM trellis_platform.capability_identities \
+         WHERE capability_id = $1 AND state = 'active' \
+         ORDER BY (tenant_id = 'system') DESC, tenant_id ASC \
+         LIMIT 1",
+    )
+    .bind(capability_id)
+    .fetch_optional(conn)
+    .await?;
+    let (tenant_id, generation, consent_revision) =
+        row.ok_or_else(|| AuthError::NotFound(format!("no capability {capability_id}")))?;
+    Ok((
+        tenant_id,
+        CapabilityAuthority {
+            capability_id: capability_id.into(),
+            identity_generation: U64s::new(to_u64(generation)?),
+            consent_revision: U64s::new(to_u64(consent_revision)?),
+        },
+    ))
+}
+
+pub(super) async fn capability(
+    conn: &mut PgConnection,
+    capability_id: &str,
+) -> Result<CapabilityAuthority, AuthError> {
+    Ok(capability_with_tenant(conn, capability_id).await?.1)
+}
+
+pub(super) async fn role_with_tenant(
+    conn: &mut PgConnection,
+    role_id: &str,
+) -> Result<(String, u64, u64), AuthError> {
+    let row: Option<(String, i64, i64)> = sqlx::query_as(
+        "SELECT tenant_id, identity_generation, revision \
+         FROM trellis_platform.roles \
+         WHERE role_id = $1 AND state = 'active'",
+    )
+    .bind(role_id)
+    .fetch_optional(conn)
+    .await?;
+    let (tenant_id, generation, revision) =
+        row.ok_or_else(|| AuthError::NotFound(format!("no role {role_id}")))?;
+    Ok((tenant_id, to_u64(generation)?, to_u64(revision)?))
+}
+
+pub(super) async fn role(conn: &mut PgConnection, role_id: &str) -> Result<(u64, u64), AuthError> {
+    let (_, generation, revision) = role_with_tenant(conn, role_id).await?;
+    Ok((generation, revision))
 }
 
 #[derive(Debug)]
@@ -150,56 +206,61 @@ pub(super) struct Entitlement {
 }
 
 /// The current members of an active group, or `None` for a capability.
-pub(super) fn current_members(
-    connection: &Connection,
+pub(super) async fn current_members(
+    conn: &mut PgConnection,
     id: &str,
 ) -> Result<Option<Vec<String>>, AuthError> {
-    let generation: Option<u64> = connection
-        .query_row(
-            "SELECT identity_generation FROM auth_capability_identities \
-            WHERE capability_id=?1 AND state='active' AND kind='group'",
-            [id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    generation
-        .map(|generation| {
-            Ok(connection
-                .prepare(
-                    "SELECT m.capability_id FROM auth_capability_group_members m \
-                    JOIN auth_capability_identities c ON c.capability_id=m.capability_id \
-                    AND c.state='active' \
-                    WHERE m.group_id=?1 AND m.group_generation=?2 \
-                    ORDER BY m.capability_id",
-                )?
-                .query_map(params![id, generation], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?)
-        })
-        .transpose()
+    let row: Option<(String, Vec<String>)> = sqlx::query_as(
+        "SELECT tenant_id, member_capability_ids \
+         FROM trellis_platform.capability_identities \
+         WHERE capability_id = $1 AND state = 'active' AND kind = 'group' \
+         ORDER BY (tenant_id = 'system') DESC, tenant_id ASC \
+         LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((tenant_id, member_ids)) = row else {
+        return Ok(None);
+    };
+    if member_ids.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let active: Vec<String> = sqlx::query_scalar(
+        "SELECT capability_id \
+         FROM trellis_platform.capability_identities \
+         WHERE tenant_id = $1 AND capability_id = ANY($2) AND state = 'active' \
+         ORDER BY capability_id",
+    )
+    .bind(&tenant_id)
+    .bind(&member_ids)
+    .fetch_all(conn)
+    .await?;
+    Ok(Some(active))
 }
 
 /// An app's "allowed without asking" list with each listed group's current
 /// members, so a listed group allows what it contains.
-pub(super) fn with_members(
-    connection: &Connection,
+pub(super) async fn with_members(
+    conn: &mut PgConnection,
     listed: Vec<String>,
 ) -> Result<Vec<String>, AuthError> {
     let mut all = listed.clone();
     for id in &listed {
-        all.extend(current_members(connection, id)?.unwrap_or_default());
+        all.extend(current_members(conn, id).await?.unwrap_or_default());
     }
     Ok(all)
 }
 
 /// Whether entitlements cover a selected capability or group: for a group,
 /// any current member, or every one when `whole`.
-pub(super) fn covers(
-    connection: &Connection,
+pub(super) async fn covers(
+    conn: &mut PgConnection,
     entitled: &BTreeMap<String, Entitlement>,
     id: &str,
     whole: bool,
 ) -> Result<bool, AuthError> {
-    Ok(match current_members(connection, id)? {
+    Ok(match current_members(conn, id).await? {
         Some(members) if whole => {
             !members.is_empty() && members.iter().all(|member| entitled.contains_key(member))
         }
@@ -210,101 +271,141 @@ pub(super) fn covers(
 
 /// The one entitlement union used by display, approval, issuance and enforcement.
 /// Deadlines are unioned per capability: losing one path cannot remove another.
-pub(super) fn entitlements(
-    connection: &Connection,
+pub(super) async fn entitlements(
+    conn: &mut PgConnection,
     principal: &str,
     login: Option<&str>,
     now: i64,
 ) -> Result<BTreeMap<String, Entitlement>, AuthError> {
     let mut values: BTreeMap<String, Entitlement> = BTreeMap::new();
-    let mut statement = connection.prepare(
-"SELECT c.capability_id,d.expires_at,'direct' FROM auth_direct_capabilities d JOIN auth_capability_identities c ON c.capability_id=d.capability_id AND c.identity_generation=d.capability_generation WHERE d.principal_id=?1 AND c.state='active' AND (d.expires_at IS NULL OR d.expires_at>?2)
-         UNION ALL SELECT c.capability_id,a.expires_at,'role:'||r.role_id FROM auth_role_assignments a JOIN auth_roles r ON r.role_id=a.role_id AND r.identity_generation=a.role_generation JOIN auth_role_capabilities m ON m.role_id=r.role_id AND m.role_generation=r.identity_generation JOIN auth_capability_identities c ON c.capability_id=m.capability_id AND c.identity_generation=m.capability_generation WHERE a.principal_id=?1 AND r.state='active' AND c.state='active' AND (a.expires_at IS NULL OR a.expires_at>?2)")?;
-    let mut sources = statement
-        .query_map(params![principal, now], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<i64>>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut sources: Vec<(String, Option<i64>, String)> = sqlx::query_as(
+        "SELECT c.capability_id, d.expires_at, \
+                CASE WHEN d.tenant_id IN ('default', 'system') THEN 'direct'::TEXT \
+                     ELSE 'tenant:' || d.tenant_id || ':direct' END \
+         FROM trellis_platform.direct_capabilities d \
+         JOIN trellis_platform.capability_identities c \
+           ON c.tenant_id = d.capability_tenant_id \
+          AND c.capability_id = d.capability_id \
+          AND c.identity_generation = d.capability_generation \
+         WHERE d.principal_id = $1 \
+           AND c.state = 'active' \
+           AND (d.expires_at IS NULL OR d.expires_at > $2) \
+         UNION ALL \
+         SELECT c.capability_id, a.expires_at, \
+                CASE WHEN r.tenant_id IN ('default', 'system') THEN 'role:' || r.role_id \
+                     ELSE 'tenant:' || r.tenant_id || ':role:' || r.role_id END \
+         FROM trellis_platform.role_assignments a \
+         JOIN trellis_platform.roles r \
+           ON r.role_id = a.role_id \
+          AND r.identity_generation = a.role_generation \
+         CROSS JOIN LATERAL jsonb_to_recordset(r.capabilities_json) \
+           AS rc(\"tenantId\" TEXT, \"capabilityId\" TEXT, \"capabilityGeneration\" BIGINT) \
+         JOIN trellis_platform.capability_identities c \
+           ON c.tenant_id = rc.\"tenantId\" \
+          AND c.capability_id = rc.\"capabilityId\" \
+          AND c.identity_generation = rc.\"capabilityGeneration\" \
+         WHERE a.principal_id = $1 \
+           AND r.state = 'active' \
+           AND c.state = 'active' \
+           AND (a.expires_at IS NULL OR a.expires_at > $2)",
+    )
+    .bind(principal)
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await?;
+
     if let Some(login) = login {
         // Only verified claims saved by the login boundary are consulted. No
         // caller claim payload or dependency revision enters this calculation.
         // Refresh only the selected upstream identity: another linked subject
         // at the same provider cannot remove or supply this login's roles.
-        let claims: Option<(String, i64, String)> = connection
-            .query_row(
-                "SELECT latest.verified_claims_json,latest.fresh_until,\
-        latest.provider_id \
-        FROM auth_login_sessions own \
-        JOIN auth_login_sessions latest ON \
-        latest.principal_id=own.principal_id \
-        AND latest.provider_id=own.provider_id \
-        AND latest.upstream_subject=own.upstream_subject \
-        JOIN auth_oidc_providers p ON p.provider_id=latest.provider_id \
-        WHERE own.login_session_id=?1 \
-        AND own.principal_id=?2 \
-        AND own.revoked_at IS NULL \
-        AND own.expires_at>?3 \
-        AND latest.observation_order=(SELECT max(observation_order) \
-        FROM auth_login_sessions observation \
-        WHERE observation.principal_id=own.principal_id \
-        AND observation.provider_id=own.provider_id \
-        AND observation.upstream_subject=own.upstream_subject) \
-        AND latest.revoked_at IS NULL \
-        AND latest.expires_at>?3 \
-        AND latest.fresh_until>?3 \
-        AND p.state='active'",
-                params![login, principal, now],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        if let Some((claims, fresh_until, provider)) = claims {
-            let claims: serde_json::Value = decode(&claims)?;
-            let mut mappings = connection.prepare(
-                "SELECT m.claim_name,m.claim_value,c.capability_id,m.mapping_id \
-        FROM auth_oidc_role_mappings m \
-        JOIN auth_oidc_mapping_roles mr ON mr.mapping_id=m.mapping_id \
-        JOIN auth_roles r ON r.role_id=mr.role_id \
-        AND r.identity_generation=mr.role_generation \
-        JOIN auth_role_capabilities rc ON rc.role_id=r.role_id \
-        AND rc.role_generation=r.identity_generation \
-        JOIN auth_capability_identities c ON c.capability_id=rc.capability_id \
-        AND c.identity_generation=rc.capability_generation \
-        WHERE m.provider_id=?1 \
-        AND r.state='active' \
-        AND c.state='active'",
-            )?;
-            for row in mappings.query_map([provider], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })? {
-                let (name, value, capability, mapping) = row?;
-                let claim = claims.pointer(&name);
-                if claim.is_some_and(|claim| {
-                    claim.as_str() == Some(&value)
+        let claims_row: Option<(serde_json::Value, i64, serde_json::Value)> = sqlx::query_as(
+            "SELECT latest.verified_claims_json, latest.fresh_until, p.role_mappings_json \
+             FROM trellis_platform.login_sessions own \
+             JOIN trellis_platform.login_sessions latest \
+               ON latest.principal_id = own.principal_id \
+              AND latest.provider_id = own.provider_id \
+              AND latest.upstream_subject = own.upstream_subject \
+             JOIN trellis_platform.oidc_providers p \
+               ON p.provider_id = latest.provider_id \
+             WHERE own.login_session_id = $1 \
+               AND own.principal_id = $2 \
+               AND own.revoked_at IS NULL \
+               AND own.expires_at > $3 \
+               AND latest.observation_order = ( \
+                   SELECT max(observation_order) \
+                   FROM trellis_platform.login_sessions observation \
+                   WHERE observation.principal_id = own.principal_id \
+                     AND observation.provider_id = own.provider_id \
+                     AND observation.upstream_subject = own.upstream_subject \
+               ) \
+               AND latest.revoked_at IS NULL \
+               AND latest.expires_at > $3 \
+               AND latest.fresh_until > $3 \
+               AND p.state = 'active'",
+        )
+        .bind(login)
+        .bind(principal)
+        .bind(now)
+        .fetch_optional(&mut *conn)
+        .await?;
+
+        if let Some((claims, fresh_until, mappings_json)) = claims_row {
+            let mappings: Vec<StoredOidcRoleMapping> = serde_json::from_value(mappings_json)?;
+            for mapping in mappings {
+                let claim = claims.pointer(&mapping.claim_name);
+                let matched = claim.is_some_and(|claim| {
+                    claim.as_str() == Some(&mapping.claim_value)
                         || claim.as_array().is_some_and(|items| {
-                            items.iter().any(|item| item.as_str() == Some(&value))
+                            items
+                                .iter()
+                                .any(|item| item.as_str() == Some(&mapping.claim_value))
                         })
-                }) {
-                    sources.push((capability, Some(fresh_until), format!("oidc:{mapping}")));
+                });
+                if !matched {
+                    continue;
+                }
+                for role_ref in &mapping.roles {
+                    let role_caps: Vec<(String, String)> = sqlx::query_as(
+                        "SELECT c.capability_id, r.tenant_id \
+                         FROM trellis_platform.roles r \
+                         CROSS JOIN LATERAL jsonb_to_recordset(r.capabilities_json) \
+                           AS rc(\"tenantId\" TEXT, \"capabilityId\" TEXT, \"capabilityGeneration\" BIGINT) \
+                         JOIN trellis_platform.capability_identities c \
+                           ON c.tenant_id = rc.\"tenantId\" \
+                          AND c.capability_id = rc.\"capabilityId\" \
+                          AND c.identity_generation = rc.\"capabilityGeneration\" \
+                         WHERE r.role_id = $1 \
+                           AND r.identity_generation = $2 \
+                           AND r.state = 'active' \
+                           AND c.state = 'active'",
+                    )
+                    .bind(&role_ref.role_id)
+                    .bind(to_i64(role_ref.role_generation)?)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                    for (capability_id, role_tenant_id) in role_caps {
+                        let source = if role_tenant_id == "default" || role_tenant_id == "system" {
+                            format!("oidc:{}", mapping.mapping_id)
+                        } else {
+                            format!("tenant:{role_tenant_id}:oidc:{}", mapping.mapping_id)
+                        };
+                        sources.push((capability_id, Some(fresh_until), source));
+                    }
                 }
             }
         }
     }
+
     // The default administrator holds every administrative capability by
     // being the default administrator; no grant, role or mapping can take it.
-    let protected: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM auth_bootstrap_administrator WHERE principal_id=?1)",
-        [principal],
-        |row| row.get(0),
-    )?;
+    let protected: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM trellis_platform.installation \
+         WHERE id = 1 AND bootstrap_admin_principal_id = $1)",
+    )
+    .bind(principal)
+    .fetch_one(&mut *conn)
+    .await?;
     if protected {
         for administration in super::Administration::ALL {
             sources.push((
@@ -314,46 +415,24 @@ pub(super) fn entitlements(
             ));
         }
     }
+
     // Every active user holds the "account" group: using one's own account
     // needs no role. Its RPCs act only on the caller's own account.
-    let user: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM auth_principals \
-        WHERE principal_id=?1 AND kind='user' AND state='active')",
-        [principal],
-        |row| row.get(0),
-    )?;
+    let user: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM trellis_platform.principals \
+         WHERE principal_id = $1 AND kind = 'user' AND state = 'active')",
+    )
+    .bind(principal)
+    .fetch_one(&mut *conn)
+    .await?;
     if user {
         sources.push(("trellis.auth.v1:account".into(), None, "account".into()));
-        // Union workspace-scopable administrative capabilities synced from active
-        // tenant cells so a Workspace Admin's single root Console/CLI login can
-        // invoke tenant-scoped control-plane RPCs (while handlers enforce exact
-        // per-tenant scope via `trellis.adminScope.v1` / `require_tenant_administration`).
-        let mut tenant_stmt = connection.prepare(
-            "SELECT e.tenant_id, e.capability_id, e.expires_at \
-             FROM auth_tenant_admin_entitlements e \
-             JOIN auth_capability_identities c ON c.capability_id = e.capability_id \
-             WHERE e.principal_id = ?1 AND c.state = 'active' \
-               AND (e.expires_at IS NULL OR e.expires_at > ?2)",
-        )?;
-        let tenant_rows = tenant_stmt
-            .query_map(params![principal, now], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (tid, cap, expires_at) in tenant_rows {
-            if super::administration::is_workspace_scopable_admin(&cap) {
-                sources.push((cap, expires_at, format!("tenant:{tid}")));
-            }
-        }
     }
+
     // Holding a group is holding its current members.
     let mut expanded = Vec::new();
     for (id, deadline, source) in &sources {
-        for member in current_members(connection, id)?.unwrap_or_default() {
+        for member in current_members(conn, id).await?.unwrap_or_default() {
             expanded.push((member, *deadline, source.clone()));
         }
     }
@@ -376,18 +455,19 @@ pub(super) fn entitlements(
     Ok(values)
 }
 
-pub(super) fn evaluate(
-    connection: &Connection,
+pub(super) async fn evaluate(
+    conn: &mut PgConnection,
     credential: &Credential,
     now: i64,
 ) -> Result<Evaluation, AuthError> {
-    let root = super::authorization_sessions::credential_snapshot(connection, credential, now)?;
+    let root = super::authorization_sessions::credential_snapshot(conn, credential, now).await?;
     let entitled = entitlements(
-        connection,
+        conn,
         &root.principal_id,
         root.login_session_id.as_deref(),
         now,
-    )?;
+    )
+    .await?;
     let mut result = Evaluation {
         principal_id: root.principal_id,
         principal_kind: root.principal_kind,
@@ -413,7 +493,7 @@ pub(super) fn evaluate(
         .collect();
     let mut apis = BTreeMap::new();
     for selected in selected {
-        let current = match capability(connection, &selected) {
+        let current = match capability(conn, &selected).await {
             Ok(value) => Some(value),
             Err(AuthError::NotFound(_)) => None,
             Err(error) => return Err(error),
@@ -421,7 +501,7 @@ pub(super) fn evaluate(
         let is_required = required.contains(&selected);
         let consent_deadline = root.consent_deadlines.get(&selected).copied();
         if let (Some(current), Some(members)) =
-            (current.as_ref(), current_members(connection, &selected)?)
+            (current.as_ref(), current_members(conn, &selected).await?)
         {
             // A group stands for its current members. Approval covers the
             // group's `grants` wording, exactly as for a capability.
@@ -437,15 +517,17 @@ pub(super) fn evaluate(
             let mut granted = 0;
             for member in &consented {
                 if let Some(entitlement) = entitled.get(member) {
+                    let member_cap = capability(conn, member).await?;
                     grant(
-                        connection,
+                        conn,
                         &mut result,
                         &mut apis,
                         member,
-                        capability(connection, member)?,
+                        member_cap,
                         entitlement,
                         consent_deadline,
-                    )?;
+                    )
+                    .await?;
                     granted += 1;
                 }
             }
@@ -465,42 +547,49 @@ pub(super) fn evaluate(
             (current, entitled.get(&selected), consent)
         {
             grant(
-                connection,
+                conn,
                 &mut result,
                 &mut apis,
                 &selected,
                 current,
                 entitlement,
                 consent_deadline,
-            )?;
+            )
+            .await?;
         } else if is_required {
             result.required_missing.push(selected);
         }
     }
     // Provider rights and resource ownership are independent of caller grants.
     for provider in root.providers {
-        let api: AuthorityApi = connection
-            .query_row(
-                "SELECT a.api_id,a.generation,a.accepted_revision,s.snapshot_digest \
-                FROM auth_accepted_apis a \
-                JOIN auth_api_verification_snapshots s ON s.api_id=a.api_id \
-                AND s.generation=a.generation \
-                AND s.accepted_revision=a.accepted_revision \
-                AND s.issuer_key_id=(SELECT key_id FROM auth_authorization_issuers \
-                WHERE is_current=1) \
-                WHERE a.api_id=?1 AND a.generation=?2",
-                params![provider.api_id, provider.generation.get()],
-                |row| {
-                    Ok(AuthorityApi {
-                        api_id: row.get(0)?,
-                        generation: U64s::new(row.get(1)?),
-                        accepted_revision: U64s::new(row.get(2)?),
-                        catalog_snapshot_digest: row.get(3)?,
-                    })
-                },
-            )
-            .optional()?
-            .ok_or(AuthError::Denied)?;
+        let row: Option<(String, i64, i64, String)> = sqlx::query_as(
+            "SELECT a.api_id, a.generation, a.accepted_revision, s.snapshot_digest \
+             FROM trellis_platform.accepted_apis a \
+             JOIN trellis_platform.api_verification_snapshots s \
+               ON s.tenant_id = a.tenant_id \
+              AND s.api_id = a.api_id \
+              AND s.generation = a.generation \
+              AND s.accepted_revision = a.accepted_revision \
+              AND s.issuer_key_id = ( \
+                  SELECT key_id FROM trellis_platform.authorization_issuers \
+                  WHERE is_current = TRUE \
+              ) \
+             WHERE a.api_id = $1 AND a.generation = $2 \
+             ORDER BY (a.tenant_id = 'system') DESC, a.tenant_id ASC \
+             LIMIT 1",
+        )
+        .bind(&provider.api_id)
+        .bind(to_i64(provider.generation.get())?)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let (api_id, generation, accepted_revision, catalog_snapshot_digest) =
+            row.ok_or(AuthError::Denied)?;
+        let api = AuthorityApi {
+            api_id,
+            generation: U64s::new(to_u64(generation)?),
+            accepted_revision: U64s::new(to_u64(accepted_revision)?),
+            catalog_snapshot_digest,
+        };
         apis.insert(api.api_id.clone(), api);
         result.providers.push(provider);
     }
@@ -512,8 +601,8 @@ pub(super) fn evaluate(
 }
 
 /// Add one entitled, consented capability to an evaluation.
-fn grant(
-    connection: &Connection,
+async fn grant(
+    conn: &mut PgConnection,
     result: &mut Evaluation,
     apis: &mut BTreeMap<String, AuthorityApi>,
     id: &str,
@@ -535,27 +624,38 @@ fn grant(
         .entry(id.to_owned())
         .or_default()
         .extend(entitlement.sources.iter().cloned());
-    let api: AuthorityApi = connection.query_row(
-        "SELECT a.api_id,a.generation,a.accepted_revision,s.snapshot_digest \
-        FROM auth_capability_identities c \
-        JOIN auth_accepted_apis a USING(api_id) \
-        JOIN auth_api_verification_snapshots s ON s.api_id=a.api_id \
-        AND s.generation=a.generation \
-        AND s.accepted_revision=a.accepted_revision \
-        AND s.issuer_key_id=(SELECT key_id FROM auth_authorization_issuers \
-        WHERE is_current=1) \
-        WHERE c.capability_id=?1 \
-        AND c.state='active'",
-        [id],
-        |row| {
-            Ok(AuthorityApi {
-                api_id: row.get(0)?,
-                generation: U64s::new(row.get(1)?),
-                accepted_revision: U64s::new(row.get(2)?),
-                catalog_snapshot_digest: row.get(3)?,
-            })
-        },
-    )?;
+    let (api_id, generation, accepted_revision, catalog_snapshot_digest): (
+        String,
+        i64,
+        i64,
+        String,
+    ) = sqlx::query_as(
+        "SELECT a.api_id, a.generation, a.accepted_revision, s.snapshot_digest \
+         FROM trellis_platform.capability_identities c \
+         JOIN trellis_platform.accepted_apis a \
+           ON a.tenant_id = c.tenant_id AND a.api_id = c.api_id \
+         JOIN trellis_platform.api_verification_snapshots s \
+           ON s.tenant_id = a.tenant_id \
+          AND s.api_id = a.api_id \
+          AND s.generation = a.generation \
+          AND s.accepted_revision = a.accepted_revision \
+          AND s.issuer_key_id = ( \
+              SELECT key_id FROM trellis_platform.authorization_issuers \
+              WHERE is_current = TRUE \
+          ) \
+         WHERE c.capability_id = $1 AND c.state = 'active' \
+         ORDER BY (c.tenant_id = 'system') DESC, c.tenant_id ASC \
+         LIMIT 1",
+    )
+    .bind(id)
+    .fetch_one(conn)
+    .await?;
+    let api = AuthorityApi {
+        api_id,
+        generation: U64s::new(to_u64(generation)?),
+        accepted_revision: U64s::new(to_u64(accepted_revision)?),
+        catalog_snapshot_digest,
+    };
     apis.insert(api.api_id.clone(), api);
     if !result.capabilities.contains(&authority) {
         result.capabilities.push(authority);
@@ -567,8 +667,8 @@ fn grant(
 }
 
 /// Apply policy and its enforcement intents within the caller's aggregate transaction.
-pub(super) fn apply_policy_in_transaction(
-    connection: &Connection,
+pub(super) async fn apply_policy_in_transaction(
+    tx: &mut PgTx<'_>,
     identity: &Mutation,
     mutation: &PolicyMutation,
     now: i64,
@@ -576,20 +676,20 @@ pub(super) fn apply_policy_in_transaction(
     let required = match mutation {
         PolicyMutation::ClientState { .. } => Some(Administration::ManageClients),
         PolicyMutation::PrincipalState { principal_id, .. } => {
-            let kind: String = connection
-                .query_row(
-                    "SELECT kind FROM auth_principals WHERE principal_id=?1",
-                    [principal_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .ok_or_else(|| AuthError::NotFound(format!("no user or service {principal_id}")))?;
+            let kind: String = sqlx::query_scalar(
+                "SELECT kind FROM trellis_platform.principals WHERE principal_id = $1",
+            )
+            .bind(principal_id)
+            .fetch_optional(tx.conn())
+            .await?
+            .ok_or_else(|| AuthError::NotFound(format!("no user or service {principal_id}")))?;
             if kind == "user" {
-                SqliteAuthorizationStore::require_account_access(
-                    connection,
+                PostgresAuthorizationStore::require_account_access(
+                    tx.conn(),
                     &identity.actor,
                     principal_id,
-                )?;
+                )
+                .await?;
                 None
             } else {
                 Some(Administration::ManagePrincipals)
@@ -602,16 +702,19 @@ pub(super) fn apply_policy_in_transaction(
         _ => Some(Administration::ManageRoles),
     };
     if let Some(required) = required {
-        SqliteAuthorizationStore::require_administration(connection, &identity.actor, required)?;
+        PostgresAuthorizationStore::require_administration(tx.conn(), &identity.actor, required)
+            .await?;
     }
-    let involved = administrative_capabilities_involved(connection, mutation)?;
-    SqliteAuthorizationStore::require_platform_for(
-        connection,
+    let involved = administrative_capabilities_involved(tx.conn(), mutation).await?;
+    PostgresAuthorizationStore::require_platform_for(
+        tx.conn(),
         &identity.actor,
         involved.iter().map(String::as_str),
-    )?;
-    let (scope, revision) = apply_policy(connection, mutation, now)?;
-    SqliteAuthorizationStore::policy_changed(connection, &scope, now)?;
+    )
+    .await?;
+    let (scope, revision) = apply_policy(tx, mutation, now).await?;
+    PostgresAuthorizationStore::policy_changed(tx, &scope, now).await?;
+    tx.mark_work_queued();
     Ok(revision)
 }
 
@@ -641,8 +744,8 @@ fn already_held(
     }
 }
 
-pub(super) fn apply_policy(
-    connection: &Connection,
+pub(super) async fn apply_policy(
+    tx: &mut PgTx<'_>,
     mutation: &PolicyMutation,
     now: i64,
 ) -> Result<(EnforcementScope, u64), AuthError> {
@@ -662,50 +765,70 @@ pub(super) fn apply_policy(
             {
                 return Err(AuthError::Invalid("invalid role".into()));
             }
-            let current = role(connection, role_id);
-            let generation = match current {
+            let mut cap_refs = Vec::new();
+            let mut cap_ids = Vec::new();
+            for name in capabilities.iter().collect::<BTreeSet<_>>() {
+                let (cap_tenant_id, cap) = capability_with_tenant(tx.conn(), name).await?;
+                cap_refs.push(RoleCapabilityRef {
+                    tenant_id: cap_tenant_id,
+                    capability_id: name.clone(),
+                    capability_generation: cap.identity_generation.get(),
+                });
+                cap_ids.push(name.clone());
+            }
+            let caps_json = serde_json::to_value(&cap_refs)?;
+
+            let current = role(tx.conn(), role_id).await;
+            match current {
                 Ok((generation, revision)) if revision == *expected_revision => {
-                    connection.execute(
-                        "UPDATE auth_roles SET title=?1,description=?2,revision=revision+1,\
-                        updated_at=?3 \
-                        WHERE role_id=?4 AND identity_generation=?5",
-                        params![title, description, now, role_id, generation],
-                    )?;
-                    generation
+                    sqlx::query(
+                        "UPDATE trellis_platform.roles \
+                         SET title = $1, description = $2, revision = revision + 1, \
+                             updated_at = $3, capabilities_json = $4, capability_ids = $5 \
+                         WHERE role_id = $6 AND identity_generation = $7",
+                    )
+                    .bind(title)
+                    .bind(description)
+                    .bind(now)
+                    .bind(&caps_json)
+                    .bind(&cap_ids)
+                    .bind(role_id)
+                    .bind(to_i64(generation)?)
+                    .execute(tx.conn())
+                    .await?;
                 }
                 Err(AuthError::NotFound(_)) if *expected_revision == 0 => {
-                    let generation: u64 = connection.query_row(
-                        "SELECT coalesce(max(identity_generation),0)+1 \
-                        FROM auth_roles WHERE role_id=?1",
-                        [role_id],
-                        |row| row.get(0),
-                    )?;
-                    connection.execute(
-                        "INSERT INTO auth_roles(role_id,identity_generation,revision,title,\
-                        description,state,created_at,updated_at) \
-                        VALUES(?1,?2,1,?3,?4,'active',?5,?5)",
-                        params![role_id, generation, title, description, now],
-                    )?;
-                    generation
+                    let generation: i64 = sqlx::query_scalar(
+                        "SELECT coalesce(max(identity_generation), 0) + 1 \
+                         FROM trellis_platform.roles WHERE role_id = $1",
+                    )
+                    .bind(role_id)
+                    .fetch_one(tx.conn())
+                    .await?;
+                    sqlx::query(
+                        "INSERT INTO trellis_platform.roles \
+                         (role_id, identity_generation, tenant_id, revision, title, description, \
+                          state, created_at, updated_at, capabilities_json, capability_ids) \
+                         VALUES ($1, $2, $3, 1, $4, $5, 'active', $6, $6, $7, $8)",
+                    )
+                    .bind(role_id)
+                    .bind(generation)
+                    .bind(DEFAULT_TENANT_ID)
+                    .bind(title)
+                    .bind(description)
+                    .bind(now)
+                    .bind(&caps_json)
+                    .bind(&cap_ids)
+                    .execute(tx.conn())
+                    .await?;
                 }
                 Ok(_) if *expected_revision == 0 => {
                     return Err(AuthError::Invalid(format!(
                         "role {role_id} already exists; edit it instead"
-                    )))
+                    )));
                 }
                 Ok(_) => return Err(changed_since(&format!("role {role_id}"), expected_revision)),
                 Err(error) => return Err(error),
-            };
-            connection.execute(
-                "DELETE FROM auth_role_capabilities WHERE role_id=?1 AND role_generation=?2",
-                params![role_id, generation],
-            )?;
-            for name in capabilities.iter().collect::<BTreeSet<_>>() {
-                let cap = capability(connection, name)?;
-                connection.execute(
-                    "INSERT INTO auth_role_capabilities VALUES(?1,?2,?3,?4)",
-                    params![role_id, generation, name, cap.identity_generation.get()],
-                )?;
             }
             Ok((
                 EnforcementScope::Role(role_id.clone()),
@@ -716,16 +839,20 @@ pub(super) fn apply_policy(
             role_id,
             expected_revision,
         } => {
-            let (generation, revision) = role(connection, role_id)?;
+            let (generation, revision) = role(tx.conn(), role_id).await?;
             if revision != *expected_revision {
                 return Err(changed_since(&format!("role {role_id}"), expected_revision));
             }
-            connection.execute(
-                "UPDATE auth_roles SET \
-                state='deleted',revision=revision+1,updated_at=?1 \
-                WHERE role_id=?2 AND identity_generation=?3",
-                params![now, role_id, generation],
-            )?;
+            sqlx::query(
+                "UPDATE trellis_platform.roles \
+                 SET state = 'deleted', revision = revision + 1, updated_at = $1 \
+                 WHERE role_id = $2 AND identity_generation = $3",
+            )
+            .bind(now)
+            .bind(role_id)
+            .bind(to_i64(generation)?)
+            .execute(tx.conn())
+            .await?;
             Ok((EnforcementScope::Role(role_id.clone()), revision + 1))
         }
         PolicyMutation::RoleAssign {
@@ -737,16 +864,22 @@ pub(super) fn apply_policy(
             if expires_at.is_some_and(|deadline| deadline <= now) {
                 return Err(AuthError::Invalid("expired assignment".into()));
             }
-            let (generation, _) = role(connection, role_id)?;
-            let saved: Option<(u64, Option<i64>)> = connection
-                .query_row(
-                    "SELECT revision,expires_at FROM auth_role_assignments \
-                    WHERE principal_id=?1 \
-                    AND role_id=?2 AND role_generation=?3",
-                    params![principal_id, role_id, generation],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
+            let (role_tenant_id, generation, _) = role_with_tenant(tx.conn(), role_id).await?;
+            let saved: Option<(i64, Option<i64>)> = sqlx::query_as(
+                "SELECT revision, expires_at \
+                 FROM trellis_platform.role_assignments \
+                 WHERE tenant_id = $1 AND principal_id = $2 \
+                   AND role_id = $3 AND role_generation = $4",
+            )
+            .bind(&role_tenant_id)
+            .bind(principal_id)
+            .bind(role_id)
+            .bind(to_i64(generation)?)
+            .fetch_optional(tx.conn())
+            .await?;
+            let saved = saved
+                .map(|(rev, exp)| Ok::<_, AuthError>((to_u64(rev)?, exp)))
+                .transpose()?;
             if let (Some((revision, expiry)), 0) = (saved, *expected_revision) {
                 return Err(AuthError::Invalid(already_held(
                     &format!("{principal_id}'s role {role_id}"),
@@ -762,23 +895,24 @@ pub(super) fn apply_policy(
                 current,
                 *expected_revision,
             )?;
-            connection.execute(
-                "INSERT INTO auth_role_assignments (assignment_id,principal_id,role_id,\
-                role_generation,revision,expires_at,created_at) \
-                VALUES(?1,?2,?3,?4,?5,?6,?7) \
-                ON CONFLICT(principal_id,role_id,role_generation) \
-                DO UPDATE SET revision=excluded.revision,\
-                expires_at=excluded.expires_at",
-                params![
-                    IdKind::RoleAssignment.generate(),
-                    principal_id,
-                    role_id,
-                    generation,
-                    expected_revision + 1,
-                    expires_at,
-                    now
-                ],
-            )?;
+            sqlx::query(
+                "INSERT INTO trellis_platform.role_assignments \
+                 (assignment_id, tenant_id, principal_id, role_id, role_generation, revision, \
+                  expires_at, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                 ON CONFLICT (tenant_id, principal_id, role_id, role_generation) \
+                 DO UPDATE SET revision = excluded.revision, expires_at = excluded.expires_at",
+            )
+            .bind(IdKind::RoleAssignment.generate())
+            .bind(&role_tenant_id)
+            .bind(principal_id)
+            .bind(role_id)
+            .bind(to_i64(generation)?)
+            .bind(to_i64(expected_revision + 1)?)
+            .bind(expires_at)
+            .bind(now)
+            .execute(tx.conn())
+            .await?;
             Ok((
                 EnforcementScope::Principal(principal_id.clone()),
                 expected_revision + 1,
@@ -789,22 +923,31 @@ pub(super) fn apply_policy(
             role_id,
             expected_revision,
         } => {
-            let (generation, _) = role(connection, role_id)?;
-            if connection.execute(
-                "DELETE FROM auth_role_assignments \
-                WHERE principal_id=?1 \
-                AND role_id=?2 AND role_generation=?3 \
-                AND revision=?4",
-                params![principal_id, role_id, generation, expected_revision],
-            )? != 1
-            {
-                let assigned: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM auth_role_assignments \
-                    WHERE principal_id=?1 \
-                    AND role_id=?2 AND role_generation=?3)",
-                    params![principal_id, role_id, generation],
-                    |row| row.get(0),
-                )?;
+            let (role_tenant_id, generation, _) = role_with_tenant(tx.conn(), role_id).await?;
+            let deleted = sqlx::query(
+                "DELETE FROM trellis_platform.role_assignments \
+                 WHERE tenant_id = $1 AND principal_id = $2 \
+                   AND role_id = $3 AND role_generation = $4 AND revision = $5",
+            )
+            .bind(&role_tenant_id)
+            .bind(principal_id)
+            .bind(role_id)
+            .bind(to_i64(generation)?)
+            .bind(to_i64(*expected_revision)?)
+            .execute(tx.conn())
+            .await?;
+            if deleted.rows_affected() != 1 {
+                let assigned: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM trellis_platform.role_assignments \
+                     WHERE tenant_id = $1 AND principal_id = $2 \
+                       AND role_id = $3 AND role_generation = $4)",
+                )
+                .bind(&role_tenant_id)
+                .bind(principal_id)
+                .bind(role_id)
+                .bind(to_i64(generation)?)
+                .fetch_one(tx.conn())
+                .await?;
                 let target = format!("assignment of role {role_id} to {principal_id}");
                 return Err(if assigned {
                     changed_since(&target, expected_revision)
@@ -826,31 +969,38 @@ pub(super) fn apply_policy(
             if expires_at.is_some_and(|deadline| deadline <= now) {
                 return Err(AuthError::Invalid("expired grant".into()));
             }
-            let cap = capability(connection, capability_id)?;
+            let (cap_tenant_id, cap) = capability_with_tenant(tx.conn(), capability_id).await?;
             if capability_id == super::deployments::SELF_HEALTH_CAPABILITY {
-                let native: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 \
-                    FROM auth_principals \
-                    WHERE principal_id=?1 \
-                    AND kind IN ('service','device'))",
-                    [principal_id],
-                    |row| row.get(0),
-                )?;
+                let native: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM trellis_platform.principals \
+                     WHERE principal_id = $1 AND kind IN ('service', 'device'))",
+                )
+                .bind(principal_id)
+                .fetch_one(tx.conn())
+                .await?;
                 if !native {
                     return Err(AuthError::Denied);
                 }
-                super::deployments::native_health_capability(connection)?;
+                super::deployments::native_health_capability(tx.conn()).await?;
             }
-            let saved: Option<(u64, Option<i64>)> = connection
-                .query_row(
-                    "SELECT revision,expires_at FROM auth_direct_capabilities \
-                    WHERE principal_id=?1 \
-                    AND capability_id=?2 \
-                    AND capability_generation=?3",
-                    params![principal_id, capability_id, cap.identity_generation.get()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
+            let grant_tenant_id = DEFAULT_TENANT_ID;
+            let saved: Option<(i64, Option<i64>)> = sqlx::query_as(
+                "SELECT revision, expires_at \
+                 FROM trellis_platform.direct_capabilities \
+                 WHERE tenant_id = $1 AND principal_id = $2 \
+                   AND capability_tenant_id = $3 AND capability_id = $4 \
+                   AND capability_generation = $5",
+            )
+            .bind(grant_tenant_id)
+            .bind(principal_id)
+            .bind(&cap_tenant_id)
+            .bind(capability_id)
+            .bind(to_i64(cap.identity_generation.get())?)
+            .fetch_optional(tx.conn())
+            .await?;
+            let saved = saved
+                .map(|(rev, exp)| Ok::<_, AuthError>((to_u64(rev)?, exp)))
+                .transpose()?;
             if let (Some((revision, expiry)), 0) = (saved, *expected_revision) {
                 return Err(AuthError::Invalid(already_held(
                     &format!("{principal_id}'s capability {capability_id}"),
@@ -866,23 +1016,25 @@ pub(super) fn apply_policy(
                 current,
                 *expected_revision,
             )?;
-            connection.execute(
-                "INSERT INTO auth_direct_capabilities (grant_id,principal_id,\
-                capability_id,capability_generation,revision,expires_at,created_at) \
-                VALUES(?1,?2,?3,?4,?5,?6,?7) \
-                ON CONFLICT(principal_id,capability_id,capability_generation) \
-                DO UPDATE SET revision=excluded.revision,\
-                expires_at=excluded.expires_at",
-                params![
-                    IdKind::Grant.generate(),
-                    principal_id,
-                    capability_id,
-                    cap.identity_generation.get(),
-                    expected_revision + 1,
-                    expires_at,
-                    now
-                ],
-            )?;
+            sqlx::query(
+                "INSERT INTO trellis_platform.direct_capabilities \
+                 (grant_id, tenant_id, principal_id, capability_tenant_id, capability_id, \
+                  capability_generation, revision, expires_at, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                 ON CONFLICT (tenant_id, principal_id, capability_tenant_id, capability_id, capability_generation) \
+                 DO UPDATE SET revision = excluded.revision, expires_at = excluded.expires_at",
+            )
+            .bind(IdKind::Grant.generate())
+            .bind(grant_tenant_id)
+            .bind(principal_id)
+            .bind(&cap_tenant_id)
+            .bind(capability_id)
+            .bind(to_i64(cap.identity_generation.get())?)
+            .bind(to_i64(expected_revision + 1)?)
+            .bind(expires_at)
+            .bind(now)
+            .execute(tx.conn())
+            .await?;
             Ok((
                 EnforcementScope::Principal(principal_id.clone()),
                 expected_revision + 1,
@@ -893,29 +1045,32 @@ pub(super) fn apply_policy(
             capability_id,
             expected_revision,
         } => {
-            let cap = capability(connection, capability_id)?;
-            if connection.execute(
-                "DELETE FROM auth_direct_capabilities \
-                WHERE principal_id=?1 \
-                AND capability_id=?2 \
-                AND capability_generation=?3 \
-                AND revision=?4",
-                params![
-                    principal_id,
-                    capability_id,
-                    cap.identity_generation.get(),
-                    expected_revision
-                ],
-            )? != 1
-            {
-                let granted: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM auth_direct_capabilities \
-                    WHERE principal_id=?1 \
-                    AND capability_id=?2 \
-                    AND capability_generation=?3)",
-                    params![principal_id, capability_id, cap.identity_generation.get()],
-                    |row| row.get(0),
-                )?;
+            let (cap_tenant_id, cap) = capability_with_tenant(tx.conn(), capability_id).await?;
+            let deleted = sqlx::query(
+                "DELETE FROM trellis_platform.direct_capabilities \
+                 WHERE principal_id = $1 AND capability_tenant_id = $2 \
+                   AND capability_id = $3 AND capability_generation = $4 \
+                   AND revision = $5",
+            )
+            .bind(principal_id)
+            .bind(&cap_tenant_id)
+            .bind(capability_id)
+            .bind(to_i64(cap.identity_generation.get())?)
+            .bind(to_i64(*expected_revision)?)
+            .execute(tx.conn())
+            .await?;
+            if deleted.rows_affected() != 1 {
+                let granted: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM trellis_platform.direct_capabilities \
+                     WHERE principal_id = $1 AND capability_tenant_id = $2 \
+                       AND capability_id = $3 AND capability_generation = $4)",
+                )
+                .bind(principal_id)
+                .bind(&cap_tenant_id)
+                .bind(capability_id)
+                .bind(to_i64(cap.identity_generation.get())?)
+                .fetch_one(tx.conn())
+                .await?;
                 let target = format!("grant of capability {capability_id} to {principal_id}");
                 return Err(if granted {
                     changed_since(&target, expected_revision)
@@ -936,21 +1091,24 @@ pub(super) fn apply_policy(
             if !["active", "disabled", "deleted"].contains(&state.as_str()) {
                 return Err(AuthError::Invalid("invalid client state".into()));
             }
-            if connection.execute(
-                "UPDATE auth_oauth_clients \
-                SET state=?1,revision=revision+1,updated_at=?2 \
-                WHERE client_id=?3 AND revision=?4 \
-                AND state!='deleted'",
-                params![state, now, client_id, expected_revision],
-            )? != 1
-            {
-                let current: Option<String> = connection
-                    .query_row(
-                        "SELECT state FROM auth_oauth_clients WHERE client_id=?1",
-                        [client_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
+            let updated = sqlx::query(
+                "UPDATE trellis_platform.oauth_clients \
+                 SET state = $1, revision = revision + 1, updated_at = $2 \
+                 WHERE client_id = $3 AND revision = $4 AND state != 'deleted'",
+            )
+            .bind(state)
+            .bind(now)
+            .bind(client_id)
+            .bind(to_i64(*expected_revision)?)
+            .execute(tx.conn())
+            .await?;
+            if updated.rows_affected() != 1 {
+                let current: Option<String> = sqlx::query_scalar(
+                    "SELECT state FROM trellis_platform.oauth_clients WHERE client_id = $1",
+                )
+                .bind(client_id)
+                .fetch_optional(tx.conn())
+                .await?;
                 return Err(match current.as_deref() {
                     None => AuthError::NotFound(format!("no app {client_id}")),
                     Some("deleted") => {
@@ -959,6 +1117,7 @@ pub(super) fn apply_policy(
                     Some(_) => changed_since(&format!("app {client_id}"), expected_revision),
                 });
             }
+            tx.mark_clients_changed();
             Ok((
                 EnforcementScope::Client(client_id.clone()),
                 expected_revision + 1,
@@ -972,33 +1131,38 @@ pub(super) fn apply_policy(
             if !["active", "disabled", "revoked"].contains(&state.as_str()) {
                 return Err(AuthError::Invalid("invalid principal state".into()));
             }
-            let protected: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM auth_bootstrap_administrator WHERE principal_id=?1)",
-                [principal_id],
-                |row| row.get(0),
-            )?;
+            let protected: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM trellis_platform.installation \
+                 WHERE id = 1 AND bootstrap_admin_principal_id = $1)",
+            )
+            .bind(principal_id)
+            .fetch_one(tx.conn())
+            .await?;
             if protected && state != "active" {
                 return Err(AuthError::Denied);
             }
-            if connection.execute(
-                "UPDATE auth_principals \
-                SET state=?1,disabled_at=CASE \
-                WHEN ?1='disabled' THEN ?2 \
-                END,revoked_at=CASE \
-                WHEN ?1='revoked' THEN ?2 \
-                END,updated_at=?2,version=version+1 \
-                WHERE principal_id=?3 \
-                AND version=?4 AND state!='revoked'",
-                params![state, now, principal_id, expected_revision],
-            )? != 1
-            {
-                let current: Option<(String, String)> = connection
-                    .query_row(
-                        "SELECT kind,state FROM auth_principals WHERE principal_id=?1",
-                        [principal_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
+            let updated = sqlx::query(
+                "UPDATE trellis_platform.principals \
+                 SET state = $1, \
+                     disabled_at = CASE WHEN $1 = 'disabled' THEN $2 ELSE NULL END, \
+                     revoked_at = CASE WHEN $1 = 'revoked' THEN $2 ELSE NULL END, \
+                     updated_at = $2, \
+                     version = version + 1 \
+                 WHERE principal_id = $3 AND version = $4 AND state != 'revoked'",
+            )
+            .bind(state)
+            .bind(now)
+            .bind(principal_id)
+            .bind(to_i64(*expected_revision)?)
+            .execute(tx.conn())
+            .await?;
+            if updated.rows_affected() != 1 {
+                let current: Option<(String, String)> = sqlx::query_as(
+                    "SELECT kind, state FROM trellis_platform.principals WHERE principal_id = $1",
+                )
+                .bind(principal_id)
+                .fetch_optional(tx.conn())
+                .await?;
                 return Err(match current {
                     None => AuthError::NotFound(format!("no user or service {principal_id}")),
                     Some((kind, state)) if state == "revoked" => {
@@ -1021,52 +1185,55 @@ pub(super) fn apply_policy(
             binding_value,
             capability_id,
         } => {
-            connection.execute(
-                "UPDATE auth_remembered_consent \
-                SET decision='declined',revision=revision+1,updated_at=?1 \
-                WHERE principal_id=?2 \
-                AND client_id=?3 AND binding_kind=?4 \
-                AND binding_value=?5 \
-                AND (?6 IS NULL OR capability_id=?6)",
-                params![
-                    now,
-                    principal_id,
-                    client_id,
-                    binding_kind,
-                    binding_value,
-                    capability_id
-                ],
-            )?;
+            sqlx::query(
+                "UPDATE trellis_platform.remembered_consent \
+                 SET decision = 'declined', revision = revision + 1, updated_at = $1 \
+                 WHERE principal_id = $2 AND client_id = $3 \
+                   AND binding_kind = $4 AND binding_value = $5 \
+                   AND ($6::TEXT IS NULL OR capability_id = $6)",
+            )
+            .bind(now)
+            .bind(principal_id)
+            .bind(client_id)
+            .bind(binding_kind)
+            .bind(binding_value)
+            .bind(capability_id.as_deref())
+            .execute(tx.conn())
+            .await?;
             // Originally approved choices are never reintroduced at token renewal.
-            let mut statement = connection.prepare(
-                "SELECT oauth_grant_id,approved_capabilities_json \
-                FROM auth_oauth_grants \
-                WHERE principal_id=?1 \
-                AND client_id=?2 AND binding_kind=?3 \
-                AND binding_value=?4 \
-                AND revoked_at IS NULL",
-            )?;
-            let rows = statement
-                .query_map(
-                    params![principal_id, client_id, binding_kind, binding_value],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (grant, approved) in rows {
-                let mut approved: Vec<CapabilityAuthority> = decode(&approved)?;
+            let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+                "SELECT oauth_grant_id, approved_capabilities_json \
+                 FROM trellis_platform.oauth_grants \
+                 WHERE principal_id = $1 AND client_id = $2 \
+                   AND binding_kind = $3 AND binding_value = $4 \
+                   AND revoked_at IS NULL",
+            )
+            .bind(principal_id)
+            .bind(client_id)
+            .bind(binding_kind)
+            .bind(binding_value)
+            .fetch_all(tx.conn())
+            .await?;
+            for (grant_id, approved_json) in rows {
+                let mut approved: Vec<CapabilityAuthority> = serde_json::from_value(approved_json)?;
                 approved.retain(|cap| {
                     capability_id
                         .as_ref()
                         .is_some_and(|id| id != &cap.capability_id)
                 });
-                connection.execute(
-                    "UPDATE auth_oauth_grants \
-                    SET approved_capabilities_json=?1,revision=revision+1,revoked_at=CASE \
-                    WHEN ?2 IS NULL THEN ?3 \
-                    ELSE revoked_at END \
-                    WHERE oauth_grant_id=?4",
-                    params![json(&approved)?, capability_id, now, grant],
-                )?;
+                let next_approved = serde_json::to_value(&approved)?;
+                sqlx::query(
+                    "UPDATE trellis_platform.oauth_grants \
+                     SET approved_capabilities_json = $1, revision = revision + 1, \
+                         revoked_at = CASE WHEN $2::TEXT IS NULL THEN $3 ELSE revoked_at END \
+                     WHERE oauth_grant_id = $4",
+                )
+                .bind(&next_approved)
+                .bind(capability_id.as_deref())
+                .bind(now)
+                .bind(&grant_id)
+                .execute(tx.conn())
+                .await?;
             }
             Ok((EnforcementScope::Principal(principal_id.clone()), 1))
         }
@@ -1087,97 +1254,157 @@ pub(super) fn apply_policy(
             {
                 return Err(AuthError::Invalid("invalid OIDC mapping".into()));
             }
-            let current: Option<u64> = connection
-                .query_row(
-                    "SELECT revision FROM auth_oidc_role_mappings WHERE mapping_id=?1",
-                    [mapping_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
+            let target_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM trellis_platform.oidc_providers WHERE provider_id = $1)",
+            )
+            .bind(provider_id)
+            .fetch_one(tx.conn())
+            .await?;
+            if !target_exists {
+                return Err(AuthError::NotFound(format!(
+                    "no OIDC provider {provider_id}"
+                )));
+            }
+            let providers: Vec<(String, serde_json::Value)> = sqlx::query_as(
+                "SELECT provider_id, role_mappings_json FROM trellis_platform.oidc_providers",
+            )
+            .fetch_all(tx.conn())
+            .await?;
+            let mut previous_owner: Option<(String, Vec<StoredOidcRoleMapping>)> = None;
+            let mut current_revision: Option<u64> = None;
+            let mut target_mappings: Vec<StoredOidcRoleMapping> = Vec::new();
+            for (pid, json_val) in providers {
+                let mappings: Vec<StoredOidcRoleMapping> = serde_json::from_value(json_val)?;
+                if let Some(found) = mappings.iter().find(|m| m.mapping_id == *mapping_id) {
+                    current_revision = Some(found.revision);
+                    if pid != *provider_id {
+                        previous_owner = Some((pid.clone(), mappings.clone()));
+                    }
+                }
+                if pid == *provider_id {
+                    target_mappings = mappings;
+                }
+            }
             expect_revision(
                 &format!("OIDC role mapping {mapping_id}"),
-                current,
+                current_revision,
                 *expected_revision,
             )?;
-            connection.execute(
-                "INSERT INTO auth_oidc_role_mappings \
-                VALUES(?1,?2,?3,?4,?5) \
-                ON CONFLICT(mapping_id) \
-                DO UPDATE SET provider_id=excluded.provider_id,\
-                claim_name=excluded.claim_name,claim_value=excluded.claim_value,\
-                revision=excluded.revision",
-                params![
-                    mapping_id,
-                    provider_id,
-                    claim_name,
-                    claim_value,
-                    expected_revision + 1
-                ],
-            )?;
-            connection.execute(
-                "DELETE FROM auth_oidc_mapping_roles WHERE mapping_id=?1",
-                [mapping_id],
-            )?;
+            let mut resolved_roles = Vec::new();
             for role_id in role_ids.iter().collect::<BTreeSet<_>>() {
-                let (generation, _) = role(connection, role_id)?;
-                connection.execute(
-                    "INSERT INTO auth_oidc_mapping_roles VALUES(?1,?2,?3)",
-                    params![mapping_id, role_id, generation],
-                )?;
+                let (generation, _) = role(tx.conn(), role_id).await?;
+                resolved_roles.push(StoredOidcMappingRole {
+                    role_id: role_id.clone(),
+                    role_generation: generation,
+                });
             }
+            if let Some((prev_pid, mut prev_mappings)) = previous_owner {
+                prev_mappings.retain(|m| m.mapping_id != *mapping_id);
+                let prev_json = serde_json::to_value(&prev_mappings)?;
+                sqlx::query(
+                    "UPDATE trellis_platform.oidc_providers \
+                     SET role_mappings_json = $1 WHERE provider_id = $2",
+                )
+                .bind(&prev_json)
+                .bind(&prev_pid)
+                .execute(tx.conn())
+                .await?;
+            }
+            target_mappings.retain(|m| m.mapping_id != *mapping_id);
+            target_mappings.push(StoredOidcRoleMapping {
+                mapping_id: mapping_id.clone(),
+                claim_name: claim_name.clone(),
+                claim_value: claim_value.clone(),
+                roles: resolved_roles,
+                revision: expected_revision + 1,
+            });
+            let target_json = serde_json::to_value(&target_mappings)?;
+            sqlx::query(
+                "UPDATE trellis_platform.oidc_providers \
+                 SET role_mappings_json = $1 WHERE provider_id = $2",
+            )
+            .bind(&target_json)
+            .bind(provider_id)
+            .execute(tx.conn())
+            .await?;
+            tx.mark_oidc_changed();
             Ok((EnforcementScope::All, expected_revision + 1))
         }
         PolicyMutation::OidcMappingDelete {
             mapping_id,
             expected_revision,
         } => {
-            if connection.execute(
-                "DELETE FROM auth_oidc_role_mappings WHERE mapping_id=?1 AND revision=?2",
-                params![mapping_id, expected_revision],
-            )? != 1
-            {
-                let exists: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM auth_oidc_role_mappings WHERE mapping_id=?1)",
-                    [mapping_id],
-                    |row| row.get(0),
-                )?;
-                return Err(if exists {
-                    changed_since(
-                        &format!("OIDC role mapping {mapping_id}"),
-                        expected_revision,
+            let providers: Vec<(String, serde_json::Value)> = sqlx::query_as(
+                "SELECT provider_id, role_mappings_json FROM trellis_platform.oidc_providers",
+            )
+            .fetch_all(tx.conn())
+            .await?;
+            for (pid, json_val) in providers {
+                let mut mappings: Vec<StoredOidcRoleMapping> = serde_json::from_value(json_val)?;
+                if let Some(pos) = mappings.iter().position(|m| m.mapping_id == *mapping_id) {
+                    if mappings[pos].revision != *expected_revision {
+                        return Err(changed_since(
+                            &format!("OIDC role mapping {mapping_id}"),
+                            expected_revision,
+                        ));
+                    }
+                    mappings.remove(pos);
+                    let next_json = serde_json::to_value(&mappings)?;
+                    sqlx::query(
+                        "UPDATE trellis_platform.oidc_providers \
+                         SET role_mappings_json = $1 WHERE provider_id = $2",
                     )
-                } else {
-                    AuthError::NotFound(format!("no OIDC role mapping {mapping_id}"))
-                });
+                    .bind(&next_json)
+                    .bind(&pid)
+                    .execute(tx.conn())
+                    .await?;
+                    tx.mark_oidc_changed();
+                    return Ok((EnforcementScope::All, expected_revision + 1));
+                }
             }
-            Ok((EnforcementScope::All, expected_revision + 1))
+            Err(AuthError::NotFound(format!(
+                "no OIDC role mapping {mapping_id}"
+            )))
         }
     }
 }
 
 /// Administrative capabilities whose holders the mutation could change: what a
 /// role, grant or identity-provider mapping carries before and after it.
-fn administrative_capabilities_involved(
-    connection: &Connection,
+async fn administrative_capabilities_involved(
+    conn: &mut PgConnection,
     mutation: &PolicyMutation,
 ) -> Result<Vec<String>, AuthError> {
-    let role_capabilities = |role: &str| -> Result<Vec<String>, AuthError> {
-        Ok(connection
-            .prepare(
-                "SELECT m.capability_id FROM auth_role_capabilities m \
-                JOIN auth_roles r ON r.role_id=m.role_id \
-                AND r.identity_generation=m.role_generation \
-                WHERE m.role_id=?1",
-            )?
-            .query_map([role], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?)
-    };
-    let mapping_roles = |mapping: &str| -> Result<Vec<String>, AuthError> {
-        Ok(connection
-            .prepare("SELECT role_id FROM auth_oidc_mapping_roles WHERE mapping_id=?1")?
-            .query_map([mapping], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?)
-    };
+    async fn role_capabilities(
+        conn: &mut PgConnection,
+        role_id: &str,
+    ) -> Result<Vec<String>, AuthError> {
+        let rows: Vec<Vec<String>> = sqlx::query_scalar(
+            "SELECT capability_ids FROM trellis_platform.roles WHERE role_id = $1",
+        )
+        .bind(role_id)
+        .fetch_all(conn)
+        .await?;
+        Ok(rows.into_iter().flatten().collect())
+    }
+
+    async fn mapping_roles(
+        conn: &mut PgConnection,
+        mapping_id: &str,
+    ) -> Result<Vec<String>, AuthError> {
+        let rows: Vec<serde_json::Value> =
+            sqlx::query_scalar("SELECT role_mappings_json FROM trellis_platform.oidc_providers")
+                .fetch_all(conn)
+                .await?;
+        for value in rows {
+            let mappings: Vec<StoredOidcRoleMapping> = serde_json::from_value(value)?;
+            if let Some(found) = mappings.into_iter().find(|m| m.mapping_id == mapping_id) {
+                return Ok(found.roles.into_iter().map(|r| r.role_id).collect());
+            }
+        }
+        Ok(Vec::new())
+    }
+
     let mut capabilities = Vec::new();
     match mutation {
         PolicyMutation::RolePut {
@@ -1186,12 +1413,12 @@ fn administrative_capabilities_involved(
             ..
         } => {
             capabilities.extend(next.iter().cloned());
-            capabilities.extend(role_capabilities(role_id)?);
+            capabilities.extend(role_capabilities(conn, role_id).await?);
         }
         PolicyMutation::RoleDelete { role_id, .. }
         | PolicyMutation::RoleAssign { role_id, .. }
         | PolicyMutation::RoleRevoke { role_id, .. } => {
-            capabilities.extend(role_capabilities(role_id)?);
+            capabilities.extend(role_capabilities(conn, role_id).await?);
         }
         PolicyMutation::CapabilityGrant { capability_id, .. }
         | PolicyMutation::CapabilityRevoke { capability_id, .. } => {
@@ -1202,13 +1429,14 @@ fn administrative_capabilities_involved(
             role_ids,
             ..
         } => {
-            for role in role_ids.iter().cloned().chain(mapping_roles(mapping_id)?) {
-                capabilities.extend(role_capabilities(&role)?);
+            let existing = mapping_roles(conn, mapping_id).await?;
+            for role_id in role_ids.iter().cloned().chain(existing) {
+                capabilities.extend(role_capabilities(conn, &role_id).await?);
             }
         }
         PolicyMutation::OidcMappingDelete { mapping_id, .. } => {
-            for role in mapping_roles(mapping_id)? {
-                capabilities.extend(role_capabilities(&role)?);
+            for role_id in mapping_roles(conn, mapping_id).await? {
+                capabilities.extend(role_capabilities(conn, &role_id).await?);
             }
         }
         PolicyMutation::ClientState { .. }
@@ -1217,7 +1445,7 @@ fn administrative_capabilities_involved(
     }
     let mut involved = Vec::new();
     for capability in capabilities {
-        if super::administration::administrative(connection, &capability)? {
+        if super::administration::administrative(conn, &capability).await? {
             involved.push(capability);
         }
     }

@@ -23,8 +23,8 @@ use oci_client::client::{Client, ClientConfig, ClientProtocol};
 use oci_client::manifest::{OciImageManifest, OCI_IMAGE_MEDIA_TYPE};
 use oci_client::secrets::RegistryAuth;
 use oci_client::Reference;
-use rusqlite::params;
 use serde_json::json;
+use sqlx::PgConnection;
 use trellis_idl::distribution::{
     extract_archive, frozen_resolution, package_manifest, sha256, validate_package_digest,
     PackageConfig, CONFIG_MEDIA_TYPE, MAX_ARCHIVE_BYTES, MAX_CONFIG_BYTES, MAX_MANIFEST_BYTES,
@@ -35,9 +35,9 @@ use trellis_rs::generated::ParticipantDescriptor;
 use trellis_runtime_apis::{__types::trellis::*, apis::trellis_auth_v1::Provider};
 
 use super::oauth::storage::OAuthStorage;
+use super::postgres::{digest, timestamp, AuthError, Mutation, PostgresAuthorizationStore};
 use super::rpc::{caller, mutation, rpc_error};
-use super::sqlite::{digest, timestamp, Connection};
-use super::{blocking, Administration, AuthError, Mutation, SqliteAuthorizationStore};
+use super::Administration;
 
 /// The seal purpose that binds a secret to its registry's name.
 pub(super) const SEAL: &str = "packageRegistry";
@@ -47,12 +47,6 @@ struct Registry {
     name: String,
     prefix: String,
     auth: RegistryAuth,
-}
-
-fn read_registry(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<(String, String, Option<String>, i64)> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(4)?))
 }
 
 fn summary(
@@ -68,19 +62,17 @@ fn summary(
 }
 
 /// Every registry with its credentials opened, for pulling.
-fn registries(connection: &Connection, storage: &OAuthStorage) -> Result<Vec<Registry>, AuthError> {
-    let mut statement = connection
-        .prepare("SELECT name,prefix,username,sealed_secret FROM auth_package_registries")?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<Vec<u8>>>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+async fn registries(
+    conn: &mut PgConnection,
+    storage: &OAuthStorage,
+) -> Result<Vec<Registry>, AuthError> {
+    type RegistryRow = (String, String, Option<String>, Option<Vec<u8>>);
+    let rows: Vec<RegistryRow> = sqlx::query_as(
+        "SELECT name, prefix, username, sealed_secret \
+         FROM trellis_platform.package_registries",
+    )
+    .fetch_all(conn)
+    .await?;
     rows.into_iter()
         .map(|(name, prefix, username, sealed)| {
             let auth = match (username, sealed) {
@@ -116,7 +108,7 @@ fn validate_prefix(prefix: &str) -> Result<(), AuthError> {
     }
 }
 
-fn put(
+async fn put(
     storage: &OAuthStorage,
     identity: &Mutation,
     input: &AuthPackageRegistryPutRequest,
@@ -137,50 +129,63 @@ fn put(
     };
     storage
         .authority
-        .mutate(&safe, "rpc.packageRegistries.put", &audit, now, |connection| {
-            SqliteAuthorizationStore::require_administration(
-                connection,
-                &identity.actor,
-                Administration::ManagePrincipals,
-            )?;
-            // Seal inside the IMMEDIATE write transaction so key rotation
-            // fencing cannot retire the active key while this write is in flight.
-            let sealed = input
-                .credentials
-                .as_ref()
-                .map(|credentials| {
-                    storage
-                        .encode(SEAL, &name, &credentials.secret.0)
-                        .map_err(|_| AuthError::Unavailable)
-                })
-                .transpose()?;
-            connection.execute(
-                "INSERT INTO auth_package_registries(name,prefix,username,sealed_secret,updated_at) \
-                VALUES(?1,?2,?3,?4,?5) ON CONFLICT(name) DO UPDATE SET prefix=excluded.prefix, \
-                username=excluded.username, sealed_secret=excluded.sealed_secret, \
-                updated_at=excluded.updated_at",
-                params![
-                    name,
-                    input.prefix.0.trim_end_matches('/'),
+        .mutate("rpc.packageRegistries.put", &safe, &audit, now, |tx| {
+            let name = name.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::require_administration(
+                    tx.conn(),
+                    &identity.actor,
+                    Administration::ManagePrincipals,
+                )
+                .await?;
+                // Seal inside the SERIALIZABLE write transaction so key rotation
+                // fencing cannot retire the active key while this write is in flight.
+                let sealed = input
+                    .credentials
+                    .as_ref()
+                    .map(|credentials| {
+                        storage
+                            .encode(SEAL, &name, &credentials.secret.0)
+                            .map_err(|_| AuthError::Unavailable)
+                    })
+                    .transpose()?;
+                sqlx::query(
+                    "INSERT INTO trellis_platform.package_registries \
+                     (name, prefix, username, sealed_secret, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5) \
+                     ON CONFLICT (name) DO UPDATE SET \
+                         prefix = excluded.prefix, \
+                         username = excluded.username, \
+                         sealed_secret = excluded.sealed_secret, \
+                         updated_at = excluded.updated_at",
+                )
+                .bind(&name)
+                .bind(input.prefix.0.trim_end_matches('/'))
+                .bind(
                     input
                         .credentials
                         .as_ref()
                         .map(|credentials| credentials.username.0.as_str()),
-                    sealed,
-                    now
-                ],
-            )?;
-            let row = connection.query_row(
-                "SELECT name,prefix,username,sealed_secret,updated_at \
-                FROM auth_package_registries WHERE name=?1",
-                [&name],
-                read_registry,
-            )?;
-            Ok(AuthPackageRegistryPutResponse {
-                registry: summary(row)?,
-                extra: Default::default(),
+                )
+                .bind(sealed.as_deref())
+                .bind(now)
+                .execute(tx.conn())
+                .await?;
+                let row: (String, String, Option<String>, i64) = sqlx::query_as(
+                    "SELECT name, prefix, username, updated_at \
+                     FROM trellis_platform.package_registries \
+                     WHERE name = $1",
+                )
+                .bind(&name)
+                .fetch_one(tx.conn())
+                .await?;
+                Ok(AuthPackageRegistryPutResponse {
+                    registry: summary(row)?,
+                    extra: Default::default(),
+                })
             })
         })
+        .await
 }
 
 /// Register `Auth.PackageRegistries` and `Auth.Packages.Pull`.
@@ -194,28 +199,38 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
         async move {
             let actor =
                 caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
-            blocking(move || {
-                engine.server.store().authority.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManagePrincipals,
-                    )?;
-                    let mut statement = connection.prepare(
-                        "SELECT name,prefix,username,sealed_secret,updated_at \
-                        FROM auth_package_registries ORDER BY name",
-                    )?;
-                    let rows = statement
-                        .query_map([], read_registry)?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    Ok(AuthPackageRegistriesListResponse {
-                        registries: rows.into_iter().map(summary).collect::<Result<_, _>>()?,
-                        extra: Default::default(),
-                    })
-                })
-            })
+            let mut conn = engine
+                .server
+                .store()
+                .authority
+                .pool()
+                .acquire()
+                .await
+                .map_err(|e| rpc_error(e.into()))?;
+            PostgresAuthorizationStore::require_administration(
+                &mut conn,
+                &actor,
+                Administration::ManagePrincipals,
+            )
             .await
-            .map_err(rpc_error)
+            .map_err(rpc_error)?;
+            let rows: Vec<(String, String, Option<String>, i64)> = sqlx::query_as(
+                "SELECT name, prefix, username, updated_at \
+                 FROM trellis_platform.package_registries \
+                 ORDER BY name",
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| rpc_error(e.into()))?;
+            let registries = rows
+                .into_iter()
+                .map(summary)
+                .collect::<Result<_, _>>()
+                .map_err(rpc_error)?;
+            Ok(AuthPackageRegistriesListResponse {
+                registries,
+                extra: Default::default(),
+            })
         }
     });
     let putter = Arc::clone(&engine);
@@ -229,14 +244,12 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            blocking(move || {
-                put(
-                    engine.server.store(),
-                    &identity,
-                    &input,
-                    crate::clock::unix_now(),
-                )
-            })
+            put(
+                engine.server.store(),
+                &identity,
+                &input,
+                crate::clock::unix_now(),
+            )
             .await
             .map_err(rpc_error)
         }
@@ -252,36 +265,45 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            blocking(move || {
-                engine.server.store().authority.mutate(
-                    &identity,
+            let identity = &identity;
+            let input = &input;
+            engine
+                .server
+                .store()
+                .authority
+                .mutate(
                     "rpc.packageRegistries.remove",
-                    &input,
+                    identity,
+                    input,
                     crate::clock::unix_now(),
-                    |connection| {
-                        SqliteAuthorizationStore::require_administration(
-                            connection,
-                            &identity.actor,
-                            Administration::ManagePrincipals,
-                        )?;
-                        let removed = connection.execute(
-                            "DELETE FROM auth_package_registries WHERE name=?1",
-                            [input.name.0.as_str()],
-                        )?;
-                        if removed == 0 {
-                            return Err(AuthError::NotFound(format!(
-                                "no package registry {}",
-                                input.name.0
-                            )));
-                        }
-                        Ok(AuthEmpty {
-                            extra: Default::default(),
+                    |tx| {
+                        Box::pin(async move {
+                            PostgresAuthorizationStore::require_administration(
+                                tx.conn(),
+                                &identity.actor,
+                                Administration::ManagePrincipals,
+                            )
+                            .await?;
+                            let removed = sqlx::query(
+                                "DELETE FROM trellis_platform.package_registries WHERE name = $1",
+                            )
+                            .bind(input.name.0.as_str())
+                            .execute(tx.conn())
+                            .await?;
+                            if removed.rows_affected() == 0 {
+                                return Err(AuthError::NotFound(format!(
+                                    "no package registry {}",
+                                    input.name.0
+                                )));
+                            }
+                            Ok(AuthEmpty {
+                                extra: Default::default(),
+                            })
                         })
                     },
                 )
-            })
-            .await
-            .map_err(rpc_error)
+                .await
+                .map_err(rpc_error)
         }
     });
     provider.register_packages_pull(move |context, input| {
@@ -289,20 +311,22 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
         async move {
             let actor =
                 caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
-            let opened = Arc::clone(&engine);
-            let registries = blocking(move || {
-                let storage = opened.server.store();
-                storage.authority.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        Administration::ManagePrincipals,
-                    )?;
-                    registries(connection, storage)
-                })
-            })
+            let storage = engine.server.store();
+            let mut conn = storage
+                .authority
+                .pool()
+                .acquire()
+                .await
+                .map_err(|e| rpc_error(e.into()))?;
+            PostgresAuthorizationStore::require_administration(
+                &mut conn,
+                &actor,
+                Administration::ManagePrincipals,
+            )
             .await
             .map_err(rpc_error)?;
+            let registries = registries(&mut conn, storage).await.map_err(rpc_error)?;
+            drop(conn);
             pull(&registries, &input).await.map_err(rpc_error)
         }
     });
@@ -581,7 +605,7 @@ async fn pull(
         digest: AuthDigest(root.manifest_digest.clone()),
         extra: Default::default(),
     };
-    blocking(move || {
+    tokio::task::spawn_blocking(move || {
         // Only the release's own packages and the built-in package are
         // offered, so nothing an installed participant holds can stand in for
         // one of them.
@@ -635,6 +659,7 @@ async fn pull(
         })
     })
     .await
+    .map_err(|_| AuthError::Unavailable)?
 }
 
 #[cfg(test)]
@@ -646,13 +671,14 @@ mod tests {
     /// A private Docker Hub workspace is added as `docker.io/<org>`, the
     /// spelling package identities use, and a pull of a package there signs
     /// in with its credentials.
-    #[test]
-    fn docker_hub_workspace_takes_private_credentials() {
+    #[tokio::test]
+    async fn docker_hub_workspace_takes_private_credentials() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(open(&directory, SigningKey::from_bytes(&[51; 32])));
-        store.initialize_issuer(NOW).unwrap();
+        let store = Arc::new(open(&directory, SigningKey::from_bytes(&[51; 32])).await);
+        store.initialize_issuer(NOW).await.unwrap();
         let admin = store
             .initialize_administrator("admin", Some("administrator password"), None, None, NOW)
+            .await
             .map(|initialized| initialized.principal_id)
             .unwrap();
         let storage = OAuthStorage::new(store.clone(), &[23; 32]).unwrap();
@@ -670,12 +696,12 @@ mod tests {
             .into(),
             extra: Default::default(),
         };
-        put(&storage, &mutation(&admin, &input), &input, NOW).unwrap();
-
-        let opened = storage
-            .authority
-            .transaction(|connection| registries(connection, &storage))
+        put(&storage, &mutation(&admin, &input), &input, NOW)
+            .await
             .unwrap();
+
+        let mut conn = storage.authority.pool().acquire().await.unwrap();
+        let opened = registries(&mut conn, &storage).await.unwrap();
         let identity = "docker.io/acme/orders";
         let workspace = trellis_idl::project::package_source_workspace(identity).unwrap();
         match workspace_auth(&opened, &workspace, identity).unwrap() {

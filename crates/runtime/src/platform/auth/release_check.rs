@@ -48,7 +48,7 @@ pub(super) fn register_rpc<P: trellis_rs::generated::ParticipantDescriptor>(
                     .map(|(version, checked)| {
                         Ok::<_, super::AuthError>(AuthRuntimeUpdate {
                             version,
-                            checked_at: super::sqlite::timestamp(checked)?,
+                            checked_at: super::postgres::timestamp(checked)?,
                             extra: Default::default(),
                         })
                     })

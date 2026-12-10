@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT COUNT(*) AS \"count!\"\n        FROM trellis_jobs.jobs_projection\n        WHERE tenant_id = $1\n          AND service = $2\n          AND job_type = $3\n          AND state IN ('pending', 'active', 'retry')\n          AND job_json->'trigger'->>'kind' = 'schedule'\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c06528289bcb2301a45e70877b42be0a07fb6b9663dcdb9fdca0f719f3545f4d"
+}

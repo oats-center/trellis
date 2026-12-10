@@ -492,27 +492,20 @@ mod tests {
         assert!(health.state.messages > 0 && health.state.messages < 20);
         assert_eq!(health.state.last_sequence, 20);
 
-        // The storage report reads the same streams and the databases on disk.
-        let data = directory.path().join("data");
+        // The storage report reads the same streams and PostgreSQL tables.
+        // Only migrate events + jobs here so `trellis_platform` is absent and
+        // `authDatabase` is not reported as empty.
+        let pg = trellis_local_postgres::test_harness::TestPostgres::new().await;
+        trellis_events_runtime::migrate(pg.pool()).await.unwrap();
+        trellis_jobs_runtime::migrate(pg.pool()).await.unwrap();
         let config = RuntimeConfig::from_toml_str(&format!(
-            "[events.storage]\nkind = \"sqlite\"\npath = \"{events}\"\n\
-            [jobs]\nhistory_retention_days = 3\n\
-            [jobs.storage]\nkind = \"sqlite\"\npath = \"{jobs}\"\n",
-            events = data.join("events.sqlite").display(),
-            jobs = data.join("jobs.sqlite").display(),
+            "[storage]\nurl = \"{url}\"\n\
+            [jobs]\nhistory_retention_days = 3\n",
+            url = pg.url(),
         ))
         .unwrap();
-        std::fs::create_dir_all(&data).unwrap();
-        let events = trellis_events_runtime::EventsStore::open(
-            data.join("events.sqlite"),
-            std::time::Duration::from_secs(5),
-        )
-        .unwrap();
-        trellis_jobs_runtime::SqliteJobsStore::open(
-            data.join("jobs.sqlite"),
-            std::time::Duration::from_secs(5),
-        )
-        .unwrap();
+        let events = trellis_events_runtime::EventsStore::new(pg.pool().clone(), "default");
+        let _jobs = trellis_jobs_runtime::JobsStore::new(pg.pool().clone(), "default");
         let class = |classes: &[crate::health::storage::StorageClass], name: &str| {
             classes
                 .iter()
@@ -520,7 +513,7 @@ mod tests {
                 .cloned()
                 .unwrap_or_else(|| panic!("{name} is reported"))
         };
-        let empty = crate::health::storage::collect(&config, &nats).await;
+        let empty = crate::health::storage::collect(&config, &nats, pg.pool()).await;
         assert_eq!(class(&empty, "recordedEvents").records, Some(0));
         assert_eq!(class(&empty, "recordedEvents").oldest, None);
         for sequence in 1..=2 {
@@ -551,9 +544,10 @@ mod tests {
                     decode_error: None,
                     projected_at: "2026-01-01T00:00:00Z".to_owned(),
                 })
+                .await
                 .unwrap();
         }
-        let classes = crate::health::storage::collect(&config, &nats).await;
+        let classes = crate::health::storage::collect(&config, &nats, pg.pool()).await;
         let recorded = class(&classes, "recordedEvents");
         assert_eq!(recorded.records, Some(2));
         assert!(recorded.bytes >= 2000);

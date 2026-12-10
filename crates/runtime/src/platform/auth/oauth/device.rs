@@ -1,8 +1,8 @@
 //! RFC 8628 stays in the OAuth engine. This sealed host extension binds the
 //! requested Trellis authority to the persistent DPoP key before code issuance.
 
-use super::super::sqlite::blocking;
-use super::super::{GrantApproval, Mutation};
+use super::super::postgres::Mutation;
+use super::super::GrantApproval;
 use super::{OAuthEngine, RequestedAuthority, TokenBinding};
 use axum::{
     extract::{Form, Query, State},
@@ -117,24 +117,22 @@ pub(super) async fn start(
 
 pub(super) async fn page(State(engine): State<Arc<OAuthEngine>>, headers: HeaderMap) -> Response {
     let now = crate::clock::unix_now();
-    let authority = engine.server.store().authority.clone();
+    let authority = &engine.server.store().authority;
     let cookies = super::http::portal_cookie(&headers, "__Host-trellis-portal").zip(
         super::http::portal_cookie(&headers, "__Host-trellis-portal-csrf"),
     );
-    let guest = blocking(move || {
-        if cookies.is_some_and(|(cookie, csrf)| {
-            authority
-                .portal_session_identity(&cookie, &csrf, now)
-                .is_ok()
-        }) {
-            return Ok(None);
-        }
-        authority.create_portal_session(now).map(Some)
-    })
-    .await;
-    match guest {
-        Ok(None) => super::assets::page(&engine, None, None),
-        Ok(Some(guest)) => super::http::cookie_response(
+    let has_session = match cookies {
+        Some((cookie, csrf)) => authority
+            .portal_session_identity(&cookie, &csrf, now)
+            .await
+            .is_ok(),
+        None => false,
+    };
+    if has_session {
+        return super::assets::page(&engine, None, None);
+    }
+    match authority.create_portal_session(now).await {
+        Ok(guest) => super::http::cookie_response(
             &guest.cookie,
             Some(&guest.csrf),
             600,
@@ -176,8 +174,7 @@ pub(super) async fn entry(
             .is_ok() =>
         {
             let account = form.get("account").is_some_and(|ask| ask == "confirm");
-            let target = engine.resolve_transaction_engine(transaction).await;
-            step(&target, cookies, transaction, account, now).await
+            step(&engine, cookies, transaction, account, now).await
         }
         Some(_) => super::http::error(ErrorCode::InvalidRequest),
     }
@@ -190,55 +187,54 @@ async fn start_sign_in(
     cookies: Option<(String, String)>,
     now: i64,
 ) -> Response {
-    let store = engine.server.store().clone();
-    let portal_authority = Arc::clone(engine.portal_authority());
-    let started = blocking(move || {
-        let login = cookies
-            .and_then(|(cookie, csrf)| portal_authority.portal_login(&cookie, &csrf, now).ok());
-        let (session_id, guest) = match &login {
-            Some(login) => (login.session_id.clone(), None),
-            None => {
-                let guest = portal_authority
-                    .create_portal_session(now)
-                    .map_err(|cause| {
-                        super::http::failed(
-                            "could not open a Portal session for the device page",
-                            cause,
-                        )
-                    })?;
-                (guest.session_id.clone(), Some(guest))
+    let store = engine.server.store();
+    let authority = &store.authority;
+    let login = match cookies {
+        Some((cookie, csrf)) => authority.portal_login(&cookie, &csrf, now).await.ok(),
+        None => None,
+    };
+    let (session_id, guest) = match &login {
+        Some(login) => (login.session_id.clone(), None),
+        None => match authority.create_portal_session(now).await {
+            Ok(guest) => (guest.session_id.clone(), Some(guest)),
+            Err(cause) => {
+                return super::http::error(super::http::failed(
+                    "could not open a Portal session for the device page",
+                    cause,
+                ));
             }
-        };
-        let transaction = trellis_protocol::model::IdKind::OauthTransaction.generate();
-        let flow = super::portal::PortalAuthorization {
-            presentation: None,
-            session_id,
-            request: super::portal::ConsentRequest::Device {
-                device_code: None,
-                confirmed: false,
-                signed_up: None,
-            },
-            public_jwk: serde_json::Value::Null,
-            expires_at: now + 600,
-        };
-        store
-            .store_authorization(&transaction, &flow, None)
-            .map_err(|cause| super::http::failed("could not save the device sign-in", cause))?;
-        Ok::<_, ErrorCode>((guest, transaction))
-    })
-    .await;
-    match started {
-        Ok((None, transaction)) => Redirect::to(&format!(
+        },
+    };
+    let transaction = trellis_protocol::model::IdKind::OauthTransaction.generate();
+    let flow = super::portal::PortalAuthorization {
+        presentation: None,
+        session_id,
+        request: super::portal::ConsentRequest::Device {
+            device_code: None,
+            confirmed: false,
+            signed_up: None,
+        },
+        public_jwk: serde_json::Value::Null,
+        expires_at: now + 600,
+        selected_tenant_id: None,
+    };
+    if let Err(cause) = store.store_authorization(&transaction, &flow, None).await {
+        return super::http::error(super::http::failed(
+            "could not save the device sign-in",
+            cause,
+        ));
+    }
+    match guest {
+        None => Redirect::to(&format!(
             "/device?transaction={transaction}&account=confirm"
         ))
         .into_response(),
-        Ok((Some(guest), transaction)) => super::http::cookie_response(
+        Some(guest) => super::http::cookie_response(
             &guest.cookie,
             Some(&guest.csrf),
             600,
             Redirect::to(&format!("/login?transaction={transaction}")).into_response(),
         ),
-        Err(code) => super::http::error(code),
     }
 }
 
@@ -253,31 +249,31 @@ async fn step(
     let Some((cookie, csrf)) = cookies else {
         return super::http::lapsed(engine, transaction, ErrorCode::AccessDenied).await;
     };
-    let store = engine.server.store().clone();
-    let id = transaction.to_owned();
-    let found = blocking(move || {
-        let session = store
-            .authority
-            .portal_session_identity(&cookie, &csrf, now)
-            .map_err(|cause| {
-                super::http::denied_or_failed("could not read the Portal session", cause)
-            })?;
-        let flow = store
-            .authorization(&id, &session, now)
-            .map_err(|_| ErrorCode::InvalidRequest)?;
-        let person =
-            match store.authority.portal_login(&cookie, &csrf, now) {
-                Ok(login) => Some(signed_in(&store, &login.principal_id).map_err(|cause| {
-                    super::http::failed("could not read who is signed in", cause)
-                })?),
-                Err(_) => None,
-            };
-        Ok::<_, ErrorCode>((flow, person))
-    })
-    .await;
-    let (flow, person) = match found {
-        Ok(found) => found,
-        Err(code) => return super::http::lapsed(engine, transaction, code).await,
+    let store = engine.server.store();
+    let session = match store
+        .authority
+        .portal_session_identity(&cookie, &csrf, now)
+        .await
+    {
+        Ok(session) => session,
+        Err(cause) => {
+            let code = super::http::denied_or_failed("could not read the Portal session", cause);
+            return super::http::lapsed(engine, transaction, code).await;
+        }
+    };
+    let flow = match store.authorization(transaction, &session, now).await {
+        Ok(flow) => flow,
+        Err(_) => return super::http::lapsed(engine, transaction, ErrorCode::InvalidRequest).await,
+    };
+    let person = match store.authority.portal_login(&cookie, &csrf, now).await {
+        Ok(login) => match signed_in(store, &login.principal_id).await {
+            Ok(person) => Some(person),
+            Err(cause) => {
+                let code = super::http::failed("could not read who is signed in", cause);
+                return super::http::lapsed(engine, transaction, code).await;
+            }
+        },
+        Err(_) => None,
     };
     let Some(person) = person else {
         return Redirect::to(&format!("/login?transaction={transaction}")).into_response();
@@ -300,19 +296,15 @@ async fn step(
                 // The code expired or was used since it was entered.
                 return super::http::device_code_invalid(engine, None).await;
             };
-            let client = engine.server.store().get_client(&intent.client_id).await;
-            let store = engine.server.store().clone();
-            let client_id = intent.client_id.as_str().to_owned();
-            let registered = blocking(move || {
-                store.authority.read(|connection| {
-                    Ok(connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM auth_oauth_clients \
-                        WHERE client_id=?1 AND state='active')",
-                        [&client_id],
-                        |row| row.get::<_, bool>(0),
-                    )?)
-                })
-            })
+            let client = store.get_client(&intent.client_id).await;
+            let registered: Result<bool, sqlx::Error> = sqlx::query_scalar(
+                "SELECT EXISTS( \
+                    SELECT 1 FROM trellis_platform.oauth_clients \
+                    WHERE client_id = $1 AND state = 'active' \
+                )",
+            )
+            .bind(intent.client_id.as_str())
+            .fetch_one(store.authority.pool())
             .await;
             let (Ok(Some(client)), Ok(registered)) = (client, registered) else {
                 return super::http::error(super::http::failed(
@@ -351,21 +343,17 @@ async fn step(
 
 /// Who is signed in, as [`super::http::signed_in_as`] gives it, with the URL
 /// of their profile picture when there is one, so the page can show it.
-fn signed_in(
+async fn signed_in(
     store: &super::OAuthStorage,
     principal: &str,
-) -> Result<serde_json::Value, super::super::AuthError> {
-    store.authority.read(|connection| {
-        let mut person = super::http::signed_in_as(connection, principal)?;
-        let profile = super::super::profiles::read(connection, principal)?;
-        person["avatar"] = serde_json::json!(super::super::avatars::avatar_url(
-            &store.authority,
-            connection,
-            principal,
-            &profile
-        ));
-        Ok(person)
-    })
+) -> Result<serde_json::Value, super::super::postgres::AuthError> {
+    let mut conn = store.authority.pool().acquire().await?;
+    let mut person = super::http::signed_in_as(&mut conn, principal).await?;
+    let profile = super::super::profiles::read(&mut conn, principal).await?;
+    person["avatar"] = serde_json::json!(
+        super::super::avatars::avatar_url(&store.authority, &mut conn, principal, &profile).await
+    );
+    Ok(person)
 }
 
 /// `POST /portal/device`: the code step. The person, signed in, enters the
@@ -402,7 +390,6 @@ pub(super) async fn begin(
         return super::http::error(ErrorCode::InvalidRequest);
     }
     let now = crate::clock::unix_now();
-    let engine = engine.resolve_transaction_engine(transaction).await;
     let (login, flow) =
         match super::http::login_and_flow(&engine, cookie, csrf.clone(), transaction, now).await {
             Ok(found) => found,
@@ -462,15 +449,13 @@ pub(super) async fn begin(
         }
         return super::http::error(ErrorCode::InvalidRequest);
     }
-    // Sign-up was offered before the app was known, for any Device Code app
-    // that allows it. Now that the code names the app, an account created
-    // here goes on only if this app allows creating one that way; otherwise
-    // the account stays, as an ordinary account with nothing granted for
-    // this app.
     if let Some(method) = signed_up {
-        let store = engine.server.store().clone();
-        let client = grant.client_id.as_str().to_owned();
-        let allowed = match blocking(move || store.app_sign_up(&client)).await {
+        let allowed = match engine
+            .server
+            .store()
+            .app_sign_up(grant.client_id.as_str())
+            .await
+        {
             Ok(app) => match method {
                 super::portal::SignUpMethod::Password => app.password,
                 super::portal::SignUpMethod::Provider => app.providers,
@@ -503,35 +488,38 @@ pub(super) async fn begin(
             .await;
         }
     }
-    let store = engine.server.store().clone();
-    let id = transaction.clone();
-    let entered = blocking(move || {
-        let selection = store
-            .device_selection(&grant.device_code)
-            .map_err(|_| ErrorCode::InvalidRequest)?;
-        let next = super::portal::PortalAuthorization {
-            presentation: None,
-            session_id: flow.session_id.clone(),
-            request: super::portal::ConsentRequest::Device {
-                device_code: Some(grant.device_code),
-                confirmed: false,
-                signed_up: None,
-            },
-            public_jwk: selection.public_jwk,
-            expires_at: grant
-                .expires_at
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|time| time.as_secs() as i64)
-                .unwrap_or(now),
-        };
-        store
-            .advance_authorization(&id, &flow, &next, Some(grant.client_id.as_str()), now)
-            .map_err(|_| ErrorCode::InvalidRequest)
-    })
-    .await;
-    match entered {
+    let store = engine.server.store();
+    let Ok(selection) = store.device_selection(&grant.device_code).await else {
+        return super::http::error(ErrorCode::InvalidRequest);
+    };
+    let next = super::portal::PortalAuthorization {
+        presentation: None,
+        session_id: flow.session_id.clone(),
+        request: super::portal::ConsentRequest::Device {
+            device_code: Some(grant.device_code),
+            confirmed: false,
+            signed_up: None,
+        },
+        public_jwk: selection.public_jwk,
+        expires_at: grant
+            .expires_at
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_secs() as i64)
+            .unwrap_or(now),
+        selected_tenant_id: flow.selected_tenant_id.clone(),
+    };
+    match store
+        .advance_authorization(
+            transaction,
+            &flow,
+            &next,
+            Some(grant.client_id.as_str()),
+            now,
+        )
+        .await
+    {
         Ok(()) => Redirect::to(&format!("/device?transaction={transaction}")).into_response(),
-        Err(code) => super::http::error(code),
+        Err(_) => super::http::error(ErrorCode::InvalidRequest),
     }
 }
 
@@ -567,7 +555,6 @@ pub(super) async fn confirm(
         return super::http::error(ErrorCode::InvalidRequest);
     }
     let now = crate::clock::unix_now();
-    let engine = engine.resolve_transaction_engine(transaction).await;
     let flow =
         match super::http::login_and_flow(&engine, cookie, csrf.clone(), transaction, now).await {
             Ok((_, flow)) => flow,
@@ -585,8 +572,7 @@ pub(super) async fn confirm(
         Ok(Some(device)) => device,
         _ => return super::http::error(ErrorCode::InvalidRequest),
     };
-    let store = engine.server.store().clone();
-    let id = transaction.clone();
+    let store = engine.server.store();
     match decision.as_str() {
         "confirm" => {
             let next = super::portal::PortalAuthorization {
@@ -599,30 +585,29 @@ pub(super) async fn confirm(
                 },
                 public_jwk: flow.public_jwk.clone(),
                 expires_at: flow.expires_at,
+                selected_tenant_id: flow.selected_tenant_id.clone(),
             };
-            let client = device.client_id.as_str().to_owned();
-            match blocking(move || {
-                store
-                    .advance_authorization(&id, &flow, &next, Some(&client), now)
-                    .map_err(|_| ErrorCode::InvalidRequest)
-            })
-            .await
+            match store
+                .advance_authorization(
+                    transaction,
+                    &flow,
+                    &next,
+                    Some(device.client_id.as_str()),
+                    now,
+                )
+                .await
             {
                 Ok(()) => {
                     Redirect::to(&format!("/consent?transaction={transaction}")).into_response()
                 }
-                Err(code) => super::http::error(code),
+                Err(_) => super::http::error(ErrorCode::InvalidRequest),
             }
         }
         "cancel" => {
-            let session = flow.session_id.clone();
-            if blocking(move || {
-                store
-                    .take_authorization(&id, &session, now)
-                    .map_err(|_| ErrorCode::InvalidRequest)
-            })
-            .await
-            .is_err()
+            if store
+                .take_authorization(transaction, &flow.session_id, now)
+                .await
+                .is_err()
             {
                 return super::http::error(ErrorCode::InvalidRequest);
             }
@@ -638,7 +623,7 @@ pub(super) async fn confirm(
 impl OAuthEngine {
     /// Issue a real engine-owned device/user-code pair only after authenticated
     /// DPoP extension validation and a durable single-use proof claim.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) async fn device_authorization(
         &self,
         client_id: &ClientId,
@@ -651,33 +636,40 @@ impl OAuthEngine {
     ) -> Result<DeviceAuthorizationResponse, ErrorResponse> {
         let requested = RequestedAuthority::parse(details)?;
         self.prepare_client(client_id).await?;
-        let authority = self.server.store().authority.clone();
-        let (client, selection) = (
-            client_id.as_str().to_owned(),
-            requested.capabilities.clone(),
-        );
-        let kind = blocking(move || {
-            authority.transaction(|connection| {
-                let kind = connection.query_row(
-                    "SELECT kind FROM auth_oauth_clients WHERE client_id=?1 \
-                    UNION ALL SELECT kind FROM auth_cimd_clients WHERE client_id=?1 \
-                    AND NOT EXISTS(SELECT 1 FROM auth_oauth_clients WHERE client_id=?1)",
-                    [&client],
-                    |row| row.get::<_, String>(0),
-                )?;
-                if kind == "native" {
-                    super::enrollment::validate_selection(
-                        connection,
-                        &client,
-                        &selection.required,
-                        &selection.optional,
-                    )?;
-                }
-                Ok(kind)
+        let authority = &self.server.store().authority;
+        let client_str = client_id.as_str().to_owned();
+        let selection = requested.capabilities.clone();
+        let kind = authority
+            .transaction("device_authorization_validate", |tx| {
+                let client_str = client_str.clone();
+                let selection = selection.clone();
+                Box::pin(async move {
+                    let kind: Option<String> = sqlx::query_scalar(
+                        "SELECT kind FROM trellis_platform.oauth_clients WHERE client_id = $1 \
+                         UNION ALL \
+                         SELECT kind FROM trellis_platform.cimd_clients \
+                         WHERE client_id = $1 \
+                           AND NOT EXISTS(SELECT 1 FROM trellis_platform.oauth_clients WHERE client_id = $1) \
+                         LIMIT 1",
+                    )
+                    .bind(&client_str)
+                    .fetch_optional(tx.conn())
+                    .await?;
+                    let kind = kind.ok_or(super::super::postgres::AuthError::Denied)?;
+                    if kind == "native" {
+                        super::enrollment::validate_selection(
+                            tx.conn(),
+                            &client_str,
+                            &selection.required,
+                            &selection.optional,
+                        )
+                        .await?;
+                    }
+                    Ok(kind)
+                })
             })
-        })
-        .await
-        .map_err(|_| ErrorResponse::new(ErrorCode::InvalidRequest))?;
+            .await
+            .map_err(|_| ErrorResponse::new(ErrorCode::InvalidRequest))?;
         // Device Code is the native flow: a browser client would otherwise fail
         // later as a bare unauthorized client, hiding the registration mistake.
         if kind != "native" {
@@ -743,7 +735,6 @@ impl OAuthEngine {
                     "it was not stored",
                 ))
             })?;
-        let store = self.server.store().clone();
         let selection = DeviceSelection {
             client_id: client_id.as_str().into(),
             authorization_details: details.into(),
@@ -752,7 +743,9 @@ impl OAuthEngine {
             requested_from: requested_from.map(|address| address.to_string()),
             device_name,
         };
-        blocking(move || store.store_device_selection(&grant, &selection))
+        self.server
+            .store()
+            .store_device_selection(&grant, &selection)
             .await
             .map_err(|cause| {
                 ErrorResponse::new(super::http::failed(
@@ -763,12 +756,13 @@ impl OAuthEngine {
         Ok(response)
     }
 
-    /// Called only after portal login and CSRF-protected capability selection.
-    pub(crate) async fn approve_device(
+    /// Tenant-scoped device grant approval stamping `tenant_id` into the durable grant.
+    pub(crate) async fn approve_device_for_tenant(
         &self,
         user_code: &str,
         identity: &Mutation,
         approval: &GrantApproval,
+        tenant_id: &str,
     ) -> Result<(), super::portal::ApprovalError> {
         let device = self
             .server
@@ -782,8 +776,10 @@ impl OAuthEngine {
                 ))
             })?
             .ok_or_else(|| ErrorResponse::new(ErrorCode::InvalidGrant))?;
-        let (store, device_code) = (self.server.store().clone(), device.device_code.clone());
-        let selection = blocking(move || store.device_selection(&device_code))
+        let selection = self
+            .server
+            .store()
+            .device_selection(&device.device_code)
             .await
             .map_err(|_| ErrorResponse::new(ErrorCode::InvalidGrant))?;
         let requested = RequestedAuthority::parse(&selection.authorization_details)?;
@@ -799,9 +795,12 @@ impl OAuthEngine {
             return Err(ErrorResponse::new(ErrorCode::InvalidGrant).into());
         }
         let now = crate::clock::unix_now();
-        let authority = self.server.store().authority.clone();
-        let (identity, approval) = (identity.clone(), approval.clone());
-        let grant = blocking(move || authority.approve_grant(&identity, &approval, now))
+        let grant = self
+            .server
+            .store()
+            .authority
+            .for_tenant(tenant_id)
+            .approve_grant(identity, approval, now)
             .await
             .map_err(super::portal::ApprovalError::from)?;
         self.server

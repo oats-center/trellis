@@ -5,6 +5,7 @@ members = [
   "crates/builtin-contracts",
   "crates/bootstrap",
   "crates/local-nats",
+  "crates/local-postgres",
   "crates/jobs-runtime",
   "crates/events-runtime",
   "crates/trellis-testkit",
@@ -26,6 +27,7 @@ default-members = [
   "crates/runtime-apis",
   "crates/bootstrap",
   "crates/local-nats",
+  "crates/local-postgres",
   "crates/jobs-runtime",
   "crates/events-runtime",
   "crates/trellis-testkit",
@@ -104,8 +106,8 @@ tar = "0.4.46"
 rusqlite = { version = "0.41.1", features = ["bundled", "fallible_uint"] }
 ryu-js = "1.0.3"
 rustls = { version = "0.23.40", default-features = false, features = ["ring", "std"] }
-refinery = { version = "0.10.0", default-features = false, features = ["rusqlite"] }
 sha2 = "0.11.1"
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots", "macros", "migrate", "json"] }
 thiserror = "2.0.18"
 tokio = { version = "1.51.1", features = ["macros", "rt-multi-thread", "time"] }
 async-nats = "0.53.0"

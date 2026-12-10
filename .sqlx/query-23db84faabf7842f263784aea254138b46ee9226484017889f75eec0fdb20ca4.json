@@ -1,0 +1,77 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT job_type, paused, override_cron, override_timezone, override_every_ms\n            FROM trellis_jobs.jobs_schedules\n            WHERE tenant_id = $1 AND deployment_id = $2\n            ORDER BY job_type ASC\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "job_type"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "paused",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "paused"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "override_cron",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "override_cron"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "override_timezone",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "override_timezone"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "override_every_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "override_every_ms"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "23db84faabf7842f263784aea254138b46ee9226484017889f75eec0fdb20ca4"
+}

@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n                COUNT(*) AS \"count!\",\n                MIN(updated_at_ns) AS oldest,\n                COALESCE(\n                    SUM(octet_length(payload_bytes) + octet_length(headers_json::text)),\n                    0\n                )::BIGINT AS \"bytes!\"\n            FROM trellis_events.consumer_dead_letters\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "oldest",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "bytes!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "530b57bcf43674901b20f655087b6f1fea4c5a21cc77615b5487288a4e49c07b"
+}

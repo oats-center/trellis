@@ -1,10 +1,8 @@
 //! Authenticated first-context retrieval for an already admitted runtime.
 
 use futures_util::StreamExt as _;
-
-use crate::platform::auth::blocking;
-use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
+use sqlx::PgConnection;
 use std::{future::Future, sync::Arc, time::Duration};
 use trellis_protocol::{
     sign_admission_context, verify_admission_get, AdmissionContext, SignedAdmissionContext,
@@ -14,7 +12,7 @@ use trellis_protocol::{
 use super::{
     authorization_sessions::{session_credential, AdmissionIdentity, AdmissionPlan},
     native_projection::NativeInstanceProjection,
-    AuthError, SqliteAuthorizationStore,
+    postgres::{AuthError, AuthSettings, PostgresAuthorizationStore},
 };
 
 /// Operational-account responder; ordinary clients receive only their exact
@@ -24,14 +22,14 @@ pub(crate) struct OwnContextService {
     metadata: async_nats::Subscriber,
     client: async_nats::Client,
     material: async_nats::jetstream::kv::Store,
-    store: Arc<SqliteAuthorizationStore>,
+    store: Arc<PostgresAuthorizationStore>,
 }
 
 impl OwnContextService {
     pub(crate) async fn start(
         client: async_nats::Client,
         material: async_nats::jetstream::kv::Store,
-        store: Arc<SqliteAuthorizationStore>,
+        store: Arc<PostgresAuthorizationStore>,
     ) -> Result<Self, AuthError> {
         let subscriber = client
             .queue_subscribe(
@@ -118,39 +116,35 @@ impl OwnContextService {
                     let client = self.client.clone();
                     let material = self.material.clone();
                     requests.spawn(async move {
-                        let destination = reply.clone();
-                        let publication_store = store.clone();
-                        let result = blocking(move || {
-                            store
-                                .own_context_with_digest(
-                                    &message.payload,
-                                    message.subject.as_str(),
-                                    destination.as_str(),
-                                    crate::clock::unix_now(),
-                                )
-                                .and_then(|(response, digest)| {
-                                    let authority = trellis_protocol::parse_session_authority(
-                                        response.response.session_authority.as_bytes(),
-                                        trellis_protocol::MAX_SESSION_AUTHORITY_BYTES,
-                                    )?;
-                                    let dependencies = authority
-                                        .unsigned
-                                        .apis
-                                        .iter()
-                                        .map(|api| ("catalog", api.catalog_snapshot_digest.clone()))
-                                        .chain(authority.unsigned.provider_bindings.iter().map(
-                                            |binding| {
-                                                (
-                                                    "provider",
-                                                    binding.provider_certificate_digest.clone(),
-                                                )
-                                            },
-                                        ))
-                                        .collect::<Vec<_>>();
-                                    Ok((serde_json::to_vec(&response)?, digest, dependencies))
-                                })
-                        })
-                        .await;
+                        let result = store
+                            .own_context_with_digest(
+                                &message.payload,
+                                message.subject.as_str(),
+                                reply.as_str(),
+                                crate::clock::unix_now(),
+                            )
+                            .await
+                            .and_then(|(response, digest)| {
+                                let authority = trellis_protocol::parse_session_authority(
+                                    response.response.session_authority.as_bytes(),
+                                    trellis_protocol::MAX_SESSION_AUTHORITY_BYTES,
+                                )?;
+                                let dependencies = authority
+                                    .unsigned
+                                    .apis
+                                    .iter()
+                                    .map(|api| ("catalog", api.catalog_snapshot_digest.clone()))
+                                    .chain(authority.unsigned.provider_bindings.iter().map(
+                                        |binding| {
+                                            (
+                                                "provider",
+                                                binding.provider_certificate_digest.clone(),
+                                            )
+                                        },
+                                    ))
+                                    .collect::<Vec<_>>();
+                                Ok((serde_json::to_vec(&response)?, digest, dependencies))
+                            });
                         // The bootstrap envelope has no signed negative variant.
                         // Failed verification and overload remain transport failures,
                         // never unsigned credential-revocation instructions.
@@ -162,13 +156,13 @@ impl OwnContextService {
                         // reply; the durable
                         // outbox remains the crash-recovery owner and may idempotently repeat this
                         // put.
-                        publication_store.publish_issuer_chain(&material).await?;
+                        store.publish_issuer_chain(&material).await?;
                         for (kind, key) in dependencies {
-                            publication_store
+                            store
                                 .publish_verification_material(&material, kind, &key)
                                 .await?;
                         }
-                        publication_store
+                        store
                             .publish_verification_material(&material, "authority", &digest)
                             .await?;
                         client
@@ -202,20 +196,17 @@ impl OwnContextService {
                     let client = self.client.clone();
                     let material = self.material.clone();
                     requests.spawn(async move {
-                        let destination = reply.clone();
-                        let publication_store = store.clone();
-                        let result = blocking(move || {
-                            store.issuer_metadata(
+                        let result = store
+                            .issuer_metadata(
                                 &message.payload,
                                 message.subject.as_str(),
-                                destination.as_str(),
+                                reply.as_str(),
                                 crate::clock::unix_now(),
                             )
-                        })
-                        .await;
+                            .await;
                         let Ok(bytes) = result else { return Ok(()) };
                         // The reply is signed by the current issuer key.
-                        publication_store.publish_issuer_chain(&material).await?;
+                        store.publish_issuer_chain(&material).await?;
                         client
                             .publish(reply, bytes.into())
                             .await
@@ -254,10 +245,10 @@ impl OwnContextService {
     }
 }
 
-impl SqliteAuthorizationStore {
+impl PostgresAuthorizationStore {
     /// Resolve only protocol-selected public verification material, from the
     /// same snapshot as its fresh issuer signature. No caller policy is granted.
-    pub(super) fn issuer_metadata(
+    pub(super) async fn issuer_metadata(
         &self,
         bytes: &[u8],
         subject: &str,
@@ -288,88 +279,102 @@ impl SqliteAuthorizationStore {
         {
             return Err(AuthError::Denied);
         }
-        self.transaction(|connection| {
-            self.current_signer(connection)?;
-            let mut response = IssuerMetadata {
-                format: trellis_protocol::ISSUER_METADATA_DOMAIN_V1.into(),
-                issuer_key_id: self.current_issuer(connection)?.key_id,
-                request,
-                request_subject: subject.into(),
-                reply_subject: reply.into(),
-                result: IssuerMetadataResult::Unavailable,
-                issued_at: now,
-                expires_at: now.saturating_add(30),
-            };
-            // Validate canonical nonce, selectors, scope and routing before SQL.
-            response.digest()?;
-            let result = match &response.request.query {
-                IssuerMetadataQuery::IssuerKey { key_id } => {
-                    Self::resolve_issuer_in(connection, key_id).and_then(|key| {
-                        if key.state == trellis_protocol::AuthorityIssuerState::Active {
-                            return Err(AuthError::Denied);
+        self.transaction("issuer_metadata", |tx| {
+            let request = request.clone();
+            Box::pin(async move {
+                let signer = self.current_signer(tx.conn()).await?;
+                let issuer = self.current_issuer(tx.conn()).await?;
+                let mut response = IssuerMetadata {
+                    format: trellis_protocol::ISSUER_METADATA_DOMAIN_V1.into(),
+                    issuer_key_id: issuer.key_id,
+                    request,
+                    request_subject: subject.into(),
+                    reply_subject: reply.into(),
+                    result: IssuerMetadataResult::Unavailable,
+                    issued_at: now,
+                    expires_at: now.saturating_add(30),
+                };
+                // Validate canonical nonce, selectors, scope and routing before SQL.
+                response.digest()?;
+                let result = match &response.request.query {
+                    IssuerMetadataQuery::IssuerKey { key_id } => {
+                        match Self::resolve_issuer_in(tx.conn(), key_id).await {
+                            Ok(key) => {
+                                if key.state == trellis_protocol::AuthorityIssuerState::Active {
+                                    Err(AuthError::Denied)
+                                } else {
+                                    // A rotated-out key keeps its signed overlap for a
+                                    // participant that joins after the rotation.
+                                    let live_until: Option<i64> = sqlx::query_scalar(
+                                        "SELECT retired_at \
+                                         FROM trellis_platform.authorization_issuers \
+                                         WHERE key_id = $1 AND state = 'retired' AND retired_at > $2",
+                                    )
+                                    .bind(key_id)
+                                    .bind(now)
+                                    .fetch_optional(tx.conn())
+                                    .await?
+                                    .flatten();
+                                    Ok(serde_json::to_string(
+                                        &trellis_protocol::HistoricalIssuerKey { key, live_until },
+                                    )?)
+                                }
+                            }
+                            Err(error) => Err(error),
                         }
-                        // A rotated-out key keeps its signed overlap for a
-                        // participant that joins after the rotation.
-                        let live_until: Option<i64> = connection
-                            .query_row(
-                                "SELECT retired_at FROM auth_authorization_issuers \
-                                WHERE key_id=?1 AND state='retired' AND retired_at>?2",
-                                rusqlite::params![key_id, now],
-                                |row| row.get(0),
-                            )
-                            .optional()?;
-                        Ok(serde_json::to_string(
-                            &trellis_protocol::HistoricalIssuerKey { key, live_until },
-                        )?)
-                    })
+                    }
+                    IssuerMetadataQuery::AuthorityResolve { context_digest } => {
+                        super::rpc_credentials::read_authority(tx.conn(), context_digest)
+                            .await
+                            .and_then(|value| Ok(serde_json::to_string(&value)?))
+                    }
+                    IssuerMetadataQuery::AuthorityStatus {
+                        authorization_session_id,
+                    } => Self::authorization_session_status_in(tx.conn(), authorization_session_id)
+                        .await
+                        .and_then(|value| Ok(serde_json::to_string(&value)?)),
+                    IssuerMetadataQuery::IssuerChain {
+                        pinned_key_id,
+                        target_key_id,
+                    } => super::rpc_credentials::read_chain(tx.conn(), pinned_key_id, target_key_id)
+                        .await
+                        .and_then(|value| Ok(serde_json::to_string(&value)?)),
+                };
+                response.result = match result {
+                    Ok(payload) => IssuerMetadataResult::Value { payload },
+                    Err(AuthError::NotFound(_)) => IssuerMetadataResult::Missing,
+                    Err(_) => IssuerMetadataResult::Unavailable,
+                };
+                match sign_issuer_metadata(response.clone(), &signer) {
+                    Ok(signed) => Ok(serde_json::to_vec(&signed)?),
+                    Err(_) => {
+                        response.result = IssuerMetadataResult::Unavailable;
+                        Ok(serde_json::to_vec(&sign_issuer_metadata(
+                            response,
+                            &signer,
+                        )?)?)
+                    }
                 }
-                IssuerMetadataQuery::AuthorityResolve { context_digest } => {
-                    super::rpc_credentials::read_authority(connection, context_digest)
-                        .and_then(|value| Ok(serde_json::to_string(&value)?))
-                }
-                IssuerMetadataQuery::AuthorityStatus {
-                    authorization_session_id,
-                } => Self::authorization_session_status_in(connection, authorization_session_id)
-                    .and_then(|value| Ok(serde_json::to_string(&value)?)),
-                IssuerMetadataQuery::IssuerChain {
-                    pinned_key_id,
-                    target_key_id,
-                } => super::rpc_credentials::read_chain(connection, pinned_key_id, target_key_id)
-                    .and_then(|value| Ok(serde_json::to_string(&value)?)),
-            };
-            response.result = match result {
-                Ok(payload) => IssuerMetadataResult::Value { payload },
-                Err(AuthError::NotFound(_)) => IssuerMetadataResult::Missing,
-                Err(_) => IssuerMetadataResult::Unavailable,
-            };
-            match sign_issuer_metadata(response.clone(), &self.current_signer(connection)?) {
-                Ok(signed) => Ok(serde_json::to_vec(&signed)?),
-                Err(_) => {
-                    response.result = IssuerMetadataResult::Unavailable;
-                    Ok(serde_json::to_vec(&sign_issuer_metadata(
-                        response,
-                        &self.current_signer(connection)?,
-                    )?)?)
-                }
-            }
+            })
         })
+        .await
     }
 
-    pub(super) fn attachment_registry(
+    pub(super) async fn attachment_registry(
         &self,
-        connection: &crate::platform::auth::sqlite::Connection,
+        conn: &mut PgConnection,
         plan: &AdmissionPlan,
         authority: &trellis_protocol::UnsignedSessionAuthority,
         desired: &trellis_protocol::TransportAuthorizationV1,
         admitted: &trellis_protocol::TransportAuthorizationV1,
         attachment: &str,
     ) -> Result<Value, AuthError> {
-        let mut registry = admission_registry(connection, &plan.issuer)?;
+        let mut registry = admission_registry(conn, self.tenant_id(), &plan.issuer).await?;
         registry["transportAuthorization"] = serde_json::to_value(desired)?;
         registry["admittedTransportAuthorization"] = serde_json::to_value(admitted)?;
         registry["attachmentId"] = Value::String(attachment.into());
         if let Some(native) = plan.native.as_deref() {
-            if let Some(bootstrap) = self.native_bootstrap(connection, authority, native)? {
+            if let Some(bootstrap) = self.native_bootstrap(conn, authority, native).await? {
                 registry["authorization"] = bootstrap;
             }
         }
@@ -379,9 +384,9 @@ impl SqliteAuthorizationStore {
     /// Project the installed participant revision and its committed resources;
     /// never substitute a generated caller descriptor or an empty binding for
     /// a resource that the installed native participant requires.
-    pub(super) fn native_bootstrap(
+    pub(super) async fn native_bootstrap(
         &self,
-        connection: &crate::platform::auth::sqlite::Connection,
+        conn: &mut PgConnection,
         authority: &trellis_protocol::UnsignedSessionAuthority,
         projection: &NativeInstanceProjection,
     ) -> Result<Option<Value>, AuthError> {
@@ -406,7 +411,7 @@ impl SqliteAuthorizationStore {
         }
         let digest = &projection.participant_digest;
         let resources = &projection.resources;
-        if Some(super::sqlite::digest(resources)?) != authority.resource_bindings_digest {
+        if Some(super::postgres::digest(resources)?) != authority.resource_bindings_digest {
             return Err(AuthError::Denied);
         }
         if digest.is_empty() {
@@ -454,36 +459,40 @@ impl SqliteAuthorizationStore {
         }
         let companion = if let Some(definition) = installed.companion() {
             let client = format!("trellis.device.{deployment}.companion");
-            let grant: Option<String> = connection
-                .query_row(
-                    "SELECT c.oauth_grant_id \
-                    FROM auth_device_companions c \
-                    JOIN auth_oauth_grants g USING(oauth_grant_id) \
-                    JOIN auth_login_sessions l USING(login_session_id) \
-                    JOIN auth_principals p ON p.principal_id=g.principal_id \
-                    WHERE c.instance_id=?1 \
-                    AND c.state='active' \
-                    AND c.companion_request_id=?2 \
-                    AND g.client_id=?3 AND g.binding_kind='native' \
-                    AND g.revoked_at IS NULL \
-                    AND g.expires_at>?4 \
-                    AND l.revoked_at IS NULL \
-                    AND l.expires_at>?4 \
-                    AND p.state='active' \
-                    AND EXISTS(SELECT 1 \
-                    FROM auth_oauth_families f \
-                    WHERE f.oauth_grant_id=g.oauth_grant_id \
-                    AND f.revoked_at IS NULL \
-                    AND f.expires_at>?4)",
-                    params![
-                        instance,
-                        definition.request.as_str(),
-                        client,
-                        authority.issued_at
-                    ],
-                    |row| row.get(0),
-                )
-                .optional()?;
+            let grant: Option<String> = sqlx::query_scalar(
+                "SELECT i.companion_oauth_grant_id \
+                 FROM trellis_platform.instances i \
+                 JOIN trellis_platform.oauth_grants g \
+                   ON g.oauth_grant_id = i.companion_oauth_grant_id \
+                 JOIN trellis_platform.login_sessions l \
+                   ON l.login_session_id = g.login_session_id \
+                 JOIN trellis_platform.principals p \
+                   ON p.principal_id = g.principal_id \
+                 WHERE i.instance_id = $1 \
+                   AND i.companion_active = TRUE \
+                   AND i.companion_json->>'companionRequestId' = $2 \
+                   AND g.client_id = $3 \
+                   AND g.binding_kind = 'native' \
+                   AND g.revoked_at IS NULL \
+                   AND g.expires_at > $4 \
+                   AND l.revoked_at IS NULL \
+                   AND l.expires_at > $4 \
+                   AND p.state = 'active' \
+                   AND EXISTS ( \
+                       SELECT 1 \
+                       FROM trellis_platform.oauth_families f \
+                       WHERE f.oauth_grant_id = g.oauth_grant_id \
+                         AND f.revoked_at IS NULL \
+                         AND f.expires_at > $4 \
+                   )",
+            )
+            .bind(instance)
+            .bind(definition.request.as_str())
+            .bind(&client)
+            .bind(authority.issued_at)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
             grant.map(|grant| {
                 json!({
                     "requestId":definition.request.as_str(),
@@ -506,7 +515,7 @@ impl SqliteAuthorizationStore {
     /// Verify possession and actual NATS routing before reading any context.
     /// Recheck live policy inside the same snapshot used to sign the reply.
     #[cfg(test)]
-    pub(crate) fn own_context(
+    pub(crate) async fn own_context(
         &self,
         bytes: &[u8],
         subject: &str,
@@ -514,10 +523,11 @@ impl SqliteAuthorizationStore {
         now: i64,
     ) -> Result<SignedAdmissionContext, AuthError> {
         self.own_context_with_digest(bytes, subject, reply, now)
+            .await
             .map(|(response, _)| response)
     }
 
-    fn own_context_with_digest(
+    async fn own_context_with_digest(
         &self,
         bytes: &[u8],
         subject: &str,
@@ -529,131 +539,143 @@ impl SqliteAuthorizationStore {
         }
         let request: SignedAdmissionGet = serde_json::from_slice(bytes)?;
         verify_admission_get(&request, subject, reply, &self.settings.instance_id, now)?;
-        self.transaction(|connection| {
-            self.current_signer(connection)?;
-            let count: i64 = connection.query_row(
-                "SELECT count(DISTINCT s.authorization_session_id) \
-                FROM auth_authorization_sessions s \
-                JOIN auth_attachments a USING(authorization_session_id) \
-                WHERE s.runtime_id=?1 \
-                AND s.session_public_key=?2 \
-                AND s.state='active' \
-                AND a.state IN ('pending','admitted')",
-                params![
-                    request.request.runtime_id,
-                    request.request.session_public_key
-                ],
-                |row| row.get(0),
-            )?;
-            // A key reused across different bindings is ambiguous, not permission
-            // to choose whichever principal has the most authority.
-            if count != 1 {
-                return Err(AuthError::Denied);
-            }
-            let record: Option<(String, String, String)> = connection
-                .query_row(
-                    "SELECT s.authorization_session_id,a.attachment_id,\
-                    a.transport_policy_json \
-                    FROM auth_authorization_sessions s \
-                    JOIN auth_attachments a USING(authorization_session_id) \
-                    WHERE s.runtime_id=?1 \
-                    AND s.session_public_key=?2 \
-                    AND a.attachment_id=?3 \
-                    AND s.state='active' \
-                    AND a.state IN ('pending','admitted')",
-                    params![
-                        request.request.runtime_id,
-                        request.request.session_public_key,
-                        request.request.attachment_id
-                    ],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        self.transaction("own_context", |tx| {
+            let request = request.clone();
+            Box::pin(async move {
+                self.current_signer(tx.conn()).await?;
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(DISTINCT s.authorization_session_id) \
+                     FROM trellis_platform.authorization_sessions s \
+                     JOIN trellis_platform.attachments a \
+                       ON a.authorization_session_id = s.authorization_session_id \
+                     WHERE s.runtime_id = $1 \
+                       AND s.session_public_key = $2 \
+                       AND s.state = 'active' \
+                       AND a.state IN ('pending', 'admitted')",
                 )
-                .optional()?;
-            let (session, attachment, admitted) = record.ok_or(AuthError::Denied)?;
-            let identity = AdmissionIdentity {
-                credential: session_credential(connection, &session)?,
-                refresh_family_id: connection.query_row(
+                .bind(&request.request.runtime_id)
+                .bind(&request.request.session_public_key)
+                .fetch_one(tx.conn())
+                .await?;
+                // A key reused across different bindings is ambiguous, not permission
+                // to choose whichever principal has the most authority.
+                if count != 1 {
+                    return Err(AuthError::Denied);
+                }
+                let record: Option<(String, String, Value)> = sqlx::query_as(
+                    "SELECT s.authorization_session_id, a.attachment_id, a.transport_policy_json \
+                     FROM trellis_platform.authorization_sessions s \
+                     JOIN trellis_platform.attachments a \
+                       ON a.authorization_session_id = s.authorization_session_id \
+                     WHERE s.runtime_id = $1 \
+                       AND s.session_public_key = $2 \
+                       AND a.attachment_id = $3 \
+                       AND s.state = 'active' \
+                       AND a.state IN ('pending', 'admitted')",
+                )
+                .bind(&request.request.runtime_id)
+                .bind(&request.request.session_public_key)
+                .bind(&request.request.attachment_id)
+                .fetch_optional(tx.conn())
+                .await?;
+                let (session, attachment, admitted) = record.ok_or(AuthError::Denied)?;
+                let credential = session_credential(tx.conn(), &session).await?;
+                let refresh_family_id: Option<String> = sqlx::query_scalar(
                     "SELECT original_refresh_family_id \
-                    FROM auth_authorization_sessions \
-                    WHERE authorization_session_id=?1",
-                    [&session],
-                    |row| row.get(0),
-                )?,
-                runtime_id: request.request.runtime_id.clone(),
-                session_public_key: request.request.session_public_key.clone(),
-                inbox_prefix: trellis_protocol::admission_inbox_prefix(
-                    &request.request.session_public_key,
-                )?,
-            };
-            if !reply.starts_with(&format!("{}.", identity.inbox_prefix)) {
-                return Err(AuthError::Denied);
-            }
-            let (issued, plan) = match self.issue_admission_in_transaction(
-                connection,
-                &identity,
-                Some(&session),
-                now,
-            )? {
-                Ok(issued) => issued,
-                Err(error) => return Ok(Err(error)),
-            };
-            let desired = self.compile_transport(connection, &plan, &issued.authority.unsigned)?;
-            let admitted: trellis_protocol::TransportAuthorizationV1 =
-                serde_json::from_str(&admitted)?;
-            admitted.validate()?;
-            let registry = self.attachment_registry(
-                connection,
-                &plan,
-                &issued.authority.unsigned,
-                &desired,
-                &admitted,
-                &attachment,
-            )?;
-            let response = sign_admission_context(
-                AdmissionContext {
-                    format: ADMISSION_GET_DOMAIN_V1.into(),
-                    issuer_key_id: plan.issuer.key_id.clone(),
-                    trellis_instance_id: self.settings.instance_id.clone(),
-                    transport_audience: self.settings.account.clone(),
-                    runtime_id: request.request.runtime_id,
-                    request_nonce: request.request.request_nonce,
-                    request_subject: subject.into(),
-                    reply_subject: reply.into(),
-                    session_authority: super::sqlite::json(&issued.authority)?,
-                    registry,
-                    issued_at: now,
-                    expires_at: issued
-                        .authority
-                        .unsigned
-                        .expires_at
-                        .min(now.saturating_add(30)),
-                },
-                &plan.signer,
-            )?;
-            Ok(Ok((response, issued.digest)))
-        })?
+                     FROM trellis_platform.authorization_sessions \
+                     WHERE authorization_session_id = $1",
+                )
+                .bind(&session)
+                .fetch_one(tx.conn())
+                .await?;
+                let identity = AdmissionIdentity {
+                    credential,
+                    refresh_family_id,
+                    runtime_id: request.request.runtime_id.clone(),
+                    session_public_key: request.request.session_public_key.clone(),
+                    inbox_prefix: trellis_protocol::admission_inbox_prefix(
+                        &request.request.session_public_key,
+                    )?,
+                };
+                if !reply.starts_with(&format!("{}.", identity.inbox_prefix)) {
+                    return Err(AuthError::Denied);
+                }
+                let (issued, plan) = match self
+                    .issue_admission_in_transaction(tx, &identity, Some(&session), now)
+                    .await?
+                {
+                    Ok(issued) => issued,
+                    Err(error) => return Ok(Err(error)),
+                };
+                let desired = self
+                    .compile_transport(tx.conn(), &plan, &issued.authority.unsigned)
+                    .await?;
+                let admitted: trellis_protocol::TransportAuthorizationV1 =
+                    serde_json::from_value(admitted)?;
+                admitted.validate()?;
+                let registry = self
+                    .attachment_registry(
+                        tx.conn(),
+                        &plan,
+                        &issued.authority.unsigned,
+                        &desired,
+                        &admitted,
+                        &attachment,
+                    )
+                    .await?;
+                let response = sign_admission_context(
+                    AdmissionContext {
+                        format: ADMISSION_GET_DOMAIN_V1.into(),
+                        issuer_key_id: plan.issuer.key_id.clone(),
+                        trellis_instance_id: self.settings.instance_id.clone(),
+                        transport_audience: self.settings.account.clone(),
+                        runtime_id: request.request.runtime_id,
+                        request_nonce: request.request.request_nonce,
+                        request_subject: subject.into(),
+                        reply_subject: reply.into(),
+                        session_authority: super::postgres::json(&issued.authority)?,
+                        registry,
+                        issued_at: now,
+                        expires_at: issued
+                            .authority
+                            .unsigned
+                            .expires_at
+                            .min(now.saturating_add(30)),
+                    },
+                    &plan.signer,
+                )?;
+                Ok(Ok((response, issued.digest)))
+            })
+        })
+        .await?
     }
 }
 
 /// The signed bootstrap identifies bounded immutable-material resolution;
 /// it never grows with the catalog or the installation's issuer history.
-pub(super) fn admission_registry(
-    connection: &crate::platform::auth::sqlite::Connection,
+pub(super) async fn admission_registry(
+    conn: &mut PgConnection,
+    tenant_id: &str,
     issuer: &trellis_protocol::AuthorityIssuerKey,
 ) -> Result<Value, AuthError> {
     // The sequence of the link that introduced the current signer, not of an
     // announced successor that does not sign yet.
-    let sequence: u64 = connection.query_row(
-        "SELECT coalesce((SELECT sequence FROM auth_issuer_rotations \
-        WHERE next_key_id=?1),0)",
-        [&issuer.key_id],
-        |row| row.get(0),
-    )?;
+    let sequence: i64 = sqlx::query_scalar(
+        "SELECT COALESCE( \
+             (SELECT sequence FROM trellis_platform.issuer_rotations \
+              WHERE tenant_id = $1 AND next_key_id = $2), \
+             0 \
+         )",
+    )
+    .bind(tenant_id)
+    .bind(&issuer.key_id)
+    .fetch_one(&mut *conn)
+    .await?;
     Ok(json!({
         "materialBucket": super::broker::MATERIAL_BUCKET,
         "revocationBucket": super::broker::REVOCATION_BUCKET,
         "issuer": issuer,
-        "rotationSequence": sequence.to_string(),
+        "rotationSequence": sequence.max(0).to_string(),
     }))
 }
 
@@ -661,7 +683,7 @@ pub(super) fn admission_registry(
 /// could not be delivered. The request's nonce and reply suffix are unknown
 /// until then, so reserve the longest reply subject a request may use.
 pub(super) fn ensure_first_reply_fits(
-    settings: &super::sqlite::AuthSettings,
+    settings: &AuthSettings,
     issuer_key_id: &str,
     authority: &trellis_protocol::UnsignedSessionAuthority,
     authority_json: &str,

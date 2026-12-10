@@ -182,6 +182,9 @@ pub(crate) fn run(root: &Path, files: Vec<PathBuf>) -> Result<()> {
     };
     let mut failures = 0;
     for path in files {
+        if !path.is_file() {
+            continue;
+        }
         let source = std::fs::read_to_string(&path).into_diagnostic()?;
         for (line, columns) in overflows(&source) {
             failures += 1;

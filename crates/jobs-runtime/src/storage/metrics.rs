@@ -1,118 +1,94 @@
-//! Aggregated job metrics and telemetry snapshots for [`SqliteJobsStore`].
+//! Aggregated job metrics and telemetry snapshots for [`JobsStore`].
 
 use std::collections::BTreeMap;
 
-use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
+use sqlx::{Postgres, QueryBuilder, Row};
 use time::OffsetDateTime;
 
 use super::projector::*;
 use super::queries::workbench_group_sql;
 use super::*;
 
-impl SqliteJobsStore {
-    pub fn query_metrics(
+impl JobsStore {
+    /// Queries grouped current summaries and time buckets for the Jobs metrics dashboard.
+    pub async fn query_metrics(
         &self,
         filter: &JobsMetricsFilter,
-    ) -> Result<JobsMetricsPage, SqliteJobsStoreError> {
+    ) -> Result<JobsMetricsPage, JobsStoreError> {
         Ok(JobsMetricsPage {
-            summary: self.query_metrics_summary(filter)?,
-            buckets: self.query_metrics_buckets(filter)?,
+            summary: self.query_metrics_summary(filter).await?,
+            buckets: self.query_metrics_buckets(filter).await?,
         })
     }
 
-    fn query_metrics_summary(
+    async fn query_metrics_summary(
         &self,
         filter: &JobsMetricsFilter,
-    ) -> Result<Vec<JobsMetricsSummaryGroup>, SqliteJobsStoreError> {
-        let (from_sql, where_sql, params) =
-            metrics_jobs_where_clause(filter, Some("j.updated_at_nanos"))?;
+    ) -> Result<Vec<JobsMetricsSummaryGroup>, JobsStoreError> {
         let (key_sql, label_sql, _) = workbench_group_sql(filter.group_by);
-        let sql = format!(
-            "SELECT {key_sql} AS key, {label_sql} AS label, j.state, COUNT(*) AS count, \
-            SUM(CASE \
-            WHEN j.state IN ('pending', 'retry') THEN 1 \
-            ELSE 0 END) AS queued, SUM(CASE \
-            WHEN j.state = 'active' THEN 1 \
-            ELSE 0 END) AS running, SUM(CASE \
-            WHEN j.state = 'failed' THEN 1 \
-            ELSE 0 END) AS failed, SUM(CASE \
-            WHEN j.state = 'dead' THEN 1 \
-            ELSE 0 END) AS dead, SUM(CASE \
-            WHEN j.state = 'active' \
-            AND j.runtime_ms >= 60000 THEN 1 \
-            ELSE 0 END) AS slow, MIN(j.created_at) AS oldest_created_at, \
-            MAX(j.updated_at) AS latest_updated_at {from_sql}{where_sql} \
-            GROUP BY key, j.state \
-            ORDER BY count DESC, key ASC"
-        );
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| SqliteJobsStoreError::Poisoned)?;
+        let mut qb = QueryBuilder::<Postgres>::new("SELECT ");
+        qb.push(key_sql)
+            .push(" AS key, ")
+            .push(label_sql)
+            .push(
+                " AS label, j.state, COUNT(*) AS count, \
+                 SUM(CASE WHEN j.state IN ('pending', 'retry') THEN 1 ELSE 0 END)::bigint AS queued, \
+                 SUM(CASE WHEN j.state = 'active' THEN 1 ELSE 0 END)::bigint AS running, \
+                 SUM(CASE WHEN j.state = 'failed' THEN 1 ELSE 0 END)::bigint AS failed, \
+                 SUM(CASE WHEN j.state = 'dead' THEN 1 ELSE 0 END)::bigint AS dead, \
+                 SUM(CASE WHEN j.state = 'active' AND j.runtime_ms >= 60000 THEN 1 ELSE 0 END)::bigint AS slow, \
+                 MIN(j.created_at) AS oldest_created_at, \
+                 MAX(j.updated_at) AS latest_updated_at ",
+            );
+        push_metrics_jobs_from_where(&mut qb, &self.tenant_id, filter, Some("j.updated_at_nanos"));
+        qb.push(" GROUP BY 1, 2, 3 ORDER BY count DESC, key ASC");
+
+        let rows = qb.build().fetch_all(&self.pool).await?;
         let mut groups = BTreeMap::<String, JobsMetricsSummaryGroup>::new();
-        {
-            let mut statement = connection.prepare(&sql)?;
-            let rows = statement.query_map(params_from_iter(params.iter()), |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
-                    row.get::<_, Option<i64>>(5)?,
-                    row.get::<_, Option<i64>>(6)?,
-                    row.get::<_, Option<i64>>(7)?,
-                    row.get::<_, Option<i64>>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                    row.get::<_, Option<String>>(10)?,
-                ))
-            })?;
-            for row in rows {
-                let (
+        for row in rows {
+            let key: String = row.try_get(0)?;
+            let label: String = row.try_get(1)?;
+            let state: String = row.try_get(2)?;
+            let count_i64: i64 = row.try_get(3)?;
+            let queued: Option<i64> = row.try_get(4)?;
+            let running: Option<i64> = row.try_get(5)?;
+            let failed: Option<i64> = row.try_get(6)?;
+            let dead: Option<i64> = row.try_get(7)?;
+            let slow: Option<i64> = row.try_get(8)?;
+            let oldest_created: Option<String> = row.try_get(9)?;
+            let latest_updated: Option<String> = row.try_get(10)?;
+
+            let count = i64_to_u64(count_i64).unwrap_or(0);
+            let entry = groups
+                .entry(key.clone())
+                .or_insert_with(|| JobsMetricsSummaryGroup {
                     key,
                     label,
-                    state,
-                    count,
-                    queued,
-                    running,
-                    failed,
-                    dead,
-                    slow,
-                    oldest_created,
-                    latest_updated,
-                ) = row?;
-                let count = i64_to_u64(count).unwrap_or(0);
-                let entry = groups
-                    .entry(key.clone())
-                    .or_insert_with(|| JobsMetricsSummaryGroup {
-                        key,
-                        label,
-                        total: 0,
-                        by_state: BTreeMap::new(),
-                        running: None,
-                        queued: None,
-                        failed: None,
-                        dead: None,
-                        slow: None,
-                        failure_rate: None,
-                        runtime: JobsMetricsLatency::default(),
-                        queue_wait: JobsMetricsLatency::default(),
-                        oldest_created_at: oldest_created.clone(),
-                        latest_updated_at: latest_updated.clone(),
-                    });
-                entry.total = entry.total.saturating_add(count);
-                entry.by_state.insert(state, count);
-                add_optional_count(&mut entry.queued, queued.and_then(i64_to_u64));
-                add_optional_count(&mut entry.running, running.and_then(i64_to_u64));
-                add_optional_count(&mut entry.failed, failed.and_then(i64_to_u64));
-                add_optional_count(&mut entry.dead, dead.and_then(i64_to_u64));
-                add_optional_count(&mut entry.slow, slow.and_then(i64_to_u64));
-                if entry.oldest_created_at.as_ref() > oldest_created.as_ref() {
-                    entry.oldest_created_at = oldest_created;
-                }
-                if entry.latest_updated_at.as_ref() < latest_updated.as_ref() {
-                    entry.latest_updated_at = latest_updated;
-                }
+                    total: 0,
+                    by_state: BTreeMap::new(),
+                    running: None,
+                    queued: None,
+                    failed: None,
+                    dead: None,
+                    slow: None,
+                    failure_rate: None,
+                    runtime: JobsMetricsLatency::default(),
+                    queue_wait: JobsMetricsLatency::default(),
+                    oldest_created_at: oldest_created.clone(),
+                    latest_updated_at: latest_updated.clone(),
+                });
+            entry.total = entry.total.saturating_add(count);
+            entry.by_state.insert(state, count);
+            add_optional_count(&mut entry.queued, queued.and_then(i64_to_u64));
+            add_optional_count(&mut entry.running, running.and_then(i64_to_u64));
+            add_optional_count(&mut entry.failed, failed.and_then(i64_to_u64));
+            add_optional_count(&mut entry.dead, dead.and_then(i64_to_u64));
+            add_optional_count(&mut entry.slow, slow.and_then(i64_to_u64));
+            if entry.oldest_created_at.as_ref() > oldest_created.as_ref() {
+                entry.oldest_created_at = oldest_created;
+            }
+            if entry.latest_updated_at.as_ref() < latest_updated.as_ref() {
+                entry.latest_updated_at = latest_updated;
             }
         }
 
@@ -123,19 +99,23 @@ impl SqliteJobsStore {
                 .saturating_add(group.dead.unwrap_or(0));
             group.failure_rate = (group.total > 0).then(|| failures as f64 / group.total as f64);
             group.runtime = query_group_latency(
-                &connection,
+                &self.pool,
+                &self.tenant_id,
                 filter,
                 &group.key,
                 "j.runtime_ms",
                 "j.updated_at_nanos",
-            )?;
+            )
+            .await?;
             group.queue_wait = query_group_latency(
-                &connection,
+                &self.pool,
+                &self.tenant_id,
                 filter,
                 &group.key,
                 "((j.started_at_nanos - j.created_at_nanos) / 1000000)",
                 "j.started_at_nanos",
-            )?;
+            )
+            .await?;
         }
 
         let mut groups = groups.into_values().collect::<Vec<_>>();
@@ -148,34 +128,34 @@ impl SqliteJobsStore {
         Ok(groups)
     }
 
-    fn query_metrics_buckets(
+    async fn query_metrics_buckets(
         &self,
         filter: &JobsMetricsFilter,
-    ) -> Result<Vec<JobsMetricsBucket>, SqliteJobsStoreError> {
+    ) -> Result<Vec<JobsMetricsBucket>, JobsStoreError> {
         let since_nanos = timestamp_nanos(filter.since);
         let until_nanos = timestamp_nanos(filter.until);
         let mut buckets = BTreeMap::<i64, BTreeMap<String, JobsMetricsBucketGroup>>::new();
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| SqliteJobsStoreError::Poisoned)?;
-        collect_event_counts(&connection, filter, &mut buckets)?;
+        collect_event_counts(&self.pool, &self.tenant_id, filter, &mut buckets).await?;
         collect_latency_buckets(
-            &connection,
+            &self.pool,
+            &self.tenant_id,
             filter,
             &mut buckets,
             "runtime",
             "j.runtime_ms",
             "COALESCE(j.completed_at_nanos, j.updated_at_nanos)",
-        )?;
+        )
+        .await?;
         collect_latency_buckets(
-            &connection,
+            &self.pool,
+            &self.tenant_id,
             filter,
             &mut buckets,
             "queueWait",
             "((j.started_at_nanos - j.created_at_nanos) / 1000000)",
             "j.started_at_nanos",
-        )?;
+        )
+        .await?;
 
         let mut output = Vec::new();
         let mut start = since_nanos;
@@ -196,43 +176,61 @@ impl SqliteJobsStore {
         Ok(output)
     }
 
-    /// List non-terminal jobs whose business deadline is at or before `now`.
-    pub fn telemetry_snapshot(
+    /// Captures a point-in-time read-only telemetry snapshot for this tenant.
+    pub async fn telemetry_snapshot(
         &self,
         now_nanos: i64,
         now: OffsetDateTime,
-    ) -> Result<crate::telemetry::JobsTelemetrySnapshot, SqliteJobsStoreError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| SqliteJobsStoreError::Poisoned)?;
-        let (ready, oldest_anchor): (i64, Option<i64>) = connection.query_row(
-            "SELECT COUNT(*), MIN(queue_age_anchor_nanos) FROM jobs_projection \
-            WHERE state = 'pending' \
-            AND queue_age_anchor_nanos IS NOT NULL \
-            AND queue_age_anchor_nanos <= ?1 \
-            AND (deadline_nanos IS NULL OR deadline_nanos > ?1)",
-            rusqlite::params![now_nanos],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let waiting_retry: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM jobs_projection WHERE state = 'retry'",
-            [],
-            |row| row.get(0),
-        )?;
-        let dead: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM jobs_projection WHERE state = 'dead'",
-            [],
-            |row| row.get(0),
-        )?;
-        let oldest_ready_age_seconds = oldest_anchor
+    ) -> Result<crate::telemetry::JobsTelemetrySnapshot, JobsStoreError> {
+        let ready_row = sqlx::query!(
+            r#"
+            SELECT COUNT(*) AS "ready!", MIN(queue_age_anchor_nanos) AS oldest_anchor
+            FROM trellis_jobs.jobs_projection
+            WHERE tenant_id = $1
+              AND state = 'pending'
+              AND queue_age_anchor_nanos IS NOT NULL
+              AND queue_age_anchor_nanos <= $2
+              AND (deadline_nanos IS NULL OR deadline_nanos > $2)
+            "#,
+            &self.tenant_id,
+            now_nanos,
+        )
+        .fetch_one(&self.pool)
+        .await?;
+
+        let waiting_retry: i64 = sqlx::query_scalar!(
+            r#"
+            SELECT COUNT(*) AS "count!"
+            FROM trellis_jobs.jobs_projection
+            WHERE tenant_id = $1 AND state = 'retry'
+            "#,
+            &self.tenant_id,
+        )
+        .fetch_one(&self.pool)
+        .await?;
+
+        let dead: i64 = sqlx::query_scalar!(
+            r#"
+            SELECT COUNT(*) AS "count!"
+            FROM trellis_jobs.jobs_projection
+            WHERE tenant_id = $1 AND state = 'dead'
+            "#,
+            &self.tenant_id,
+        )
+        .fetch_one(&self.pool)
+        .await?;
+
+        let oldest_ready_age_seconds = ready_row
+            .oldest_anchor
             .map(|anchor| ((now_nanos - anchor).max(0) as f64) / 1_000_000_000.0)
             .unwrap_or(0.0);
         let worker_registrations = self
-            .list_fresh_workers(now, crate::worker_presence::WORKER_PRESENCE_FRESH_FOR)?
+            .list_fresh_workers(now, crate::worker_presence::WORKER_PRESENCE_FRESH_FOR)
+            .await?
             .len() as u64;
+
         Ok(crate::telemetry::JobsTelemetrySnapshot {
-            ready: ready.max(0) as u64,
+            ready: ready_row.ready.max(0) as u64,
             oldest_ready_age_seconds,
             waiting_retry: waiting_retry.max(0) as u64,
             dead: dead.max(0) as u64,
@@ -241,142 +239,121 @@ impl SqliteJobsStore {
     }
 }
 
-fn metrics_jobs_where_clause(
+fn push_metrics_jobs_from_where(
+    qb: &mut QueryBuilder<Postgres>,
+    tenant_id: &str,
     filter: &JobsMetricsFilter,
     time_column: Option<&str>,
-) -> Result<(String, String, Vec<SqlValue>), SqliteJobsStoreError> {
-    let mut clauses = Vec::new();
-    let mut params = Vec::new();
-    let from_sql = "FROM jobs_projection j \
-        LEFT JOIN jobs_metadata_projection m ON m.service = j.service \
-        AND m.job_type = j.job_type \
-        AND m.id = j.id LEFT \
-        JOIN jobs_lineage_projection l ON l.service = j.service \
-        AND l.job_type = j.job_type \
-        AND l.id = j.id"
-        .to_string();
+) {
+    qb.push("FROM trellis_jobs.jobs_projection j WHERE j.tenant_id = ")
+        .push_bind(tenant_id);
+    push_metrics_filter_predicates(qb, filter, time_column);
+}
 
+fn push_metrics_filter_predicates(
+    qb: &mut QueryBuilder<Postgres>,
+    filter: &JobsMetricsFilter,
+    time_column: Option<&str>,
+) {
     if let Some(service) = &filter.service {
-        clauses.push("j.service = ?".to_string());
-        params.push(SqlValue::Text(service.clone()));
+        qb.push(" AND j.service = ").push_bind(service);
     }
     if let Some(job_type) = &filter.job_type {
-        clauses.push("j.job_type = ?".to_string());
-        params.push(SqlValue::Text(job_type.clone()));
+        qb.push(" AND j.job_type = ").push_bind(job_type);
     }
     if let Some(states) = &filter.states {
         if states.is_empty() {
-            clauses.push("1 = 0".to_string());
+            qb.push(" AND FALSE");
         } else {
-            clauses.push(format!(
-                "j.state IN ({})",
-                vec!["?"; states.len()].join(", ")
-            ));
-            params.extend(
-                states
-                    .iter()
-                    .map(|state| SqlValue::Text(job_state_token(*state).to_string())),
-            );
+            let tokens: Vec<&'static str> = states.iter().map(|s| job_state_token(*s)).collect();
+            qb.push(" AND j.state = ANY(").push_bind(tokens).push(")");
         }
     }
     if let Some(queue_key) = &filter.queue_key {
-        clauses.push("COALESCE(m.concurrency_key, 'unkeyed') = ?".to_string());
-        params.push(SqlValue::Text(queue_key.clone()));
+        qb.push(" AND COALESCE(j.concurrency_key, 'unkeyed') = ")
+            .push_bind(queue_key);
     }
     if let Some(trigger) = &filter.trigger {
-        clauses.push("COALESCE(l.trigger_kind, 'unknown') = ?".to_string());
-        params.push(SqlValue::Text(trigger.clone()));
+        qb.push(" AND COALESCE(j.trigger_kind, 'unknown') = ")
+            .push_bind(trigger);
     }
     if let Some(time_column) = time_column {
-        clauses.push(format!("{time_column} >= ? AND {time_column} < ?"));
-        params.push(SqlValue::Integer(timestamp_nanos(filter.since)));
-        params.push(SqlValue::Integer(timestamp_nanos(filter.until)));
+        qb.push(" AND ")
+            .push(time_column)
+            .push(" >= ")
+            .push_bind(timestamp_nanos(filter.since))
+            .push(" AND ")
+            .push(time_column)
+            .push(" < ")
+            .push_bind(timestamp_nanos(filter.until));
     }
-
-    let where_sql = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", clauses.join(" AND "))
-    };
-    Ok((from_sql, where_sql, params))
 }
 
-fn query_group_latency(
-    connection: &Connection,
+async fn query_group_latency(
+    pool: &PgPool,
+    tenant_id: &str,
     filter: &JobsMetricsFilter,
     group_key: &str,
     value_sql: &str,
     time_column: &str,
-) -> Result<JobsMetricsLatency, SqliteJobsStoreError> {
-    let (from_sql, mut where_sql, mut params) =
-        metrics_jobs_where_clause(filter, Some(time_column))?;
+) -> Result<JobsMetricsLatency, JobsStoreError> {
     let (key_sql, _, _) = workbench_group_sql(filter.group_by);
-    if where_sql.is_empty() {
-        where_sql = format!(" WHERE {key_sql} = ? AND {value_sql} IS NOT NULL");
-    } else {
-        where_sql.push_str(&format!(" AND {key_sql} = ? AND {value_sql} IS NOT NULL"));
-    }
-    params.push(SqlValue::Text(group_key.to_string()));
-    let sql = format!("SELECT {value_sql} {from_sql}{where_sql} ORDER BY {value_sql} ASC");
-    let mut statement = connection.prepare(&sql)?;
-    let rows = statement.query_map(params_from_iter(params.iter()), |row| row.get::<_, i64>(0))?;
-    let mut values = Vec::new();
-    for row in rows {
-        if let Some(value) = i64_to_u64(row?) {
-            values.push(value);
-        }
-    }
+    let mut qb = QueryBuilder::<Postgres>::new("SELECT (");
+    qb.push(value_sql).push(")::bigint ");
+    push_metrics_jobs_from_where(&mut qb, tenant_id, filter, Some(time_column));
+    qb.push(" AND ")
+        .push(key_sql)
+        .push(" = ")
+        .push_bind(group_key)
+        .push(" AND ")
+        .push(value_sql)
+        .push(" IS NOT NULL ORDER BY 1 ASC");
+
+    let rows: Vec<i64> = qb.build_query_scalar().fetch_all(pool).await?;
+    let values = rows.into_iter().filter_map(i64_to_u64).collect();
     Ok(latency_stats(values))
 }
 
-fn collect_event_counts(
-    connection: &Connection,
+async fn collect_event_counts(
+    pool: &PgPool,
+    tenant_id: &str,
     filter: &JobsMetricsFilter,
     buckets: &mut BTreeMap<i64, BTreeMap<String, JobsMetricsBucketGroup>>,
-) -> Result<(), SqliteJobsStoreError> {
-    let (from_sql, where_sql, params) = metrics_jobs_where_clause(filter, None)?;
+) -> Result<(), JobsStoreError> {
     let (key_sql, label_sql, _) = workbench_group_sql(filter.group_by);
-    let time_bucket_sql = bucket_sql(
-        "e.timestamp_nanos",
-        timestamp_nanos(filter.since),
-        filter.step_nanos,
-    );
-    let event_from_sql = from_sql.replacen(
-        "FROM jobs_projection j",
-        "FROM jobs_events_projection e \
-        JOIN jobs_projection j ON j.service = e.service \
-        AND j.job_type = e.job_type \
-        AND j.id = e.id",
-        1,
-    );
-    let mut clauses = Vec::new();
-    if !where_sql.is_empty() {
-        clauses.push(where_sql.trim_start_matches(" WHERE ").to_string());
-    }
-    clauses.push("e.timestamp_nanos >= ?".to_string());
-    clauses.push("e.timestamp_nanos < ?".to_string());
-    let mut params = params;
-    params.push(SqlValue::Integer(timestamp_nanos(filter.since)));
-    params.push(SqlValue::Integer(timestamp_nanos(filter.until)));
-    let sql = format!(
-        "SELECT {time_bucket_sql} AS bucket, {key_sql} AS key, {label_sql} AS \
-        label, e.event_type, COUNT(*) {event_from_sql} \
-        WHERE {} GROUP BY bucket, key, e.event_type",
-        clauses.join(" AND ")
-    );
-    let mut statement = connection.prepare(&sql)?;
-    let rows = statement.query_map(params_from_iter(params.iter()), |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, i64>(4)?,
-        ))
-    })?;
+    let since_nanos = timestamp_nanos(filter.since);
+    let until_nanos = timestamp_nanos(filter.until);
+
+    let mut qb = QueryBuilder::<Postgres>::new("SELECT ");
+    push_bucket_expr(&mut qb, "e.timestamp_nanos", since_nanos, filter.step_nanos);
+    qb.push(" AS bucket, ")
+        .push(key_sql)
+        .push(" AS key, ")
+        .push(label_sql)
+        .push(
+            " AS label, e.event_type, COUNT(*) \
+             FROM trellis_jobs.jobs_events_projection e \
+             JOIN trellis_jobs.jobs_projection j \
+               ON j.tenant_id = e.tenant_id AND j.service = e.service \
+              AND j.job_type = e.job_type AND j.id = e.id \
+             WHERE e.tenant_id = ",
+        )
+        .push_bind(tenant_id);
+    push_metrics_filter_predicates(&mut qb, filter, None);
+    qb.push(" AND e.timestamp_nanos >= ")
+        .push_bind(since_nanos)
+        .push(" AND e.timestamp_nanos < ")
+        .push_bind(until_nanos)
+        .push(" GROUP BY 1, 2, 3, 4");
+
+    let rows = qb.build().fetch_all(pool).await?;
     for row in rows {
-        let (bucket, key, label, event_type, count) = row?;
-        let count = i64_to_u64(count).unwrap_or(0);
+        let bucket: i64 = row.try_get(0)?;
+        let key: String = row.try_get(1)?;
+        let label: String = row.try_get(2)?;
+        let event_type: String = row.try_get(3)?;
+        let count_i64: i64 = row.try_get(4)?;
+        let count = i64_to_u64(count_i64).unwrap_or(0);
         let group = bucket_group(buckets, bucket, key, label);
         match event_type.as_str() {
             "created" => group.submitted = group.submitted.saturating_add(count),
@@ -395,43 +372,40 @@ fn collect_event_counts(
     Ok(())
 }
 
-fn collect_latency_buckets(
-    connection: &Connection,
+async fn collect_latency_buckets(
+    pool: &PgPool,
+    tenant_id: &str,
     filter: &JobsMetricsFilter,
     buckets: &mut BTreeMap<i64, BTreeMap<String, JobsMetricsBucketGroup>>,
     target: &str,
     value_sql: &str,
     time_column: &str,
-) -> Result<(), SqliteJobsStoreError> {
-    let (from_sql, mut where_sql, params) = metrics_jobs_where_clause(filter, Some(time_column))?;
+) -> Result<(), JobsStoreError> {
     let (key_sql, label_sql, _) = workbench_group_sql(filter.group_by);
-    if where_sql.is_empty() {
-        where_sql = format!(" WHERE {value_sql} IS NOT NULL");
-    } else {
-        where_sql.push_str(&format!(" AND {value_sql} IS NOT NULL"));
-    }
-    let sql = format!(
-        "SELECT {} AS bucket, {key_sql} AS key, {label_sql} AS label, {value_sql} \
-        {from_sql}{where_sql} ORDER BY bucket ASC, key ASC, {value_sql} ASC",
-        bucket_sql(
-            time_column,
-            timestamp_nanos(filter.since),
-            filter.step_nanos
-        )
-    );
-    let mut statement = connection.prepare(&sql)?;
-    let rows = statement.query_map(params_from_iter(params.iter()), |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, i64>(3)?,
-        ))
-    })?;
+    let since_nanos = timestamp_nanos(filter.since);
+
+    let mut qb = QueryBuilder::<Postgres>::new("SELECT ");
+    push_bucket_expr(&mut qb, time_column, since_nanos, filter.step_nanos);
+    qb.push(" AS bucket, ")
+        .push(key_sql)
+        .push(" AS key, ")
+        .push(label_sql)
+        .push(" AS label, (")
+        .push(value_sql)
+        .push(")::bigint AS val ");
+    push_metrics_jobs_from_where(&mut qb, tenant_id, filter, Some(time_column));
+    qb.push(" AND ")
+        .push(value_sql)
+        .push(" IS NOT NULL ORDER BY 1 ASC, 2 ASC, 4 ASC");
+
+    let rows = qb.build().fetch_all(pool).await?;
     let mut values = BTreeMap::<(i64, String), Vec<u64>>::new();
     let mut labels = BTreeMap::<(i64, String), String>::new();
     for row in rows {
-        let (bucket, key, label, value) = row?;
+        let bucket: i64 = row.try_get(0)?;
+        let key: String = row.try_get(1)?;
+        let label: String = row.try_get(2)?;
+        let value: i64 = row.try_get(3)?;
         if let Some(value) = i64_to_u64(value) {
             values.entry((bucket, key.clone())).or_default().push(value);
             labels.insert((bucket, key), label);
@@ -452,6 +426,25 @@ fn collect_latency_buckets(
     Ok(())
 }
 
+fn push_bucket_expr(
+    qb: &mut QueryBuilder<Postgres>,
+    column: &str,
+    since_nanos: i64,
+    step_nanos: i64,
+) {
+    qb.push("(((")
+        .push(column)
+        .push(" - ")
+        .push_bind(since_nanos)
+        .push(") / ")
+        .push_bind(step_nanos)
+        .push(") * ")
+        .push_bind(step_nanos)
+        .push(" + ")
+        .push_bind(since_nanos)
+        .push(")");
+}
+
 fn bucket_group(
     buckets: &mut BTreeMap<i64, BTreeMap<String, JobsMetricsBucketGroup>>,
     bucket: i64,
@@ -467,10 +460,6 @@ fn bucket_group(
             label,
             ..JobsMetricsBucketGroup::default()
         })
-}
-
-fn bucket_sql(column: &str, since_nanos: i64, step_nanos: i64) -> String {
-    format!("((({column} - {since_nanos}) / {step_nanos}) * {step_nanos} + {since_nanos})")
 }
 
 fn latency_stats(mut values: Vec<u64>) -> JobsMetricsLatency {

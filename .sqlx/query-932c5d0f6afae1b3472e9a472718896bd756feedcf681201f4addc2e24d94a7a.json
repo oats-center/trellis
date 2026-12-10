@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT record_json\n            FROM trellis_jobs.worker_presence_projection\n            WHERE tenant_id = $1\n            ORDER BY service ASC, job_type ASC, instance_id ASC\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "record_json",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.worker_presence_projection",
+            "name": "record_json"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "932c5d0f6afae1b3472e9a472718896bd756feedcf681201f4addc2e24d94a7a"
+}

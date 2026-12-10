@@ -30,7 +30,8 @@ use trellis_runtime_apis::types::{
     HealthWatchRequest as HealthWatchInput,
 };
 
-use crate::ownership::OwnerGroup;
+use crate::leases::LeaseManager;
+use crate::ownership::run_leased_singleton;
 use crate::shutdown::StopHandle;
 use crate::supervisor::{RuntimeContext, RuntimeError, SubsystemHandle};
 use crate::SubsystemName;
@@ -85,50 +86,36 @@ impl From<ProjectionCommit> for Invalidation {
     }
 }
 
-/// Run synchronous Health storage work on Tokio's blocking pool.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, store::HealthStoreError> + Send + 'static,
-) -> Result<T, store::HealthStoreError> {
-    if tokio::runtime::Handle::try_current().is_err() {
-        return work();
-    }
-    crate::blocking::spawn(work)
-        .await
-        .unwrap_or_else(|_| Err(store::HealthStoreError::Poisoned))
-}
-
 pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, RuntimeError> {
-    // Another process can hold the database's lock while the server starts,
-    // such as a backup or an operator's query; startup waits for it.
-    let database = context.stores.health()?.clone();
-    let (store, projection_id) =
-        crate::supervisor::until_stored_blocking(context.stopping(), "Health startup", move || {
-            let store = HealthStore::new(database.open()?)?;
-            let projection_id = store.projection_id()?;
-            Ok::<_, store::HealthStoreError>((store, projection_id))
-        })
-        .await?;
-    let owner = context.owner(OwnerGroup::Health)?;
+    let store = HealthStore::new(context.pool.clone(), "default");
+    let projection_id = store
+        .ensure_initialized()
+        .await
+        .map_err(map_runtime_store_error)?;
     start_inner(
         store,
+        "default".to_owned(),
         projection_id,
         context.trellis_nats.clone(),
+        context.leases.clone(),
         context.config.clone(),
         std::sync::Arc::clone(&context.shortages),
         context
             .live_providers
             .receiver(crate::platform::LiveProviderRole::Health),
-        Some(owner),
         Some(std::sync::Arc::clone(&context.tenant_cells)),
         StopHandle::new(),
     )
     .map(|(handle, _)| handle)
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn start_for_cell(
     store: HealthStore,
+    tenant_id: String,
     projection_id: String,
     nats: async_nats::Client,
+    leases: LeaseManager,
     config: crate::RuntimeConfig,
     shortages: std::sync::Arc<crate::capacity::Shortages>,
     live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
@@ -136,26 +123,28 @@ pub(crate) fn start_for_cell(
 ) -> Result<(SubsystemHandle, std::sync::Arc<Router>), RuntimeError> {
     start_inner(
         store,
+        tenant_id,
         projection_id,
         nats,
+        leases,
         config,
         shortages,
         live_owner,
-        None,
         None,
         stop,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn start_inner(
     store: HealthStore,
+    tenant_id: String,
     projection_id: String,
     nats: async_nats::Client,
+    leases: LeaseManager,
     runtime_config: crate::RuntimeConfig,
     shortages: std::sync::Arc<crate::capacity::Shortages>,
     live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
-    owner: Option<crate::ownership::OwnerContext>,
     tenant_cells: Option<
         std::sync::Arc<std::sync::RwLock<Option<crate::tenant_cells::TenantCells>>>,
     >,
@@ -186,33 +175,48 @@ fn start_inner(
         .map(i64::from)
         .unwrap_or(DEFAULT_HISTORY_RETENTION_DAYS);
     let mut event_owner = live_owner.clone();
+    let projector_key = format!("projector.health.{tenant_id}");
     let join = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         let invalidation_loop = run_invalidation_subscriber(
             nats.clone(),
             invalidation_subject.clone(),
             invalidation_tx,
         );
-        let owner_loop = async {
+        let projector_stop = task_stop.clone();
+        let owner_loop = async move {
             let Some(event_owner) =
-                crate::platform::await_live_owner(&mut event_owner, &task_stop).await
+                crate::platform::await_live_owner(&mut event_owner, &projector_stop).await
             else {
                 return Ok(());
             };
-            run_owner(
-                nats.clone(),
-                jetstream,
-                owner,
-                store,
-                OwnerConfig {
-                    runtime: runtime_config,
-                    projection_id,
-                    invalidation_subject,
-                    history_days,
-                },
-                event_owner,
-                task_stop.clone(),
-            )
-            .await
+            run_leased_singleton(leases, projector_key, projector_stop, |lease_stop| {
+                let nats = nats.clone();
+                let jetstream = jetstream.clone();
+                let store = store.clone();
+                let runtime_config = runtime_config.clone();
+                let projection_id = projection_id.clone();
+                let invalidation_subject = invalidation_subject.clone();
+                let event_owner = event_owner.clone();
+                async move {
+                    run_owner(
+                        nats,
+                        jetstream,
+                        None,
+                        store,
+                        OwnerConfig {
+                            runtime: runtime_config,
+                            projection_id,
+                            invalidation_subject,
+                            history_days,
+                        },
+                        event_owner,
+                        lease_stop,
+                    )
+                    .await
+                }
+            })
+            .await;
+            Ok(())
         };
         let api_stop = task_stop.clone();
         let api_loop = async move {
@@ -261,28 +265,11 @@ fn start_inner(
     ))
 }
 
-/// This host's Health database opened read-only, for diagnostics answered by
-/// another subsystem. `None` when the configured database is not a file on
-/// this host, such as when Health runs on another one.
-///
-/// # Errors
-///
-/// When the file is here but cannot be opened.
-pub(crate) fn open_reader(
-    config: &crate::RuntimeConfig,
-) -> Result<Option<HealthStore>, rusqlite::Error> {
-    let Ok(crate::StorageBackend::Sqlite(sqlite)) = config.health_storage_backend() else {
-        return Ok(None);
-    };
-    if !sqlite.path.is_file() {
-        return Ok(None);
-    }
-    let connection = rusqlite::Connection::open_with_flags(
-        &sqlite.path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
-    connection.busy_timeout(sqlite.busy_timeout())?;
-    Ok(Some(HealthStore::reader(connection)))
+/// Returns a tenant-scoped [`HealthStore`] backed by the shared PostgreSQL pool,
+/// for diagnostics answered by another subsystem.
+#[must_use]
+pub(crate) fn open_reader(pool: sqlx::PgPool, tenant_id: impl Into<String>) -> HealthStore {
+    HealthStore::new(pool, tenant_id)
 }
 
 fn build_router(
@@ -294,12 +281,14 @@ fn build_router(
 ) -> Router {
     let mut router = Router::new();
     let storage_config = std::sync::Arc::new(config);
+    let storage_pool = store.pool().clone();
     router.register_rpc::<HealthStorageRpc, _, _>(move |_context, _input| {
         let config = std::sync::Arc::clone(&storage_config);
         let nats = nats.clone();
+        let pool = storage_pool.clone();
         let shortages = std::sync::Arc::clone(&shortages);
         async move {
-            let classes = storage::collect(&config, &nats).await;
+            let classes = storage::collect(&config, &nats, &pool).await;
             let format = |at: OffsetDateTime| {
                 at.format(&time::format_description::well_known::Rfc3339)
                     .unwrap_or_default()
@@ -366,17 +355,14 @@ fn build_router(
     let query_store = store.clone();
     router.register_rpc::<HealthQueryRpc, _, _>(move |_context, input| {
         let store = query_store.clone();
-        async move {
-            blocking(move || store.query(&input, now_ns()))
-                .await
-                .map_err(map_store_error)
-        }
+        async move { store.query(&input, now_ns()).await.map_err(map_store_error) }
     });
     let summary_store = store.clone();
     router.register_rpc::<HealthSummaryRpc, _, _>(move |_context, input| {
         let store = summary_store.clone();
         async move {
-            blocking(move || store.summary(&input, now_ns()))
+            store
+                .summary(&input, now_ns())
                 .await
                 .map_err(map_store_error)
         }
@@ -385,7 +371,8 @@ fn build_router(
     router.register_rpc::<HealthInspectRpc, _, _>(move |_context, input| {
         let store = inspect_store.clone();
         async move {
-            blocking(move || store.inspect(&input, now_ns()))
+            store
+                .inspect(&input, now_ns())
                 .await
                 .map_err(map_store_error)?
                 .ok_or_else(|| {
@@ -401,7 +388,8 @@ fn build_router(
     router.register_rpc::<HealthMetricsRpc, _, _>(move |_context, input| {
         let store = metrics_store.clone();
         async move {
-            blocking(move || store.metrics(&input, now_ns()))
+            store
+                .metrics(&input, now_ns())
                 .await
                 .map_err(map_store_error)
         }
@@ -504,6 +492,7 @@ async fn run_owner(
         Box::pin(crate::telemetry::snapshots::run_storage_sampler(
             config.runtime.clone(),
             nats.clone(),
+            store.pool().clone(),
             stop.clone(),
         )),
     ]);
@@ -554,8 +543,7 @@ async fn run_owner(
                 .await?;
             }
             _ = deadlines.tick() => {
-                let expire_store = store.clone();
-                match blocking(move || expire_store.expire_due(now_ns())).await {
+                match store.expire_due(now_ns()).await {
                     Ok(Some(commit)) => {
                         publish_invalidation(&nats, &config.invalidation_subject, commit).await?;
                     }
@@ -573,8 +561,7 @@ async fn run_owner(
                 let cutoff = now_ns().saturating_sub(
                     config.history_days.saturating_mul(24 * 60 * 60 * 1_000_000_000),
                 );
-                let cleanup_store = store.clone();
-                match blocking(move || cleanup_store.cleanup(cutoff)).await {
+                match store.cleanup(cutoff).await {
                     Ok(Some(commit)) => {
                         publish_invalidation(&nats, &config.invalidation_subject, commit).await?;
                     }
@@ -681,17 +668,14 @@ async fn project_message(
     let (identity, sample) = match result {
         Ok(value) => value,
         Err(reason) => {
-            let reject_store = store.clone();
-            let reject_subject = message.subject.to_string();
-            if let Err(error) = blocking(move || {
-                reject_store.record_rejection(
+            if let Err(error) = store
+                .record_rejection(
                     stream_sequence,
-                    &reject_subject,
+                    message.subject.as_str(),
                     observed_at_ns,
                     &reason,
                 )
-            })
-            .await
+                .await
             {
                 return redeliver(message, stream_sequence, error).await;
             }
@@ -702,17 +686,15 @@ async fn project_message(
             return Ok(());
         }
     };
-    let project_store = store.clone();
-    let commit = match blocking(move || {
-        project_store.project_sample(
+    let commit = match store
+        .project_sample(
             &identity,
             &sample,
             observed_at_ns,
             now_ns(),
             stream_sequence,
         )
-    })
-    .await
+        .await
     {
         Ok(commit) => commit,
         Err(error) => return redeliver(message, stream_sequence, error).await,
@@ -838,8 +820,7 @@ async fn publish_outbox(
     failures: &mut trellis_runtime_support::LogLimit,
 ) -> Result<(), RuntimeError> {
     const WORK: &str = "Health status events";
-    let read_store = store.clone();
-    let transitions = match blocking(move || read_store.pending_transitions(100)).await {
+    let transitions = match store.pending_transitions(100).await {
         Ok(transitions) => transitions,
         Err(error) => return retained(error, WORK, failures),
     };
@@ -863,16 +844,14 @@ async fn publish_outbox(
         let settled = match event {
             Ok(event) => match owner.publish_prepared(&event).await {
                 Ok(()) => {
-                    let settle_store = store.clone();
-                    let event_id = transition.event_id.clone();
-                    blocking(move || settle_store.mark_transition_published(&event_id, now_ns()))
+                    store
+                        .mark_transition_published(&transition.event_id, now_ns())
                         .await
                 }
                 Err(error) => {
-                    let fail_store = store.clone();
-                    let event_id = transition.event_id.clone();
-                    let reason = error.to_string();
-                    blocking(move || fail_store.mark_transition_failed(&event_id, &reason)).await
+                    store
+                        .mark_transition_failed(&transition.event_id, &error.to_string())
+                        .await
                 }
             },
             Err(reason) => {
@@ -882,7 +861,9 @@ async fn publish_outbox(
         };
         match settled {
             Ok(()) => {}
-            Err(error) if error.storage_failure() == crate::storage::Failure::Permanent => {
+            Err(error)
+                if error.storage_failure() == trellis_runtime_support::Failure::Permanent =>
+            {
                 set_aside(store, &transition.event_id, &error.to_string(), failures).await?;
             }
             Err(error) => return retained(error, WORK, failures),
@@ -904,10 +885,7 @@ async fn set_aside(
         error = reason,
         "Health status event set aside: trying it again cannot publish it"
     );
-    let aside_store = store.clone();
-    let event_id = event_id.to_owned();
-    let reason = reason.to_owned();
-    match blocking(move || aside_store.set_aside_transition(&event_id, &reason, now_ns())).await {
+    match store.set_aside_transition(event_id, reason, now_ns()).await {
         Ok(()) => Ok(()),
         Err(error) => retained(error, "Health status events", failures),
     }
@@ -959,9 +937,8 @@ fn health_watch_frame(value: Value) -> Result<HealthWatchFrame, ServerError> {
 }
 
 async fn current_revision(store: &HealthStore) -> Result<i64, RuntimeError> {
-    let store = store.clone();
-    let response = blocking(move || {
-        store.summary(
+    let response = store
+        .summary(
             &HealthSummaryRequest {
                 tenant_id: None,
                 contract_ids: None,
@@ -973,9 +950,8 @@ async fn current_revision(store: &HealthStore) -> Result<i64, RuntimeError> {
             },
             now_ns(),
         )
-    })
-    .await
-    .map_err(map_runtime_store_error)?;
+        .await
+        .map_err(map_runtime_store_error)?;
     Ok(response.projection.revision.0 as i64)
 }
 
@@ -999,7 +975,7 @@ fn retained(
     work: &str,
     failures: &mut trellis_runtime_support::LogLimit,
 ) -> Result<(), RuntimeError> {
-    use crate::storage::Failure;
+    use trellis_runtime_support::Failure;
     let failure = error.storage_failure();
     if failure == Failure::Unusable {
         return Err(RuntimeError::Health(format!(
@@ -1025,7 +1001,7 @@ async fn redeliver(
     stream_sequence: u64,
     error: store::HealthStoreError,
 ) -> Result<(), RuntimeError> {
-    use crate::storage::Failure;
+    use trellis_runtime_support::Failure;
     let ack = match error.storage_failure() {
         Failure::Unusable => {
             return Err(RuntimeError::Health(format!(

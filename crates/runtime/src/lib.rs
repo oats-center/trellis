@@ -2,14 +2,12 @@
 
 //! Rust runtime entrypoint support for Trellis.
 //!
-//! Runtime modes select platform, Jobs, Health, or Event Log ownership groups;
-//! `all` runs every group. With NATS leases and SQLite enabled, [`run`] runs
-//! each selected group on its own: the group acquires its singleton lease
-//! before starting its subsystem. A group that cannot own its lease, at startup
-//! or after losing it, stops its work and stands by until the lease is free,
-//! then starts that work again, while the other groups and the listener carry
-//! on; ownership never ends the process. Shutdown is bounded across subsystem
-//! stop, HTTP drain, lease release, and NATS flush.
+//! Runtime modes select platform, Jobs, Health, or Event Log subsystems;
+//! `all` runs every subsystem. Every replica connects to the shared PostgreSQL
+//! 18+ database and runs active-active, serving HTTP, OAuth, Portal,
+//! Auth-Callout, webhook intake, and built-in RPCs across all active tenant
+//! NATS accounts. Ordered JetStream projectors coordinate one leader per
+//! `(tenant, stream)` via NATS KV leases with standby takeover.
 
 /// Runtime configuration loading, defaults, and validation.
 pub mod config;
@@ -26,54 +24,51 @@ pub mod shutdown;
 /// Installation TLS certificate inspection.
 pub mod tls;
 
-#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+#[cfg(feature = "nats-leases")]
 pub mod backup;
-#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+#[cfg(feature = "nats-leases")]
 pub use platform::auth::{rotate_oauth_storage_key, ResealReport};
-mod blocking;
-pub use blocking::store_work_pending;
-#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+#[cfg(feature = "nats-leases")]
 mod capacity;
 mod clock;
-#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+#[cfg(feature = "nats-leases")]
 /// Built-in Events subsystem.
 pub mod events;
-#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
-/// Health subsystem scaffold.
+#[cfg(feature = "nats-leases")]
+/// Health subsystem.
 pub mod health;
 mod http_failure;
-#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
-/// Jobs subsystem scaffold.
+#[cfg(feature = "nats-leases")]
+/// Jobs subsystem.
 pub mod jobs;
 #[cfg(feature = "nats-leases")]
 /// NATS-backed lease primitives.
 pub mod leases;
-#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+#[cfg(feature = "nats-leases")]
 mod ownership;
-#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
-/// Platform subsystem scaffold and bootstrap services.
+#[cfg(feature = "nats-leases")]
+/// Platform subsystem and bootstrap services.
 pub mod platform;
-#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+#[cfg(feature = "nats-leases")]
 mod resource_evidence;
-#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+#[cfg(feature = "nats-leases")]
 mod resources;
-#[cfg(feature = "sqlite-storage")]
-/// SQLite storage for built-in runtime subsystems.
+/// PostgreSQL 18+ storage pool and per-schema migrators.
 pub mod storage;
-#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+#[cfg(feature = "nats-leases")]
 /// Runtime supervisor startup and subsystem lifecycle orchestration.
 pub mod supervisor;
 mod telemetry;
-#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+#[cfg(feature = "nats-leases")]
 pub(crate) mod tenant_cells;
 
 pub use config::{
     AdministrationConfig, AuthCalloutSecrets, AuthConfig, AuthorizationConfig, AvatarConfig,
     ClientConfig, ConfigError, ConsoleConfig, HttpConfig, LeasesConfig, ListenerTransport,
-    LiveProviderSeeds, NatsConfig, NatsSecrets, NatsUser, NatsUsers, ResolvedLeasesConfig,
-    ResolvedNatsAuthCalloutConfig, ResolvedRuntimeNatsConfig, RuntimeConfig, RuntimePathDefaults,
-    RuntimePathsConfig, Secrets, SqliteStorageConfig, StorageBackend, StorageConfig,
-    SubsystemConfig, TlsConfig, SECRETS_FILE,
+    LiveProviderSeeds, NatsConfig, NatsSecrets, NatsUser, NatsUsers, PostgresPoolConfig,
+    PostgresSecrets, PostgresTlsMode, ResolvedLeasesConfig, ResolvedNatsAuthCalloutConfig,
+    ResolvedRuntimeNatsConfig, RuntimeConfig, RuntimePathDefaults, RuntimePathsConfig, Secrets,
+    StorageConfig, StorageTlsMode, SubsystemConfig, TlsConfig, SECRETS_FILE,
 };
 pub use mode::{RuntimeMode, RuntimeModeParseError, SubsystemName};
 pub use server::{
@@ -81,8 +76,14 @@ pub use server::{
     ServerError, VersionInfo,
 };
 
-#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+/// Returns `false` under async PostgreSQL (all pool connections drain on close).
+#[must_use]
+pub fn store_work_pending() -> bool {
+    false
+}
+
+#[cfg(feature = "nats-leases")]
 pub use supervisor::{run, run_with_stop, RuntimeError, RuntimeOptions};
 
-#[cfg(all(feature = "sqlite-storage", feature = "nats-leases"))]
+#[cfg(feature = "nats-leases")]
 pub use supervisor::{check, NatsEndpointOverride, RuntimeCheckReport};

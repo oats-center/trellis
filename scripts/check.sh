@@ -185,7 +185,19 @@ job_quick() {
   return "$status"
 }
 
+ensure_test_postgres() {
+  if [[ -n "${TRELLIS_TEST_POSTGRES_DIR:-}" && -x "${TRELLIS_TEST_POSTGRES_DIR}/bin/postgres" ]]; then
+    return 0
+  fi
+  local pg_version pg_dir
+  pg_version="$(jq -r '.default_version' crates/local-postgres/postgres-binaries.json)"
+  pg_dir="${HOME}/.cache/trellis/postgres/${pg_version}"
+  [[ -x "$pg_dir/bin/postgres" ]] || bash scripts/acquire-test-postgres.sh --dest "$pg_dir" --version "$pg_version"
+  export TRELLIS_TEST_POSTGRES_DIR="$pg_dir"
+}
+
 job_rust() {
+  ensure_test_postgres
   bash scripts/run-rust-tests.sh "$@"
 }
 
@@ -202,12 +214,14 @@ job_typescript_checks() {
 
 # Integration files, plus the packages' own suites.
 job_typescript_tests() {
+  ensure_test_postgres
   build_packages
   bash scripts/run-sdk-tests.sh
   bash scripts/run-ts-integration.sh "$@"
 }
 
 job_testkit_tests() {
+  ensure_test_postgres
   bash scripts/run-testkit-tests.sh "$@"
 }
 
@@ -232,6 +246,7 @@ job_upgrade() {
   nats_bin="${TRELLIS_TEST_NATS_BIN:-$root/target/test-nats/$nats_version/nats-server}"
   [[ -x "$nats_bin" ]] || bash scripts/acquire-test-nats.sh --dest "$(dirname "$nats_bin")"
   export TRELLIS_TEST_NATS_BIN="$nats_bin"
+  ensure_test_postgres
   export TRELLIS_TEST_SERVER_BIN="${TRELLIS_TEST_SERVER_BIN:-$root/target/debug/trellis-server}"
   export TRELLIS_TEST_CLI_BIN="${TRELLIS_TEST_CLI_BIN:-$root/target/debug/trellis}"
   export TRELLIS_TEST_CACHE_DIR="${TRELLIS_TEST_CACHE_DIR:-$temp/trellis-testkit-cache}"
@@ -269,12 +284,14 @@ job_demos() {
 }
 
 job_examples() {
+  ensure_test_postgres
   build_packages
   TRELLIS_TEST_SERVER_BIN="${TRELLIS_TEST_SERVER_BIN:-$root/target/debug/trellis-server}" \
     node ts/tools/package_build/orders_example.ts
 }
 
 job_browser() {
+  ensure_test_postgres
   bash scripts/run-browser-tests.sh "$@"
 }
 
@@ -298,6 +315,7 @@ semver_checks() {
 }
 
 job_rust_testkit() {
+  ensure_test_postgres
   local output="${1:-$temp/rust-testkit-bundle.tar.gz}" version bundle
   semver_checks
   version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f 2)"
@@ -312,13 +330,14 @@ job_rust_testkit() {
   rm -rf "$publication"
   bundle="$temp/testkit-bundle"
   rm -rf "$bundle"
-  mkdir -p "$bundle/packages" "$bundle/nats" "$bundle/native" "$bundle/consumer"
+  mkdir -p "$bundle/packages" "$bundle/nats" "$bundle/postgres" "$bundle/native" "$bundle/consumer"
   # Exactly the versions just packaged; target/package keeps earlier ones.
   cargo metadata --format-version 1 --no-deps |
     jq -r '.packages[] | select(.name | IN("trellis-protocol", "trellis-models",
       "trellis-rs", "trellis-testkit")) | "target/package/\(.name)-\(.version).crate"' |
     xargs cp -t "$bundle/packages/"
   native_archive "$bundle/native"
+  cp -RL "$TRELLIS_TEST_POSTGRES_DIR/." "$bundle/postgres/"
   cp -R integration/fixtures/testkit/package-consumer \
     integration/fixtures/testkit/tests integration/fixtures/testkit/crates "$bundle/consumer/"
   cp -R integration/fixtures/compiler-portable "$bundle/consumer/compiler-project"
@@ -336,15 +355,17 @@ job_rust_testkit() {
 }
 
 job_rust_testkit_consumer() {
-  local archive="${1:?bundle archive}" bundle
-  mkdir -p "$temp"
+  local archive="${1:?bundle archive}" bundle consumer_tmp
+  mkdir -p "$temp" "${XDG_CACHE_HOME:-$HOME/.cache}"
   bundle="$(mktemp -d "$temp/testkit-consumer.XXXXXX")"
+  consumer_tmp="$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/trellis-testkit-consumer.XXXXXX")"
   tar -xzf "$archive" -C "$bundle" --no-same-owner
-  bash "$bundle/verify-rust-test-package.sh" --bundle "$bundle"
-  rm -rf "$bundle"
+  TMPDIR="$consumer_tmp" bash "$bundle/verify-rust-test-package.sh" --bundle "$bundle"
+  rm -rf "$bundle" "$consumer_tmp"
 }
 
 job_typescript_testkit() {
+  ensure_test_postgres
   # CI installs exactly the tarballs the demos job packed and uploaded.
   local packages
   if [[ -n "${CI:-}" ]]; then
@@ -385,13 +406,7 @@ job_images() {
     "$engine" build --file crates/runtime/Containerfile.release --tag trellis-smoke:test .
     "$engine" image rm trellis-console-check:local >/dev/null
   fi
-  # The smoke script drives the engine through the `docker` command.
-  local shim
-  mkdir -p "$temp"
-  shim="$(mktemp -d "$temp/engine.XXXXXX")"
-  ln -s "$engine" "$shim/docker"
-  PATH="$shim:$PATH" bash scripts/smoke-trellis-image.sh --image trellis-smoke:test
-  rm -rf "$shim"
+  CONTAINER_CLI="$engine" bash scripts/smoke-trellis-image.sh --image trellis-smoke:test
 }
 
 job_prepare_tests() {

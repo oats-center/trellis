@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_nats::header::{HeaderName, HeaderValue};
@@ -39,10 +39,10 @@ use bytes::BytesMut;
 use futures_util::StreamExt as _;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use ring::rand::{SecureRandom as _, SystemRandom};
-use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
+use sqlx::PgConnection;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _};
@@ -54,12 +54,12 @@ use zeroize::Zeroize as _;
 
 use super::access_records::{AccessDocument, AccessOutcome};
 use super::config::BundledSettings;
-use super::rpc::{caller, rpc_error};
-use super::sqlite::{decode, digest, Connection};
-use super::{
-    blocking, Administration, AuthError, Mutation, OAuthEngine, OAuthStorage,
-    SqliteAuthorizationStore,
+use super::deployments::DeploymentBinding;
+use super::postgres::{
+    decode, digest, AuthError, Mutation, PendingAuditEvent, PgTx, PostgresAuthorizationStore,
 };
+use super::rpc::{caller, rpc_error};
+use super::{Administration, OAuthEngine, OAuthStorage};
 
 /// The container format this build writes and reads: how entries and the
 /// manifest are framed. Frozen at 1 for the first release (0.100.0): changes
@@ -113,38 +113,31 @@ const SETTLED: [&str; 8] = [
     "dismissed",
 ];
 
+/// NATS Object Store bucket holding cross-replica 1h service export spools.
+const EXPORT_SPOOL_BUCKET: &str = "trellis_service_export_spools";
+
 /// Register the export and import Operations and the export download.
 pub(super) fn register<P: ParticipantDescriptor>(
     provider: &mut Provider<'_, P>,
     engine: Arc<OAuthEngine>,
     operational: async_nats::Client,
 ) {
-    let directory = engine
-        .server
-        .store()
-        .authority
-        .custody_directory
-        .with_extension("bundles");
-    // Spools hold keys only in memory, so those left by an earlier run can
-    // never be read again.
+    let directory = std::env::temp_dir().join(format!("trellis-bundles-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     let exports = Arc::new(Exports {
         directory,
-        finished: Mutex::default(),
         export_slots: tokio::sync::Semaphore::new(2),
         import_slots: tokio::sync::Semaphore::new(2),
     });
-    let sweep_exports: Weak<Exports> = Arc::downgrade(&exports);
+    let sweep_store = Arc::clone(&engine.server.store().authority);
+    let sweep_nats = operational.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         loop {
             interval.tick().await;
-            let Some(exports) = sweep_exports.upgrade() else {
-                break;
-            };
-            exports.sweep_expired(crate::clock::unix_now());
+            sweep_expired_spools(&sweep_store, &sweep_nats, crate::clock::unix_now()).await;
         }
     });
     let (export_engine, export_nats, export_spools) = (
@@ -187,49 +180,52 @@ pub(super) fn register<P: ParticipantDescriptor>(
                 }
             }
         });
-    let (download_engine, download_exports) = (Arc::clone(&engine), Arc::clone(&exports));
+    let (download_engine, download_nats) = (Arc::clone(&engine), operational.clone());
     provider.register_deployments_exports_download(move |context, input| {
-        let (engine, exports) = (Arc::clone(&download_engine), Arc::clone(&download_exports));
+        let (engine, nats) = (Arc::clone(&download_engine), download_nats.clone());
         async move {
             let actor =
                 caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
             let _ =
                 caller(&context, Some(Administration::ManageConfigSecrets)).map_err(rpc_error)?;
+            let store = Arc::clone(&engine.server.store().authority);
             {
-                let actor = actor.clone();
-                engine
-                    .server
-                    .store()
-                    .authority
-                    .transaction_blocking(move |connection| require_operator(connection, &actor))
+                let mut conn = store
+                    .pool()
+                    .acquire()
+                    .await
+                    .map_err(|e| rpc_error(e.into()))?;
+                require_operator(&mut conn, &actor)
                     .await
                     .map_err(rpc_error)?;
             }
-            let export_id = requested_id(&input.export_id, &[IdKind::Export]).map_err(rpc_error)?;
+            let export_id = requested_id(&input.export_id, &[IdKind::Export])
+                .map_err(rpc_error)?
+                .to_owned();
             let now = crate::clock::unix_now();
-            let (requires_platform, spool, size, content_digest) =
-                exports.finished(&export_id, &actor, now).ok_or_else(|| {
+            let fetched = load_export_spool(&store, &export_id, &actor, now)
+                .await
+                .map_err(rpc_error)?
+                .ok_or_else(|| {
                     rpc_error(AuthError::NotFound(format!(
                         "no finished export {export_id}; exports wait an hour for their download"
                     )))
                 })?;
-            if requires_platform {
+            if fetched.requires_platform {
                 let _ =
                     caller(&context, Some(Administration::ManagePlatform)).map_err(rpc_error)?;
-                let actor = actor.clone();
-                engine
-                    .server
-                    .store()
-                    .authority
-                    .transaction_blocking(move |connection| {
-                        SqliteAuthorizationStore::require_administration(
-                            connection,
-                            &actor,
-                            Administration::ManagePlatform,
-                        )
-                    })
+                let mut conn = store
+                    .pool()
+                    .acquire()
                     .await
-                    .map_err(rpc_error)?;
+                    .map_err(|e| rpc_error(e.into()))?;
+                PostgresAuthorizationStore::require_administration(
+                    &mut conn,
+                    &actor,
+                    Administration::ManagePlatform,
+                )
+                .await
+                .map_err(rpc_error)?;
             }
             let format = &time::format_description::well_known::Rfc3339;
             let at = |seconds: i64| {
@@ -244,21 +240,29 @@ pub(super) fn register<P: ParticipantDescriptor>(
                 &at(now + EXPORT_LIFETIME),
                 FileTransferInfo {
                     key: format!("{export_id}.content"),
-                    size,
+                    size: fetched.size,
                     updated_at: at(now),
-                    digest: format!("SHA-256={content_digest}"),
+                    digest: format!("SHA-256={}", fetched.digest),
                     content_type: Some("application/octet-stream".into()),
                     metadata: BTreeMap::new(),
                 },
             )?;
             let grant = plan.grant.clone();
+            let reader = object_store_spool_reader(
+                nats,
+                fetched.object_bucket,
+                fetched.object_name,
+                fetched.key,
+            )
+            .await
+            .map_err(rpc_error)?;
             context
                 .handle()
-                .spawn_stream_download_endpoint(plan, spool_reader(spool))
+                .spawn_stream_download_endpoint(plan, reader)
                 .await?;
             Ok(rpc::DeploymentsExportsDownloadOutput {
                 response: serde_json::from_value(
-                    json!({ "exportId": export_id, "size": size.to_string() }),
+                    json!({ "exportId": export_id, "size": fetched.size.to_string() }),
                 )
                 .map_err(|error| ServerError::Internal(error.to_string()))?,
                 transfer: Some(grant),
@@ -394,12 +398,13 @@ fn operator(context: &RequestContext) -> Result<String, AuthError> {
 }
 
 /// Hold both capabilities in current policy, as well as in the session.
-fn require_operator(connection: &Connection, actor: &str) -> Result<(), AuthError> {
+async fn require_operator(conn: &mut PgConnection, actor: &str) -> Result<(), AuthError> {
     for administration in [
         Administration::ManagePrincipals,
         Administration::ManageConfigSecrets,
     ] {
-        SqliteAuthorizationStore::require_administration(connection, actor, administration)?;
+        PostgresAuthorizationStore::require_administration(&mut *conn, actor, administration)
+            .await?;
     }
     Ok(())
 }
@@ -697,7 +702,9 @@ struct AsyncSpoolWriter {
 
 impl AsyncSpoolWriter {
     async fn create(directory: PathBuf) -> Result<(Arc<Spool>, Self), AuthError> {
-        let (spool, writer) = blocking(move || Spool::create(&directory)).await?;
+        let (spool, writer) = tokio::task::spawn_blocking(move || Spool::create(&directory))
+            .await
+            .map_err(|_| AuthError::Unavailable)??;
         let (tx, mut rx) = tokio::sync::mpsc::channel(SPOOL_CHANNEL_CAPACITY);
         let task = tokio::task::spawn_blocking(move || {
             let mut writer = writer;
@@ -776,7 +783,7 @@ impl AsyncSpoolWriter {
 
 async fn ensure_spool_space(directory: &Path, required: u64) -> Result<(), AuthError> {
     let path = directory.to_path_buf();
-    let free = blocking(move || {
+    let free = tokio::task::spawn_blocking(move || {
         let mut probe = path.as_path();
         while !probe.exists() {
             let Some(parent) = probe.parent() else {
@@ -790,7 +797,8 @@ async fn ensure_spool_space(directory: &Path, required: u64) -> Result<(), AuthE
         }
         Ok(super::diagnostics::file_system_space(probe).map(|(free, _)| free))
     })
-    .await?;
+    .await
+    .map_err(|_| AuthError::Unavailable)??;
     if let Some(free) = free {
         if free < required {
             tracing::warn!(
@@ -804,65 +812,240 @@ async fn ensure_spool_space(directory: &Path, required: u64) -> Result<(), AuthE
     Ok(())
 }
 
-/// Exports waiting for their download.
+/// Concurrency gates and temp staging directory for in-flight service bundle streaming.
 struct Exports {
     directory: PathBuf,
-    finished: Mutex<BTreeMap<String, FinishedExport>>,
     export_slots: tokio::sync::Semaphore,
     import_slots: tokio::sync::Semaphore,
 }
 
-struct FinishedExport {
-    actor: String,
-    requires_platform: bool,
-    spool: Arc<Spool>,
-    size: u64,
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SealedExportKeyEnvelope {
+    key_b64: String,
     digest: String,
-    expires_at: i64,
+    requires_platform: bool,
 }
 
-impl Exports {
-    fn keep(&self, export_id: String, export: FinishedExport, now: i64) {
-        let mut finished = self
-            .finished
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        finished.retain(|_, export| export.expires_at > now);
-        finished.insert(export_id, export);
-    }
+struct LoadedExportSpool {
+    object_bucket: String,
+    object_name: String,
+    key: [u8; 32],
+    size: u64,
+    digest: String,
+    requires_platform: bool,
+}
 
-    fn sweep_expired(&self, now: i64) {
-        let mut finished = self
-            .finished
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        finished.retain(|_, export| export.expires_at > now);
-    }
+fn export_token_hash(export_id: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(export_id.as_bytes()))
+}
 
-    /// Whether the export requires `platform.manage`, along with the spool,
-    /// size, and digest of `actor`'s unexpired export.
-    fn finished(
-        &self,
-        export_id: &str,
-        actor: &str,
-        now: i64,
-    ) -> Option<(bool, Arc<Spool>, u64, String)> {
-        let mut finished = self
-            .finished
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        finished.retain(|_, export| export.expires_at > now);
-        finished
-            .get(export_id)
-            .filter(|export| export.actor == actor)
-            .map(|export| {
-                (
-                    export.requires_platform,
-                    Arc::clone(&export.spool),
-                    export.size,
-                    export.digest.clone(),
-                )
+async fn ensure_export_spool_bucket(
+    jetstream: &async_nats::jetstream::Context,
+    replicas: usize,
+) -> Result<async_nats::jetstream::object_store::ObjectStore, AuthError> {
+    match jetstream.get_object_store(EXPORT_SPOOL_BUCKET).await {
+        Ok(store) => Ok(store),
+        Err(_) => jetstream
+            .create_object_store(async_nats::jetstream::object_store::Config {
+                bucket: EXPORT_SPOOL_BUCKET.to_owned(),
+                description: Some("Trellis cross-replica service export spools".to_owned()),
+                max_age: Duration::from_secs(EXPORT_LIFETIME as u64),
+                storage: async_nats::jetstream::stream::StorageType::File,
+                num_replicas: replicas,
+                ..Default::default()
             })
+            .await
+            .map_err(broker),
+    }
+}
+
+/// Uploads the already-encrypted spool file into NATS Object Store and records
+/// its cross-replica metadata row in `trellis_platform.service_export_spools`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper persisting cross-replica spool metadata and object"
+)]
+async fn store_export_spool(
+    store: &PostgresAuthorizationStore,
+    nats: &async_nats::Client,
+    export_id: &str,
+    deployment_id: &str,
+    actor: &str,
+    spool: &Arc<Spool>,
+    size: u64,
+    digest: &str,
+    requires_platform: bool,
+    now: i64,
+    expires_at: i64,
+) -> Result<(), AuthError> {
+    let jetstream = async_nats::jetstream::new(nats.clone());
+    let obj_store =
+        ensure_export_spool_bucket(&jetstream, store.settings.jetstream_replicas).await?;
+    let object_name = format!("{export_id}.spool");
+    let mut file = tokio::fs::File::open(&spool.path).await.map_err(io)?;
+    obj_store
+        .put(object_name.as_str(), &mut file)
+        .await
+        .map_err(broker)?;
+    let envelope = SealedExportKeyEnvelope {
+        key_b64: URL_SAFE_NO_PAD.encode(spool.key),
+        digest: digest.to_owned(),
+        requires_platform,
+    };
+    let sealed_key = store.seal_bytes(
+        "service_export_spool",
+        export_id,
+        &serde_json::to_vec(&envelope)?,
+    )?;
+    let token_hash = export_token_hash(export_id);
+    let byte_length = i64::try_from(size).map_err(|_| AuthError::Unavailable)?;
+    sqlx::query(
+        "INSERT INTO trellis_platform.service_export_spools ( \
+             export_token_hash, tenant_id, deployment_id, principal_id, object_bucket, \
+             object_name, sealed_key, byte_length, created_at, expires_at \
+         ) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(&token_hash)
+    .bind(store.tenant_id())
+    .bind(deployment_id)
+    .bind(actor)
+    .bind(EXPORT_SPOOL_BUCKET)
+    .bind(&object_name)
+    .bind(&sealed_key)
+    .bind(byte_length)
+    .bind(now)
+    .bind(expires_at)
+    .execute(store.pool())
+    .await?;
+    Ok(())
+}
+
+/// Loads unexpired export spool metadata for `export_id` owned by `actor`.
+async fn load_export_spool(
+    store: &PostgresAuthorizationStore,
+    export_id: &str,
+    actor: &str,
+    now: i64,
+) -> Result<Option<LoadedExportSpool>, AuthError> {
+    let token_hash = export_token_hash(export_id);
+    let row: Option<(String, String, Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT object_bucket, object_name, sealed_key, byte_length \
+         FROM trellis_platform.service_export_spools \
+         WHERE export_token_hash = $1 \
+           AND principal_id = $2 \
+           AND expires_at > $3",
+    )
+    .bind(&token_hash)
+    .bind(actor)
+    .bind(now)
+    .fetch_optional(store.pool())
+    .await?;
+    let Some((object_bucket, object_name, sealed_key, byte_length)) = row else {
+        return Ok(None);
+    };
+    let plain = store.unseal_bytes("service_export_spool", export_id, &sealed_key)?;
+    let envelope: SealedExportKeyEnvelope = serde_json::from_slice(&plain)?;
+    let key_bytes = URL_SAFE_NO_PAD
+        .decode(&envelope.key_b64)
+        .map_err(|_| AuthError::Unavailable)?;
+    let key: [u8; 32] = key_bytes.try_into().map_err(|_| AuthError::Unavailable)?;
+    let size = u64::try_from(byte_length).map_err(|_| AuthError::Unavailable)?;
+    Ok(Some(LoadedExportSpool {
+        object_bucket,
+        object_name,
+        key,
+        size,
+        digest: envelope.digest,
+        requires_platform: envelope.requires_platform,
+    }))
+}
+
+/// Streams and decrypts an encrypted spool object from NATS Object Store.
+async fn object_store_spool_reader(
+    nats: async_nats::Client,
+    bucket: String,
+    object_name: String,
+    key: [u8; 32],
+) -> Result<tokio::io::DuplexStream, AuthError> {
+    let jetstream = async_nats::jetstream::new(nats);
+    let obj_store = jetstream.get_object_store(&bucket).await.map_err(broker)?;
+    let mut object = obj_store.get(&object_name).await.map_err(broker)?;
+    let (mut writer, reader) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        let aead = spool_key(&key);
+        let mut counter = 0u64;
+        loop {
+            let mut header = [0u8; 5];
+            if let Err(err) = object.read_exact(&mut header).await {
+                if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                    break;
+                }
+                tracing::warn!(%err, "failed reading service export spool header from object store");
+                break;
+            }
+            let last = header[0] == 1;
+            let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+            if length < CHACHA20_POLY1305.tag_len() || length > CHUNK + CHACHA20_POLY1305.tag_len()
+            {
+                tracing::warn!(length, "invalid service export spool chunk length");
+                break;
+            }
+            let mut cipher = vec![0u8; length];
+            if let Err(err) = object.read_exact(&mut cipher).await {
+                tracing::warn!(%err, "failed reading service export spool chunk from object store");
+                break;
+            }
+            let plain = match aead.open_in_place(
+                spool_nonce(counter),
+                Aad::from([u8::from(last)]),
+                &mut cipher,
+            ) {
+                Ok(plain) => plain,
+                Err(_) => {
+                    tracing::warn!("service export spool chunk failed decryption");
+                    break;
+                }
+            };
+            counter += 1;
+            if !plain.is_empty() && writer.write_all(plain).await.is_err() {
+                break;
+            }
+            if last {
+                break;
+            }
+        }
+        let _ = writer.shutdown().await;
+    });
+    Ok(reader)
+}
+
+/// Deletes expired service export spool rows and their NATS Object Store payloads.
+async fn sweep_expired_spools(
+    store: &PostgresAuthorizationStore,
+    nats: &async_nats::Client,
+    now: i64,
+) {
+    let expired: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
+        "DELETE FROM trellis_platform.service_export_spools \
+         WHERE expires_at <= $1 \
+         RETURNING object_bucket, object_name",
+    )
+    .bind(now)
+    .fetch_all(store.pool())
+    .await;
+    if let Ok(rows) = expired {
+        if rows.is_empty() {
+            return;
+        }
+        let jetstream = async_nats::jetstream::new(nats.clone());
+        for (bucket, name) in rows {
+            if let Ok(obj_store) = jetstream.get_object_store(&bucket).await {
+                let _ = obj_store.delete(&name).await;
+            }
+        }
     }
 }
 
@@ -1187,37 +1370,48 @@ struct ExportPlan {
     requires_platform: bool,
 }
 
-fn read_export(
-    connection: &Connection,
+async fn read_export(
+    conn: &mut PgConnection,
     storage: &OAuthStorage,
     actor: &str,
     deployment_id: &str,
     devices: bool,
 ) -> Result<ExportPlan, AuthError> {
-    require_operator(connection, actor)?;
-    let (title, participant, kind, state, expires_at): (
+    require_operator(&mut *conn, actor).await?;
+    type DepRow = (
+        String,
         String,
         String,
         String,
         String,
         Option<i64>,
-    ) = connection
-        .query_row(
-            "SELECT title,participant_id,participant_kind,state,expires_at \
-            FROM auth_deployments WHERE deployment_id=?1",
-            [deployment_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )
-        .optional()?
-        .ok_or_else(|| AuthError::NotFound(format!("no deployment {deployment_id}")))?;
+        Option<i64>,
+        Option<Value>,
+        Option<Value>,
+        Value,
+    );
+    let row: Option<DepRow> = sqlx::query_as(
+        "SELECT tenant_id, title, participant_id, participant_kind, state, expires_at, \
+                binding_installed_revision, binding_json, instance_policy_json, \
+                webhook_settings_json \
+         FROM trellis_platform.deployments \
+         WHERE deployment_id = $1",
+    )
+    .bind(deployment_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (
+        tenant_id,
+        title,
+        participant,
+        kind,
+        state,
+        expires_at,
+        revision,
+        binding_json,
+        instance_policy_json,
+        deployment_webhook_settings,
+    ) = row.ok_or_else(|| AuthError::NotFound(format!("no deployment {deployment_id}")))?;
     if state == "revoked" {
         return Err(AuthError::NotFound(format!(
             "deployment {deployment_id} was removed"
@@ -1233,206 +1427,274 @@ fn read_export(
             "Trellis's own services belong to their installation and are not exported".into(),
         ));
     }
-    let (revision, provided, required, optional): (u64, String, String, String) = connection
-        .query_row(
-            "SELECT installed_revision,provided_apis_json,required_capabilities_json,\
-            optional_capabilities_json FROM auth_deployment_bindings WHERE deployment_id=?1",
-            [deployment_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
-    let required: Vec<String> = decode(&required)?;
-    let optional: Vec<String> = decode(&optional)?;
+    let revision = revision.ok_or(AuthError::Unavailable)?;
+    let binding: DeploymentBinding =
+        serde_json::from_value(binding_json.ok_or(AuthError::Unavailable)?)?;
     // Whoever holds the bundle can create a deployment with what this one holds.
     let mut requires_platform = false;
-    for capability in required.iter().chain(&optional) {
-        if super::administration::administrative(connection, capability)? {
+    for capability in binding
+        .required_capabilities
+        .iter()
+        .chain(&binding.optional_capabilities)
+    {
+        if super::administration::administrative(&mut *conn, capability).await? {
             requires_platform = true;
             break;
         }
     }
     if requires_platform {
-        SqliteAuthorizationStore::require_administration(
-            connection,
+        PostgresAuthorizationStore::require_administration(
+            &mut *conn,
             actor,
             Administration::ManagePlatform,
-        )?;
-    }
-    let evidence: String = connection.query_row(
-        "SELECT projection_json FROM auth_installed_participants \
-        WHERE participant_id=?1 AND revision=?2",
-        params![participant, revision],
-        |row| row.get(0),
-    )?;
-    let instance_policy = connection
-        .query_row(
-            "SELECT retire_offline,retire_offline_after,retire_provisioned \
-            FROM auth_deployment_instance_policies WHERE deployment_id=?1",
-            [deployment_id],
-            |row| {
-                Ok(InstancePolicy {
-                    retire_offline: row.get(0)?,
-                    retire_offline_after: row.get(1)?,
-                    retire_provisioned: row.get(2)?,
-                })
-            },
         )
-        .optional()?;
-    let mut statement = connection.prepare(
-        "SELECT endpoint,service_name,enabled,created_at FROM auth_webhook_endpoints \
-        WHERE deployment_id=?1 ORDER BY endpoint",
-    )?;
-    let mut webhooks = statement
-        .query_map([deployment_id], |row| {
-            Ok(WebhookEndpoint {
-                endpoint: row.get(0)?,
-                service_name: row.get(1)?,
-                enabled: row.get(2)?,
-                created_at: row.get(3)?,
-                urls: Vec::new(),
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for webhook in &mut webhooks {
-        let mut statement = connection.prepare(
-            "SELECT url_id,current,created_at FROM auth_webhook_urls \
-            WHERE deployment_id=?1 AND endpoint=?2 ORDER BY created_at,url_id",
-        )?;
-        webhook.urls = statement
-            .query_map(params![deployment_id, webhook.endpoint], |row| {
-                Ok(WebhookUrl {
-                    url_id: row.get(0)?,
-                    current: row.get(1)?,
-                    created_at: row.get(2)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        .await?;
     }
-    let mut statement = connection.prepare(
-        "SELECT endpoint,setting,value FROM auth_webhook_settings WHERE deployment_id=?1 \
-        ORDER BY endpoint,setting",
-    )?;
-    let webhook_settings = statement
-        .query_map([deployment_id], |row| {
-            Ok(WebhookSetting {
-                endpoint: row.get(0)?,
-                setting: row.get(1)?,
-                value: row.get(2)?,
+    let evidence: String = sqlx::query_scalar(
+        "SELECT projection_json \
+         FROM trellis_platform.installed_participants \
+         WHERE tenant_id = $1 \
+           AND participant_id = $2 \
+           AND revision = $3",
+    )
+    .bind(&tenant_id)
+    .bind(&participant)
+    .bind(revision)
+    .fetch_one(&mut *conn)
+    .await?;
+    let instance_policy = instance_policy_json.map(|v| InstancePolicy {
+        retire_offline: v.get("retireOffline").and_then(Value::as_bool),
+        retire_offline_after: v.get("retireOfflineAfter").and_then(Value::as_i64),
+        retire_provisioned: v.get("retireProvisioned").and_then(Value::as_bool),
+    });
+    let endpoint_rows: Vec<(String, String, bool, i64, Value)> = sqlx::query_as(
+        "SELECT endpoint, service_name, enabled, created_at, settings_json \
+         FROM trellis_platform.webhook_endpoints \
+         WHERE deployment_id = $1 \
+         ORDER BY endpoint",
+    )
+    .bind(deployment_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut webhooks = Vec::with_capacity(endpoint_rows.len());
+    let mut webhook_settings = Vec::new();
+    if let Some(obj) = deployment_webhook_settings.as_object() {
+        for (setting, value) in obj {
+            if let Some(v) = value.as_i64() {
+                webhook_settings.push(WebhookSetting {
+                    endpoint: String::new(),
+                    setting: setting.clone(),
+                    value: v,
+                });
+            }
+        }
+    }
+    for (endpoint, service_name, enabled, created_at, settings_json) in endpoint_rows {
+        let url_rows: Vec<(String, bool, i64)> = sqlx::query_as(
+            "SELECT url_id, current, created_at \
+             FROM trellis_platform.webhook_urls \
+             WHERE deployment_id = $1 \
+               AND endpoint = $2 \
+             ORDER BY created_at, url_id",
+        )
+        .bind(deployment_id)
+        .bind(&endpoint)
+        .fetch_all(&mut *conn)
+        .await?;
+        let urls = url_rows
+            .into_iter()
+            .map(|(url_id, current, created_at)| WebhookUrl {
+                url_id,
+                current,
+                created_at,
             })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect();
+        if let Some(obj) = settings_json.as_object() {
+            for (setting, value) in obj {
+                if let Some(v) = value.as_i64() {
+                    webhook_settings.push(WebhookSetting {
+                        endpoint: endpoint.clone(),
+                        setting: setting.clone(),
+                        value: v,
+                    });
+                }
+            }
+        }
+        webhooks.push(WebhookEndpoint {
+            endpoint,
+            service_name,
+            enabled,
+            created_at,
+            urls,
+        });
+    }
+    webhook_settings.sort_by(|a, b| (&a.endpoint, &a.setting).cmp(&(&b.endpoint, &b.setting)));
     // Retired and removed instances stay behind; so does any instance whose
     // key was never registered, which no process can connect as.
-    let mut statement = connection.prepare(
-        "SELECT i.instance_id,i.principal_id,i.title,i.state,p.identity_public_key,\
-        i.enrollment_secret_id FROM auth_instances i \
-        JOIN auth_provisioned_identities p ON p.instance_id=i.instance_id AND p.state='active' \
-        WHERE i.deployment_id=?1 AND i.state IN ('active','disabled') ORDER BY i.instance_id",
-    )?;
-    let instances = statement
-        .query_map([deployment_id], |row| {
-            Ok(BundledInstance {
-                instance_id: row.get(0)?,
-                principal_id: row.get(1)?,
-                title: row.get(2)?,
-                state: row.get(3)?,
-                identity_public_key: row.get(4)?,
-                enrollment_secret_id: row.get(5)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut statement = connection.prepare(
-        "SELECT secret_id,title,secret_hash,expires_at,max_instances,enrollments_per_hour,\
-        current_build_only,created_at,created_by,updated_at,revision,last_used_at,revoked_at \
-        FROM auth_enrollment_secrets WHERE deployment_id=?1 ORDER BY secret_id",
-    )?;
-    let enrollment_secrets = statement
-        .query_map([deployment_id], |row| {
-            Ok(BundledEnrollmentSecret {
-                secret_id: row.get(0)?,
-                title: row.get(1)?,
-                secret_hash: row.get(2)?,
-                expires_at: row.get(3)?,
-                max_instances: row.get(4)?,
-                enrollments_per_hour: row.get(5)?,
-                current_build_only: row.get(6)?,
-                created_at: row.get(7)?,
-                created_by: row.get(8)?,
-                updated_at: row.get(9)?,
-                revision: row.get(10)?,
-                last_used_at: row.get(11)?,
-                revoked_at: row.get(12)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let instance_rows: Vec<(String, String, String, String, String, Option<String>)> =
+        sqlx::query_as(
+            "SELECT instance_id, principal_id, title, state, identity_public_key, \
+                    enrollment_secret_id \
+             FROM trellis_platform.instances \
+             WHERE deployment_id = $1 \
+               AND identity_state = 'active' \
+               AND identity_public_key IS NOT NULL \
+               AND state IN ('active', 'disabled') \
+             ORDER BY instance_id",
+        )
+        .bind(deployment_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    let instances: Vec<BundledInstance> = instance_rows
+        .into_iter()
+        .map(
+            |(
+                instance_id,
+                principal_id,
+                title,
+                state,
+                identity_public_key,
+                enrollment_secret_id,
+            )| BundledInstance {
+                instance_id,
+                principal_id,
+                title,
+                state,
+                identity_public_key,
+                enrollment_secret_id,
+            },
+        )
+        .collect();
+    type SecretRow = (
+        String,
+        String,
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        bool,
+        i64,
+        String,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+    );
+    let secret_rows: Vec<SecretRow> = sqlx::query_as(
+        "SELECT secret_id, title, secret_hash, expires_at, max_instances, enrollments_per_hour, \
+                current_build_only, created_at, created_by, updated_at, revision, last_used_at, \
+                revoked_at \
+         FROM trellis_platform.enrollment_secrets \
+         WHERE deployment_id = $1 \
+           AND kind = 'service' \
+         ORDER BY secret_id",
+    )
+    .bind(deployment_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut enrollment_secrets = Vec::with_capacity(secret_rows.len());
+    for (
+        secret_id,
+        title,
+        secret_hash,
+        expires_at,
+        max_instances,
+        enrollments_per_hour,
+        current_build_only,
+        created_at,
+        created_by,
+        updated_at,
+        revision,
+        last_used_at,
+        revoked_at,
+    ) in secret_rows
+    {
+        enrollment_secrets.push(BundledEnrollmentSecret {
+            secret_id,
+            title,
+            secret_hash,
+            expires_at,
+            max_instances: max_instances.unwrap_or(20),
+            enrollments_per_hour: enrollments_per_hour.unwrap_or(100),
+            current_build_only,
+            created_at,
+            created_by,
+            updated_at,
+            revision,
+            last_used_at,
+            revoked_at,
+        });
+    }
     let mut settings = SettingsDocument {
-        deployment: super::config::export_settings(connection, storage, deployment_id, None)?,
+        deployment: super::config::export_settings(&mut *conn, storage, deployment_id, None)
+            .await?,
         instances: BTreeMap::new(),
     };
     for instance in &instances {
         if let Some(overrides) = super::config::export_settings(
-            connection,
+            &mut *conn,
             storage,
             deployment_id,
             Some(&instance.instance_id),
-        )? {
+        )
+        .await?
+        {
             settings
                 .instances
                 .insert(instance.instance_id.clone(), overrides);
         }
     }
-    let mut statement = connection.prepare(
-        "SELECT kind,local_name,resource_id,allocation_id,physical_id FROM auth_resources \
-        WHERE owner_kind='deployment' AND owner_id=?1 AND participant_id=?2 AND state='ready' \
-        ORDER BY kind,local_name",
-    )?;
-    let resources = statement
-        .query_map(params![deployment_id, participant], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let provided: Vec<super::authorization_sessions::ProviderImplementation> = decode(&provided)?;
-    let apis: Vec<String> = provided.into_iter().map(|api| api.api_id).collect();
+    let resource_rows: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT kind, local_name, resource_id, allocation_id, physical_id \
+         FROM trellis_platform.resources \
+         WHERE tenant_id = $1 \
+           AND owner_kind = 'deployment' \
+           AND owner_id = $2 \
+           AND participant_id = $3 \
+           AND state = 'ready' \
+         ORDER BY kind, local_name",
+    )
+    .bind(&tenant_id)
+    .bind(deployment_id)
+    .bind(&participant)
+    .fetch_all(&mut *conn)
+    .await?;
+    let resources = resource_rows
+        .into_iter()
+        .map(|(k, n, r, a, p)| (k, n, r, a, p.unwrap_or_default()))
+        .collect();
+    let apis: Vec<String> = binding
+        .provided_apis
+        .into_iter()
+        .map(|api| api.api_id)
+        .collect();
     let access =
-        super::access_records::read_access(connection, Some(&apis), crate::clock::unix_now())?;
-    let operations: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM auth_resource_binding_evidence WHERE owner_kind='deployment' \
-        AND owner_id=?1 AND resource_kind='framework_operation')",
-        [deployment_id],
-        |row| row.get(0),
-    )?;
-    let schedules = match storage.authority.settings.jobs_db_path.as_ref() {
-        Some(path) => match path.try_exists() {
-            Ok(true) => {
-                let jobs_store =
-                    trellis_jobs_runtime::SqliteJobsStore::open(path, Duration::from_secs(5))
-                        .map_err(|error| {
-                            AuthError::Broker(format!(
-                                "failed to open Jobs schedule store for export: {error}"
-                            ))
-                        })?;
-                jobs_store
-                    .export_deployment_schedules(deployment_id)
-                    .map_err(|error| {
-                        AuthError::Broker(format!(
-                            "failed to export job schedules for deployment {deployment_id}: {error}"
-                        ))
-                    })?
-            }
-            Ok(false) => Vec::new(),
-            Err(error) => {
-                return Err(AuthError::Broker(format!(
-                    "failed to check Jobs schedule store for export: {error}"
-                )));
-            }
-        },
-        None => Vec::new(),
-    };
+        super::access_records::read_access(&mut *conn, Some(&apis), crate::clock::unix_now())
+            .await?;
+    let operations: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 \
+             FROM trellis_platform.resource_binding_evidence \
+             WHERE tenant_id = $1 \
+               AND owner_kind = 'deployment' \
+               AND owner_id = $2 \
+               AND resource_kind = 'framework_operation' \
+         )",
+    )
+    .bind(&tenant_id)
+    .bind(deployment_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let jobs_store =
+        trellis_jobs_runtime::JobsStore::new(storage.authority.pool().clone(), &tenant_id);
+    let schedules = jobs_store
+        .export_deployment_schedules(deployment_id)
+        .await
+        .map_err(|error| {
+            AuthError::Broker(format!(
+                "failed to export job schedules for deployment {deployment_id}: {error}"
+            ))
+        })?;
     Ok(ExportPlan {
         deployment: DeploymentDocument {
             deployment_id: deployment_id.to_owned(),
@@ -1496,39 +1758,26 @@ async fn export(
     let _slot = exports.export_slots.try_acquire().map_err(|_| {
         AuthError::RateLimited("too many concurrent service exports; try again shortly".into())
     })?;
-    let deployment_id = requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?;
+    let deployment_id = requested_id(&input.deployment_id, DEPLOYMENT_KINDS)?.to_owned();
     let root_storage = engine.server.store().clone();
     let root_store = Arc::clone(&root_storage.authority);
     let req_tid = super::rpc::requested_tenant(None, &input.extra).map(str::to_owned);
-    let target = {
-        let root_store = Arc::clone(&root_store);
-        let engine = Arc::clone(engine);
-        let nats = nats.clone();
-        let actor = actor.clone();
-        blocking(move || {
-            root_store.transaction(|conn| require_operator(conn, &actor))?;
-            super::rpc::resolve_operator_tenant(
-                &root_store,
-                &engine,
-                &nats,
-                &actor,
-                req_tid.as_deref(),
-                Administration::ManagePrincipals,
-            )
-        })
-        .await?
-    };
-    let storage = target
-        .cell
-        .as_ref()
-        .map(|cell| cell.storage.clone())
-        .unwrap_or(root_storage);
+    {
+        let mut conn = root_store.pool().acquire().await?;
+        require_operator(&mut conn, &actor).await?;
+    }
+    let target = super::rpc::resolve_operator_tenant(
+        &root_store,
+        engine,
+        nats,
+        &actor,
+        req_tid.as_deref(),
+        Administration::ManagePrincipals,
+    )
+    .await?;
+    let storage = root_storage.for_tenant(target.store.tenant_id());
     let store = Arc::clone(&storage.authority);
     let target_nats = &target.nats;
-    let delegated = target
-        .cell
-        .is_some()
-        .then(|| (actor.clone(), target.is_system_admin));
     let exported_at = crate::clock::unix_now();
     let session_holds_platform = context
         .caller
@@ -1554,7 +1803,6 @@ async fn export(
         &deployment_id,
         false,
         Some(session_holds_platform),
-        delegated,
         &progress,
     )
     .await?;
@@ -1574,38 +1822,55 @@ async fn export(
         "secrets": exported.secrets,
         "resources": report["resources"],
     });
-    {
-        let (actor, deployment_id) = (actor.clone(), deployment_id.clone());
-        store
-            .transaction_blocking(move |connection| {
-                connection.execute(
-                    "INSERT INTO auth_security_audit(audit_id,actor_principal_id,kind,\
-                    target_id,data_json,created_at) VALUES(?1,?2,'deployment.exported',?3,?4,?5)",
-                    params![
-                        trellis_protocol::model::IdKind::Audit.generate(),
-                        actor,
-                        deployment_id,
-                        audit.to_string(),
-                        exported_at
-                    ],
-                )?;
+    let expires_at = crate::clock::unix_now() + EXPORT_LIFETIME;
+    store_export_spool(
+        &store,
+        target_nats,
+        &export_id,
+        &deployment_id,
+        &actor,
+        &spool,
+        size,
+        &content_digest,
+        requires_platform,
+        exported_at,
+        expires_at,
+    )
+    .await?;
+    store
+        .transaction("deployment_export_audit", |tx| {
+            let actor = actor.clone();
+            let deployment_id = deployment_id.clone();
+            let audit = audit.clone();
+            let tenant_id = store.tenant_id().to_owned();
+            Box::pin(async move {
+                let audit_id = IdKind::Audit.generate();
+                sqlx::query(
+                    "INSERT INTO trellis_platform.security_audit ( \
+                         audit_id, tenant_id, actor_principal_id, kind, target_id, data_json, \
+                         created_at \
+                     ) \
+                     VALUES ($1, $2, $3, 'deployment.exported', $4, $5, $6)",
+                )
+                .bind(&audit_id)
+                .bind(&tenant_id)
+                .bind(&actor)
+                .bind(&deployment_id)
+                .bind(&audit)
+                .bind(exported_at)
+                .execute(tx.conn())
+                .await?;
+                tx.pending_audit.push(PendingAuditEvent {
+                    audit_id,
+                    actor_principal_id: Some(actor),
+                    kind: "deployment.exported".to_owned(),
+                    target_id: deployment_id,
+                    created_at: exported_at,
+                });
                 Ok(())
             })
-            .await?;
-    }
-    let expires_at = crate::clock::unix_now() + EXPORT_LIFETIME;
-    exports.keep(
-        export_id.clone(),
-        FinishedExport {
-            actor,
-            requires_platform,
-            spool,
-            size,
-            digest: content_digest,
-            expires_at,
-        },
-        exported_at,
-    );
+        })
+        .await?;
     Ok(serde_json::from_value(json!({
         "exportId": export_id,
         "size": size.to_string(),
@@ -1651,13 +1916,15 @@ where
         deployment_id,
         devices,
         None,
-        None,
         progress,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinating export plan, spool, and progress reporting"
+)]
 async fn export_content_inner<F, Fut>(
     storage: &OAuthStorage,
     nats: &async_nats::Client,
@@ -1666,7 +1933,6 @@ async fn export_content_inner<F, Fut>(
     deployment_id: &str,
     devices: bool,
     session_holds_platform: Option<bool>,
-    delegated: Option<(String, bool)>,
     progress: &F,
 ) -> Result<ExportedContent, AuthError>
 where
@@ -1677,26 +1943,8 @@ where
     let exported_at = crate::clock::unix_now();
     let deployment_id = deployment_id.to_owned();
     let plan = {
-        let (storage, actor, deployment_id) =
-            (storage.clone(), actor.to_owned(), deployment_id.clone());
-        blocking(move || {
-            let run = || {
-                storage.authority.transaction(|connection| {
-                    read_export(connection, &storage, &actor, &deployment_id, devices)
-                })
-            };
-            if let Some((a, sys)) = delegated {
-                super::administration::with_delegated_tenant_auth(
-                    &a,
-                    Administration::ManagePrincipals.capability_id(),
-                    sys,
-                    run,
-                )
-            } else {
-                run()
-            }
-        })
-        .await?
+        let mut conn = store.pool().acquire().await?;
+        read_export(&mut conn, storage, actor, &deployment_id, devices).await?
     };
     if plan.requires_platform && session_holds_platform == Some(false) {
         return Err(AuthError::DeniedNeeding(format!(
@@ -3366,16 +3614,15 @@ fn validate(bundle: &Bundle, devices: bool) -> Result<Vec<String>, AuthError> {
 }
 
 /// Why this installation cannot take the bundle, naming what is in the way.
-fn conflicts(connection: &Connection, bundle: &Bundle) -> Result<(), AuthError> {
+async fn conflicts(conn: &mut PgConnection, bundle: &Bundle) -> Result<(), AuthError> {
     let deployment = &bundle.deployment;
     let refuse = |detail: String| Err(AuthError::Conflict(detail));
-    if let Some(title) = connection
-        .query_row(
-            "SELECT title FROM auth_deployments WHERE deployment_id=?1",
-            [&deployment.deployment_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
+    if let Some(title) = sqlx::query_scalar::<_, String>(
+        "SELECT title FROM trellis_platform.deployments WHERE deployment_id = $1",
+    )
+    .bind(&deployment.deployment_id)
+    .fetch_optional(&mut *conn)
+    .await?
     {
         return refuse(format!(
             "deployment {} ({title}) already exists in this installation, and an import \
@@ -3383,14 +3630,15 @@ fn conflicts(connection: &Connection, bundle: &Bundle) -> Result<(), AuthError> 
             deployment.deployment_id
         ));
     }
-    if let Some((existing, title)) = connection
-        .query_row(
-            "SELECT deployment_id,title FROM auth_deployments \
-            WHERE participant_id=?1 AND state!='revoked'",
-            [&deployment.participant_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )
-        .optional()?
+    if let Some((existing, title)) = sqlx::query_as::<_, (String, String)>(
+        "SELECT deployment_id, title \
+         FROM trellis_platform.deployments \
+         WHERE participant_id = $1 \
+           AND state != 'revoked'",
+    )
+    .bind(&deployment.participant_id)
+    .fetch_optional(&mut *conn)
+    .await?
     {
         return refuse(format!(
             "{} is already deployed here as deployment {existing} ({title})",
@@ -3399,20 +3647,24 @@ fn conflicts(connection: &Connection, bundle: &Bundle) -> Result<(), AuthError> 
     }
     for instance in &bundle.instances.instances {
         let key = super::deployments::identity_key_id(&instance.identity_public_key)?;
-        let taken: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_instances WHERE instance_id=?1) \
-            OR EXISTS(SELECT 1 FROM auth_principals WHERE principal_id=?2) \
-            OR EXISTS(SELECT 1 FROM auth_provisioned_identities \
-            WHERE identity_key_id=?3 OR identity_public_key=?4) \
-            OR EXISTS(SELECT 1 FROM auth_identity_tombstones WHERE identity_key_id=?3)",
-            params![
-                instance.instance_id,
-                instance.principal_id,
-                key,
-                instance.identity_public_key
-            ],
-            |row| row.get(0),
-        )?;
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM trellis_platform.instances WHERE instance_id = $1) \
+                 OR EXISTS(SELECT 1 FROM trellis_platform.principals WHERE principal_id = $2) \
+                 OR EXISTS( \
+                     SELECT 1 FROM trellis_platform.instances \
+                     WHERE identity_key_id = $3 OR identity_public_key = $4 \
+                 ) \
+                 OR EXISTS( \
+                     SELECT 1 FROM trellis_platform.identity_tombstones \
+                     WHERE identity_key_id = $3 \
+                 )",
+        )
+        .bind(&instance.instance_id)
+        .bind(&instance.principal_id)
+        .bind(&key)
+        .bind(&instance.identity_public_key)
+        .fetch_one(&mut *conn)
+        .await?;
         if taken {
             return refuse(format!(
                 "instance {} ({}) or its identity key is already registered in this installation",
@@ -3421,12 +3673,16 @@ fn conflicts(connection: &Connection, bundle: &Bundle) -> Result<(), AuthError> 
         }
     }
     for secret in &bundle.instances.enrollment_secrets {
-        let taken: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_enrollment_secrets \
-            WHERE secret_id=?1 OR secret_hash=?2)",
-            params![secret.secret_id, secret.secret_hash],
-            |row| row.get(0),
-        )?;
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM trellis_platform.enrollment_secrets \
+                 WHERE secret_id = $1 OR secret_hash = $2 \
+             )",
+        )
+        .bind(&secret.secret_id)
+        .bind(&secret.secret_hash)
+        .fetch_one(&mut *conn)
+        .await?;
         if taken {
             return refuse(format!(
                 "enrollment secret {} ({}) is already registered in this installation",
@@ -3436,11 +3692,12 @@ fn conflicts(connection: &Connection, bundle: &Bundle) -> Result<(), AuthError> 
     }
     for webhook in &deployment.webhooks {
         for url in &webhook.urls {
-            let taken: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM auth_webhook_urls WHERE url_id=?1)",
-                [&url.url_id],
-                |row| row.get(0),
-            )?;
+            let taken: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM trellis_platform.webhook_urls WHERE url_id = $1)",
+            )
+            .bind(&url.url_id)
+            .fetch_one(&mut *conn)
+            .await?;
             if taken {
                 return refuse(format!(
                     "the URL of webhook endpoint {} is already in use in this installation",
@@ -3457,289 +3714,385 @@ fn conflicts(connection: &Connection, bundle: &Bundle) -> Result<(), AuthError> 
 /// With `installation`, the bundle is one part of an installation import: a
 /// device deployment is allowed, and the access it carries is left to the
 /// installation import, which recreates every role and grant at once.
-#[allow(clippy::too_many_arguments)] // One call site each; a struct would only rename them.
-fn apply(
-    connection: &Connection,
-    storage: &OAuthStorage,
-    bundle: &Bundle,
-    input: &operations::DeploymentsImportInput,
-    actor: &str,
+fn apply<'a, 'tx>(
+    tx: &'a mut PgTx<'tx>,
+    storage: &'a OAuthStorage,
+    bundle: &'a Bundle,
+    input: &'a operations::DeploymentsImportInput,
+    actor: &'a str,
     now: i64,
     installation: bool,
-) -> Result<AccessOutcome, AuthError> {
-    let store = &storage.authority;
-    require_operator(connection, actor)?;
-    conflicts(connection, bundle)?;
-    let deployment = &bundle.deployment;
-    let deployment_id = deployment.deployment_id.as_str();
-    let participant_id = deployment.participant_id.as_str();
-    let identity = Mutation {
-        actor: actor.to_owned(),
-        request_id: trellis_protocol::model::IdKind::Request.generate(),
-        request_digest: digest(&bundle.received.digest)?,
-        session: None,
-    };
-    super::service_updates::accept_participant_apis(
-        connection,
-        store,
-        &identity,
-        &bundle.evidence,
-        participant_id,
-        now,
-    )?;
-    let provisioning = super::rpc_deployments::deployment_input(
-        connection,
-        &serde_json::from_value(serde_json::to_value(&bundle.evidence)?)?,
-        participant_id,
-        json!({}),
-    )?;
-    let graph = trellis_idl::compile_evidence(bundle.evidence.clone())
-        .map_err(|error| AuthError::Invalid(error.to_string()))?;
-    let participant = graph
-        .root_package()
-        .participants()
-        .values()
-        .find(|participant| participant.identity().as_str() == participant_id)
-        .ok_or_else(|| damaged(format!("its build has no participant {participant_id}")))?;
-    let kind = match participant.kind() {
-        trellis_idl::ParticipantKind::Service => "service",
-        trellis_idl::ParticipantKind::Device if installation => "device",
-        _ => return Err(damaged("its build is not a service")),
-    };
-    super::service_updates::require_sharing_acknowledged(
-        super::service_updates::shared_apis_of(
-            connection,
-            "",
-            provisioning.expected_api_generations.keys().cloned(),
-        )?,
-        input.acknowledge_shared_apis,
-    )?;
-    super::service_updates::require_webhooks_acknowledged(
-        super::service_updates::unauthenticated_webhooks(participant),
-        input.acknowledge_unauthenticated_webhooks,
-    )?;
-    connection.execute(
-        "INSERT INTO auth_deployments(deployment_id,participant_id,participant_kind,state,\
-        expires_at,title,imported_at,importing,import_digest) \
-        VALUES(?1,?2,?5,'active',?3,?4,?6,1,?7)",
-        params![
-            deployment_id,
-            participant_id,
-            deployment.expires_at,
-            deployment.title,
-            kind,
-            now,
-            bundle.received.digest
-        ],
-    )?;
-    SqliteAuthorizationStore::install_deployment_in_transaction(
-        connection,
-        actor,
-        &provisioning,
-        Some(deployment_id),
-        &deployment.title,
-        now,
-    )?;
-    if let Some(policy) = &deployment.instance_policy {
-        connection.execute(
-            "INSERT INTO auth_deployment_instance_policies(deployment_id,retire_offline,\
-            retire_offline_after,retire_provisioned,revision) VALUES(?1,?2,?3,?4,1)",
-            params![
-                deployment_id,
-                policy.retire_offline,
-                policy.retire_offline_after,
-                policy.retire_provisioned
-            ],
-        )?;
-    }
-    for secret in &bundle.instances.enrollment_secrets {
-        connection.execute(
-            "INSERT INTO auth_enrollment_secrets(secret_id,deployment_id,title,secret_hash,\
-            expires_at,max_instances,enrollments_per_hour,current_build_only,created_at,\
-            created_by,updated_at,revision,last_used_at,revoked_at) \
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-            params![
-                secret.secret_id,
-                deployment_id,
-                secret.title,
-                secret.secret_hash,
-                secret.expires_at,
-                secret.max_instances,
-                secret.enrollments_per_hour,
-                secret.current_build_only,
-                secret.created_at,
-                secret.created_by,
-                secret.updated_at,
-                secret.revision,
-                secret.last_used_at,
-                secret.revoked_at
-            ],
-        )?;
-    }
-    for instance in &bundle.instances.instances {
-        SqliteAuthorizationStore::provision_instance_in_transaction(
-            connection,
-            deployment_id,
-            Some(&instance.identity_public_key),
-            &instance.title,
-            Some((&instance.principal_id, &instance.instance_id)),
-            now,
-        )?;
-        connection.execute(
-            "UPDATE auth_instances SET enrollment_secret_id=?2 WHERE instance_id=?1",
-            params![instance.instance_id, instance.enrollment_secret_id],
-        )?;
-        if instance.state == "disabled" {
-            connection.execute(
-                "UPDATE auth_instances SET state='disabled' WHERE instance_id=?1",
-                [&instance.instance_id],
-            )?;
-            connection.execute(
-                "UPDATE auth_principals SET state='disabled',disabled_at=?2 WHERE principal_id=?1",
-                params![instance.principal_id, now],
-            )?;
-        }
-    }
-    if let Some(settings) = &bundle.settings.deployment {
-        super::config::import_settings(
-            connection,
-            storage,
-            deployment_id,
-            None,
-            settings,
-            actor,
-            now,
-        )?;
-    }
-    for (instance, settings) in &bundle.settings.instances {
-        if !bundle
-            .instances
-            .instances
-            .iter()
-            .any(|bundled| &bundled.instance_id == instance)
-        {
-            return Err(damaged(format!(
-                "settings name an unknown instance {instance}"
-            )));
-        }
-        super::config::import_settings(
-            connection,
-            storage,
-            deployment_id,
-            Some(instance),
-            settings,
-            actor,
-            now,
-        )?;
-    }
-    for webhook in &deployment.webhooks {
-        connection.execute(
-            "INSERT INTO auth_webhook_endpoints(deployment_id,endpoint,service_name,enabled,\
-            created_at) VALUES(?1,?2,?3,?4,?5)",
-            params![
-                deployment_id,
-                webhook.endpoint,
-                webhook.service_name,
-                webhook.enabled,
-                webhook.created_at
-            ],
-        )?;
-        for url in &webhook.urls {
-            connection.execute(
-                "INSERT INTO auth_webhook_urls(url_id,deployment_id,endpoint,current,created_at) \
-                VALUES(?1,?2,?3,?4,?5)",
-                params![
-                    url.url_id,
-                    deployment_id,
-                    webhook.endpoint,
-                    url.current,
-                    url.created_at
-                ],
-            )?;
-        }
-    }
-    for setting in &deployment.webhook_settings {
-        connection.execute(
-            "INSERT INTO auth_webhook_settings(deployment_id,endpoint,setting,value) \
-            VALUES(?1,?2,?3,?4)",
-            params![
-                deployment_id,
-                setting.endpoint,
-                setting.setting,
-                setting.value
-            ],
-        )?;
-    }
-    // The resource and allocation IDs name the streams, so keeping both keeps
-    // every KV revision and job subject as it was.
-    let binding_revision: u64 = connection.query_row(
-        "SELECT revision FROM auth_deployment_bindings WHERE deployment_id=?1",
-        [deployment_id],
-        |row| row.get(0),
-    )?;
-    // `validate` checked each resource against the build and the deployment.
-    for resource in &bundle.resources {
-        connection.execute(
-            "INSERT INTO auth_resources(resource_id,allocation_id,owner_kind,owner_id,\
-            participant_id,kind,local_name,commitment_json,state,binding_revision,revision,\
-            created_at,updated_at,physical_id) \
-            VALUES(?1,?2,'deployment',?3,?4,?5,?6,'{}','pending',?7,1,?8,?8,?9)",
-            params![
-                resource.resource_id,
-                resource.allocation_id,
-                deployment_id,
-                participant_id,
-                resource.kind,
-                resource.name,
-                binding_revision,
-                now,
-                bucket(resource)
-            ],
-        )?;
-    }
-    // A deployment its administrators turned off stays off here, once its
-    // instances, which only an active deployment takes, are recorded.
-    if deployment.state == "disabled" {
-        connection.execute(
-            "UPDATE auth_deployments SET state='disabled' WHERE deployment_id=?1",
-            [deployment_id],
-        )?;
-    }
-    // The roles and grants that gave people the service's APIs. One that
-    // cannot be recreated here is reported and the rest still applies.
-    let access = if !installation {
-        super::access_records::recreate(
-            connection,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<AccessOutcome, AuthError>> + Send + 'a>,
+> {
+    Box::pin(async move {
+        let store = &storage.authority;
+        let tenant_id = store.tenant_id();
+        require_operator(tx.conn(), actor).await?;
+        conflicts(tx.conn(), bundle).await?;
+        let deployment = &bundle.deployment;
+        let deployment_id = deployment.deployment_id.as_str();
+        let participant_id = deployment.participant_id.as_str();
+        let identity = Mutation {
+            actor: actor.to_owned(),
+            request_id: IdKind::Request.generate(),
+            request_digest: digest(&bundle.received.digest)?,
+            session: None,
+        };
+        super::service_updates::accept_participant_apis(
+            tx,
+            store,
             &identity,
-            &bundle.access,
-            &BTreeMap::new(),
+            &bundle.evidence,
+            participant_id,
             now,
-        )?
-    } else {
-        AccessOutcome::default()
-    };
-    connection.execute(
-        "INSERT INTO auth_security_audit(audit_id,actor_principal_id,kind,target_id,data_json,\
-        created_at) VALUES(?1,?2,'deployment.imported',?3,?4,?5)",
-        params![
-            trellis_protocol::model::IdKind::Audit.generate(),
+        )
+        .await?;
+        let provisioning = super::rpc_deployments::deployment_input(
+            tx.conn(),
+            store.tenant_id(),
+            &serde_json::from_value(serde_json::to_value(&bundle.evidence)?)?,
+            participant_id,
+            json!({}),
+        )
+        .await?;
+        let (kind, unauthenticated_webhooks) = {
+            let graph = trellis_idl::compile_evidence(bundle.evidence.clone())
+                .map_err(|error| AuthError::Invalid(error.to_string()))?;
+            let participant = graph
+                .root_package()
+                .participants()
+                .values()
+                .find(|participant| participant.identity().as_str() == participant_id)
+                .ok_or_else(|| damaged(format!("its build has no participant {participant_id}")))?;
+            let kind = match participant.kind() {
+                trellis_idl::ParticipantKind::Service => "service",
+                trellis_idl::ParticipantKind::Device if installation => "device",
+                _ => return Err(damaged("its build is not a service")),
+            };
+            (
+                kind,
+                super::service_updates::unauthenticated_webhooks(participant),
+            )
+        };
+        let expected_apis: Vec<String> = provisioning
+            .expected_api_generations
+            .keys()
+            .cloned()
+            .collect();
+        super::service_updates::require_sharing_acknowledged(
+            super::service_updates::shared_apis_of(tx.conn(), "", expected_apis).await?,
+            input.acknowledge_shared_apis,
+        )?;
+        super::service_updates::require_webhooks_acknowledged(
+            unauthenticated_webhooks,
+            input.acknowledge_unauthenticated_webhooks,
+        )?;
+        sqlx::query(
+            "INSERT INTO trellis_platform.deployments ( \
+             deployment_id, tenant_id, participant_id, participant_kind, state, \
+             expires_at, title, imported_at, importing, import_digest \
+         ) \
+         VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, TRUE, $8)",
+        )
+        .bind(deployment_id)
+        .bind(tenant_id)
+        .bind(participant_id)
+        .bind(kind)
+        .bind(deployment.expires_at)
+        .bind(&deployment.title)
+        .bind(now)
+        .bind(&bundle.received.digest)
+        .execute(tx.conn())
+        .await?;
+        PostgresAuthorizationStore::install_deployment_in_transaction(
+            tx,
+            tenant_id,
             actor,
-            deployment_id,
-            json!({
-                "contentDigest": bundle.received.digest,
-                "sourceInstallationId": bundle.received.manifest.source_installation_id,
-                "sourceOrigin": bundle.received.manifest.source_origin,
-                "instances": bundle.instances.instances.len(),
-                "secrets": bundle.settings.deployment.iter()
-                    .chain(bundle.settings.instances.values())
-                    .flat_map(|settings| settings.secrets.keys().cloned())
-                    .collect::<BTreeSet<_>>(),
-            })
-            .to_string(),
-            now
-        ],
-    )?;
-    Ok(access)
+            &provisioning,
+            Some(deployment_id),
+            &deployment.title,
+            now,
+        )
+        .await?;
+        if let Some(policy) = &deployment.instance_policy {
+            let policy_json = json!({
+                "retireOffline": policy.retire_offline,
+                "retireOfflineAfter": policy.retire_offline_after,
+                "retireProvisioned": policy.retire_provisioned,
+            });
+            sqlx::query(
+                "UPDATE trellis_platform.deployments \
+             SET instance_policy_json = $2 \
+             WHERE deployment_id = $1",
+            )
+            .bind(deployment_id)
+            .bind(&policy_json)
+            .execute(tx.conn())
+            .await?;
+        }
+        for secret in &bundle.instances.enrollment_secrets {
+            let state = if secret.revoked_at.is_some() {
+                "revoked"
+            } else {
+                "active"
+            };
+            sqlx::query(
+                "INSERT INTO trellis_platform.enrollment_secrets ( \
+                 secret_id, tenant_id, kind, deployment_id, title, secret_hash, state, \
+                 expires_at, max_instances, enrollments_per_hour, current_build_only, \
+                 created_at, created_by, updated_at, revision, last_used_at, revoked_at \
+             ) \
+             VALUES ( \
+                 $1, $2, 'service', $3, $4, $5, $6, \
+                 $7, $8, $9, $10, $11, $12, $13, $14, $15, $16 \
+             )",
+            )
+            .bind(&secret.secret_id)
+            .bind(tenant_id)
+            .bind(deployment_id)
+            .bind(&secret.title)
+            .bind(&secret.secret_hash)
+            .bind(state)
+            .bind(secret.expires_at)
+            .bind(secret.max_instances)
+            .bind(secret.enrollments_per_hour)
+            .bind(secret.current_build_only)
+            .bind(secret.created_at)
+            .bind(&secret.created_by)
+            .bind(secret.updated_at)
+            .bind(secret.revision)
+            .bind(secret.last_used_at)
+            .bind(secret.revoked_at)
+            .execute(tx.conn())
+            .await?;
+        }
+        for instance in &bundle.instances.instances {
+            PostgresAuthorizationStore::provision_instance_in_transaction(
+                tx,
+                deployment_id,
+                Some(&instance.identity_public_key),
+                &instance.title,
+                Some((&instance.principal_id, &instance.instance_id)),
+                now,
+            )
+            .await?;
+            sqlx::query(
+                "UPDATE trellis_platform.instances \
+             SET enrollment_secret_id = $2 \
+             WHERE instance_id = $1",
+            )
+            .bind(&instance.instance_id)
+            .bind(&instance.enrollment_secret_id)
+            .execute(tx.conn())
+            .await?;
+            if instance.state == "disabled" {
+                sqlx::query(
+                    "UPDATE trellis_platform.instances \
+                 SET state = 'disabled' \
+                 WHERE instance_id = $1",
+                )
+                .bind(&instance.instance_id)
+                .execute(tx.conn())
+                .await?;
+                sqlx::query(
+                    "UPDATE trellis_platform.principals \
+                 SET state = 'disabled', disabled_at = $2 \
+                 WHERE principal_id = $1",
+                )
+                .bind(&instance.principal_id)
+                .bind(now)
+                .execute(tx.conn())
+                .await?;
+            }
+        }
+        if let Some(settings) = &bundle.settings.deployment {
+            super::config::import_settings(tx, storage, deployment_id, None, settings, actor, now)
+                .await?;
+        }
+        for (instance, settings) in &bundle.settings.instances {
+            if !bundle
+                .instances
+                .instances
+                .iter()
+                .any(|bundled| &bundled.instance_id == instance)
+            {
+                return Err(damaged(format!(
+                    "settings name an unknown instance {instance}"
+                )));
+            }
+            super::config::import_settings(
+                tx,
+                storage,
+                deployment_id,
+                Some(instance),
+                settings,
+                actor,
+                now,
+            )
+            .await?;
+        }
+        for webhook in &deployment.webhooks {
+            sqlx::query(
+                "INSERT INTO trellis_platform.webhook_endpoints ( \
+                 deployment_id, tenant_id, endpoint, service_name, enabled, created_at \
+             ) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(deployment_id)
+            .bind(tenant_id)
+            .bind(&webhook.endpoint)
+            .bind(&webhook.service_name)
+            .bind(webhook.enabled)
+            .bind(webhook.created_at)
+            .execute(tx.conn())
+            .await?;
+            for url in &webhook.urls {
+                sqlx::query(
+                    "INSERT INTO trellis_platform.webhook_urls ( \
+                     url_id, tenant_id, deployment_id, endpoint, current, created_at \
+                 ) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                )
+                .bind(&url.url_id)
+                .bind(tenant_id)
+                .bind(deployment_id)
+                .bind(&webhook.endpoint)
+                .bind(url.current)
+                .bind(url.created_at)
+                .execute(tx.conn())
+                .await?;
+            }
+        }
+        for setting in &deployment.webhook_settings {
+            if setting.endpoint.is_empty() {
+                sqlx::query(
+                    "UPDATE trellis_platform.deployments \
+                 SET webhook_settings_json = webhook_settings_json || \
+                     jsonb_build_object($2::text, to_jsonb($3::bigint)) \
+                 WHERE deployment_id = $1",
+                )
+                .bind(deployment_id)
+                .bind(&setting.setting)
+                .bind(setting.value)
+                .execute(tx.conn())
+                .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE trellis_platform.webhook_endpoints \
+                 SET settings_json = settings_json || \
+                     jsonb_build_object($3::text, to_jsonb($4::bigint)) \
+                 WHERE deployment_id = $1 \
+                   AND endpoint = $2",
+                )
+                .bind(deployment_id)
+                .bind(&setting.endpoint)
+                .bind(&setting.setting)
+                .bind(setting.value)
+                .execute(tx.conn())
+                .await?;
+            }
+        }
+        if !deployment.webhooks.is_empty() || !deployment.webhook_settings.is_empty() {
+            tx.mark_webhooks_changed();
+        }
+        // The resource and allocation IDs name the streams, so keeping both keeps
+        // every KV revision and job subject as it was.
+        let binding_revision: i64 = sqlx::query_scalar(
+            "SELECT binding_revision FROM trellis_platform.deployments WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .fetch_one(tx.conn())
+        .await?;
+        // `validate` checked each resource against the build and the deployment.
+        for resource in &bundle.resources {
+            sqlx::query(
+                "INSERT INTO trellis_platform.resources ( \
+                 tenant_id, resource_id, allocation_id, owner_kind, owner_id, participant_id, \
+                 kind, local_name, commitment_json, state, binding_revision, revision, \
+                 created_at, updated_at, physical_id \
+             ) \
+             VALUES ( \
+                 $1, $2, $3, 'deployment', $4, $5, $6, $7, '{}'::jsonb, 'pending', \
+                 $8, 1, $9, $9, $10 \
+             )",
+            )
+            .bind(tenant_id)
+            .bind(&resource.resource_id)
+            .bind(&resource.allocation_id)
+            .bind(deployment_id)
+            .bind(participant_id)
+            .bind(&resource.kind)
+            .bind(&resource.name)
+            .bind(binding_revision)
+            .bind(now)
+            .bind(bucket(resource))
+            .execute(tx.conn())
+            .await?;
+        }
+        // A deployment its administrators turned off stays off here, once its
+        // instances, which only an active deployment takes, are recorded.
+        if deployment.state == "disabled" {
+            sqlx::query(
+                "UPDATE trellis_platform.deployments \
+             SET state = 'disabled' \
+             WHERE deployment_id = $1",
+            )
+            .bind(deployment_id)
+            .execute(tx.conn())
+            .await?;
+        }
+        // The roles and grants that gave people the service's APIs. One that
+        // cannot be recreated here is reported and the rest still applies.
+        let access = if !installation {
+            let empty_matches = BTreeMap::new();
+            let fut: std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<AccessOutcome, AuthError>> + Send + '_>,
+            > = Box::pin(super::access_records::recreate(
+                tx,
+                &identity,
+                &bundle.access,
+                &empty_matches,
+                now,
+            ));
+            fut.await?
+        } else {
+            AccessOutcome::default()
+        };
+        let audit_id = IdKind::Audit.generate();
+        let audit_data = json!({
+            "contentDigest": bundle.received.digest,
+            "sourceInstallationId": bundle.received.manifest.source_installation_id,
+            "sourceOrigin": bundle.received.manifest.source_origin,
+            "instances": bundle.instances.instances.len(),
+            "secrets": bundle.settings.deployment.iter()
+                .chain(bundle.settings.instances.values())
+                .flat_map(|settings| settings.secrets.keys().cloned())
+                .collect::<BTreeSet<_>>(),
+        });
+        sqlx::query(
+            "INSERT INTO trellis_platform.security_audit ( \
+             audit_id, tenant_id, actor_principal_id, kind, target_id, data_json, created_at \
+         ) \
+         VALUES ($1, $2, $3, 'deployment.imported', $4, $5, $6)",
+        )
+        .bind(&audit_id)
+        .bind(tenant_id)
+        .bind(actor)
+        .bind(deployment_id)
+        .bind(&audit_data)
+        .bind(now)
+        .execute(tx.conn())
+        .await?;
+        tx.pending_audit.push(PendingAuditEvent {
+            audit_id,
+            actor_principal_id: Some(actor.to_owned()),
+            kind: "deployment.imported".to_owned(),
+            target_id: deployment_id.to_owned(),
+            created_at: now,
+        });
+        Ok(access)
+    })
 }
 
 async fn import(
@@ -3756,24 +4109,19 @@ async fn import(
     let root_storage = engine.server.store().clone();
     let root_store = Arc::clone(&root_storage.authority);
     let req_tid = super::rpc::requested_tenant(None, &input.extra).map(str::to_owned);
-    let target = {
-        let root_store = Arc::clone(&root_store);
-        let engine = Arc::clone(engine);
-        let nats = nats.clone();
-        let actor = actor.clone();
-        blocking(move || {
-            root_store.transaction(|connection| require_operator(connection, &actor))?;
-            super::rpc::resolve_operator_tenant(
-                &root_store,
-                &engine,
-                &nats,
-                &actor,
-                req_tid.as_deref(),
-                Administration::ManagePrincipals,
-            )
-        })
-        .await?
-    };
+    {
+        let mut conn = root_store.pool().acquire().await?;
+        require_operator(&mut conn, &actor).await?;
+    }
+    let target = super::rpc::resolve_operator_tenant(
+        &root_store,
+        engine,
+        nats,
+        &actor,
+        req_tid.as_deref(),
+        Administration::ManagePrincipals,
+    )
+    .await?;
     let _slot = exports.import_slots.try_acquire().map_err(|_| {
         AuthError::RateLimited("too many concurrent service imports; try again shortly".into())
     })?;
@@ -3805,17 +4153,9 @@ async fn import(
         .await
         .map_err(|error| AuthError::Invalid(format!("the bundle did not arrive: {error}")))?;
     let bundle = parse(received)?;
-    let storage = target
-        .cell
-        .as_ref()
-        .map(|cell| cell.storage.clone())
-        .unwrap_or(root_storage);
+    let storage = root_storage.for_tenant(target.store.tenant_id());
     let store = Arc::clone(&storage.authority);
     let nats = &target.nats;
-    let delegated = target
-        .cell
-        .is_some()
-        .then(|| (actor.clone(), target.is_system_admin));
     let origin = store.settings.oauth_origin();
     let mut report = bundle.report.clone();
     report["contentDigest"] = Value::String(bundle.received.digest.clone());
@@ -3843,45 +4183,33 @@ async fn import(
     // Before anything changes, and again for an attempt that goes on with an
     // earlier one.
     let checked = Arc::clone(&bundle);
-    let used_capabilities = match blocking(move || validate(&checked, false)).await {
+    let used_capabilities = match tokio::task::spawn_blocking(move || validate(&checked, false))
+        .await
+        .map_err(|_| AuthError::Unavailable)?
+    {
         Ok(capabilities) => capabilities,
         Err(error) => return Err(refused(&store, &actor, &deployment_id, error).await),
     };
     let needs_platform = {
-        let check_actor = actor.clone();
-        let delegated_check = delegated.clone();
-        let store_check = Arc::clone(&store);
-        let attempt = blocking(move || {
-            let run = || {
-                store_check.transaction(|connection| {
-                    let mut needs_platform = false;
-                    for capability in &used_capabilities {
-                        if super::administration::administrative(connection, capability)? {
-                            needs_platform = true;
-                            break;
-                        }
-                    }
-                    if needs_platform {
-                        SqliteAuthorizationStore::require_administration(
-                            connection,
-                            &check_actor,
-                            Administration::ManagePlatform,
-                        )?;
-                    }
-                    Ok(needs_platform)
-                })
-            };
-            if let Some((a, sys)) = delegated_check {
-                super::administration::with_delegated_tenant_auth(
-                    &a,
-                    Administration::ManagePrincipals.capability_id(),
-                    sys,
-                    run,
-                )
-            } else {
-                run()
+        let attempt: Result<bool, AuthError> = async {
+            let mut conn = store.pool().acquire().await?;
+            let mut needs = false;
+            for capability in &used_capabilities {
+                if super::administration::administrative(&mut conn, capability).await? {
+                    needs = true;
+                    break;
+                }
             }
-        })
+            if needs {
+                PostgresAuthorizationStore::require_administration(
+                    &mut conn,
+                    &actor,
+                    Administration::ManagePlatform,
+                )
+                .await?;
+            }
+            Ok(needs)
+        }
         .await;
         match attempt {
             Ok(needs) => needs,
@@ -3914,10 +4242,8 @@ async fn import(
     // on: its records are here, and its data loads again from the bundle
     // they came from, and from no other.
     let resuming = {
-        let deployment_id = deployment_id.clone();
-        store
-            .transaction_blocking(move |connection| importing(connection, &deployment_id))
-            .await?
+        let mut conn = store.pool().acquire().await?;
+        importing(&mut conn, &deployment_id).await?
     };
     if let Err(error) = same_import(&deployment_id, resuming.as_deref(), &bundle) {
         return Err(refused(&store, &actor, &deployment_id, error).await);
@@ -3926,11 +4252,8 @@ async fn import(
     if !resuming {
         // What the Auth database names is reported before what NATS holds,
         // so an existing deployment is named rather than one of its streams.
-        let checked = Arc::clone(&bundle);
-        if let Err(error) = store
-            .transaction_blocking(move |connection| conflicts(connection, &checked))
-            .await
-        {
+        let mut conn = store.pool().acquire().await?;
+        if let Err(error) = conflicts(&mut conn, &bundle).await {
             return Err(refused(&store, &actor, &deployment_id, error).await);
         }
     }
@@ -3940,37 +4263,18 @@ async fn import(
     }
     if !resuming {
         let now = crate::clock::unix_now();
-        let attempt = {
-            let (storage, bundle, input, actor, delegated_apply) = (
-                storage.clone(),
-                Arc::clone(&bundle),
-                input.clone(),
-                actor.clone(),
-                delegated.clone(),
-            );
-            blocking(move || {
-                let run = || {
-                    let tx = |connection: &Connection| {
-                        apply(connection, &storage, &bundle, &input, &actor, now, false)
-                    };
-                    if check {
-                        storage.authority.rehearse(tx)
-                    } else {
-                        storage.authority.transaction(tx)
-                    }
-                };
-                if let Some((a, sys)) = delegated_apply {
-                    super::administration::with_delegated_tenant_auth(
-                        &a,
-                        Administration::ManagePrincipals.capability_id(),
-                        sys,
-                        run,
-                    )
-                } else {
-                    run()
-                }
-            })
-            .await
+        let attempt = if check {
+            storage
+                .authority
+                .rehearse(|tx| apply(tx, &storage, &bundle, input, &actor, now, false))
+                .await
+        } else {
+            storage
+                .authority
+                .transaction("deployment_import_apply", |tx| {
+                    apply(tx, &storage, &bundle, input, &actor, now, false)
+                })
+                .await
         };
         match attempt {
             Ok(access) => report["access"] = serde_json::to_value(&access)?,
@@ -3987,16 +4291,20 @@ async fn import(
 
 /// The content digest of the bundle `deployment_id` was imported from, when
 /// that import has not loaded its data yet.
-fn importing(connection: &Connection, deployment_id: &str) -> Result<Option<String>, AuthError> {
-    Ok(connection
-        .query_row(
-            "SELECT import_digest FROM auth_deployments WHERE deployment_id=?1 \
-            AND importing=1",
-            [deployment_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten())
+async fn importing(
+    conn: &mut PgConnection,
+    deployment_id: &str,
+) -> Result<Option<String>, AuthError> {
+    Ok(sqlx::query_scalar(
+        "SELECT import_digest \
+         FROM trellis_platform.deployments \
+         WHERE deployment_id = $1 \
+           AND importing = TRUE",
+    )
+    .bind(deployment_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten())
 }
 
 /// Refuse `bundle` when `deployment_id` waits on an import, whose bundle has
@@ -4085,7 +4393,7 @@ async fn existing(nats: &async_nats::Client, bundle: &Bundle) -> Result<Vec<Valu
 /// What [`existing`] finds is replaced only with `replace`. Every attempt
 /// loads everything again. `report` gains what is left to do.
 async fn load<F, Fut>(
-    store: &Arc<SqliteAuthorizationStore>,
+    store: &Arc<PostgresAuthorizationStore>,
     nats: &async_nats::Client,
     bundle: &Bundle,
     replace: bool,
@@ -4101,10 +4409,8 @@ where
     // installation has it: one provisioned or enabled after an earlier
     // attempt counts, so running the bundle again finishes the import.
     let active: bool = {
-        let deployment_id = deployment_id.clone();
-        store
-            .transaction_blocking(move |connection| can_run(connection, &deployment_id))
-            .await?
+        let mut conn = store.pool().acquire().await?;
+        can_run(&mut conn, &deployment_id).await?
     };
     // Whether everything the bundle carries is here now; until then running
     // the same import again goes on with it.
@@ -4228,23 +4534,24 @@ where
         .await?;
     }
     if !bundle.deployment.schedules.is_empty() {
-        if let Some(jobs_db_path) = store.settings.jobs_db_path.clone() {
-            let dep_id = deployment_id.clone();
-            let service_id = bundle.deployment.participant_id.clone();
-            let schedules = bundle.deployment.schedules.clone();
-            let now_ms = crate::clock::unix_now() * 1_000;
-            blocking(move || {
-                let jobs_store = trellis_jobs_runtime::SqliteJobsStore::open(
-                    &jobs_db_path,
-                    Duration::from_secs(5),
-                )
-                .map_err(|_| AuthError::Unavailable)?;
-                jobs_store
-                    .import_deployment_schedules(&dep_id, &service_id, &schedules, now_ms)
-                    .map_err(|_| AuthError::Unavailable)
-            })
-            .await?;
-        }
+        let tenant_id: String = sqlx::query_scalar(
+            "SELECT tenant_id FROM trellis_platform.deployments WHERE deployment_id = $1",
+        )
+        .bind(&deployment_id)
+        .fetch_optional(store.pool())
+        .await?
+        .unwrap_or_else(|| store.tenant_id().to_owned());
+        let jobs_store = trellis_jobs_runtime::JobsStore::new(store.pool().clone(), tenant_id);
+        let now_ms = crate::clock::unix_now() * 1_000;
+        jobs_store
+            .import_deployment_schedules(
+                &deployment_id,
+                &bundle.deployment.participant_id,
+                &bundle.deployment.schedules,
+                now_ms,
+            )
+            .await
+            .map_err(|_| AuthError::Unavailable)?;
     }
     progress("preparing the service's resources", bundle.received.size).await?;
     super::resources::materialize(
@@ -4764,7 +5071,7 @@ async fn import_jobs_stream(
 /// `deployment_id`, as a service import does before it changes anything,
 /// with what loading it would replace. Device deployments are allowed.
 pub(super) async fn prepare_import(
-    store: &Arc<SqliteAuthorizationStore>,
+    store: &Arc<PostgresAuthorizationStore>,
     nats: &async_nats::Client,
     directory: &Path,
     deployment_id: &str,
@@ -4778,19 +5085,20 @@ pub(super) async fn prepare_import(
         )));
     }
     let checked = Arc::clone(&bundle);
-    let _ = blocking(move || validate(&checked, true)).await?;
+    let _ = tokio::task::spawn_blocking(move || validate(&checked, true))
+        .await
+        .map_err(|_| AuthError::Unavailable)??;
     let (present, pending) = {
-        let deployment_id = deployment_id.to_owned();
-        store
-            .transaction_blocking(move |connection| {
-                let present: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM auth_deployments WHERE deployment_id=?1)",
-                    [&deployment_id],
-                    |row| row.get(0),
-                )?;
-                Ok((present, importing(connection, &deployment_id)?))
-            })
-            .await?
+        let mut conn = store.pool().acquire().await?;
+        let present: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM trellis_platform.deployments WHERE deployment_id = $1 \
+             )",
+        )
+        .bind(deployment_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        (present, importing(&mut conn, deployment_id).await?)
     };
     same_import(deployment_id, pending.as_deref(), &bundle)?;
     // A deployment already restored here has nothing left to load, so
@@ -4807,8 +5115,8 @@ pub(super) async fn prepare_import(
 /// Record a prepared bundle's deployment in the caller's transaction, as
 /// actor, without the access it carries: an installation import recreates
 /// every role and grant itself.
-pub(super) fn apply_import(
-    connection: &Connection,
+pub(super) async fn apply_import(
+    tx: &mut PgTx<'_>,
     storage: &OAuthStorage,
     bundle: &Bundle,
     actor: &str,
@@ -4819,7 +5127,9 @@ pub(super) fn apply_import(
         "acknowledgeSharedApis": true,
         "acknowledgeUnauthenticatedWebhooks": true,
     }))?;
-    apply(connection, storage, bundle, &input, actor, now, true).map(|_| ())
+    apply(tx, storage, bundle, &input, actor, now, true)
+        .await
+        .map(|_| ())
 }
 
 /// Load the data of `bundle`, which [`prepare_import`] verified, when the
@@ -4835,9 +5145,10 @@ pub(super) async fn finish_import(
 ) -> Result<Option<Value>, AuthError> {
     let store = Arc::clone(&storage.authority);
     let deployment_id = bundle.deployment.deployment_id.clone();
-    let pending = store
-        .transaction_blocking(move |connection| importing(connection, &deployment_id))
-        .await?;
+    let pending = {
+        let mut conn = store.pool().acquire().await?;
+        importing(&mut conn, &deployment_id).await?
+    };
     if pending.as_deref() != Some(bundle.received.digest.as_str()) {
         return Ok(None);
     }
@@ -4861,16 +5172,22 @@ pub(super) async fn finish_import(
 /// Whether `deployment_id` has an instance that can run here now: the
 /// deployment, one of its instances and that instance's principal are all
 /// active. An import loads the data only for such a deployment.
-fn can_run(connection: &Connection, deployment_id: &str) -> Result<bool, AuthError> {
-    Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM auth_deployments d \
-        JOIN auth_instances i ON i.deployment_id=d.deployment_id \
-        JOIN auth_principals p ON p.principal_id=i.principal_id \
-        WHERE d.deployment_id=?1 AND d.state='active' AND i.state='active' \
-        AND p.state='active')",
-        [deployment_id],
-        |row| row.get(0),
-    )?)
+async fn can_run(conn: &mut PgConnection, deployment_id: &str) -> Result<bool, AuthError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 \
+             FROM trellis_platform.deployments d \
+             JOIN trellis_platform.instances i ON i.deployment_id = d.deployment_id \
+             JOIN trellis_platform.principals p ON p.principal_id = i.principal_id \
+             WHERE d.deployment_id = $1 \
+               AND d.state = 'active' \
+               AND i.state = 'active' \
+               AND p.state = 'active' \
+         )",
+    )
+    .bind(deployment_id)
+    .fetch_one(&mut *conn)
+    .await?)
 }
 
 /// Whether [`finish_import`], as the caller's transaction leaves this
@@ -4878,35 +5195,57 @@ fn can_run(connection: &Connection, deployment_id: &str) -> Result<bool, AuthErr
 /// that can run: its import has not loaded its data and [`can_run`] is
 /// false. Reads only the database, so a preview can tell without touching
 /// the broker.
-pub(super) fn waits_for_an_instance(
-    connection: &Connection,
+pub(super) async fn waits_for_an_instance(
+    conn: &mut PgConnection,
     deployment_id: &str,
 ) -> Result<bool, AuthError> {
-    Ok(importing(connection, deployment_id)?.is_some() && !can_run(connection, deployment_id)?)
+    Ok(importing(&mut *conn, deployment_id).await?.is_some()
+        && !can_run(&mut *conn, deployment_id).await?)
 }
 
 /// Record a refused import in the audit and return why.
 async fn refused(
-    store: &Arc<SqliteAuthorizationStore>,
+    store: &Arc<PostgresAuthorizationStore>,
     actor: &str,
     deployment: &str,
     error: AuthError,
 ) -> AuthError {
     let (actor, deployment, reason) = (actor.to_owned(), deployment.to_owned(), error.to_string());
+    let tenant_id = store.tenant_id().to_owned();
     let recorded = store
-        .transaction_blocking(move |connection| {
-            connection.execute(
-                "INSERT INTO auth_security_audit(audit_id,actor_principal_id,kind,target_id,\
-                data_json,created_at) VALUES(?1,?2,'deployment.importRefused',?3,?4,?5)",
-                params![
-                    trellis_protocol::model::IdKind::Audit.generate(),
-                    actor,
-                    deployment,
-                    json!({ "reason": reason }).to_string(),
-                    crate::clock::unix_now()
-                ],
-            )?;
-            Ok(())
+        .transaction("deployment_import_refused_audit", |tx| {
+            let actor = actor.clone();
+            let deployment = deployment.clone();
+            let reason = reason.clone();
+            let tenant_id = tenant_id.clone();
+            Box::pin(async move {
+                let audit_id = IdKind::Audit.generate();
+                let now = crate::clock::unix_now();
+                let data = json!({ "reason": reason });
+                sqlx::query(
+                    "INSERT INTO trellis_platform.security_audit ( \
+                         audit_id, tenant_id, actor_principal_id, kind, target_id, data_json, \
+                         created_at \
+                     ) \
+                     VALUES ($1, $2, $3, 'deployment.importRefused', $4, $5, $6)",
+                )
+                .bind(&audit_id)
+                .bind(&tenant_id)
+                .bind(&actor)
+                .bind(&deployment)
+                .bind(&data)
+                .bind(now)
+                .execute(tx.conn())
+                .await?;
+                tx.pending_audit.push(PendingAuditEvent {
+                    audit_id,
+                    actor_principal_id: Some(actor),
+                    kind: "deployment.importRefused".to_owned(),
+                    target_id: deployment,
+                    created_at: now,
+                });
+                Ok(())
+            })
         })
         .await;
     if let Err(audit) = recorded {

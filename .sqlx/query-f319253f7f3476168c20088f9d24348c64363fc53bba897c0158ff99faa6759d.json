@@ -1,0 +1,66 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT field, generation, matched_key, matched_at\n            FROM trellis_webhooks.webhook_secret_matches\n            WHERE tenant_id = $1 AND deployment_id = $2 AND endpoint = $3\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "field",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_webhooks.webhook_secret_matches",
+            "name": "field"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_webhooks.webhook_secret_matches",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "matched_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_webhooks.webhook_secret_matches",
+            "name": "matched_key"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "matched_at",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_webhooks.webhook_secret_matches",
+            "name": "matched_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f319253f7f3476168c20088f9d24348c64363fc53bba897c0158ff99faa6759d"
+}

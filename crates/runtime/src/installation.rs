@@ -633,7 +633,7 @@ fn prepare_generated_tls(
     Ok(())
 }
 
-fn generated_ca_name(config: &RuntimeConfig) -> String {
+pub(crate) fn generated_ca_name(config: &RuntimeConfig) -> String {
     format!(
         "{} development CA",
         config.instance_name.as_deref().unwrap_or("Trellis")
@@ -641,7 +641,7 @@ fn generated_ca_name(config: &RuntimeConfig) -> String {
 }
 
 /// The hosts of the Trellis and Console origins.
-fn generated_hosts(config: &RuntimeConfig) -> Vec<String> {
+pub(crate) fn generated_hosts(config: &RuntimeConfig) -> Vec<String> {
     let mut hosts = Vec::new();
     for origin in [
         config

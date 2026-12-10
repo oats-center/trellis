@@ -1,7 +1,4 @@
-//! Backend-neutral async repository seam for the events projection store.
-//!
-//! SQLite ([`EventsStore`]) is the sole implementation in this release;
-//! future PostgreSQL backends implement this trait without changing callers.
+//! Async repository seam for the PostgreSQL events projection store.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -66,32 +63,15 @@ pub trait EventsRepository: Send + Sync {
 
 impl EventsRepository for EventsStore {
     fn projection_id(&self) -> RepoFuture<'_, String> {
-        let store = self.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || EventsStore::projection_id(&store))
-                .await
-                .map_err(|_| EventsStoreError::Poisoned)?
-        })
+        Box::pin(EventsStore::projection_id(self))
     }
 
     fn insert_event<'a>(&'a self, event: &'a ProjectedEvent) -> RepoFuture<'a, ()> {
-        let store = self.clone();
-        let event = event.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || EventsStore::insert_event(&store, &event))
-                .await
-                .map_err(|_| EventsStoreError::Poisoned)?
-        })
+        Box::pin(EventsStore::insert_event(self, event))
     }
 
     fn query_events<'a>(&'a self, filter: &'a EventsFilter) -> RepoFuture<'a, (Vec<Value>, u64)> {
-        let store = self.clone();
-        let filter = filter.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || EventsStore::query_events(&store, &filter))
-                .await
-                .map_err(|_| EventsStoreError::Poisoned)?
-        })
+        Box::pin(EventsStore::query_events(self, filter))
     }
 
     fn inspect_event<'a>(
@@ -99,15 +79,7 @@ impl EventsRepository for EventsStore {
         event_id: Option<&'a str>,
         stream_sequence: Option<u64>,
     ) -> RepoFuture<'a, Option<Value>> {
-        let store = self.clone();
-        let event_id = event_id.map(str::to_owned);
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                EventsStore::inspect_event(&store, event_id.as_deref(), stream_sequence)
-            })
-            .await
-            .map_err(|_| EventsStoreError::Poisoned)?
-        })
+        Box::pin(EventsStore::inspect_event(self, event_id, stream_sequence))
     }
 
     fn metrics<'a>(
@@ -115,24 +87,11 @@ impl EventsRepository for EventsStore {
         window: Option<(i64, i64, i64)>,
         resource_id: Option<&'a str>,
     ) -> RepoFuture<'a, Value> {
-        let store = self.clone();
-        let resource_id = resource_id.map(str::to_owned);
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                EventsStore::metrics(&store, window, resource_id.as_deref())
-            })
-            .await
-            .map_err(|_| EventsStoreError::Poisoned)?
-        })
+        Box::pin(EventsStore::metrics(self, window, resource_id))
     }
 
     fn dead_letters_by_resource(&self) -> RepoFuture<'_, HashMap<String, u64>> {
-        let store = self.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || EventsStore::dead_letters_by_resource(&store))
-                .await
-                .map_err(|_| EventsStoreError::Poisoned)?
-        })
+        Box::pin(EventsStore::dead_letters_by_resource(self))
     }
 
     fn query_dead_letters<'a>(
@@ -142,51 +101,25 @@ impl EventsRepository for EventsStore {
         cursor: Option<&'a str>,
         limit: u64,
     ) -> RepoFuture<'a, Value> {
-        let store = self.clone();
-        let resource_id = resource_id.map(str::to_owned);
-        let states = states.to_vec();
-        let cursor = cursor.map(str::to_owned);
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                EventsStore::query_dead_letters(
-                    &store,
-                    resource_id.as_deref(),
-                    &states,
-                    cursor.as_deref(),
-                    limit,
-                )
-            })
-            .await
-            .map_err(|_| EventsStoreError::Poisoned)?
-        })
+        Box::pin(EventsStore::query_dead_letters(
+            self,
+            resource_id,
+            states,
+            cursor,
+            limit,
+        ))
     }
 
     fn inspect_dead_letter<'a>(&'a self, id: &'a str) -> RepoFuture<'a, Option<Value>> {
-        let store = self.clone();
-        let id = id.to_owned();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || EventsStore::inspect_dead_letter(&store, &id))
-                .await
-                .map_err(|_| EventsStoreError::Poisoned)?
-        })
+        Box::pin(EventsStore::inspect_dead_letter(self, id))
     }
 
     fn diagnostics(&self) -> RepoFuture<'_, Value> {
-        let store = self.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || EventsStore::diagnostics(&store))
-                .await
-                .map_err(|_| EventsStoreError::Poisoned)?
-        })
+        Box::pin(EventsStore::diagnostics(self))
     }
 
     fn telemetry_snapshot(&self) -> RepoFuture<'_, DlqTelemetrySnapshot> {
-        let store = self.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || EventsStore::telemetry_snapshot(&store))
-                .await
-                .map_err(|_| EventsStoreError::Poisoned)?
-        })
+        Box::pin(EventsStore::telemetry_snapshot(self))
     }
 }
 

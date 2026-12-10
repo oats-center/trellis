@@ -1,6 +1,6 @@
 //! Browser-only upstream redirects, bound to the isolated portal's guest cookie.
 
-use super::with_store;
+use super::super::postgres::AuthError;
 use super::{
     http::{cookie_response, error, fields, portal_cookie},
     oidc::{ProviderSnapshot, UpstreamFlow},
@@ -19,6 +19,7 @@ use openidconnect::{
     PkceCodeVerifier, Scope,
 };
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::Arc;
 use trellis_protocol::model::IdKind;
 
@@ -44,8 +45,6 @@ impl Refusal {
         description: &str,
         from_provider: bool,
     ) -> Self {
-        // Provider text is shown as plain text; bound it and drop control
-        // characters so it stays one readable line.
         let clean = |text: &str, limit: usize| -> String {
             text.chars()
                 .filter(|character| !character.is_control())
@@ -112,58 +111,76 @@ pub(super) async fn sign_in(
     let page = transaction.clone().or(review);
     let cookies = portal_cookie(headers, "__Host-trellis-portal")
         .zip(portal_cookie(headers, "__Host-trellis-portal-csrf"));
-    let portal = engine.portal_authority().clone();
-    let result = with_store(engine, move |store| {
-        let now = crate::clock::unix_now();
-        let session = cookies
-            .and_then(|(cookie, csrf)| portal.portal_session_identity(&cookie, &csrf, now).ok());
-        let sign_up = match &transaction {
-            Some(transaction) => Some(store.authorization_sign_up(transaction, now)?),
-            None => None,
-        };
-        store.authority.read(|connection| {
-            let settings = super::super::sign_in::read(connection)?;
-            let mut statement = connection.prepare(
-                "SELECT provider_id,display_name \
-                FROM auth_oidc_providers \
-                WHERE state='active' \
-                ORDER BY display_name,provider_id",
-            )?;
-            let providers = statement
-                .query_map([], |row| {
-                    Ok(json!({
-                        "providerId": row.get::<_, String>(0)?,
-                        "displayName": row.get::<_, String>(1)?
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let names = connection
-                .prepare("SELECT provider_id,display_name FROM auth_oidc_providers")?
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
-            Ok((
-                json!({
-                    "localIdentity": settings.local_users,
-                    "passwordMinLength": settings.password_min_length.0,
-                    "providers": providers,
-                    "signUp": {
-                        "password": sign_up.as_ref().is_some_and(|sign_up| sign_up.password),
-                        "providers": sign_up.as_ref().is_some_and(|sign_up| sign_up.providers)
-                            && !providers.is_empty(),
-                    },
-                }),
-                session,
-                names,
-            ))
-        })
-    })
-    .await;
-    let (mut sign_in, session, names) = result
+    let store = engine.server.store();
+    let now = crate::clock::unix_now();
+    let session = match cookies {
+        Some((cookie, csrf)) => store
+            .authority
+            .portal_session_identity(&cookie, &csrf, now)
+            .await
+            .ok(),
+        None => None,
+    };
+    let sign_up = match &transaction {
+        Some(transaction) => match store.authorization_sign_up(transaction, now).await {
+            Ok(su) => Some(su),
+            Err(cause) => {
+                crate::http_failure::record("could not read the sign-in methods", cause);
+                return None;
+            }
+        },
+        None => None,
+    };
+    let mut conn = store
+        .authority
+        .pool()
+        .acquire()
+        .await
         .map_err(|cause| crate::http_failure::record("could not read the sign-in methods", cause))
         .ok()?;
-    let now = crate::clock::unix_now();
+    let settings = super::super::sign_in::read(&mut conn)
+        .await
+        .map_err(|cause| crate::http_failure::record("could not read the sign-in methods", cause))
+        .ok()?;
+    let active_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT provider_id, display_name \
+         FROM trellis_platform.oidc_providers \
+         WHERE state = 'active' \
+         ORDER BY display_name, provider_id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|cause| crate::http_failure::record("could not read the sign-in methods", cause))
+    .ok()?;
+    let providers: Vec<_> = active_rows
+        .into_iter()
+        .map(|(provider_id, display_name)| {
+            json!({
+                "providerId": provider_id,
+                "displayName": display_name,
+            })
+        })
+        .collect();
+    let all_rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT provider_id, display_name FROM trellis_platform.oidc_providers")
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|cause| {
+                crate::http_failure::record("could not read the sign-in methods", cause)
+            })
+            .ok()?;
+    let names: HashMap<String, String> = all_rows.into_iter().collect();
+
+    let mut sign_in = json!({
+        "localIdentity": settings.local_users,
+        "passwordMinLength": settings.password_min_length.0,
+        "providers": providers,
+        "signUp": {
+            "password": sign_up.as_ref().is_some_and(|sign_up| sign_up.password),
+            "providers": sign_up.as_ref().is_some_and(|sign_up| sign_up.providers)
+                && !providers.is_empty(),
+        },
+    });
     let refusal = session.zip(page).and_then(|key| {
         let refusals = engine.upstream_refusals.lock().ok()?;
         let refusal = refusals
@@ -208,15 +225,9 @@ pub(super) async fn start(
         return error(ErrorCode::AccessDenied);
     };
     let now = crate::clock::unix_now();
-    let authority = engine.server.store().authority.clone();
-    let portal = engine.portal_authority().clone();
-    let (session_cookie, session_csrf) = (cookie.clone(), csrf.clone());
-    let session = match super::super::blocking({
-        let portal = Arc::clone(&portal);
-        move || portal.portal_session_identity(&session_cookie, &session_csrf, now)
-    })
-    .await
-    {
+    let store = engine.server.store();
+    let authority = &store.authority;
+    let session = match authority.portal_session_identity(&cookie, &csrf, now).await {
         Ok(session) => session,
         Err(cause) => {
             return error(super::http::denied_or_failed(
@@ -232,7 +243,7 @@ pub(super) async fn start(
         {
             return error(ErrorCode::InvalidRequest);
         }
-        if portal.portal_login(&cookie, &csrf, now).is_ok() {
+        if authority.portal_login(&cookie, &csrf, now).await.is_ok() {
             return Redirect::to(&format!("/device-enrollment?reviewId={review}")).into_response();
         }
         (review.clone(), now + 300, "device-review".to_owned(), None)
@@ -242,15 +253,9 @@ pub(super) async fn start(
         {
             return error(ErrorCode::InvalidRequest);
         }
-        let (link_token, cookie, csrf, provider) = (
-            token.clone(),
-            cookie.clone(),
-            csrf.clone(),
-            provider.clone(),
-        );
-        let action = match with_store(&engine, move |store| {
-            super::account::link_session(store, &link_token, &cookie, &csrf, &provider, now)
-        })
+        let action = match super::account::link_session(
+            store, token, &cookie, &csrf, &provider, now,
+        )
         .await
         {
             Ok(action) => action,
@@ -281,27 +286,13 @@ pub(super) async fn start(
         }) else {
             return error(ErrorCode::InvalidRequest);
         };
-        let (flow_transaction, flow_session) = (transaction.clone(), session.clone());
-        let (login_cookie, login_csrf) = (cookie.clone(), csrf.clone());
-        let portal_login = Arc::clone(&portal);
-        let found = with_store(&engine, move |store| {
-            let authorization = store
-                .authorization(&flow_transaction, &flow_session, now)
-                .map_err(|_| ErrorCode::InvalidRequest)?;
-            let signed_in = portal_login
-                .portal_login(&login_cookie, &login_csrf, now)
-                .is_ok();
-            Ok((authorization, signed_in))
-        })
-        .await;
-        let authorization = match found {
-            Ok((_, true)) => {
-                return Redirect::to(&format!("/consent?transaction={transaction}"))
-                    .into_response();
-            }
-            Ok((authorization, false)) => authorization,
-            Err(code) => return error(code),
+        let authorization = match store.authorization(transaction, &session, now).await {
+            Ok(authorization) => authorization,
+            Err(_) => return error(ErrorCode::InvalidRequest),
         };
+        if authority.portal_login(&cookie, &csrf, now).await.is_ok() {
+            return Redirect::to(&format!("/consent?transaction={transaction}")).into_response();
+        }
         // A device sign-in has no app yet: its code comes after the sign-in.
         let client_id = match &authorization.request {
             super::portal::ConsentRequest::Device {
@@ -319,9 +310,6 @@ pub(super) async fn start(
             None,
         )
     };
-    // A server failure from here sends the browser back to the page it signed
-    // in from, which names the failure's reference. An account link has no
-    // such page.
     let page = match &review {
         Some(review) => format!("/device-enrollment?reviewId={review}&error=upstream_login_failed"),
         None => format!("/login?transaction={transaction}&error=upstream_login_failed"),
@@ -343,14 +331,9 @@ pub(super) async fn start(
         );
         refuse(&engine, refusal_key.clone(), refusal, &page)
     };
-    let selected = provider.clone();
-    let configured = match with_store(&engine, move |store| {
-        store.authority.upstream_provider(&selected)
-    })
-    .await
-    {
+    let configured = match authority.upstream_provider(&provider).await {
         Ok(provider) => provider,
-        Err(cause) if !matches!(cause, super::super::AuthError::Denied) => {
+        Err(cause) if !matches!(cause, AuthError::Denied) => {
             return failed(
                 "provider_unreadable",
                 format!("could not read OIDC provider {provider}"),
@@ -397,9 +380,7 @@ pub(super) async fn start(
             )
         }
     };
-    let secret = match engine
-        .server
-        .store()
+    let secret = match store
         .upstream_client_secret(&snapshot.identity.provider_id, configured.secret.as_deref())
     {
         Ok(secret) => secret,
@@ -435,9 +416,6 @@ pub(super) async fn start(
             Nonce::new_random,
         )
         .set_pkce_challenge(challenge);
-    // Linking must prove the provider account now. A browser that signed out
-    // gets the provider's configured prompt, so its session does not sign the
-    // person straight back in, unless this provider already refused it.
     let cookies = || {
         headers
             .get_all(axum::http::header::COOKIE)
@@ -459,7 +437,6 @@ pub(super) async fn start(
     } else if let Some(prompt) = sign_out_prompt {
         request = request.add_extra_param("prompt", prompt);
     }
-    // Put refuses the names Auth sets itself.
     for parameter in configured.authorization_parameters {
         request = request.add_extra_param(parameter.name, parameter.value);
     }
@@ -485,11 +462,9 @@ pub(super) async fn start(
         request_id: trellis_protocol::model::IdKind::Request.generate(),
         sign_out_prompt: sign_out_prompt.map(str::to_owned),
     };
-    let state = state.secret().clone();
-    if let Err(cause) = with_store(&engine, move |store| {
-        store.store_upstream(&state, &flow, &client_id)
-    })
-    .await
+    if let Err(cause) = store
+        .store_upstream(state.secret(), &flow, &client_id)
+        .await
     {
         return failed(
             "sign_in_unsaved",
@@ -522,34 +497,31 @@ pub(super) async fn callback(
         return error(ErrorCode::AccessDenied);
     };
     let now = crate::clock::unix_now();
-    let authority = engine.server.store().authority.clone();
-    let portal = engine.portal_authority().clone();
-    let (session_cookie, session_csrf, state) = (cookie.clone(), csrf.clone(), state.clone());
-    let flow = match with_store(&engine, move |store| {
-        let session = portal
-            .portal_session_identity(&session_cookie, &session_csrf, now)
-            .map_err(|cause| {
-                super::http::denied_or_failed("could not read the Portal session", cause)
-            })?;
-        let flow = store
-            .take_upstream(&state, &session, now)
-            .map_err(|_| ErrorCode::InvalidRequest)?;
-        // Account links and device approvals have no authorization to resume.
-        if flow.account_token.is_none()
-            && flow.device_review.is_none()
-            && store
-                .authorization(&flow.authorization_transaction, &session, now)
-                .is_err()
-        {
-            return Err(ErrorCode::InvalidRequest);
+    let store = engine.server.store();
+    let authority = &store.authority;
+    let session = match authority.portal_session_identity(&cookie, &csrf, now).await {
+        Ok(session) => session,
+        Err(cause) => {
+            return error(super::http::denied_or_failed(
+                "could not read the Portal session",
+                cause,
+            ))
         }
-        Ok(flow)
-    })
-    .await
-    {
-        Ok(flow) => flow,
-        Err(code) => return error(code),
     };
+    let flow = match store.take_upstream(state, &session, now).await {
+        Ok(flow) => flow,
+        Err(_) => return error(ErrorCode::InvalidRequest),
+    };
+    // Account links and device approvals have no authorization to resume.
+    if flow.account_token.is_none()
+        && flow.device_review.is_none()
+        && store
+            .authorization(&flow.authorization_transaction, &session, now)
+            .await
+            .is_err()
+    {
+        return error(ErrorCode::InvalidRequest);
+    }
     if let Some(issuer) = form
         .get("iss")
         .filter(|issuer| *issuer != &flow.provider.issuer)
@@ -562,8 +534,6 @@ pub(super) async fn callback(
         );
         return error(ErrorCode::InvalidRequest);
     }
-    // From here on, a failure sends the browser back to the page it signed
-    // in from, which shows why. An account link has no such page.
     let refusal_key = (
         flow.session_id.clone(),
         flow.device_review
@@ -595,8 +565,6 @@ pub(super) async fn callback(
         refuse(&engine, refusal_key.clone(), refusal, &return_to)
     };
     if let Some(reason) = form.get("error") {
-        // The provider's own refusal, such as a client it doesn't recognize,
-        // a redirect URL it wasn't given, or the person cancelling.
         let description = form.get("error_description").map_or("", String::as_str);
         tracing::warn!(
             provider_id = %flow.provider.provider_id,
@@ -604,10 +572,6 @@ pub(super) async fn callback(
             description,
             "OIDC provider refused the sign-in"
         );
-        // A provider that cannot honour the prompt sent after a sign-out would
-        // refuse every retry the same way, so this browser stops sending it to
-        // that provider and the person learns which setting to change. The
-        // sign-out marker stays, so other providers still get their prompt.
         let rejected_prompt = flow.sign_out_prompt.as_deref().filter(|_| {
             matches!(
                 reason.as_str(),
@@ -627,8 +591,6 @@ pub(super) async fn callback(
             description.chars().take(90).collect::<String>()
         );
         let mut response = refused(ErrorCode::AccessDenied, reason, explained.trim_end(), true);
-        // Provider ids are ULIDs, so the list needs no escaping. It only has an
-        // effect while the sign-out marker is present.
         let mut providers = headers
             .get_all(axum::http::header::COOKIE)
             .iter()
@@ -669,11 +631,9 @@ pub(super) async fn callback(
     else {
         return error(ErrorCode::InvalidRequest);
     };
-    let selected = flow.provider.provider_id.clone();
-    let configured = match with_store(&engine, move |store| {
-        store.authority.upstream_provider(&selected)
-    })
-    .await
+    let configured = match authority
+        .upstream_provider(&flow.provider.provider_id)
+        .await
     {
         Ok(configured) => configured,
         Err(cause) => {
@@ -705,9 +665,7 @@ pub(super) async fn callback(
             false,
         );
     }
-    let secret = match engine
-        .server
-        .store()
+    let secret = match store
         .upstream_client_secret(&flow.provider.provider_id, configured.secret.as_deref())
     {
         Ok(secret) => secret,
@@ -822,8 +780,6 @@ pub(super) async fn callback(
         Ok(tokens) => tokens,
         Err(cause) => {
             return match &cause {
-                // The provider's own refusal. A wrong client secret shows here
-                // as `invalid_client`.
                 openidconnect::RequestTokenError::ServerResponse(response) => {
                     tracing::warn!(
                         provider_id = %flow.provider.provider_id,
@@ -839,8 +795,6 @@ pub(super) async fn callback(
                         true,
                     )
                 }
-                // No answer, or one that isn't a token response: the exchange
-                // failed, and the request's log line says how.
                 _ => {
                     crate::http_failure::record(
                         format!(
@@ -863,7 +817,7 @@ pub(super) async fn callback(
         Ok(identity) => identity,
         Err(_) => {
             tracing::warn!(
-                provider_id=%flow.provider.provider_id,
+                provider_id = %flow.provider.provider_id,
                 "upstream OIDC ID token verification rejected",
             );
             return refused(
@@ -878,10 +832,8 @@ pub(super) async fn callback(
     snapshot.enrich(&mut identity, &tokens, &http).await;
     let now = crate::clock::unix_now();
     if flow.account_token.is_some() {
-        return match with_store(&engine, move |store| {
-            super::account::complete_link(store, &flow, &identity, &cookie, &csrf, now)
-        })
-        .await
+        return match super::account::complete_link(store, &flow, &identity, &cookie, &csrf, now)
+            .await
         {
             Ok(()) => {
                 super::account::html(
@@ -909,42 +861,55 @@ pub(super) async fn callback(
     let transaction = flow.authorization_transaction.clone();
     let device_review = flow.device_review.clone();
     let provider_id = flow.provider.provider_id.clone();
-    let (login_csrf, login_cookie) = (csrf.clone(), replacement.clone());
-    match with_store(&engine, move |store| {
-        // Device enrollment has no app whose sign-up settings could apply.
-        let sign_up = flow.device_review.is_none()
-            && store
-                .authorization_sign_up(&flow.authorization_transaction, now)?
-                .providers;
-        let principal = sign_up.then(|| IdKind::User.generate());
-        if let Some(principal) = &principal {
-            // A Device Code sign-in learns its app only from the code, so it
-            // records the account it may create here for the code step to
-            // check. A provider account already linked keeps its own account,
-            // which this principal then never names.
-            store
-                .note_device_sign_up(
-                    &flow.authorization_transaction,
-                    &flow.session_id,
-                    super::portal::DeviceSignUp {
-                        principal_id: principal.clone(),
-                        method: super::portal::SignUpMethod::Provider,
-                    },
-                    now,
-                )
-                .map_err(|_| super::super::AuthError::Unavailable)?;
+
+    let sign_up = if flow.device_review.is_none() {
+        match store
+            .authorization_sign_up(&flow.authorization_transaction, now)
+            .await
+        {
+            Ok(su) => su.providers,
+            Err(cause) => {
+                tracing::warn!(%provider_id, error = %cause, "could not check sign-up settings");
+                false
+            }
         }
-        store.authority.portal_upstream_login(
+    } else {
+        false
+    };
+    let principal = sign_up.then(|| IdKind::User.generate());
+    if let Some(principal) = &principal {
+        if store
+            .note_device_sign_up(
+                &flow.authorization_transaction,
+                &flow.session_id,
+                super::portal::DeviceSignUp {
+                    principal_id: principal.clone(),
+                    method: super::portal::SignUpMethod::Provider,
+                },
+                now,
+            )
+            .await
+            .is_err()
+        {
+            return refused(
+                ErrorCode::AccessDenied,
+                "sign_in_expired",
+                "This sign-in expired or was already finished. Start again.",
+                false,
+            );
+        }
+    }
+    match authority
+        .portal_upstream_login(
             &flow,
             &identity,
             &cookie,
-            &login_csrf,
-            &login_cookie,
+            &csrf,
+            &replacement,
             principal.as_deref(),
             now,
         )
-    })
-    .await
+        .await
     {
         Ok(login) => {
             let mut response = cookie_response(
@@ -957,8 +922,6 @@ pub(super) async fn callback(
                 })
                 .into_response(),
             );
-            // The provider has just signed the person in, so later sign-ins
-            // may reuse its session again.
             for cleared in [
                 "__Host-trellis-portal-reauth=; Path=/; Secure; HttpOnly; SameSite=Lax; \
                 Max-Age=0",
@@ -979,14 +942,14 @@ pub(super) async fn callback(
                 "upstream OIDC linked-account login rejected",
             );
             match cause {
-                super::super::AuthError::NotFound(_) => refused(
+                AuthError::NotFound(_) => refused(
                     ErrorCode::AccessDenied,
                     "no_linked_account",
                     "No Trellis account is linked to this provider account. Sign in another \
                     way, then link the provider from your account page.",
                     false,
                 ),
-                super::super::AuthError::Conflict(_) => refused(
+                AuthError::Conflict(_) => refused(
                     ErrorCode::AccessDenied,
                     "provider_changed",
                     "The provider or OIDC sign-in was changed or turned off during the \

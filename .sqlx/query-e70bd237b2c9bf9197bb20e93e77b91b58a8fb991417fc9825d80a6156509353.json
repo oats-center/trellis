@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            DELETE FROM trellis_health.health_status_intervals\n            WHERE tenant_id = $1 AND ended_at_ns IS NOT NULL AND ended_at_ns < $2\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e70bd237b2c9bf9197bb20e93e77b91b58a8fb991417fc9825d80a6156509353"
+}

@@ -13,9 +13,11 @@ use trellis_protocol::{ApiSurfaceKind, PermissionAction};
 use trellis_rs::service::{RequestContext, ServerError};
 use trellis_runtime_apis::apis::trellis_events_v1 as events;
 
+use crate::leases::LeaseManager;
+use crate::ownership::run_leased_singleton;
 use crate::shutdown::StopHandle;
 use crate::supervisor::{RuntimeContext, RuntimeError, SubsystemHandle};
-use crate::{StorageBackend, SubsystemName};
+use crate::SubsystemName;
 
 #[derive(Clone)]
 pub(crate) struct ConsumerBindingReader {
@@ -120,28 +122,23 @@ fn events_forbidden(message: impl Into<String>) -> ServerError {
 }
 
 pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, RuntimeError> {
-    let owner = context.owner(crate::ownership::OwnerGroup::Events)?;
-    let StorageBackend::Sqlite(storage) = context
-        .config
-        .events_storage_backend()
-        .map_err(RuntimeError::Config)?;
-    // Another process can hold the database's lock while the server starts,
-    // such as a backup or an operator's query; startup waits for it.
-    let events_path = storage.path.clone();
-    let events_busy_timeout = storage.busy_timeout();
-    let store =
-        crate::supervisor::until_stored_blocking(context.stopping(), "Events startup", move || {
-            EventsStore::open(&events_path, events_busy_timeout)
-        })
-        .await?;
+    let store = EventsStore::new(
+        context.pool.clone(),
+        trellis_events_runtime::DEFAULT_TENANT_ID,
+    );
+    store
+        .projection_id()
+        .await
+        .map_err(|e| RuntimeError::Nats(e.to_string()))?;
     start_inner(
         store,
+        trellis_events_runtime::DEFAULT_TENANT_ID.to_string(),
         context.trellis_nats.clone(),
+        context.leases.clone(),
         context.config.clone(),
         context
             .live_providers
             .receiver(crate::platform::LiveProviderRole::Events),
-        Some(owner),
         Some(Arc::clone(&context.tenant_cells)),
         StopHandle::new(),
     )
@@ -151,20 +148,27 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
 
 pub(crate) async fn start_for_cell(
     store: EventsStore,
+    tenant_id: String,
     nats: async_nats::Client,
+    leases: LeaseManager,
     config: crate::RuntimeConfig,
     live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
     stop: StopHandle,
 ) -> Result<(SubsystemHandle, Arc<trellis_rs::service::Router>), RuntimeError> {
-    start_inner(store, nats, config, live_owner, None, None, stop).await
+    start_inner(
+        store, tenant_id, nats, leases, config, live_owner, None, stop,
+    )
+    .await
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn start_inner(
     store: EventsStore,
+    tenant_id: String,
     nats: async_nats::Client,
+    leases: LeaseManager,
     config: crate::RuntimeConfig,
     live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
-    owner: Option<crate::ownership::OwnerContext>,
     tenant_cells: Option<Arc<std::sync::RwLock<Option<crate::tenant_cells::TenantCells>>>>,
     stop: StopHandle,
 ) -> Result<(SubsystemHandle, Arc<trellis_rs::service::Router>), RuntimeError> {
@@ -528,31 +532,12 @@ async fn start_inner(
     .register(&mut console_router);
     let console_router = Arc::new(console_router);
     let consumer_runtime = events_runtime.clone();
-    let mut projector = start_events_projector(events_runtime, store.clone(), event_verifier)
-        .await
-        .map_err(runtime_error)?;
-    let mut dead_letter_projector = start_dead_letter_projector(nats.clone(), store.clone())
-        .await
-        .map_err(runtime_error)?;
-    let retention_store = store.clone();
-    let retention_journal = journal.clone();
     let history = crate::resources::days(config.events_history_retention_days());
     let dead_letter_days = crate::resources::days(config.dead_letter_retention_days());
-    let mut replay_dispatcher = start_replay_dispatcher(nats.clone(), journal)
-        .await
-        .map_err(runtime_error)?;
     let sampler_store = store.clone();
-    let mut advisories = start_exhaustion_advisory_loop(
-        nats,
-        crate::resources::JOBS_ADVISORIES_STREAM,
-        delivery,
-        store,
-    )
-    .await
-    .map_err(runtime_error)?;
+    let projector_key = format!("projector.events.{tenant_id}");
     let join = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        let _owner = owner;
-        let _samplers = crate::telemetry::snapshots::SamplerOwner::start(vec![
+        let samplers = crate::telemetry::snapshots::SamplerOwner::start(vec![
             Box::pin(crate::telemetry::snapshots::run_events_sampler(
                 sampler_store.clone(),
                 task_stop.clone(),
@@ -560,35 +545,114 @@ async fn start_inner(
             Box::pin(crate::telemetry::snapshots::run_consumer_sampler(
                 consumer_runtime,
                 consumer_telemetry,
-                sampler_store.clone(),
+                sampler_store,
                 task_stop.clone(),
             )),
         ]);
-        // Retention failures are retried on the next pass; they never stop
-        // recording.
-        let retention_loop = async move {
-            let mut ticks = tokio::time::interval(RETENTION_INTERVAL);
-            loop {
-                ticks.tick().await;
-                match trellis_events_runtime::apply_retention(
-                    &retention_store,
-                    &retention_journal,
-                    history,
-                    dead_letter_days,
-                )
-                .await
-                {
-                    Ok(pass) if pass != Default::default() => tracing::info!(
-                        events = pass.events,
-                        dead_letters = pass.dead_letters,
-                        "removed Events history past its retention"
-                    ),
-                    Ok(_) => {}
-                    Err(error) => tracing::warn!(%error, "retrying Events retention"),
+
+        let projector_stop = task_stop.clone();
+        let projector_task = tokio::spawn(async move {
+            run_leased_singleton(leases, projector_key, projector_stop, |lease_stop| {
+                let events_runtime = events_runtime.clone();
+                let nats = nats.clone();
+                let store = store.clone();
+                let event_verifier = Arc::clone(&event_verifier);
+                let journal = journal.clone();
+                let delivery = delivery.clone();
+                async move {
+                    let mut projector =
+                        start_events_projector(events_runtime, store.clone(), event_verifier)
+                            .await
+                            .map_err(runtime_error)?;
+                    let mut dead_letter_projector =
+                        match start_dead_letter_projector(nats.clone(), store.clone()).await {
+                            Ok(handle) => handle,
+                            Err(error) => {
+                                projector.stop().await;
+                                return Err(runtime_error(error));
+                            }
+                        };
+                    let mut replay_dispatcher =
+                        match start_replay_dispatcher(nats.clone(), journal.clone()).await {
+                            Ok(handle) => handle,
+                            Err(error) => {
+                                dead_letter_projector.stop().await;
+                                projector.stop().await;
+                                return Err(runtime_error(error));
+                            }
+                        };
+                    let mut advisories = match start_exhaustion_advisory_loop(
+                        nats,
+                        crate::resources::JOBS_ADVISORIES_STREAM,
+                        delivery,
+                        store.clone(),
+                    )
+                    .await
+                    {
+                        Ok(handle) => handle,
+                        Err(error) => {
+                            replay_dispatcher.stop().await;
+                            dead_letter_projector.stop().await;
+                            projector.stop().await;
+                            return Err(runtime_error(error));
+                        }
+                    };
+                    let retention_store = store;
+                    let retention_journal = journal;
+                    let retention_loop = async move {
+                        let mut ticks = tokio::time::interval(RETENTION_INTERVAL);
+                        loop {
+                            ticks.tick().await;
+                            match trellis_events_runtime::apply_retention(
+                                &retention_store,
+                                &retention_journal,
+                                history,
+                                dead_letter_days,
+                            )
+                            .await
+                            {
+                                Ok(pass) if pass != Default::default() => tracing::info!(
+                                    events = pass.events,
+                                    dead_letters = pass.dead_letters,
+                                    "removed Events history past its retention"
+                                ),
+                                Ok(_) => {}
+                                Err(error) => tracing::warn!(%error, "retrying Events retention"),
+                            }
+                        }
+                    };
+                    tokio::pin!(retention_loop);
+                    let result = tokio::select! {
+                        biased;
+                        () = lease_stop.stopped() => Ok(()),
+                        () = &mut retention_loop => Ok(()),
+                        result = projector.wait() => match result {
+                            Ok(()) => Err(RuntimeError::Nats("Events projector loop exited unexpectedly".into())),
+                            Err(error) => Err(runtime_error(error)),
+                        },
+                        result = dead_letter_projector.wait() => match result {
+                            Ok(()) => Err(RuntimeError::Nats("dead-letter projector loop exited unexpectedly".into())),
+                            Err(error) => Err(runtime_error(error)),
+                        },
+                        result = replay_dispatcher.wait() => match result {
+                            Ok(()) => Err(RuntimeError::Nats("replay dispatcher loop exited unexpectedly".into())),
+                            Err(error) => Err(runtime_error(error)),
+                        },
+                        result = advisories.wait() => match result {
+                            Ok(()) => Err(RuntimeError::Nats("Consumer advisory loop exited unexpectedly".into())),
+                            Err(error) => Err(runtime_error(error)),
+                        },
+                    };
+                    projector.stop().await;
+                    dead_letter_projector.stop().await;
+                    replay_dispatcher.stop().await;
+                    advisories.stop().await;
+                    result
                 }
-            }
-        };
-        tokio::pin!(retention_loop);
+            })
+            .await;
+        });
+
         let api_stop = task_stop.clone();
         let api_loop = async move {
             let mut live_owner = live_owner;
@@ -616,49 +680,13 @@ async fn start_inner(
             tokio::select! {
                 biased;
                 () = task_stop.stopped() => Ok(()),
-                () = &mut retention_loop => Ok(()),
                 result = &mut api_loop => result.map_err(runtime_error),
-                result = projector.wait() => {
-                    match result {
-                        Ok(()) => Err(RuntimeError::Nats(
-                            "Events projector loop exited unexpectedly".to_string(),
-                        )),
-                        Err(error) => Err(runtime_error(error)),
-                    }
-                },
-                result = dead_letter_projector.wait() => {
-                    match result {
-                        Ok(()) => Err(RuntimeError::Nats(
-                            "dead-letter projector loop exited unexpectedly".to_owned(),
-                        )),
-                        Err(error) => Err(runtime_error(error)),
-                    }
-                },
-                result = replay_dispatcher.wait() => {
-                    match result {
-                        Ok(()) => Err(RuntimeError::Nats(
-                            "replay dispatcher loop exited unexpectedly".to_owned(),
-                        )),
-                        Err(error) => Err(runtime_error(error)),
-                    }
-                },
-                result = advisories.wait() => {
-                    match result {
-                        Ok(()) => Err(RuntimeError::Nats(
-                            "Consumer advisory loop exited unexpectedly".to_owned(),
-                        )),
-                        Err(error) => Err(runtime_error(error)),
-                    }
-                },
             }
         };
         task_stop.stop();
+        let _ = projector_task.await;
         // Telemetry samplers own their tasks and never own business lifetime.
-        _samplers.stop().await;
-        projector.stop().await;
-        dead_letter_projector.stop().await;
-        replay_dispatcher.stop().await;
-        advisories.stop().await;
+        samplers.stop().await;
         result
     }));
 

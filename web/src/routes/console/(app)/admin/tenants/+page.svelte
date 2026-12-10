@@ -4,12 +4,19 @@
   import { getTrellis } from "$lib/trellis";
   import { getConsoleAuthority } from "$lib/console/authority.svelte.ts";
   import { getTenantController } from "$lib/console/tenant.svelte.ts";
+  import {
+    BYTE_QUOTA_UNITS,
+    decomposeByteQuota,
+    parseByteQuota,
+    parseCountQuota,
+    type ByteQuotaUnit,
+  } from "$lib/console/tenant.ts";
+  import { traverseAll } from "$lib/console/paging.ts";
   import { canPerform } from "$lib/console/operations.ts";
   import { RequestScope } from "$lib/console/request_scope.ts";
   import { projectConsoleError } from "$lib/console/display_value.ts";
   import { formatDate } from "$lib/format";
   import ConfirmationModal from "$lib/components/ConfirmationModal.svelte";
-  import CopyButton from "$lib/components/CopyButton.svelte";
   import DataTable from "$lib/components/DataTable.svelte";
   import EmptyState from "$lib/components/EmptyState.svelte";
   import Icon from "$lib/components/Icon.svelte";
@@ -20,12 +27,11 @@
   import { newId } from "@oatscenter/trellis";
 
   type Tenant = apis.auth.TenantsListOutput["items"][number];
+  type TenantQuotasInput = NonNullable<apis.auth.TenantsUpdateInput["quotas"]>;
   const trellis = getTrellis();
   const authority = getConsoleAuthority();
   const tenantController = getTenantController();
   const scope = new RequestScope("tenants");
-
-  const MIB = 1024n * 1024n;
 
   let tenants = $state.raw<Tenant[]>([]);
   let loading = $state(true);
@@ -37,47 +43,31 @@
   let tenantId = $state("");
   let title = $state("");
   let description = $state("");
-  let maxStorageMiB = $state("");
-  let maxMemoryMiB = $state("");
+  let maxStorageValue = $state("");
+  let maxStorageUnit = $state<ByteQuotaUnit>("MiB");
+  let maxMemoryValue = $state("");
+  let maxMemoryUnit = $state<ByteQuotaUnit>("MiB");
   let maxConnections = $state("");
   let maxStreams = $state("");
   let maxConsumers = $state("");
   let confirmationModal: ConfirmationModal | undefined = $state();
 
   const canManage = $derived(canPerform(authority.authority, "tenantsCreate"));
-  const origin = $derived(
-    typeof window !== "undefined" ? window.location.origin : "",
+  const hasAnyQuota = $derived(
+    Boolean(
+      maxStorageValue.trim() ||
+      maxMemoryValue.trim() ||
+      maxConnections.trim() ||
+      maxStreams.trim() ||
+      maxConsumers.trim(),
+    ),
   );
 
-  function endpointUrl(tenant: Tenant): string {
-    if (tenant.tenantId === "default") return origin || "/";
-    return `${origin}/t/${tenant.tenantId}`;
-  }
-
-  function parseOptionalMiB(
-    raw: string | number | null | undefined,
-  ): bigint | undefined {
-    const trimmed = String(raw ?? "").trim();
-    if (!trimmed) return undefined;
-    const num = Number(trimmed);
-    if (!Number.isFinite(num) || num <= 0) return undefined;
-    return BigInt(Math.round(num)) * MIB;
-  }
-
-  function parseOptionalPositive(
-    raw: string | number | null | undefined,
-  ): bigint | undefined {
-    const trimmed = String(raw ?? "").trim();
-    if (!trimmed) return undefined;
-    const num = Number(trimmed);
-    if (!Number.isFinite(num) || num <= 0) return undefined;
-    return BigInt(Math.round(num));
-  }
-
-  function formatBytes(bytes: number): string {
-    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  function formatBytes(bytes: bigint | number): string {
+    const raw = typeof bytes === "bigint" ? Number(bytes) : bytes;
+    if (!Number.isFinite(raw) || raw <= 0) return "0 B";
     const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let value = bytes;
+    let value = raw;
     let idx = 0;
     while (value >= 1024 && idx < units.length - 1) {
       value /= 1024;
@@ -86,36 +76,46 @@
     return `${value >= 100 || idx === 0 ? Math.round(value) : value.toFixed(1)} ${units[idx]}`;
   }
 
-  function formatMiB(bytes?: bigint | number | string): string {
-    if (bytes === undefined || bytes === null) return "";
-    try {
-      const value = typeof bytes === "bigint" ? bytes : BigInt(bytes);
-      if (value <= 0n) return "";
-      return String(Math.max(1, Math.round(Number(value) / Number(MIB))));
-    } catch {
-      return "";
-    }
+  function buildQuotas():
+    { ok: true; quotas: TenantQuotasInput } | { ok: false; error: string } {
+    const storage = parseByteQuota(
+      maxStorageValue,
+      maxStorageUnit,
+      "Max storage",
+    );
+    if (!storage.ok) return storage;
+    const memory = parseByteQuota(maxMemoryValue, maxMemoryUnit, "Max memory");
+    if (!memory.ok) return memory;
+    const connections = parseCountQuota(maxConnections, "Max connections");
+    if (!connections.ok) return connections;
+    const streams = parseCountQuota(maxStreams, "Max streams");
+    if (!streams.ok) return streams;
+    const consumers = parseCountQuota(maxConsumers, "Max consumers");
+    if (!consumers.ok) return consumers;
+    return {
+      ok: true,
+      quotas: {
+        ...(storage.value !== undefined
+          ? { maxStorageBytes: storage.value }
+          : {}),
+        ...(memory.value !== undefined ? { maxMemoryBytes: memory.value } : {}),
+        ...(connections.value !== undefined
+          ? { maxConnections: connections.value }
+          : {}),
+        ...(streams.value !== undefined ? { maxStreams: streams.value } : {}),
+        ...(consumers.value !== undefined
+          ? { maxConsumers: consumers.value }
+          : {}),
+      },
+    };
   }
 
-  function buildQuotas() {
-    const quotas = {
-      ...(parseOptionalMiB(maxStorageMiB) !== undefined
-        ? { maxStorageBytes: parseOptionalMiB(maxStorageMiB) }
-        : {}),
-      ...(parseOptionalMiB(maxMemoryMiB) !== undefined
-        ? { maxMemoryBytes: parseOptionalMiB(maxMemoryMiB) }
-        : {}),
-      ...(parseOptionalPositive(maxConnections) !== undefined
-        ? { maxConnections: parseOptionalPositive(maxConnections) }
-        : {}),
-      ...(parseOptionalPositive(maxStreams) !== undefined
-        ? { maxStreams: parseOptionalPositive(maxStreams) }
-        : {}),
-      ...(parseOptionalPositive(maxConsumers) !== undefined
-        ? { maxConsumers: parseOptionalPositive(maxConsumers) }
-        : {}),
-    };
-    return Object.keys(quotas).length > 0 ? quotas : undefined;
+  function clearQuotas(): void {
+    maxStorageValue = "";
+    maxMemoryValue = "";
+    maxConnections = "";
+    maxStreams = "";
+    maxConsumers = "";
   }
 
   async function load(): Promise<void> {
@@ -123,19 +123,18 @@
     loading = true;
     error = null;
     try {
-      const collected: Tenant[] = [];
-      let cursor: string | undefined;
-      for (let page = 0; page < 50; page += 1) {
-        const response = await trellis
-          .tenantsList({ page: { limit: 100, ...(cursor ? { cursor } : {}) } })
-          .orThrow();
-        if (!scope.isCurrent(token)) return;
-        collected.push(...response.items);
-        const next = response.page?.nextCursor;
-        if (!next || next === cursor) break;
-        cursor = next;
+      const traversed = await traverseAll(async (page) => {
+        const response = await trellis.tenantsList({ page }).orThrow();
+        return {
+          items: response.items,
+          cursor: response.page?.nextCursor,
+        };
+      });
+      if (!scope.isCurrent(token)) return;
+      if (!traversed.complete && traversed.error) {
+        error = projectConsoleError(traversed.error).message;
       }
-      tenants = collected;
+      tenants = [...traversed.items];
     } catch (cause) {
       if (scope.isCurrent(token)) error = projectConsoleError(cause).message;
     } finally {
@@ -148,8 +147,10 @@
     tenantId = "";
     title = "";
     description = "";
-    maxStorageMiB = "";
-    maxMemoryMiB = "";
+    maxStorageValue = "";
+    maxStorageUnit = "MiB";
+    maxMemoryValue = "";
+    maxMemoryUnit = "MiB";
     maxConnections = "";
     maxStreams = "";
     maxConsumers = "";
@@ -163,8 +164,12 @@
     tenantId = tenant.tenantId;
     title = tenant.title;
     description = tenant.description;
-    maxStorageMiB = formatMiB(tenant.quotas?.maxStorageBytes);
-    maxMemoryMiB = formatMiB(tenant.quotas?.maxMemoryBytes);
+    const storage = decomposeByteQuota(tenant.quotas?.maxStorageBytes);
+    maxStorageValue = storage.value;
+    maxStorageUnit = storage.unit;
+    const memory = decomposeByteQuota(tenant.quotas?.maxMemoryBytes);
+    maxMemoryValue = memory.value;
+    maxMemoryUnit = memory.unit;
     maxConnections =
       tenant.quotas?.maxConnections !== undefined
         ? String(tenant.quotas.maxConnections)
@@ -184,18 +189,25 @@
 
   async function save(): Promise<void> {
     if (busy) return;
+    const built = buildQuotas();
+    if (!built.ok) {
+      error = built.error;
+      return;
+    }
     busy = true;
     error = null;
     notice = null;
     try {
-      const quotas = buildQuotas();
+      const { quotas } = built;
       if (selected) {
+        // Always include `quotas` on update (even `{}`) so clearing fields
+        // resets quotas back to default/unlimited.
         await trellis
           .tenantsUpdate({
             tenantId: selected.tenantId,
             title: title.trim(),
             description: description.trim(),
-            ...(quotas ? { quotas } : {}),
+            quotas,
             expectedRevision: selected.revision,
             idempotencyKey: newId("idempotencyKey"),
           })
@@ -207,7 +219,7 @@
             tenantId: tenantId.trim().toLowerCase(),
             title: title.trim(),
             description: description.trim(),
-            ...(quotas ? { quotas } : {}),
+            ...(Object.keys(quotas).length > 0 ? { quotas } : {}),
             idempotencyKey: newId("idempotencyKey"),
           })
           .orThrow();
@@ -231,7 +243,7 @@
       const confirmed = await confirmationModal?.confirm({
         title: "Disable tenant?",
         message:
-          "Disabling stops this workspace's runtime cell and blocks new connections until re-enabled.",
+          "Disabling stops this workspace and blocks new connections until re-enabled.",
         confirmLabel: "Disable tenant",
         targetLabel: "Tenant",
         targetName: tenant.title,
@@ -377,19 +389,6 @@
                       >{tenant.description}</span
                     >
                   {/if}
-                  {#if tenant.kind !== "system"}
-                    <div
-                      class="mt-1 flex items-center gap-1.5 text-xs text-base-content/60"
-                    >
-                      <span class="truncate font-mono"
-                        >{endpointUrl(tenant)}</span
-                      >
-                      <CopyButton
-                        value={endpointUrl(tenant)}
-                        label="Copy URL"
-                      />
-                    </div>
-                  {/if}
                 </td>
                 <td>
                   <StatusBadge
@@ -533,39 +532,78 @@
         </label>
 
         <fieldset class="space-y-3 rounded-box border border-base-300 p-3.5">
-          <legend
-            class="px-1 text-xs font-semibold uppercase tracking-wide text-base-content/65"
-            >Quotas (optional)</legend
-          >
+          <div class="flex items-center justify-between gap-2">
+            <legend
+              class="px-1 text-xs font-semibold uppercase tracking-wide text-base-content/65"
+              >Quotas (optional)</legend
+            >
+            {#if hasAnyQuota}
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                disabled={busy}
+                onclick={clearQuotas}>Clear all</button
+              >
+            {/if}
+          </div>
           <div class="grid gap-3 sm:grid-cols-2">
             <label class="trellis-field">
-              <span class="trellis-field-label">Max storage (MiB)</span>
-              <input
-                type="number"
-                min="1"
-                class="input input-sm w-full"
-                bind:value={maxStorageMiB}
-                disabled={busy}
-                placeholder="Unlimited"
-              />
+              <span class="trellis-field-label">Max storage</span>
+              <div class="join w-full">
+                <input
+                  type="text"
+                  inputmode="numeric"
+                  pattern="[0-9]*"
+                  aria-label="Max storage"
+                  class="input input-sm join-item w-full font-mono"
+                  bind:value={maxStorageValue}
+                  disabled={busy}
+                  placeholder="Unlimited"
+                />
+                <select
+                  class="select select-sm join-item w-22"
+                  aria-label="Max storage unit"
+                  bind:value={maxStorageUnit}
+                  disabled={busy}
+                >
+                  {#each BYTE_QUOTA_UNITS as unit (unit.id)}
+                    <option value={unit.id}>{unit.label}</option>
+                  {/each}
+                </select>
+              </div>
             </label>
             <label class="trellis-field">
-              <span class="trellis-field-label">Max memory (MiB)</span>
-              <input
-                type="number"
-                min="1"
-                class="input input-sm w-full"
-                bind:value={maxMemoryMiB}
-                disabled={busy}
-                placeholder="Unlimited"
-              />
+              <span class="trellis-field-label">Max memory</span>
+              <div class="join w-full">
+                <input
+                  type="text"
+                  inputmode="numeric"
+                  pattern="[0-9]*"
+                  aria-label="Max memory"
+                  class="input input-sm join-item w-full font-mono"
+                  bind:value={maxMemoryValue}
+                  disabled={busy}
+                  placeholder="Unlimited"
+                />
+                <select
+                  class="select select-sm join-item w-22"
+                  aria-label="Max memory unit"
+                  bind:value={maxMemoryUnit}
+                  disabled={busy}
+                >
+                  {#each BYTE_QUOTA_UNITS as unit (unit.id)}
+                    <option value={unit.id}>{unit.label}</option>
+                  {/each}
+                </select>
+              </div>
             </label>
             <label class="trellis-field">
               <span class="trellis-field-label">Max connections</span>
               <input
-                type="number"
-                min="1"
-                class="input input-sm w-full"
+                type="text"
+                inputmode="numeric"
+                pattern="[0-9]*"
+                class="input input-sm w-full font-mono"
                 bind:value={maxConnections}
                 disabled={busy}
                 placeholder="Unlimited"
@@ -574,9 +612,10 @@
             <label class="trellis-field">
               <span class="trellis-field-label">Max streams</span>
               <input
-                type="number"
-                min="1"
-                class="input input-sm w-full"
+                type="text"
+                inputmode="numeric"
+                pattern="[0-9]*"
+                class="input input-sm w-full font-mono"
                 bind:value={maxStreams}
                 disabled={busy}
                 placeholder="Unlimited"
@@ -585,15 +624,19 @@
             <label class="trellis-field">
               <span class="trellis-field-label">Max consumers</span>
               <input
-                type="number"
-                min="1"
-                class="input input-sm w-full"
+                type="text"
+                inputmode="numeric"
+                pattern="[0-9]*"
+                class="input input-sm w-full font-mono"
                 bind:value={maxConsumers}
                 disabled={busy}
                 placeholder="Unlimited"
               />
             </label>
           </div>
+          <p class="text-xs text-base-content/60">
+            Leave a field blank to use the default unlimited cap.
+          </p>
         </fieldset>
 
         <div class="trellis-action-row">

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT job_json\n            FROM trellis_jobs.jobs_projection\n            WHERE tenant_id = $1\n              AND state IN ('pending', 'retry', 'active')\n              AND deadline_nanos IS NOT NULL\n              AND deadline_nanos <= $2\n            ORDER BY deadline_nanos ASC, service ASC, job_type ASC, id ASC\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_json",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_projection",
+            "name": "job_json"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a353466a446878dbf45b08541c0b3080de5783b41eb96836a8a4e197924d0ef6"
+}

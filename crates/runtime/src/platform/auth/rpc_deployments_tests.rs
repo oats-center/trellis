@@ -1,29 +1,26 @@
 use super::*;
 use crate::platform::auth::tests::{fixture, mutation, NOW};
 
-#[test]
-fn device_aggregate_compatible_apply_preserves_pinned_authority_and_remove_cannot_revive_identity()
-{
+#[tokio::test]
+async fn device_aggregate_apply_preserves_authority_and_remove_blocks_revival() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use sha2::{Digest as _, Sha256};
-    let f = fixture();
+    let f = fixture().await;
     let source = crate::platform::auth::tests::SOURCE.replace("service Reader", "device Reader");
-    crate::platform::auth::tests::accept(&f.store, &f.admin, &source, false, NOW);
-    let evidence: AuthPackageEvidence = f
-        .store
-        .transaction(|connection| {
-            let value: String = connection.query_row(
-                "SELECT definition_json \
-                FROM auth_accepted_apis \
-                WHERE api_id=(SELECT api_id \
-                FROM auth_capability_identities \
-                WHERE capability_id=?1)",
-                [&f.read],
-                |row| row.get(0),
-            )?;
-            Ok(serde_json::from_str(&value)?)
-        })
-        .unwrap();
+    crate::platform::auth::tests::accept(&f.store, &f.admin, &source, false, NOW).await;
+    let value: String = sqlx::query_scalar(
+        "SELECT definition_json \
+         FROM trellis_platform.accepted_apis \
+         WHERE api_id = (SELECT api_id \
+                         FROM trellis_platform.capability_identities \
+                         WHERE capability_id = $1 LIMIT 1) \
+         LIMIT 1",
+    )
+    .bind(&f.read)
+    .fetch_one(f.store.pool())
+    .await
+    .unwrap();
+    let evidence: AuthPackageEvidence = serde_json::from_str(&value).unwrap();
     let graph = trellis_idl::compile_evidence(
         serde_json::from_value(serde_json::to_value(&evidence).unwrap()).unwrap(),
     )
@@ -48,7 +45,9 @@ fn device_aggregate_compatible_apply_preserves_pinned_authority_and_remove_canno
         .into(),
         extra: Default::default(),
     };
-    let created = create_deployment(&f.store, &mutation(&f.admin, &create), &create, NOW).unwrap();
+    let created = create_deployment(&f.store, &mutation(&f.admin, &create), &create, NOW)
+        .await
+        .unwrap();
     let public = ed25519_dalek::SigningKey::from_bytes(&[19; 32]).verifying_key();
     let provision = AuthInstanceProvisionRequest {
         deployment_id: created.deployment.deployment_id,
@@ -67,6 +66,7 @@ fn device_aggregate_compatible_apply_preserves_pinned_authority_and_remove_canno
         "device",
         NOW,
     )
+    .await
     .unwrap();
     assert!(provisioned.provisioning_secret.is_none());
     let mut admission = f.admission.clone();
@@ -74,8 +74,9 @@ fn device_aggregate_compatible_apply_preserves_pinned_authority_and_remove_canno
     admission.credential = super::super::Credential::ProvisionedIdentity(
         URL_SAFE_NO_PAD.encode(Sha256::digest(public.as_bytes())),
     );
-    let issued =
-        crate::platform::auth::tests::issue_authority(&f.store, &admission, None, NOW).unwrap();
+    let issued = crate::platform::auth::tests::issue_authority(&f.store, &admission, None, NOW)
+        .await
+        .unwrap();
     assert_eq!(
         issued.authority.unsigned.principal_kind,
         trellis_protocol::PrincipalKind::Device
@@ -93,37 +94,40 @@ fn device_aggregate_compatible_apply_preserves_pinned_authority_and_remove_canno
         extra: Default::default(),
     };
     let unchanged_identity = mutation(&f.admin, &unchanged);
-    let applied = apply_deployment(&f.store, &unchanged_identity, &unchanged, NOW + 1).unwrap();
-    crate::platform::auth::tests::issue_authority(&f.store, &admission, None, NOW + 1).unwrap();
+    let applied = apply_deployment(&f.store, &unchanged_identity, &unchanged, NOW + 1)
+        .await
+        .unwrap();
+    crate::platform::auth::tests::issue_authority(&f.store, &admission, None, NOW + 1)
+        .await
+        .unwrap();
     assert!(matches!(
         apply_deployment(
             &f.store,
             &mutation(&f.admin, &unchanged),
             &unchanged,
             NOW + 1
-        ),
+        )
+        .await,
         Err(AuthError::Conflict(_))
     ));
     let changed = source.replace(
         "required capability documents.read; capability documents.write;",
         "required capability documents.read; required capability documents.write;",
     );
-    crate::platform::auth::tests::accept(&f.store, &f.admin, &changed, false, NOW + 2);
-    let evidence = f
-        .store
-        .transaction(|connection| {
-            let value: String = connection.query_row(
-                "SELECT definition_json \
-                FROM auth_accepted_apis \
-                WHERE api_id=(SELECT api_id \
-                FROM auth_capability_identities \
-                WHERE capability_id=?1)",
-                [&f.read],
-                |row| row.get(0),
-            )?;
-            Ok(serde_json::from_str(&value)?)
-        })
-        .unwrap();
+    crate::platform::auth::tests::accept(&f.store, &f.admin, &changed, false, NOW + 2).await;
+    let value: String = sqlx::query_scalar(
+        "SELECT definition_json \
+         FROM trellis_platform.accepted_apis \
+         WHERE api_id = (SELECT api_id \
+                         FROM trellis_platform.capability_identities \
+                         WHERE capability_id = $1 LIMIT 1) \
+         LIMIT 1",
+    )
+    .bind(&f.read)
+    .fetch_one(f.store.pool())
+    .await
+    .unwrap();
+    let evidence: AuthPackageEvidence = serde_json::from_str(&value).unwrap();
     let apply = AuthDeploymentApplyRequest {
         acknowledge_shared_apis: None,
         acknowledge_unauthenticated_webhooks: None,
@@ -131,15 +135,19 @@ fn device_aggregate_compatible_apply_preserves_pinned_authority_and_remove_canno
         expected_revision: applied.deployment.revision,
         ..unchanged.clone()
     };
-    let applied = apply_deployment(&f.store, &mutation(&f.admin, &apply), &apply, NOW + 2).unwrap();
-    let pinned =
-        crate::platform::auth::tests::issue_authority(&f.store, &admission, None, NOW + 2).unwrap();
+    let applied = apply_deployment(&f.store, &mutation(&f.admin, &apply), &apply, NOW + 2)
+        .await
+        .unwrap();
+    let pinned = crate::platform::auth::tests::issue_authority(&f.store, &admission, None, NOW + 2)
+        .await
+        .unwrap();
     assert_eq!(
         pinned.authority.unsigned.capabilities,
         issued.authority.unsigned.capabilities
     );
     assert_eq!(
         apply_deployment(&f.store, &unchanged_identity, &unchanged, NOW + 3)
+            .await
             .unwrap()
             .deployment
             .revision
@@ -147,12 +155,11 @@ fn device_aggregate_compatible_apply_preserves_pinned_authority_and_remove_canno
              .0,
         2
     );
-    let instance = f
-        .store
-        .transaction(|connection| {
-            read_instance(connection, &provisioned.instance.instance_id.to_string())
-        })
+    let mut conn = f.store.pool().acquire().await.unwrap();
+    let instance = read_instance(&mut conn, &provisioned.instance.instance_id.to_string())
+        .await
         .unwrap();
+    drop(conn);
     let enable = AuthInstanceMutationRequest {
         instance_id: instance.instance_id,
         expected_revision: instance.revision,
@@ -170,7 +177,8 @@ fn device_aggregate_compatible_apply_preserves_pinned_authority_and_remove_canno
             "device",
             "active",
             NOW + 3
-        ),
+        )
+        .await,
         Err(AuthError::Invalid(message))
             if message.contains("is not on its deployment's current version")
     ));
@@ -190,9 +198,10 @@ fn device_aggregate_compatible_apply_preserves_pinned_authority_and_remove_canno
         "revoked",
         NOW + 4,
     )
+    .await
     .unwrap();
     assert!(matches!(
-        crate::platform::auth::tests::issue_authority(&f.store, &admission, None, NOW + 4),
+        crate::platform::auth::tests::issue_authority(&f.store, &admission, None, NOW + 4).await,
         Err(AuthError::Denied)
     ));
     let enable = AuthDeploymentMutationRequest {
@@ -206,31 +215,30 @@ fn device_aggregate_compatible_apply_preserves_pinned_authority_and_remove_canno
             &enable,
             "active",
             NOW + 4
-        ),
+        )
+        .await,
         Err(AuthError::Invalid(message)) if message.ends_with("is removed")
     ));
 }
 
-#[test]
-fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
+#[tokio::test]
+async fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use sha2::{Digest as _, Sha256};
-    let f = fixture();
-    let evidence: AuthPackageEvidence = f
-        .store
-        .transaction(|connection| {
-            let value: String = connection.query_row(
-                "SELECT definition_json \
-                FROM auth_accepted_apis \
-                WHERE api_id=(SELECT api_id \
-                FROM auth_capability_identities \
-                WHERE capability_id=?1)",
-                [&f.read],
-                |row| row.get(0),
-            )?;
-            Ok(serde_json::from_str(&value)?)
-        })
-        .unwrap();
+    let f = fixture().await;
+    let value: String = sqlx::query_scalar(
+        "SELECT definition_json \
+         FROM trellis_platform.accepted_apis \
+         WHERE api_id = (SELECT api_id \
+                         FROM trellis_platform.capability_identities \
+                         WHERE capability_id = $1 LIMIT 1) \
+         LIMIT 1",
+    )
+    .bind(&f.read)
+    .fetch_one(f.store.pool())
+    .await
+    .unwrap();
+    let evidence: AuthPackageEvidence = serde_json::from_str(&value).unwrap();
     let graph = trellis_idl::compile_evidence(
         serde_json::from_value(serde_json::to_value(&evidence).unwrap()).unwrap(),
     )
@@ -257,11 +265,13 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
         extra: Default::default(),
     };
     assert!(matches!(
-        create_deployment(&f.store, &mutation(&f.principal, &create), &create, NOW),
+        create_deployment(&f.store, &mutation(&f.principal, &create), &create, NOW).await,
         Err(AuthError::Denied)
     ));
     let creation_identity = mutation(&f.admin, &create);
-    let created = create_deployment(&f.store, &creation_identity, &create, NOW).unwrap();
+    let created = create_deployment(&f.store, &creation_identity, &create, NOW)
+        .await
+        .unwrap();
     let missing_key = AuthInstanceProvisionRequest {
         deployment_id: created.deployment.deployment_id,
         identity_public_key: None,
@@ -273,40 +283,37 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
         extra: Default::default(),
     };
     let failed_identity = mutation(&f.admin, &missing_key);
-    let principal_count = f
-        .store
-        .transaction(|connection| {
-            Ok(
-                connection.query_row("SELECT count(*) FROM auth_principals", [], |row| {
-                    row.get::<_, u64>(0)
-                })?,
-            )
-        })
-        .unwrap();
+    let principal_count: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM trellis_platform.principals")
+            .fetch_one(f.store.pool())
+            .await
+            .unwrap();
     assert!(matches!(
-        provision_instance(&f.store, &failed_identity, &missing_key, "service", NOW),
+        provision_instance(&f.store, &failed_identity, &missing_key, "service", NOW).await,
         Err(AuthError::Invalid(code)) if code == "identity_public_key_required"
     ));
-    f.store
-        .transaction(|connection| {
-            let instances = read_instances(
-                connection,
-                &AuthInstancesListRequest {
-                    deployment_id: Some(created.deployment.deployment_id),
-                    page: None,
-                    extra: Default::default(),
-                },
-                "service",
-            )?;
-            assert!(instances.items.is_empty());
-            assert_eq!(
-                connection.query_row("SELECT count(*) FROM auth_principals", [], |row| row
-                    .get::<_, u64>(0))?,
-                principal_count
-            );
-            Ok(())
-        })
+    {
+        let mut conn = f.store.pool().acquire().await.unwrap();
+        let instances = read_instances(
+            &mut conn,
+            f.store.tenant_id(),
+            &AuthInstancesListRequest {
+                deployment_id: Some(created.deployment.deployment_id),
+                page: None,
+                extra: Default::default(),
+            },
+            "service",
+        )
+        .await
         .unwrap();
+        assert!(instances.items.is_empty());
+        let after_count: i64 =
+            sqlx::query_scalar("SELECT count(*)::bigint FROM trellis_platform.principals")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(after_count, principal_count);
+    }
     let client_key = ed25519_dalek::SigningKey::from_bytes(&[27; 32]);
     let public = client_key.verifying_key();
     let provision = AuthInstanceProvisionRequest {
@@ -315,40 +322,46 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
     };
     // A rejected prerequisite does not consume the caller's idempotency key.
     let provision_identity = Mutation {
-        request_digest: super::super::sqlite::digest(&provision).unwrap(),
+        request_digest: super::super::postgres::digest(&provision).unwrap(),
         ..failed_identity
     };
-    let provisioned =
-        provision_instance(&f.store, &provision_identity, &provision, "service", NOW).unwrap();
-    f.store
-        .transaction(|connection| {
-            let deployment =
-                read_deployment(connection, &created.deployment.deployment_id.to_string())?;
-            assert_eq!(deployment.title, "Reader deployment");
-            let deployments = read_deployments(
-                connection,
-                &AuthPageRequest {
-                    tenant_id: None,
-                    search: Some("Reader deployment".to_string().into()),
-                    page: None,
-                    extra: Default::default(),
-                },
-            )?;
-            assert_eq!(deployments.items[0], deployment);
-            let instances = read_instances(
-                connection,
-                &AuthInstancesListRequest {
-                    deployment_id: Some(deployment.deployment_id),
-                    page: None,
-                    extra: Default::default(),
-                },
-                "service",
-            )?;
-            assert_eq!(instances.items[0].principal.title, "Reader instance");
-            assert_eq!(instances.items[0], provisioned.instance);
-            Ok(())
-        })
+    let provisioned = provision_instance(&f.store, &provision_identity, &provision, "service", NOW)
+        .await
         .unwrap();
+    {
+        let mut conn = f.store.pool().acquire().await.unwrap();
+        let deployment = read_deployment(&mut conn, &created.deployment.deployment_id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(deployment.title, "Reader deployment");
+        let deployments = read_deployments(
+            &mut conn,
+            f.store.tenant_id(),
+            &AuthPageRequest {
+                tenant_id: None,
+                search: Some("Reader deployment".to_string().into()),
+                page: None,
+                extra: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(deployments.items[0], deployment);
+        let instances = read_instances(
+            &mut conn,
+            f.store.tenant_id(),
+            &AuthInstancesListRequest {
+                deployment_id: Some(deployment.deployment_id),
+                page: None,
+                extra: Default::default(),
+            },
+            "service",
+        )
+        .await
+        .unwrap();
+        assert_eq!(instances.items[0].principal.title, "Reader instance");
+        assert_eq!(instances.items[0], provisioned.instance);
+    }
     assert_eq!(
         provision_instance(
             &f.store,
@@ -357,6 +370,7 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
             "service",
             NOW + 1
         )
+        .await
         .unwrap(),
         provisioned
     );
@@ -374,8 +388,9 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
     admission.credential = super::super::Credential::ProvisionedIdentity(
         URL_SAFE_NO_PAD.encode(Sha256::digest(public.as_bytes())),
     );
-    let issued =
-        crate::platform::auth::tests::issue_authority(&f.store, &admission, None, NOW).unwrap();
+    let issued = crate::platform::auth::tests::issue_authority(&f.store, &admission, None, NOW)
+        .await
+        .unwrap();
     let ephemeral = nkeys::KeyPair::new_user();
     let signed = trellis_protocol::sign_provisioned_admission(
         trellis_protocol::ProvisionedAdmission {
@@ -399,6 +414,7 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
         &ephemeral.public_key(),
         NOW,
     )
+    .await
     .unwrap();
     assert_eq!(
         connected.authority.unsigned.principal_id,
@@ -415,6 +431,7 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
         &ephemeral.public_key(),
         NOW
     )
+    .await
     .is_err());
     let replacement_key = AuthInstanceProvisionRequest {
         identity_public_key: Some(
@@ -429,7 +446,7 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
         ..provision.clone()
     };
     let replacement_identity = Mutation {
-        request_digest: super::super::sqlite::digest(&replacement_key).unwrap(),
+        request_digest: super::super::postgres::digest(&replacement_key).unwrap(),
         ..provision_identity.clone()
     };
     assert!(matches!(
@@ -439,7 +456,8 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
             &replacement_key,
             "service",
             NOW
-        ),
+        )
+        .await,
         Err(AuthError::Conflict(_))
     ));
     assert_eq!(
@@ -449,6 +467,7 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
             &ephemeral.public_key(),
             NOW
         )
+        .await
         .unwrap()
         .authority
         .unsigned
@@ -477,16 +496,18 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
         "disabled",
         NOW + 1,
     )
+    .await
     .unwrap();
     assert!(!disabled.instance.principal.enabled);
-    while f.store.enforce_next_page(NOW + 1).unwrap().is_some() {}
+    while f.store.enforce_next_page(NOW + 1).await.unwrap().is_some() {}
     assert!(f
         .store
         .resolve_revocation(&issued.authority.unsigned.authorization_session_id)
+        .await
         .unwrap()
         .is_some());
     assert!(matches!(
-        crate::platform::auth::tests::issue_authority(&f.store, &admission, None, NOW + 1),
+        crate::platform::auth::tests::issue_authority(&f.store, &admission, None, NOW + 1).await,
         Err(AuthError::Denied)
     ));
     assert!(matches!(
@@ -497,7 +518,8 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
             "service",
             "active",
             NOW + 1
-        ),
+        )
+        .await,
         Err(AuthError::Conflict(_))
     ));
     let enable_command = AuthInstanceMutationRequest {
@@ -512,10 +534,13 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
         "active",
         NOW + 2,
     )
+    .await
     .unwrap();
     let mut fresh = admission.clone();
     fresh.runtime_id = URL_SAFE_NO_PAD.encode([24; 16]);
-    crate::platform::auth::tests::issue_authority(&f.store, &fresh, None, NOW + 2).unwrap();
+    crate::platform::auth::tests::issue_authority(&f.store, &fresh, None, NOW + 2)
+        .await
+        .unwrap();
     assert_eq!(
         change_instance(
             &f.store,
@@ -525,6 +550,7 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
             "disabled",
             NOW + 3
         )
+        .await
         .unwrap(),
         disabled
     );
@@ -540,10 +566,11 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
         "revoked",
         NOW + 3,
     )
+    .await
     .unwrap();
     fresh.runtime_id = URL_SAFE_NO_PAD.encode([25; 16]);
     assert!(matches!(
-        crate::platform::auth::tests::issue_authority(&f.store, &fresh, None, NOW + 3),
+        crate::platform::auth::tests::issue_authority(&f.store, &fresh, None, NOW + 3).await,
         Err(AuthError::Denied)
     ));
     let resurrection = AuthInstanceMutationRequest {
@@ -558,7 +585,8 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
             "service",
             "active",
             NOW + 4
-        ),
+        )
+        .await,
         Err(AuthError::Invalid(message)) if message.ends_with("is already removed")
     ));
     let deployment_command = AuthDeploymentMutationRequest {
@@ -577,6 +605,7 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
         "disabled",
         NOW + 4,
     )
+    .await
     .unwrap();
     assert!(matches!(
         provision_instance(
@@ -585,7 +614,8 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
             &provision,
             "service",
             NOW + 4
-        ),
+        )
+        .await,
         Err(AuthError::Denied)
     ));
     let remove = AuthDeploymentMutationRequest {
@@ -599,51 +629,50 @@ fn typed_creation_and_provisioning_bind_admission_and_lifecycle_replay() {
         "revoked",
         NOW + 5,
     )
+    .await
     .unwrap();
     assert_eq!(
-        create_deployment(&f.store, &creation_identity, &create, NOW + 6).unwrap(),
+        create_deployment(&f.store, &creation_identity, &create, NOW + 6)
+            .await
+            .unwrap(),
         created
     );
 }
 
-#[test]
-fn catalog_acceptance_replays_typed_result_after_later_replacement() {
-    let f = fixture();
-    let evidence = f
-        .store
-        .transaction(|connection| {
-            let value: String = connection.query_row(
-                "SELECT definition_json \
-                FROM auth_accepted_apis \
-                WHERE api_id=(SELECT api_id \
-                FROM auth_capability_identities \
-                WHERE capability_id=?1)",
-                [&f.read],
-                |row| row.get(0),
-            )?;
-            Ok(serde_json::from_str::<AuthPackageEvidence>(&value)?)
-        })
-        .unwrap();
-    let api_id = f
-        .store
-        .transaction(|connection| {
-            Ok(connection.query_row(
-                "SELECT api_id FROM auth_capability_identities WHERE capability_id=?1",
-                [&f.read],
-                |row| row.get::<_, String>(0),
-            )?)
-        })
-        .unwrap();
+#[tokio::test]
+async fn catalog_acceptance_replays_typed_result_after_later_replacement() {
+    let f = fixture().await;
+    let value: String = sqlx::query_scalar(
+        "SELECT definition_json \
+         FROM trellis_platform.accepted_apis \
+         WHERE api_id = (SELECT api_id \
+                         FROM trellis_platform.capability_identities \
+                         WHERE capability_id = $1 LIMIT 1) \
+         LIMIT 1",
+    )
+    .bind(&f.read)
+    .fetch_one(f.store.pool())
+    .await
+    .unwrap();
+    let evidence: AuthPackageEvidence = serde_json::from_str(&value).unwrap();
+    let api_id: String = sqlx::query_scalar(
+        "SELECT api_id FROM trellis_platform.capability_identities WHERE capability_id = $1 LIMIT 1",
+    )
+    .bind(&f.read)
+    .fetch_one(f.store.pool())
+    .await
+    .unwrap();
     let request = AuthApiReviewRequest {
         api_id: api_id.clone().into(),
         package_evidence: evidence.clone(),
         extra: Default::default(),
     };
     assert!(matches!(
-        review_api(&f.store, &f.principal, &request, NOW),
+        review_api(&f.store, &f.principal, &request, NOW).await,
         Err(AuthError::Denied)
     ));
     let review = review_api(&f.store, &f.admin, &request, NOW)
+        .await
         .unwrap()
         .review;
     let input = AuthApiAcceptRequest {
@@ -665,11 +694,12 @@ fn catalog_acceptance_replays_typed_result_after_later_replacement() {
         ..input.clone()
     };
     assert!(matches!(
-        accept_api(&f.store, &mutation(&f.admin, &stale), &stale, NOW),
+        accept_api(&f.store, &mutation(&f.admin, &stale), &stale, NOW).await,
         Err(AuthError::Conflict(_))
     ));
-    let accepted = accept_api(&f.store, &identity, &input, NOW).unwrap();
+    let accepted = accept_api(&f.store, &identity, &input, NOW).await.unwrap();
     let review = review_api(&f.store, &f.admin, &request, NOW + 1)
+        .await
         .unwrap()
         .review;
     let force = AuthApiForceReplaceRequest {
@@ -687,59 +717,60 @@ fn catalog_acceptance_replays_typed_result_after_later_replacement() {
         .into(),
         extra: Default::default(),
     };
-    let replacement =
-        force_replace_api(&f.store, &mutation(&f.admin, &force), &force, NOW + 1).unwrap();
+    let replacement = force_replace_api(&f.store, &mutation(&f.admin, &force), &force, NOW + 1)
+        .await
+        .unwrap();
     assert!(replacement.api.generation > accepted.api.generation);
     assert_eq!(
-        accept_api(&f.store, &identity, &input, NOW + 2).unwrap(),
+        accept_api(&f.store, &identity, &input, NOW + 2)
+            .await
+            .unwrap(),
         accepted
     );
-    let current = f
-        .store
-        .transaction(|connection| {
-            read_api(
-                connection,
-                &AuthApiGetRequest {
-                    api_id: api_id.into(),
-                    extra: Default::default(),
-                },
-            )
-        })
-        .unwrap();
+    let mut conn = f.store.pool().acquire().await.unwrap();
+    let current = read_api(
+        &mut conn,
+        f.store.tenant_id(),
+        &AuthApiGetRequest {
+            api_id: api_id.into(),
+            extra: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+    drop(conn);
     assert_eq!(current.api, replacement.api);
     let changed = AuthApiAcceptRequest {
         canonical_digest: "different".to_string().into(),
         ..input
     };
     let changed_identity = Mutation {
-        request_digest: super::super::sqlite::digest(&changed).unwrap(),
+        request_digest: super::super::postgres::digest(&changed).unwrap(),
         ..identity
     };
     assert!(matches!(
-        accept_api(&f.store, &changed_identity, &changed, NOW + 2),
+        accept_api(&f.store, &changed_identity, &changed, NOW + 2).await,
         Err(AuthError::Conflict(_))
     ));
 }
 
-#[test]
-fn provisioned_service_is_discoverable_without_leaking_into_device_listing() {
+#[tokio::test]
+async fn provisioned_service_is_discoverable_without_leaking_into_device_listing() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    let f = fixture();
-    let evidence: trellis_idl::PackageEvidence = f
-        .store
-        .transaction(|connection| {
-            let value: String = connection.query_row(
-                "SELECT definition_json \
-                FROM auth_accepted_apis \
-                WHERE api_id=(SELECT api_id \
-                FROM auth_capability_identities \
-                WHERE capability_id=?1)",
-                [&f.read],
-                |row| row.get(0),
-            )?;
-            Ok(serde_json::from_str(&value)?)
-        })
-        .unwrap();
+    let f = fixture().await;
+    let value: String = sqlx::query_scalar(
+        "SELECT definition_json \
+         FROM trellis_platform.accepted_apis \
+         WHERE api_id = (SELECT api_id \
+                         FROM trellis_platform.capability_identities \
+                         WHERE capability_id = $1 LIMIT 1) \
+         LIMIT 1",
+    )
+    .bind(&f.read)
+    .fetch_one(f.store.pool())
+    .await
+    .unwrap();
+    let evidence: trellis_idl::PackageEvidence = serde_json::from_str(&value).unwrap();
     let graph = trellis_idl::compile_evidence(evidence.clone()).unwrap();
     let participant_id = graph
         .root_package()
@@ -763,38 +794,43 @@ fn provisioned_service_is_discoverable_without_leaking_into_device_listing() {
     let provisioned = f
         .store
         .provision_deployment(&mutation(&f.admin, &input), &input, NOW)
+        .await
         .unwrap();
-    f.store
-        .transaction(|connection| {
-            let deployment = read_deployment(connection, &provisioned.deployment_id)?;
-            assert_eq!(
-                deployment.selection.required_capabilities[0].as_ref(),
-                f.read
-            );
-            let request = AuthInstancesListRequest {
-                deployment_id: Some(provisioned.deployment_id.parse().unwrap()),
-                page: None,
-                extra: Default::default(),
-            };
-            let services = read_instances(connection, &request, "service")?;
-            assert_eq!(
-                services.items[0].instance_id.to_string(),
-                provisioned.instance_id
-            );
-            assert_eq!(
-                services.items[0]
-                    .identity_public_key
-                    .as_ref()
-                    .unwrap()
-                    .as_ref(),
-                input.identity_public_key
-            );
-            assert!(read_instances(connection, &request, "device")?
-                .items
-                .is_empty());
-            Ok(())
-        })
+    let mut conn = f.store.pool().acquire().await.unwrap();
+    let deployment = read_deployment(&mut conn, &provisioned.deployment_id)
+        .await
         .unwrap();
+    assert_eq!(
+        deployment.selection.required_capabilities[0].as_ref(),
+        f.read
+    );
+    let request = AuthInstancesListRequest {
+        deployment_id: Some(provisioned.deployment_id.parse().unwrap()),
+        page: None,
+        extra: Default::default(),
+    };
+    let services = read_instances(&mut conn, f.store.tenant_id(), &request, "service")
+        .await
+        .unwrap();
+    assert_eq!(
+        services.items[0].instance_id.to_string(),
+        provisioned.instance_id
+    );
+    assert_eq!(
+        services.items[0]
+            .identity_public_key
+            .as_ref()
+            .unwrap()
+            .as_ref(),
+        input.identity_public_key
+    );
+    assert!(
+        read_instances(&mut conn, f.store.tenant_id(), &request, "device")
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
 }
 #[tokio::test]
 async fn public_provision_materializes_empty_and_kv_declarations_before_signed_service_admission() {
@@ -804,7 +840,7 @@ async fn public_provision_materializes_empty_and_kv_declarations_before_signed_s
     use tokio::io::AsyncBufReadExt;
     use trellis_rs::generated::ParticipantDescriptor;
     use trellis_runtime_apis::participants::{trellis_health_runtime, trellis_platform};
-    let f = fixture();
+    let f = fixture().await;
     let directory = tempfile::tempdir().unwrap();
     // Held until the broker's listener is up; see ReservedPort.
     let reservation = trellis_local_nats::ReservedPort::reserve().unwrap();
@@ -871,8 +907,9 @@ async fn public_provision_materializes_empty_and_kv_declarations_before_signed_s
             .into(),
             extra: Default::default(),
         };
-        let deployment =
-            create_deployment(&store, &mutation(&f.admin, &create), &create, NOW).unwrap();
+        let deployment = create_deployment(&store, &mutation(&f.admin, &create), &create, NOW)
+            .await
+            .unwrap();
         let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
         let public = key.verifying_key();
         let input = AuthInstanceProvisionRequest {
@@ -912,6 +949,7 @@ async fn public_provision_materializes_empty_and_kv_declarations_before_signed_s
             &ephemeral.public_key(),
             NOW,
         )
+        .await
         .unwrap();
         assert_eq!(
             admitted.authority.unsigned.principal_id,
@@ -920,20 +958,27 @@ async fn public_provision_materializes_empty_and_kv_declarations_before_signed_s
         // The actual bootstrap consumed by a normal service CONNECT must decode
         // the producer's binding projection, including empty declaration sets.
         let bootstrap = store
-            .transaction(|connection| {
+            .transaction("test_native_bootstrap", |tx| {
+                let store = Arc::clone(&store);
                 let authority = &admitted.authority.unsigned;
-                let trellis_protocol::SessionBinding::Service { instance_id, .. } =
-                    &authority.binding
-                else {
-                    unreachable!("a service admission is service-bound");
-                };
-                let projection = crate::platform::auth::native_projection::project_instance(
-                    connection,
-                    instance_id,
-                    authority.issued_at,
-                )?;
-                store.native_bootstrap(connection, authority, &projection)
+                Box::pin(async move {
+                    let trellis_protocol::SessionBinding::Service { instance_id, .. } =
+                        &authority.binding
+                    else {
+                        unreachable!("a service admission is service-bound");
+                    };
+                    let projection = crate::platform::auth::native_projection::project_instance(
+                        tx.conn(),
+                        instance_id,
+                        authority.issued_at,
+                    )
+                    .await?;
+                    store
+                        .native_bootstrap(tx.conn(), authority, &projection)
+                        .await
+                })
             })
+            .await
             .unwrap()
             .unwrap();
         let resources: trellis_rs::service::ServiceResourceBindings =

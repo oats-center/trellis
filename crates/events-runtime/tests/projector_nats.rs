@@ -5,8 +5,10 @@ use std::time::Duration;
 use trellis_rs::__internal::{FromProviderNats as _, RuntimeOwner as _};
 
 use trellis_events_runtime::{
-    start_events_projector, EventVerifier, EventsRuntime, EventsStore, VerifiedEventPublisher,
+    migrate, start_events_projector, EventVerifier, EventsRuntime, EventsStore,
+    VerifiedEventPublisher, DEFAULT_TENANT_ID,
 };
+use trellis_local_postgres::test_harness::TestPostgres;
 use trellis_rs::client::{PreparedTrellisEvent, ServiceConnectWithContractOptions, TrellisClient};
 use trellis_rs::service::EventVerificationFailure;
 use trellis_runtime_apis::apis::trellis_health_v1::events::StatusChanged;
@@ -76,8 +78,11 @@ async fn signed_projection_preserves_order_and_durable_retention_gaps() {
         .unwrap();
     let context = async_nats::jetstream::new(observer.clone());
     let mut stream = context.get_stream("trellis").await.unwrap();
-    let projection_path = runtime.workdir().join("projector.sqlite");
-    let store = EventsStore::open(&projection_path, std::time::Duration::from_secs(5)).unwrap();
+    let pg = TestPostgres::new().await;
+    migrate(pg.pool()).await.unwrap();
+    let store = EventsStore::open(pg.pool().clone(), DEFAULT_TENANT_ID)
+        .await
+        .unwrap();
     let owner = receiver.runtime_authorization_owner();
     let transport = receiver.runtime_nats();
     let verify: EventVerifier = Arc::new(move |input| {
@@ -228,7 +233,7 @@ async fn signed_projection_preserves_order_and_durable_retention_gaps() {
         async move {
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
-                    if let Some(row) = store.inspect_event(Some(&id), None).unwrap() {
+                    if let Some(row) = store.inspect_event(Some(&id), None).await.unwrap() {
                         break row["event"]["row"].clone();
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
@@ -259,7 +264,7 @@ async fn signed_projection_preserves_order_and_durable_retention_gaps() {
         );
         assert_eq!(row["publisherInstanceId"], publisher_identity.instance_id());
     }
-    assert_eq!(store.diagnostics().unwrap()["gapDetected"], false);
+    assert_eq!(store.diagnostics().await.unwrap()["gapDetected"], false);
     projector.stop().await;
     drop(store);
 
@@ -306,7 +311,9 @@ async fn signed_projection_preserves_order_and_durable_retention_gaps() {
     .unwrap();
     stream.purge().sequence(retained_sequence).await.unwrap();
 
-    let reopened = EventsStore::open(&projection_path, std::time::Duration::from_secs(5)).unwrap();
+    let reopened = EventsStore::open(pg.second_pool().await, DEFAULT_TENANT_ID)
+        .await
+        .unwrap();
     let projector = start_events_projector(event_runtime.clone(), reopened.clone(), verify.clone())
         .await
         .unwrap();
@@ -314,35 +321,37 @@ async fn signed_projection_preserves_order_and_durable_retention_gaps() {
     assert_eq!(replayed["verificationStatus"], "verified");
     assert!(reopened
         .inspect_event(Some(discarded.event_id()), None)
+        .await
         .unwrap()
         .is_none());
-    assert_eq!(reopened.diagnostics().unwrap()["gapDetected"], true);
+    assert_eq!(reopened.diagnostics().await.unwrap()["gapDetected"], true);
     assert!(reopened
         .inspect_event(Some(first_event.event_id()), None)
+        .await
         .unwrap()
         .is_some());
     projector.stop().await;
     drop(reopened);
     assert_eq!(
-        EventsStore::open(&projection_path, std::time::Duration::from_secs(5))
+        EventsStore::open(pg.second_pool().await, DEFAULT_TENANT_ID)
+            .await
             .unwrap()
             .diagnostics()
+            .await
             .unwrap()["gapDetected"],
         true
     );
 
     // The same truncation must also be detected by a completely new projection.
-    let rebuilt = EventsStore::open(
-        runtime.workdir().join("rebuilt-projector.sqlite"),
-        std::time::Duration::from_secs(5),
-    )
-    .unwrap();
+    let rebuilt = EventsStore::open(pg.pool().clone(), "rebuilt")
+        .await
+        .unwrap();
     let projector = start_events_projector(event_runtime, rebuilt.clone(), verify.clone())
         .await
         .unwrap();
     let rebuilt_event = wait_for_event(rebuilt.clone(), &retained).await;
     assert_eq!(rebuilt_event["verificationStatus"], "verified");
-    assert_eq!(rebuilt.diagnostics().unwrap()["gapDetected"], true);
+    assert_eq!(rebuilt.diagnostics().await.unwrap()["gapDetected"], true);
     projector.stop().await;
 
     // Retire the real publisher session through a separately approved native

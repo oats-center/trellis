@@ -1,8 +1,4 @@
-//! Backend-neutral async domain repository traits for the platform authority store.
-//!
-//! SQLite ([`SqliteAuthorizationStore`]) is the sole implementation in this
-//! release; future PostgreSQL backends implement these domain sub-traits while
-//! preserving single-transaction atomicity and `blocking::spawn` correlation.
+//! Async domain repository traits for the platform authority store.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -14,7 +10,8 @@ use trellis_runtime_apis::__types::trellis::{
 };
 
 use super::oauth::storage::OAuthStorage;
-use super::{AuthError, AuthorizationTelemetrySnapshot, Mutation, SqliteAuthorizationStore};
+use super::postgres::{AuthError, Mutation, PostgresAuthorizationStore};
+use super::AuthorizationTelemetrySnapshot;
 
 /// Boxed future alias for async platform repository methods.
 pub(crate) type PlatformFuture<'a, T> =
@@ -23,7 +20,7 @@ pub(crate) type PlatformFuture<'a, T> =
 /// Domain repository for authorization telemetry and post-commit enforcement.
 pub(crate) trait SessionAuthorityRepository: Send + Sync {
     /// Capture a read-only telemetry snapshot of issued authorities and outbox depth.
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     fn telemetry_snapshot(&self, now: i64) -> PlatformFuture<'_, AuthorizationTelemetrySnapshot>;
 
     /// Process the next page of pending revocation/policy enforcement effects.
@@ -33,7 +30,7 @@ pub(crate) trait SessionAuthorityRepository: Send + Sync {
 /// Domain repository for service update review and durable reconciliation.
 pub(crate) trait ServiceUpdateRepository: Send + Sync {
     /// Read one service update by ID.
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     fn read_service_update<'a>(
         &'a self,
         update_id: &'a str,
@@ -47,7 +44,7 @@ pub(crate) trait ServiceUpdateRepository: Send + Sync {
     ) -> PlatformFuture<'a, AuthServiceUpdatesListResponse>;
 
     /// Record an administrator decision on a pending service update.
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     fn decide_service_update<'a>(
         &'a self,
         oauth_storage: &'a OAuthStorage,
@@ -64,7 +61,7 @@ pub(crate) trait ServiceUpdateRepository: Send + Sync {
 }
 
 /// Aggregate platform repository combining domain sub-traits.
-#[allow(dead_code)]
+#[expect(dead_code)]
 pub(crate) trait PlatformRepository:
     SessionAuthorityRepository + ServiceUpdateRepository
 {
@@ -72,23 +69,19 @@ pub(crate) trait PlatformRepository:
 
 impl<T: SessionAuthorityRepository + ServiceUpdateRepository> PlatformRepository for T {}
 
-impl SessionAuthorityRepository for Arc<SqliteAuthorizationStore> {
+impl SessionAuthorityRepository for Arc<PostgresAuthorizationStore> {
     fn telemetry_snapshot(&self, now: i64) -> PlatformFuture<'_, AuthorizationTelemetrySnapshot> {
         let store = Arc::clone(self);
-        Box::pin(
-            async move { super::blocking(move || store.as_ref().telemetry_snapshot(now)).await },
-        )
+        Box::pin(async move { store.as_ref().telemetry_snapshot(now).await })
     }
 
     fn enforce_next_page(&self, now: i64) -> PlatformFuture<'_, Option<String>> {
         let store = Arc::clone(self);
-        Box::pin(
-            async move { super::blocking(move || store.as_ref().enforce_next_page(now)).await },
-        )
+        Box::pin(async move { store.as_ref().enforce_next_page(now).await })
     }
 }
 
-impl ServiceUpdateRepository for Arc<SqliteAuthorizationStore> {
+impl ServiceUpdateRepository for Arc<PostgresAuthorizationStore> {
     fn read_service_update<'a>(
         &'a self,
         update_id: &'a str,
@@ -96,12 +89,8 @@ impl ServiceUpdateRepository for Arc<SqliteAuthorizationStore> {
         let store = Arc::clone(self);
         let update_id = update_id.to_owned();
         Box::pin(async move {
-            super::blocking(move || {
-                store.transaction(|connection| {
-                    super::service_updates::read_update(connection, &store, &update_id)
-                })
-            })
-            .await
+            let mut conn = store.pool().acquire().await?;
+            super::service_updates::read_update(&mut conn, &store, &update_id).await
         })
     }
 
@@ -114,17 +103,14 @@ impl ServiceUpdateRepository for Arc<SqliteAuthorizationStore> {
         let actor = actor.to_owned();
         let input = input.clone();
         Box::pin(async move {
-            super::blocking(move || {
-                store.transaction(|connection| {
-                    SqliteAuthorizationStore::require_administration(
-                        connection,
-                        &actor,
-                        super::Administration::ManagePrincipals,
-                    )?;
-                    super::service_updates::read_updates(connection, &store, &input)
-                })
-            })
-            .await
+            let mut conn = store.pool().acquire().await?;
+            PostgresAuthorizationStore::require_administration(
+                &mut conn,
+                &actor,
+                super::Administration::ManagePrincipals,
+            )
+            .await?;
+            super::service_updates::read_updates(&mut conn, &store, &input).await
         })
     }
 
@@ -146,10 +132,7 @@ impl ServiceUpdateRepository for Arc<SqliteAuthorizationStore> {
         let identity = identity.clone();
         let input = input.clone();
         Box::pin(async move {
-            super::blocking(move || {
-                super::service_updates::decide(&store, &oauth_storage, &identity, &input, now)
-            })
-            .await
+            super::service_updates::decide(&store, &oauth_storage, &identity, &input, now).await
         })
     }
 }

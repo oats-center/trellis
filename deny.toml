@@ -103,6 +103,7 @@ skip = [
   { crate = "heck:<0.5", reason = "strum_macros 0.24, through wasm-opt" },
   # Build tooling and optional storage, not in the shipped binaries.
   { crate = "fallible-iterator:<0.3", reason = "postgres, for trellis-rs event-store-postgres" },
+  { crate = "hashlink:<0.12", reason = "sqlx-core 0.9.1 (0.11); rusqlite for optional trellis-rs event-store-sqlite is on 0.12" },
   { crate = "phf:<0.14", reason = "tokio-postgres" },
   { crate = "phf_shared:<0.14", reason = "tokio-postgres" },
   { crate = "gimli:<0.34", reason = "walrus, through wasm-bindgen-cli-support in xtask" },

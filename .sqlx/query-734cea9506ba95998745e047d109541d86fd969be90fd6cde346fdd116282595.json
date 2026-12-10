@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO trellis_webhooks.webhook_secret_matches (\n                tenant_id, deployment_id, endpoint, field, generation, matched_key, matched_at\n            ) VALUES ($1, $2, $3, $4, $5, $6, $7)\n            ON CONFLICT (tenant_id, deployment_id, endpoint, field, generation, matched_key)\n            DO UPDATE SET matched_at = GREATEST(\n                trellis_webhooks.webhook_secret_matches.matched_at,\n                EXCLUDED.matched_at\n            )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "734cea9506ba95998745e047d109541d86fd969be90fd6cde346fdd116282595"
+}

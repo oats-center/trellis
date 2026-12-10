@@ -218,6 +218,7 @@ impl EventsManagement {
                             page.get("cursor").and_then(Value::as_str),
                             page.get("limit").and_then(Value::as_u64).unwrap_or(100),
                         )
+                        .await
                         .map_err(store_error)?;
                     generated_output(output, &SUMMARY_INTEGERS)
                 }
@@ -242,6 +243,7 @@ impl EventsManagement {
                     let mut detail = backend
                         .store
                         .inspect_dead_letter(id)
+                        .await
                         .map_err(store_error)?
                         .filter(|detail| detail["deadLetter"]["resourceId"] == resource_id)
                         .ok_or_else(|| not_found(id))?;

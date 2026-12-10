@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
 
-use super::sqlite::{AuthError, Connection, SqliteAuthorizationStore};
+use super::postgres::{AuthError, PostgresAuthorizationStore, SYSTEM_TENANT_ID};
 
 /// Non-critical signed session authority extension carrying the caller's
 /// system vs. per-tenant administrative scope for `trellis.console` and `trellis.cli`.
@@ -34,7 +35,6 @@ pub(crate) const SYSTEM_ONLY_CAPABILITIES: [&str; 6] = [
 
 /// Verifies that a verified RPC/Live caller's `trellis.adminScope.v1` session
 /// authority extension authorizes `required_capability` in `tenant_id`.
-#[allow(dead_code)]
 pub(crate) fn verify_caller_tenant_scope(
     context: &trellis_rs::service::RequestContext,
     tenant_id: &str,
@@ -64,7 +64,7 @@ pub(crate) fn verify_caller_tenant_scope(
     if tenant_id == "default" && scope.tenants.is_empty() {
         return Ok(());
     }
-    if is_system_only_capability(required_capability) || tenant_id == "system" {
+    if is_system_only_capability(required_capability) || tenant_id == SYSTEM_TENANT_ID {
         return Err(denied());
     }
     if scope
@@ -149,22 +149,25 @@ pub(crate) fn is_administrative(capability: &str) -> bool {
 }
 
 /// Whether a capability is administrative, or a group contains one.
-pub(super) fn administrative(connection: &Connection, id: &str) -> Result<bool, AuthError> {
-    Ok(is_administrative(id)
-        || super::policy::current_members(connection, id)?
-            .is_some_and(|members| members.iter().any(|member| is_administrative(member))))
+pub(super) async fn administrative(conn: &mut PgConnection, id: &str) -> Result<bool, AuthError> {
+    if is_administrative(id) {
+        return Ok(true);
+    }
+    Ok(super::policy::current_members(conn, id)
+        .await?
+        .is_some_and(|members| members.iter().any(|member| is_administrative(member))))
 }
 
-impl SqliteAuthorizationStore {
+impl PostgresAuthorizationStore {
     /// Recheck inside the mutation's transaction that `actor` still holds
     /// `administration` through a live entitlement path: a direct grant, a role,
     /// or an identity-provider mapping under any of their active logins.
-    pub(super) fn require_administration(
-        connection: &Connection,
+    pub(super) async fn require_administration(
+        conn: &mut PgConnection,
         actor: &str,
         administration: Administration,
     ) -> Result<(), AuthError> {
-        if holds(connection, actor, administration.capability_id())? {
+        if holds(conn, actor, administration.capability_id()).await? {
             Ok(())
         } else {
             Err(AuthError::Denied)
@@ -175,17 +178,19 @@ impl SqliteAuthorizationStore {
     /// administrator's, which only that administrator may act on. Holders of
     /// `accounts.manage` are administrators: what the target account holds
     /// does not limit them.
-    pub(super) fn require_account_access(
-        connection: &Connection,
+    pub(super) async fn require_account_access(
+        conn: &mut PgConnection,
         actor: &str,
         target: &str,
     ) -> Result<(), AuthError> {
-        Self::require_administration(connection, actor, Administration::ManageAccounts)?;
-        let protected: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_bootstrap_administrator WHERE principal_id=?1)",
-            [target],
-            |row| row.get(0),
-        )?;
+        Self::require_administration(conn, actor, Administration::ManageAccounts).await?;
+        let protected: bool = sqlx::query_scalar(
+            "SELECT COALESCE(bootstrap_admin_principal_id = $1, FALSE) \
+             FROM trellis_platform.installation WHERE id = 1",
+        )
+        .bind(target)
+        .fetch_one(&mut *conn)
+        .await?;
         if protected && target != actor {
             return Err(AuthError::Denied);
         }
@@ -194,12 +199,12 @@ impl SqliteAuthorizationStore {
 
     /// Recheck inside the caller's transaction that `actor` still holds
     /// `capability` through an active principal and live entitlement path.
-    pub(super) fn require_capability(
-        connection: &Connection,
+    pub(super) async fn require_capability(
+        conn: &mut PgConnection,
         actor: &str,
         capability: &str,
     ) -> Result<(), AuthError> {
-        if holds(connection, actor, capability)? {
+        if holds(conn, actor, capability).await? {
             Ok(())
         } else {
             Err(AuthError::Denied)
@@ -207,30 +212,36 @@ impl SqliteAuthorizationStore {
     }
 
     /// Returns true if `actor` holds `administration` at installation (`system`) scope.
-    pub(crate) fn holds_system_administration(
-        connection: &Connection,
+    pub(crate) async fn holds_system_administration(
+        conn: &mut PgConnection,
         actor: &str,
         administration: Administration,
     ) -> Result<bool, AuthError> {
-        holds_in_tenant(connection, actor, "system", administration.capability_id())
+        holds_in_tenant(
+            conn,
+            actor,
+            SYSTEM_TENANT_ID,
+            administration.capability_id(),
+        )
+        .await
     }
 
     /// Requires that `actor` holds `capability` either at installation (`system`)
     /// scope OR as a workspace-scoped entitlement in `tenant_id`.
     /// System-Only capabilities always require `system` scope.
-    pub(crate) fn require_tenant_capability(
-        connection: &Connection,
+    pub(crate) async fn require_tenant_capability(
+        conn: &mut PgConnection,
         actor: &str,
         tenant_id: &str,
         capability: &str,
     ) -> Result<bool, AuthError> {
-        if holds_in_tenant(connection, actor, "system", capability)? {
+        if holds_in_tenant(conn, actor, SYSTEM_TENANT_ID, capability).await? {
             return Ok(true);
         }
-        if is_system_only_capability(capability) || tenant_id == "system" {
+        if is_system_only_capability(capability) || tenant_id == SYSTEM_TENANT_ID {
             return Err(AuthError::Denied);
         }
-        if holds_in_tenant(connection, actor, tenant_id, capability)? {
+        if holds_in_tenant(conn, actor, tenant_id, capability).await? {
             return Ok(false);
         }
         Err(AuthError::Denied)
@@ -239,31 +250,27 @@ impl SqliteAuthorizationStore {
     /// Requires that `actor` holds `administration` either at installation (`system`)
     /// scope OR as a workspace-scoped entitlement in `tenant_id`.
     /// System-Only capabilities always require `system` scope.
-    #[allow(dead_code)]
-    pub(crate) fn require_tenant_administration(
-        connection: &Connection,
+    #[cfg(test)]
+    pub(crate) async fn require_tenant_administration(
+        conn: &mut PgConnection,
         actor: &str,
         tenant_id: &str,
         administration: Administration,
     ) -> Result<(), AuthError> {
-        Self::require_tenant_capability(
-            connection,
-            actor,
-            tenant_id,
-            administration.capability_id(),
-        )
-        .map(|_| ())
+        Self::require_tenant_capability(conn, actor, tenant_id, administration.capability_id())
+            .await
+            .map(|_| ())
     }
 
     /// Returns the set of workspace tenant IDs where `actor` holds `administration`
     /// (empty if none; system admins should be checked via `holds_system_administration`).
-    pub(crate) fn administered_tenants_for(
-        connection: &Connection,
+    pub(crate) async fn administered_tenants_for(
+        conn: &mut PgConnection,
         actor: &str,
         administration: Administration,
     ) -> Result<BTreeSet<String>, AuthError> {
         let cap = administration.capability_id();
-        let scope = load_admin_scope(connection, actor, crate::clock::unix_now())?;
+        let scope = load_admin_scope(conn, actor, crate::clock::unix_now()).await?;
         let mut out = BTreeSet::new();
         for (tid, caps) in scope.tenants {
             if caps.iter().any(|c| c == cap) {
@@ -276,59 +283,50 @@ impl SqliteAuthorizationStore {
     /// Returns true if `target_principal_id` is the bootstrap administrator,
     /// holds any `'system'` role/direct grant, or holds any role/grant in a
     /// tenant outside `allowed_tenants`.
-    pub(crate) fn user_has_access_outside_tenants(
-        connection: &Connection,
+    pub(crate) async fn user_has_access_outside_tenants(
+        conn: &mut PgConnection,
         target_principal_id: &str,
         allowed_tenants: &BTreeSet<String>,
         now: i64,
     ) -> Result<bool, AuthError> {
-        let is_bootstrap: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_bootstrap_administrator WHERE principal_id=?1)",
-            [target_principal_id],
-            |row| row.get(0),
-        )?;
+        let is_bootstrap: bool = sqlx::query_scalar(
+            "SELECT COALESCE(bootstrap_admin_principal_id = $1, FALSE) \
+             FROM trellis_platform.installation WHERE id = 1",
+        )
+        .bind(target_principal_id)
+        .fetch_one(&mut *conn)
+        .await?;
         if is_bootstrap {
             return Ok(true);
         }
-        // Any direct capability grant on root_store is installation-level.
-        let has_direct_grant: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_direct_capabilities \
-             WHERE principal_id=?1 AND (expires_at IS NULL OR expires_at>?2))",
-            rusqlite::params![target_principal_id, now],
-            |row| row.get(0),
-        )?;
-        if has_direct_grant {
-            return Ok(true);
-        }
-        // Check all active role assignments in root_store (both 'system' and 'default').
-        let mut stmt = connection.prepare(
-            "SELECT DISTINCT r.tenant_id \
-             FROM auth_role_assignments ra \
-             JOIN auth_roles r ON r.role_id = ra.role_id AND r.identity_generation = ra.role_generation \
-             WHERE ra.principal_id = ?1 AND (ra.expires_at IS NULL OR ra.expires_at > ?2) AND r.state = 'active'",
-        )?;
-        let role_tenants = stmt
-            .query_map(rusqlite::params![target_principal_id, now], |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for tid in role_tenants {
-            if tid == "system" || !allowed_tenants.contains(&tid) {
+        let direct_tenants: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT tenant_id FROM trellis_platform.direct_capabilities \
+             WHERE principal_id = $1 AND (expires_at IS NULL OR expires_at > $2)",
+        )
+        .bind(target_principal_id)
+        .bind(now)
+        .fetch_all(&mut *conn)
+        .await?;
+        for tid in direct_tenants {
+            if tid == SYSTEM_TENANT_ID || !allowed_tenants.contains(&tid) {
                 return Ok(true);
             }
         }
-        // Check synced tenant admin entitlements in other tenants.
-        let mut tstmt = connection.prepare(
-            "SELECT DISTINCT tenant_id FROM auth_tenant_admin_entitlements \
-             WHERE principal_id = ?1 AND (expires_at IS NULL OR expires_at > ?2)",
-        )?;
-        let ent_tenants = tstmt
-            .query_map(rusqlite::params![target_principal_id, now], |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for tid in ent_tenants {
-            if tid == "system" || !allowed_tenants.contains(&tid) {
+        let role_tenants: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT ra.tenant_id \
+             FROM trellis_platform.role_assignments ra \
+             JOIN trellis_platform.roles r \
+               ON r.role_id = ra.role_id AND r.identity_generation = ra.role_generation \
+             WHERE ra.principal_id = $1 \
+               AND (ra.expires_at IS NULL OR ra.expires_at > $2) \
+               AND r.state = 'active'",
+        )
+        .bind(target_principal_id)
+        .bind(now)
+        .fetch_all(&mut *conn)
+        .await?;
+        for tid in role_tenants {
+            if tid == SYSTEM_TENANT_ID || !allowed_tenants.contains(&tid) {
                 return Ok(true);
             }
         }
@@ -337,107 +335,51 @@ impl SqliteAuthorizationStore {
 
     /// Changing who holds an administrative capability is itself the power to
     /// manage the platform.
-    pub(super) fn require_platform_for<'a>(
-        connection: &Connection,
+    pub(super) async fn require_platform_for<'a>(
+        conn: &mut PgConnection,
         actor: &str,
         capabilities: impl IntoIterator<Item = &'a str>,
     ) -> Result<(), AuthError> {
         for capability in capabilities {
-            if administrative(connection, capability)? {
-                return Self::require_administration(
-                    connection,
-                    actor,
-                    Administration::ManagePlatform,
-                );
+            if administrative(conn, capability).await? {
+                return Self::require_administration(conn, actor, Administration::ManagePlatform)
+                    .await;
             }
         }
         Ok(())
     }
 }
 
-#[derive(Clone, Debug)]
-struct DelegatedTenantAuth {
-    actor: String,
-    capability: String,
-    is_system_admin: bool,
-}
-
-std::thread_local! {
-    static DELEGATED_TENANT_AUTH: std::cell::RefCell<Option<DelegatedTenantAuth>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Runs `f` on the current synchronous blocking thread with a scoped delegated
-/// tenant authorization for `(actor, capability)` that was already verified
-/// against `root_store` via `require_tenant_capability`. Cleared on `Drop`.
-pub(crate) fn with_delegated_tenant_auth<T>(
-    actor: &str,
-    capability: &str,
-    is_system_admin: bool,
-    f: impl FnOnce() -> T,
-) -> T {
-    struct Guard(Option<DelegatedTenantAuth>);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            DELEGATED_TENANT_AUTH.with(|cell| {
-                *cell.borrow_mut() = self.0.take();
-            });
-        }
-    }
-    let prev = DELEGATED_TENANT_AUTH.with(|cell| {
-        cell.borrow_mut().replace(DelegatedTenantAuth {
-            actor: actor.to_owned(),
-            capability: capability.to_owned(),
-            is_system_admin,
-        })
-    });
-    let _guard = Guard(prev);
-    f()
-}
-
-fn holds(connection: &Connection, actor: &str, capability: &str) -> Result<bool, AuthError> {
-    if DELEGATED_TENANT_AUTH.with(|cell| {
-        cell.borrow().as_ref().is_some_and(|delegated| {
-            delegated.actor == actor
-                && (delegated.is_system_admin || delegated.capability == capability)
-        })
-    }) {
-        return Ok(true);
-    }
-    use rusqlite::OptionalExtension as _;
-    let active: Option<bool> = connection
-        .query_row(
-            "SELECT state='active' FROM auth_principals WHERE principal_id=?1",
-            [actor],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(active == Some(true) && held(connection, actor)?.contains(capability))
+async fn holds(conn: &mut PgConnection, actor: &str, capability: &str) -> Result<bool, AuthError> {
+    let active: Option<bool> = sqlx::query_scalar(
+        "SELECT state = 'active' FROM trellis_platform.principals WHERE principal_id = $1",
+    )
+    .bind(actor)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(active == Some(true) && held(conn, actor).await?.contains(capability))
 }
 
 /// Every capability `principal` holds through a direct grant, a role, or an
 /// identity-provider mapping under any of their active logins, whatever the
 /// account's state.
-fn held(connection: &Connection, principal: &str) -> Result<BTreeSet<String>, AuthError> {
+async fn held(conn: &mut PgConnection, principal: &str) -> Result<BTreeSet<String>, AuthError> {
     let now = crate::clock::unix_now();
     let mut logins: Vec<Option<String>> = vec![None];
-    logins.extend(
-        connection
-            .prepare(
-                "SELECT login_session_id FROM auth_login_sessions \
-                WHERE principal_id=?1 AND revoked_at IS NULL AND expires_at>?2",
-            )?
-            .query_map(rusqlite::params![principal, now], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?
-            .into_iter()
-            .map(Some),
-    );
+    let active_logins: Vec<String> = sqlx::query_scalar(
+        "SELECT login_session_id FROM trellis_platform.login_sessions \
+         WHERE principal_id = $1 AND revoked_at IS NULL AND expires_at > $2",
+    )
+    .bind(principal)
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await?;
+    logins.extend(active_logins.into_iter().map(Some));
     let mut capabilities = BTreeSet::new();
     for login in logins {
-        for (cap, ent) in super::policy::entitlements(connection, principal, login.as_deref(), now)?
+        for (cap, ent) in
+            super::policy::entitlements(conn, principal, login.as_deref(), now).await?
         {
-            // Synced workspace-tenant admin entitlements (`tenant:<id>`) never grant
-            // installation-wide administration in `root_store`.
             if ent.sources.iter().any(|s| !s.starts_with("tenant:")) {
                 capabilities.insert(cap);
             }
@@ -446,151 +388,144 @@ fn held(connection: &Connection, principal: &str) -> Result<BTreeSet<String>, Au
     Ok(capabilities)
 }
 
-fn holds_in_tenant(
-    connection: &Connection,
+async fn holds_in_tenant(
+    conn: &mut PgConnection,
     actor: &str,
     tenant_id: &str,
     capability: &str,
 ) -> Result<bool, AuthError> {
-    use rusqlite::OptionalExtension as _;
     let now = crate::clock::unix_now();
-    let active: Option<bool> = connection
-        .query_row(
-            "SELECT state='active' FROM auth_principals WHERE principal_id=?1",
-            [actor],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let active: Option<bool> = sqlx::query_scalar(
+        "SELECT state = 'active' FROM trellis_platform.principals WHERE principal_id = $1",
+    )
+    .bind(actor)
+    .fetch_optional(&mut *conn)
+    .await?;
     if active != Some(true) {
         return Ok(false);
     }
-    if tenant_id == "system" {
-        // Bootstrap administrator always holds system administration.
-        let is_bootstrap: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_bootstrap_administrator WHERE principal_id=?1)",
-            [actor],
-            |row| row.get(0),
-        )?;
+    if tenant_id == SYSTEM_TENANT_ID {
+        let is_bootstrap: bool = sqlx::query_scalar(
+            "SELECT COALESCE(bootstrap_admin_principal_id = $1, FALSE) \
+             FROM trellis_platform.installation WHERE id = 1",
+        )
+        .bind(actor)
+        .fetch_one(&mut *conn)
+        .await?;
         if is_bootstrap {
             return Ok(true);
         }
-        // Direct grants on root_store are installation-wide.
-        let direct: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_direct_capabilities \
-             WHERE principal_id=?1 AND capability_id=?2 \
-               AND (expires_at IS NULL OR expires_at>?3))",
-            rusqlite::params![actor, capability, now],
-            |row| row.get(0),
-        )?;
+        let direct: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM trellis_platform.direct_capabilities \
+             WHERE tenant_id = 'system' AND principal_id = $1 AND capability_id = $2 \
+               AND (expires_at IS NULL OR expires_at > $3))",
+        )
+        .bind(actor)
+        .bind(capability)
+        .bind(now)
+        .fetch_one(&mut *conn)
+        .await?;
         if direct {
             return Ok(true);
         }
-        // Check 'system' roles assigned to actor (including capability groups).
-        let mut stmt = connection.prepare(
-            "SELECT rc.capability_id \
-             FROM auth_role_assignments ra \
-             JOIN auth_roles r ON r.role_id = ra.role_id AND r.identity_generation = ra.role_generation \
-             JOIN auth_role_capabilities rc ON rc.role_id = r.role_id AND rc.role_generation = r.identity_generation \
-             WHERE ra.principal_id = ?1 AND (ra.expires_at IS NULL OR ra.expires_at > ?2) \
-               AND r.state = 'active' AND r.tenant_id = 'system'",
-        )?;
-        let caps = stmt
-            .query_map(rusqlite::params![actor, now], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let expanded = super::policy::with_members(connection, caps)?;
+        let caps: Vec<String> = sqlx::query_scalar(
+            "SELECT UNNEST(r.capability_ids) \
+             FROM trellis_platform.role_assignments ra \
+             JOIN trellis_platform.roles r \
+               ON r.role_id = ra.role_id AND r.identity_generation = ra.role_generation \
+             WHERE ra.principal_id = $1 \
+               AND (ra.expires_at IS NULL OR ra.expires_at > $2) \
+               AND r.state = 'active' AND ra.tenant_id = 'system'",
+        )
+        .bind(actor)
+        .bind(now)
+        .fetch_all(&mut *conn)
+        .await?;
+        let expanded = super::policy::with_members(conn, caps).await?;
         if expanded.iter().any(|c| c == capability) {
             return Ok(true);
         }
-        // Also fall back to OIDC-mapped roles in 'system' (when actor has no
-        // non-system role supplying it).
-        return Ok(held(connection, actor)?.contains(capability)
-            && !connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM auth_role_assignments ra \
-                 JOIN auth_roles r ON r.role_id = ra.role_id AND r.identity_generation = ra.role_generation \
-                 WHERE ra.principal_id = ?1 AND (ra.expires_at IS NULL OR ra.expires_at > ?2) \
-                   AND r.state = 'active' AND r.tenant_id != 'system')",
-                rusqlite::params![actor, now],
-                |row| row.get::<_, bool>(0),
-            )?);
+        // Fall back to OIDC-mapped roles in 'system' when actor has no non-system role.
+        let has_workspace_role: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM trellis_platform.role_assignments ra \
+             JOIN trellis_platform.roles r \
+               ON r.role_id = ra.role_id AND r.identity_generation = ra.role_generation \
+             WHERE ra.principal_id = $1 \
+               AND (ra.expires_at IS NULL OR ra.expires_at > $2) \
+               AND r.state = 'active' AND ra.tenant_id != 'system')",
+        )
+        .bind(actor)
+        .bind(now)
+        .fetch_one(&mut *conn)
+        .await?;
+        return Ok(!has_workspace_role && held(conn, actor).await?.contains(capability));
     }
-    // Non-system workspace tenant: check synced auth_tenant_admin_entitlements AND
-    // local workspace roles in root_store (for 'default').
-    let synced: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM auth_tenant_admin_entitlements \
-         WHERE principal_id=?1 AND tenant_id=?2 AND capability_id=?3 \
-           AND (expires_at IS NULL OR expires_at>?4))",
-        rusqlite::params![actor, tenant_id, capability, now],
-        |row| row.get(0),
-    )?;
-    if synced {
+    // Non-system workspace tenant: check direct grants and workspace role assignments.
+    let direct: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM trellis_platform.direct_capabilities \
+         WHERE tenant_id = $1 AND principal_id = $2 AND capability_id = $3 \
+           AND (expires_at IS NULL OR expires_at > $4))",
+    )
+    .bind(tenant_id)
+    .bind(actor)
+    .bind(capability)
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await?;
+    if direct {
         return Ok(true);
     }
-    let mut stmt = connection.prepare(
-        "SELECT rc.capability_id \
-         FROM auth_role_assignments ra \
-         JOIN auth_roles r ON r.role_id = ra.role_id AND r.identity_generation = ra.role_generation \
-         JOIN auth_role_capabilities rc ON rc.role_id = r.role_id AND rc.role_generation = r.identity_generation \
-         WHERE ra.principal_id = ?1 AND (ra.expires_at IS NULL OR ra.expires_at > ?2) \
-           AND r.state = 'active' AND r.tenant_id = ?3",
-    )?;
-    let caps = stmt
-        .query_map(rusqlite::params![actor, now, tenant_id], |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let expanded = super::policy::with_members(connection, caps)?;
+    let caps: Vec<String> = sqlx::query_scalar(
+        "SELECT UNNEST(r.capability_ids) \
+         FROM trellis_platform.role_assignments ra \
+         JOIN trellis_platform.roles r \
+           ON r.role_id = ra.role_id AND r.identity_generation = ra.role_generation \
+         WHERE ra.principal_id = $1 \
+           AND (ra.expires_at IS NULL OR ra.expires_at > $2) \
+           AND r.state = 'active' AND ra.tenant_id = $3",
+    )
+    .bind(actor)
+    .bind(now)
+    .bind(tenant_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let expanded = super::policy::with_members(conn, caps).await?;
     Ok(expanded.iter().any(|c| c == capability))
 }
 
-/// Computes the signed `trellis.adminScope.v1` summary for `principal_id`.
-pub(crate) fn load_admin_scope(
-    connection: &Connection,
+/// Computes the signed `trellis.adminScope.v1` summary for `principal_id`
+/// directly from `role_assignments JOIN roles` and `direct_capabilities`.
+pub(crate) async fn load_admin_scope(
+    conn: &mut PgConnection,
     principal_id: &str,
     now: i64,
 ) -> Result<AdminScope, AuthError> {
     let mut system = false;
     for admin in Administration::ALL {
-        if SqliteAuthorizationStore::holds_system_administration(connection, principal_id, admin)? {
+        if PostgresAuthorizationStore::holds_system_administration(conn, principal_id, admin)
+            .await?
+        {
             system = true;
             break;
         }
     }
     let mut tenant_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    // 1. Synced entitlements from non-default tenant cells
-    let mut stmt = connection.prepare(
-        "SELECT tenant_id, capability_id FROM auth_tenant_admin_entitlements \
-         WHERE principal_id = ?1 AND (expires_at IS NULL OR expires_at > ?2) \
-         ORDER BY tenant_id, capability_id",
-    )?;
-    let rows = stmt
-        .query_map(rusqlite::params![principal_id, now], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (tid, cap) in rows {
-        if tid == "system" {
-            continue;
-        }
-        if is_workspace_scopable_admin(&cap) {
-            tenant_sets.entry(tid).or_default().insert(cap);
-        }
-    }
-    // 2. Workspace roles stored directly in root_store (e.g., `default`)
-    let mut rstmt = connection.prepare(
-        "SELECT r.tenant_id, rc.capability_id \
-         FROM auth_role_assignments ra \
-         JOIN auth_roles r ON r.role_id = ra.role_id AND r.identity_generation = ra.role_generation \
-         JOIN auth_role_capabilities rc ON rc.role_id = r.role_id AND rc.role_generation = r.identity_generation \
-         WHERE ra.principal_id = ?1 AND (ra.expires_at IS NULL OR ra.expires_at > ?2) \
-           AND r.state = 'active' AND r.tenant_id != 'system'",
-    )?;
-    let rrows = rstmt
-        .query_map(rusqlite::params![principal_id, now], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (tid, cap) in rrows {
-        let expanded = super::policy::with_members(connection, vec![cap])?;
+    // 1. Workspace role assignments across all non-system tenants.
+    let role_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT ra.tenant_id, UNNEST(r.capability_ids) \
+         FROM trellis_platform.role_assignments ra \
+         JOIN trellis_platform.roles r \
+           ON r.role_id = ra.role_id AND r.identity_generation = ra.role_generation \
+         WHERE ra.principal_id = $1 \
+           AND (ra.expires_at IS NULL OR ra.expires_at > $2) \
+           AND r.state = 'active' AND ra.tenant_id != 'system'",
+    )
+    .bind(principal_id)
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (tid, cap) in role_rows {
+        let expanded = super::policy::with_members(conn, vec![cap]).await?;
         let entry = tenant_sets.entry(tid).or_default();
         for c in expanded {
             if is_workspace_scopable_admin(&c) {
@@ -598,22 +533,25 @@ pub(crate) fn load_admin_scope(
             }
         }
     }
-    // 3. Direct capability grants stored in root_store (scoped to `default`)
-    let mut gstmt = connection.prepare(
-        "SELECT c.capability_id FROM auth_direct_capabilities d \
-         JOIN auth_capability_identities c \
-           ON c.capability_id = d.capability_id AND c.identity_generation = d.capability_generation \
-         WHERE d.principal_id = ?1 AND c.state = 'active' \
-           AND (d.expires_at IS NULL OR d.expires_at > ?2)",
-    )?;
-    let grows = gstmt
-        .query_map(rusqlite::params![principal_id, now], |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if !grows.is_empty() {
-        let expanded = super::policy::with_members(connection, grows)?;
-        let entry = tenant_sets.entry("default".to_owned()).or_default();
+    // 2. Direct capability grants across all non-system tenants.
+    let direct_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT d.tenant_id, c.capability_id \
+         FROM trellis_platform.direct_capabilities d \
+         JOIN trellis_platform.capability_identities c \
+           ON c.tenant_id = d.capability_tenant_id \
+          AND c.capability_id = d.capability_id \
+          AND c.identity_generation = d.capability_generation \
+         WHERE d.principal_id = $1 AND c.state = 'active' \
+           AND d.tenant_id != 'system' \
+           AND (d.expires_at IS NULL OR d.expires_at > $2)",
+    )
+    .bind(principal_id)
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (tid, cap) in direct_rows {
+        let expanded = super::policy::with_members(conn, vec![cap]).await?;
+        let entry = tenant_sets.entry(tid).or_default();
         for c in expanded {
             if is_workspace_scopable_admin(&c) {
                 entry.insert(c);
@@ -626,75 +564,4 @@ pub(crate) fn load_admin_scope(
         .map(|(tid, caps)| (tid, caps.into_iter().collect()))
         .collect();
     Ok(AdminScope { system, tenants })
-}
-
-/// Syncs workspace-scopable administrative entitlements from `source` (a
-/// `TenantCell`'s `platform.sqlite`) into `root`'s `auth_tenant_admin_entitlements`.
-#[allow(dead_code)]
-pub(crate) fn sync_tenant_admin_entitlements(
-    root: &SqliteAuthorizationStore,
-    tenant_id: &str,
-    source: &SqliteAuthorizationStore,
-    now: i64,
-) -> Result<(), AuthError> {
-    if tenant_id == "system" {
-        return Ok(());
-    }
-    let summary: BTreeMap<String, Vec<String>> = source.read(|conn| {
-        let mut by_principal: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut stmt = conn.prepare(
-            "SELECT ra.principal_id, rc.capability_id \
-             FROM auth_role_assignments ra \
-             JOIN auth_roles r ON r.role_id = ra.role_id AND r.identity_generation = ra.role_generation \
-             JOIN auth_role_capabilities rc ON rc.role_id = r.role_id AND rc.role_generation = r.identity_generation \
-             JOIN auth_principals p ON p.principal_id = ra.principal_id \
-             WHERE (ra.expires_at IS NULL OR ra.expires_at > ?1) AND r.state = 'active' \
-               AND p.state = 'active' AND p.kind = 'user'",
-        )?;
-        let rows = stmt
-            .query_map([now], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (principal, cap) in rows {
-            let expanded = super::policy::with_members(conn, vec![cap])?;
-            let entry = by_principal.entry(principal).or_default();
-            for c in expanded {
-                if is_workspace_scopable_admin(&c) {
-                    entry.insert(c);
-                }
-            }
-        }
-        Ok(by_principal
-            .into_iter()
-            .filter(|(_, caps)| !caps.is_empty())
-            .map(|(p, caps)| (p, caps.into_iter().collect()))
-            .collect())
-    })?;
-    let tid = tenant_id.to_owned();
-    root.transaction(|conn| {
-        conn.execute(
-            "DELETE FROM auth_tenant_admin_entitlements WHERE tenant_id = ?1",
-            [&tid],
-        )?;
-        for (principal, caps) in &summary {
-            let exists: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM auth_principals WHERE principal_id=?1)",
-                [principal],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                continue;
-            }
-            for cap in caps {
-                conn.execute(
-                    "INSERT OR REPLACE INTO auth_tenant_admin_entitlements(\
-                     tenant_id, principal_id, capability_id, expires_at) \
-                     VALUES(?1, ?2, ?3, NULL)",
-                    rusqlite::params![tid, principal, cap],
-                )?;
-            }
-        }
-        Ok(())
-    })
 }

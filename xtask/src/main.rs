@@ -10,6 +10,7 @@ use miette::{IntoDiagnostic, Result, WrapErr};
 
 mod release;
 mod rust_width;
+mod sqlx_prepare;
 
 #[derive(Debug, Clone, Eq, PartialEq, Subcommand)]
 enum XtaskCommand {
@@ -37,6 +38,15 @@ enum XtaskCommand {
     /// Fail when authored Rust has code lines rustfmt could not wrap.
     #[command(name = "rust-width")]
     RustWidth { files: Vec<std::path::PathBuf> },
+    /// Regenerate or verify `.sqlx/` offline query metadata against a fresh
+    /// migrated PostgreSQL 18 database.
+    #[command(name = "sqlx-prepare")]
+    SqlxPrepare {
+        /// Verify that committed `.sqlx/` matches freshly prepared metadata
+        /// without modifying `.sqlx/`.
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 #[derive(Debug, Parser)]
@@ -69,6 +79,7 @@ fn run() -> Result<()> {
         XtaskCommand::Build { args } => run_build(&args),
         XtaskCommand::Release { command } => release::run_release(&repo_root()?, command),
         XtaskCommand::RustWidth { files } => rust_width::run(&repo_root()?, files),
+        XtaskCommand::SqlxPrepare { check } => sqlx_prepare::run(&repo_root()?, check),
     }
 }
 
@@ -168,6 +179,11 @@ fn run_install(update: bool, protocol_wasm: bool) -> Result<()> {
     std::fs::copy(
         root.join("crates/local-nats/nats-binaries.json"),
         root.join("ts/packages/trellis-testkit/src/nats-binaries.json"),
+    )
+    .into_diagnostic()?;
+    std::fs::copy(
+        root.join("crates/local-postgres/postgres-binaries.json"),
+        root.join("ts/packages/trellis-testkit/src/postgres-binaries.json"),
     )
     .into_diagnostic()?;
     if protocol_wasm {
@@ -272,6 +288,11 @@ fn generate_builtin_package(root: &Path) -> Result<()> {
     std::fs::copy(
         root.join("crates/local-nats/nats-binaries.json"),
         testkit_fresh.join("nats-binaries.json"),
+    )
+    .into_diagnostic()?;
+    std::fs::copy(
+        root.join("crates/local-postgres/postgres-binaries.json"),
+        testkit_fresh.join("postgres-binaries.json"),
     )
     .into_diagnostic()?;
     std::fs::write(

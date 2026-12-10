@@ -157,7 +157,7 @@ async fn proxy_request(
 
 #[tokio::test]
 async fn native_device_approval_refresh_and_revocation_keep_identity_and_custody() {
-    let mut f = fixture();
+    let mut f = fixture().await;
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend_address = socket.local_addr().unwrap();
     let backend = format!("http://{backend_address}");
@@ -208,15 +208,19 @@ async fn native_device_approval_refresh_and_revocation_keep_identity_and_custody
         }),
         expected_revision: 0,
     };
+    let client_mutation = mutation(&f.admin, &registration);
     f.store
-        .transaction(|connection| {
-            f.store.register_client_in_transaction(
-                connection,
-                &mutation(&f.admin, &registration),
-                &registration,
-                now,
-            )
+        .transaction("test_register_client", |tx| {
+            let store = Arc::clone(&f.store);
+            let registration = &registration;
+            let client_mutation = &client_mutation;
+            Box::pin(async move {
+                store
+                    .register_client_in_transaction(tx, client_mutation, registration, now)
+                    .await
+            })
         })
+        .await
         .unwrap();
     policy(
         &f.store,
@@ -228,12 +232,13 @@ async fn native_device_approval_refresh_and_revocation_keep_identity_and_custody
             expires_at: None,
         },
         now,
-    );
+    )
+    .await;
     let trust = RuntimeAuthorizationTrust {
         instance_id: f.store.settings.instance_id.clone(),
         account: f.store.settings.account.clone(),
         rotation_sequence: 0,
-        issuer: f.store.issuer().unwrap(),
+        issuer: f.store.issuer().await.unwrap(),
         root_certificates: Vec::new(),
         nats_server_name: None,
         nats_sentinel: None,
@@ -248,7 +253,9 @@ async fn native_device_approval_refresh_and_revocation_keep_identity_and_custody
     let custody = f.directory.path().join("native-oauth");
     let mut authority = f.store;
     let engine = Arc::new(
-        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[17; 32]).unwrap()).unwrap(),
+        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[17; 32]).unwrap())
+            .await
+            .unwrap(),
     );
     let listener = crate::listener::LoadedListener::load(
         socket,
@@ -429,6 +436,7 @@ async fn native_device_approval_refresh_and_revocation_keep_identity_and_custody
             .unwrap()
             .as_secs() as i64,
     )
+    .await
     .unwrap();
     assert_eq!(admitted.authority.unsigned.principal_id, f.admin);
     let grant = session.admission.credential.oauth_grant_id.clone();
@@ -448,12 +456,13 @@ async fn native_device_approval_refresh_and_revocation_keep_identity_and_custody
                 .unwrap()
                 .as_secs() as i64,
         )
+        .await
         .unwrap();
         assert_eq!(admitted.authority.unsigned.principal_id, f.admin);
     }
 
     let durable_jkt = session.admission.credential.persistent_dpop_jkt.clone();
-    // Restart the real HTTP engine and SQLite signer. Cover one cold link,
+    // Restart the real HTTP engine and PostgreSQL signer. Cover one cold link,
     // two unseen cold links, then a warm response signed after the owner's pin
     // snapshot: it must authenticate the successor without replacing runtime keys.
     for (successors, cold) in [
@@ -477,15 +486,18 @@ async fn native_device_approval_refresh_and_revocation_keep_identity_and_custody
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_secs() as i64;
-            crate::platform::auth::tests::rotate_issuer(&authority, &f.admin, now).unwrap();
+            crate::platform::auth::tests::rotate_issuer(&authority, &f.admin, now)
+                .await
+                .unwrap();
+            let pool = authority.pool().clone();
             let settings = authority.settings.clone();
             authority = Arc::new(
-                SqliteAuthorizationStore::from_connection(
-                    rusqlite::Connection::open(f.directory.path().join("platform.db")).unwrap(),
-                    authority.signer.clone(),
+                PostgresAuthorizationStore::from_pool(
+                    pool,
+                    SigningKey::from_bytes(&[42; 32]),
                     settings,
-                    authority.custody_directory.clone(),
                 )
+                .await
                 .unwrap(),
             );
         }
@@ -505,7 +517,9 @@ async fn native_device_approval_refresh_and_revocation_keep_identity_and_custody
             .await
             .unwrap();
         let engine = Arc::new(
-            OAuthEngine::new(OAuthStorage::new(authority.clone(), &[17; 32]).unwrap()).unwrap(),
+            OAuthEngine::new(OAuthStorage::new(authority.clone(), &[17; 32]).unwrap())
+                .await
+                .unwrap(),
         );
         let listener = crate::listener::LoadedListener::load(
             socket,
@@ -552,7 +566,7 @@ async fn native_device_approval_refresh_and_revocation_keep_identity_and_custody
                     .unwrap()
             }
         };
-        assert_eq!(session.trust.issuer, authority.issuer().unwrap());
+        assert_eq!(session.trust.issuer, authority.issuer().await.unwrap());
         assert_eq!(session.runtime_id == previous_runtime, !cold);
         assert_eq!(session.auth.session_nkey().unwrap() == previous_nkey, !cold);
         assert_eq!(
@@ -571,11 +585,12 @@ async fn native_device_approval_refresh_and_revocation_keep_identity_and_custody
                 .unwrap()
                 .as_secs() as i64,
         )
+        .await
         .unwrap();
         assert_eq!(admitted.authority.unsigned.principal_id, f.admin);
     }
     // The SDK has already sent this actual refresh when the intermediary holds
-    // it. Rotate the genuine SQLite signer before forwarding that same request.
+    // it. Rotate the genuine PostgreSQL signer before forwarding that same request.
     let previous_runtime = session.runtime_id.clone();
     let previous_nkey = session.auth.session_nkey().unwrap();
     let previous_admission = session.admission.clone();
@@ -604,18 +619,19 @@ async fn native_device_approval_refresh_and_revocation_keep_identity_and_custody
             .unwrap()
             .as_secs() as i64,
     )
+    .await
     .unwrap();
+    let pool = authority.pool().clone();
+    let settings = authority.settings.clone();
     authority = Arc::new(
-        SqliteAuthorizationStore::from_connection(
-            rusqlite::Connection::open(f.directory.path().join("platform.db")).unwrap(),
-            authority.signer.clone(),
-            authority.settings.clone(),
-            authority.custody_directory.clone(),
-        )
-        .unwrap(),
+        PostgresAuthorizationStore::from_pool(pool, SigningKey::from_bytes(&[42; 32]), settings)
+            .await
+            .unwrap(),
     );
     let engine = Arc::new(
-        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[17; 32]).unwrap()).unwrap(),
+        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[17; 32]).unwrap())
+            .await
+            .unwrap(),
     );
     let socket = tokio::net::TcpListener::bind(backend_address)
         .await
@@ -641,7 +657,7 @@ async fn native_device_approval_refresh_and_revocation_keep_identity_and_custody
     assert_eq!(unverified.runtime_id, previous_runtime);
     assert_eq!(unverified.auth.session_nkey().unwrap(), previous_nkey);
     assert_eq!(unverified.admission, previous_admission);
-    assert_ne!(unverified.trust.issuer, authority.issuer().unwrap());
+    assert_ne!(unverified.trust.issuer, authority.issuer().await.unwrap());
     let (spent, successor) = proxy
         .control
         .lock()
@@ -682,7 +698,7 @@ async fn native_device_approval_refresh_and_revocation_keep_identity_and_custody
         session.admission.credential.persistent_dpop_jkt,
         durable_jkt
     );
-    assert_eq!(session.trust.issuer, authority.issuer().unwrap());
+    assert_eq!(session.trust.issuer, authority.issuer().await.unwrap());
     assert_ne!(session.runtime_id, previous_runtime);
     assert_ne!(session.auth.session_nkey().unwrap(), previous_nkey);
     // A rate-limited refresh is refused before anything reads it, so its token is
@@ -793,6 +809,7 @@ async fn native_device_approval_refresh_and_revocation_keep_identity_and_custody
             .unwrap()
             .as_secs() as i64,
     )
+    .await
     .unwrap();
     assert!(matches!(
         session.refresh(current_trust.clone()).await,

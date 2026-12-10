@@ -10,6 +10,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 
 import { loginNativeTestClient } from "../../trellis-testkit/src/admin/native_auth.ts";
+import { reserveLocalPort } from "../../trellis-testkit/src/ports.ts";
+import {
+  startManagedPostgres,
+  type ManagedPostgresHandle,
+} from "../../trellis-testkit/src/postgres.ts";
 import { trustInstallationCa } from "../../trellis-testkit/src/tls_trust.ts";
 import { apps, types } from "../../trellis-testkit/trellis/index.js";
 import { connectNativeClient } from "../native.ts";
@@ -41,6 +46,7 @@ test(
     const issuer = `https://127.0.0.1:${oauth}`;
     const children: ChildProcess[] = [];
     const connections: Array<() => Promise<unknown>> = [];
+    let pg: ManagedPostgresHandle | undefined;
     let serverLog = "";
     let brokerLog = "";
     const waitFor = async (
@@ -78,6 +84,13 @@ test(
         "--websocket-port",
         String(websocket),
       ]);
+      const pgLease = await reserveLocalPort();
+      pg = await startManagedPostgres({
+        workdir: directory,
+        portLease: pgLease,
+        environment: process.env as Record<string, string>,
+        startupTimeoutMs: 30_000,
+      });
       await mkdir(bundle);
       const configPath = `${bundle}/config.toml`;
       const systemCredentials = join(natsFolder, "system.creds");
@@ -90,6 +103,8 @@ test(
           'bind_address = "127.0.0.1"',
           "[http.transport]",
           'mode = "generated"',
+          "[storage]",
+          `url = ${JSON.stringify(pg.url)}`,
           "[nats]",
           `servers = "nats://127.0.0.1:${broker}"`,
           `system_credentials = ${JSON.stringify(systemCredentials)}`,
@@ -298,6 +313,7 @@ test(
     } finally {
       for (const close of connections.reverse()) await close();
       for (const child of children.reverse()) await stop(child);
+      if (pg) await pg.stop();
       await rm(directory, { recursive: true, force: true });
     }
   },

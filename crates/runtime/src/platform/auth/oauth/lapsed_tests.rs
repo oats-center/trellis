@@ -11,7 +11,7 @@ use super::super::*;
 #[tokio::test]
 async fn browsers_get_portal_pages_for_unusable_flows_and_one_answer_for_every_unusable_device_code(
 ) {
-    let mut f = fixture();
+    let mut f = fixture().await;
     let registration = ClientRegistration {
         client_id: "native-client".into(),
         kind: "native".into(),
@@ -22,22 +22,30 @@ async fn browsers_get_portal_pages_for_unusable_flows_and_one_answer_for_every_u
         metadata: serde_json::json!({}),
         expected_revision: 1,
     };
-    f.store
-        .transaction(|connection| {
-            f.store.register_client_in_transaction(
-                connection,
-                &mutation(&f.admin, &registration),
-                &registration,
-                NOW,
-            )
+    let reg_mutation = mutation(&f.admin, &registration);
+    let store = Arc::clone(&f.store);
+    store
+        .transaction("test_register_client", |tx| {
+            let store = Arc::clone(&store);
+            let registration = &registration;
+            let reg_mutation = &reg_mutation;
+            Box::pin(async move {
+                store
+                    .register_client_in_transaction(tx, reg_mutation, registration, NOW)
+                    .await
+            })
         })
+        .await
         .unwrap();
+    drop(store);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     Arc::get_mut(&mut f.store).unwrap().settings.oauth_issuer = origin.clone();
     let authority = f.store;
     let engine = Arc::new(
-        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[17; 32]).unwrap()).unwrap(),
+        OAuthEngine::new(OAuthStorage::new(authority.clone(), &[17; 32]).unwrap())
+            .await
+            .unwrap(),
     );
     let router = super::router(engine.clone(), vec![]);
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -54,7 +62,7 @@ async fn browsers_get_portal_pages_for_unusable_flows_and_one_answer_for_every_u
         .build()
         .unwrap();
     let now = crate::clock::unix_now();
-    let session = authority.create_portal_session(now).unwrap();
+    let session = authority.create_portal_session(now).await.unwrap();
     let signed_in = URL_SAFE_NO_PAD.encode([23; 32]);
     authority
         .portal_local_login(
@@ -65,6 +73,7 @@ async fn browsers_get_portal_pages_for_unusable_flows_and_one_answer_for_every_u
             &trellis_protocol::model::IdKind::Request.generate(),
             now,
         )
+        .await
         .unwrap();
     let cookies = format!(
         "__Host-trellis-portal={signed_in}; __Host-trellis-portal-csrf={}",
@@ -87,9 +96,11 @@ async fn browsers_get_portal_pages_for_unusable_flows_and_one_answer_for_every_u
                 },
                 public_jwk: serde_json::Value::Null,
                 expires_at: now + 600,
+                selected_tenant_id: None,
             },
             None,
         )
+        .await
         .unwrap();
     let at = |seconds: i64| UNIX_EPOCH + std::time::Duration::from_secs(seconds as u64);
     for (device_code, user_code, state, expires) in [
@@ -180,9 +191,11 @@ async fn browsers_get_portal_pages_for_unusable_flows_and_one_answer_for_every_u
                 ]),
                 public_jwk: serde_json::json!({}),
                 expires_at: now - 1,
+                selected_tenant_id: None,
             },
             Some("native-client"),
         )
+        .await
         .unwrap();
     for page in ["login", "consent"] {
         let restart = http

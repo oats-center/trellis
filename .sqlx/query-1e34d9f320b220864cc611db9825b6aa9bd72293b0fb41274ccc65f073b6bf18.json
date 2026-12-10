@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO trellis_health.health_check_metric_buckets (\n                tenant_id, participant_kind, contract_id, instance_id, bucket_start_ns, check_name,\n                sample_count, ok_count, degraded_count, failed_count, latency_sum_ms, latency_max_ms\n            ) VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $9, $10, $10)\n            ON CONFLICT (\n                tenant_id, participant_kind, contract_id, instance_id, bucket_start_ns, check_name\n            )\n            DO UPDATE SET\n                sample_count = trellis_health.health_check_metric_buckets.sample_count + 1,\n                ok_count = trellis_health.health_check_metric_buckets.ok_count + EXCLUDED.ok_count,\n                degraded_count = trellis_health.health_check_metric_buckets.degraded_count + EXCLUDED.degraded_count,\n                failed_count = trellis_health.health_check_metric_buckets.failed_count + EXCLUDED.failed_count,\n                latency_sum_ms = trellis_health.health_check_metric_buckets.latency_sum_ms + EXCLUDED.latency_sum_ms,\n                latency_max_ms = GREATEST(\n                    trellis_health.health_check_metric_buckets.latency_max_ms,\n                    EXCLUDED.latency_max_ms\n                )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1e34d9f320b220864cc611db9825b6aa9bd72293b0fb41274ccc65f073b6bf18"
+}

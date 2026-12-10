@@ -11,6 +11,7 @@ serde_json.workspace = true
 toml_edit = { workspace = true }
 semver.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
 flate2 = "1.1.9"
 tar.workspace = true
 tokio.workspace = true
@@ -19,7 +20,9 @@ trellis-codegen-ts = { path = "../crates/codegen-ts" }
 trellis-codegen-rust = { path = "../crates/codegen-rust" }
 trellis-builtin-contracts = { path = "../crates/builtin-contracts" }
 trellis-idl = { path = "../crates/idl" }
+trellis-local-postgres = { path = "../crates/local-postgres", features = ["test-harness"] }
 trellis-protocol = { path = "../crates/protocol" }
+trellis-runtime-support = { path = "../crates/runtime-support", features = ["postgres"] }
 wasm-bindgen-cli-support = "=0.2.130"
 wasm-opt = "=0.116.1"
 tempfile.workspace = true

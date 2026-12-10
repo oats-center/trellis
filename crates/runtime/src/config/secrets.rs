@@ -39,6 +39,32 @@ pub struct Secrets {
     /// NATS users and auth-callout keys.
     #[serde(default)]
     pub nats: NatsSecrets,
+    /// PostgreSQL credentials.
+    #[serde(default, skip_serializing_if = "PostgresSecrets::is_empty")]
+    pub postgres: PostgresSecrets,
+}
+
+/// PostgreSQL credentials stored in `secrets.toml`.
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresSecrets {
+    /// Password for the `[storage] url` PostgreSQL role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+impl PostgresSecrets {
+    /// Returns `true` when no PostgreSQL secrets are populated.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.password.is_none()
+    }
+}
+
+impl std::fmt::Debug for PostgresSecrets {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PostgresSecrets { .. }")
+    }
 }
 
 /// Base64url identity seeds of the built-in live providers, by role.

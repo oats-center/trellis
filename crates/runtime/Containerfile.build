@@ -20,7 +20,7 @@ COPY . .
 RUN --mount=type=cache,id=trellis-bookworm-${BUILD_PROFILE}-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=trellis-bookworm-${BUILD_PROFILE}-target,target=/src/target,sharing=locked \
     case "$BUILD_PROFILE" in dev) output=debug ;; release) output=release ;; *) exit 1 ;; esac \
-    && TRELLIS_OFFICIAL_BUILD=1 cargo build --locked --timings --profile "$BUILD_PROFILE" -p trellis-server -p trellis-cli \
+    && SQLX_OFFLINE=true TRELLIS_OFFICIAL_BUILD=1 cargo build --locked --timings --profile "$BUILD_PROFILE" -p trellis-server -p trellis-cli \
     && mkdir /out \
     && cp "target/$output/trellis" "target/$output/trellis-server" target/cargo-timings/cargo-timing.html /out/
 

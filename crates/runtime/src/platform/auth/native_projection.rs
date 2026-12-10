@@ -2,18 +2,20 @@
 
 use std::sync::Arc;
 
-use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
+use sqlx::PgConnection;
 use trellis_idl::{
     ActionKind, ActionSelection, InteractionDirection, PackageGraph, ResourceDefinition,
 };
 
 use super::authorization_sessions::ProviderImplementation;
 use super::catalog::{action_identity, resolve_api};
-use super::sqlite::{decode, AuthError, Connection};
+use super::deployments::DeploymentBinding;
+use super::postgres::{decode, AuthError, SYSTEM_TENANT_ID};
 
 #[derive(Debug)]
 pub(super) struct NativeInstanceProjection {
+    pub tenant_id: String,
     pub deployment_id: String,
     pub participant_id: String,
     pub participant_digest: String,
@@ -40,79 +42,76 @@ impl NativeInstanceProjection {
 
 /// Project the immutable instance vocabulary without granting a newer binary's
 /// actions or resources. Current policy and physical materialization still fence it.
-pub(super) fn project_instance(
-    connection: &Connection,
+pub(super) async fn project_instance(
+    conn: &mut PgConnection,
     instance: &str,
     now: i64,
 ) -> Result<NativeInstanceProjection, AuthError> {
-    let row = connection
-        .query_row(
-            "SELECT i.deployment_id,d.participant_id,i.principal_id,\
-                p.participant_digest,p.projection_json,c.projection_json,\
-                b.resource_commitments_json,i.installed_revision=b.installed_revision,\
-                b.required_capabilities_json,b.optional_capabilities_json,\
-                b.provided_apis_json
-         FROM auth_instances i \
-                JOIN auth_principals u ON u.principal_id=i.principal_id
-         JOIN auth_deployments d ON d.deployment_id=i.deployment_id
-         JOIN auth_deployment_bindings b ON b.deployment_id=i.deployment_id
-         JOIN auth_installed_participants p ON \
-                p.participant_id=d.participant_id \
-                AND p.revision=i.installed_revision
-         JOIN auth_installed_participants c ON \
-                c.participant_id=d.participant_id \
-                AND c.revision=b.installed_revision
-         WHERE i.instance_id=?1 \
-                AND i.state='active' \
-                AND u.state='active' \
-                AND d.state='active' \
-                AND (d.expires_at IS NULL \
-                OR d.expires_at>?2)",
-            params![instance, now],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, bool>(7)?,
-                    row.get::<_, String>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, String>(10)?,
-                ))
-            },
-        )
-        .optional()?;
+    type ProjectionRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<Value>,
+        bool,
+    );
+    let row: Option<ProjectionRow> = sqlx::query_as(
+        "SELECT i.tenant_id, i.deployment_id, d.participant_id, i.principal_id, \
+                p.participant_digest, p.projection_json, c.projection_json, \
+                d.binding_json, i.installed_revision = d.binding_installed_revision \
+         FROM trellis_platform.instances i \
+         JOIN trellis_platform.principals u ON u.principal_id = i.principal_id \
+         JOIN trellis_platform.deployments d ON d.deployment_id = i.deployment_id \
+         JOIN trellis_platform.installed_participants p \
+           ON p.tenant_id = d.tenant_id \
+          AND p.participant_id = d.participant_id \
+          AND p.revision = i.installed_revision \
+         JOIN trellis_platform.installed_participants c \
+           ON c.tenant_id = d.tenant_id \
+          AND c.participant_id = d.participant_id \
+          AND c.revision = d.binding_installed_revision \
+         WHERE i.instance_id = $1 \
+           AND i.state = 'active' \
+           AND u.state = 'active' \
+           AND d.state = 'active' \
+           AND d.binding_installed_revision IS NOT NULL \
+           AND (d.expires_at IS NULL OR d.expires_at > $2)",
+    )
+    .bind(instance)
+    .bind(now)
+    .fetch_optional(&mut *conn)
+    .await?;
     let (
+        tenant_id,
         deployment_id,
         participant_id,
         principal_id,
         participant_digest,
         pinned,
         current,
-        resources,
+        binding_json,
         is_current,
-        required,
-        optional,
-        provided,
     ) = row.ok_or(AuthError::Denied)?;
+    let binding: DeploymentBinding =
+        serde_json::from_value(binding_json.ok_or(AuthError::Denied)?)?;
     // The current revision already has transactionally compiled commitments.
     // Recompile only when comparing a pinned revision against its replacement.
     if is_current {
         return Ok(NativeInstanceProjection {
+            tenant_id,
             deployment_id,
             participant_id,
             principal_id,
             participant_digest,
             graph: None,
             evidence: pinned,
-            resources: decode(&resources)?,
-            required: decode(&required)?,
-            optional: decode(&optional)?,
-            provided: decode(&provided)?,
+            resources: binding.resource_commitments,
+            required: binding.required_capabilities,
+            optional: binding.optional_capabilities,
+            provided: binding.provided_apis,
         });
     }
     let graph = trellis_idl::compile_evidence(decode(&pinned)?)
@@ -165,11 +164,21 @@ pub(super) fn project_instance(
         if !latest.implements().contains(api) {
             return Err(AuthError::Denied);
         }
-        let (generation, evidence): (u64, String) = connection.query_row(
-            "SELECT generation,definition_json FROM auth_accepted_apis WHERE api_id=?1",
-            [api.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (generation, evidence): (i64, String) = sqlx::query_as(
+            "SELECT generation, definition_json \
+             FROM trellis_platform.accepted_apis \
+             WHERE api_id = $1 \
+               AND tenant_id IN ($2, $3) \
+             ORDER BY (tenant_id = $2) DESC \
+             LIMIT 1",
+        )
+        .bind(api.as_str())
+        .bind(&tenant_id)
+        .bind(SYSTEM_TENANT_ID)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(AuthError::Denied)?;
+        let generation = u64::try_from(generation).map_err(|_| AuthError::Unavailable)?;
         let accepted = trellis_idl::compile_evidence(decode(&evidence)?)
             .map_err(|error| AuthError::Invalid(error.to_string()))?;
         let implementation = graph.api(api).ok_or(AuthError::Denied)?;
@@ -205,7 +214,7 @@ pub(super) fn project_instance(
             implemented_actions,
         });
     }
-    let mut resources: Value = decode(&resources)?;
+    let mut resources = binding.resource_commitments;
     for (group, kind) in [("state", 0), ("kv", 1), ("store", 2), ("eventConsumers", 4)] {
         if let Some(entries) = resources.get_mut(group).and_then(Value::as_object_mut) {
             entries.retain(|name, _| {
@@ -254,15 +263,13 @@ pub(super) fn project_instance(
         }
         let entries = entries.and_then(Value::as_object_mut);
         let compatible = latest.resources().get(name).is_some_and(|replacement| {
-            trellis_idl::compare_resource_evolution(
-                graph
-                    .resource(installed.identity(), name)
-                    .expect("installed resource exists"),
-                current
-                    .resource(latest.identity(), name)
-                    .expect("current resource exists"),
-            )
-            .compatible
+            let Some(installed_res) = graph.resource(installed.identity(), name) else {
+                return false;
+            };
+            let Some(current_res) = current.resource(latest.identity(), name) else {
+                return false;
+            };
+            trellis_idl::compare_resource_evolution(installed_res, current_res).compatible
                 && match (definition, replacement) {
                     (
                         ResourceDefinition::Job {
@@ -341,6 +348,7 @@ pub(super) fn project_instance(
             .remove("state");
     }
     Ok(NativeInstanceProjection {
+        tenant_id,
         deployment_id,
         participant_id,
         participant_digest,

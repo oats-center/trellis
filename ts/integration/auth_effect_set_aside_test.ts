@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { readdir } from "node:fs/promises";
-import { basename, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import { adminParticipant } from "../packages/trellis-testkit/src/admin/methods.ts";
+import {
+  execPostgresSql,
+  queryPostgresJson,
+} from "../packages/trellis-testkit/src/postgres.ts";
 import { withTrellisRuntime } from "./_support/runtime.ts";
 import { newId } from "@oatscenter/trellis";
 
@@ -33,18 +34,15 @@ test(
       const otherSession = (await other.sessionsMe({}).orThrow())
         .authorizationSessionId;
 
-      const files = await readdir(runtime.workdir, { recursive: true });
-      const path = files.find((file) => basename(file) === "platform.sqlite");
-      assert(path, files.join("\n"));
-      const database = new DatabaseSync(join(runtime.workdir, path), {
-        timeout: 10_000,
-      });
       try {
-        database.exec(
-          "CREATE TRIGGER refuse_effect BEFORE DELETE ON auth_post_commit_actions " +
-            "WHEN OLD.kind='session_revoke' AND " +
-            `json_extract(OLD.payload_json,'$.authorizationSessionId')='${poisonedSession}' ` +
-            "BEGIN SELECT RAISE(ABORT, 'effect refused'); END",
+        await execPostgresSql(
+          runtime.postgresUrl,
+          "CREATE OR REPLACE FUNCTION trellis_platform.refuse_effect_fn() RETURNS TRIGGER AS $$ " +
+            "BEGIN RAISE EXCEPTION 'effect refused'; END; $$ LANGUAGE plpgsql; " +
+            "CREATE TRIGGER refuse_effect BEFORE DELETE ON trellis_platform.post_commit_actions " +
+            "FOR EACH ROW WHEN (OLD.kind = 'session_revoke' AND " +
+            `OLD.payload_json->>'authorizationSessionId' = '${poisonedSession}') ` +
+            "EXECUTE FUNCTION trellis_platform.refuse_effect_fn();",
         );
         for (const session of [poisonedSession, otherSession]) {
           await runtime.callAdminRpc("authAuthorizationSessionsRevoke", {
@@ -70,15 +68,16 @@ test(
           );
         }
 
-        const effect = database
-          .prepare(
-            "SELECT action_id AS id, failed_at AS failed, last_error AS reason " +
-              "FROM auth_post_commit_actions WHERE kind='session_revoke' AND " +
-              "json_extract(payload_json,'$.authorizationSessionId')=?",
-          )
-          .get(poisonedSession) as
-          | { id: string; failed: number | null; reason: string | null }
-          | undefined;
+        const [effect] = await queryPostgresJson<{
+          id: string;
+          failed: number | null;
+          reason: string | null;
+        }>(
+          runtime.postgresUrl,
+          "SELECT action_id AS id, failed_at AS failed, last_error AS reason " +
+            "FROM trellis_platform.post_commit_actions WHERE kind = 'session_revoke' AND " +
+            `payload_json->>'authorizationSessionId' = '${poisonedSession}'`,
+        );
         assert(effect, "the refused effect is kept for inspection");
         assert.notEqual(effect.failed, null, "the refused effect is set aside");
         assert.match(String(effect.reason), /effect refused/);
@@ -95,21 +94,23 @@ test(
 
         // The kicks queued behind the set-aside effect ran and finished.
         await runtime.waitFor(
-          () =>
-            (
-              database
-                .prepare(
-                  "SELECT count(*) AS pending FROM auth_post_commit_actions " +
-                    "WHERE kind='kick' AND " +
-                    "json_extract(payload_json,'$.authorizationSessionId')=?",
-                )
-                .get(poisonedSession) as { pending: number }
-            ).pending === 0,
+          async () => {
+            const [row] = await queryPostgresJson<{ pending: number }>(
+              runtime.postgresUrl,
+              "SELECT count(*)::int AS pending FROM trellis_platform.post_commit_actions " +
+                "WHERE kind = 'kick' AND " +
+                `payload_json->>'authorizationSessionId' = '${poisonedSession}'`,
+            );
+            return (row?.pending ?? 0) === 0;
+          },
           { timeoutMs: 30_000 },
         );
       } finally {
-        database.exec("DROP TRIGGER IF EXISTS refuse_effect");
-        database.close();
+        await execPostgresSql(
+          runtime.postgresUrl,
+          "DROP TRIGGER IF EXISTS refuse_effect ON trellis_platform.post_commit_actions; " +
+            "DROP FUNCTION IF EXISTS trellis_platform.refuse_effect_fn();",
+        );
       }
       await poisoned.connection.close();
       await other.connection.close();

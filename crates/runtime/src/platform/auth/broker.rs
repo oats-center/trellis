@@ -6,8 +6,8 @@ use async_nats::{jetstream::kv, Client};
 use futures_util::StreamExt;
 use serde::Deserialize;
 
-use super::sqlite::{blocking, json, AuthError, SqliteAuthorizationStore};
-use crate::storage::Failure;
+use super::postgres::{json, AuthError, PostgresAuthorizationStore};
+use trellis_runtime_support::Failure;
 
 pub(crate) const ATTACHMENT_MARKER_PREFIX: &str = "trellis.auth.v1:";
 pub(crate) const MATERIAL_BUCKET: &str = "TRELLIS_AUTH_MATERIAL";
@@ -144,7 +144,7 @@ pub(crate) async fn close_attachment(
     Ok(())
 }
 
-impl SqliteAuthorizationStore {
+impl PostgresAuthorizationStore {
     /// Publish committed immutable verification material and await its broker acknowledgment.
     pub(crate) async fn publish_verification_material(
         self: &Arc<Self>,
@@ -159,11 +159,7 @@ impl SqliteAuthorizationStore {
             "rotation" => "rotation",
             _ => return Err(AuthError::Invalid("unknown verification material".into())),
         };
-        let store = Arc::clone(self);
-        let (selected_kind, selected_key) = (kind.to_owned(), key.to_owned());
-        let bytes =
-            blocking(move || store.resolve_verification_material(&selected_kind, &selected_key))
-                .await?;
+        let bytes = self.resolve_verification_material(kind, key).await?;
         material
             .put(format!("{prefix}.{key}"), bytes.into())
             .await
@@ -183,23 +179,21 @@ impl SqliteAuthorizationStore {
         material: &kv::Store,
     ) -> Result<(), AuthError> {
         use std::sync::atomic::Ordering;
-        let store = Arc::clone(self);
-        let head = blocking(move || {
-            store.read(|connection| {
-                Ok(connection.query_row(
-                    "SELECT coalesce(max(sequence),0) FROM auth_issuer_rotations",
-                    [],
-                    |row| row.get::<_, u64>(0),
-                )?)
-            })
-        })
+        let head: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence), 0) \
+             FROM trellis_platform.issuer_rotations \
+             WHERE tenant_id = $1",
+        )
+        .bind(self.tenant_id())
+        .fetch_one(self.pool())
         .await?;
-        let published = self.published_rotation.load(Ordering::Acquire);
+        let head = u64::try_from(head).unwrap_or(0);
+        let published = self.published_rotation().load(Ordering::Acquire);
         for sequence in published.saturating_add(1)..=head {
             self.publish_verification_material(material, "rotation", &sequence.to_string())
                 .await?;
         }
-        self.published_rotation.fetch_max(head, Ordering::AcqRel);
+        self.published_rotation().fetch_max(head, Ordering::AcqRel);
         Ok(())
     }
 
@@ -223,8 +217,7 @@ impl SqliteAuthorizationStore {
             super::repository::SessionAuthorityRepository::enforce_next_page(self, now)
                 .await?
                 .is_some();
-        let store = Arc::clone(self);
-        let effects = blocking(move || store.claim_effects(8, now, 10, false)).await?;
+        let effects = self.claim_effects(8, now, 10, false).await?;
         // An empty enforcement page still advances durable work. In particular,
         // startup must drain bootstrap scopes before accepting policy mutations.
         let mut completed = usize::from(enforcement_progress);
@@ -233,14 +226,9 @@ impl SqliteAuthorizationStore {
         // one, and what it publishes must be verifiable on arrival.
         if !effects.is_empty() {
             if let Err(error) = self.publish_issuer_chain(material).await {
-                let (store, claimed) = (Arc::clone(self), effects);
-                blocking(move || {
-                    for effect in &claimed {
-                        store.retry_effect(effect, now)?;
-                    }
-                    Ok::<_, AuthError>(())
-                })
-                .await?;
+                for effect in &effects {
+                    self.retry_effect(effect, now).await?;
+                }
                 return Err(error);
             }
         }
@@ -268,13 +256,9 @@ impl SqliteAuthorizationStore {
                         let session = effect.payload["authorizationSessionId"]
                             .as_str()
                             .ok_or(AuthError::Denied)?;
-                        let store = Arc::clone(self);
-                        let lookup = session.to_owned();
-                        let signed = blocking(move || store.resolve_revocation(&lookup))
-                            .await?
-                            .ok_or_else(|| {
-                                AuthError::NotFound(format!("no revocation for session {session}"))
-                            })?;
+                        let signed = self.resolve_revocation(session).await?.ok_or_else(|| {
+                            AuthError::NotFound(format!("no revocation for session {session}"))
+                        })?;
                         if signed.latest_context_expiry > now {
                             let ttl = Duration::from_secs(
                                 u64::try_from(signed.latest_context_expiry - now)
@@ -320,8 +304,7 @@ impl SqliteAuthorizationStore {
                         let sequence = effect.payload["sequence"]
                             .as_u64()
                             .ok_or(AuthError::Denied)?;
-                        let store = Arc::clone(self);
-                        blocking(move || store.activate_issuer(sequence, now)).await
+                        self.activate_issuer(sequence, now).await
                     }
                     "providers_notice" => {
                         let api = effect.payload["apiId"].as_str().ok_or(AuthError::Denied)?;
@@ -374,9 +357,9 @@ impl SqliteAuthorizationStore {
             // Broker waits consume this batch's claim lifetime, too.
             let settled_at =
                 now.saturating_add(i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX));
-            let (store, claimed) = (Arc::clone(self), effect.clone());
             let settled = match result {
-                Ok(()) => blocking(move || store.complete_effect(&claimed, settled_at))
+                Ok(()) => self
+                    .complete_effect(&effect, settled_at)
                     .await
                     .map(|done| completed += usize::from(done)),
                 Err(error) if error.storage_failure() == Failure::Permanent => Err(error),
@@ -389,9 +372,7 @@ impl SqliteAuthorizationStore {
                         "Auth effect remains pending"
                     );
                     failure = Some(error);
-                    blocking(move || store.retry_effect(&claimed, settled_at))
-                        .await
-                        .map(|_| ())
+                    self.retry_effect(&effect, settled_at).await.map(|_| ())
                 }
             };
             let Err(error) = settled else {
@@ -409,11 +390,8 @@ impl SqliteAuthorizationStore {
                         error=%error,
                         "Auth effect set aside: trying it again cannot succeed"
                     );
-                    let store = Arc::clone(self);
                     let reason = error.to_string();
-                    if let Err(error) =
-                        blocking(move || store.set_aside_effect(&effect, &reason, settled_at)).await
-                    {
+                    if let Err(error) = self.set_aside_effect(&effect, &reason, settled_at).await {
                         if error.storage_failure() == Failure::Unusable {
                             return Err(error);
                         }

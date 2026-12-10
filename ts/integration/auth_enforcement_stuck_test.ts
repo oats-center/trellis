@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { readdir } from "node:fs/promises";
-import { basename, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
 
 import { apps } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { adminParticipant } from "../packages/trellis-testkit/src/admin/methods.ts";
+import {
+  execPostgresSql,
+  queryPostgresJson,
+} from "../packages/trellis-testkit/src/postgres.ts";
 import { withTrellisRuntime } from "./_support/runtime.ts";
 import { newId } from "@oatscenter/trellis";
 
@@ -75,36 +76,34 @@ test(
         (check) => check.status === "ok",
       );
 
-      const files = await readdir(runtime.workdir, { recursive: true });
-      const path = files.find((file) => basename(file) === "platform.sqlite");
-      assert(path, files.join("\n"));
-      const database = new DatabaseSync(join(runtime.workdir, path), {
-        timeout: 10_000,
-      });
       try {
-        database.exec(
-          "CREATE TRIGGER refuse_page BEFORE UPDATE OF state ON auth_enforcement_work " +
-            `WHEN NEW.scope_json LIKE '%${session}%' ` +
-            "BEGIN SELECT RAISE(ABORT, 'page refused'); END",
+        await execPostgresSql(
+          runtime.postgresUrl,
+          "CREATE OR REPLACE FUNCTION trellis_platform.refuse_page_fn() RETURNS TRIGGER AS $$ " +
+            "BEGIN RAISE EXCEPTION 'page refused'; END; $$ LANGUAGE plpgsql; " +
+            "CREATE TRIGGER refuse_page BEFORE UPDATE OF state ON trellis_platform.enforcement_work " +
+            `FOR EACH ROW WHEN (NEW.scope_json::text LIKE '%${session}%') ` +
+            "EXECUTE FUNCTION trellis_platform.refuse_page_fn();",
         );
         await runtime.callAdminRpc("authAuthorizationSessionsRevoke", {
           authorizationSessionId: session,
           idempotencyKey: newId("idempotencyKey"),
         });
-        const work = () =>
-          database
-            .prepare(
-              "SELECT work_id AS id, next_attempt_at AS next FROM auth_enforcement_work " +
-                "WHERE scope_json LIKE ?",
-            )
-            .get(`%${session}%`) as { id: string; next: number } | undefined;
+        const work = async () => {
+          const [row] = await queryPostgresJson<{ id: string; next: number }>(
+            runtime.postgresUrl,
+            "SELECT work_id AS id, next_attempt_at AS next FROM trellis_platform.enforcement_work " +
+              `WHERE scope_json::text LIKE '%${session}%'`,
+          );
+          return row;
+        };
 
         const stuck = await enforcementCheck(
           runtime,
           observer,
           (check) => check.status === "degraded",
         );
-        const first = work();
+        const first = await work();
         assert(first, "the revocation queued enforcement work");
         assert.match(String(stuck.check.summary), new RegExp(first.id));
         assert.match(String(stuck.check.summary), /page refused/);
@@ -112,9 +111,12 @@ test(
 
         // The page is tried again a minute later, and fails again, without
         // another error in the log.
-        await runtime.waitFor(() => (work()?.next ?? 0) > first.next, {
-          timeoutMs: 90_000,
-        });
+        await runtime.waitFor(
+          async () => ((await work())?.next ?? 0) > first.next,
+          {
+            timeoutMs: 90_000,
+          },
+        );
         const logged = runtime
           .controlPlaneOutput()
           .split("\n")
@@ -126,8 +128,11 @@ test(
         assert.equal(logged.length, 1, logged.join("\n"));
         assert.match(logged[0]!, /"level":"ERROR"/);
       } finally {
-        database.exec("DROP TRIGGER IF EXISTS refuse_page");
-        database.close();
+        await execPostgresSql(
+          runtime.postgresUrl,
+          "DROP TRIGGER IF EXISTS refuse_page ON trellis_platform.enforcement_work; " +
+            "DROP FUNCTION IF EXISTS trellis_platform.refuse_page_fn();",
+        );
       }
 
       // The next attempt succeeds: the session ends and Auth is healthy again.

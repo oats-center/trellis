@@ -5,14 +5,16 @@ use trellis_rs::__internal::{FromProviderNats as _, RuntimeOwner as _};
 
 use trellis_jobs_runtime::{
     jobs_admin_resources, start_jobs_projector, start_worker_presence_projector,
-    JobResourceResolver, JobsAdminResources, JobsProjectorHandle, JobsQuery, SqliteJobsStore,
+    JobResourceResolver, JobsAdminResources, JobsProjectorHandle, JobsQuery, JobsStore,
     WorkerPresenceProjectorHandle,
 };
 use trellis_rs::service::ServerError;
 
+use crate::leases::LeaseManager;
+use crate::ownership::run_leased_singleton;
 use crate::shutdown::StopHandle;
 use crate::supervisor::{RuntimeContext, RuntimeError, SubsystemHandle};
-use crate::{StorageBackend, SubsystemName};
+use crate::SubsystemName;
 
 const JOBS_API_ID: &str = "trellis.jobs@v1";
 mod resolver;
@@ -33,7 +35,7 @@ impl RuntimeLoops {
     async fn start(
         jobs_runtime: trellis_rs::jobs::JobsRuntime,
         resources: &JobsAdminResources,
-        store: SqliteJobsStore,
+        store: JobsStore,
         resolver: Arc<dyn JobResourceResolver>,
     ) -> Result<Self, RuntimeError> {
         let projector = start_jobs_projector(
@@ -87,30 +89,23 @@ impl RuntimeLoops {
 }
 
 pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, RuntimeError> {
-    let owner = context.owner(crate::ownership::OwnerGroup::Jobs)?;
-    let StorageBackend::Sqlite(storage) = context
-        .config
-        .jobs_storage_backend()
-        .map_err(RuntimeError::Config)?;
-    // Another process can hold the database's lock while the server starts,
-    // such as a backup or an operator's query; startup waits for it.
-    let jobs_path = storage.path.clone();
-    let jobs_busy_timeout = storage.busy_timeout();
-    let store =
-        crate::supervisor::until_stored_blocking(context.stopping(), "Jobs startup", move || {
-            let store = SqliteJobsStore::open(&jobs_path, jobs_busy_timeout)?;
-            store.projection_id()?;
-            Ok::<_, trellis_jobs_runtime::SqliteJobsStoreError>(store)
-        })
-        .await?;
+    let store = JobsStore::new(
+        context.pool.clone(),
+        trellis_jobs_runtime::DEFAULT_TENANT_ID,
+    );
+    store
+        .projection_id()
+        .await
+        .map_err(|e| RuntimeError::Nats(e.to_string()))?;
     start_inner(
         store,
+        trellis_jobs_runtime::DEFAULT_TENANT_ID.to_string(),
         context.trellis_nats.clone(),
+        context.leases.clone(),
         context.config.clone(),
         context
             .live_providers
             .receiver(crate::platform::LiveProviderRole::Jobs),
-        Some(owner),
         Some(Arc::clone(&context.tenant_cells)),
         StopHandle::new(),
     )
@@ -119,21 +114,28 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
 }
 
 pub(crate) async fn start_for_cell(
-    store: SqliteJobsStore,
+    store: JobsStore,
+    tenant_id: String,
     nats: async_nats::Client,
+    leases: LeaseManager,
     config: crate::RuntimeConfig,
     live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
     stop: StopHandle,
 ) -> Result<(SubsystemHandle, Arc<trellis_rs::service::Router>), RuntimeError> {
-    start_inner(store, nats, config, live_owner, None, None, stop).await
+    start_inner(
+        store, tenant_id, nats, leases, config, live_owner, None, stop,
+    )
+    .await
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn start_inner(
-    store: SqliteJobsStore,
+    store: JobsStore,
+    tenant_id: String,
     nats: async_nats::Client,
+    leases: LeaseManager,
     config: crate::RuntimeConfig,
     live_owner: tokio::sync::watch::Receiver<Option<trellis_rs::__internal::LiveProviderOwner>>,
-    owner: Option<crate::ownership::OwnerContext>,
     tenant_cells: Option<Arc<std::sync::RwLock<Option<crate::tenant_cells::TenantCells>>>>,
     stop: StopHandle,
 ) -> Result<(SubsystemHandle, Arc<trellis_rs::service::Router>), RuntimeError> {
@@ -167,12 +169,10 @@ async fn start_inner(
     let scheduler_runtime = jobs_runtime.clone();
     let scheduler_resolver = Arc::clone(&resolver);
     let history = crate::resources::days(config.jobs_history_retention_days());
-    let loops = RuntimeLoops::start(jobs_runtime, &resources, store, Arc::clone(&resolver)).await?;
     let sampler_nats = nats.clone();
     let context_nats = nats;
+    let projector_key = format!("projector.jobs.{tenant_id}");
     let join = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        let _owner = owner;
-        let mut loops = loops;
         let samplers = crate::telemetry::snapshots::SamplerOwner::start(vec![Box::pin(
             crate::telemetry::snapshots::run_jobs_sampler(
                 sampler_store,
@@ -205,32 +205,55 @@ async fn start_inner(
             .await
         };
         tokio::pin!(api_loop);
-        // Retention failures are retried on the next pass; they never stop
-        // projection.
-        let retention_loop = async move {
-            let mut ticks = tokio::time::interval(RETENTION_INTERVAL);
-            loop {
-                ticks.tick().await;
-                match retention_query.apply_retention(history).await {
-                    Ok(pass) => {
-                        if pass.expired > 0 {
-                            tracing::warn!(
-                                jobs = pass.expired,
-                                "expired jobs no worker claimed within their retention"
-                            );
+
+        let projector_stop = task_stop.clone();
+        let projector_task = tokio::spawn(async move {
+            run_leased_singleton(leases, projector_key, projector_stop, |lease_stop| {
+                let jobs_runtime = jobs_runtime.clone();
+                let resources = resources.clone();
+                let store = store.clone();
+                let resolver = Arc::clone(&resolver);
+                let retention_query = retention_query.clone();
+                async move {
+                    let mut loops =
+                        RuntimeLoops::start(jobs_runtime, &resources, store, resolver).await?;
+                    let retention_loop = async move {
+                        let mut ticks = tokio::time::interval(RETENTION_INTERVAL);
+                        loop {
+                            ticks.tick().await;
+                            match retention_query.apply_retention(history).await {
+                                Ok(pass) => {
+                                    if pass.expired > 0 {
+                                        tracing::warn!(
+                                            jobs = pass.expired,
+                                            "expired jobs no worker claimed within their retention"
+                                        );
+                                    }
+                                    if pass.removed > 0 {
+                                        tracing::info!(
+                                            jobs = pass.removed,
+                                            "removed settled jobs past their retention"
+                                        );
+                                    }
+                                }
+                                Err(error) => tracing::warn!(%error, "retrying Jobs retention"),
+                            }
                         }
-                        if pass.removed > 0 {
-                            tracing::info!(
-                                jobs = pass.removed,
-                                "removed settled jobs past their retention"
-                            );
-                        }
-                    }
-                    Err(error) => tracing::warn!(%error, "retrying Jobs retention"),
+                    };
+                    tokio::pin!(retention_loop);
+                    let result = tokio::select! {
+                        biased;
+                        () = lease_stop.stopped() => Ok(()),
+                        () = &mut retention_loop => Ok(()),
+                        result = loops.wait_for_failure() => result,
+                    };
+                    loops.stop().await;
+                    result
                 }
-            }
-        };
-        tokio::pin!(retention_loop);
+            })
+            .await;
+        });
+
         let scheduler_loop = trellis_jobs_runtime::run_scheduler_loop(
             scheduler_runtime,
             scheduler_store,
@@ -241,16 +264,14 @@ async fn start_inner(
             tokio::select! {
                 biased;
                 () = task_stop.stopped() => Ok(()),
-                () = &mut retention_loop => Ok(()),
                 () = &mut scheduler_loop => Ok(()),
                 result = &mut api_loop => result.map_err(runtime_error),
-                result = loops.wait_for_failure() => result,
             }
         };
         task_stop.stop();
+        let _ = projector_task.await;
         // Telemetry samplers own their tasks and never own business lifetime.
         samplers.stop().await;
-        loops.stop().await;
         result
     }));
 

@@ -70,6 +70,7 @@ pub(crate) async fn run(
                             receiver
                                 .publish(format!("{subject}.credit"), sequence.to_string().into())
                                 .await?;
+                            receiver.flush().await?;
                             credited_sequence = sequence;
                             credited_bytes = offset;
                         }
@@ -102,6 +103,7 @@ pub(crate) async fn run(
                                 )
                                 .await?;
                         } else {
+                            sender.flush().await?;
                             let message = credit.next().await.ok_or("raw credit stream closed")?;
                             let value = std::str::from_utf8(&message.payload)?;
                             let cursor: usize = value.parse()?;
@@ -111,6 +113,7 @@ pub(crate) async fn run(
                             consumed = cursor;
                         }
                     }
+                    sender.flush().await?;
                     Ok(())
                 };
                 let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), async {

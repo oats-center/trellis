@@ -49,7 +49,6 @@ pub async fn run() -> miette::Result<()> {
     crate::output::init(format);
     crate::prompt::init(cli.no_input);
     native_auth::init_profile(cli.profile.clone())?;
-    native_auth::init_tenant(cli.tenant.clone())?;
     // Completion, version, and help stay offline and never start exporters.
     let command_label = cli.command.telemetry_label();
     let telemetry_guard = if command_label.is_some() {

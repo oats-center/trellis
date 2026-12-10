@@ -1,6 +1,5 @@
 //! Platform-owned Trellis State RPC runtime.
 
-use crate::platform::auth::blocking;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +19,7 @@ use trellis_runtime_apis::apis::trellis_state_v1::rpc::{
 };
 use trellis_runtime_apis::types::{Bytes as WireBytes, StateDeleteResponse, StateGetResponse};
 
-use super::auth::{SqliteAuthorizationStore, StateDeclaration as Declaration};
+use super::auth::{PostgresAuthorizationStore, StateDeclaration as Declaration};
 use crate::supervisor::RuntimeError;
 
 pub(crate) const BUCKET: &str = "trellis_state";
@@ -30,7 +29,7 @@ pub(crate) const OWNERSHIP_MARKER: &str = "Trellis shared State storage";
 
 #[derive(Clone)]
 pub(crate) struct StateRuntime {
-    repository: Arc<SqliteAuthorizationStore>,
+    repository: Arc<PostgresAuthorizationStore>,
     store: kv::Store,
     jetstream: jetstream::Context,
 }
@@ -147,7 +146,7 @@ pub(crate) async fn open_store(
 impl StateRuntime {
     pub(crate) async fn start(
         nats: async_nats::Client,
-        repository: Arc<SqliteAuthorizationStore>,
+        repository: Arc<PostgresAuthorizationStore>,
     ) -> Result<Self, RuntimeError> {
         let jetstream = jetstream::new(nats);
         let store = open_store(&jetstream, repository.settings.jetstream_replicas).await?;
@@ -172,31 +171,26 @@ impl StateRuntime {
                     .ok_or_else(auth_denied)?
                     .caller()
                     .clone();
-                blocking(move || {
-                    Ok::<_, super::auth::AuthError>(
-                        state
-                            .repository
-                            .register_state(
-                                &caller.principal_id,
-                                &caller.binding,
-                                &input,
-                                crate::clock::unix_now(),
-                            )
-                            .map_err(|error| match error {
-                                super::auth::AuthError::Denied => auth_denied(),
-                                error => unexpected(error),
-                            }),
+                state
+                    .repository
+                    .register_state(
+                        &caller.principal_id,
+                        &caller.binding,
+                        &input,
+                        crate::clock::unix_now(),
                     )
-                })
-                .await
-                .map_err(unexpected)??
-                .map_err(|conflict| {
-                    ServerError::DeclaredRpc(DeclaredRpcError::new(
-                        "trellis.state@v1::RegistrationConflict",
-                        "State registration revision changed",
-                        [("currentRevision", json!(conflict.current_revision.0))],
-                    ))
-                })
+                    .await
+                    .map_err(|error| match error {
+                        super::auth::AuthError::Denied => auth_denied(),
+                        error => unexpected(error),
+                    })?
+                    .map_err(|conflict| {
+                        ServerError::DeclaredRpc(DeclaredRpcError::new(
+                            "trellis.state@v1::RegistrationConflict",
+                            "State registration revision changed",
+                            [("currentRevision", json!(conflict.current_revision.0))],
+                        ))
+                    })
             }
         });
         let state = self.clone();
@@ -448,19 +442,19 @@ impl StateRuntime {
                 .authority()
                 .resource_bindings_digest
                 .clone();
-            return blocking(move || {
-                repository.device_state_declaration(&principal, &binding, digest.as_deref(), &name)
-            })
-            .await
-            .map_err(|_| auth_denied());
+            return repository
+                .device_state_declaration(&principal, &binding, digest.as_deref(), &name)
+                .await
+                .map_err(|_| auth_denied());
         }
-        let (resource_id, _) = SqliteAuthorizationStore::state_namespace(
+        let (resource_id, _) = PostgresAuthorizationStore::state_namespace(
             &caller.principal_id,
             &caller.binding,
             resource_name,
         )
         .map_err(|_| auth_denied())?;
-        blocking(move || repository.state_declaration(&resource_id))
+        repository
+            .state_declaration(&resource_id)
             .await
             .map_err(unexpected)
     }

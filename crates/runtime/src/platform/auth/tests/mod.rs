@@ -14,7 +14,7 @@ use trellis_protocol::{
     SessionAuthorityPurpose, SessionAuthorityVerificationInput, SessionAuthorityVerificationPolicy,
 };
 
-use super::sqlite::digest;
+use super::postgres::digest;
 use super::*;
 
 mod administration;
@@ -44,6 +44,7 @@ mod sdk_rotation;
 mod service_claims;
 mod state;
 mod telemetry;
+mod two_pool_race;
 
 pub(super) const NOW: i64 = 1_800_000_000;
 
@@ -71,7 +72,7 @@ service Reader { use documents { required capability documents.read; capability 
 
 pub(super) struct Fixture {
     pub(super) directory: tempfile::TempDir,
-    pub(super) store: Arc<SqliteAuthorizationStore>,
+    pub(super) store: Arc<PostgresAuthorizationStore>,
     pub(super) admin: String,
     pub(super) principal: String,
     api: String,
@@ -83,69 +84,88 @@ pub(super) struct Fixture {
 
 /// Admit the signed credential through the ordinary Auth Callout owner, then
 /// decode its persisted verification material for component assertions.
-pub(super) fn admit_credential(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn admit_credential(
+    store: &PostgresAuthorizationStore,
     credential: &[u8],
     nkey: &str,
     now: i64,
 ) -> Result<super::authorization_sessions::IssuedAuthority, AuthError> {
-    let (attachment, _) = store.admit_connection(credential, nkey, nkey, "broker", 1, now)?;
+    let (attachment, _) = store
+        .admit_connection(credential, nkey, nkey, "broker", 1, now)
+        .await?;
     Ok(super::authorization_sessions::IssuedAuthority {
-        authority: resolve_authority(store, &attachment.context_digest)?,
+        authority: resolve_authority(store, &attachment.context_digest).await?,
         digest: attachment.context_digest,
     })
 }
 
-pub(super) fn fixture_admission(f: &Fixture, nkey: &str, now: i64) -> Vec<u8> {
-    let admission = f
-        .store
-        .transaction(|connection| {
-            f.store.sign_oauth_admission_in(
-                connection,
-                &f.admission,
-                nkey,
-                &super::policy::evaluate(connection, &f.admission.credential, now)?,
-                now,
-            )
+pub(super) async fn fixture_admission(f: &Fixture, nkey: &str, now: i64) -> Vec<u8> {
+    let store = Arc::clone(&f.store);
+    let admission = store
+        .transaction("test_fixture_admission", |tx| {
+            let store = Arc::clone(&store);
+            Box::pin(async move {
+                let eval = super::policy::evaluate(tx.conn(), &f.admission.credential, now).await?;
+                store
+                    .sign_oauth_admission_in(tx.conn(), &f.admission, nkey, &eval, now)
+                    .await
+            })
         })
+        .await
         .unwrap();
     serde_json::to_vec(&admission).unwrap()
 }
 
-pub(super) fn revoke_root(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn revoke_root(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     scope: &EnforcementScope,
     now: i64,
 ) -> Result<String, AuthError> {
-    store.transaction(|connection| {
-        store.revoke_root_in_transaction(connection, identity, scope, now)
-    })
+    store
+        .transaction("test_revoke_root", |tx| {
+            Box::pin(async move {
+                store
+                    .revoke_root_in_transaction(tx, identity, scope, now)
+                    .await
+            })
+        })
+        .await
 }
 
-/// Exercise provisioned-proof verification and signing at the SQLite boundary;
+/// Exercise provisioned-proof verification and signing at the PostgreSQL boundary;
 /// these aggregate fixtures do not claim to materialize broker resources.
-pub(super) fn issue_provisioned_authority(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn issue_provisioned_authority(
+    store: &PostgresAuthorizationStore,
     credential: &[u8],
     nkey: &str,
     now: i64,
 ) -> Result<super::authorization_sessions::IssuedAuthority, AuthError> {
     let (_, public) = nkeys::from_public_key(nkey).map_err(|_| AuthError::Denied)?;
     let inbox = trellis_protocol::admission_inbox_prefix(&URL_SAFE_NO_PAD.encode(public))?;
-    store.transaction(|connection| {
-        let identity =
-            store.provisioned_admission_identity_in(connection, credential, nkey, &inbox, now)?;
-        store.issue_authority_in_transaction(connection, &identity, None, now)
-    })?
+    store
+        .transaction("test_issue_provisioned_authority", |tx| {
+            let inbox = inbox.clone();
+            Box::pin(async move {
+                let identity = store
+                    .provisioned_admission_identity_in(tx.conn(), credential, nkey, &inbox, now)
+                    .await?;
+                store
+                    .issue_authority_in_transaction(tx, &identity, None, now)
+                    .await
+            })
+        })
+        .await?
 }
 
-pub(super) fn resolve_authority(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn resolve_authority(
+    store: &PostgresAuthorizationStore,
     digest: &str,
 ) -> Result<trellis_protocol::SignedSessionAuthority, AuthError> {
     Ok(trellis_protocol::parse_session_authority(
-        &store.resolve_verification_material("authority", digest)?,
+        &store
+            .resolve_verification_material("authority", digest)
+            .await?,
         trellis_protocol::MAX_SESSION_AUTHORITY_BYTES,
     )?)
 }
@@ -160,39 +180,53 @@ pub(super) fn mutation(actor: &str, input: &impl Serialize) -> Mutation {
 }
 
 /// Exercise the issuance owner inside the same committing boundary as admission.
-pub(super) fn issue_authority(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn issue_authority(
+    store: &PostgresAuthorizationStore,
     admission: &AdmissionIdentity,
     renew_session: Option<&str>,
     now: i64,
 ) -> Result<super::authorization_sessions::IssuedAuthority, AuthError> {
     // Retirement must commit even when issuance returns a typed denial.
-    store.transaction(|connection| {
-        store.issue_authority_in_transaction(connection, admission, renew_session, now)
-    })?
+    store
+        .transaction("test_issue_authority", |tx| {
+            Box::pin(async move {
+                store
+                    .issue_authority_in_transaction(tx, admission, renew_session, now)
+                    .await
+            })
+        })
+        .await?
 }
 
-pub(super) fn rotate_issuer(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn rotate_issuer(
+    store: &PostgresAuthorizationStore,
     actor: &str,
     now: i64,
 ) -> Result<trellis_protocol::SignedIssuerRotation, AuthError> {
     let input = trellis_runtime_apis::types::AuthIssuerRotateRequest {
-        expected_current_key_id: store.issuer()?.key_id.into(),
+        expected_current_key_id: store.issuer().await?.key_id.into(),
         idempotency_key: trellis_protocol::model::Ulid::generate_for(
             trellis_protocol::model::IdKind::IdempotencyKey,
         )
         .into(),
         extra: Default::default(),
     };
-    let rotation = store.rotate_issuer(&mutation(actor, &input), &input, now)?;
+    let rotation = store
+        .rotate_issuer(&mutation(actor, &input), &input, now)
+        .await?;
     // What follows a rotation in these tests starts once its key signs.
-    store.activate_issuer(rotation.sequence.get(), rotation.activated_at)?;
+    store
+        .activate_issuer(rotation.sequence.get(), rotation.activated_at)
+        .await?;
     Ok(rotation)
 }
 
 /// Create an ordinary passwordless user through the production account aggregate.
-pub(super) fn create_user(store: &SqliteAuthorizationStore, actor: &str, now: i64) -> String {
+pub(super) async fn create_user(
+    store: &PostgresAuthorizationStore,
+    actor: &str,
+    now: i64,
+) -> String {
     let input = trellis_runtime_apis::__types::trellis::AuthUserCreateRequest {
         user_id: None,
         given_name: None,
@@ -214,53 +248,30 @@ pub(super) fn create_user(store: &SqliteAuthorizationStore, actor: &str, now: i6
         extra: Default::default(),
     };
     super::rpc_users::create_user(store, &mutation(actor, &input), &input, now)
+        .await
         .unwrap()
         .user
         .principal_id
         .to_string()
 }
 
-/// Establish the same real SQLite refresh-family record used by the OAuth engine.
-/// Complete a storage future synchronously. A plain thread has no Tokio
-/// context, so Auth's blocking helper runs the work inline there.
-pub(super) fn ready<F: std::future::Future + Send>(future: F) -> F::Output
-where
-    F::Output: Send,
-{
-    use futures_util::FutureExt;
-    std::thread::scope(|scope| {
-        scope
-            .spawn(|| future.now_or_never().expect("inline storage future"))
-            .join()
-            .unwrap()
-    })
-}
-
-pub(super) fn oauth_family(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn oauth_family(
+    store: &PostgresAuthorizationStore,
     grant: &str,
     now: i64,
     expires: i64,
 ) -> String {
     use oauth_as::{store::Storage, token::RefreshTokenRecord, ScopeSet};
-    let path = store.writer().unwrap().path().unwrap().to_owned();
-    let authority = SqliteAuthorizationStore::from_connection(
-        rusqlite::Connection::open(path).unwrap(),
-        store.signer.clone(),
-        store.settings.clone(),
-        store.custody_directory.clone(),
+    let (client, jkt): (String, String) = sqlx::query_as(
+        "SELECT client_id, durable_dpop_jkt \
+         FROM trellis_platform.oauth_grants \
+         WHERE oauth_grant_id = $1",
     )
+    .bind(grant)
+    .fetch_one(store.pool())
+    .await
     .unwrap();
-    let (client, jkt): (String, String) = authority
-        .writer()
-        .unwrap()
-        .query_row(
-            "SELECT client_id,durable_dpop_jkt FROM auth_oauth_grants WHERE oauth_grant_id=?1",
-            [grant],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    let storage = super::oauth::OAuthStorage::new(Arc::new(authority), &[17; 32]).unwrap();
+    let storage = super::oauth::OAuthStorage::new(Arc::new(store.clone()), &[17; 32]).unwrap();
     let family = ulid::Ulid::generate().to_string();
     let mut record = RefreshTokenRecord::new(
         ulid::Ulid::generate().to_string(),
@@ -275,11 +286,11 @@ pub(super) fn oauth_family(
     record.expires_at =
         Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(expires as u64));
     let token = record.refresh_token.clone();
-    let outcome = ready(storage.put_refresh_token(record)).unwrap();
+    let outcome = storage.put_refresh_token(record).await.unwrap();
     assert_eq!(outcome, oauth_as::store::WriteOutcome::Applied);
     // Component authority fixtures need the established family, not a retained
     // refresh secret encrypted under a key belonging to another OAuth fixture.
-    ready(storage.take_refresh_token(&token)).unwrap();
+    storage.take_refresh_token(&token).await.unwrap();
     family
 }
 
@@ -320,50 +331,31 @@ pub(super) fn package_evidence(name: &str, source: &str) -> PackageEvidence {
     }
 }
 
-pub(super) fn open(directory: &tempfile::TempDir, key: SigningKey) -> SqliteAuthorizationStore {
-    open_with_replicas(directory, key, 1)
+pub(super) async fn open(
+    _directory: &tempfile::TempDir,
+    key: SigningKey,
+) -> PostgresAuthorizationStore {
+    open_with_replicas(_directory, key, 1).await
 }
 
-pub(super) fn open_with_replicas(
-    directory: &tempfile::TempDir,
+pub(super) async fn open_with_replicas(
+    _directory: &tempfile::TempDir,
     key: SigningKey,
     jetstream_replicas: usize,
-) -> SqliteAuthorizationStore {
-    let mut connection = rusqlite::Connection::open(directory.path().join("platform.db")).unwrap();
-    // Production runs the platform database in WAL mode, with a separate reader.
-    connection
-        .pragma_update(None, "journal_mode", "wal")
-        .unwrap();
-    let v1 = refinery::Migration::unapplied(
-        "V1__platform_init",
-        include_str!("../../../storage/sqlite/platform/V1__platform_init.sql"),
-    )
-    .unwrap();
-    let v2 = refinery::Migration::unapplied(
-        "V2__platform_audit_and_retention",
-        include_str!("../../../storage/sqlite/platform/V2__platform_audit_and_retention.sql"),
-    )
-    .unwrap();
-    let v3 = refinery::Migration::unapplied(
-        "V3__tenants",
-        include_str!("../../../storage/sqlite/platform/V3__tenants.sql"),
-    )
-    .unwrap();
-    let v4 = refinery::Migration::unapplied(
-        "V4__tenant_cells",
-        include_str!("../../../storage/sqlite/platform/V4__tenant_cells.sql"),
-    )
-    .unwrap();
-    let v5 = refinery::Migration::unapplied(
-        "V5__platform_ephemeral_retention",
-        include_str!("../../../storage/sqlite/platform/V5__platform_ephemeral_retention.sql"),
-    )
-    .unwrap();
-    refinery::Runner::new(&[v1, v2, v3, v4, v5])
-        .run(&mut connection)
-        .unwrap();
-    SqliteAuthorizationStore::from_connection(
-        connection,
+) -> PostgresAuthorizationStore {
+    let pg = trellis_local_postgres::test_harness::TestPostgres::new().await;
+    crate::storage::migrate_all(pg.pool()).await.unwrap();
+    let pool = pg.pool().clone();
+    open_on_pool(pool, key, jetstream_replicas).await
+}
+
+pub(super) async fn open_on_pool(
+    pool: sqlx::PgPool,
+    key: SigningKey,
+    jetstream_replicas: usize,
+) -> PostgresAuthorizationStore {
+    PostgresAuthorizationStore::from_pool(
+        pool,
         key,
         AuthSettings {
             avatar_external_fetch_enabled: true,
@@ -381,30 +373,31 @@ pub(super) fn open_with_replicas(
             login_lifetime_seconds: 86400,
             enforcement_page_size: 2,
             jetstream_replicas,
-            jobs_db_path: None,
         },
-        directory.path().join("issuer.keys"),
     )
+    .await
     .unwrap()
 }
 
-pub(super) fn accept(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn accept(
+    store: &PostgresAuthorizationStore,
     admin: &str,
     source: &str,
     force: bool,
     now: i64,
 ) -> trellis_protocol::SignedCatalogSnapshot {
     let proposed = evidence(source);
-    let graph = trellis_idl::compile_evidence(proposed.clone()).unwrap();
-    let api = graph
-        .root_package()
-        .apis()
-        .keys()
-        .next()
-        .unwrap()
-        .to_string();
-    let review = store.review_api(admin, proposed, &api, now).unwrap();
+    let api = {
+        let graph = trellis_idl::compile_evidence(proposed.clone()).unwrap();
+        graph
+            .root_package()
+            .apis()
+            .keys()
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let review = store.review_api(admin, proposed, &api, now).await.unwrap();
     let acceptance = ApiAcceptance {
         review_id: review.review_id,
         reviewed_digest: review.definition_digest,
@@ -416,21 +409,24 @@ pub(super) fn accept(
     };
     store
         .accept_api(&mutation(admin, &acceptance), &acceptance, now)
+        .await
         .unwrap()
 }
 
-pub(super) fn policy(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn policy(
+    store: &PostgresAuthorizationStore,
     admin: &str,
     command: PolicyMutation,
     now: i64,
 ) -> u64 {
-    apply_policy(store, &mutation(admin, &command), &command, now).unwrap()
+    apply_policy(store, &mutation(admin, &command), &command, now)
+        .await
+        .unwrap()
 }
 
 /// Grant `principal` administrative capabilities directly, as `admin`.
-pub(super) fn administer(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn administer(
+    store: &PostgresAuthorizationStore,
     admin: &str,
     principal: &str,
     administration: &[Administration],
@@ -447,48 +443,61 @@ pub(super) fn administer(
                 expires_at: None,
             },
             now,
-        );
+        )
+        .await;
     }
 }
 
 /// Commit a policy operation through the same aggregate mutator as RPC adapters.
-pub(super) fn apply_policy(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn apply_policy(
+    store: &PostgresAuthorizationStore,
     identity: &Mutation,
     command: &PolicyMutation,
     now: i64,
 ) -> Result<u64, AuthError> {
-    store.mutate(identity, "policy", command, now, |connection| {
-        super::policy::apply_policy_in_transaction(connection, identity, command, now)
-    })
+    store
+        .mutate("policy", identity, command, now, |tx| {
+            Box::pin(async move {
+                super::policy::apply_policy_in_transaction(tx, identity, command, now).await
+            })
+        })
+        .await
 }
 
-fn approve(
-    store: &SqliteAuthorizationStore,
+async fn approve(
+    store: &PostgresAuthorizationStore,
     principal: &str,
     read: &str,
     write: &str,
     now: i64,
 ) -> String {
+    let tenant_id = store.tenant_id().to_owned();
     let login = store
-        .transaction(|connection| {
-            SqliteAuthorizationStore::record_verified_login_in(
-                connection,
-                &VerifiedLogin {
-                    principal_id: principal.into(),
-                    provider_id: None,
-                    upstream_issuer: None,
-                    upstream_subject: None,
-                    verified_claims: None,
-                    expires_at: now + 3600,
-                },
-                now,
-            )
+        .transaction("test_approve_login", |tx| {
+            let tenant_id = tenant_id.clone();
+            Box::pin(async move {
+                PostgresAuthorizationStore::record_verified_login_in(
+                    tx,
+                    &tenant_id,
+                    &VerifiedLogin {
+                        principal_id: principal.into(),
+                        provider_id: None,
+                        upstream_issuer: None,
+                        upstream_subject: None,
+                        verified_claims: None,
+                        expires_at: now + 3600,
+                    },
+                    now,
+                )
+                .await
+            })
         })
+        .await
         .unwrap();
     let approval = grant_request(principal, &login, read, write, now);
     store
         .approve_grant(&mutation(principal, &approval), &approval, now)
+        .await
         .unwrap()
 }
 
@@ -507,7 +516,7 @@ pub(super) fn grant_request(
         "y":"x_FEzRu9m36HLN1qrnUbcS1v6sV_4rxGO6ZGfStUdSU"
     });
     let jkt = URL_SAFE_NO_PAD.encode(Sha256::digest(
-        super::sqlite::json(&jwk).unwrap().as_bytes(),
+        super::postgres::json(&jwk).unwrap().as_bytes(),
     ));
     GrantApproval {
         presentation: None,
@@ -533,10 +542,10 @@ pub(super) fn grant_request(
     }
 }
 
-pub(super) fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     let directory = tempfile::tempdir().unwrap();
-    let store = Arc::new(open(&directory, SigningKey::from_bytes(&[42; 32])));
-    store.initialize_issuer(NOW).unwrap();
+    let store = Arc::new(open(&directory, SigningKey::from_bytes(&[42; 32])).await);
+    store.initialize_issuer(NOW).await.unwrap();
     let admin = store
         .initialize_administrator(
             "admin",
@@ -545,6 +554,7 @@ pub(super) fn fixture() -> Fixture {
             None,
             NOW,
         )
+        .await
         .map(|initialized| initialized.principal_id)
         .unwrap();
     let client = ClientRegistration {
@@ -557,17 +567,21 @@ pub(super) fn fixture() -> Fixture {
         metadata: serde_json::json!({}),
         expected_revision: 0,
     };
+    let client_mutation = mutation(&admin, &client);
     store
-        .transaction(|connection| {
-            store.register_client_in_transaction(
-                connection,
-                &mutation(&admin, &client),
-                &client,
-                NOW,
-            )
+        .transaction("test_register_client", |tx| {
+            let store = Arc::clone(&store);
+            let client = &client;
+            let client_mutation = &client_mutation;
+            Box::pin(async move {
+                store
+                    .register_client_in_transaction(tx, client_mutation, client, NOW)
+                    .await
+            })
         })
+        .await
         .unwrap();
-    let catalog = accept(&store, &admin, SOURCE, false, NOW);
+    let catalog = accept(&store, &admin, SOURCE, false, NOW).await;
     let api = catalog.api_id;
     let read = catalog
         .capabilities
@@ -583,7 +597,7 @@ pub(super) fn fixture() -> Fixture {
         .unwrap()
         .capability_id
         .clone();
-    let principal = create_user(&store, &admin, NOW);
+    let principal = create_user(&store, &admin, NOW).await;
     for capability in [&read, &write] {
         policy(
             &store,
@@ -595,14 +609,15 @@ pub(super) fn fixture() -> Fixture {
                 expires_at: None,
             },
             NOW,
-        );
+        )
+        .await;
     }
-    let grant = approve(&store, &principal, &read, &write, NOW);
+    let grant = approve(&store, &principal, &read, &write, NOW).await;
     let session_public_key =
         URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&[9; 32]).verifying_key().as_bytes());
     let inbox_prefix = trellis_protocol::admission_inbox_prefix(&session_public_key).unwrap();
     let admission = AdmissionIdentity {
-        refresh_family_id: Some(oauth_family(&store, &grant, NOW, NOW + 86400)),
+        refresh_family_id: Some(oauth_family(&store, &grant, NOW, NOW + 86400).await),
         credential: Credential::OAuthGrant(grant.clone()),
         runtime_id: URL_SAFE_NO_PAD.encode([7; 16]),
         session_public_key,
@@ -624,24 +639,27 @@ pub(super) fn fixture() -> Fixture {
 /// An Auth store with two service deployments, the first removed through
 /// `Deployments.Remove`, as `(directory, store, removed, kept)`, for the
 /// subsystems that act on a removal.
-pub(crate) fn removed_and_kept_deployments() -> (
+pub(crate) async fn removed_and_kept_deployments() -> (
     tempfile::TempDir,
-    Arc<SqliteAuthorizationStore>,
+    Arc<PostgresAuthorizationStore>,
     String,
     String,
 ) {
     use trellis_runtime_apis::types::{AuthDeploymentCreateRequest, AuthDeploymentMutationRequest};
-    let f = fixture();
+    let f = fixture().await;
     let package = package_evidence("hooks", "service Hooks { }");
-    let graph = trellis_idl::compile_evidence(package.clone()).unwrap();
-    let participant = graph
-        .root_package()
-        .participants()
-        .keys()
-        .next()
-        .unwrap()
-        .to_string();
-    let [removed, kept] = ["Removed", "Kept"].map(|title| {
+    let participant = {
+        let graph = trellis_idl::compile_evidence(package.clone()).unwrap();
+        graph
+            .root_package()
+            .participants()
+            .keys()
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let mut created = Vec::new();
+    for title in ["Removed", "Kept"] {
         let create: AuthDeploymentCreateRequest = serde_json::from_value(serde_json::json!({
             "packageEvidence": package,
             "participantId": participant,
@@ -650,15 +668,18 @@ pub(crate) fn removed_and_kept_deployments() -> (
             "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate()
         }))
         .unwrap();
-        super::rpc_deployments::create_deployment(
+        let dep = super::rpc_deployments::create_deployment(
             &f.store,
             &mutation(&f.admin, &create),
             &create,
             NOW,
         )
+        .await
         .unwrap()
-        .deployment
-    });
+        .deployment;
+        created.push(dep);
+    }
+    let [removed, kept]: [_; 2] = created.try_into().unwrap();
     let remove: AuthDeploymentMutationRequest = serde_json::from_value(serde_json::json!({
         "deploymentId": removed.deployment_id,
         "expectedRevision": removed.revision,
@@ -672,6 +693,7 @@ pub(crate) fn removed_and_kept_deployments() -> (
         "revoked",
         NOW + 1,
     )
+    .await
     .unwrap();
     (
         f.directory,
@@ -681,18 +703,17 @@ pub(crate) fn removed_and_kept_deployments() -> (
     )
 }
 
-fn drain(store: &SqliteAuthorizationStore, now: i64) {
-    while store.enforce_next_page(now).unwrap().is_some() {}
+async fn drain(store: &PostgresAuthorizationStore, now: i64) {
+    while store.enforce_next_page(now).await.unwrap().is_some() {}
 }
 
 /// The signed-metadata status of one logical session.
-pub(super) fn session_status(
-    store: &SqliteAuthorizationStore,
+pub(super) async fn session_status(
+    store: &PostgresAuthorizationStore,
     session: &str,
 ) -> trellis_protocol::AuthorizationSessionStatus {
-    store
-        .read(|connection| {
-            SqliteAuthorizationStore::authorization_session_status_in(connection, session)
-        })
+    let mut conn = store.pool().acquire().await.unwrap();
+    PostgresAuthorizationStore::authorization_session_status_in(&mut conn, session)
+        .await
         .unwrap()
 }

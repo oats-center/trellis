@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO trellis_health.health_metric_buckets (\n            tenant_id, participant_kind, contract_id, instance_id, bucket_start_ns,\n            sample_count, healthy_count, degraded_count, unhealthy_count\n        ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8)\n        ON CONFLICT (tenant_id, participant_kind, contract_id, instance_id, bucket_start_ns)\n        DO UPDATE SET\n            sample_count = trellis_health.health_metric_buckets.sample_count + 1,\n            healthy_count = trellis_health.health_metric_buckets.healthy_count + EXCLUDED.healthy_count,\n            degraded_count = trellis_health.health_metric_buckets.degraded_count + EXCLUDED.degraded_count,\n            unhealthy_count = trellis_health.health_metric_buckets.unhealthy_count + EXCLUDED.unhealthy_count\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b52664ee32232b8ae48072bb97074863d710e03fd1eea992326d2d3a21c82091"
+}

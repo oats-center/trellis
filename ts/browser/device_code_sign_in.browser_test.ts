@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, readdir, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { ulid } from "ulid";
@@ -16,6 +15,7 @@ import {
   NativeOAuthClient,
 } from "../packages/trellis/native.ts";
 import { apis, apps } from "../packages/trellis-testkit/trellis/index.js";
+import { queryPostgresJson } from "../packages/trellis-testkit/src/postgres.ts";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
 import {
@@ -240,22 +240,11 @@ async function grantsFor(
   runtime: TrellisTestRuntime,
   principalId: string,
 ): Promise<number> {
-  const files = await readdir(runtime.workdir, { recursive: true });
-  const path = files.find((file) => basename(file) === "platform.sqlite");
-  assert(path, files.join("\n"));
-  const database = new DatabaseSync(join(runtime.workdir, path), {
-    timeout: 10_000,
-  });
-  try {
-    const row = database
-      .prepare(
-        "SELECT count(*) AS grants FROM auth_oauth_grants WHERE principal_id=?",
-      )
-      .get(principalId) as { grants: number };
-    return row.grants;
-  } finally {
-    database.close();
-  }
+  const [row] = await queryPostgresJson<{ grants: number }>(
+    runtime.postgresUrl,
+    `SELECT count(*)::int AS grants FROM trellis_platform.oauth_grants WHERE principal_id = '${principalId}'`,
+  );
+  return row?.grants ?? 0;
 }
 
 /** Creates an account from the Portal's sign-in page, with a fresh username. */

@@ -44,7 +44,7 @@ pub(crate) fn ensure_supported_platform() -> Result<(), TrellisTestError> {
     }
 }
 
-/// The four loopback ports reserved for one startup attempt.
+/// The five loopback ports reserved for one startup attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PortSet {
     /// Trellis listener: sign-in, the Console, and where clients connect.
@@ -55,9 +55,11 @@ pub(crate) struct PortSet {
     pub monitor: u16,
     /// Managed NATS WebSocket listener.
     pub websocket: u16,
+    /// Managed PostgreSQL listener.
+    pub postgres: u16,
 }
 
-/// Four TCP reservations with same-port UDP handoff ownership.
+/// Five TCP reservations with same-port UDP handoff ownership.
 ///
 /// Each TCP side is a bound, never-listening `SO_REUSEADDR` socket. A listening
 /// reservation would be inherited by a process another thread spawns, until it
@@ -67,6 +69,7 @@ pub(crate) struct PortLease {
     nats: (socket2::Socket, UdpSocket),
     monitor: (socket2::Socket, UdpSocket),
     websocket: (socket2::Socket, UdpSocket),
+    postgres: (socket2::Socket, UdpSocket),
 }
 
 impl PortLease {
@@ -156,6 +159,7 @@ impl PortLease {
             nats: bind("NATS")?,
             monitor: bind("monitor")?,
             websocket: bind("WebSocket")?,
+            postgres: bind("PostgreSQL")?,
         })
     }
 
@@ -182,20 +186,23 @@ impl PortLease {
             nats: port_of(&self.nats.0, "NATS")?,
             monitor: port_of(&self.monitor.0, "monitor")?,
             websocket: port_of(&self.websocket.0, "WebSocket")?,
+            postgres: port_of(&self.postgres.0, "PostgreSQL")?,
         })
     }
 
     /// Closes the TCP reservations, retaining exclusive ownership through startup.
-    pub(crate) fn release_for_spawn(self) -> [UdpSocket; 4] {
+    pub(crate) fn release_for_spawn(self) -> [UdpSocket; 5] {
         drop(self.trellis.0);
         drop(self.nats.0);
         drop(self.monitor.0);
         drop(self.websocket.0);
+        drop(self.postgres.0);
         [
             self.trellis.1,
             self.nats.1,
             self.monitor.1,
             self.websocket.1,
+            self.postgres.1,
         ]
     }
 }
@@ -461,7 +468,13 @@ mod tests {
         let automatic = bounds[0]..=bounds[1];
         let lease = PortLease::reserve().expect("reserve listeners");
         let set = lease.ports().expect("reserved ports");
-        for port in [set.trellis, set.nats, set.monitor, set.websocket] {
+        for port in [
+            set.trellis,
+            set.nats,
+            set.monitor,
+            set.websocket,
+            set.postgres,
+        ] {
             // A readiness probe must never mistake the reservation for a server.
             assert!(std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
             assert!(
@@ -482,13 +495,19 @@ mod tests {
                 .expect("occupy an automatic outbound port")
             })
             .collect();
-        let _listeners: Vec<_> = [set.trellis, set.nats, set.monitor, set.websocket]
-            .into_iter()
-            .map(|port| {
-                TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-                    .expect("released listener survives outbound allocation")
-            })
-            .collect();
+        let _listeners: Vec<_> = [
+            set.trellis,
+            set.nats,
+            set.monitor,
+            set.websocket,
+            set.postgres,
+        ]
+        .into_iter()
+        .map(|port| {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+                .expect("released listener survives outbound allocation")
+        })
+        .collect();
     }
 
     #[test]

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                DELETE FROM trellis_webhooks.webhook_attempts\n                WHERE tenant_id = $1\n                  AND deployment_id = $2\n                  AND received_at < $3\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f534999c278b6309bf755707a1e7a360adeca61c4f5b7529d32ee49f0012aa26"
+}

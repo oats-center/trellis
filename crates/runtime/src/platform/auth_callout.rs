@@ -6,8 +6,6 @@ use std::{
     time::Duration,
 };
 
-use crate::platform::auth::blocking;
-
 use async_nats::HeaderMap;
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -24,7 +22,7 @@ use nkeys::{KeyPair, KeyPairType, XKey};
 use serde::{Deserialize, Serialize};
 use trellis_protocol::TransportAuthorizationV1;
 
-use super::auth::{AuthError, SqliteAuthorizationStore};
+use super::auth::{AuthError, PostgresAuthorizationStore};
 use crate::{shutdown::StopHandle, supervisor::RuntimeError};
 
 const AUTH_CALLOUT_SUBJECT: &str = "$SYS.REQ.USER.AUTH";
@@ -71,7 +69,7 @@ pub(crate) struct TenantCalloutTarget {
     pub(crate) tenant_id: String,
     pub(crate) account: String,
     pub(crate) signing_key: Arc<KeyPair>,
-    pub(crate) store: Arc<SqliteAuthorizationStore>,
+    pub(crate) store: Arc<PostgresAuthorizationStore>,
     pub(crate) enabled: bool,
 }
 
@@ -86,7 +84,7 @@ impl std::fmt::Debug for TenantCalloutTarget {
 }
 
 /// Live-updated registry mapping NATS account public keys (`transportAudience`)
-/// to their tenant [`SqliteAuthorizationStore`] and signing key.
+/// to their tenant [`PostgresAuthorizationStore`] and signing key.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CalloutRegistry {
     targets: Arc<RwLock<BTreeMap<String, TenantCalloutTarget>>>,
@@ -111,7 +109,7 @@ impl CalloutRegistry {
         tenant_id: String,
         account: String,
         signing_seed: &str,
-        store: Arc<SqliteAuthorizationStore>,
+        store: Arc<PostgresAuthorizationStore>,
         enabled: bool,
     ) -> Result<(), AuthError> {
         let signing_key = Arc::new(account_key(signing_seed)?);
@@ -182,7 +180,10 @@ impl CalloutKeys {
         &self.target_account
     }
 
-    pub(crate) fn default_registry(&self, store: Arc<SqliteAuthorizationStore>) -> CalloutRegistry {
+    pub(crate) fn default_registry(
+        &self,
+        store: Arc<PostgresAuthorizationStore>,
+    ) -> CalloutRegistry {
         CalloutRegistry::new(TenantCalloutTarget {
             tenant_id: super::auth::tenants::DEFAULT_TENANT_ID.to_owned(),
             account: self.target_account.clone(),
@@ -305,7 +306,7 @@ impl AuthCallout {
     pub(crate) async fn start(
         client: async_nats::Client,
         system: async_nats::Client,
-        store: Arc<SqliteAuthorizationStore>,
+        store: Arc<PostgresAuthorizationStore>,
         keys: CalloutKeys,
     ) -> Result<Self, AuthError> {
         let registry = keys.default_registry(store);
@@ -407,9 +408,11 @@ impl AuthCallout {
                                 || {
                                     let (closing, on, nkey) =
                                         (store.clone(), server.clone(), key.clone());
-                                    blocking(move || {
-                                        closing.disconnect_attachment(&on, cid, &nkey, now)
-                                    })
+                                    async move {
+                                        closing
+                                            .disconnect_attachment(&on, cid, &nkey, now)
+                                            .await
+                                    }
                                 },
                                 AuthError::storage_failure,
                                 |error, delay| {
@@ -510,7 +513,7 @@ async fn process(
     }
     let request = request.clone();
     let signing = keys.clone();
-    let admission = blocking(move || {
+    let admission = async move {
         let connect = &request.connect_opts;
         let ephemeral = connect.nkey.as_deref().ok_or(AuthError::Denied)?;
         signing.validate_sentinel(connect.jwt.as_deref().ok_or(AuthError::Denied)?)?;
@@ -525,14 +528,17 @@ async fn process(
         if !target.enabled {
             return Err(AuthError::Denied);
         }
-        let (attachment, policy) = target.store.admit_connection(
-            token.as_bytes(),
-            ephemeral,
-            &request.user_nkey,
-            &request.server.id,
-            request.client_info.id,
-            crate::clock::unix_now(),
-        )?;
+        let (attachment, policy) = target
+            .store
+            .admit_connection(
+                token.as_bytes(),
+                ephemeral,
+                &request.user_nkey,
+                &request.server.id,
+                request.client_info.id,
+                crate::clock::unix_now(),
+            )
+            .await?;
         CalloutKeys::authorized_user_jwt_for(
             &target.account,
             &target.signing_key,
@@ -540,7 +546,7 @@ async fn process(
             &policy,
             &attachment.attachment_id,
         )
-    });
+    };
     let result = match tokio::time::timeout(ADMISSION_TIMEOUT, admission).await {
         Ok(result) => result,
         Err(_) => Err(AuthError::Unavailable),

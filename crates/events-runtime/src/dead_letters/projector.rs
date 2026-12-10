@@ -39,13 +39,14 @@ impl DeadLetterProjectorHandle {
     }
 }
 
-/// Start projecting authoritative dead-letter journal transitions into SQLite.
+/// Start projecting authoritative dead-letter journal transitions into PostgreSQL.
 pub async fn start_dead_letter_projector(
     client: async_nats::Client,
     store: EventsStore,
 ) -> Result<DeadLetterProjectorHandle, ServerError> {
     let projection_id = store
         .projection_id()
+        .await
         .map_err(|error| ServerError::Internal(error.to_string()))?;
     let durable = format!("events-dlq-projector-{}", sanitize(&projection_id));
     let mut stream = jetstream::new(client)
@@ -54,6 +55,7 @@ pub async fn start_dead_letter_projector(
         .map_err(|error| ServerError::Internal(error.to_string()))?;
     let checkpoint = store
         .dead_letter_projection_checkpoint()
+        .await
         .map_err(ServerError::from)?;
     let last_sequence = stream
         .info()
@@ -79,6 +81,7 @@ pub async fn start_dead_letter_projector(
             .map_err(ServerError::Json)?;
         store
             .project_dead_letter(&transition, sequence)
+            .await
             .map_err(ServerError::from)?;
     }
     let consumer = stream
@@ -122,24 +125,18 @@ pub async fn start_dead_letter_projector(
                         continue;
                     }
                 };
-                let projected_store = store.clone();
-                match tokio::task::spawn_blocking(move || {
-                    projected_store.project_dead_letter(&transition, sequence)
-                })
-                .await
-                {
-                    Ok(Ok(())) => message
+                match store.project_dead_letter(&transition, sequence).await {
+                    Ok(()) => message
                         .ack()
                         .await
                         .map_err(|error| ServerError::Internal(error.to_string()))?,
-                    Ok(Err(error)) => {
+                    Err(error) => {
                         tracing::error!(%error, sequence, "dead-letter projection rejected transition");
                         message
                             .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
                             .await
                             .map_err(|error| ServerError::Internal(error.to_string()))?;
                     }
-                    Err(error) => return Err(ServerError::Internal(error.to_string())),
                 }
             }
         }

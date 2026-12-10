@@ -4,9 +4,9 @@
 //! See `design/auth/installation-export.md`. An export reads the platform
 //! database and the installation's NATS, and writes plain records, one entry
 //! per record kind, each with its own format number, followed by one service
-//! bundle per service and device deployment. Secrets are opened with this
-//! installation's storage key and carried in the clear inside the
-//! passphrase-sealed file; an import seals them with its own key.
+//! bundle per service and device deployment across all tenants. Secrets are
+//! opened with this installation's storage key and carried in the clear inside
+//! the passphrase-sealed file; an import seals them with its own key.
 //!
 //! An import runs while the target's server is stopped and its NATS runs. It
 //! recreates every record it can in one transaction, skipping and reporting
@@ -15,30 +15,33 @@
 //! same transaction and rolls it back.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
-use trellis_protocol::model::IdKind;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use rusqlite::types::ValueRef;
-use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Map, Value};
+use sqlx::PgConnection;
+use trellis_protocol::model::IdKind;
 
 use super::access_records::{
     self, AccessDocument, GrantRecord, Match, RoleRecord, SignIn, UserRef,
 };
+use super::postgres::{
+    digest, AuthError, Mutation, PgTx, PostgresAuthorizationStore, DEFAULT_TENANT_ID,
+    SYSTEM_TENANT_ID,
+};
 use super::service_bundles;
-use super::sqlite::{decode, digest, json, Connection};
-use super::{AuthError, Mutation, OAuthStorage, SqliteAuthorizationStore};
+use super::OAuthStorage;
 
 /// The first bytes of the content, before the container's format number.
 const MAGIC: &[u8; 16] = b"TRELLIS-INSTALL\n";
-/// The container format this build writes (2 = adds first-class workspace
-/// `tenants` records; format 1 exports remain accepted and auto-converted).
+/// The container format this build writes (v1 baseline for 0.100.0, carrying
+/// all tenants' records and deployment bundles).
 /// See `design/auth/installation-export.md`.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 1;
 /// The largest content chunk accepted, and the size this build writes.
 const MAX_CHUNK: usize = 1 << 20;
 const CHUNK: usize = 64 * 1024;
@@ -68,19 +71,6 @@ const KINDS: [(&str, u32); 12] = [
     ("state", 1),
 ];
 
-/// The columns an OIDC provider record carries, besides its client secret.
-const OIDC_PROVIDER_FIELDS: &str = "provider_id,issuer,display_name,client_id,\
-    issuer_certificate,config_json,claim_freshness_seconds,state,revision,created_at,updated_at";
-/// The columns an app record carries.
-const OAUTH_CLIENT_FIELDS: &str = "client_id,kind,display_name,redirect_uris_json,development,\
-    implied_capabilities_json,metadata_json,state,revision,created_at,updated_at";
-/// The columns a user's profile carries.
-const PROFILE_FIELDS: &str = "display_name,given_name,family_name,display_name_source,\
-    given_name_source,family_name_source,email,email_verified,email_source,email_provider_id,\
-    oidc_picture_url,picture_provider_id,created_at,updated_at,version";
-/// The columns a Portal theme record carries.
-const THEME_FIELDS: &str = "client_id,theme_json,logo_format,logo,stylesheet";
-
 /// The fields this build writes and reads in a record of `kind`, as
 /// [`misshapen`] takes a shape. A field that is not here is damage.
 fn shape(kind: &str) -> Value {
@@ -96,7 +86,10 @@ fn shape(kind: &str) -> Value {
         "tenants" => fields(
             "tenant_id,title,description,state,quotas_json,instance_id,created_at,updated_at",
         ),
-        "oidcProviders" => fields(&format!("{OIDC_PROVIDER_FIELDS},client_secret")),
+        "oidcProviders" => fields(
+            "provider_id,issuer,display_name,client_id,issuer_certificate,config_json,\
+            claim_freshness_seconds,state,revision,created_at,updated_at,client_secret",
+        ),
         "packageRegistries" => fields("name,prefix,username,secret"),
         "users" => {
             let mut user =
@@ -105,7 +98,11 @@ fn shape(kind: &str) -> Value {
             user["identities"] = json!([fields(
                 "provider,issuer,provider_subject,linked_at,last_seen_at,profile_json"
             )]);
-            user["profile"] = fields(PROFILE_FIELDS);
+            user["profile"] = fields(
+                "displayName,givenName,familyName,displaySource,givenSource,familySource,\
+                email,emailVerified,emailSource,emailProvider,picture,pictureProvider,\
+                revision,updatedAt",
+            );
             user
         }
         "roles" => {
@@ -115,20 +112,22 @@ fn shape(kind: &str) -> Value {
         }
         "grants" => fields("userId,capability,expiresAt"),
         "oidcRoleMappings" => fields("mapping_id,provider_id,claim_name,claim_value,roles"),
-        "oauthClients" => fields(OAUTH_CLIENT_FIELDS),
-        "consents" => fields(
-            "principal_id,client_id,binding_kind,binding_value,capability_id,decision,\
-            expires_at,grants",
+        "oauthClients" => fields(
+            "client_id,tenant_id,kind,display_name,redirect_uris_json,development,\
+            implied_capabilities_json,metadata_json,state,revision,created_at,updated_at",
         ),
-        "portalThemes" => fields(THEME_FIELDS),
+        "consents" => fields(
+            "tenant_id,principal_id,client_id,binding_kind,binding_value,capability_tenant_id,\
+            capability_id,decision,expires_at,grants",
+        ),
+        "portalThemes" => fields("client_id,theme_json,logo_format,logo,stylesheet"),
         "state" => {
             let mut state = fields(
-                "owner,userId,deploymentId,participantId,namespace,name,declaration,revision,\
-                createdAt,updatedAt,value",
+                "tenantId,owner,userId,deploymentId,participantId,namespace,name,declaration,\
+                revision,createdAt,updatedAt,value",
             );
-            // Read whole, and named here before it is written.
             state["declaration"] = json!("object");
-            state["history"] = json!([fields("revision,commitment_json,state,changed_at")]);
+            state["history"] = json!([fields("revision,commitment,actual,state,changedAt")]);
             state["values"] = json!([fields("principalId,value")]);
             state
         }
@@ -144,10 +143,6 @@ fn shape(kind: &str) -> Value {
 /// it names fields, a list where it has one, and an object for a field read
 /// whole that it marks `"object"`; `None` when every part fits. A null
 /// field holds nothing and fits anything.
-///
-/// An object names its fields, a list of one element is the shape of every
-/// element and a longer list that of each element in turn, and anything
-/// else is a value read whole.
 fn misshapen(value: &Value, known: &Value, at: &str) -> Option<String> {
     let here = || {
         if at.is_empty() {
@@ -208,97 +203,43 @@ fn io(error: std::io::Error) -> AuthError {
     AuthError::Invalid(format!("the installation export cannot be read: {error}"))
 }
 
-// ---------------------------------------------------------------------------
-// Rows as plain JSON records.
-
-/// Each row `sql` returns, as a JSON object of its columns. Blobs are
-/// `{"base64": ...}`.
-fn rows(
-    connection: &Connection,
-    sql: &str,
-    values: impl rusqlite::Params,
-) -> Result<Vec<Map<String, Value>>, AuthError> {
-    let mut statement = connection.prepare(sql)?;
-    let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
-    let mut found = statement.query(values)?;
-    let mut out = Vec::new();
-    while let Some(row) = found.next()? {
-        let mut record = Map::new();
-        for (index, name) in names.iter().enumerate() {
-            let value = match row.get_ref(index)? {
-                ValueRef::Null => Value::Null,
-                ValueRef::Integer(value) => Value::from(value),
-                ValueRef::Real(value) => Value::from(value),
-                ValueRef::Text(value) => Value::String(String::from_utf8_lossy(value).into_owned()),
-                ValueRef::Blob(value) => json!({ "base64": STANDARD.encode(value) }),
-            };
-            record.insert(name.clone(), value);
-        }
-        out.push(record);
-    }
-    Ok(out)
-}
-
-fn sql_value(value: &Value) -> Result<rusqlite::types::Value, AuthError> {
-    use rusqlite::types::Value as Sql;
-    Ok(match value {
-        Value::Null => Sql::Null,
-        Value::Bool(value) => Sql::Integer(i64::from(*value)),
-        Value::Number(number) => match number.as_i64() {
-            Some(value) => Sql::Integer(value),
-            None => Sql::Real(number.as_f64().unwrap_or_default()),
-        },
-        Value::String(text) => Sql::Text(text.clone()),
-        Value::Object(object) => match object.get("base64").and_then(Value::as_str) {
-            Some(text) => Sql::Blob(
-                STANDARD
-                    .decode(text)
-                    .map_err(|_| damaged("a binary value is not base64"))?,
-            ),
-            None => return Err(damaged("a value is an object")),
-        },
-        Value::Array(_) => return Err(damaged("a value is a list")),
-    })
-}
-
-/// Insert `record` into `table`, one column per field.
-fn insert(
-    connection: &Connection,
-    table: &str,
-    record: &Map<String, Value>,
-) -> Result<(), AuthError> {
-    if record.keys().any(|column| {
-        column.is_empty() || !column.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-    }) {
-        return Err(damaged(format!(
-            "a record of {table} names an unknown column"
-        )));
-    }
-    let columns: Vec<&str> = record.keys().map(String::as_str).collect();
-    let marks: Vec<String> = (1..=columns.len())
-        .map(|index| format!("?{index}"))
-        .collect();
-    let values = record
-        .values()
-        .map(sql_value)
-        .collect::<Result<Vec<_>, _>>()?;
-    connection.execute(
-        &format!(
-            "INSERT INTO {table}({}) VALUES({})",
-            columns.join(","),
-            marks.join(",")
-        ),
-        rusqlite::params_from_iter(values),
-    )?;
-    Ok(())
-}
-
 fn text(record: &Map<String, Value>, field: &str) -> String {
     record
         .get(field)
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+
+fn encode_opt_bytes(bytes: Option<Vec<u8>>) -> Value {
+    match bytes {
+        Some(b) => json!({ "base64": STANDARD.encode(b) }),
+        None => Value::Null,
+    }
+}
+
+fn decode_opt_bytes(value: Option<&Value>) -> Result<Option<Vec<u8>>, AuthError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(obj)) => match obj.get("base64").and_then(Value::as_str) {
+            Some(b64) => STANDARD
+                .decode(b64)
+                .map(Some)
+                .map_err(|_| damaged("a binary value is not base64")),
+            None => Err(damaged("a binary value is missing base64")),
+        },
+        _ => Err(damaged("a binary value has an unexpected type")),
+    }
+}
+
+fn parse_json_field(record: &Map<String, Value>, field: &str) -> Result<Value, AuthError> {
+    match record.get(field) {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(Value::String(s)) => {
+            serde_json::from_str(s).map_err(|e| damaged(format!("{field}: {e}")))
+        }
+        Some(other) => Ok(other.clone()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -376,7 +317,6 @@ fn write_records(
         let mut batch: Vec<Vec<u8>> = Vec::new();
         let mut size = empty.len();
         let mut flush = |batch: &mut Vec<Vec<u8>>| -> Result<(), AuthError> {
-            // The empty entry ends in `[]}`: the records go between.
             let mut entry = empty[..empty.len() - 2].to_vec();
             for (index, record) in batch.iter().enumerate() {
                 if index > 0 {
@@ -413,147 +353,329 @@ fn write_records(
     Ok(())
 }
 
-/// The records of each kind, read in one transaction.
-pub(super) fn read_records(
-    connection: &Connection,
+/// The records of each kind across all tenants, read in one transaction.
+pub(super) async fn read_records(
+    conn: &mut PgConnection,
     storage: &OAuthStorage,
     now: i64,
 ) -> Result<BTreeMap<&'static str, Vec<Value>>, AuthError> {
     let mut records: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
-    let wrap = |rows: Vec<Map<String, Value>>| rows.into_iter().map(Value::Object).collect();
+
+    // Sign-in settings (single-row installation table).
+    let sign_in: Option<(bool, bool, i32)> = sqlx::query_as(
+        "SELECT local_users, local_sign_up, password_min_length \
+         FROM trellis_platform.installation \
+         WHERE id = 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
     records.insert(
         "signInSettings",
-        wrap(rows(
-            connection,
-            "SELECT local_users,local_sign_up,password_min_length FROM auth_sign_in_settings",
-            [],
-        )?),
+        sign_in
+            .map(|(local_users, local_sign_up, password_min_length)| {
+                vec![json!({
+                    "local_users": local_users,
+                    "local_sign_up": local_sign_up,
+                    "password_min_length": password_min_length,
+                })]
+            })
+            .unwrap_or_default(),
     );
+
+    // Tenants (all non-system tenants).
+    type TenantRow = (
+        String,
+        String,
+        String,
+        String,
+        Value,
+        Option<String>,
+        i64,
+        i64,
+    );
+    let tenant_rows: Vec<TenantRow> = sqlx::query_as(
+        "SELECT tenant_id, title, description, state, quotas_json, instance_id, \
+                created_at, updated_at \
+         FROM trellis_platform.tenants \
+         WHERE tenant_id != $1 \
+         ORDER BY tenant_id",
+    )
+    .bind(SYSTEM_TENANT_ID)
+    .fetch_all(&mut *conn)
+    .await?;
     records.insert(
         "tenants",
-        wrap(rows(
-            connection,
-            "SELECT tenant_id,title,description,state,quotas_json,instance_id,created_at,updated_at \
-             FROM auth_tenants WHERE tenant_id != 'system' ORDER BY tenant_id",
-            [],
-        )?),
+        tenant_rows
+            .into_iter()
+            .map(
+                |(
+                    tenant_id,
+                    title,
+                    description,
+                    state,
+                    quotas_json,
+                    instance_id,
+                    created_at,
+                    updated_at,
+                )| {
+                    json!({
+                        "tenant_id": tenant_id,
+                        "title": title,
+                        "description": description,
+                        "state": state,
+                        "quotas_json": quotas_json,
+                        "instance_id": instance_id,
+                        "created_at": created_at,
+                        "updated_at": updated_at,
+                    })
+                },
+            )
+            .collect(),
     );
+
+    // OIDC providers & their embedded role mappings.
+    type OidcRow = (
+        String,
+        String,
+        String,
+        String,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Value,
+        Value,
+        i64,
+        String,
+        i64,
+        i64,
+        i64,
+    );
+    let oidc_rows: Vec<OidcRow> = sqlx::query_as(
+        "SELECT provider_id, issuer, display_name, client_id, sealed_client_secret, \
+                issuer_certificate, config_json, role_mappings_json, claim_freshness_seconds, \
+                state, revision, created_at, updated_at \
+         FROM trellis_platform.oidc_providers \
+         ORDER BY provider_id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     let mut providers = Vec::new();
-    for mut provider in rows(
-        connection,
-        &format!(
-            "SELECT {OIDC_PROVIDER_FIELDS} FROM auth_oidc_providers WHERE state!='deleted' \
-            ORDER BY provider_id"
-        ),
-        [],
-    )? {
-        let sealed: Option<Vec<u8>> = connection.query_row(
-            "SELECT sealed_client_secret FROM auth_oidc_providers WHERE provider_id=?1",
-            [text(&provider, "provider_id")],
-            |row| row.get(0),
-        )?;
-        let secret = sealed
-            .map(|sealed| {
-                storage
-                    .open_upstream_client_secret(&text(&provider, "provider_id"), &sealed)
-                    .map_err(|_| AuthError::Unavailable)
-            })
-            .transpose()?;
-        provider.insert(
-            "client_secret".into(),
-            secret.map_or(Value::Null, Value::String),
-        );
-        providers.push(Value::Object(provider));
+    let mut mappings = Vec::new();
+    for (
+        provider_id,
+        issuer,
+        display_name,
+        client_id,
+        sealed_client_secret,
+        issuer_certificate,
+        config_json,
+        role_mappings_json,
+        claim_freshness_seconds,
+        state,
+        revision,
+        created_at,
+        updated_at,
+    ) in oidc_rows
+    {
+        if state != "deleted" {
+            let secret = storage
+                .upstream_client_secret(&provider_id, sealed_client_secret.as_deref())
+                .map_err(|_| AuthError::Unavailable)?
+                .map(|secret| secret.secret().clone());
+            providers.push(json!({
+                "provider_id": provider_id,
+                "issuer": issuer,
+                "display_name": display_name,
+                "client_id": client_id,
+                "issuer_certificate": encode_opt_bytes(issuer_certificate),
+                "config_json": config_json,
+                "claim_freshness_seconds": claim_freshness_seconds,
+                "state": state,
+                "revision": revision,
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "client_secret": secret,
+            }));
+        }
+        if let Some(entries) = role_mappings_json.as_array() {
+            for entry in entries {
+                let mapping_id = entry
+                    .get("mappingId")
+                    .or_else(|| entry.get("mapping_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let claim_name = entry
+                    .get("claimName")
+                    .or_else(|| entry.get("claim_name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let claim_value = entry
+                    .get("claimValue")
+                    .or_else(|| entry.get("claim_value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let roles: Vec<Value> = entry
+                    .get("roles")
+                    .or_else(|| entry.get("roleIds"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                item.as_str()
+                                    .or_else(|| {
+                                        item.get("roleId")
+                                            .or_else(|| item.get("role_id"))
+                                            .and_then(Value::as_str)
+                                    })
+                                    .map(|s| Value::String(s.to_owned()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                mappings.push(json!({
+                    "mapping_id": mapping_id,
+                    "provider_id": provider_id,
+                    "claim_name": claim_name,
+                    "claim_value": claim_value,
+                    "roles": roles,
+                }));
+            }
+        }
     }
     records.insert("oidcProviders", providers);
+    records.insert("oidcRoleMappings", mappings);
+
+    // Package registries.
+    type RegistryRow = (String, String, Option<String>, Option<Vec<u8>>);
+    let reg_rows: Vec<RegistryRow> = sqlx::query_as(
+        "SELECT name, prefix, username, sealed_secret \
+         FROM trellis_platform.package_registries \
+         ORDER BY name",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     let mut registries = Vec::new();
-    for mut registry in rows(
-        connection,
-        "SELECT name,prefix,username,sealed_secret FROM auth_package_registries ORDER BY name",
-        [],
-    )? {
-        let sealed: Option<Vec<u8>> = connection.query_row(
-            "SELECT sealed_secret FROM auth_package_registries WHERE name=?1",
-            [text(&registry, "name")],
-            |row| row.get(0),
-        )?;
-        registry.remove("sealed_secret");
-        let secret = sealed
+    for (name, prefix, username, sealed_secret) in reg_rows {
+        let secret = sealed_secret
             .map(|sealed| {
-                storage
-                    .decode::<String>(super::registries::SEAL, &text(&registry, "name"), &sealed)
-                    .map_err(|_| AuthError::Unavailable)
+                let plain =
+                    storage
+                        .authority
+                        .unseal_bytes(super::registries::SEAL, &name, &sealed)?;
+                serde_json::from_slice::<String>(&plain).map_err(AuthError::from)
             })
             .transpose()?;
-        registry.insert("secret".into(), secret.map_or(Value::Null, Value::String));
-        registries.push(Value::Object(registry));
+        registries.push(json!({
+            "name": name,
+            "prefix": prefix,
+            "username": username,
+            "secret": secret,
+        }));
     }
     records.insert("packageRegistries", registries);
-    let administrator: Option<String> = connection
-        .query_row(
-            "SELECT principal_id FROM auth_bootstrap_administrator",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
+
+    // Users.
+    let administrator: Option<String> = sqlx::query_scalar(
+        "SELECT bootstrap_admin_principal_id FROM trellis_platform.installation WHERE id = 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten();
+    let user_rows: Vec<(String, String, i64, Option<Value>)> = sqlx::query_as(
+        "SELECT principal_id, state, created_at, profile_json \
+         FROM trellis_platform.principals \
+         WHERE kind = 'user' \
+           AND state != 'revoked' \
+         ORDER BY principal_id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     let mut users = Vec::new();
-    for principal in rows(
-        connection,
-        "SELECT principal_id,state,created_at FROM auth_principals \
-        WHERE kind='user' AND state!='revoked' ORDER BY principal_id",
-        [],
-    )? {
-        let user_id = text(&principal, "principal_id");
-        // The default administrator has a password without a local sign-in
-        // record; every other local account has both.
-        let username: Option<String> = connection
-            .query_row(
-                "SELECT provider_subject FROM auth_provider_identities \
-                WHERE principal_id=?1 AND provider='local' \
-                UNION ALL SELECT normalized_username FROM auth_local_credentials \
-                WHERE principal_id=?1 LIMIT 1",
-                [&user_id],
-                |row| row.get(0),
+    for (user_id, state, created_at, profile_json) in user_rows {
+        let username: Option<String> = sqlx::query_scalar(
+            "SELECT provider_subject \
+             FROM trellis_platform.provider_identities \
+             WHERE principal_id = $1 \
+               AND provider = 'local' \
+             UNION ALL \
+             SELECT normalized_username \
+             FROM trellis_platform.local_credentials \
+             WHERE principal_id = $1 \
+             LIMIT 1",
+        )
+        .bind(&user_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let credentials: Option<(Option<String>, i64, i64)> = sqlx::query_as(
+            "SELECT password_hash, hash_profile, password_changed_at \
+             FROM trellis_platform.local_credentials \
+             WHERE principal_id = $1",
+        )
+        .bind(&user_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        type IdRow = (String, Option<String>, String, i64, i64, Option<Value>);
+        let id_rows: Vec<IdRow> = sqlx::query_as(
+            "SELECT i.provider, o.issuer, i.provider_subject, i.linked_at, i.last_seen_at, \
+                    i.profile_json \
+             FROM trellis_platform.provider_identities i \
+             LEFT JOIN trellis_platform.oidc_providers o ON o.provider_id = i.provider \
+             WHERE i.principal_id = $1 \
+               AND i.provider != 'local' \
+             ORDER BY i.provider, i.provider_subject",
+        )
+        .bind(&user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        let identities: Vec<Value> = id_rows
+            .into_iter()
+            .map(
+                |(provider, issuer, provider_subject, linked_at, last_seen_at, id_profile)| {
+                    json!({
+                        "provider": provider,
+                        "issuer": issuer,
+                        "provider_subject": provider_subject,
+                        "linked_at": linked_at,
+                        "last_seen_at": last_seen_at,
+                        "profile_json": id_profile,
+                    })
+                },
             )
-            .optional()?;
-        let credentials = rows(
-            connection,
-            "SELECT password_hash,hash_profile,password_changed_at FROM auth_local_credentials \
-            WHERE principal_id=?1",
-            [&user_id],
-        )?;
-        let identities = rows(
-            connection,
-            "SELECT i.provider,o.issuer,i.provider_subject,i.linked_at,i.last_seen_at,\
-            i.profile_json FROM auth_provider_identities i \
-            LEFT JOIN auth_oidc_providers o ON o.provider_id=i.provider \
-            WHERE i.principal_id=?1 AND i.provider!='local' ORDER BY i.provider,i.provider_subject",
-            [&user_id],
-        )?;
-        let profile = rows(
-            connection,
-            &format!("SELECT {PROFILE_FIELDS} FROM auth_user_profiles WHERE principal_id=?1"),
-            [&user_id],
-        )?;
+            .collect();
+        let local_sign_in: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 \
+                 FROM trellis_platform.provider_identities \
+                 WHERE principal_id = $1 \
+                   AND provider = 'local' \
+             )",
+        )
+        .bind(&user_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        let credentials_val =
+            credentials.map(|(password_hash, hash_profile, password_changed_at)| {
+                json!({
+                    "password_hash": password_hash,
+                    "hash_profile": hash_profile,
+                    "password_changed_at": password_changed_at,
+                })
+            });
         users.push(json!({
             "userId": user_id,
-            "state": principal["state"],
-            "createdAt": principal["created_at"],
+            "state": state,
+            "createdAt": created_at,
             "defaultAdministrator": administrator.as_deref() == Some(user_id.as_str()),
             "username": username,
-            "localSignIn": connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM auth_provider_identities \
-                WHERE principal_id=?1 AND provider='local')",
-                [&user_id],
-                |row| row.get::<_, bool>(0),
-            )?,
-            "credentials": credentials.into_iter().next(),
+            "localSignIn": local_sign_in,
+            "credentials": credentials_val,
             "identities": identities,
-            "profile": profile.into_iter().next(),
+            "profile": profile_json,
         }));
     }
     records.insert("users", users);
-    let access = access_records::read_access(connection, None, now)?;
+
+    // Roles and grants across all tenants.
+    let access = access_records::read_access(&mut *conn, None, now).await?;
     records.insert(
         "roles",
         access
@@ -570,61 +692,164 @@ pub(super) fn read_records(
             .map(serde_json::to_value)
             .collect::<Result<_, _>>()?,
     );
-    let mut mappings = Vec::new();
-    for mut mapping in rows(
-        connection,
-        "SELECT mapping_id,provider_id,claim_name,claim_value FROM auth_oidc_role_mappings \
-        ORDER BY mapping_id",
-        [],
-    )? {
-        let roles: Vec<String> = connection
-            .prepare(
-                "SELECT m.role_id FROM auth_oidc_mapping_roles m JOIN auth_roles r \
-                ON r.role_id=m.role_id AND r.identity_generation=m.role_generation \
-                WHERE m.mapping_id=?1 AND r.state='active' ORDER BY m.role_id",
-            )?
-            .query_map([text(&mapping, "mapping_id")], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        mapping.insert("roles".into(), json!(roles));
-        mappings.push(Value::Object(mapping));
-    }
-    records.insert("oidcRoleMappings", mappings);
+
+    // OAuth clients across all tenants.
+    type ClientRow = (
+        String,
+        String,
+        String,
+        String,
+        Value,
+        bool,
+        Value,
+        Value,
+        String,
+        i64,
+        i64,
+        i64,
+    );
+    let client_rows: Vec<ClientRow> = sqlx::query_as(
+        "SELECT client_id, tenant_id, kind, display_name, redirect_uris_json, development, \
+                implied_capabilities_json, metadata_json, state, revision, created_at, updated_at \
+         FROM trellis_platform.oauth_clients \
+         WHERE state != 'deleted' \
+         ORDER BY client_id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     records.insert(
         "oauthClients",
-        wrap(rows(
-            connection,
-            &format!(
-                "SELECT {OAUTH_CLIENT_FIELDS} FROM auth_oauth_clients WHERE state!='deleted' \
-                ORDER BY client_id"
-            ),
-            [],
-        )?),
+        client_rows
+            .into_iter()
+            .map(
+                |(
+                    client_id,
+                    tenant_id,
+                    kind,
+                    display_name,
+                    redirect_uris_json,
+                    development,
+                    implied_capabilities_json,
+                    metadata_json,
+                    state,
+                    revision,
+                    created_at,
+                    updated_at,
+                )| {
+                    json!({
+                        "client_id": client_id,
+                        "tenant_id": tenant_id,
+                        "kind": kind,
+                        "display_name": display_name,
+                        "redirect_uris_json": redirect_uris_json,
+                        "development": development,
+                        "implied_capabilities_json": implied_capabilities_json,
+                        "metadata_json": metadata_json,
+                        "state": state,
+                        "revision": revision,
+                        "created_at": created_at,
+                        "updated_at": updated_at,
+                    })
+                },
+            )
+            .collect(),
     );
-    // Only consent given to the capability's current wording still applies,
-    // and the wording goes with it, for the import to compare.
+
+    // Remembered consents across all tenants.
+    type ConsentRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<i64>,
+        String,
+    );
+    let consent_rows: Vec<ConsentRow> = sqlx::query_as(
+        "SELECT c.tenant_id, c.principal_id, c.client_id, c.binding_kind, c.binding_value, \
+                c.capability_tenant_id, c.capability_id, c.decision, c.expires_at, ci.grants \
+         FROM trellis_platform.remembered_consent c \
+         JOIN trellis_platform.capability_identities ci \
+           ON ci.tenant_id = c.capability_tenant_id \
+          AND ci.capability_id = c.capability_id \
+          AND ci.identity_generation = c.capability_generation \
+          AND ci.state = 'active' \
+          AND ci.consent_revision = c.consent_revision \
+         JOIN trellis_platform.principals p ON p.principal_id = c.principal_id \
+         WHERE p.kind = 'user' \
+           AND p.state != 'revoked' \
+         ORDER BY c.tenant_id, c.principal_id, c.client_id, c.capability_id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     records.insert(
         "consents",
-        wrap(rows(
-            connection,
-            "SELECT c.principal_id,c.client_id,c.binding_kind,c.binding_value,c.capability_id,\
-            c.decision,c.expires_at,ci.grants FROM auth_remembered_consent c \
-            JOIN auth_capability_identities ci ON ci.capability_id=c.capability_id \
-            AND ci.identity_generation=c.capability_generation AND ci.state='active' \
-            AND ci.consent_revision=c.consent_revision \
-            JOIN auth_principals p ON p.principal_id=c.principal_id \
-            WHERE p.kind='user' AND p.state!='revoked' \
-            ORDER BY c.principal_id,c.client_id,c.capability_id",
-            [],
-        )?),
+        consent_rows
+            .into_iter()
+            .map(
+                |(
+                    tenant_id,
+                    principal_id,
+                    client_id,
+                    binding_kind,
+                    binding_value,
+                    capability_tenant_id,
+                    capability_id,
+                    decision,
+                    expires_at,
+                    grants,
+                )| {
+                    json!({
+                        "tenant_id": tenant_id,
+                        "principal_id": principal_id,
+                        "client_id": client_id,
+                        "binding_kind": binding_kind,
+                        "binding_value": binding_value,
+                        "capability_tenant_id": capability_tenant_id,
+                        "capability_id": capability_id,
+                        "decision": decision,
+                        "expires_at": expires_at,
+                        "grants": grants,
+                    })
+                },
+            )
+            .collect(),
     );
+
+    // Portal themes.
+    type ThemeRow = (
+        String,
+        Value,
+        Option<String>,
+        Option<Vec<u8>>,
+        Option<String>,
+    );
+    let theme_rows: Vec<ThemeRow> = sqlx::query_as(
+        "SELECT client_id, theme_json, logo_format, logo, stylesheet \
+         FROM trellis_platform.portal_themes \
+         ORDER BY client_id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     records.insert(
         "portalThemes",
-        wrap(rows(
-            connection,
-            &format!("SELECT {THEME_FIELDS} FROM auth_portal_themes ORDER BY client_id"),
-            [],
-        )?),
+        theme_rows
+            .into_iter()
+            .map(|(client_id, theme_json, logo_format, logo, stylesheet)| {
+                json!({
+                    "client_id": client_id,
+                    "theme_json": theme_json,
+                    "logo_format": logo_format,
+                    "logo": encode_opt_bytes(logo),
+                    "stylesheet": stylesheet,
+                })
+            })
+            .collect(),
     );
+
     Ok(records)
 }
 
@@ -643,69 +868,99 @@ enum StateResource {
 }
 
 /// The ready State resources of live users and of carried device
-/// deployments.
-fn read_state(connection: &Connection) -> Result<Vec<StateResource>, AuthError> {
+/// deployments across all tenants.
+async fn read_state(conn: &mut PgConnection) -> Result<Vec<StateResource>, AuthError> {
     let mut found = Vec::new();
-    for row in rows(
-        connection,
-        "SELECT r.resource_id,r.owner_id,r.namespace_json,r.local_name,r.commitment_json,\
-        r.physical_id,r.revision,r.created_at,r.updated_at FROM auth_resources r \
-        JOIN auth_principals p ON p.principal_id=r.owner_id \
-        WHERE r.owner_kind='user' AND r.kind='state' AND r.state='ready' \
-        AND p.kind='user' AND p.state!='revoked' ORDER BY r.owner_id,r.resource_id",
-        [],
-    )? {
-        let history = rows(
-            connection,
-            "SELECT revision,commitment_json,state,changed_at FROM auth_resource_history \
-            WHERE resource_id=?1 ORDER BY revision",
-            [text(&row, "resource_id")],
-        )?;
+    type UserStateRow = (
+        String,
+        String,
+        Option<Value>,
+        String,
+        Value,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        Value,
+    );
+    let user_rows: Vec<UserStateRow> = sqlx::query_as(
+        "SELECT r.tenant_id, r.owner_id, r.namespace_json, r.local_name, r.commitment_json, \
+                r.physical_id, r.revision, r.created_at, r.updated_at, r.history_json \
+         FROM trellis_platform.resources r \
+         JOIN trellis_platform.principals p ON p.principal_id = r.owner_id \
+         WHERE r.owner_kind = 'user' \
+           AND r.kind = 'state' \
+           AND r.state = 'ready' \
+           AND p.kind = 'user' \
+           AND p.state != 'revoked' \
+         ORDER BY r.tenant_id, r.owner_id, r.resource_id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for (
+        tenant_id,
+        owner_id,
+        namespace_json,
+        local_name,
+        commitment_json,
+        physical_id,
+        revision,
+        created_at,
+        updated_at,
+        history_json,
+    ) in user_rows
+    {
         found.push(StateResource::User {
-            key: text(&row, "physical_id"),
+            key: physical_id.unwrap_or_default(),
             record: json!({
+                "tenantId": tenant_id,
                 "owner": "user",
-                "userId": row["owner_id"],
-                "namespace": decode::<Value>(&text(&row, "namespace_json"))?,
-                "name": row["local_name"],
-                "declaration": decode::<Value>(&text(&row, "commitment_json"))?,
-                "revision": row["revision"],
-                "createdAt": row["created_at"],
-                "updatedAt": row["updated_at"],
-                "history": history,
+                "userId": owner_id,
+                "namespace": namespace_json.unwrap_or(Value::Null),
+                "name": local_name,
+                "declaration": commitment_json,
+                "revision": revision,
+                "createdAt": created_at,
+                "updatedAt": updated_at,
+                "history": history_json,
             }),
         });
     }
-    for row in rows(
-        connection,
-        "SELECT r.owner_id,r.participant_id,r.local_name,r.physical_id FROM auth_resources r \
-        JOIN auth_deployments d ON d.deployment_id=r.owner_id \
-        WHERE r.owner_kind='deployment' AND r.kind='state' AND r.state='ready' \
-        AND d.state!='revoked' AND d.participant_kind='device' \
-        AND d.participant_id NOT LIKE 'trellis.%' ORDER BY r.owner_id,r.local_name",
-        [],
-    )? {
-        let (deployment_id, participant_id, name) = (
-            text(&row, "owner_id"),
-            text(&row, "participant_id"),
-            text(&row, "local_name"),
-        );
-        // The devices a deployment's bundle carries: each value is keyed by
-        // its device's principal, which keeps its ID.
+
+    type DeviceStateRow = (String, String, Option<String>, String, Option<String>);
+    let device_rows: Vec<DeviceStateRow> = sqlx::query_as(
+        "SELECT r.tenant_id, r.owner_id, r.participant_id, r.local_name, r.physical_id \
+         FROM trellis_platform.resources r \
+         JOIN trellis_platform.deployments d ON d.deployment_id = r.owner_id \
+         WHERE r.owner_kind = 'deployment' \
+           AND r.kind = 'state' \
+           AND r.state = 'ready' \
+           AND d.state != 'revoked' \
+           AND d.participant_kind = 'device' \
+           AND d.participant_id NOT LIKE 'trellis.%' \
+         ORDER BY r.tenant_id, r.owner_id, r.local_name",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for (tenant_id, deployment_id, participant_id, name, physical_id) in device_rows {
+        let participant_id = participant_id.unwrap_or_default();
         let mut devices = BTreeMap::new();
-        for device in rows(
-            connection,
-            "SELECT i.principal_id,i.instance_id FROM auth_instances i \
-            JOIN auth_provisioned_identities p ON p.instance_id=i.instance_id \
-            AND p.state='active' WHERE i.deployment_id=?1 AND i.state IN ('active','disabled')",
-            [&deployment_id],
-        )? {
-            let principal = text(&device, "principal_id");
-            let (suffix, _) = SqliteAuthorizationStore::state_namespace(
+        let device_instances: Vec<(String, String)> = sqlx::query_as(
+            "SELECT principal_id, instance_id \
+             FROM trellis_platform.instances \
+             WHERE deployment_id = $1 \
+               AND identity_state = 'active' \
+               AND state IN ('active', 'disabled')",
+        )
+        .bind(&deployment_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (principal, instance_id) in device_instances {
+            let (suffix, _) = PostgresAuthorizationStore::state_namespace(
                 &principal,
                 &trellis_protocol::SessionBinding::Device {
                     deployment_id: deployment_id.clone(),
-                    instance_id: text(&device, "instance_id"),
+                    instance_id,
                     participant_id: participant_id.clone(),
                 },
                 &name,
@@ -713,9 +968,10 @@ fn read_state(connection: &Connection) -> Result<Vec<StateResource>, AuthError> 
             devices.insert(suffix, principal);
         }
         found.push(StateResource::Device {
-            prefix: format!("{}.", text(&row, "physical_id")),
+            prefix: format!("{}.", physical_id.unwrap_or_default()),
             devices,
             record: json!({
+                "tenantId": tenant_id,
                 "owner": "device",
                 "deploymentId": deployment_id,
                 "participantId": participant_id,
@@ -735,8 +991,6 @@ async fn state_records(
     if resources.is_empty() {
         return Ok(Vec::new());
     }
-    // An export only reads: a missing bucket is State this installation
-    // lost, which an export must not hide or paper over by making one.
     let store = crate::platform::state::existing_store(&async_nats::jetstream::new(nats.clone()))
         .await
         .map_err(|error| AuthError::Broker(error.to_string()))?
@@ -806,7 +1060,7 @@ async fn state_records(
 }
 
 /// Write the installation behind `storage` and `nats` into `out` as content
-/// of an installation export, and return its report.
+/// of an installation export across all tenants, and return its report.
 pub(crate) async fn export(
     storage: &OAuthStorage,
     nats: &async_nats::Client,
@@ -814,39 +1068,34 @@ pub(crate) async fn export(
     out: &mut dyn Write,
 ) -> Result<Value, AuthError> {
     let (mut records, deployments, administrator, state) = {
-        let storage = storage.clone();
-        super::blocking(move || {
-            storage.authority.transaction(|connection| {
-                let administrator: String = connection
-                    .query_row(
-                        "SELECT principal_id FROM auth_bootstrap_administrator",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .ok_or_else(|| {
-                        AuthError::Invalid(
-                            "the installation has no administrator yet; finish its setup first"
-                                .into(),
-                        )
-                    })?;
-                let deployments: Vec<(String, String)> = connection
-                    .prepare(
-                        "SELECT deployment_id,title FROM auth_deployments \
-                        WHERE state!='revoked' AND participant_kind IN ('service','device') \
-                        AND participant_id NOT LIKE 'trellis.%' ORDER BY deployment_id",
-                    )?
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
-                Ok((
-                    read_records(connection, &storage, crate::clock::unix_now())?,
-                    deployments,
-                    administrator,
-                    read_state(connection)?,
-                ))
-            })
-        })
+        let mut conn = storage.authority.pool().acquire().await?;
+        let administrator: String = sqlx::query_scalar(
+            "SELECT bootstrap_admin_principal_id \
+             FROM trellis_platform.installation \
+             WHERE id = 1",
+        )
+        .fetch_optional(&mut *conn)
         .await?
+        .flatten()
+        .ok_or_else(|| {
+            AuthError::Invalid(
+                "the installation has no administrator yet; finish its setup first".into(),
+            )
+        })?;
+        let deployments: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT tenant_id, deployment_id, title \
+             FROM trellis_platform.deployments \
+             WHERE state != 'revoked' \
+               AND participant_kind IN ('service', 'device') \
+               AND participant_id NOT LIKE 'trellis.%' \
+             ORDER BY tenant_id, deployment_id",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        let now = crate::clock::unix_now();
+        let records = read_records(&mut conn, storage, now).await?;
+        let state = read_state(&mut conn).await?;
+        (records, deployments, administrator, state)
     };
     records.insert("state", state_records(nats, state).await?);
     let settings = storage.authority.settings.clone();
@@ -872,10 +1121,11 @@ pub(crate) async fn export(
     }
     write_records(out, &records, MAX_RECORDS)?;
     let mut exported = Vec::new();
-    for (deployment_id, title) in deployments {
+    for (tenant_id, deployment_id, title) in deployments {
+        let tenant_storage = storage.for_tenant(&tenant_id);
         let quiet = |_: &str, _: u64| std::future::ready(Ok::<(), AuthError>(()));
         let content = service_bundles::export_content(
-            storage,
+            &tenant_storage,
             nats,
             directory,
             &administrator,
@@ -891,6 +1141,7 @@ pub(crate) async fn export(
             &mut content.spool.reader()?,
         )?;
         exported.push(json!({
+            "tenantId": tenant_id,
             "deploymentId": deployment_id,
             "title": title,
             "size": size,
@@ -920,10 +1171,7 @@ pub(super) struct Received {
 }
 
 /// Read the content `input` holds, refusing a record entry larger than
-/// `limit` bytes, and spool each bundle into `directory`. An export another
-/// release made that this one does not import is refused as soon as its
-/// `meta.json`, the first entry, says so. An entry, a record kind or a
-/// field this release does not write is damage.
+/// `limit` bytes, and spool each bundle into `directory`.
 fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Received, AuthError> {
     let mut header = [0; 20];
     input.read_exact(&mut header).map_err(io)?;
@@ -931,7 +1179,7 @@ fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Recei
         return Err(damaged("it is not a Trellis installation export"));
     }
     let format = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
-    if format == 0 || format > FORMAT {
+    if format != FORMAT {
         return Err(AuthError::Invalid(format!(
             "the export has container format {format}, and this Trellis {} reads format \
             {FORMAT}; a later release made it, so import it into that release or a later one",
@@ -959,17 +1207,12 @@ fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Recei
         if let Some(deployment) = bundle {
             if trellis_protocol::model::parse_id(
                 deployment,
-                &[
-                    trellis_protocol::model::IdKind::ServiceDeployment,
-                    trellis_protocol::model::IdKind::DeviceDeployment,
-                ],
+                &[IdKind::ServiceDeployment, IdKind::DeviceDeployment],
             )
             .is_err()
             {
                 return Err(damaged(format!("entry {name}")));
             }
-            // Bundle content waits in a spool encrypted with a key held
-            // only in memory, as a service import keeps it.
             let (spool, mut writer) = service_bundles::Spool::create(directory)?;
             read_entry(input, &mut writer, usize::MAX)?;
             writer.finish()?;
@@ -1027,7 +1270,6 @@ fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Recei
                 )));
             }
         }
-        // A kind's records may come in several entries.
         received
             .records
             .entry(kind.to_owned())
@@ -1041,48 +1283,99 @@ fn receive(input: &mut dyn Read, directory: &Path, limit: usize) -> Result<Recei
 }
 
 /// What this installation already holds that an import adds to.
-fn existing(connection: &Connection) -> Result<Map<String, Value>, AuthError> {
-    let count = |sql: &str| -> Result<u64, AuthError> {
-        Ok(connection.query_row(sql, [], |row| row.get(0))?)
-    };
+async fn existing(conn: &mut PgConnection) -> Result<Map<String, Value>, AuthError> {
     let mut found = Map::new();
-    for (name, sql) in [
+    let checks: [(&str, i64); 7] = [
         (
             "users",
-            "SELECT count(*) FROM auth_principals WHERE kind='user' AND state!='revoked' \
-            AND principal_id NOT IN (SELECT principal_id FROM auth_bootstrap_administrator)",
+            sqlx::query_scalar(
+                "SELECT COUNT(*) \
+                 FROM trellis_platform.principals \
+                 WHERE kind = 'user' \
+                   AND state != 'revoked' \
+                   AND principal_id NOT IN ( \
+                       SELECT bootstrap_admin_principal_id \
+                       FROM trellis_platform.installation \
+                       WHERE id = 1 \
+                         AND bootstrap_admin_principal_id IS NOT NULL \
+                   )",
+            )
+            .fetch_one(&mut *conn)
+            .await?,
         ),
         (
             "oidcProviders",
-            "SELECT count(*) FROM auth_oidc_providers WHERE state!='deleted'",
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM trellis_platform.oidc_providers WHERE state != 'deleted'",
+            )
+            .fetch_one(&mut *conn)
+            .await?,
         ),
-        // The role setup gives the default administrator alone does not count.
         (
             "roles",
-            "SELECT count(*) FROM auth_roles r WHERE r.state='active' AND (NOT EXISTS(\
-            SELECT 1 FROM auth_role_assignments a WHERE a.role_id=r.role_id \
-            AND a.role_generation=r.identity_generation) OR EXISTS(SELECT 1 \
-            FROM auth_role_assignments a WHERE a.role_id=r.role_id \
-            AND a.role_generation=r.identity_generation AND a.principal_id NOT IN \
-            (SELECT principal_id FROM auth_bootstrap_administrator)))",
+            sqlx::query_scalar(
+                "SELECT COUNT(*) \
+                 FROM trellis_platform.roles r \
+                 WHERE r.state = 'active' \
+                   AND ( \
+                       NOT EXISTS( \
+                           SELECT 1 \
+                           FROM trellis_platform.role_assignments a \
+                           WHERE a.role_id = r.role_id \
+                             AND a.role_generation = r.identity_generation \
+                       ) OR EXISTS( \
+                           SELECT 1 \
+                           FROM trellis_platform.role_assignments a \
+                           WHERE a.role_id = r.role_id \
+                             AND a.role_generation = r.identity_generation \
+                             AND a.principal_id NOT IN ( \
+                                 SELECT bootstrap_admin_principal_id \
+                                 FROM trellis_platform.installation \
+                                 WHERE id = 1 \
+                                   AND bootstrap_admin_principal_id IS NOT NULL \
+                             ) \
+                       ) \
+                   )",
+            )
+            .fetch_one(&mut *conn)
+            .await?,
         ),
         (
             "oauthClients",
-            "SELECT count(*) FROM auth_oauth_clients WHERE state!='deleted' \
-            AND client_id NOT IN ('trellis.console','trellis.cli')",
+            sqlx::query_scalar(
+                "SELECT COUNT(*) \
+                 FROM trellis_platform.oauth_clients \
+                 WHERE state != 'deleted' \
+                   AND client_id NOT IN ('trellis.console', 'trellis.cli')",
+            )
+            .fetch_one(&mut *conn)
+            .await?,
         ),
         (
             "deployments",
-            "SELECT count(*) FROM auth_deployments WHERE state!='revoked' \
-            AND participant_id NOT LIKE 'trellis.%'",
+            sqlx::query_scalar(
+                "SELECT COUNT(*) \
+                 FROM trellis_platform.deployments \
+                 WHERE state != 'revoked' \
+                   AND participant_id NOT LIKE 'trellis.%'",
+            )
+            .fetch_one(&mut *conn)
+            .await?,
         ),
-        ("portalThemes", "SELECT count(*) FROM auth_portal_themes"),
+        (
+            "portalThemes",
+            sqlx::query_scalar("SELECT COUNT(*) FROM trellis_platform.portal_themes")
+                .fetch_one(&mut *conn)
+                .await?,
+        ),
         (
             "packageRegistries",
-            "SELECT count(*) FROM auth_package_registries",
+            sqlx::query_scalar("SELECT COUNT(*) FROM trellis_platform.package_registries")
+                .fetch_one(&mut *conn)
+                .await?,
         ),
-    ] {
-        let value = count(sql)?;
+    ];
+    for (name, value) in checks {
         if value > 0 {
             found.insert(name.to_owned(), json!(value));
         }
@@ -1139,19 +1432,32 @@ impl Outcome {
 
 /// Run `step` in a savepoint: a refusal rolls back what it wrote and is
 /// returned as the reason it was skipped; a storage failure stops the import.
-fn attempt(
-    connection: &Connection,
-    step: impl FnOnce() -> Result<(), AuthError>,
-) -> Result<Result<(), String>, AuthError> {
-    connection.execute_batch("SAVEPOINT installation_record")?;
-    match step() {
-        Ok(()) => {
-            connection.execute_batch("RELEASE installation_record")?;
-            Ok(Ok(()))
+async fn attempt<'inner, T, F>(tx: &mut PgTx<'_>, step: F) -> Result<Result<T, String>, AuthError>
+where
+    F: for<'a> FnOnce(
+            &'a mut PgTx<'inner>,
+        )
+            -> std::pin::Pin<Box<dyn Future<Output = Result<T, AuthError>> + Send + 'a>>
+        + 'inner,
+{
+    sqlx::query("SAVEPOINT installation_record")
+        .execute(tx.conn())
+        .await?;
+    let res = tx.scope(step).await;
+    match res {
+        Ok(value) => {
+            sqlx::query("RELEASE SAVEPOINT installation_record")
+                .execute(tx.conn())
+                .await?;
+            Ok(Ok(value))
         }
         Err(error) => {
-            connection
-                .execute_batch("ROLLBACK TO installation_record; RELEASE installation_record")?;
+            sqlx::query("ROLLBACK TO SAVEPOINT installation_record")
+                .execute(tx.conn())
+                .await?;
+            sqlx::query("RELEASE SAVEPOINT installation_record")
+                .execute(tx.conn())
+                .await?;
             match error {
                 AuthError::Storage(_) | AuthError::Json(_) | AuthError::Unavailable => Err(error),
                 error => Ok(Err(error.to_string())),
@@ -1169,26 +1475,22 @@ fn records<'a>(received: &'a Received, kind: &str) -> &'a [Value] {
 }
 
 /// Make `user` here as the export recorded it, or say what is in the way.
-/// A sign-in through a provider the export does not have, such as one
-/// deleted there, or one the import skipped, has nothing to link to, so it
-/// is left out and the account is still made; returns each one left out, by
-/// its subject.
-fn create_user(
-    connection: &Connection,
+async fn create_user(
+    conn: &mut PgConnection,
     user: &Value,
     providers: &BTreeMap<String, String>,
     now: i64,
 ) -> Result<Vec<String>, AuthError> {
     let user_id = user["userId"].as_str().unwrap_or_default();
-    if trellis_protocol::model::parse_id(user_id, &[trellis_protocol::model::IdKind::User]).is_err()
-    {
+    if trellis_protocol::model::parse_id(user_id, &[IdKind::User]).is_err() {
         return Err(damaged(format!("{user_id:?} is not a user ID")));
     }
-    let taken: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM auth_principals WHERE principal_id=?1)",
-        [user_id],
-        |row| row.get(0),
-    )?;
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM trellis_platform.principals WHERE principal_id = $1)",
+    )
+    .bind(user_id)
+    .fetch_one(&mut *conn)
+    .await?;
     if taken {
         return Err(AuthError::InUse(format!(
             "user ID {user_id} is already in use here"
@@ -1196,16 +1498,20 @@ fn create_user(
     }
     let username = user["username"].as_str();
     if let Some(username) = username {
-        let owner: Option<String> = connection
-            .query_row(
-                "SELECT principal_id FROM auth_provider_identities \
-                WHERE provider='local' AND provider_subject=?1 \
-                UNION ALL SELECT principal_id FROM auth_local_credentials \
-                WHERE normalized_username=?1 LIMIT 1",
-                [username],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT principal_id \
+             FROM trellis_platform.provider_identities \
+             WHERE provider = 'local' \
+               AND provider_subject = $1 \
+             UNION ALL \
+             SELECT principal_id \
+             FROM trellis_platform.local_credentials \
+             WHERE normalized_username = $1 \
+             LIMIT 1",
+        )
+        .bind(username)
+        .fetch_optional(&mut *conn)
+        .await?;
         if let Some(owner) = owner {
             return Err(AuthError::InUse(format!(
                 "username {username} belongs to user {owner} here"
@@ -1213,45 +1519,97 @@ fn create_user(
         }
     }
     let state = user["state"].as_str().unwrap_or("active");
-    connection.execute(
-        "INSERT INTO auth_principals(principal_id,kind,state,created_at,updated_at,version,\
-        disabled_at) VALUES(?1,'user',?2,?3,?4,1,?5)",
-        params![
-            user_id,
-            state,
-            user["createdAt"].as_i64().unwrap_or(now),
-            now,
-            (state == "disabled").then_some(now)
-        ],
-    )?;
+    let profile_json = user
+        .get("profile")
+        .and_then(Value::as_object)
+        .map(|profile| {
+            let mut profile = profile.clone();
+            // A provider the import did not bring cannot vouch for the email.
+            for field in [
+                "emailProviderId",
+                "email_provider_id",
+                "pictureProviderId",
+                "picture_provider_id",
+            ] {
+                if profile.contains_key(field) {
+                    let mapped = profile
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .and_then(|provider| providers.get(provider))
+                        .cloned();
+                    profile.insert(field.into(), mapped.map_or(Value::Null, Value::String));
+                }
+            }
+            let oidc_email = profile.get("emailSource").and_then(Value::as_str) == Some("oidc")
+                || profile.get("email_source").and_then(Value::as_str) == Some("oidc");
+            let missing_provider = profile.get("emailProviderId").is_some_and(Value::is_null)
+                || profile.get("email_provider_id").is_some_and(Value::is_null);
+            if oidc_email && missing_provider {
+                if profile.contains_key("emailSource") {
+                    profile.insert("emailSource".into(), json!("manual"));
+                    profile.insert("emailVerified".into(), json!(false));
+                } else {
+                    profile.insert("email_source".into(), json!("manual"));
+                    profile.insert("email_verified".into(), json!(0));
+                }
+            }
+            Value::Object(profile)
+        });
+    sqlx::query(
+        "INSERT INTO trellis_platform.principals ( \
+             principal_id, kind, state, created_at, updated_at, version, disabled_at, profile_json \
+         ) \
+         VALUES ($1, 'user', $2, $3, $4, 1, $5, $6)",
+    )
+    .bind(user_id)
+    .bind(state)
+    .bind(user["createdAt"].as_i64().unwrap_or(now))
+    .bind(now)
+    .bind((state == "disabled").then_some(now))
+    .bind(&profile_json)
+    .execute(&mut *conn)
+    .await?;
     if let Some(username) = username {
         if user["localSignIn"].as_bool() == Some(true) {
-            connection.execute(
-                "INSERT INTO auth_provider_identities(identity_id,provider,provider_subject,\
-                principal_id,linked_at,last_seen_at) VALUES(?1,'local',?2,?3,?4,?4)",
-                params![IdKind::LinkedSignIn.generate(), username, user_id, now],
-            )?;
+            sqlx::query(
+                "INSERT INTO trellis_platform.provider_identities ( \
+                     identity_id, provider, provider_subject, principal_id, linked_at, last_seen_at \
+                 ) \
+                 VALUES ($1, 'local', $2, $3, $4, $4)",
+            )
+            .bind(IdKind::LinkedSignIn.generate())
+            .bind(username)
+            .bind(user_id)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
         }
         if let Some(credentials) = user["credentials"].as_object() {
-            connection.execute(
-                "INSERT INTO auth_local_credentials(principal_id,normalized_username,\
-                password_hash,hash_profile,password_changed_at,updated_at,version) \
-                VALUES(?1,?2,?3,?4,?5,?6,1)",
-                params![
-                    user_id,
-                    username,
-                    credentials.get("password_hash").and_then(Value::as_str),
-                    credentials
-                        .get("hash_profile")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(1),
-                    credentials
-                        .get("password_changed_at")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(now),
-                    now
-                ],
-            )?;
+            sqlx::query(
+                "INSERT INTO trellis_platform.local_credentials ( \
+                     principal_id, normalized_username, password_hash, hash_profile, \
+                     password_changed_at, updated_at, version \
+                 ) \
+                 VALUES ($1, $2, $3, $4, $5, $6, 1)",
+            )
+            .bind(user_id)
+            .bind(username)
+            .bind(credentials.get("password_hash").and_then(Value::as_str))
+            .bind(
+                credentials
+                    .get("hash_profile")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(1),
+            )
+            .bind(
+                credentials
+                    .get("password_changed_at")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(now),
+            )
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
         }
     }
     let mut left_out = Vec::new();
@@ -1262,66 +1620,57 @@ fn create_user(
             left_out.push(subject.to_owned());
             continue;
         };
-        let owner: Option<String> = connection
-            .query_row(
-                "SELECT principal_id FROM auth_provider_identities \
-                WHERE provider=?1 AND provider_subject=?2",
-                params![provider, subject],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT principal_id \
+             FROM trellis_platform.provider_identities \
+             WHERE provider = $1 \
+               AND provider_subject = $2",
+        )
+        .bind(provider)
+        .bind(subject)
+        .fetch_optional(&mut *conn)
+        .await?;
         if let Some(owner) = owner {
             return Err(AuthError::InUse(format!(
                 "its sign-in {subject} belongs to user {owner} here"
             )));
         }
-        connection.execute(
-            "INSERT INTO auth_provider_identities(identity_id,provider,provider_subject,\
-            principal_id,linked_at,last_seen_at,profile_json) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                IdKind::LinkedSignIn.generate(),
-                provider,
-                subject,
-                user_id,
-                identity["linked_at"].as_i64().unwrap_or(now),
-                identity["last_seen_at"].as_i64().unwrap_or(now),
-                identity["profile_json"].as_str()
-            ],
-        )?;
-    }
-    if let Some(profile) = user["profile"].as_object() {
-        let mut profile = profile.clone();
-        profile.insert("principal_id".into(), Value::String(user_id.to_owned()));
-        // A provider the import did not bring cannot vouch for the email.
-        for field in ["email_provider_id", "picture_provider_id"] {
-            let mapped = profile
-                .get(field)
-                .and_then(Value::as_str)
-                .and_then(|provider| providers.get(provider))
-                .cloned();
-            profile.insert(field.into(), mapped.map_or(Value::Null, Value::String));
-        }
-        if profile.get("email_source").and_then(Value::as_str) == Some("oidc")
-            && profile.get("email_provider_id").is_some_and(Value::is_null)
-        {
-            profile.insert("email_source".into(), json!("manual"));
-            profile.insert("email_verified".into(), json!(0));
-        }
-        insert(connection, "auth_user_profiles", &profile)?;
+        let id_profile: Option<Value> = match identity.get("profile_json") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => serde_json::from_str(s).ok(),
+            Some(v) => Some(v.clone()),
+        };
+        sqlx::query(
+            "INSERT INTO trellis_platform.provider_identities ( \
+                 identity_id, provider, provider_subject, principal_id, linked_at, \
+                 last_seen_at, profile_json \
+             ) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(IdKind::LinkedSignIn.generate())
+        .bind(provider)
+        .bind(subject)
+        .bind(user_id)
+        .bind(identity["linked_at"].as_i64().unwrap_or(now))
+        .bind(identity["last_seen_at"].as_i64().unwrap_or(now))
+        .bind(&id_profile)
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(left_out)
 }
 
-/// What an OIDC provider record sets, as a report shows it. The client
-/// secret is never shown.
+/// What an OIDC provider record sets, as a report shows it.
 fn provider_settings(record: &Map<String, Value>) -> Value {
+    let config = match record.get("config_json") {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+        Some(v) => Some(v.clone()),
+        None => None,
+    };
     json!({
         "displayName": record.get("display_name"),
         "clientId": record.get("client_id"),
-        "config": record
-            .get("config_json")
-            .and_then(Value::as_str)
-            .and_then(|config| serde_json::from_str::<Value>(config).ok()),
+        "config": config,
         "claimFreshnessSeconds": record.get("claim_freshness_seconds"),
         "state": record.get("state"),
         "pinnedCertificate": record.get("issuer_certificate").is_some_and(|value| !value.is_null()),
@@ -1330,11 +1679,13 @@ fn provider_settings(record: &Map<String, Value>) -> Value {
 
 /// What a Portal theme record sets, as a report shows it.
 fn theme_settings(record: &Map<String, Value>) -> Value {
+    let theme = match record.get("theme_json") {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+        Some(v) => Some(v.clone()),
+        None => None,
+    };
     json!({
-        "theme": record
-            .get("theme_json")
-            .and_then(Value::as_str)
-            .and_then(|theme| serde_json::from_str::<Value>(theme).ok()),
+        "theme": theme,
         "logo": record.get("logo").is_some_and(|value| !value.is_null()),
         "stylesheet": record.get("stylesheet").is_some_and(|value| !value.is_null()),
     })
@@ -1342,77 +1693,93 @@ fn theme_settings(record: &Map<String, Value>) -> Value {
 
 /// An app record in a form two installations can compare.
 fn app_settings(record: &Map<String, Value>) -> Result<Value, AuthError> {
-    let field = |name: &str| decode::<Value>(&text(record, name));
-    let mut implied = field("implied_capabilities_json")?
+    let mut implied = parse_json_field(record, "implied_capabilities_json")?
         .as_array()
         .cloned()
         .unwrap_or_default();
     implied.sort_by_key(Value::to_string);
+    let dev = match record.get("development") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
+    };
     Ok(json!({
         "kind": record.get("kind"),
         "displayName": record.get("display_name"),
-        "redirectUris": field("redirect_uris_json")?,
-        "development": record.get("development"),
+        "redirectUris": parse_json_field(record, "redirect_uris_json")?,
+        "development": dev,
         "impliedConsent": implied,
-        "metadata": field("metadata_json")?,
+        "metadata": parse_json_field(record, "metadata_json")?,
         "state": record.get("state"),
     }))
 }
 
 /// Everything an import writes to the Auth database, in one transaction.
-/// Settings take the export's values; an entity that something here is in
-/// the way of is skipped with its reason, and so is everything that would
-/// attach to it.
-pub(super) fn apply(
-    connection: &Connection,
+pub(super) async fn apply(
+    tx: &mut PgTx<'_>,
     storage: &OAuthStorage,
     received: &Received,
     bundles: &[(String, service_bundles::Bundle)],
     now: i64,
 ) -> Result<Outcome, AuthError> {
     let mut outcome = Outcome::default();
-    let found = existing(connection)?;
+    let found = existing(tx.conn()).await?;
     outcome.target = json!({ "empty": found.is_empty(), "existing": found });
-    let administrator: String = connection
-        .query_row(
-            "SELECT principal_id FROM auth_bootstrap_administrator",
-            [],
-            |row| row.get(0),
+    let administrator: String = sqlx::query_scalar(
+        "SELECT bootstrap_admin_principal_id \
+         FROM trellis_platform.installation \
+         WHERE id = 1",
+    )
+    .fetch_optional(tx.conn())
+    .await?
+    .flatten()
+    .ok_or_else(|| {
+        AuthError::Invalid(
+            "this installation has no administrator yet; finish its setup first".into(),
         )
-        .optional()?
-        .ok_or_else(|| {
-            AuthError::Invalid(
-                "this installation has no administrator yet; finish its setup first".into(),
-            )
-        })?;
+    })?;
     let identity = Mutation {
         actor: administrator.clone(),
-        request_id: trellis_protocol::model::IdKind::Request.generate(),
-        request_digest: trellis_protocol::model::IdKind::Request.generate(),
+        request_id: IdKind::Request.generate(),
+        request_digest: IdKind::Request.generate(),
         session: None,
     };
 
-    // Sign-in settings: the export's, whatever this installation set.
+    // Sign-in settings.
     if let Some(settings) = records(received, "signInSettings").first() {
-        let current: (bool, bool, i64) = connection.query_row(
-            "SELECT local_users,local_sign_up,password_min_length FROM auth_sign_in_settings",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
+        let current: (bool, bool, i32) = sqlx::query_as(
+            "SELECT local_users, local_sign_up, password_min_length \
+             FROM trellis_platform.installation \
+             WHERE id = 1",
+        )
+        .fetch_one(tx.conn())
+        .await?;
+        let as_bool = |v: &Value| v.as_bool().unwrap_or_else(|| v.as_i64() == Some(1));
         let wanted = (
-            settings["local_users"].as_i64() == Some(1),
-            settings["local_sign_up"].as_i64() == Some(1),
+            as_bool(&settings["local_users"]),
+            as_bool(&settings["local_sign_up"]),
             settings["password_min_length"]
                 .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
                 .unwrap_or(current.2),
         );
         if wanted != current {
-            connection.execute(
-                "UPDATE auth_sign_in_settings SET local_users=?1,local_sign_up=?2,\
-                password_min_length=?3,revision=revision+1,updated_at=?4",
-                params![wanted.0, wanted.1, wanted.2, now],
-            )?;
-            let shown = |(local_users, local_sign_up, minimum): (bool, bool, i64)| {
+            sqlx::query(
+                "UPDATE trellis_platform.installation \
+                 SET local_users = $1, \
+                     local_sign_up = $2, \
+                     password_min_length = $3, \
+                     sign_in_revision = sign_in_revision + 1, \
+                     sign_in_updated_at = $4 \
+                 WHERE id = 1",
+            )
+            .bind(wanted.0)
+            .bind(wanted.1)
+            .bind(wanted.2)
+            .bind(now)
+            .execute(tx.conn())
+            .await?;
+            let shown = |(local_users, local_sign_up, minimum): (bool, bool, i32)| {
                 json!({
                     "localUsers": local_users,
                     "localSignUp": local_sign_up,
@@ -1423,56 +1790,66 @@ pub(super) fn apply(
         }
     }
 
-    // Workspace tenants (format 2+; absent on format 1 exports).
+    // Workspace tenants.
     for tenant in records(received, "tenants") {
         let Some(record) = tenant.as_object() else {
             return Err(damaged("a tenant is not a record"));
         };
         let tenant_id = text(record, "tenant_id");
-        if tenant_id.is_empty() || tenant_id == "system" {
+        if tenant_id.is_empty() || tenant_id == SYSTEM_TENANT_ID {
             continue;
         }
         let title = text(record, "title");
         let description = text(record, "description");
-        let state = {
-            let s = text(record, "state");
-            if s == "disabled" {
-                "disabled".to_owned()
-            } else {
-                "active".to_owned()
-            }
+        let state = if text(record, "state") == "disabled" {
+            "disabled".to_owned()
+        } else {
+            "active".to_owned()
         };
-        let quotas_json = record
-            .get("quotas_json")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if tenant_id == "default" {
-            let current: (String, String, Option<String>) = connection.query_row(
-                "SELECT title, description, quotas_json FROM auth_tenants WHERE tenant_id = 'default'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
+        let quotas_json = parse_json_field(record, "quotas_json")?;
+        if tenant_id == DEFAULT_TENANT_ID {
+            let current: (String, String, Value) = sqlx::query_as(
+                "SELECT title, description, quotas_json \
+                 FROM trellis_platform.tenants \
+                 WHERE tenant_id = $1",
+            )
+            .bind(DEFAULT_TENANT_ID)
+            .fetch_one(tx.conn())
+            .await?;
             let wanted = (title.clone(), description.clone(), quotas_json.clone());
             if wanted != current {
-                connection.execute(
-                    "UPDATE auth_tenants SET title=?1, description=?2, quotas_json=?3, \
-                     revision=revision+1, updated_at=?4 WHERE tenant_id='default'",
-                    params![title, description, quotas_json, now],
-                )?;
+                sqlx::query(
+                    "UPDATE trellis_platform.tenants \
+                     SET title = $1, \
+                         description = $2, \
+                         quotas_json = $3, \
+                         revision = revision + 1, \
+                         updated_at = $4 \
+                     WHERE tenant_id = $5",
+                )
+                .bind(&title)
+                .bind(&description)
+                .bind(&quotas_json)
+                .bind(now)
+                .bind(DEFAULT_TENANT_ID)
+                .execute(tx.conn())
+                .await?;
+                tx.mark_tenants_changed();
                 outcome.changed(
                     "tenants",
-                    "default",
+                    DEFAULT_TENANT_ID,
                     json!({ "title": current.0, "description": current.1, "quotasJson": current.2 }),
                     json!({ "title": title, "description": description, "quotasJson": quotas_json }),
                 );
             }
             continue;
         }
-        let exists: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_tenants WHERE tenant_id=?1)",
-            [&tenant_id],
-            |row| row.get(0),
-        )?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM trellis_platform.tenants WHERE tenant_id = $1)",
+        )
+        .bind(&tenant_id)
+        .fetch_one(tx.conn())
+        .await?;
         if exists {
             outcome.skipped(
                 "tenants",
@@ -1503,41 +1880,48 @@ pub(super) fn apply(
                     "generating NATS account for tenant '{tenant_id}': {err}"
                 ))
             })?;
-        let sealed_account_seed = storage
-            .encode("tenantNatsAccount", &tenant_id, &nats_account.account_seed)
-            .map_err(|_| AuthError::Unavailable)?;
-        let sealed_signing_seed = storage
-            .encode("tenantNatsSigning", &tenant_id, &nats_account.signing_seed)
-            .map_err(|_| AuthError::Unavailable)?;
-        let sealed_user_creds = storage
-            .encode("tenantNatsUser", &tenant_id, &nats_account.user.creds())
-            .map_err(|_| AuthError::Unavailable)?;
-        connection.execute(
-            "INSERT INTO auth_tenants(\
-             tenant_id, title, description, kind, state, revision, created_at, updated_at, \
-             instance_id, nats_account_public_key, sealed_nats_account_seed, \
-             sealed_nats_signing_seed, sealed_nats_user_creds, quotas_json) \
-             VALUES(?1, ?2, ?3, 'workspace', ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                tenant_id,
-                title,
-                description,
-                state,
-                created_at,
-                updated_at,
-                instance_id,
-                nats_account.account_public_key,
-                sealed_account_seed,
-                sealed_signing_seed,
-                sealed_user_creds,
-                quotas_json.as_deref().unwrap_or("{}")
-            ],
+        let sealed_account_seed = storage.authority.seal_bytes(
+            "tenantNatsAccount",
+            &tenant_id,
+            &serde_json::to_vec(&nats_account.account_seed)?,
         )?;
+        let sealed_signing_seed = storage.authority.seal_bytes(
+            "tenantNatsSigning",
+            &tenant_id,
+            &serde_json::to_vec(&nats_account.signing_seed)?,
+        )?;
+        let sealed_user_creds = storage.authority.seal_bytes(
+            "tenantNatsUser",
+            &tenant_id,
+            &serde_json::to_vec(&nats_account.user.creds())?,
+        )?;
+        sqlx::query(
+            "INSERT INTO trellis_platform.tenants ( \
+                 tenant_id, title, description, kind, state, revision, created_at, updated_at, \
+                 instance_id, nats_account_public_key, sealed_nats_account_seed, \
+                 sealed_nats_signing_seed, sealed_nats_user_creds, quotas_json \
+             ) \
+             VALUES ($1, $2, $3, 'workspace', $4, 1, $5, $6, $7, $8, $9, $10, $11, $12)",
+        )
+        .bind(&tenant_id)
+        .bind(&title)
+        .bind(&description)
+        .bind(&state)
+        .bind(created_at)
+        .bind(updated_at)
+        .bind(&instance_id)
+        .bind(&nats_account.account_public_key)
+        .bind(&sealed_account_seed)
+        .bind(&sealed_signing_seed)
+        .bind(&sealed_user_creds)
+        .bind(&quotas_json)
+        .execute(tx.conn())
+        .await?;
+        tx.mark_tenants_changed();
         outcome.created("tenants", &tenant_id);
     }
 
-    // OIDC providers, and which provider here each exported one is. The
-    // same issuer is the same provider, and takes the export's settings.
+    // OIDC providers.
     let mut providers = BTreeMap::new();
     for provider in records(received, "oidcProviders") {
         let Some(record) = provider.as_object() else {
@@ -1545,20 +1929,21 @@ pub(super) fn apply(
         };
         let provider_id = text(record, "provider_id");
         let issuer = text(record, "issuer");
-        let same_id: Option<(String, String)> = connection
-            .query_row(
-                "SELECT issuer,state FROM auth_oidc_providers WHERE provider_id=?1",
-                [&provider_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let same_issuer: Option<String> = connection
-            .query_row(
-                "SELECT provider_id FROM auth_oidc_providers WHERE issuer=?1 AND state!='deleted'",
-                [&issuer],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let same_id: Option<(String, String)> = sqlx::query_as(
+            "SELECT issuer, state FROM trellis_platform.oidc_providers WHERE provider_id = $1",
+        )
+        .bind(&provider_id)
+        .fetch_optional(tx.conn())
+        .await?;
+        let same_issuer: Option<String> = sqlx::query_scalar(
+            "SELECT provider_id \
+             FROM trellis_platform.oidc_providers \
+             WHERE issuer = $1 \
+               AND state != 'deleted'",
+        )
+        .bind(&issuer)
+        .fetch_optional(tx.conn())
+        .await?;
         let here = match (same_id, same_issuer) {
             (Some((here, state)), _) if here == issuer && state != "deleted" => provider_id.clone(),
             (Some(_), _) => {
@@ -1572,64 +1957,108 @@ pub(super) fn apply(
             }
             (None, Some(here)) => here,
             (None, None) => {
-                let mut row = record.clone();
-                let secret = row.remove("client_secret");
-                let sealed = match secret.as_ref().and_then(Value::as_str) {
-                    Some(secret) => Some(
+                let sealed = record
+                    .get("client_secret")
+                    .and_then(Value::as_str)
+                    .map(|secret| {
                         storage
                             .seal_upstream_client_secret(&provider_id, secret)
-                            .map_err(|_| AuthError::Unavailable)?,
-                    ),
-                    None => None,
-                };
-                insert(connection, "auth_oidc_providers", &row)?;
-                connection.execute(
-                    "UPDATE auth_oidc_providers SET sealed_client_secret=?2 WHERE provider_id=?1",
-                    params![provider_id, sealed],
-                )?;
+                            .map_err(|_| AuthError::Unavailable)
+                    })
+                    .transpose()?;
+                let issuer_cert = decode_opt_bytes(record.get("issuer_certificate"))?;
+                let config_json = parse_json_field(record, "config_json")?;
+                sqlx::query(
+                    "INSERT INTO trellis_platform.oidc_providers ( \
+                         provider_id, issuer, display_name, client_id, sealed_client_secret, \
+                         issuer_certificate, config_json, claim_freshness_seconds, state, \
+                         revision, created_at, updated_at \
+                     ) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                )
+                .bind(&provider_id)
+                .bind(&issuer)
+                .bind(text(record, "display_name"))
+                .bind(text(record, "client_id"))
+                .bind(&sealed)
+                .bind(&issuer_cert)
+                .bind(&config_json)
+                .bind(
+                    record
+                        .get("claim_freshness_seconds")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(300),
+                )
+                .bind(text(record, "state"))
+                .bind(record.get("revision").and_then(Value::as_i64).unwrap_or(1))
+                .bind(
+                    record
+                        .get("created_at")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(now),
+                )
+                .bind(
+                    record
+                        .get("updated_at")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(now),
+                )
+                .execute(tx.conn())
+                .await?;
+                tx.mark_oidc_changed();
                 providers.insert(provider_id.clone(), provider_id.clone());
                 outcome.created("oidcProvider", &provider_id);
                 continue;
             }
         };
-        // The provider takes the export's settings, its state among them,
-        // and carries its sign-ins and role mappings whatever that state is.
         providers.insert(provider_id.clone(), here.clone());
-        let current = rows(
-            connection,
-            "SELECT display_name,client_id,issuer_certificate,config_json,\
-            claim_freshness_seconds,state FROM auth_oidc_providers WHERE provider_id=?1",
-            [&here],
-        )?
-        .into_iter()
-        .next()
-        .ok_or(AuthError::Unavailable)?;
-        let sealed: Option<Vec<u8>> = connection.query_row(
-            "SELECT sealed_client_secret FROM auth_oidc_providers WHERE provider_id=?1",
-            [&here],
-            |row| row.get(0),
-        )?;
-        let secret_here = sealed
-            .map(|sealed| {
-                storage
-                    .open_upstream_client_secret(&here, &sealed)
-                    .map_err(|_| AuthError::Unavailable)
-            })
-            .transpose()?;
+        type CurOidc = (
+            String,
+            String,
+            Option<Vec<u8>>,
+            Value,
+            i64,
+            String,
+            Option<Vec<u8>>,
+        );
+        let cur: CurOidc = sqlx::query_as(
+            "SELECT display_name, client_id, issuer_certificate, config_json, \
+                    claim_freshness_seconds, state, sealed_client_secret \
+             FROM trellis_platform.oidc_providers \
+             WHERE provider_id = $1",
+        )
+        .bind(&here)
+        .fetch_one(tx.conn())
+        .await?;
+        let mut current_map = Map::new();
+        current_map.insert("display_name".into(), json!(cur.0));
+        current_map.insert("client_id".into(), json!(cur.1));
+        current_map.insert("issuer_certificate".into(), encode_opt_bytes(cur.2.clone()));
+        current_map.insert("config_json".into(), cur.3.clone());
+        current_map.insert("claim_freshness_seconds".into(), json!(cur.4));
+        current_map.insert("state".into(), json!(cur.5));
+        let secret_here = storage
+            .upstream_client_secret(&here, cur.6.as_deref())
+            .map_err(|_| AuthError::Unavailable)?
+            .map(|secret| secret.secret().clone());
         let secret = record.get("client_secret").and_then(Value::as_str);
-        let fields = [
-            "display_name",
-            "client_id",
-            "issuer_certificate",
-            "config_json",
-            "claim_freshness_seconds",
-            "state",
-        ];
         let secret_changed = secret_here.as_deref() != secret;
+        let wanted_config = parse_json_field(record, "config_json")?;
+        let wanted_cert = decode_opt_bytes(record.get("issuer_certificate"))?;
+        let wanted_freshness = record
+            .get("claim_freshness_seconds")
+            .and_then(Value::as_i64)
+            .unwrap_or(cur.4);
+        let wanted_display = text(record, "display_name");
+        let wanted_client_id = text(record, "client_id");
+        let wanted_state = text(record, "state");
         if !secret_changed
-            && fields
-                .iter()
-                .all(|field| current.get(*field) == record.get(*field))
+            && cur.0 == wanted_display
+            && cur.1 == wanted_client_id
+            && cur.2 == wanted_cert
+            && cur.3 == wanted_config
+            && cur.4 == wanted_freshness
+            && cur.5 == wanted_state
         {
             continue;
         }
@@ -1640,43 +2069,55 @@ pub(super) fn apply(
                     .map_err(|_| AuthError::Unavailable)
             })
             .transpose()?;
-        let value = |field: &str| sql_value(record.get(field).unwrap_or(&Value::Null));
-        connection.execute(
-            "UPDATE auth_oidc_providers SET display_name=?2,client_id=?3,issuer_certificate=?4,\
-            config_json=?5,claim_freshness_seconds=?6,state=?7,sealed_client_secret=?8,\
-            revision=revision+1,updated_at=?9 WHERE provider_id=?1",
-            params![
-                here,
-                value("display_name")?,
-                value("client_id")?,
-                value("issuer_certificate")?,
-                value("config_json")?,
-                value("claim_freshness_seconds")?,
-                value("state")?,
-                sealed,
-                now
-            ],
-        )?;
+        sqlx::query(
+            "UPDATE trellis_platform.oidc_providers \
+             SET display_name = $2, \
+                 client_id = $3, \
+                 issuer_certificate = $4, \
+                 config_json = $5, \
+                 claim_freshness_seconds = $6, \
+                 state = $7, \
+                 sealed_client_secret = $8, \
+                 revision = revision + 1, \
+                 updated_at = $9 \
+             WHERE provider_id = $1",
+        )
+        .bind(&here)
+        .bind(&wanted_display)
+        .bind(&wanted_client_id)
+        .bind(&wanted_cert)
+        .bind(&wanted_config)
+        .bind(wanted_freshness)
+        .bind(&wanted_state)
+        .bind(&sealed)
+        .bind(now)
+        .execute(tx.conn())
+        .await?;
+        tx.mark_oidc_changed();
         let mut new = provider_settings(record);
         new["clientSecretChanged"] = json!(secret_changed);
-        outcome.changed("oidcProvider", &here, provider_settings(&current), new);
+        outcome.changed("oidcProvider", &here, provider_settings(&current_map), new);
     }
 
+    // Package registries.
     for registry in records(received, "packageRegistries") {
         let name = registry["name"].as_str().unwrap_or_default().to_owned();
-        let here: Option<(String, Option<String>, Option<Vec<u8>>)> = connection
-            .query_row(
-                "SELECT prefix,username,sealed_secret FROM auth_package_registries WHERE name=?1",
-                [&name],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
+        let here: Option<(String, Option<String>, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT prefix, username, sealed_secret \
+             FROM trellis_platform.package_registries \
+             WHERE name = $1",
+        )
+        .bind(&name)
+        .fetch_optional(tx.conn())
+        .await?;
         if let Some((prefix, username, sealed)) = here {
             let secret = sealed
                 .map(|sealed| {
-                    storage
-                        .decode::<String>(super::registries::SEAL, &name, &sealed)
-                        .map_err(|_| AuthError::Unavailable)
+                    let plain =
+                        storage
+                            .authority
+                            .unseal_bytes(super::registries::SEAL, &name, &sealed)?;
+                    serde_json::from_slice::<String>(&plain).map_err(AuthError::from)
                 })
                 .transpose()?;
             if registry["prefix"].as_str() != Some(prefix.as_str())
@@ -1692,38 +2133,43 @@ pub(super) fn apply(
             }
             continue;
         }
-        let result = attempt(connection, || {
-            let sealed = registry["secret"]
-                .as_str()
-                .map(|secret| {
-                    storage
-                        .encode(super::registries::SEAL, &name, &secret)
-                        .map_err(|_| AuthError::Unavailable)
-                })
-                .transpose()?;
-            connection.execute(
-                "INSERT INTO auth_package_registries(name,prefix,username,sealed_secret,\
-                updated_at) VALUES(?1,?2,?3,?4,?5)",
-                params![
-                    name,
-                    registry["prefix"].as_str(),
-                    registry["username"].as_str(),
-                    sealed,
-                    now
-                ],
-            )?;
-            Ok(())
-        })?;
+        let name_ref = name.as_str();
+        let result = attempt(tx, |tx| {
+            Box::pin(async move {
+                let sealed = registry["secret"]
+                    .as_str()
+                    .map(|secret| {
+                        storage.authority.seal_bytes(
+                            super::registries::SEAL,
+                            name_ref,
+                            &serde_json::to_vec(&secret)?,
+                        )
+                    })
+                    .transpose()?;
+                sqlx::query(
+                    "INSERT INTO trellis_platform.package_registries ( \
+                         name, prefix, username, sealed_secret, updated_at \
+                     ) \
+                     VALUES ($1, $2, $3, $4, $5)",
+                )
+                .bind(name_ref)
+                .bind(registry["prefix"].as_str())
+                .bind(registry["username"].as_str())
+                .bind(&sealed)
+                .bind(now)
+                .execute(tx.conn())
+                .await?;
+                Ok(())
+            })
+        })
+        .await?;
         match result {
             Ok(()) => outcome.created("packageRegistry", &name),
             Err(reason) => outcome.skipped("packageRegistry", &name, reason),
         }
     }
 
-    // Users. The exported administrator is not one of them: what it held
-    // goes to this installation's administrator. Every other user is
-    // created, or found here as the same person, or skipped because someone
-    // else is in the way, and then nothing names them.
+    // Users.
     let mut known = BTreeMap::new();
     let mut user_refs = Vec::new();
     let mut exported_administrator = None;
@@ -1765,34 +2211,38 @@ pub(super) fn apply(
             exported_administrator = Some(user_id);
             continue;
         }
-        let found = match access_records::find_user(connection, &user_ref)? {
-            Match::Missing => match attempt(connection, || {
-                let left_out = create_user(connection, user, &providers, now)?;
-                for subject in left_out {
-                    outcome.skipped(
-                        "userSignIn",
-                        &user_id,
-                        format!(
-                            "its sign-in {subject} is through an OIDC provider the export does \
-                            not have, such as one deleted there, or one this import skipped; \
-                            the account was created without it"
-                        ),
-                    );
-                }
-                Ok(())
-            })? {
-                Ok(()) => {
-                    outcome.created("user", &user_id);
-                    Match::Found {
-                        principal: user_id.clone(),
-                        by: "id",
+        let found = match access_records::find_user(tx.conn(), &user_ref).await? {
+            Match::Missing => {
+                let providers_ref = &providers;
+                let res = attempt(tx, |tx| {
+                    Box::pin(async move { create_user(tx.conn(), user, providers_ref, now).await })
+                })
+                .await?;
+                match res {
+                    Ok(left_out_capture) => {
+                        for subject in left_out_capture {
+                            outcome.skipped(
+                                "userSignIn",
+                                &user_id,
+                                format!(
+                                    "its sign-in {subject} is through an OIDC provider the export does \
+                                    not have, such as one deleted there, or one this import skipped; \
+                                    the account was created without it"
+                                ),
+                            );
+                        }
+                        outcome.created("user", &user_id);
+                        Match::Found {
+                            principal: user_id.clone(),
+                            by: "id",
+                        }
+                    }
+                    Err(reason) => {
+                        outcome.skipped("user", &user_id, reason.clone());
+                        Match::Conflict(reason)
                     }
                 }
-                Err(reason) => {
-                    outcome.skipped("user", &user_id, reason.clone());
-                    Match::Conflict(reason)
-                }
-            },
+            }
             Match::Found { principal, by } => {
                 outcome.matched.push(json!({
                     "kind": "user",
@@ -1816,7 +2266,6 @@ pub(super) fn apply(
         }
         known.insert(user_id, found);
     }
-    // Why a record naming the exported user `user_id` is skipped.
     let unplaced = |user_id: &str| match known.get(user_id) {
         Some(Match::Found {
             by: "administrator",
@@ -1826,12 +2275,15 @@ pub(super) fn apply(
         _ => format!("its user {user_id} is not in the export"),
     };
 
-    // Deployments, through the service import, without their access: the
-    // roles and grants below cover every API at once.
+    // Deployments.
     for (deployment_id, bundle) in bundles {
-        let result = attempt(connection, || {
-            service_bundles::apply_import(connection, storage, bundle, &administrator, now)
-        })?;
+        let admin_ref = administrator.as_str();
+        let result = attempt(tx, |tx| {
+            Box::pin(async move {
+                service_bundles::apply_import(tx, storage, bundle, admin_ref, now).await
+            })
+        })
+        .await?;
         match result {
             Ok(()) => {
                 outcome.created("deployment", deployment_id);
@@ -1841,7 +2293,7 @@ pub(super) fn apply(
         }
     }
 
-    // Roles and grants, as a service import recreates them.
+    // Roles and grants.
     let access = AccessDocument {
         users: user_refs,
         roles: records(received, "roles")
@@ -1856,8 +2308,7 @@ pub(super) fn apply(
             .map_err(|error| damaged(format!("a grant: {error}")))?,
         apps: Vec::new(),
     };
-    let recreated = access_records::recreate(connection, &identity, &access, &known, now)?;
-    // Roles left as they are here, which nothing of the export joins.
+    let recreated = access_records::recreate(tx, &identity, &access, &known, now).await?;
     let skipped_roles: BTreeSet<String> = recreated
         .skipped
         .iter()
@@ -1879,6 +2330,8 @@ pub(super) fn apply(
     }
     outcome.access = serde_json::to_value(recreated)?;
 
+    // OIDC role mappings (consolidated into `oidc_providers.role_mappings_json`).
+    let mut provider_mappings: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for mapping in records(received, "oidcRoleMappings") {
         let mapping_id = mapping["mapping_id"]
             .as_str()
@@ -1894,16 +2347,17 @@ pub(super) fn apply(
             );
             continue;
         };
-        // The export's roles are here now, so a role that is not is in
-        // neither the export nor this installation.
         let mut roles = BTreeSet::new();
         for role in mapping["roles"].as_array().into_iter().flatten() {
             let role = role.as_str().unwrap_or_default().to_owned();
-            let here: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM auth_roles WHERE role_id=?1 AND state='active')",
-                [&role],
-                |row| row.get(0),
-            )?;
+            let here: bool = sqlx::query_scalar(
+                "SELECT EXISTS( \
+                     SELECT 1 FROM trellis_platform.roles WHERE role_id = $1 AND state = 'active' \
+                 )",
+            )
+            .bind(&role)
+            .fetch_one(tx.conn())
+            .await?;
             if skipped_roles.contains(&role) {
                 outcome.skipped(
                     "oidcRoleMappingRole",
@@ -1923,92 +2377,77 @@ pub(super) fn apply(
                 roles.insert(role);
             }
         }
-        let claim = (
-            mapping["claim_name"].as_str().unwrap_or_default(),
-            mapping["claim_value"].as_str().unwrap_or_default(),
-        );
-        let here: Option<(String, String, String)> = connection
-            .query_row(
-                "SELECT provider_id,claim_name,claim_value FROM auth_oidc_role_mappings \
-                WHERE mapping_id=?1",
-                [&mapping_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        if let Some((provider_here, name, value)) = here {
-            let held: BTreeSet<String> = connection
-                .prepare(
-                    "SELECT m.role_id FROM auth_oidc_mapping_roles m JOIN auth_roles r \
-                    ON r.role_id=m.role_id AND r.identity_generation=m.role_generation \
-                    WHERE m.mapping_id=?1 AND r.state='active'",
-                )?
-                .query_map([&mapping_id], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            if provider_here != *provider
-                || (name.as_str(), value.as_str()) != claim
-                || roles != held
-            {
-                outcome.skipped(
-                    "oidcRoleMapping",
-                    &mapping_id,
-                    "a mapping with this ID and other settings exists here; it was left as it is",
-                );
-            }
+        if roles.is_empty() {
+            outcome.skipped(
+                "oidcRoleMapping",
+                &mapping_id,
+                "none of its roles exist here",
+            );
             continue;
         }
-        let result = attempt(connection, || {
-            connection
-                .execute(
-                    "INSERT INTO auth_oidc_role_mappings(mapping_id,provider_id,claim_name,\
-                    claim_value,revision) VALUES(?1,?2,?3,?4,1)",
-                    params![mapping_id, provider, claim.0, claim.1],
-                )
-                .map_err(|_| {
-                    AuthError::InUse(
-                        "a mapping of the same claim exists here; it was left as it is".into(),
-                    )
-                })?;
-            for role in &roles {
-                connection.execute(
-                    "INSERT INTO auth_oidc_mapping_roles(mapping_id,role_id,role_generation) \
-                    SELECT ?1,role_id,identity_generation FROM auth_roles \
-                    WHERE role_id=?2 AND state='active'",
-                    params![mapping_id, role],
-                )?;
-            }
-            Ok(())
-        })?;
-        match result {
-            Ok(()) => outcome.created("oidcRoleMapping", &mapping_id),
-            Err(reason) => outcome.skipped("oidcRoleMapping", &mapping_id, reason),
-        }
+        let claim_name = mapping["claim_name"].as_str().unwrap_or_default();
+        let claim_value = mapping["claim_value"].as_str().unwrap_or_default();
+        provider_mappings
+            .entry(provider.clone())
+            .or_default()
+            .push(json!({
+                "mappingId": mapping_id,
+                "claimName": claim_name,
+                "claimValue": claim_value,
+                "roles": roles
+                    .into_iter()
+                    .map(|role_id| json!({ "tenantId": "default", "roleId": role_id }))
+                    .collect::<Vec<_>>(),
+                "revision": 1,
+            }));
+        outcome.created("oidcRoleMapping", &mapping_id);
+    }
+    for (provider_id, entries) in provider_mappings {
+        sqlx::query(
+            "UPDATE trellis_platform.oidc_providers \
+             SET role_mappings_json = $2, \
+                 revision = revision + 1, \
+                 updated_at = $3 \
+             WHERE provider_id = $1",
+        )
+        .bind(&provider_id)
+        .bind(Value::Array(entries))
+        .bind(now)
+        .execute(tx.conn())
+        .await?;
+        tx.mark_oidc_changed();
     }
 
-    // Apps. One with the same client ID and other settings is someone
-    // else's app, which nothing of the export attaches to.
+    // OAuth clients.
     let mut skipped_apps = BTreeSet::new();
     for client in records(received, "oauthClients") {
         let Some(record) = client.as_object() else {
             return Err(damaged("an OAuth client is not a record"));
         };
         let client_id = text(record, "client_id");
-        let here = rows(
-            connection,
-            "SELECT * FROM auth_oauth_clients WHERE client_id=?1",
-            [&client_id],
-        )?
-        .into_iter()
-        .next();
+        let tenant_id = {
+            let t = text(record, "tenant_id");
+            if t.is_empty() {
+                DEFAULT_TENANT_ID.to_owned()
+            } else {
+                t
+            }
+        };
+        type ExistingClient = (String, String, Value, bool, Value, Value, String);
+        let here: Option<ExistingClient> = sqlx::query_as(
+            "SELECT kind, display_name, redirect_uris_json, development, \
+                    implied_capabilities_json, metadata_json, state \
+             FROM trellis_platform.oauth_clients \
+             WHERE client_id = $1",
+        )
+        .bind(&client_id)
+        .fetch_optional(tx.conn())
+        .await?;
         if BUILTIN_CLIENTS.contains(&client_id.as_str()) {
-            // Each installation registers its own Console and CLI, for its
-            // own origin. Who may sign up through them moves.
-            let wanted = decode::<Value>(&text(record, "metadata_json"))?
+            let wanted = parse_json_field(record, "metadata_json")?
                 .get("sign_up")
                 .cloned();
-            let Some(mut metadata) = here
-                .map(|here| decode::<Value>(&text(&here, "metadata_json")))
-                .transpose()?
-            else {
+            let Some((_, _, _, _, _, mut metadata, _)) = here else {
                 continue;
             };
             let old = metadata.get("sign_up").cloned();
@@ -2023,11 +2462,19 @@ pub(super) fn apply(
                     }
                 }
             }
-            connection.execute(
-                "UPDATE auth_oauth_clients SET metadata_json=?2,revision=revision+1,\
-                updated_at=?3 WHERE client_id=?1",
-                params![client_id, json(&metadata)?, now],
-            )?;
+            sqlx::query(
+                "UPDATE trellis_platform.oauth_clients \
+                 SET metadata_json = $2, \
+                     revision = revision + 1, \
+                     updated_at = $3 \
+                 WHERE client_id = $1",
+            )
+            .bind(&client_id)
+            .bind(&metadata)
+            .bind(now)
+            .execute(tx.conn())
+            .await?;
+            tx.mark_clients_changed();
             outcome.changed(
                 "clientSignUp",
                 &client_id,
@@ -2036,8 +2483,18 @@ pub(super) fn apply(
             );
             continue;
         }
-        if let Some(here) = here {
-            if text(&here, "state") != "deleted" && app_settings(&here)? == app_settings(record)? {
+        if let Some((kind, display_name, redirect_uris, development, implied, metadata, state)) =
+            here
+        {
+            let mut here_map = Map::new();
+            here_map.insert("kind".into(), json!(kind));
+            here_map.insert("display_name".into(), json!(display_name));
+            here_map.insert("redirect_uris_json".into(), redirect_uris);
+            here_map.insert("development".into(), json!(development));
+            here_map.insert("implied_capabilities_json".into(), implied);
+            here_map.insert("metadata_json".into(), metadata);
+            here_map.insert("state".into(), json!(state));
+            if state != "deleted" && app_settings(&here_map)? == app_settings(record)? {
                 outcome
                     .matched
                     .push(json!({ "kind": "oauthClient", "id": client_id }));
@@ -2052,9 +2509,56 @@ pub(super) fn apply(
             }
             continue;
         }
-        match attempt(connection, || {
-            insert(connection, "auth_oauth_clients", record)
-        })? {
+        let client_id_ref = client_id.as_str();
+        let tenant_id_ref = tenant_id.as_str();
+        let res = attempt(tx, |tx| {
+            Box::pin(async move {
+                let redirect_uris = parse_json_field(record, "redirect_uris_json")?;
+                let implied = parse_json_field(record, "implied_capabilities_json")?;
+                let metadata = parse_json_field(record, "metadata_json")?;
+                let development = match record.get("development") {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::Number(n)) => n.as_i64() == Some(1),
+                    _ => false,
+                };
+                sqlx::query(
+                    "INSERT INTO trellis_platform.oauth_clients ( \
+                         client_id, tenant_id, kind, display_name, redirect_uris_json, development, \
+                         implied_capabilities_json, metadata_json, state, revision, created_at, \
+                         updated_at \
+                     ) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                )
+                .bind(client_id_ref)
+                .bind(tenant_id_ref)
+                .bind(text(record, "kind"))
+                .bind(text(record, "display_name"))
+                .bind(&redirect_uris)
+                .bind(development)
+                .bind(&implied)
+                .bind(&metadata)
+                .bind(text(record, "state"))
+                .bind(record.get("revision").and_then(Value::as_i64).unwrap_or(1))
+                .bind(
+                    record
+                        .get("created_at")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(now),
+                )
+                .bind(
+                    record
+                        .get("updated_at")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(now),
+                )
+                .execute(tx.conn())
+                .await?;
+                tx.mark_clients_changed();
+                Ok(())
+            })
+        })
+        .await?;
+        match res {
             Ok(()) => outcome.created("oauthClient", &client_id),
             Err(reason) => {
                 outcome.skipped("oauthClient", &client_id, reason);
@@ -2063,10 +2567,18 @@ pub(super) fn apply(
         }
     }
 
-    // Consent, for every user carried, to apps and capabilities here.
-    let mut consents = 0;
+    // Consents.
+    let mut consents = 0u64;
     let mut left = BTreeMap::new();
     for consent in records(received, "consents") {
+        let tenant_id = consent["tenant_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_TENANT_ID);
+        let cap_tenant_id = consent["capability_tenant_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(tenant_id);
         let principal = consent["principal_id"].as_str().unwrap_or_default();
         let client_id = consent["client_id"].as_str().unwrap_or_default();
         let Some(here) = outcome.people.get(principal) else {
@@ -2079,18 +2591,21 @@ pub(super) fn apply(
                 .or_insert_with(|| "its app was skipped".to_owned());
             continue;
         }
-        // Consent follows what a capability grants: a person agreed to the
-        // wording the old installation showed, so their answer stands here
-        // only where this installation would ask the same.
         let capability = consent["capability_id"].as_str().unwrap_or_default();
-        let wording: Option<String> = connection
-            .query_row(
-                "SELECT grants FROM auth_capability_identities \
-                WHERE capability_id=?1 AND state='active'",
-                [capability],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let wording: Option<String> = sqlx::query_scalar(
+            "SELECT grants \
+             FROM trellis_platform.capability_identities \
+             WHERE tenant_id IN ($1, $2) \
+               AND capability_id = $3 \
+               AND state = 'active' \
+             ORDER BY (tenant_id = $1) DESC \
+             LIMIT 1",
+        )
+        .bind(cap_tenant_id)
+        .bind(SYSTEM_TENANT_ID)
+        .bind(capability)
+        .fetch_optional(tx.conn())
+        .await?;
         if wording.is_some() && wording.as_deref() != consent["grants"].as_str() {
             outcome.skipped(
                 "consent",
@@ -2100,26 +2615,40 @@ pub(super) fn apply(
             );
             continue;
         }
-        consents += connection.execute(
-            "INSERT INTO auth_remembered_consent(principal_id,client_id,binding_kind,\
-            binding_value,capability_id,capability_generation,consent_revision,decision,\
-            expires_at,revision,updated_at) \
-            SELECT ?1,?2,?3,?4,ci.capability_id,ci.identity_generation,ci.consent_revision,?6,\
-            ?7,1,?8 FROM auth_capability_identities ci \
-            WHERE ci.capability_id=?5 AND ci.state='active' \
-            AND EXISTS(SELECT 1 FROM auth_oauth_clients WHERE client_id=?2 AND state!='deleted') \
-            ON CONFLICT DO NOTHING",
-            params![
-                here,
-                client_id,
-                consent["binding_kind"].as_str(),
-                consent["binding_value"].as_str(),
-                consent["capability_id"].as_str(),
-                consent["decision"].as_str(),
-                consent["expires_at"].as_i64(),
-                now
-            ],
-        )?;
+        consents += sqlx::query(
+            "INSERT INTO trellis_platform.remembered_consent ( \
+                 tenant_id, principal_id, client_id, binding_kind, binding_value, \
+                 capability_tenant_id, capability_id, capability_generation, consent_revision, \
+                 decision, expires_at, revision, updated_at \
+             ) \
+             SELECT $1, $2, $3, $4, $5, ci.tenant_id, ci.capability_id, ci.identity_generation, \
+                    ci.consent_revision, $7, $8, 1, $9 \
+             FROM trellis_platform.capability_identities ci \
+             WHERE ci.tenant_id IN ($6, $10) \
+               AND ci.capability_id = $11 \
+               AND ci.state = 'active' \
+               AND EXISTS( \
+                   SELECT 1 FROM trellis_platform.oauth_clients \
+                   WHERE client_id = $3 AND state != 'deleted' \
+               ) \
+             ORDER BY (ci.tenant_id = $6) DESC \
+             LIMIT 1 \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(tenant_id)
+        .bind(here)
+        .bind(client_id)
+        .bind(consent["binding_kind"].as_str())
+        .bind(consent["binding_value"].as_str())
+        .bind(cap_tenant_id)
+        .bind(consent["decision"].as_str())
+        .bind(consent["expires_at"].as_i64())
+        .bind(now)
+        .bind(SYSTEM_TENANT_ID)
+        .bind(capability)
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
     }
     if consents > 0 {
         outcome.created("consents", &consents.to_string());
@@ -2136,8 +2665,7 @@ pub(super) fn apply(
         );
     }
 
-    // Themes: the installation's, and each carried app's, as the export
-    // has them.
+    // Portal themes.
     for theme in records(received, "portalThemes") {
         let Some(record) = theme.as_object() else {
             return Err(damaged("a Portal theme is not a record"));
@@ -2149,39 +2677,80 @@ pub(super) fn apply(
             client_id.as_str()
         };
         if !client_id.is_empty() {
-            let here: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM auth_oauth_clients \
-                WHERE client_id=?1 AND state!='deleted')",
-                [&client_id],
-                |row| row.get(0),
-            )?;
+            let here: bool = sqlx::query_scalar(
+                "SELECT EXISTS( \
+                     SELECT 1 FROM trellis_platform.oauth_clients \
+                     WHERE client_id = $1 AND state != 'deleted' \
+                 )",
+            )
+            .bind(&client_id)
+            .fetch_one(tx.conn())
+            .await?;
             if skipped_apps.contains(&client_id) || !here {
                 outcome.skipped("portalTheme", label, "its app was skipped or is not here");
                 continue;
             }
         }
-        let here = rows(
-            connection,
-            &format!("SELECT {THEME_FIELDS} FROM auth_portal_themes WHERE client_id=?1"),
-            [&client_id],
-        )?;
-        if here.first() == Some(record) {
-            continue;
+        type ThemeRow = (Value, Option<String>, Option<Vec<u8>>, Option<String>);
+        let here: Option<ThemeRow> = sqlx::query_as(
+            "SELECT theme_json, logo_format, logo, stylesheet \
+             FROM trellis_platform.portal_themes \
+             WHERE client_id = $1",
+        )
+        .bind(&client_id)
+        .fetch_optional(tx.conn())
+        .await?;
+        let wanted_theme = parse_json_field(record, "theme_json")?;
+        let wanted_logo_format = record
+            .get("logo_format")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let wanted_logo = decode_opt_bytes(record.get("logo"))?;
+        let wanted_stylesheet = record
+            .get("stylesheet")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some((cur_theme, cur_format, cur_logo, cur_sheet)) = &here {
+            if cur_theme == &wanted_theme
+                && cur_format == &wanted_logo_format
+                && cur_logo == &wanted_logo
+                && cur_sheet == &wanted_stylesheet
+            {
+                continue;
+            }
         }
-        connection.execute(
-            "DELETE FROM auth_portal_themes WHERE client_id=?1",
-            [&client_id],
-        )?;
-        let mut row = record.clone();
-        row.insert("revision".into(), json!(1));
-        row.insert("updated_at".into(), json!(now));
-        insert(connection, "auth_portal_themes", &row)?;
-        match here.first() {
-            Some(here) => {
+        sqlx::query(
+            "INSERT INTO trellis_platform.portal_themes ( \
+                 client_id, theme_json, logo_format, logo, stylesheet, revision, updated_at \
+             ) \
+             VALUES ($1, $2, $3, $4, $5, 1, $6) \
+             ON CONFLICT (client_id) DO UPDATE \
+             SET theme_json = EXCLUDED.theme_json, \
+                 logo_format = EXCLUDED.logo_format, \
+                 logo = EXCLUDED.logo, \
+                 stylesheet = EXCLUDED.stylesheet, \
+                 revision = trellis_platform.portal_themes.revision + 1, \
+                 updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&client_id)
+        .bind(&wanted_theme)
+        .bind(&wanted_logo_format)
+        .bind(&wanted_logo)
+        .bind(&wanted_stylesheet)
+        .bind(now)
+        .execute(tx.conn())
+        .await?;
+        match here {
+            Some((cur_theme, cur_format, cur_logo, cur_sheet)) => {
+                let mut cur_map = Map::new();
+                cur_map.insert("theme_json".into(), cur_theme);
+                cur_map.insert("logo_format".into(), json!(cur_format));
+                cur_map.insert("logo".into(), encode_opt_bytes(cur_logo));
+                cur_map.insert("stylesheet".into(), json!(cur_sheet));
                 outcome.changed(
                     "portalTheme",
                     label,
-                    theme_settings(here),
+                    theme_settings(&cur_map),
                     theme_settings(record),
                 );
             }
@@ -2189,12 +2758,15 @@ pub(super) fn apply(
         }
     }
 
-    // Users' State, under each carried user and app here. Values are written
-    // once the transaction commits.
+    // Users' State.
     for record in records(received, "state") {
         if record["owner"] != "user" {
             continue;
         }
+        let tenant_id = record["tenantId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_TENANT_ID);
         let user_id = record["userId"].as_str().unwrap_or_default();
         let name = record["name"].as_str().unwrap_or_default();
         let label = format!("{user_id}/{name}");
@@ -2211,24 +2783,25 @@ pub(super) fn apply(
             continue;
         }
         let resource_id = digest(&("trellis.state", &principal, &namespace, name))?;
-        // The declaration names its resource, which the user it is under
-        // here decides.
         let named = |declaration: &Value| {
             let mut declaration = declaration.clone();
             declaration["resource_id"] = Value::String(resource_id.clone());
             declaration
         };
         let declaration = named(&record["declaration"]);
-        let here: Option<(String, String)> = connection
-            .query_row(
-                "SELECT commitment_json,physical_id FROM auth_resources WHERE resource_id=?1",
-                [&resource_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+        let here: Option<(Value, Option<String>)> = sqlx::query_as(
+            "SELECT commitment_json, physical_id \
+             FROM trellis_platform.resources \
+             WHERE tenant_id = $1 \
+               AND resource_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(&resource_id)
+        .fetch_optional(tx.conn())
+        .await?;
         let key = match here {
             Some((commitment, physical)) => {
-                if decode::<Value>(&commitment)? != declaration {
+                if commitment != declaration {
                     outcome.skipped(
                         "state",
                         &label,
@@ -2237,45 +2810,55 @@ pub(super) fn apply(
                     );
                     continue;
                 }
-                physical
+                physical.unwrap_or_default()
             }
             None => {
-                let allocation = trellis_protocol::model::IdKind::Allocation.generate();
+                let allocation = IdKind::Allocation.generate();
                 let physical = format!("{resource_id}.{allocation}");
                 let created = record["createdAt"].as_i64().unwrap_or(now);
-                connection.execute(
-                    "INSERT INTO auth_resources(resource_id,allocation_id,owner_kind,owner_id,\
-                    namespace_json,kind,local_name,commitment_json,physical_id,state,\
-                    binding_revision,revision,created_at,updated_at) \
-                    VALUES(?1,?2,'user',?3,?4,'state',?5,?6,?7,'ready',1,?8,?9,?10)",
-                    params![
-                        resource_id,
-                        allocation,
-                        principal,
-                        json(&namespace)?,
-                        name,
-                        json(&declaration)?,
-                        physical,
-                        record["revision"].as_i64().unwrap_or(1),
-                        created,
-                        record["updatedAt"].as_i64().unwrap_or(now).max(created)
-                    ],
-                )?;
-                for revision in record["history"].as_array().into_iter().flatten() {
-                    connection.execute(
-                        "INSERT INTO auth_resource_history(resource_id,revision,\
-                        commitment_json,state,changed_at) VALUES(?1,?2,?3,?4,?5)",
-                        params![
-                            resource_id,
-                            revision["revision"].as_i64(),
-                            json(&named(&decode::<Value>(
-                                revision["commitment_json"].as_str().unwrap_or("{}")
-                            )?))?,
-                            revision["state"].as_str(),
-                            revision["changed_at"].as_i64()
-                        ],
-                    )?;
-                }
+                let history_entries: Vec<Value> = record["history"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|entry| {
+                        let commitment = entry
+                            .get("commitment")
+                            .map(&named)
+                            .unwrap_or_else(|| json!({}));
+                        json!({
+                            "revision": entry["revision"],
+                            "commitment": commitment,
+                            "actual": entry.get("actual").cloned().unwrap_or(Value::Null),
+                            "state": entry["state"],
+                            "changedAt": entry["changedAt"],
+                        })
+                    })
+                    .collect();
+                sqlx::query(
+                    "INSERT INTO trellis_platform.resources ( \
+                         tenant_id, resource_id, allocation_id, owner_kind, owner_id, \
+                         namespace_json, kind, local_name, commitment_json, physical_id, state, \
+                         binding_revision, revision, history_json, created_at, updated_at \
+                     ) \
+                     VALUES ( \
+                         $1, $2, $3, 'user', $4, $5, 'state', $6, $7, $8, 'ready', \
+                         1, $9, $10, $11, $12 \
+                     )",
+                )
+                .bind(tenant_id)
+                .bind(&resource_id)
+                .bind(&allocation)
+                .bind(&principal)
+                .bind(&namespace)
+                .bind(name)
+                .bind(&declaration)
+                .bind(&physical)
+                .bind(record["revision"].as_i64().unwrap_or(1))
+                .bind(Value::Array(history_entries))
+                .bind(created)
+                .bind(record["updatedAt"].as_i64().unwrap_or(now).max(created))
+                .execute(tx.conn())
+                .await?;
                 physical
             }
         };
@@ -2333,9 +2916,6 @@ pub(crate) async fn import(
     replace: bool,
 ) -> Result<Value, AuthError> {
     let received = receive(input, directory, MAX_RECORDS)?;
-    // State is kept until it is deleted, so its values go only into a bucket
-    // that keeps them, which is checked before anything changes. A preview
-    // opens the bucket without making one.
     let carries_state = records(&received, "state").iter().any(|record| {
         !record["value"].is_null()
             || record["values"]
@@ -2356,12 +2936,8 @@ pub(crate) async fn import(
         }
         .map_err(|error| AuthError::Broker(error.to_string()))?
     };
-    // Each deployment's bundle, read and verified as a service import does
-    // before anything changes.
     let mut bundles = Vec::new();
     let mut refused = Vec::new();
-    // What loading each deployment's data would replace without approval,
-    // which a preview reports.
     let mut in_the_way = Vec::new();
     for (deployment_id, spool) in &received.bundles {
         let reader = service_bundles::spool_reader(Arc::clone(spool));
@@ -2391,42 +2967,45 @@ pub(crate) async fn import(
     }
     let now = crate::clock::unix_now();
     let received = Arc::new(received);
-    // Only the bundles verified here are applied and finished: one refused
-    // stays refused, though an earlier run left its deployment waiting.
     let bundles = Arc::new(bundles);
-    let mut outcome = {
-        let (storage, received, bundles) =
-            (storage.clone(), Arc::clone(&received), Arc::clone(&bundles));
-        let waiting: Vec<String> = if check {
-            bundles.iter().map(|(id, _)| id.clone()).collect()
-        } else {
-            Vec::new()
-        };
-        super::blocking(move || {
-            let run = |connection: &Connection| {
-                let mut outcome = apply(connection, &storage, &received, &bundles, now)?;
-                // What stops a deployment's data from loading after the
-                // records commit is known from them: no instance that can
-                // run it. Anything else happens only in the broker, so a
-                // preview does not claim it either way.
-                for deployment_id in &waiting {
-                    if service_bundles::waits_for_an_instance(connection, deployment_id)? {
-                        outcome.pending.push(json!({
-                            "kind": "deploymentData",
-                            "id": deployment_id,
-                            "reason": NO_INSTANCE_YET,
-                        }));
+    let waiting: Vec<String> = if check {
+        bundles.iter().map(|(id, _)| id.clone()).collect()
+    } else {
+        Vec::new()
+    };
+    let mut outcome = if check {
+        storage
+            .authority
+            .rehearse(|tx| {
+                let storage = storage.clone();
+                let received = Arc::clone(&received);
+                let bundles = Arc::clone(&bundles);
+                let waiting = waiting.clone();
+                Box::pin(async move {
+                    let mut outcome = apply(tx, &storage, &received, &bundles, now).await?;
+                    for deployment_id in &waiting {
+                        if service_bundles::waits_for_an_instance(tx.conn(), deployment_id).await? {
+                            outcome.pending.push(json!({
+                                "kind": "deploymentData",
+                                "id": deployment_id,
+                                "reason": NO_INSTANCE_YET,
+                            }));
+                        }
                     }
-                }
-                Ok(outcome)
-            };
-            if check {
-                storage.authority.rehearse(run)
-            } else {
-                storage.authority.transaction(run)
-            }
-        })
-        .await?
+                    Ok(outcome)
+                })
+            })
+            .await?
+    } else {
+        storage
+            .authority
+            .transaction("installation_import", |tx| {
+                let storage = storage.clone();
+                let received = Arc::clone(&received);
+                let bundles = Arc::clone(&bundles);
+                Box::pin(async move { apply(tx, &storage, &received, &bundles, now).await })
+            })
+            .await?
     };
     outcome.skipped.extend(refused);
     if check {
@@ -2439,9 +3018,6 @@ pub(crate) async fn import(
             }));
         }
     }
-    // The data of each deployment whose records are committed and whose data
-    // has not loaded yet, loaded as a service import that resumes. Running
-    // the same import again finishes one that stopped here.
     let mut deployments = Vec::new();
     if !check {
         for (deployment_id, bundle) in bundles.iter() {
@@ -2486,73 +3062,78 @@ pub(crate) async fn import(
             }
         }
     }
-    // Devices' State goes where each device deployment's State resource is
-    // here, which exists once its data has loaded.
+    // Devices' State.
     let mut writes = std::mem::take(&mut outcome.state);
     let devices: Vec<Value> = records(&received, "state")
         .iter()
         .filter(|record| record["owner"] == "device")
         .cloned()
         .collect();
-    let placed = storage
-        .authority
-        .transaction_blocking(move |connection| {
-            let mut placed = Vec::new();
-            for record in &devices {
-                let deployment_id = record["deploymentId"].as_str().unwrap_or_default();
-                let participant_id = record["participantId"].as_str().unwrap_or_default();
-                let name = record["name"].as_str().unwrap_or_default();
-                let physical: Option<String> = connection
-                    .query_row(
-                        "SELECT physical_id FROM auth_resources WHERE owner_kind='deployment' \
-                        AND owner_id=?1 AND participant_id=?2 AND kind='state' \
-                        AND local_name=?3 AND state='ready'",
-                        params![deployment_id, participant_id, name],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                for value in record["values"].as_array().into_iter().flatten() {
-                    let principal = value["principalId"].as_str().unwrap_or_default();
-                    let item = json!({
-                        "kind": "deviceState",
-                        "id": format!("{deployment_id}/{name}"),
-                        "deviceId": principal,
-                    });
-                    let instance: Option<String> = connection
-                        .query_row(
-                            "SELECT instance_id FROM auth_instances \
-                            WHERE deployment_id=?1 AND principal_id=?2",
-                            params![deployment_id, principal],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    let bytes = STANDARD
-                        .decode(value["value"]["base64"].as_str().unwrap_or_default())
-                        .map_err(|_| damaged("a State value is not base64"))?;
-                    placed.push(match (&physical, instance) {
-                        (Some(physical), Some(instance_id)) => {
-                            let (suffix, _) = SqliteAuthorizationStore::state_namespace(
-                                principal,
-                                &trellis_protocol::SessionBinding::Device {
-                                    deployment_id: deployment_id.to_owned(),
-                                    instance_id,
-                                    participant_id: participant_id.to_owned(),
-                                },
-                                name,
-                            )?;
-                            Ok((format!("{physical}.{suffix}"), bytes, item))
-                        }
-                        _ => Err(item),
-                    });
-                }
+    let placed = {
+        let mut conn = storage.authority.pool().acquire().await?;
+        let mut placed = Vec::new();
+        for record in &devices {
+            let deployment_id = record["deploymentId"].as_str().unwrap_or_default();
+            let participant_id = record["participantId"].as_str().unwrap_or_default();
+            let name = record["name"].as_str().unwrap_or_default();
+            let physical: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT physical_id \
+                 FROM trellis_platform.resources \
+                 WHERE owner_kind = 'deployment' \
+                   AND owner_id = $1 \
+                   AND participant_id = $2 \
+                   AND kind = 'state' \
+                   AND local_name = $3 \
+                   AND state = 'ready'",
+            )
+            .bind(deployment_id)
+            .bind(participant_id)
+            .bind(name)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let physical = physical.flatten();
+            for value in record["values"].as_array().into_iter().flatten() {
+                let principal = value["principalId"].as_str().unwrap_or_default();
+                let item = json!({
+                    "kind": "deviceState",
+                    "id": format!("{deployment_id}/{name}"),
+                    "deviceId": principal,
+                });
+                let instance: Option<String> = sqlx::query_scalar(
+                    "SELECT instance_id \
+                     FROM trellis_platform.instances \
+                     WHERE deployment_id = $1 \
+                       AND principal_id = $2",
+                )
+                .bind(deployment_id)
+                .bind(principal)
+                .fetch_optional(&mut *conn)
+                .await?;
+                let bytes = STANDARD
+                    .decode(value["value"]["base64"].as_str().unwrap_or_default())
+                    .map_err(|_| damaged("a State value is not base64"))?;
+                placed.push(match (&physical, instance) {
+                    (Some(physical), Some(instance_id)) => {
+                        let (suffix, _) = PostgresAuthorizationStore::state_namespace(
+                            principal,
+                            &trellis_protocol::SessionBinding::Device {
+                                deployment_id: deployment_id.to_owned(),
+                                instance_id,
+                                participant_id: participant_id.to_owned(),
+                            },
+                            name,
+                        )?;
+                        Ok((format!("{physical}.{suffix}"), bytes, item))
+                    }
+                    _ => Err(item),
+                });
             }
-            Ok(placed)
-        })
-        .await?;
+        }
+        placed
+    };
     for placed in placed {
         match placed {
             Ok((key, value, item)) => writes.push(StateWrite { key, value, item }),
-            // Neither written nor in the way: it waits for its deployment.
             Err(mut item) => {
                 item["reason"] = json!(if check {
                     "its device's deployment is created by this import, and its State is \
@@ -2565,9 +3146,6 @@ pub(crate) async fn import(
             }
         }
     }
-    // State values, each written where none is yet. One that differs from
-    // the value here is left as it is. A preview reads what is stored, so it
-    // reports the same as the import would.
     let broker = |error: &dyn std::fmt::Display| AuthError::Broker(error.to_string());
     for write in writes {
         let here = match &state_store {
@@ -2638,10 +3216,6 @@ mod tests {
         Ok(out)
     }
 
-    /// A kind with more records than one entry an import reads is split
-    /// across entries that each stay within it, and an import with the
-    /// same bound reads every record back in order. A record that alone is
-    /// larger fails the export instead of writing a file no import reads.
     #[test]
     fn an_export_writes_only_record_entries_its_import_reads() {
         let limit = 1024;
@@ -2666,43 +3240,21 @@ mod tests {
     }
 
     #[test]
-    fn format_v1_exports_without_tenants_and_v2_exports_with_tenants_both_read_cleanly() {
-        // 1. Legacy v1 header (format = 1) with no `tenants` record entry is accepted.
-        let mut v1_bytes = Vec::new();
-        v1_bytes.extend_from_slice(MAGIC);
-        v1_bytes.extend_from_slice(&1u32.to_be_bytes());
-        let v1_meta = json!({
-            "format": 1,
-            "trellisVersion": env!("CARGO_PKG_VERSION"),
-            "exportedAt": 0,
-            "sourceInstallationId": "I_TEST",
-            "sourceOrigin": "http://localhost:8080",
-            "kinds": { "users": 1 },
-        });
-        write_entry(
-            &mut v1_bytes,
-            "meta.json",
-            &mut serde_json::to_vec(&v1_meta).unwrap().as_slice(),
-        )
-        .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let v1_received = receive(&mut v1_bytes.as_slice(), dir.path(), 4096).unwrap();
-        assert!(!v1_received.records.contains_key("tenants"));
-
-        // 2. Format v2 export carries `tenants` records with quotas and state.
+    fn format_v1_export_carries_multi_tenant_records_cleanly() {
         let tenants = vec![json!({
             "tenant_id": "krishi-dev",
             "title": "Krishi Dev",
             "description": "Staging",
             "state": "active",
-            "quotas_json": "{\"maxStorageBytes\":1048576}",
+            "quotas_json": {"maxStorageBytes": 1048576},
             "instance_id": "I_DEV",
             "created_at": 100,
             "updated_at": 100,
         })];
-        let v2_records = BTreeMap::from([("tenants", tenants.clone())]);
-        let v2_bytes = content(&v2_records, 4096).unwrap();
-        let v2_received = receive(&mut v2_bytes.as_slice(), dir.path(), 4096).unwrap();
-        assert_eq!(v2_received.records["tenants"], tenants);
+        let records = BTreeMap::from([("tenants", tenants.clone())]);
+        let bytes = content(&records, 4096).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let received = receive(&mut bytes.as_slice(), dir.path(), 4096).unwrap();
+        assert_eq!(received.records["tenants"], tenants);
     }
 }
