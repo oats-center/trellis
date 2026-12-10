@@ -408,6 +408,7 @@ async fn start_postgres(
         "--encoding=UTF8",
         "--locale=C",
         "--no-instructions",
+        "--wal-segsize=1",
         "-c",
         "dynamic_shared_memory_type=mmap",
     ]);
@@ -428,10 +429,13 @@ async fn start_postgres(
             "listen_addresses = '127.0.0.1'\n\
              port = {port}\n\
              unix_socket_directories = ''\n\
-             max_connections = 200\n\
+             max_connections = 80\n\
              dynamic_shared_memory_type = mmap\n\
-             shared_buffers = '16MB'\n\
-             max_wal_size = '64MB'\n\
+             shared_buffers = '8MB'\n\
+             work_mem = '2MB'\n\
+             maintenance_work_mem = '16MB'\n\
+             min_wal_size = '4MB'\n\
+             max_wal_size = '32MB'\n\
              wal_level = minimal\n\
              max_wal_senders = 0\n\
              fsync = off\n\

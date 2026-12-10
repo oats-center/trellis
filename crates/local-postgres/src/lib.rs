@@ -611,6 +611,9 @@ fn run_initdb(
         .arg("--no-instructions")
         .arg("-c")
         .arg("dynamic_shared_memory_type=mmap");
+    if options.ephemeral_test {
+        command.arg("--wal-segsize=1");
+    }
 
     let mut pwfile_guard = None;
     if let Some(password) = &options.password {
@@ -661,6 +664,16 @@ fn write_trellis_conf(
     let conf_path = data_dir.join("postgresql.auto.conf");
     let fsync = if options.ephemeral_test { "off" } else { "on" };
     let synchronous_commit = if options.ephemeral_test { "off" } else { "on" };
+    let memory_and_wal = if options.ephemeral_test {
+        "shared_buffers = '8MB'\n\
+         work_mem = '2MB'\n\
+         maintenance_work_mem = '16MB'\n\
+         min_wal_size = '4MB'\n\
+         max_wal_size = '32MB'\n"
+    } else {
+        "shared_buffers = '16MB'\n\
+         max_wal_size = '64MB'\n"
+    };
     let contents = format!(
         "# Managed by trellis-local-postgres\n\
          listen_addresses = '127.0.0.1'\n\
@@ -668,8 +681,7 @@ fn write_trellis_conf(
          unix_socket_directories = ''\n\
          max_connections = {max_connections}\n\
          dynamic_shared_memory_type = mmap\n\
-         shared_buffers = '16MB'\n\
-         max_wal_size = '64MB'\n\
+         {memory_and_wal}\
          wal_level = minimal\n\
          max_wal_senders = 0\n\
          fsync = {fsync}\n\
