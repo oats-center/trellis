@@ -1,4 +1,4 @@
-//! Per-domain PostgreSQL 18 queries for the `trellis_events` schema.
+//! Per-domain PostgreSQL 17+ queries for the `trellis_events` schema.
 
 pub(crate) mod dead_letters;
 pub(crate) mod events;

@@ -1355,7 +1355,7 @@ pub async fn restore(
         };
         if subsystem != "postgres" {
             return Err(BackupError::Damaged(format!(
-                "unsupported legacy database entry '{subsystem}' (PostgreSQL 18+ logical dump required)"
+                "unsupported legacy database entry '{subsystem}' (PostgreSQL 17+ logical dump required)"
             )));
         }
         restore_postgres_schemas(&pool, &source.join(&entry.path)).await?;

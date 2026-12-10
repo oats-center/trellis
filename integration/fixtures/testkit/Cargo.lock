@@ -3393,7 +3393,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-builtin-contracts"
-version = "0.104.0-rc.1"
+version = "0.104.0-rc.2"
 dependencies = [
  "miette",
  "trellis-idl",
@@ -3401,7 +3401,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-codegen-rust"
-version = "0.104.0-rc.1"
+version = "0.104.0-rc.2"
 dependencies = [
  "prettyplease",
  "semver",
@@ -3416,7 +3416,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-idl"
-version = "0.104.0-rc.1"
+version = "0.104.0-rc.2"
 dependencies = [
  "base64 0.23.1",
  "jsonschema",
@@ -3462,7 +3462,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-rs"
-version = "0.104.0-rc.1"
+version = "0.104.0-rc.2"
 dependencies = [
  "async-nats",
  "base64 0.23.1",
@@ -3500,7 +3500,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-runtime-apis"
-version = "0.104.0-rc.1"
+version = "0.104.0-rc.2"
 dependencies = [
  "futures-util",
  "serde",
@@ -3512,7 +3512,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-runtime-support"
-version = "0.104.0-rc.1"
+version = "0.104.0-rc.2"
 dependencies = [
  "jiff",
  "tokio",
@@ -3520,7 +3520,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-test-fixture"
-version = "0.104.0-rc.1"
+version = "0.104.0-rc.2"
 dependencies = [
  "futures-util",
  "serde",
@@ -3530,7 +3530,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-test-fixture-live"
-version = "0.104.0-rc.1"
+version = "0.104.0-rc.2"
 dependencies = [
  "async-nats",
  "futures-util",
@@ -3554,7 +3554,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-testkit"
-version = "0.104.0-rc.1"
+version = "0.104.0-rc.2"
 dependencies = [
  "base64 0.23.1",
  "flate2",

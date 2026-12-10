@@ -1,4 +1,4 @@
-//! PostgreSQL 18+ `sqlx` platform authorization store (`trellis_platform.*`).
+//! PostgreSQL 17+ `sqlx` platform authorization store (`trellis_platform.*`).
 //!
 //! Replaces `SqliteAuthorizationStore`: all reads and writes run natively
 //! `async` on a single shared `sqlx::PgPool` per replica, Platform mutations

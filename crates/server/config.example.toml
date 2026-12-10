@@ -64,7 +64,7 @@ operator_signing_key = "nats/trellis-operator.nk"
 # ws_nats_servers = ["wss://nats.example.com"]
 
 [storage]
-# PostgreSQL 18+ database shared by all Trellis subsystems and active-active
+# PostgreSQL 17+ database shared by all Trellis subsystems and active-active
 # replicas. Non-loopback hosts require TLS (tls_mode = "require" or "verify-full").
 url = "postgres://trellis@postgres.example.com:5432/trellis"
 # tls_mode = "verify-full"

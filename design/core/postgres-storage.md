@@ -1,6 +1,6 @@
-# PostgreSQL 18+ Storage & Active-Active Multi-Replica Architecture
+# PostgreSQL 17+ Storage & Active-Active Multi-Replica Architecture
 
-Trellis `0.104.0` uses **PostgreSQL 18+** (`sqlx 0.9.1`, `tls-rustls-ring-native-roots`) as the sole persistent relational backend for all runtime subsystems, replacing SQLite completely. Every `trellis-server` replica connects to the same PostgreSQL database via a single top-level `[storage]` pool and serves HTTP, OAuth, AuthCallout, Webhooks, and built-in RPCs **active-active**.
+Trellis `0.104.0` uses **PostgreSQL 17+** (`sqlx 0.9.1`, `tls-rustls-ring-native-roots`) as the sole persistent relational backend for all runtime subsystems, replacing SQLite completely. Every `trellis-server` replica connects to the same PostgreSQL database via a single top-level `[storage]` pool and serves HTTP, OAuth, AuthCallout, Webhooks, and built-in RPCs **active-active**.
 
 ## Five Fixed Schemas (73 Consolidated Tables, 0 Triggers)
 

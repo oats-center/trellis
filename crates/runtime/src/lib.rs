@@ -53,7 +53,7 @@ pub mod platform;
 mod resource_evidence;
 #[cfg(feature = "nats-leases")]
 mod resources;
-/// PostgreSQL 18+ storage pool and per-schema migrators.
+/// PostgreSQL 17+ storage pool and per-schema migrators.
 pub mod storage;
 #[cfg(feature = "nats-leases")]
 /// Runtime supervisor startup and subsystem lifecycle orchestration.

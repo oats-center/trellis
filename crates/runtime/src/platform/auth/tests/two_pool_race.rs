@@ -1,4 +1,4 @@
-//! Two-pool concurrency race tests exercising real PostgreSQL 18+ isolation
+//! Two-pool concurrency race tests exercising real PostgreSQL 17+ isolation
 //! (`FOR UPDATE SKIP LOCKED` and `SERIALIZABLE` transactions) across two
 //! independent `PgPool`s simulating active-active replicas.
 

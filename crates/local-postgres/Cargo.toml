@@ -27,6 +27,6 @@ tar = "0.4.46"
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true, features = ["sync", "rt"] }
-trellis-local-nats = { path = "../local-nats", version = "0.104.0-rc.1" }
+trellis-local-nats = { path = "../local-nats", version = "0.104.0-rc.2" }
 ulid = { workspace = true, optional = true }
 ureq = "3.3.0"

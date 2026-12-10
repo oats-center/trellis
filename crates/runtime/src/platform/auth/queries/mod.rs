@@ -1,4 +1,4 @@
-//! Per-domain PostgreSQL 18 `sqlx` query modules for `trellis_platform.*`.
+//! Per-domain PostgreSQL 17+ `sqlx` query modules for `trellis_platform.*`.
 
 pub(crate) mod audit;
 pub(crate) mod installation;

@@ -688,7 +688,7 @@ async fn run(policy: StartupPolicy) -> miette::Result<()> {
     if managed_pg && policy.dev.is_none() && !seeding {
         return Err(miette!(
             "{} has [storage] managed, which only a development installation may: start it \
-            with --dev, or point [storage] url at a PostgreSQL 18+ server you run",
+            with --dev, or point [storage] url at a PostgreSQL 17+ server you run",
             policy.paths.config.display()
         ));
     }

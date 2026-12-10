@@ -8,6 +8,16 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.104.0-rc.2] - 2026-12-10
+
+### Changed
+
+- **PostgreSQL 17+ minimum server version:** Lowered the minimum supported PostgreSQL server version from PostgreSQL 18.0 (`server_version_num >= 180000`) to PostgreSQL 17.0 (`server_version_num >= 170000`) so managed cloud PostgreSQL 17 deployments (such as AWS RDS PostgreSQL 17) work out of the box.
+
+### Fixed
+
+- **CI temporary directory and testkit PostgreSQL memory footprint:** Moved GitHub Actions test temporary directories off `/tmp` ramdisks onto `${RUNNER_TEMP}` disk storage and reduced ephemeral testkit PostgreSQL shared-buffer and WAL footprints to prevent self-hosted runner OOMs.
+
 ## [0.104.0-rc.1] - 2026-12-10
 
 ### Added

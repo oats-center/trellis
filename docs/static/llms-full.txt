@@ -302,7 +302,7 @@ installation uses). `trellis-server nats <system|trellis|auth> <args>` runs the
 `trellis-server admin [--config <dir>]` seeds the administrator without
 starting the server or NATS.
 `trellis-server backup <dir>` saves a recovery point of a running or stopped
-installation while its PostgreSQL 18+ database and NATS are reachable: its
+installation while its PostgreSQL 17+ database and NATS are reachable: its
 config, `secrets.toml` and the files the config names, a consistent
 `REPEATABLE READ` logical snapshot of all five PostgreSQL schemas
 (`trellis_platform`, `trellis_webhooks`, `trellis_health`, `trellis_events`,

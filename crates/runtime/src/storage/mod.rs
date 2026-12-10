@@ -1,4 +1,4 @@
-//! PostgreSQL 18+ storage pool and per-schema embedded `sqlx` migrators for
+//! PostgreSQL 17+ storage pool and per-schema embedded `sqlx` migrators for
 //! built-in Trellis runtime subsystems.
 
 use sqlx::migrate::Migrator;
@@ -58,7 +58,7 @@ pub enum StoreError {
     JobsMigrate(String),
 }
 
-/// Opens the installation's shared PostgreSQL 18+ pool without running migrations.
+/// Opens the installation's shared PostgreSQL 17+ pool without running migrations.
 pub async fn connect(config: &RuntimeConfig) -> Result<PgPool, StoreError> {
     let pool_cfg = config.resolve_storage()?;
     Ok(connect_pool(&pool_cfg).await?)
@@ -113,7 +113,7 @@ pub async fn migrate_all(pool: &PgPool) -> Result<(), StoreError> {
     migrate_for_mode(pool, RuntimeMode::All).await
 }
 
-/// Connects to PostgreSQL 18+ and applies the migrations required by `mode`.
+/// Connects to PostgreSQL 17+ and applies the migrations required by `mode`.
 pub async fn connect_and_migrate(
     config: &RuntimeConfig,
     mode: RuntimeMode,

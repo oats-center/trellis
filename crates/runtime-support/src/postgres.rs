@@ -1,4 +1,4 @@
-//! Shared PostgreSQL 18+ pool construction, TLS configuration, error
+//! Shared PostgreSQL 17+ pool construction, TLS configuration, error
 //! classification, `SERIALIZABLE` retry loop, and per-schema `sqlx` migration
 //! helpers used by `trellis-runtime`, `trellis-jobs-runtime`, and
 //! `trellis-events-runtime`.
@@ -15,8 +15,8 @@ use url::Url;
 
 use crate::{Backoff, Failure, LogLimit};
 
-/// Minimum required PostgreSQL `server_version_num` (PostgreSQL 18.0.0).
-pub const MIN_POSTGRES_VERSION_NUM: u32 = 180_000;
+/// Minimum required PostgreSQL `server_version_num` (PostgreSQL 17.0.0).
+pub const MIN_POSTGRES_VERSION_NUM: u32 = 170_000;
 
 /// Fixed PostgreSQL schema for Platform & Auth state.
 pub const SCHEMA_PLATFORM: &str = "trellis_platform";
@@ -114,8 +114,8 @@ pub enum PostgresPoolError {
     /// Database connection or startup query failed.
     #[error("PostgreSQL connection error: {0}")]
     Sqlx(#[from] sqlx::Error),
-    /// Connected PostgreSQL server is older than PostgreSQL 18.
-    #[error("PostgreSQL 18 or newer is required (server_version_num >= {min}, got {actual})")]
+    /// Connected PostgreSQL server is older than PostgreSQL 17.
+    #[error("PostgreSQL 17 or newer is required (server_version_num >= {min}, got {actual})")]
     UnsupportedVersion {
         /// Minimum required `server_version_num`.
         min: u32,
@@ -191,7 +191,7 @@ pub fn build_connect_options(
     Ok(opts)
 }
 
-/// Connects a `PgPool` and verifies the PostgreSQL server version is `>= 18.0`.
+/// Connects a `PgPool` and verifies the PostgreSQL server version is `>= 17.0`.
 pub async fn connect_pool(config: &PostgresPoolConfig) -> Result<PgPool, PostgresPoolError> {
     let opts = build_connect_options(config)?;
     let pool = PgPoolOptions::new()
@@ -203,7 +203,7 @@ pub async fn connect_pool(config: &PostgresPoolConfig) -> Result<PgPool, Postgre
     Ok(pool)
 }
 
-/// Queries `SHOW server_version_num` and rejects servers older than PostgreSQL 18.
+/// Queries `SHOW server_version_num` and rejects servers older than PostgreSQL 17.
 pub async fn verify_postgres_version(pool: &PgPool) -> Result<u32, PostgresPoolError> {
     let raw: String = sqlx::query_scalar("SHOW server_version_num")
         .fetch_one(pool)

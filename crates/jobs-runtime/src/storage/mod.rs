@@ -1,4 +1,4 @@
-//! PostgreSQL 18+ storage for Jobs projections, timelines, waits, errors,
+//! PostgreSQL 17+ storage for Jobs projections, timelines, waits, errors,
 //! worker presence, and recurring schedules (`trellis_jobs` schema).
 
 use std::collections::BTreeMap;

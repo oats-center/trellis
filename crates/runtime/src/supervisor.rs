@@ -141,7 +141,7 @@ pub async fn check(
             report.push(
                 "postgres",
                 RuntimeCheckStatus::Ok,
-                "PostgreSQL 18+ connection and version check succeeded",
+                "PostgreSQL 17+ connection and version check succeeded",
             );
             pool
         }
@@ -665,7 +665,7 @@ pub(crate) struct RuntimeContext {
     reset_admin: std::sync::atomic::AtomicBool,
     /// Optional replacement for the configured NATS endpoints (managed local NATS).
     pub(crate) nats_override: Option<NatsEndpointOverride>,
-    /// Shared PostgreSQL 18+ connection pool for this replica.
+    /// Shared PostgreSQL 17+ connection pool for this replica.
     pub(crate) pool: sqlx::PgPool,
     /// Trellis-account runtime NATS client shared by built-in subsystems.
     pub(crate) trellis_nats: async_nats::Client,
@@ -914,7 +914,7 @@ pub async fn run_with_stop(
     })
     .await?;
     // Nothing is created or changed on the database or broker (migrations,
-    // leases, streams) until PostgreSQL connectivity, version >= 18, built-in
+    // leases, streams) until PostgreSQL connectivity, version >= 17, built-in
     // compatibility, and broker identity are verified.
     let startup_stop = stop.clone().unwrap_or_default();
     let pool = crate::storage::connect(&config).await?;

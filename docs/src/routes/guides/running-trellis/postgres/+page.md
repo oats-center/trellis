@@ -1,9 +1,9 @@
 ---
 title: Configure PostgreSQL
-description: Configure PostgreSQL 18+ for single-node and active-active multi-replica Trellis deployments.
+description: Configure PostgreSQL 17+ for single-node and active-active multi-replica Trellis deployments.
 ---
 
-Trellis requires **PostgreSQL 18 or newer** (tested on PostgreSQL 18 and 19) for all runtime subsystems. Every `trellis-server` replica connects to the same PostgreSQL database and serves traffic active-active with zero local disk state.
+Trellis requires **PostgreSQL 17 or newer** (tested on PostgreSQL 17, 18, and 19) for all runtime subsystems. Every `trellis-server` replica connects to the same PostgreSQL database and serves traffic active-active with zero local disk state.
 
 ## Configuration
 

@@ -1,4 +1,4 @@
-//! PostgreSQL 18+ persistence for the Trellis Events projection and dead-letter store.
+//! PostgreSQL 17+ persistence for the Trellis Events projection and dead-letter store.
 
 use std::collections::HashMap;
 

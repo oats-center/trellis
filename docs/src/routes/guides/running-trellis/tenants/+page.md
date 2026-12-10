@@ -5,12 +5,12 @@ description: Run multiple isolated environments such as production and staging o
 
 # Isolate environments with tenants
 
-A single Trellis installation (one PostgreSQL 18+ database and one NATS cluster, with one or more active-active `trellis-server` replicas) can run multiple isolated **workspace tenants** (for example, `default` for production and `krishi-dev` for staging) without modifying your compiled Trellis services or apps.
+A single Trellis installation (one PostgreSQL 17+ database and one NATS cluster, with one or more active-active `trellis-server` replicas) can run multiple isolated **workspace tenants** (for example, `default` for production and `krishi-dev` for staging) without modifying your compiled Trellis services or apps.
 
 ## How tenant isolation works
 
 - **Dedicated NATS account per workspace tenant:** Every non-default workspace tenant receives its own NATS Account (`A_<TENANT>`) pushed live to NATS via `$SYS.REQ.CLAIMS.UPDATE`, with strict subject, KV, Object Store, Job, and Event isolation enforced by multi-account `AuthCallout`.
-- **Shared PostgreSQL 18+ database:** All tenants share the five fixed PostgreSQL schemas (`trellis_platform`, `trellis_webhooks`, `trellis_health`, `trellis_events`, `trellis_jobs`), with every tenant-owned row keyed by `tenant_id`.
+- **Shared PostgreSQL 17+ database:** All tenants share the five fixed PostgreSQL schemas (`trellis_platform`, `trellis_webhooks`, `trellis_health`, `trellis_events`, `trellis_jobs`), with every tenant-owned row keyed by `tenant_id`.
 - **Single canonical root URL:** Users, services, devices, and apps all connect to the same root `public_origin` (no `/t/<tenant>` path prefixes or subdomain routing):
   - **Services and devices** derive their tenant automatically from their enrollment secret or provisioned identity key.
   - **Users** sign in once at the root Portal; when a user belongs to multiple workspaces (or re-authorizes with `prompt=select_account`), the Portal displays a workspace selector and stamps the chosen tenant into the signed non-critical `trellis.tenant.v1` session authority extension.

@@ -18,10 +18,10 @@ tokio.workspace = true
 time.workspace = true
 tracing.workspace = true
 ulid.workspace = true
-trellis-rs = { path = "../trellis", version = "0.104.0-rc.1" }
+trellis-rs = { path = "../trellis", version = "0.104.0-rc.2" }
 trellis-runtime-support = { workspace = true, features = ["postgres"] }
 trellis-protocol.workspace = true
-trellis-runtime-apis = { path = "../runtime-apis", version = "0.104.0-rc.1" }
+trellis-runtime-apis = { path = "../runtime-apis", version = "0.104.0-rc.2" }
 
 [dev-dependencies]
 async-nats.workspace = true

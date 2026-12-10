@@ -1,4 +1,4 @@
-//! Request records in `trellis_webhooks.*` on the shared PostgreSQL 18+ database.
+//! Request records in `trellis_webhooks.*` on the shared PostgreSQL 17+ database.
 
 use std::collections::BTreeMap;
 
