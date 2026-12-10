@@ -608,7 +608,9 @@ fn run_initdb(
         .arg(&options.user)
         .arg("--encoding=UTF8")
         .arg("--locale=C")
-        .arg("--no-instructions");
+        .arg("--no-instructions")
+        .arg("-c")
+        .arg("dynamic_shared_memory_type=mmap");
 
     let mut pwfile_guard = None;
     if let Some(password) = &options.password {
@@ -665,7 +667,8 @@ fn write_trellis_conf(
          port = {port}\n\
          unix_socket_directories = ''\n\
          max_connections = {max_connections}\n\
-         shared_buffers = '32MB'\n\
+         dynamic_shared_memory_type = mmap\n\
+         shared_buffers = '16MB'\n\
          max_wal_size = '64MB'\n\
          wal_level = minimal\n\
          max_wal_senders = 0\n\

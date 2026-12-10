@@ -93,12 +93,14 @@ in_state --entrypoint trellis-server "${image}" \
   -e POSTGRES_DB=trellis \
   docker.io/library/postgres:18-alpine >/dev/null
 for _ in $(seq 1 60); do
-  if "${engine}" exec "${postgres_container}" pg_isready -U trellis -d trellis >/dev/null 2>&1; then
+  if "${engine}" exec -e PGPASSWORD=smoke-postgres-password "${postgres_container}" \
+    psql -h 127.0.0.1 -p 5432 -U trellis -d trellis -tAc 'SELECT 1' >/dev/null 2>&1; then
     break
   fi
   sleep 0.5
 done
-"${engine}" exec "${postgres_container}" pg_isready -U trellis -d trellis >/dev/null
+"${engine}" exec -e PGPASSWORD=smoke-postgres-password "${postgres_container}" \
+  psql -h 127.0.0.1 -p 5432 -U trellis -d trellis -tAc 'SELECT 1' >/dev/null
 
 # 3. The configuration a person writes, from `trellis-server config example`.
 #    NATS and PostgreSQL run on the private network only these containers share.
