@@ -408,6 +408,8 @@ async fn start_postgres(
         "--encoding=UTF8",
         "--locale=C",
         "--no-instructions",
+        "-c",
+        "dynamic_shared_memory_type=mmap",
     ]);
     if let Some((key, value)) = &lib_env {
         initdb.env(key, value);
@@ -427,8 +429,14 @@ async fn start_postgres(
              port = {port}\n\
              unix_socket_directories = ''\n\
              max_connections = 200\n\
+             dynamic_shared_memory_type = mmap\n\
+             shared_buffers = '16MB'\n\
+             max_wal_size = '64MB'\n\
+             wal_level = minimal\n\
+             max_wal_senders = 0\n\
              fsync = off\n\
              synchronous_commit = off\n\
+             full_page_writes = off\n\
              logging_collector = off\n"
         ),
     )?;
