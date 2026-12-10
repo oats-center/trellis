@@ -165,7 +165,7 @@ pub(crate) fn run_release(repo_root: &Path, command: ReleaseCommand) -> Result<(
             let stable_release = release.version == release.base_version;
             let components = components::changed_components(repo_root, stable_release)?;
             let mut changed = prepare_with_components(repo_root, &release, &components)?;
-            changed.extend(refresh_rust_demo_lockfiles(repo_root)?);
+            changed.extend(refresh_rust_demo_lockfiles(repo_root, &release)?);
             if changelog {
                 changed.push(repo_root.join("CHANGELOG.md"));
             }
@@ -259,7 +259,10 @@ fn prepare_with_components(
 /// Refresh the standalone Rust demo lockfiles against `.cargo/publication.toml`
 /// so `cargo check --locked --config .cargo/publication.toml` matches the
 /// newly prepared workspace crate versions.
-fn refresh_rust_demo_lockfiles(repo_root: &Path) -> Result<Vec<PathBuf>> {
+fn refresh_rust_demo_lockfiles(
+    repo_root: &Path,
+    release: &versioning::ReleaseVersion,
+) -> Result<Vec<PathBuf>> {
     let publication_config = repo_root.join(".cargo/publication.toml");
     if !publication_config.is_file() {
         return Ok(Vec::new());
@@ -271,6 +274,23 @@ fn refresh_rust_demo_lockfiles(repo_root: &Path) -> Result<Vec<PathBuf>> {
         let manifest = dir.join("Cargo.toml");
         if !manifest.is_file() {
             continue;
+        }
+        let generated_manifest = dir.join("trellis/Cargo.toml");
+        if generated_manifest.is_file() {
+            let contents = std::fs::read_to_string(&generated_manifest)
+                .into_diagnostic()
+                .wrap_err_with(|| format!("reading {}", generated_manifest.display()))?;
+            let rewritten = versioning::rewrite_cargo_manifest_versions_for_release(
+                &contents,
+                &release.version,
+                &release.base_version,
+                &generated_manifest,
+            )?;
+            if rewritten != contents {
+                std::fs::write(&generated_manifest, rewritten)
+                    .into_diagnostic()
+                    .wrap_err_with(|| format!("writing {}", generated_manifest.display()))?;
+            }
         }
         let lockfile = dir.join("Cargo.lock");
         let before = std::fs::read(&lockfile).ok();

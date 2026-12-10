@@ -690,7 +690,8 @@ async fn multi_tenant_workspace_recovery_drill() {
     let (src_stop, src_runtime) =
         start_runtime(&src_config, RuntimeMode::All, &ready_url, &http).await;
 
-    // Verify source multi-tenant state (tenants + provisioned NATS account keys + admin + installation).
+    // Verify source multi-tenant state (tenants, provisioned NATS account keys, admin, and
+    // installation).
     let src_tenants: BTreeMap<String, (String, Option<String>)> = sqlx::query_as::<
         _,
         (String, String, Option<String>),

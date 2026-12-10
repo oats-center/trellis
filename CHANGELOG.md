@@ -8,6 +8,30 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.104.0-rc.1] - 2026-12-10
+
+### Added
+
+- **PostgreSQL 18+ runtime storage backend (#254–#260):** Replaced the runtime's five SQLite databases with a single PostgreSQL 18+ database partitioned into five schemas (`trellis_platform`, `trellis_webhooks`, `trellis_health`, `trellis_events`, `trellis_jobs`) using a consolidated 73-table relational model, `[storage]` configuration (`url`, `tls_mode`, `private_network`, `ca_cert_path`, `max_connections`, `statement_timeout_ms`), `sqlx` compile-time query verification (`.sqlx/` offline cache and `cargo xtask sqlx-prepare`), and verified PostgreSQL 19.0.0 compatibility.
+- **Active-active multi-replica HA (#262, #263, #265):** Enabled multiple `trellis-server` replicas to run active-active against shared PostgreSQL and NATS using JetStream KV leader leases for singleton background loops (jobs scheduler, retention sweeps, webhook dispatch, health monitoring, NATS account reconciliation), `FOR UPDATE SKIP LOCKED` webhook claiming, `LISTEN/NOTIFY` cross-replica cache invalidation, and `TwoPoolRace` / multi-replica HA integration tests.
+- **Single-root-URL shared-database multi-tenancy (#267, #269–#271):** Unified multi-tenant state into the shared PostgreSQL database (`tenant_id`-scoped tables) served from the installation's single root origin, adding a Portal workspace selector for multi-workspace users, browser/CLI workspace selection, and updated Console tenant management.
+- **Managed PostgreSQL testkit & operator docs:** Added pinned PostgreSQL test distributions (`crates/local-postgres`, `scripts/acquire-test-postgres.sh`, `ts/packages/trellis-testkit/src/postgres.ts`), PostgreSQL staging in the checkout-free Rust testkit verification bundle, the PostgreSQL operator guide (`docs/src/routes/guides/running-trellis/postgres`), `design/core/postgres-storage.md`, and updated `llms-core.txt` / `llms-full.txt`.
+
+### Changed
+
+- **PostgreSQL backup, restore, and installation export/import:** Updated `trellis-server backup`, `restore`, `export`, and `import` to snapshot and restore PostgreSQL state alongside NATS JetStream rather than SQLite database files.
+- **Portable Docker/Podman image smoke test:** Updated `scripts/smoke-trellis-image.sh` and `scripts/check.sh` to auto-detect `docker` or `podman` (`CONTAINER_CLI`), run a `docker.io/library/postgres:18-alpine` sidecar, assert zero `.sqlite*` files under `/var/lib/trellis`, and verify all five PostgreSQL schemas and the bootstrapped `admin` credential.
+
+### Removed
+
+- **Runtime SQLite storage and per-tenant SQLite cells:** Removed `rusqlite` and on-disk `.sqlite` runtime databases (`platform.sqlite`, `webhooks.sqlite`, `health.sqlite`, `events.sqlite`, `jobs.sqlite`) from `trellis-server` and runtime crates.
+- **Per-tenant URL routing:** Removed `/t/<tenant>` path-prefix and `[auth] tenant_base_domain` subdomain routing in favor of single-root-URL workspace selection.
+
+### Fixed
+
+- **Webhook notifications & role/client scoping:** Emitted webhook change notifications across all deployment state transitions, wrapped webhook endpoint reads in `REPEATABLE READ READ ONLY` transactions, included `'system'` OAuth clients when querying the `default` tenant, and fixed cross-workspace role filtering in `Roles.List`.
+- **Runtime benchmark stability:** Replaced process-relative pacing in the 500-session device-code benchmark worker with a sliding 61-second window and added explicit stdout flushing before blocking waits in the Rust raw benchmark client.
+
 ## [0.103.1] - 2026-12-09
 
 ### Fixed

@@ -139,6 +139,10 @@ fn release_manifest_paths(repo_root: &Path) -> Result<Vec<PathBuf>> {
     // library version; keep their internal dependency pins in sync so a
     // prerelease candidate resolves against the locally patched checkout.
     collect_manifest_paths(&repo_root.join("integration/fixtures/runtime"), &mut paths)?;
+    collect_manifest_paths(
+        &repo_root.join("integration/fixtures/runtime-pinned"),
+        &mut paths,
+    )?;
     collect_manifest_paths(&repo_root.join("demos/rust"), &mut paths)?;
     for directory in [
         "benchmarks/runtime/native",

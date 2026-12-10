@@ -512,7 +512,7 @@ impl PostgresAuthorizationStore {
     }
 
     /// Constructs a store from an already-migrated `PgPool`, initial issuer signer, and settings
-    /// (deriving a deterministic storage key from the signer when no explicit storage key is passed).
+    /// (deriving a deterministic storage key from the signer when no explicit key is passed).
     #[cfg(test)]
     pub(crate) async fn from_pool(
         pool: PgPool,
@@ -523,7 +523,8 @@ impl PostgresAuthorizationStore {
         Self::from_pool_with_keys(pool, signer, derived_key, &[], settings).await
     }
 
-    /// Constructs a store from an already-migrated `PgPool`, issuer signer, storage keyring, and settings.
+    /// Constructs a store from an already-migrated `PgPool`, issuer signer, storage keyring, and
+    /// settings.
     pub(crate) async fn from_pool_with_keys(
         pool: PgPool,
         signer: SigningKey,
@@ -646,7 +647,8 @@ impl PostgresAuthorizationStore {
             .seal_bytes(kind, key, plaintext)
     }
 
-    /// Unseals AEAD-protected bytes with the installation's primary or previous `oauth_storage_key`s.
+    /// Unseals AEAD-protected bytes with the installation's primary or previous
+    /// `oauth_storage_key`s.
     pub(crate) fn unseal_bytes(
         &self,
         kind: &str,
@@ -669,7 +671,8 @@ impl PostgresAuthorizationStore {
         self.seal_bytes("issuer_seed", key_id, seed)
     }
 
-    /// Loads the currently active issuer's Ed25519 signing key from DB (or initial `secrets.toml` seed).
+    /// Loads the currently active issuer's Ed25519 signing key from DB (or initial `secrets.toml`
+    /// seed).
     pub(crate) async fn current_signer(
         &self,
         conn: &mut PgConnection,
@@ -927,7 +930,8 @@ impl PostgresAuthorizationStore {
         Ok(result)
     }
 
-    /// Reloads `client_origins` from PostgreSQL (called on local/remote `clients_changed` or 30s sweep).
+    /// Reloads `client_origins` from PostgreSQL (called on local/remote `clients_changed` or 30s
+    /// sweep).
     pub(crate) async fn refresh_client_origins(&self) -> Result<(), AuthError> {
         let origins = super::queries::oauth::load_client_origins(&self.pool).await?;
         *self

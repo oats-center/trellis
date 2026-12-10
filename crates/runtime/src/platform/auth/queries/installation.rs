@@ -57,7 +57,8 @@ pub(crate) async fn insert_initial_issuer(
     Ok(())
 }
 
-/// Checks whether `(key_id, public_key)` is the active current issuer and returns its rotation sequence.
+/// Checks whether `(key_id, public_key)` is the active current issuer and returns its rotation
+/// sequence.
 pub(crate) async fn runtime_trust_state(
     conn: &mut PgConnection,
     tenant_id: &str,
@@ -102,7 +103,8 @@ pub(crate) async fn load_sealed_dpop_nonce_secret(
     Ok(secret)
 }
 
-/// Atomically sets `sealed_dpop_nonce_secret` if not already populated and returns the winning value.
+/// Atomically sets `sealed_dpop_nonce_secret` if not already populated and returns the winning
+/// value.
 pub(crate) async fn ensure_sealed_dpop_nonce_secret(
     conn: &mut PgConnection,
     candidate_sealed: &[u8],

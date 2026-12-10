@@ -681,7 +681,8 @@ fn write_trellis_conf(
     })
 }
 
-/// Default cache root for pinned PostgreSQL binaries (`$TRELLIS_CACHE_DIR/postgres` or `~/.cache/trellis/postgres`).
+/// Default cache root for pinned PostgreSQL binaries
+/// (`$TRELLIS_CACHE_DIR/postgres` or `~/.cache/trellis/postgres`).
 #[must_use]
 pub fn default_cache_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("TRELLIS_CACHE_DIR").filter(|v| !v.is_empty()) {
