@@ -463,40 +463,29 @@ function assertProbeSummary(summary: Record<string, number>): void {
 }
 
 /** Start the Rust `live_probe` provider process. */
-function startRustProvider(runtime: ProviderRuntime): {
+async function startRustProvider(runtime: ProviderRuntime): Promise<{
   status: Promise<ProcessExit>;
   kill: () => void;
-} {
-  let pid: number | undefined;
-  let killed = false;
-  const statusPromise = runtime
-    .registerService({
-      name: "live-probe-rust",
-      contract: participants.LiveProbeProvider.participant,
-    })
-    .then((identity) => {
-      const child = spawnTracked("setsid", rustFixtureArgv("live_probe"), {
-        env: {
-          ...env,
-          TRELLIS_URL: runtime.trellisUrl,
-          TRELLIS_CA_CERTIFICATE: runtime.caCertificatePath,
-          TRELLIS_IDENTITY_SEED: identity.seed,
-          CARGO_TARGET_DIR: fileURLToPath(
-            new URL("../../target", import.meta.url),
-          ),
-        },
-      });
-      child.stdout.pipe(process.stdout);
-      child.stderr.pipe(process.stderr);
-      pid = child.pid;
-      // A stop requested while the identity was registering still applies.
-      if (killed && pid !== undefined) process.kill(-pid, "SIGTERM");
-      return child.exited;
-    });
+}> {
+  const identity = await runtime.registerService({
+    name: "live-probe-rust",
+    contract: participants.LiveProbeProvider.participant,
+  });
+  const child = spawnTracked("setsid", rustFixtureArgv("live_probe"), {
+    env: {
+      ...env,
+      TRELLIS_URL: runtime.trellisUrl,
+      TRELLIS_CA_CERTIFICATE: runtime.caCertificatePath,
+      TRELLIS_IDENTITY_SEED: identity.seed,
+      CARGO_TARGET_DIR: fileURLToPath(new URL("../../target", import.meta.url)),
+    },
+  });
+  child.stdout.pipe(process.stdout);
+  child.stderr.pipe(process.stderr);
+  const pid = child.pid;
   return {
-    status: statusPromise,
+    status: child.exited,
     kill: () => {
-      killed = true;
       if (pid !== undefined) process.kill(-pid, "SIGTERM");
     },
   };
@@ -533,7 +522,7 @@ test("V3 Rust caller drives TypeScript liveprobe provider", async () => {
 
 test("V3 Rust caller drives Rust liveprobe provider", async () => {
   await withTrellisRuntime(async (runtime) => {
-    const provider = startRustProvider(runtime);
+    const provider = await startRustProvider(runtime);
     const installer = await runtime.connectClient({
       name: "v3-rust-rust-installer",
       contract: apps.LiveProbeCaller.request,
@@ -562,7 +551,7 @@ test("V3 Rust caller drives Rust liveprobe provider", async () => {
 
 test("a caller stalled past a re-sent challenge keeps its Feed's credit flowing", async () => {
   await withTrellisRuntime(async (runtime) => {
-    const provider = startRustProvider(runtime);
+    const provider = await startRustProvider(runtime);
     const caller = await runtime.connectClient({
       name: "stalled-ts-caller",
       contract: apps.LiveProbeCaller.request,
