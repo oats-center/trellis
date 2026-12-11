@@ -245,6 +245,7 @@ export async function startManagedPostgres(args: {
       "--encoding=UTF8",
       "--locale=C",
       "--no-instructions",
+      "--no-sync",
       "--wal-segsize=1",
       "-c",
       "dynamic_shared_memory_type=mmap",

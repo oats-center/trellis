@@ -408,6 +408,7 @@ async fn start_postgres(
         "--encoding=UTF8",
         "--locale=C",
         "--no-instructions",
+        "--no-sync",
         "--wal-segsize=1",
         "-c",
         "dynamic_shared_memory_type=mmap",

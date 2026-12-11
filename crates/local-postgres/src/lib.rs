@@ -35,7 +35,7 @@ const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_GLOBAL_TIMEOUT: Duration = Duration::from_secs(600);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 static INSTALL_LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, std::sync::Arc<Mutex<()>>>>> =
     OnceLock::new();
@@ -612,7 +612,7 @@ fn run_initdb(
         .arg("-c")
         .arg("dynamic_shared_memory_type=mmap");
     if options.ephemeral_test {
-        command.arg("--wal-segsize=1");
+        command.arg("--no-sync").arg("--wal-segsize=1");
     }
 
     let mut pwfile_guard = None;
