@@ -665,11 +665,13 @@ fn write_trellis_conf(
     let fsync = if options.ephemeral_test { "off" } else { "on" };
     let synchronous_commit = if options.ephemeral_test { "off" } else { "on" };
     let memory_and_wal = if options.ephemeral_test {
-        "shared_buffers = '8MB'\n\
+        "shared_buffers = '16MB'\n\
          work_mem = '2MB'\n\
          maintenance_work_mem = '16MB'\n\
          min_wal_size = '4MB'\n\
-         max_wal_size = '32MB'\n"
+         max_wal_size = '128MB'\n\
+         checkpoint_timeout = '1h'\n\
+         autovacuum = off\n"
     } else {
         "shared_buffers = '16MB'\n\
          max_wal_size = '64MB'\n"

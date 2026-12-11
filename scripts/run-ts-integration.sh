@@ -146,9 +146,14 @@ if [[ $# -eq 0 ]]; then
   set -- ts/integration/*_test.ts ts/integration/*.test.ts ts/packages/trellis/native/*.live_test.ts
 fi
 
-# Each file mostly waits on its own server and broker, so one file per core.
-concurrency="${TRELLIS_INTEGRATION_CONCURRENCY:-${TRELLIS_TEST_CONCURRENCY:-$(( $(nproc) > 4 ? $(nproc) : 4 ))}}"
-echo "Running up to $concurrency test files at once on $(nproc) cores"
+# Each file runs its own PostgreSQL, NATS, and trellis-server stack; cap default
+# concurrency so shared CI hosts don't saturate disk/CPU and starve AuthCallout.
+cores="$(nproc)"
+default_concurrency=$(( cores / 2 ))
+(( default_concurrency > 6 )) && default_concurrency=6
+(( default_concurrency < 4 )) && default_concurrency=4
+concurrency="${TRELLIS_INTEGRATION_CONCURRENCY:-${TRELLIS_TEST_CONCURRENCY:-$default_concurrency}}"
+echo "Running up to $concurrency test files at once on $cores cores"
 # A timed-out test keeps running, so without a forced exit its file never ends.
 exec node --test \
   --test-force-exit \

@@ -46,8 +46,9 @@ if [[ $# -eq 0 ]]; then
   set -- ts/browser/*_test.ts
 fi
 cores="$(nproc)"
-# Each file drives Chromium as well as a server, so one file per two cores.
-concurrency="${TRELLIS_BROWSER_CONCURRENCY:-$(( cores / 2 > 4 ? cores / 2 : 4 ))}"
+# Each file drives Chromium plus PostgreSQL, NATS, and trellis-server; cap default
+# concurrency to 4 to avoid CPU/IO starvation on shared CI hosts.
+concurrency="${TRELLIS_BROWSER_CONCURRENCY:-4}"
 echo "Running up to $concurrency browser test files at once on $cores cores"
 exec node --test \
   --test-concurrency="$concurrency" \
