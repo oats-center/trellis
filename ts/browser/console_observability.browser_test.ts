@@ -1201,6 +1201,10 @@ test("Z09 Events page disposes an in-flight dead-letter dismissal without follow
           );
           assert(committed.state !== "dead", "dismiss commits on the server");
 
+          // Ensure the page is scrolled to the top before opening the top-bar
+          // popover menu so clicking Account does not trigger a scroll event
+          // that dismisses ActionMenu.
+          await page.evaluate(() => window.scrollTo(0, 0));
           await page.getByRole("button", { name: "Open user menu" }).click();
           await page
             .getByRole("banner")
