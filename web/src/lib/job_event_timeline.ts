@@ -132,9 +132,7 @@ export type JobTimelineOutcomePhase = {
 
 /** One operator-readable section in a job execution story. */
 export type JobTimelinePhase =
-  | JobTimelineQueuePhase
-  | JobTimelineExecutionPhase
-  | JobTimelineOutcomePhase;
+  JobTimelineQueuePhase | JobTimelineExecutionPhase | JobTimelineOutcomePhase;
 
 const QUEUE_ENTRY_TYPES = new Set(["created", "retried", "retry"]);
 
@@ -166,8 +164,8 @@ const TERMINAL_STATES = new Set([
 export function buildJobTimeline(
   events: JobTimelineEvent[],
 ): JobTimelinePhase[] {
-  const sorted = [...events].sort((a, b) =>
-    boundedNumber(a.sequence) - boundedNumber(b.sequence)
+  const sorted = [...events].sort(
+    (a, b) => boundedNumber(a.sequence) - boundedNumber(b.sequence),
   );
   const phases: JobTimelinePhase[] = [];
   const openWaits = new Map<string, JobTimelineWait>();
@@ -184,8 +182,8 @@ export function buildJobTimeline(
       enteredLabel: retry
         ? "Retry scheduled"
         : event.type.toLowerCase() === "retried"
-        ? "Sent back to wait"
-        : "Created",
+          ? "Sent back to wait"
+          : "Created",
       enteredType: event.type,
       rawEvents: [event],
     };
@@ -355,13 +353,17 @@ function closeQueue(
 function progressStep(event: JobTimelineEvent): JobTimelineStep {
   const progress = event.progress;
   const count =
-    progress?.current !== undefined && progress.total !== undefined &&
-      progress.total > 0
+    progress?.current !== undefined &&
+    progress.total !== undefined &&
+    progress.total > 0
       ? `Reported count: ${progress.current} of ${progress.total}`
       : undefined;
   return {
     kind: "step",
-    label: progress?.message ?? event.message ?? progress?.step ??
+    label:
+      progress?.message ??
+      event.message ??
+      progress?.step ??
       event.reason ??
       "Progress update",
     detail: [progress?.step, count].filter(Boolean).join(" · ") || undefined,
@@ -417,9 +419,33 @@ export function initialJobQueueWaitMs(args: {
     startedAt: string;
     try: Numeric;
   }[];
+  /** Server-reported enqueue timestamp of the current run, unaffected by timeline truncation. */
+  currentRunEnqueuedAt?: string;
+  /** Server-reported first pickup timestamp of the current run, unaffected by timeline truncation. */
+  currentRunStartedAt?: string;
 }): number | null {
-  const { job, timeline = [], attempts = [] } = args;
+  const {
+    job,
+    timeline = [],
+    attempts = [],
+    currentRunEnqueuedAt,
+    currentRunStartedAt,
+  } = args;
   if (!job || !job.startedAt) return null;
+
+  if (currentRunEnqueuedAt !== undefined) {
+    if (!currentRunStartedAt) return null;
+    const queuedMs = new Date(currentRunEnqueuedAt).getTime();
+    const startedMs = new Date(currentRunStartedAt).getTime();
+    if (
+      Number.isNaN(queuedMs) ||
+      Number.isNaN(startedMs) ||
+      startedMs < queuedMs
+    ) {
+      return null;
+    }
+    return startedMs - queuedMs;
+  }
 
   const sorted = [...timeline]
     .filter((event) => event.projected !== false)
@@ -470,28 +496,30 @@ export function jobTimelineEventsForAttempt(
   attempt: Numeric,
 ): JobTimelineEvent[] {
   const selected = events.filter((event) => event.tries === attempt);
-  const started = selected.find((event) =>
-    event.type.toLowerCase() === "started"
+  const started = selected.find(
+    (event) => event.type.toLowerCase() === "started",
   );
   if (!started) return selected;
 
-  const hasQueueEntry = selected.some((event) =>
-    event.sequence < started.sequence &&
-    QUEUE_ENTRY_TYPES.has(event.type.toLowerCase())
+  const hasQueueEntry = selected.some(
+    (event) =>
+      event.sequence < started.sequence &&
+      QUEUE_ENTRY_TYPES.has(event.type.toLowerCase()),
   );
   if (hasQueueEntry) return selected;
 
   const queueEntry = events
-    .filter((event) =>
-      event.sequence < started.sequence &&
-      QUEUE_ENTRY_TYPES.has(event.type.toLowerCase())
+    .filter(
+      (event) =>
+        event.sequence < started.sequence &&
+        QUEUE_ENTRY_TYPES.has(event.type.toLowerCase()),
     )
     .sort((a, b) => boundedNumber(b.sequence) - boundedNumber(a.sequence))[0];
 
   return queueEntry
-    ? [...selected, queueEntry].sort((a, b) =>
-      boundedNumber(a.sequence) - boundedNumber(b.sequence)
-    )
+    ? [...selected, queueEntry].sort(
+        (a, b) => boundedNumber(a.sequence) - boundedNumber(b.sequence),
+      )
     : selected;
 }
 
@@ -528,9 +556,16 @@ function activityLabel(type: string): string {
 }
 
 function waitTargetLabel(edge: JobTimelineWaitEdge): string {
-  return edge.target.label ?? edge.label ?? edge.target.operation ??
-    edge.target.type ?? edge.target.key ?? edge.target.operationId ??
-    edge.target.id ?? edge.target.kind;
+  return (
+    edge.target.label ??
+    edge.label ??
+    edge.target.operation ??
+    edge.target.type ??
+    edge.target.key ??
+    edge.target.operationId ??
+    edge.target.id ??
+    edge.target.kind
+  );
 }
 
 function waitTargetDetail(edge: JobTimelineWaitEdge): string | undefined {
@@ -541,8 +576,8 @@ function waitTargetDetail(edge: JobTimelineWaitEdge): string | undefined {
     edge.target.operation ?? edge.target.type,
     identity,
   ];
-  const unique = parts.filter((part, index) =>
-    Boolean(part) && parts.indexOf(part) === index
+  const unique = parts.filter(
+    (part, index) => Boolean(part) && parts.indexOf(part) === index,
   );
   return unique.join(" · ") || undefined;
 }

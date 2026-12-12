@@ -36,7 +36,12 @@
   import { classifyMutationError } from "$lib/console/mutation.ts";
   import { decodeKnownJsonBytes } from "$lib/console/display_value.ts";
   import DataPanel from "$lib/components/DataPanel.svelte";
-  import { errorText, friendlyDuration, jobStateLabel, sentenceName } from "$lib/console/plain_labels.ts";
+  import {
+    errorText,
+    friendlyDuration,
+    jobStateLabel,
+    sentenceName,
+  } from "$lib/console/plain_labels.ts";
   import { createServiceNames } from "$lib/console/service_names.svelte.ts";
 
   const trellis = getTrellis();
@@ -70,26 +75,40 @@
 
   const job = $derived(inspection?.job);
   const decodedPayload = $derived(decodeKnownJsonBytes(job?.payload));
-  const payloadValue = $derived(decodedPayload.ok ? decodedPayload.value : job?.payload);
+  const payloadValue = $derived(
+    decodedPayload.ok ? decodedPayload.value : job?.payload,
+  );
   const decodedResult = $derived(decodeKnownJsonBytes(job?.result));
-  const resultValue = $derived(decodedResult.ok ? decodedResult.value : job?.result);
+  const resultValue = $derived(
+    decodedResult.ok ? decodedResult.value : job?.result,
+  );
   const attempts = $derived(inspection?.attempts ?? []);
   const errors = $derived(inspection?.errors ?? []);
   const related = $derived(inspection?.related ?? []);
   const timeline = $derived(inspection?.timeline ?? []);
-  const activeWaits = $derived(job?.state === "active" ? job.waitingOn ?? [] : []);
+  const activeWaits = $derived(
+    job?.state === "active" ? (job.waitingOn ?? []) : [],
+  );
   const selectedTimeline = $derived.by(() => {
     const tryNumber = selectedAttempt?.try;
     if (tryNumber === undefined) return timeline;
     return jobTimelineEventsForAttempt(timeline, tryNumber);
   });
-  const canCancel = $derived(job?.state === "pending" || job?.state === "retry" || job?.state === "active");
+  const canCancel = $derived(
+    job?.state === "pending" ||
+      job?.state === "retry" ||
+      job?.state === "active",
+  );
   const canRetry = $derived(job?.state === "failed");
   const canDlq = $derived(job?.state === "dead");
 
-  const sortedAttempts = $derived([...attempts].sort((a, b) => boundedNumber(a.try - b.try)));
+  const sortedAttempts = $derived(
+    [...attempts].sort((a, b) => boundedNumber(a.try - b.try)),
+  );
   const selectedAttempt = $derived(
-    sortedAttempts[Math.min(activeAttemptIndex, Math.max(0, sortedAttempts.length - 1))] ?? null,
+    sortedAttempts[
+      Math.min(activeAttemptIndex, Math.max(0, sortedAttempts.length - 1))
+    ] ?? null,
   );
 
   function canShowJobName(j: typeof job): j is typeof job & { type: string } {
@@ -98,9 +117,9 @@
 
   const names = createServiceNames();
   const serviceName = $derived(job ? names.participant(job.service) : "");
-  const serviceDeploymentId = $derived(job ? names.deploymentFor(job.service) : undefined);
-
-
+  const serviceDeploymentId = $derived(
+    job ? names.deploymentFor(job.service) : undefined,
+  );
 
   const relatedReasonLabels = {
     trace: "Same trace",
@@ -131,7 +150,16 @@
   }
 
   function waitTargetLabel(edge: WaitEdge): string {
-    return edge.target.label ?? edge.label ?? edge.target.operation ?? edge.target.type ?? edge.target.key ?? edge.target.operationId ?? edge.target.id ?? edge.target.kind;
+    return (
+      edge.target.label ??
+      edge.label ??
+      edge.target.operation ??
+      edge.target.type ??
+      edge.target.key ??
+      edge.target.operationId ??
+      edge.target.id ??
+      edge.target.kind
+    );
   }
 
   function waitDurationLabel(edge: WaitEdge): string {
@@ -143,8 +171,12 @@
   const relatedWithReason = $derived.by(() => {
     return related
       .map((candidate) => {
-        const matchedBy = "matchedBy" in candidate ? candidate.matchedBy : undefined;
-        const label = typeof matchedBy === "string" && matchedBy.length > 0 ? relatedReasonLabel(matchedBy) : null;
+        const matchedBy =
+          "matchedBy" in candidate ? candidate.matchedBy : undefined;
+        const label =
+          typeof matchedBy === "string" && matchedBy.length > 0
+            ? relatedReasonLabel(matchedBy)
+            : null;
         return { job: candidate, match: { label: label ?? "" } };
       })
       .filter((entry) => entry.match.label.length > 0);
@@ -156,19 +188,26 @@
     if (!job) return UNSET;
     const start = job.startedAt ?? job.createdAt;
     if (!start) return UNSET;
-    const isTerminal = job.state === "completed" || job.state === "failed" || job.state === "dead" || job.state === "cancelled" || job.state === "dismissed" || job.state === "skipped" || job.state === "expired";
+    const isTerminal =
+      job.state === "completed" ||
+      job.state === "failed" ||
+      job.state === "dead" ||
+      job.state === "cancelled" ||
+      job.state === "dismissed" ||
+      job.state === "skipped" ||
+      job.state === "expired";
 
     const end = isTerminal
       ? (job.completedAt ?? job.updatedAt ?? new Date().toISOString())
       : new Date().toISOString();
     const startMs = new Date(start).getTime();
     const endMs = new Date(end).getTime();
-    if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) return UNSET;
+    if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs)
+      return UNSET;
     return friendlyDuration(endMs - startMs);
   });
 
   const UNSET = "–";
-
 
   async function copyText(key: string, value: unknown) {
     try {
@@ -193,11 +232,16 @@
     unavailableMessage = null;
 
     try {
-      const data = await loadJobDetailData({
-        inspect: (input) => trellis.jobsInspect(input),
-      }, id);
+      const data = await loadJobDetailData(
+        {
+          inspect: (input) => trellis.jobsInspect(input),
+        },
+        id,
+      );
       if (sequence !== loadSequence || disposed) return;
-      unavailableMessage = data.available ? null : data.message ?? "Jobs admin runtime is unavailable.";
+      unavailableMessage = data.available
+        ? null
+        : (data.message ?? "Jobs admin runtime is unavailable.");
       inspection = data.inspection;
       const attemptCount = data.inspection?.attempts.length ?? 0;
       activeAttemptIndex = attemptCount > 0 ? attemptCount - 1 : 0;
@@ -209,7 +253,8 @@
       unavailableMessage = null;
       inspection = undefined;
     } finally {
-      if (showLoading && sequence === loadSequence && !disposed) loading = false;
+      if (showLoading && sequence === loadSequence && !disposed)
+        loading = false;
     }
   }
 
@@ -227,13 +272,25 @@
     actionError = null;
     try {
       if (name === "cancel") {
-        await cancelJob({ action: (input) => trellis.cancel(input) }, actionJobId);
+        await cancelJob(
+          { action: (input) => trellis.cancel(input) },
+          actionJobId,
+        );
       } else if (name === "retry") {
-        await retryJob({ action: (input) => trellis.retry(input) }, actionJobId);
+        await retryJob(
+          { action: (input) => trellis.retry(input) },
+          actionJobId,
+        );
       } else if (name === "replay") {
-        await replayDlqJob({ action: (input) => trellis.replayDlq(input) }, actionJobId);
+        await replayDlqJob(
+          { action: (input) => trellis.replayDlq(input) },
+          actionJobId,
+        );
       } else {
-        await dismissDlqJob({ action: (input) => trellis.dismissDlq(input) }, actionJobId);
+        await dismissDlqJob(
+          { action: (input) => trellis.dismissDlq(input) },
+          actionJobId,
+        );
       }
       if (!disposed && currentJobId === actionJobId) await load(actionJobId);
     } catch (e) {
@@ -256,7 +313,8 @@
       name === "dismiss"
         ? {
             title: "Dismiss this job?",
-            message: "It won't run again and leaves the list of jobs needing attention. This can't be undone.",
+            message:
+              "It won't run again and leaves the list of jobs needing attention. This can't be undone.",
             confirmLabel: "Dismiss",
           }
         : {
@@ -265,7 +323,13 @@
             confirmLabel: "Cancel job",
           },
     );
-    if (!confirmed || disposed || actionJobId !== currentJobId || job?.id !== actionJobId) return;
+    if (
+      !confirmed ||
+      disposed ||
+      actionJobId !== currentJobId ||
+      job?.id !== actionJobId
+    )
+      return;
     await runAction(name);
   }
 
@@ -318,9 +382,12 @@
     const group = metrics.summary.find((g) => g.key === job.type);
     if (!group || !group.runtime || group.runtime.count === 0n) return null;
     return {
-      p50: group.runtime.p50Ms == null ? null : boundedNumber(group.runtime.p50Ms),
-      p95: group.runtime.p95Ms == null ? null : boundedNumber(group.runtime.p95Ms),
-      max: group.runtime.maxMs == null ? null : boundedNumber(group.runtime.maxMs),
+      p50:
+        group.runtime.p50Ms == null ? null : boundedNumber(group.runtime.p50Ms),
+      p95:
+        group.runtime.p95Ms == null ? null : boundedNumber(group.runtime.p95Ms),
+      max:
+        group.runtime.maxMs == null ? null : boundedNumber(group.runtime.maxMs),
       count: group.runtime.count,
     };
   });
@@ -330,9 +397,18 @@
     const group = metrics.summary.find((g) => g.key === job.type);
     if (!group || !group.queueWait || group.queueWait.count === 0n) return null;
     return {
-      p50: group.queueWait.p50Ms == null ? null : boundedNumber(group.queueWait.p50Ms),
-      p95: group.queueWait.p95Ms == null ? null : boundedNumber(group.queueWait.p95Ms),
-      max: group.queueWait.maxMs == null ? null : boundedNumber(group.queueWait.maxMs),
+      p50:
+        group.queueWait.p50Ms == null
+          ? null
+          : boundedNumber(group.queueWait.p50Ms),
+      p95:
+        group.queueWait.p95Ms == null
+          ? null
+          : boundedNumber(group.queueWait.p95Ms),
+      max:
+        group.queueWait.maxMs == null
+          ? null
+          : boundedNumber(group.queueWait.maxMs),
       count: group.queueWait.count,
     };
   });
@@ -341,7 +417,14 @@
     if (!job) return null;
     const start = job.startedAt ?? job.createdAt;
     if (!start) return null;
-    const isTerminal = job.state === "completed" || job.state === "failed" || job.state === "dead" || job.state === "cancelled" || job.state === "dismissed" || job.state === "skipped" || job.state === "expired";
+    const isTerminal =
+      job.state === "completed" ||
+      job.state === "failed" ||
+      job.state === "dead" ||
+      job.state === "cancelled" ||
+      job.state === "dismissed" ||
+      job.state === "skipped" ||
+      job.state === "expired";
 
     const end = isTerminal
       ? (job.completedAt ?? job.updatedAt ?? null)
@@ -349,21 +432,38 @@
     if (!end) return null;
     const startMs = new Date(start).getTime();
     const endMs = new Date(end).getTime();
-    if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) return null;
+    if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs)
+      return null;
     return endMs - startMs;
   });
 
-  const jobQueueWaitMs = $derived(
-    initialJobQueueWaitMs({ job, timeline, attempts }),
-  );
+  const jobQueueWaitMs = $derived.by(() => {
+    const enqueued = inspection
+      ? Reflect.get(inspection, "currentRunEnqueuedAt")
+      : undefined;
+    const started = inspection
+      ? Reflect.get(inspection, "currentRunStartedAt")
+      : undefined;
+    return initialJobQueueWaitMs({
+      job,
+      timeline,
+      attempts,
+      ...(typeof enqueued === "string"
+        ? { currentRunEnqueuedAt: enqueued }
+        : {}),
+      ...(typeof started === "string" ? { currentRunStartedAt: started } : {}),
+    });
+  });
 
-  function runtimeTone(valueMs: number, p50: number | null, p95: number | null): "fast" | "normal" | "slow" {
+  function runtimeTone(
+    valueMs: number,
+    p50: number | null,
+    p95: number | null,
+  ): "fast" | "normal" | "slow" {
     if (p95 != null && valueMs > p95) return "slow";
     if (p50 != null && valueMs > p50) return "normal";
     return "fast";
   }
-
-
 
   /**
    * One watch per semantic scope. `load()` must not call this on a refresh, or
@@ -379,10 +479,12 @@
 
     void (async () => {
       try {
-        const stream = await trellis.jobsWatch(
-          { includeInitial: false, jobId: id },
-          { signal: controller.signal },
-        ).orThrow();
+        const stream = await trellis
+          .jobsWatch(
+            { includeInitial: false, jobId: id },
+            { signal: controller.signal },
+          )
+          .orThrow();
         if (controller.signal.aborted || disposed) return;
         watchLive = true;
         for await (const _event of stream) {
@@ -424,28 +526,48 @@
     if (!job) return "";
     const tries = `${job.tries} of ${job.maxTries} ${Number(job.maxTries) === 1 ? "try" : "tries"}`;
     switch (job.state) {
-      case "completed": return jobRuntime === UNSET ? "Finished." : `Finished in ${jobRuntime}.`;
-      case "failed": return `Failed after ${tries}.`;
-      case "dead": return `Failed for good after ${tries}. Run it again or dismiss it.`;
-      case "retry": return `Failed and will try again (${tries} used).`;
-      case "pending": return jobQueueWaitMs === null ? "Waiting for a service to pick it up." : `Waiting to start.`;
+      case "completed":
+        return jobRuntime === UNSET
+          ? "Finished."
+          : `Finished in ${jobRuntime}.`;
+      case "failed":
+        return `Failed after ${tries}.`;
+      case "dead":
+        return `Failed for good after ${tries}. Run it again or dismiss it.`;
+      case "retry":
+        return `Failed and will try again (${tries} used).`;
+      case "pending":
+        return jobQueueWaitMs === null
+          ? "Waiting for a service to pick it up."
+          : `Waiting to start.`;
       case "active":
-        if (activeWaits.length > 0) return `Waiting for ${activeWaits.length === 1 ? waitTargetLabel(activeWaits[0]) : `${activeWaits.length} things`}.`;
+        if (activeWaits.length > 0)
+          return `Waiting for ${activeWaits.length === 1 ? waitTargetLabel(activeWaits[0]) : `${activeWaits.length} things`}.`;
         return `Running for ${jobRuntime}.`;
-      case "stale": return "Stuck: the service running it stopped responding.";
-      case "cancelled": return "Cancelled.";
-      case "dismissed": return "Dismissed.";
-      case "expired": return "Missed its deadline before it could run.";
-      default: return sentenceName(job.state) + ".";
+      case "stale":
+        return "Stuck: the service running it stopped responding.";
+      case "cancelled":
+        return "Cancelled.";
+      case "dismissed":
+        return "Dismissed.";
+      case "expired":
+        return "Missed its deadline before it could run.";
+      default:
+        return sentenceName(job.state) + ".";
     }
   });
 
   function usually(baseline: { p50: number | null } | null): string | null {
-    return baseline?.p50 != null ? `usually ${friendlyDuration(baseline.p50)}` : null;
+    return baseline?.p50 != null
+      ? `usually ${friendlyDuration(baseline.p50)}`
+      : null;
   }
 </script>
 
-<svelte:head><title>{job ? sentenceName(job.type) : "Job"} · Trellis Console</title></svelte:head>
+<svelte:head
+  ><title>{job ? sentenceName(job.type) : "Job"} · Trellis Console</title
+  ></svelte:head
+>
 
 <section class="job-detail">
   {#if job}
@@ -453,36 +575,66 @@
     <PageToolbar title={canShowJobName(job) ? sentenceName(job.type) : "Job"}>
       {#snippet eyebrowExtra()}
         {#if serviceDeploymentId}
-          <a class="link link-hover" href={resolve(`/admin/services/${encodeURIComponent(serviceDeploymentId)}`)}>{serviceName}</a>
+          <a
+            class="link link-hover"
+            href={resolve(
+              `/admin/services/${encodeURIComponent(serviceDeploymentId)}`,
+            )}>{serviceName}</a
+          >
         {:else}
           <span>{serviceName}</span>
         {/if}
       {/snippet}
       {#snippet meta()}
         <StatusBadge label={state.label} status={state.tone} />
-        <span class={["badge badge-sm", watchLive ? "badge-success" : "badge-neutral"]}>{watchLive ? "Live" : "Not live"}</span>
+        <span
+          class={[
+            "badge badge-sm",
+            watchLive ? "badge-success" : "badge-neutral",
+          ]}>{watchLive ? "Live" : "Not live"}</span
+        >
       {/snippet}
       {#snippet actions()}
         <div class="flex flex-wrap items-center gap-2">
           {#if canRetry}
-            <button class="btn btn-primary btn-sm" onclick={() => runAction("retry")} disabled={actionBusy !== null}>
+            <button
+              class="btn btn-primary btn-sm"
+              onclick={() => runAction("retry")}
+              disabled={actionBusy !== null}
+            >
               {actionBusy === "retry" ? "Starting…" : "Run again"}
             </button>
           {/if}
           {#if canDlq}
-            <button class="btn btn-primary btn-sm" onclick={() => runAction("replay")} disabled={actionBusy !== null}>
+            <button
+              class="btn btn-primary btn-sm"
+              onclick={() => runAction("replay")}
+              disabled={actionBusy !== null}
+            >
               {actionBusy === "replay" ? "Starting…" : "Run again"}
             </button>
-            <button class="btn btn-ghost btn-sm text-error" onclick={() => void guardedAction("dismiss")} disabled={actionBusy !== null}>
+            <button
+              class="btn btn-ghost btn-sm text-error"
+              onclick={() => void guardedAction("dismiss")}
+              disabled={actionBusy !== null}
+            >
               {actionBusy === "dismiss" ? "Dismissing…" : "Dismiss"}
             </button>
           {/if}
           {#if canCancel}
-            <button class="btn btn-outline btn-sm" onclick={() => void guardedAction("cancel")} disabled={actionBusy !== null}>
+            <button
+              class="btn btn-outline btn-sm"
+              onclick={() => void guardedAction("cancel")}
+              disabled={actionBusy !== null}
+            >
               {actionBusy === "cancel" ? "Cancelling…" : "Cancel"}
             </button>
           {/if}
-          <button class="btn btn-ghost btn-sm" onclick={() => load()} disabled={loading || actionBusy !== null}>Refresh</button>
+          <button
+            class="btn btn-ghost btn-sm"
+            onclick={() => load()}
+            disabled={loading || actionBusy !== null}>Refresh</button
+          >
           <a class="btn btn-ghost btn-sm" href={resolve("/admin/jobs")}>Back</a>
         </div>
       {/snippet}
@@ -501,9 +653,14 @@
   {#if loading}
     <LoadingState label="Loading job" />
   {:else if unavailableMessage}
-    <p class="text-sm text-base-content/60">Jobs can't be shown right now. The rest of the Console still works.</p>
+    <p class="text-sm text-base-content/60">
+      Jobs can't be shown right now. The rest of the Console still works.
+    </p>
   {:else if !job}
-    <EmptyState title="Job not found" description="It may have finished and been cleaned up." />
+    <EmptyState
+      title="Job not found"
+      description="It may have finished and been cleaned up."
+    />
   {:else}
     <div class="job-body">
       <div class="job-main">
@@ -512,43 +669,104 @@
           {#if errors.length > 0}
             {@const latest = errors[errors.length - 1]}
             <div class="error-box mt-3">
-              <p class="font-medium">{errorText(latest.message) ?? "No reason was given."}</p>
-              {#if errors.length > 1}<p class="mt-1 text-sm text-base-content/65">{errors.length} problems recorded across its tries.</p>{/if}
+              <p class="font-medium">
+                {errorText(latest.message) ?? "No reason was given."}
+              </p>
+              {#if errors.length > 1}<p
+                  class="mt-1 text-sm text-base-content/65"
+                >
+                  {errors.length} problems recorded across its tries.
+                </p>{/if}
               {#if latest.stack}
                 <details class="mt-2 text-sm">
-                  <summary class="cursor-pointer text-base-content/70">Where it failed</summary>
-                  <pre class="error-stack" aria-label="Stack trace">{latest.stack}</pre>
+                  <summary class="cursor-pointer text-base-content/70"
+                    >Where it failed</summary
+                  >
+                  <pre
+                    class="error-stack"
+                    aria-label="Stack trace">{latest.stack}</pre>
                 </details>
               {/if}
             </div>
           {/if}
           {#if job.progress && job.state === "active" && (job.progress.current !== undefined || job.progress.message || job.progress.step)}
             <div class="mt-3">
-              <p class="text-sm">{job.progress.message ?? job.progress.step ?? "Working"}</p>
+              <p class="text-sm">
+                {job.progress.message ?? job.progress.step ?? "Working"}
+              </p>
               {#if job.progress.current !== undefined && job.progress.total !== undefined && job.progress.total > 0n}
-                <div class="job-progress mt-1.5"><i style:--job-progress={`${Math.min(100, boundedNumber(job.progress.current) / boundedNumber(job.progress.total) * 100)}%`}></i></div>
-                <p class="mt-1 text-xs text-base-content/60">{job.progress.current} of {job.progress.total}</p>
+                <div class="job-progress mt-1.5">
+                  <i
+                    style:--job-progress={`${Math.min(100, (boundedNumber(job.progress.current) / boundedNumber(job.progress.total)) * 100)}%`}
+                  ></i>
+                </div>
+                <p class="mt-1 text-xs text-base-content/60">
+                  {job.progress.current} of {job.progress.total}
+                </p>
               {/if}
             </div>
           {/if}
           <dl class="fact-list mt-4">
-            <div><dt>Created</dt><dd>{formatDate(job.createdAt)}</dd></div>
+            <div>
+              <dt>Created</dt>
+              <dd>{formatDate(job.createdAt)}</dd>
+            </div>
             <div>
               <dt>Waited to start</dt>
-              <dd>{jobQueueWaitMs != null ? friendlyDuration(jobQueueWaitMs) : "Not started"}{#if jobQueueWaitMs != null && usually(queueWaitBaseline)}<span class="fact-note">&nbsp;· {usually(queueWaitBaseline)}</span>{/if}</dd>
+              <dd>
+                {jobQueueWaitMs != null
+                  ? friendlyDuration(jobQueueWaitMs)
+                  : "Not started"}{#if jobQueueWaitMs != null && usually(queueWaitBaseline)}<span
+                    class="fact-note">&nbsp;· {usually(queueWaitBaseline)}</span
+                  >{/if}
+              </dd>
             </div>
             <div>
               <dt>{job.state === "active" ? "Running for" : "Took"}</dt>
-              <dd>{jobRuntime}{#if jobRuntimeMs != null && runtimeBaseline}{@const tone = runtimeTone(jobRuntimeMs, runtimeBaseline.p50, runtimeBaseline.p95)}<span class={["fact-note", tone === "slow" ? "text-warning" : ""]}>&nbsp;· {tone === "slow" ? "slower than usual" : usually(runtimeBaseline)}</span>{/if}</dd>
+              <dd>
+                {jobRuntime}{#if jobRuntimeMs != null && runtimeBaseline}{@const tone =
+                    runtimeTone(
+                      jobRuntimeMs,
+                      runtimeBaseline.p50,
+                      runtimeBaseline.p95,
+                    )}<span
+                    class={["fact-note", tone === "slow" ? "text-warning" : ""]}
+                    >&nbsp;· {tone === "slow"
+                      ? "slower than usual"
+                      : usually(runtimeBaseline)}</span
+                  >{/if}
+              </dd>
             </div>
-            <div><dt>Tries</dt><dd>{job.tries} of {job.maxTries}</dd></div>
-            {#if job.trigger}<div><dt>Started by</dt><dd>{triggerLabels[job.trigger.kind] ?? sentenceName(job.trigger.kind)}</dd></div>{/if}
+            <div>
+              <dt>Tries</dt>
+              <dd>{job.tries} of {job.maxTries}</dd>
+            </div>
+            {#if job.trigger}<div>
+                <dt>Started by</dt>
+                <dd>
+                  {triggerLabels[job.trigger.kind] ??
+                    sentenceName(job.trigger.kind)}
+                </dd>
+              </div>{/if}
             {#if job.deadline && ["pending", "active", "retry"].includes(job.state)}
               {@const deadlinePast = new Date(job.deadline) < new Date()}
-              <div><dt>Must finish by</dt><dd class:text-error={deadlinePast}>{formatDate(job.deadline)}{deadlinePast ? " (missed)" : ""}</dd></div>
+              <div>
+                <dt>Must finish by</dt>
+                <dd class:text-error={deadlinePast}>
+                  {formatDate(job.deadline)}{deadlinePast ? " (missed)" : ""}
+                </dd>
+              </div>
             {/if}
             {#if job.concurrency?.staleTakeoverCount !== undefined && job.concurrency.staleTakeoverCount > 0}
-              <div><dt>Restarted after getting stuck</dt><dd class="text-warning">{job.concurrency.staleTakeoverCount} {Number(job.concurrency.staleTakeoverCount) === 1 ? "time" : "times"}</dd></div>
+              <div>
+                <dt>Restarted after getting stuck</dt>
+                <dd class="text-warning">
+                  {job.concurrency.staleTakeoverCount}
+                  {Number(job.concurrency.staleTakeoverCount) === 1
+                    ? "time"
+                    : "times"}
+                </dd>
+              </div>
             {/if}
           </dl>
         </div>
@@ -559,11 +777,18 @@
               {#each activeWaits as edge (edge.id)}
                 <li>
                   {#if edge.target.kind === "job" && edge.target.id}
-                    <a class="link link-hover font-medium" href={resolve(`/admin/jobs/${encodeURIComponent(edge.target.id)}`)}>{waitTargetLabel(edge)}</a>
+                    <a
+                      class="link link-hover font-medium"
+                      href={resolve(
+                        `/admin/jobs/${encodeURIComponent(edge.target.id)}`,
+                      )}>{waitTargetLabel(edge)}</a
+                    >
                   {:else}
                     <span class="font-medium">{waitTargetLabel(edge)}</span>
                   {/if}
-                  <span class="text-sm text-base-content/60"> · for {waitDurationLabel(edge)}</span>
+                  <span class="text-sm text-base-content/60">
+                    · for {waitDurationLabel(edge)}</span
+                  >
                 </li>
               {/each}
             </ul>
@@ -590,17 +815,41 @@
           <Panel title="Related jobs">
             <ul class="plain-list">
               {#if job.lineage?.parentJobId}
-                <li><a class="link link-hover" href={resolve(`/admin/jobs/${encodeURIComponent(job.lineage.parentJobId)}`)}>The job that started this one</a></li>
+                <li>
+                  <a
+                    class="link link-hover"
+                    href={resolve(
+                      `/admin/jobs/${encodeURIComponent(job.lineage.parentJobId)}`,
+                    )}>The job that started this one</a
+                  >
+                </li>
               {/if}
               {#if job.lineage?.rootJobId && job.lineage.rootJobId !== job.lineage.parentJobId}
-                <li><a class="link link-hover" href={resolve(`/admin/jobs/${encodeURIComponent(job.lineage.rootJobId)}`)}>The first job in this chain</a></li>
+                <li>
+                  <a
+                    class="link link-hover"
+                    href={resolve(
+                      `/admin/jobs/${encodeURIComponent(job.lineage.rootJobId)}`,
+                    )}>The first job in this chain</a
+                  >
+                </li>
               {/if}
               {#each meaningfulRelated as entry (entry.job.id)}
                 {@const relatedState = jobStateLabel(entry.job)}
                 <li class="flex flex-wrap items-center gap-2">
-                  <a class="link link-hover" href={resolve(`/admin/jobs/${encodeURIComponent(entry.job.id)}`)}>{sentenceName(entry.job.type)}</a>
-                  <StatusBadge label={relatedState.label} status={relatedState.tone} />
-                  <span class="text-xs text-base-content/60">{entry.match?.label ?? ""}</span>
+                  <a
+                    class="link link-hover"
+                    href={resolve(
+                      `/admin/jobs/${encodeURIComponent(entry.job.id)}`,
+                    )}>{sentenceName(entry.job.type)}</a
+                  >
+                  <StatusBadge
+                    label={relatedState.label}
+                    status={relatedState.tone}
+                  />
+                  <span class="text-xs text-base-content/60"
+                    >{entry.match?.label ?? ""}</span
+                  >
                 </li>
               {/each}
             </ul>
@@ -612,16 +861,51 @@
           <dl class="fact-list mt-3">
             <div>
               <dt>Job ID</dt>
-              <dd class="flex items-center gap-2"><span class="trellis-identifier break-anywhere">{job.id}</span><button type="button" class="identity-copy" aria-label="Copy job ID" onclick={() => void copyText("identity-job-id", job.id)}><Icon name={copyFlash === "identity-job-id" ? "check" : "clipboard"} size={12} /></button></dd>
+              <dd class="flex items-center gap-2">
+                <span class="trellis-identifier break-anywhere">{job.id}</span
+                ><button
+                  type="button"
+                  class="identity-copy"
+                  aria-label="Copy job ID"
+                  onclick={() => void copyText("identity-job-id", job.id)}
+                  ><Icon
+                    name={copyFlash === "identity-job-id"
+                      ? "check"
+                      : "clipboard"}
+                    size={12}
+                  /></button
+                >
+              </dd>
             </div>
             {#if job.context?.traceId}
               <div>
                 <dt>Trace ID</dt>
-                <dd class="flex items-center gap-2"><span class="trellis-identifier break-anywhere">{job.context.traceId}</span><button type="button" class="identity-copy" aria-label="Copy trace ID" onclick={() => void copyText("identity-trace-id", job.context.traceId)}><Icon name={copyFlash === "identity-trace-id" ? "check" : "clipboard"} size={12} /></button></dd>
+                <dd class="flex items-center gap-2">
+                  <span class="trellis-identifier break-anywhere"
+                    >{job.context.traceId}</span
+                  ><button
+                    type="button"
+                    class="identity-copy"
+                    aria-label="Copy trace ID"
+                    onclick={() =>
+                      void copyText("identity-trace-id", job.context.traceId)}
+                    ><Icon
+                      name={copyFlash === "identity-trace-id"
+                        ? "check"
+                        : "clipboard"}
+                      size={12}
+                    /></button
+                  >
+                </dd>
               </div>
             {/if}
             {#if job.concurrency?.key}
-              <div><dt>Runs one at a time with</dt><dd class="trellis-identifier break-anywhere">{job.concurrency.key}</dd></div>
+              <div>
+                <dt>Runs one at a time with</dt>
+                <dd class="trellis-identifier break-anywhere">
+                  {job.concurrency.key}
+                </dd>
+              </div>
             {/if}
           </dl>
         </details>
@@ -639,11 +923,18 @@
                 aria-controls="attempt-summary"
                 class:active={idx === activeAttemptIndex}
                 onclick={() => (activeAttemptIndex = idx)}
-              >Try {attempt.try ?? idx + 1}</button>
+                >Try {attempt.try ?? idx + 1}</button
+              >
             {/each}
           </div>
         {/if}
-        <div id="attempt-summary" role="tabpanel" aria-labelledby={sortedAttempts.length > 1 ? `attempt-tab-${Math.min(activeAttemptIndex, Math.max(0, sortedAttempts.length - 1))}` : undefined}>
+        <div
+          id="attempt-summary"
+          role="tabpanel"
+          aria-labelledby={sortedAttempts.length > 1
+            ? `attempt-tab-${Math.min(activeAttemptIndex, Math.max(0, sortedAttempts.length - 1))}`
+            : undefined}
+        >
           <Panel title="What happened">
             <JobEventTimeline events={selectedTimeline} />
           </Panel>
@@ -654,9 +945,24 @@
             <ol class="log-list">
               {#each job.logs as log (`${log.timestamp}:${log.message}`)}
                 <li>
-                  <span class={["log-level", log.level === "error" ? "text-error" : log.level === "warn" ? "text-warning" : "text-base-content/60"]}>{log.level === "warn" ? "Warning" : sentenceName(log.level)}</span>
+                  <span
+                    class={[
+                      "log-level",
+                      log.level === "error"
+                        ? "text-error"
+                        : log.level === "warn"
+                          ? "text-warning"
+                          : "text-base-content/60",
+                    ]}
+                    >{log.level === "warn"
+                      ? "Warning"
+                      : sentenceName(log.level)}</span
+                  >
                   <span class="min-w-0 break-anywhere">{log.message}</span>
-                  <time class="text-xs text-base-content/55" datetime={log.timestamp}>{formatDate(log.timestamp)}</time>
+                  <time
+                    class="text-xs text-base-content/55"
+                    datetime={log.timestamp}>{formatDate(log.timestamp)}</time
+                  >
                 </li>
               {/each}
             </ol>
@@ -691,14 +997,20 @@
   }
 
   .error-box {
-    background: color-mix(in oklab, var(--color-error) 7%, var(--color-base-100));
-    border: 1px solid color-mix(in oklab, var(--color-error) 25%, var(--color-base-300));
+    background: color-mix(
+      in oklab,
+      var(--color-error) 7%,
+      var(--color-base-100)
+    );
+    border: 1px solid
+      color-mix(in oklab, var(--color-error) 25%, var(--color-base-300));
     border-radius: var(--radius-field);
     padding: 0.8rem 1rem;
   }
 
   .error-stack {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-family:
+      ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 0.75rem;
     margin-top: 0.5rem;
     max-height: 18rem;

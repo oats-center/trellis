@@ -484,14 +484,20 @@ impl TenantCells {
         use trellis_runtime_apis::__types::trellis::{AuthTenantCounts, AuthTenantUsage};
 
         let pool = self.inner.root_store.pool();
-        let counts = async {
-            let deployments: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM trellis_platform.deployments \
-                 WHERE tenant_id = $1 AND state != 'revoked' AND is_system_participant = FALSE",
+        let counts = match async {
+            let deployment_participants: Vec<String> = sqlx::query_scalar(
+                "SELECT participant_id FROM trellis_platform.deployments \
+                 WHERE tenant_id = $1 AND state != 'revoked'",
             )
             .bind(tenant_id)
-            .fetch_one(pool)
+            .fetch_all(pool)
             .await?;
+            let deployments = deployment_participants
+                .iter()
+                .filter(|participant_id| {
+                    !crate::platform::auth::tenants::is_system_participant(participant_id)
+                })
+                .count();
             let apis: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM trellis_platform.accepted_apis \
                  WHERE tenant_id = $1 AND api_id NOT LIKE 'trellis.%'",
@@ -523,7 +529,13 @@ impl TenantCells {
             })
         }
         .await
-        .ok();
+        {
+            Ok(counts) => Some(counts),
+            Err(error) => {
+                tracing::warn!(%tenant_id, %error, "failed to collect tenant counts");
+                None
+            }
+        };
 
         let cell = self.get(tenant_id);
         let js_client = cell.as_ref().map(|c| c.nats.clone()).or_else(|| {

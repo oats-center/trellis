@@ -678,8 +678,8 @@ test("trellis publish allows publishing an older version line after a newer prer
   const workdir = await mkdtemp(join(tmpdir(), "trellis-publish-order-"));
   const registry = await startRegistry(join(workdir, "registry"));
   try {
-    const binary =
-      process.env.TRELLIS_CLI_BIN ?? join(repo, "target/debug/trellis");
+    const binary = process.env.TRELLIS_TEST_CLI_BIN;
+    assert.ok(binary, "supply a producer-built CLI");
     const env = {
       ...process.env,
       TRELLIS_CACHE: join(workdir, "cache"),

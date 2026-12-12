@@ -402,4 +402,46 @@ test("initialJobQueueWaitMs uses Try 1 pickup rather than the latest retry picku
     }),
     86,
   );
+
+  // When a replayed job's timeline is truncated at the first page, server-provided
+  // currentRunEnqueuedAt/currentRunStartedAt establish the replayed run's queue wait
+  // instead of falling back to the original run's 86ms pickup.
+  const truncatedOriginalOnly = [
+    event(1, "created", "pending", 0, { tries: 0 }),
+    event(2, "started", "active", 86, { previousState: "pending", tries: 1 }),
+  ];
+  const replayedEnqueuedAt = new Date(
+    start.getTime() + 12 * 3_600_000,
+  ).toISOString();
+  const replayedStartedAt = new Date(
+    start.getTime() + 12 * 3_600_000 + 5_000,
+  ).toISOString();
+  equal(
+    initialJobQueueWaitMs({
+      job: {
+        createdAt,
+        startedAt: replayedStartedAt,
+        tries: 1n,
+      },
+      timeline: truncatedOriginalOnly,
+      currentRunEnqueuedAt: replayedEnqueuedAt,
+      currentRunStartedAt: replayedStartedAt,
+    }),
+    5_000,
+  );
+
+  // When a replayed run has been enqueued but not yet started, report null instead
+  // of the previous run's pickup wait.
+  equal(
+    initialJobQueueWaitMs({
+      job: {
+        createdAt,
+        startedAt: try1StartedAt,
+        tries: 0n,
+      },
+      timeline: truncatedOriginalOnly,
+      currentRunEnqueuedAt: replayedEnqueuedAt,
+    }),
+    null,
+  );
 });
