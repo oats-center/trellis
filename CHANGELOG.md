@@ -8,6 +8,14 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.104.1] - 2026-12-12
+
+### Fixed
+
+- **Tenant workspace counts in `Tenants.List` / `Tenants.Get` (#262):** Removed the nonexistent `is_system_participant` SQL column filter from PostgreSQL tenant telemetry queries in `TenantCells::collect_tenant_telemetry`, filtering system participants via `is_system_participant(&participant_id)` instead so populated workspaces report accurate deployment, API, role, and client counts.
+- **Console job queue wait after replay with truncated timeline (#271):** Wired the Console job detail page and `initialJobQueueWaitMs` to use the server-reported `currentRunEnqueuedAt` and `currentRunStartedAt` timestamps from `Jobs.Inspect` so replayed jobs with >200 timeline events report the current run's queue wait instead of the original run's pickup latency.
+- **Browser harness CLI selection in publish regression test (#253):** Updated the older-version publish regression test in `ts/browser/published_packages.browser_test.ts` to use `TRELLIS_TEST_CLI_BIN` like the rest of the browser suite.
+
 ## [0.104.0] - 2026-12-12
 
 ### Added
