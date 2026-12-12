@@ -8,6 +8,16 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.104.0] - 2026-12-12
+
+### Added
+
+- **PostgreSQL 17+ storage backend, active-active HA, and single-root-URL multi-tenancy:** Graduates the `0.104.0-rc.1` and `0.104.0-rc.2` PostgreSQL 17+ runtime storage backend, active-active multi-replica HA, and single-root-URL shared-database multi-tenancy into the stable `0.104.0` release.
+
+### Fixed
+
+- **Ephemeral event and webhook decide subscription recovery across reconnects (TypeScript & Rust SDKs):** Replaced single-generation NATS subscription pinning in `@oatscenter/trellis` (`onEvent({ mode: "ephemeral" })`, `serveWebhookDecide`) and `trellis-rs` (`TrellisClient::subscribe_live`, `ServiceEventListenerMode::Ephemeral`, `WebhookEndpoint::decide`) with a generation-aware reattaching lifecycle. Listeners now automatically reattach after broker/server outages and planned transport rollovers, verify admitted transport policy before subscribing (waiting for an authorized generation on authority reduction), and honor `AbortSignal` / handle drop and terminal connection shutdown cleanly.
+
 ## [0.104.0-rc.2] - 2026-12-10
 
 ### Changed
