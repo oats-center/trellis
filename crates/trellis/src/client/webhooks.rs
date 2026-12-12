@@ -180,6 +180,8 @@ impl<D: WebhookDescriptor> WebhookHandle<D> {
                 D::NAME
             ))
         })?;
+        let generations = self.client.trellis_client().transport_generations();
+        let mut publication = generations.subscribe_publication();
         let lease = self
             .client
             .trellis_client()
@@ -189,17 +191,202 @@ impl<D: WebhookDescriptor> WebhookHandle<D> {
                 Instant::now() + Duration::from_secs(10),
             )
             .await?;
+        let now_seconds = time::OffsetDateTime::now_utc().unix_timestamp();
+        if !lease.covers_subscribe(&subject, now_seconds)? {
+            return Err(TrellisClientError::AuthorizationUnavailable(format!(
+                "webhook decide subscription for '{subject}' is not authorized by current transport policy"
+            )));
+        }
         let nats = lease.nats().clone();
-        let mut subscription = nats
-            .queue_subscribe(subject, "trellis.webhooks.decide".into())
+        let subscription = nats
+            .queue_subscribe(subject.clone(), "trellis.webhooks.decide".into())
             .await
             .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
         nats.flush()
             .await
             .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
         let task = tokio::spawn(async move {
-            let _lease = lease;
-            while let Some(message) = subscription.next().await {
+            let mut active = Some((lease, subscription));
+            let mut backoff =
+                crate::retry::Backoff::new(Duration::from_millis(250), Duration::from_secs(10));
+            let mut log_limit = crate::retry::LogLimit::default();
+            let mut reattaching = false;
+
+            loop {
+                if generations.terminal().is_some() {
+                    return;
+                }
+                if active.is_none() {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let acquired = tokio::select! {
+                        result = generations.acquire_for(
+                            &[],
+                            std::slice::from_ref(&subject),
+                            deadline,
+                        ) => result,
+                        _ = generations.wait_terminal() => return,
+                    };
+                    let lease = match acquired {
+                        Ok(lease) => lease,
+                        Err(error) => {
+                            if generations.terminal().is_some() {
+                                return;
+                            }
+                            if let Some(held) = log_limit.admit() {
+                                tracing::warn!(
+                                    subject = %subject,
+                                    held,
+                                    error = %error,
+                                    "webhook decide subscription reattach failed; retrying"
+                                );
+                            }
+                            if generations
+                                .pace_or_terminal(backoff.failed())
+                                .await
+                                .is_some()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                    };
+                    let now_seconds = time::OffsetDateTime::now_utc().unix_timestamp();
+                    match lease.covers_subscribe(&subject, now_seconds) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let gen_id = lease.generation_id();
+                            drop(lease);
+                            if let Some(held) = log_limit.admit() {
+                                tracing::warn!(
+                                    subject = %subject,
+                                    generation_id = gen_id,
+                                    held,
+                                    "webhook decide authority unavailable on current generation; waiting for authorized generation"
+                                );
+                            }
+                            loop {
+                                if *publication.borrow_and_update() != Some(gen_id) {
+                                    break;
+                                }
+                                tokio::select! {
+                                    changed = publication.changed() => {
+                                        if changed.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    _ = generations.wait_terminal() => return,
+                                }
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            drop(lease);
+                            if let Some(held) = log_limit.admit() {
+                                tracing::warn!(
+                                    subject = %subject,
+                                    held,
+                                    error = %error,
+                                    "webhook decide policy check failed; retrying"
+                                );
+                            }
+                            if generations
+                                .pace_or_terminal(backoff.failed())
+                                .await
+                                .is_some()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                    let subscribed = async {
+                        let subscription = lease
+                            .nats()
+                            .queue_subscribe(subject.clone(), "trellis.webhooks.decide".into())
+                            .await
+                            .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
+                        lease
+                            .nats()
+                            .flush()
+                            .await
+                            .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
+                        Ok::<_, TrellisClientError>(subscription)
+                    }
+                    .await;
+                    let subscription = match subscribed {
+                        Ok(subscription) => subscription,
+                        Err(error) => {
+                            drop(lease);
+                            if generations.terminal().is_some() {
+                                return;
+                            }
+                            if let Some(held) = log_limit.admit() {
+                                tracing::warn!(
+                                    subject = %subject,
+                                    held,
+                                    error = %error,
+                                    "webhook decide subscription setup failed; retrying"
+                                );
+                            }
+                            if generations
+                                .pace_or_terminal(backoff.failed())
+                                .await
+                                .is_some()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                    };
+                    backoff.succeeded();
+                    if reattaching && log_limit.recovered() {
+                        tracing::info!(
+                            subject = %subject,
+                            generation_id = lease.generation_id(),
+                            "webhook decide subscription reattached after transport recovery"
+                        );
+                    }
+                    reattaching = false;
+                    active = Some((lease, subscription));
+                }
+
+                let Some((lease, subscription)) = active.as_mut() else {
+                    continue;
+                };
+                let gen_id = lease.generation_id();
+                if (*publication.borrow_and_update()).is_some_and(|id| id != gen_id) {
+                    active = None;
+                    reattaching = true;
+                    continue;
+                }
+
+                let message = tokio::select! {
+                    message = subscription.next() => match message {
+                        Some(message) => message,
+                        None => {
+                            active = None;
+                            reattaching = true;
+                            continue;
+                        }
+                    },
+                    () = lease.wait_lost() => {
+                        active = None;
+                        reattaching = true;
+                        continue;
+                    }
+                    changed = publication.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        if (*publication.borrow_and_update()).is_some_and(|id| id != gen_id) {
+                            active = None;
+                            reattaching = true;
+                        }
+                        continue;
+                    }
+                    _ = generations.wait_terminal() => return,
+                };
+
                 let Some(reply) = message.reply.clone() else {
                     continue;
                 };
@@ -220,7 +407,7 @@ impl<D: WebhookDescriptor> WebhookHandle<D> {
                 let error = match outcome {
                     Ok(Ok(decision)) => {
                         if let Ok(body) = serde_json::to_vec(&decision) {
-                            let _ = nats.publish(reply, body.into()).await;
+                            let _ = lease.nats().publish(reply, body.into()).await;
                         }
                         continue;
                     }

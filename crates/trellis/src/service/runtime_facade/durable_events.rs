@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use super::handle::*;
 use super::*;
 
@@ -268,20 +270,239 @@ where
                 )),
             ));
         }
-        let mut events = client
-            .nats()
-            .subscribe(client.descriptor_subject(D::SUBSCRIBE_SUBJECT))
-            .await
-            .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
-        client
-            .nats()
-            .flush()
-            .await
-            .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
-        let event_auth = auth.clone();
+        let subject = client.descriptor_subject(D::SUBSCRIBE_SUBJECT);
+        let generations = client.transport_generations();
+        let mut publication = generations.subscribe_publication();
+        let timeout = Duration::from_millis(client.timeout_ms());
+        let deadline = Instant::now() + timeout;
+        let lease = client
+            .acquire_transport(&[], std::slice::from_ref(&subject), deadline)
+            .await?;
+        let now_seconds = time::OffsetDateTime::now_utc().unix_timestamp();
+        if !lease.covers_subscribe(&subject, now_seconds)? {
+            return Err(ServiceRuntimeError::Client(
+                TrellisClientError::AuthorizationUnavailable(format!(
+                    "ephemeral event delivery for '{event_name}' is not authorized by current transport policy"
+                )),
+            ));
+        }
+        let events = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            lease.nats().subscribe(subject.clone()),
+        )
+        .await
+        .map_err(|_| TrellisClientError::Timeout)?
+        .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
+        tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            lease.nats().flush(),
+        )
+        .await
+        .map_err(|_| TrellisClientError::Timeout)?
+        .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
+        let owner = client.authorization_owner().clone();
+        let verifier = crate::service::LocalAuthVerifier::new(
+            owner.clone(),
+            lease.nats().clone(),
+            &event_api_id,
+        );
         let publish_action = publish_action.clone();
         let task = tokio::spawn(async move {
-            while let Some(message) = events.next().await {
+            let mut active = Some((lease, events, verifier));
+            let mut backoff =
+                crate::retry::Backoff::new(Duration::from_millis(250), Duration::from_secs(10));
+            let mut log_limit = crate::retry::LogLimit::default();
+            let mut reattaching = false;
+
+            loop {
+                if generations.terminal().is_some() {
+                    return;
+                }
+                if active.is_none() {
+                    let deadline = Instant::now() + timeout;
+                    let acquired = tokio::select! {
+                        result = generations.acquire_for(
+                            &[],
+                            std::slice::from_ref(&subject),
+                            deadline,
+                        ) => result,
+                        _ = generations.wait_terminal() => return,
+                    };
+                    let lease = match acquired {
+                        Ok(lease) => lease,
+                        Err(error) => {
+                            if generations.terminal().is_some() {
+                                return;
+                            }
+                            if let Some(held) = log_limit.admit() {
+                                tracing::warn!(
+                                    event = %event_name,
+                                    subject = %subject,
+                                    held,
+                                    error = %error,
+                                    "ephemeral event subscription reattach failed; retrying"
+                                );
+                            }
+                            if generations
+                                .pace_or_terminal(backoff.failed())
+                                .await
+                                .is_some()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                    };
+                    let now_seconds = time::OffsetDateTime::now_utc().unix_timestamp();
+                    match lease.covers_subscribe(&subject, now_seconds) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let gen_id = lease.generation_id();
+                            drop(lease);
+                            if let Some(held) = log_limit.admit() {
+                                tracing::warn!(
+                                    event = %event_name,
+                                    subject = %subject,
+                                    generation_id = gen_id,
+                                    held,
+                                    "ephemeral event authority unavailable on current generation; waiting for authorized generation"
+                                );
+                            }
+                            loop {
+                                if *publication.borrow_and_update() != Some(gen_id) {
+                                    break;
+                                }
+                                tokio::select! {
+                                    changed = publication.changed() => {
+                                        if changed.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    _ = generations.wait_terminal() => return,
+                                }
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            drop(lease);
+                            if let Some(held) = log_limit.admit() {
+                                tracing::warn!(
+                                    event = %event_name,
+                                    subject = %subject,
+                                    held,
+                                    error = %error,
+                                    "ephemeral event policy check failed; retrying"
+                                );
+                            }
+                            if generations
+                                .pace_or_terminal(backoff.failed())
+                                .await
+                                .is_some()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                    let subscribed = async {
+                        let events = tokio::time::timeout(
+                            deadline.saturating_duration_since(Instant::now()),
+                            lease.nats().subscribe(subject.clone()),
+                        )
+                        .await
+                        .map_err(|_| TrellisClientError::Timeout)?
+                        .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
+                        tokio::time::timeout(
+                            deadline.saturating_duration_since(Instant::now()),
+                            lease.nats().flush(),
+                        )
+                        .await
+                        .map_err(|_| TrellisClientError::Timeout)?
+                        .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
+                        Ok::<_, TrellisClientError>(events)
+                    }
+                    .await;
+                    let events = match subscribed {
+                        Ok(events) => events,
+                        Err(error) => {
+                            drop(lease);
+                            if generations.terminal().is_some() {
+                                return;
+                            }
+                            if let Some(held) = log_limit.admit() {
+                                tracing::warn!(
+                                    event = %event_name,
+                                    subject = %subject,
+                                    held,
+                                    error = %error,
+                                    "ephemeral event subscription setup failed; retrying"
+                                );
+                            }
+                            if generations
+                                .pace_or_terminal(backoff.failed())
+                                .await
+                                .is_some()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                    };
+                    backoff.succeeded();
+                    if reattaching && log_limit.recovered() {
+                        tracing::info!(
+                            event = %event_name,
+                            subject = %subject,
+                            generation_id = lease.generation_id(),
+                            "ephemeral event subscription reattached after transport recovery"
+                        );
+                    }
+                    reattaching = false;
+                    let verifier = crate::service::LocalAuthVerifier::new(
+                        owner.clone(),
+                        lease.nats().clone(),
+                        &event_api_id,
+                    );
+                    active = Some((lease, events, verifier));
+                }
+
+                let Some((lease, events, event_auth)) = active.as_mut() else {
+                    continue;
+                };
+                let gen_id = lease.generation_id();
+                if (*publication.borrow_and_update()).is_some_and(|id| id != gen_id) {
+                    active = None;
+                    reattaching = true;
+                    continue;
+                }
+
+                let message = tokio::select! {
+                    message = events.next() => match message {
+                        Some(message) => message,
+                        None => {
+                            active = None;
+                            reattaching = true;
+                            continue;
+                        }
+                    },
+                    () = lease.wait_lost() => {
+                        active = None;
+                        reattaching = true;
+                        continue;
+                    }
+                    changed = publication.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        if (*publication.borrow_and_update()).is_some_and(|id| id != gen_id) {
+                            active = None;
+                            reattaching = true;
+                        }
+                        continue;
+                    }
+                    _ = generations.wait_terminal() => return,
+                };
+
                 let observation = crate::telemetry::lifecycle::Observation::start(
                     crate::telemetry::instruments::DurationFamily::EventProcess,
                     vec![crate::telemetry::KeyValue::new("trellis.route", route)],

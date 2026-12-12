@@ -2,7 +2,7 @@ import { jetstream } from "@nats-io/jetstream";
 import {
   headers as natsHeaders,
   type Msg,
-  type NatsConnection,
+  type Subscription,
 } from "@nats-io/nats-core";
 import {
   AsyncResult,
@@ -13,11 +13,13 @@ import {
   Result,
 } from "@oatscenter/result";
 import { ulid } from "ulid";
+import { admittedPolicyCovers } from "../auth/authorization/transport_state.ts";
 import { sessionEventSigningDigest } from "../auth/message_digests.ts";
 import type {
   OriginalEventPublication,
   SessionEvent,
 } from "../auth/protocol_wasm.ts";
+import { Backoff, LogLimit } from "../backoff.ts";
 import type { JsonValue } from "../codec.ts";
 import {
   AuthError,
@@ -38,7 +40,10 @@ import {
   recordCatalogDuration,
   trellisRoute,
 } from "../telemetry/mod.ts";
-import type { TransportLease } from "../transport/generations.ts";
+import {
+  TransportGenerationManager,
+  type TransportLease,
+} from "../transport/generations.ts";
 import { newId } from "../values.ts";
 import type { SessionContext } from "./context.ts";
 import type {
@@ -375,24 +380,6 @@ export function listenEvent<
               }),
             );
           }
-          // An ephemeral observation pins one generation for its lifetime: the
-          // subscription is opened and closed on the same physical connection.
-          let lease: TransportLease | undefined;
-          if (ctx.adaptiveTransport) {
-            try {
-              lease = await ctx.transport.acquireFor(
-                { subscribe: [subject] },
-                {
-                  ...(opts.signal ? { signal: opts.signal } : {}),
-                  // Bound opening with the normal request budget instead of an
-                  // unbounded adoption wait when no signal is supplied.
-                  deadlineMs: Date.now() + ctx.timeout,
-                },
-              );
-            } catch (cause) {
-              return err(mapTransportAcquireFailure({ subject, cause }));
-            }
-          }
           return await startEphemeralEvent(
             ctx,
             eventName,
@@ -400,7 +387,6 @@ export function listenEvent<
             subject,
             fn,
             opts.signal,
-            lease,
           );
         }
 
@@ -437,57 +423,40 @@ export function serveWebhookDecide<TA extends RuntimeApi, TRequests>(
   signal?: AbortSignal,
 ): AsyncResult<void, UnexpectedError> {
   return AsyncResult.try(async () => {
-    let lease: TransportLease | undefined;
-    if (ctx.adaptiveTransport) {
-      lease = await ctx.transport.acquireFor(
-        { subscribe: [subject] },
-        {
-          ...(signal ? { signal } : {}),
-          deadlineMs: Date.now() + ctx.timeout,
-        },
-      );
-    }
-    const nc = lease?.nc ?? ctx.nats();
-    const sub = nc.subscribe(subject, { queue: "trellis.webhooks.decide" });
-    signal?.addEventListener(
-      "abort",
-      () => {
-        sub.unsubscribe();
-        lease?.release();
-      },
-      { once: true },
-    );
-    await nc.flush();
-    void (async () => {
-      try {
-        for await (const msg of sub) {
-          let request: unknown;
-          try {
-            request = msg.json();
-            const reply = await decide(request);
-            msg.respond(JSON.stringify(reply));
-          } catch (cause) {
-            // The delivery ID is the reference Console's webhook records show.
-            const delivery =
-              typeof request === "object" && request !== null
-                ? (request as { delivery?: { deliveryId?: unknown } }).delivery
-                : undefined;
-            logFailure(ctx.log, new UnexpectedError({ cause }), {
-              route: msg.subject,
-              service: ctx.name,
-              extra: {
-                delivery_id:
-                  typeof delivery?.deliveryId === "string"
-                    ? delivery.deliveryId
-                    : undefined,
-              },
-            });
-          }
+    const opened = await openManagedSubscription({
+      ctx,
+      subject,
+      queue: "trellis.webhooks.decide",
+      signal,
+      label: `webhook-decide:${subject}`,
+      taskPrefix: "webhook-decide",
+      onMessage: async (msg) => {
+        let request: unknown;
+        try {
+          request = msg.json();
+          const reply = await decide(request);
+          msg.respond(JSON.stringify(reply));
+        } catch (cause) {
+          // The delivery ID is the reference Console's webhook records show.
+          const delivery =
+            typeof request === "object" && request !== null
+              ? (request as { delivery?: { deliveryId?: unknown } }).delivery
+              : undefined;
+          logFailure(ctx.log, new UnexpectedError({ cause }), {
+            route: msg.subject,
+            service: ctx.name,
+            extra: {
+              delivery_id:
+                typeof delivery?.deliveryId === "string"
+                  ? delivery.deliveryId
+                  : undefined,
+            },
+          });
         }
-      } finally {
-        lease?.release();
-      }
-    })();
+      },
+    });
+    const value = opened.take();
+    if (isErr(value)) throw value.error;
   });
 }
 
@@ -498,101 +467,433 @@ async function startEphemeralEvent<TA extends RuntimeApi, TRequests>(
   subject: string,
   fn: EventCallback<EventOf<TA, EventsOf<TA>>>,
   signal?: AbortSignal,
-  lease?: TransportLease,
-): Promise<Result<void, ValidationError | UnexpectedError>> {
-  const nc = lease?.nc ?? ctx.nats();
-  let sub: ReturnType<NatsConnection["subscribe"]> | undefined;
-  try {
-    sub = nc.subscribe(subject);
-    if (signal) {
-      if (signal.aborted) {
-        sub.unsubscribe();
-        lease?.release();
-        return ok(undefined);
+): Promise<
+  Result<void, AuthError | ValidationError | TransportError | UnexpectedError>
+> {
+  return await openManagedSubscription({
+    ctx,
+    subject,
+    signal,
+    label: `event:${String(event)}`,
+    taskPrefix: `event:${String(event)}`,
+    onMessage: async (msg) => {
+      const proofResult = await validateEventProof(ctx, event, eventCtx, msg);
+      const proofValue = proofResult.take();
+      if (isErr(proofValue)) {
+        ctx.log.warn(
+          { error: proofValue.error, event, subject: msg.subject },
+          "Event auth validation failed",
+        );
+        return;
       }
-      signal.addEventListener(
-        "abort",
-        () => {
-          sub?.unsubscribe();
+
+      const parsedEvent = parseEventMessage(ctx, event, eventCtx, msg);
+      const m = parsedEvent.take();
+      if (isErr(m)) {
+        ctx.log.error({ error: m.error }, "Event validation failed");
+        recordRuntimeError(m.error, {
+          surface: "event",
+          direction: "consumer",
+          operation: String(event),
+          phase: "input_validation",
+        });
+        return;
+      }
+
+      const handlerResult = await invokeEventHandler(ctx, {
+        event,
+        payload: m,
+        mode: "ephemeral",
+        message: msg,
+        fn,
+      });
+      const handlerValue = handlerResult.take();
+      if (isErr(handlerValue)) {
+        recordRuntimeError(handlerValue.error, {
+          surface: "event",
+          direction: "consumer",
+          operation: String(event),
+          phase: "handler_result",
+        });
+        logFailure(ctx.log, handlerValue.error, {
+          route: String(event),
+          service: ctx.name,
+          traceId: traceIdFromTraceparent(msg.headers?.get("traceparent")),
+          extra: {
+            event_id: eventHeaderId(msg.headers),
+            subject: msg.subject,
+          },
+        });
+      }
+    },
+  });
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+}
+
+function waitForDifferentPublication(
+  manager: TransportGenerationManager,
+  previousId: number,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted || manager.isClosed()) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let unpublish: (() => void) | undefined;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", finish);
+      unpublish?.();
+      resolve();
+    };
+    signal.addEventListener("abort", finish, { once: true });
+    unpublish = manager.subscribePublication((publishedId) => {
+      if (publishedId !== previousId) finish();
+    });
+    if (settled) unpublish();
+  });
+}
+
+async function openManagedSubscription<TA extends RuntimeApi, TRequests>(args: {
+  ctx: SessionContext<TA, TRequests>;
+  subject: string;
+  queue?: string;
+  signal?: AbortSignal;
+  label: string;
+  taskPrefix: string;
+  onMessage: (msg: Msg) => Promise<void>;
+}): Promise<
+  Result<void, AuthError | ValidationError | TransportError | UnexpectedError>
+> {
+  const { ctx, subject, queue, signal, label, taskPrefix, onMessage } = args;
+  if (signal?.aborted) return ok(undefined);
+
+  const subOpts = queue ? { queue } : undefined;
+  const manager =
+    ctx.adaptiveTransport && ctx.transport instanceof TransportGenerationManager
+      ? ctx.transport
+      : undefined;
+
+  if (!manager) {
+    let lease: TransportLease | undefined;
+    if (ctx.adaptiveTransport) {
+      try {
+        lease = await ctx.transport.acquireFor(
+          { subscribe: [subject] },
+          {
+            ...(signal ? { signal } : {}),
+            deadlineMs: Date.now() + ctx.timeout,
+          },
+        );
+      } catch (cause) {
+        return err(mapTransportAcquireFailure({ subject, cause }));
+      }
+    }
+    const nc = lease?.nc ?? ctx.nats();
+    let sub: Subscription | undefined;
+    try {
+      sub = nc.subscribe(subject, subOpts);
+      if (signal) {
+        if (signal.aborted) {
+          sub.unsubscribe();
           lease?.release();
-        },
-        { once: true },
+          return ok(undefined);
+        }
+        signal.addEventListener(
+          "abort",
+          () => {
+            sub?.unsubscribe();
+            lease?.release();
+          },
+          { once: true },
+        );
+      }
+      await nc.flush();
+    } catch (cause) {
+      sub?.unsubscribe();
+      lease?.release();
+      return err(
+        new UnexpectedError({
+          cause,
+          context: { label, subject },
+        }),
       );
     }
-    // The broker has the subscription once a round trip returns, so an
-    // event published after this resolves, from any connection, arrives.
-    await nc.flush();
+    const task = AsyncResult.try(async () => {
+      try {
+        for await (const msg of sub) {
+          await onMessage(msg);
+        }
+      } finally {
+        lease?.release();
+      }
+    });
+    ctx.tasks.add(`${taskPrefix}:${ulid()}`, task);
+    return ok(undefined);
+  }
+
+  let initialLease: TransportLease;
+  try {
+    initialLease = await manager.acquireFor(
+      { subscribe: [subject] },
+      {
+        ...(signal ? { signal } : {}),
+        deadlineMs: Date.now() + ctx.timeout,
+      },
+    );
   } catch (cause) {
-    if (sub) {
-      sub.unsubscribe();
-    }
-    lease?.release();
+    return err(mapTransportAcquireFailure({ subject, cause }));
+  }
+
+  const initialGen = manager
+    .readyGenerations()
+    .find((generation) => generation.nc === initialLease.nc);
+  if (
+    initialGen &&
+    !(await admittedPolicyCovers(
+      initialGen.admittedPolicy,
+      { subscribe: [subject] },
+      ctx.currentIat(),
+    ))
+  ) {
+    initialLease.release();
     return err(
-      new UnexpectedError({
-        cause,
-        context: { event: String(event), subject },
+      new AuthError({
+        reason: "insufficient_permissions",
+        message: `subscription for '${subject}' is not authorized by current transport policy`,
+        context: { label, subject },
       }),
     );
   }
 
+  let initialSub: Subscription | undefined;
+  const abortInitialFlush = () => initialSub?.unsubscribe();
+  try {
+    initialSub = initialLease.nc.subscribe(subject, subOpts);
+    if (signal?.aborted) {
+      initialSub.unsubscribe();
+      initialLease.release();
+      return ok(undefined);
+    }
+    signal?.addEventListener("abort", abortInitialFlush, { once: true });
+    // The broker has the subscription once a round trip returns, so an
+    // event published after this resolves, from any connection, arrives.
+    await initialLease.nc.flush();
+    if (signal?.aborted) {
+      initialSub.unsubscribe();
+      initialLease.release();
+      return ok(undefined);
+    }
+  } catch (cause) {
+    initialSub?.unsubscribe();
+    initialLease.release();
+    return err(
+      new UnexpectedError({
+        cause,
+        context: { label, subject },
+      }),
+    );
+  } finally {
+    signal?.removeEventListener("abort", abortInitialFlush);
+  }
+
   const task = AsyncResult.try(async () => {
+    const stopController = new AbortController();
+    const stopSignal = stopController.signal;
+    const onExternalAbort = () => stopController.abort(signal?.reason);
+    if (signal) {
+      if (signal.aborted) {
+        stopController.abort(signal.reason);
+      } else {
+        signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+    void manager.closed().then(() => {
+      if (!stopController.signal.aborted) {
+        stopController.abort(new Error("transport closed"));
+      }
+    });
+
+    const backoff = new Backoff(250, 10_000);
+    const logLimit = new LogLimit(60_000);
+    let active:
+      | {
+          lease: TransportLease;
+          sub: Subscription;
+          generationId: number | undefined;
+        }
+      | undefined = {
+      lease: initialLease,
+      sub: initialSub,
+      generationId: initialGen?.id,
+    };
+    let reattaching = false;
+
     try {
-      for await (const msg of sub) {
-        const proofResult = await validateEventProof(ctx, event, eventCtx, msg);
-        const proofValue = proofResult.take();
-        if (isErr(proofValue)) {
-          ctx.log.warn(
-            { error: proofValue.error, event, subject: msg.subject },
-            "Event auth validation failed",
-          );
-          continue;
+      while (!stopSignal.aborted && !manager.isClosed()) {
+        if (!active) {
+          let lease: TransportLease | undefined;
+          try {
+            lease = await manager.acquireFor(
+              { subscribe: [subject] },
+              { signal: stopSignal, background: true },
+            );
+            if (stopSignal.aborted || manager.isClosed()) {
+              lease.release();
+              break;
+            }
+            const generation = manager
+              .readyGenerations()
+              .find((candidate) => candidate.nc === lease!.nc);
+            if (!generation || lease.nc.isClosed()) {
+              lease.release();
+              await sleepAbortable(backoff.failed(), stopSignal);
+              continue;
+            }
+            if (
+              !(await admittedPolicyCovers(
+                generation.admittedPolicy,
+                { subscribe: [subject] },
+                ctx.currentIat(),
+              ))
+            ) {
+              lease.release();
+              const held = logLimit.admit();
+              if (held !== undefined) {
+                ctx.log.warn(
+                  {
+                    subject,
+                    label,
+                    generationId: generation.id,
+                    ...(held > 0 ? { held } : {}),
+                  },
+                  "Subscription authority unavailable on current generation; waiting for authorized generation",
+                );
+              }
+              await waitForDifferentPublication(
+                manager,
+                generation.id,
+                stopSignal,
+              );
+              continue;
+            }
+            const sub = lease.nc.subscribe(subject, subOpts);
+            const abortFlush = () => sub.unsubscribe();
+            stopSignal.addEventListener("abort", abortFlush, { once: true });
+            try {
+              if (stopSignal.aborted) {
+                sub.unsubscribe();
+                lease.release();
+                break;
+              }
+              await lease.nc.flush();
+            } catch (cause) {
+              sub.unsubscribe();
+              lease.release();
+              throw cause;
+            } finally {
+              stopSignal.removeEventListener("abort", abortFlush);
+            }
+            if (stopSignal.aborted || manager.isClosed()) {
+              sub.unsubscribe();
+              lease.release();
+              break;
+            }
+            backoff.succeeded();
+            if (reattaching && logLimit.recovered()) {
+              ctx.log.info(
+                { subject, label, generationId: generation.id },
+                "Subscription reattached after transport recovery",
+              );
+            }
+            reattaching = false;
+            active = { lease, sub, generationId: generation.id };
+          } catch (cause) {
+            lease?.release();
+            if (stopSignal.aborted || manager.isClosed()) break;
+            const held = logLimit.admit();
+            if (held !== undefined) {
+              ctx.log.warn(
+                {
+                  error: cause,
+                  subject,
+                  label,
+                  ...(held > 0 ? { held } : {}),
+                },
+                "Subscription reattach failed; retrying",
+              );
+            }
+            await sleepAbortable(backoff.failed(), stopSignal);
+            continue;
+          }
         }
 
-        const parsedEvent = parseEventMessage(ctx, event, eventCtx, msg);
-        const m = parsedEvent.take();
-        if (isErr(m)) {
-          ctx.log.error({ error: m.error }, "Event validation failed");
-          recordRuntimeError(m.error, {
-            surface: "event",
-            direction: "consumer",
-            operation: String(event),
-            phase: "input_validation",
-          });
-          continue;
-        }
-
-        const handlerResult = await invokeEventHandler(ctx, {
-          event,
-          payload: m,
-          mode: "ephemeral",
-          message: msg,
-          fn,
+        const { lease, sub, generationId } = active;
+        active = undefined;
+        const closeSub = () => sub.unsubscribe();
+        stopSignal.addEventListener("abort", closeSub, { once: true });
+        const unpublish = manager.subscribePublication((publishedId) => {
+          if (
+            publishedId !== undefined &&
+            generationId !== undefined &&
+            publishedId !== generationId
+          ) {
+            closeSub();
+          }
         });
-        const handlerValue = handlerResult.take();
-        if (isErr(handlerValue)) {
-          recordRuntimeError(handlerValue.error, {
-            surface: "event",
-            direction: "consumer",
-            operation: String(event),
-            phase: "handler_result",
-          });
-          logFailure(ctx.log, handlerValue.error, {
-            route: String(event),
-            service: ctx.name,
-            traceId: traceIdFromTraceparent(msg.headers?.get("traceparent")),
-            extra: {
-              event_id: eventHeaderId(msg.headers),
-              subject: msg.subject,
-            },
-          });
+        if (stopSignal.aborted || lease.nc.isClosed()) {
+          closeSub();
         }
+        try {
+          for await (const msg of sub) {
+            if (stopSignal.aborted) break;
+            await onMessage(msg);
+          }
+        } catch (cause) {
+          if (!stopSignal.aborted && !manager.isClosed()) {
+            const held = logLimit.admit();
+            if (held !== undefined) {
+              ctx.log.warn(
+                {
+                  error: cause,
+                  subject,
+                  label,
+                  ...(held > 0 ? { held } : {}),
+                },
+                "Subscription interrupted; reattaching",
+              );
+            }
+          }
+        } finally {
+          unpublish();
+          stopSignal.removeEventListener("abort", closeSub);
+          sub.unsubscribe();
+          lease.release();
+        }
+        reattaching = true;
       }
     } finally {
-      lease?.release();
+      if (active) {
+        active.sub.unsubscribe();
+        active.lease.release();
+      }
+      signal?.removeEventListener("abort", onExternalAbort);
     }
   });
 
-  ctx.tasks.add(`event:${event}:${ulid()}`, task);
+  ctx.tasks.add(`${taskPrefix}:${ulid()}`, task);
   return ok(undefined);
 }
 

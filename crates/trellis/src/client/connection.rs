@@ -2026,14 +2026,22 @@ impl TrellisClient {
         D: EventDescriptor,
         D::Event: Send + 'static,
     {
-        // Pin one generation for the whole subscription lifetime, charging the
-        // subscription setup against the same deadline as acquisition.
         let deadline = self.transport_deadline();
-        let subscribe = [self.descriptor_subject(D::SUBSCRIBE_SUBJECT)];
-        let lease = self.acquire_transport(&[], &subscribe, deadline).await?;
+        let subject = self.descriptor_subject(D::SUBSCRIBE_SUBJECT);
+        let generations = self.transport_generations();
+        let publication = generations.subscribe_publication();
+        let lease = self
+            .acquire_transport(&[], std::slice::from_ref(&subject), deadline)
+            .await?;
+        let now_seconds = time::OffsetDateTime::now_utc().unix_timestamp();
+        if !lease.covers_subscribe(&subject, now_seconds)? {
+            return Err(TrellisClientError::AuthorizationUnavailable(format!(
+                "ephemeral event subscription for '{subject}' is not authorized by current transport policy"
+            )));
+        }
         let subscriber = timeout(
             deadline.saturating_duration_since(Instant::now()),
-            lease.nats().subscribe(subscribe[0].clone()),
+            lease.nats().subscribe(subject.clone()),
         )
         .await
         .map_err(|_| TrellisClientError::Timeout)?
@@ -2060,44 +2068,269 @@ impl TrellisClient {
             direction: trellis_protocol::PermissionAction::Subscribe,
             ..publish_action.clone()
         };
-        let stream = stream::try_unfold(
-            (lease, subscriber, owner, verifier),
-            move |(lease, mut subscriber, owner, verifier)| {
-                let publish_action = publish_action.clone();
-                let subscribe_action = subscribe_action.clone();
-                async move {
-                    while let Some(message) = subscriber.next().await {
-                        owner.own_authority()?;
-                        if let Err(error) = verifier
-                            .verify_event(
-                                message.subject.as_ref(),
-                                &message.payload,
-                                message.headers.as_ref(),
-                                D::API_ID,
-                                &publish_action,
-                                None,
+
+        struct LiveSubscriptionState {
+            generations: crate::client::TransportGenerationManager,
+            owner: crate::client::AuthorizationOwner,
+            subject: String,
+            timeout: Duration,
+            publication: tokio::sync::watch::Receiver<Option<u64>>,
+            active: Option<(
+                crate::client::TransportLease,
+                async_nats::Subscriber,
+                crate::service::LocalAuthVerifier,
+            )>,
+            backoff: crate::retry::Backoff,
+            log_limit: crate::retry::LogLimit,
+            reattaching: bool,
+        }
+
+        let initial_state = LiveSubscriptionState {
+            generations,
+            owner,
+            subject,
+            timeout: Duration::from_millis(self.timeout_ms),
+            publication,
+            active: Some((lease, subscriber, verifier)),
+            backoff: crate::retry::Backoff::new(
+                Duration::from_millis(250),
+                Duration::from_secs(10),
+            ),
+            log_limit: crate::retry::LogLimit::default(),
+            reattaching: false,
+        };
+
+        let stream = stream::try_unfold(initial_state, move |mut state| {
+            let publish_action = publish_action.clone();
+            let subscribe_action = subscribe_action.clone();
+            async move {
+                loop {
+                    if state.generations.terminal().is_some() {
+                        return Ok(None);
+                    }
+                    if state.active.is_none() {
+                        let deadline = Instant::now() + state.timeout;
+                        let acquired = tokio::select! {
+                            result = state.generations.acquire_for(
+                                &[],
+                                std::slice::from_ref(&state.subject),
+                                deadline,
+                            ) => result,
+                            _ = state.generations.wait_terminal() => return Ok(None),
+                        };
+                        let lease = match acquired {
+                            Ok(lease) => lease,
+                            Err(error) => {
+                                if state.generations.terminal().is_some() {
+                                    return Ok(None);
+                                }
+                                if let Some(held) = state.log_limit.admit() {
+                                    tracing::warn!(
+                                        subject = %state.subject,
+                                        held,
+                                        error = %error,
+                                        "Ephemeral event subscription reattach failed; retrying"
+                                    );
+                                }
+                                if state
+                                    .generations
+                                    .pace_or_terminal(state.backoff.failed())
+                                    .await
+                                    .is_some()
+                                {
+                                    return Ok(None);
+                                }
+                                continue;
+                            }
+                        };
+                        let now_seconds = time::OffsetDateTime::now_utc().unix_timestamp();
+                        match lease.covers_subscribe(&state.subject, now_seconds) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                let gen_id = lease.generation_id();
+                                drop(lease);
+                                if let Some(held) = state.log_limit.admit() {
+                                    tracing::warn!(
+                                        subject = %state.subject,
+                                        generation_id = gen_id,
+                                        held,
+                                        "Subscription authority unavailable on current generation; waiting for authorized generation"
+                                    );
+                                }
+                                loop {
+                                    let published = *state.publication.borrow_and_update();
+                                    if published != Some(gen_id) {
+                                        break;
+                                    }
+                                    tokio::select! {
+                                        changed = state.publication.changed() => {
+                                            if changed.is_err() {
+                                                return Ok(None);
+                                            }
+                                        }
+                                        _ = state.generations.wait_terminal() => return Ok(None),
+                                    }
+                                }
+                                continue;
+                            }
+                            Err(error) => {
+                                drop(lease);
+                                if let Some(held) = state.log_limit.admit() {
+                                    tracing::warn!(
+                                        subject = %state.subject,
+                                        held,
+                                        error = %error,
+                                        "Ephemeral event subscription policy check failed; retrying"
+                                    );
+                                }
+                                if state
+                                    .generations
+                                    .pace_or_terminal(state.backoff.failed())
+                                    .await
+                                    .is_some()
+                                {
+                                    return Ok(None);
+                                }
+                                continue;
+                            }
+                        }
+                        let subscribed = async {
+                            let subscriber = timeout(
+                                deadline.saturating_duration_since(Instant::now()),
+                                lease.nats().subscribe(state.subject.clone()),
                             )
                             .await
-                        {
-                            tracing::warn!(
-                                subject = %message.subject,
-                                error = %error.message(),
-                                "Event auth validation failed"
+                            .map_err(|_| TrellisClientError::Timeout)?
+                            .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
+                            timeout(
+                                deadline.saturating_duration_since(Instant::now()),
+                                lease.nats().flush(),
+                            )
+                            .await
+                            .map_err(|_| TrellisClientError::Timeout)?
+                            .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
+                            Ok::<_, TrellisClientError>(subscriber)
+                        }
+                        .await;
+                        let subscriber = match subscribed {
+                            Ok(subscriber) => subscriber,
+                            Err(error) => {
+                                drop(lease);
+                                if state.generations.terminal().is_some() {
+                                    return Ok(None);
+                                }
+                                if let Some(held) = state.log_limit.admit() {
+                                    tracing::warn!(
+                                        subject = %state.subject,
+                                        held,
+                                        error = %error,
+                                        "Ephemeral event subscription setup failed; retrying"
+                                    );
+                                }
+                                if state
+                                    .generations
+                                    .pace_or_terminal(state.backoff.failed())
+                                    .await
+                                    .is_some()
+                                {
+                                    return Ok(None);
+                                }
+                                continue;
+                            }
+                        };
+                        state.backoff.succeeded();
+                        if state.reattaching && state.log_limit.recovered() {
+                            tracing::info!(
+                                subject = %state.subject,
+                                generation_id = lease.generation_id(),
+                                "Ephemeral event subscription reattached after transport recovery"
                             );
+                        }
+                        state.reattaching = false;
+                        let verifier = crate::service::LocalAuthVerifier::new(
+                            state.owner.clone(),
+                            lease.nats().clone(),
+                            D::API_ID,
+                        );
+                        state.active = Some((lease, subscriber, verifier));
+                    }
+
+                    let Some((lease, subscriber, verifier)) = state.active.as_mut() else {
+                        continue;
+                    };
+                    let gen_id = lease.generation_id();
+                    if (*state.publication.borrow_and_update()).is_some_and(|id| id != gen_id) {
+                        state.active = None;
+                        state.reattaching = true;
+                        continue;
+                    }
+
+                    enum NextStep {
+                        Message(async_nats::Message),
+                        Reattach,
+                        Terminate,
+                    }
+
+                    let step = tokio::select! {
+                        message = subscriber.next() => match message {
+                            Some(message) => NextStep::Message(message),
+                            None => NextStep::Reattach,
+                        },
+                        () = lease.wait_lost() => NextStep::Reattach,
+                        changed = state.publication.changed() => {
+                            if changed.is_err() {
+                                NextStep::Terminate
+                            } else if (*state.publication.borrow_and_update())
+                                .is_some_and(|id| id != gen_id)
+                            {
+                                NextStep::Reattach
+                            } else {
+                                continue;
+                            }
+                        }
+                        _ = state.generations.wait_terminal() => NextStep::Terminate,
+                    };
+
+                    match step {
+                        NextStep::Terminate => return Ok(None),
+                        NextStep::Reattach => {
+                            state.active = None;
+                            state.reattaching = true;
                             continue;
                         }
-                        owner
-                            .authorize_own_action(lease.nats(), D::API_ID, &subscribe_action)
-                            .await?;
-                        let value: Value = serde_json::from_slice(&message.payload)?;
-                        let event = D::Event::decode(value)
-                            .map_err(|error| TrellisClientError::Codec(error.to_string()))?;
-                        return Ok(Some((event, (lease, subscriber, owner, verifier))));
+                        NextStep::Message(message) => {
+                            state.owner.own_authority()?;
+                            if let Err(error) = verifier
+                                .verify_event(
+                                    message.subject.as_ref(),
+                                    &message.payload,
+                                    message.headers.as_ref(),
+                                    D::API_ID,
+                                    &publish_action,
+                                    None,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    subject = %message.subject,
+                                    error = %error.message(),
+                                    "Event auth validation failed"
+                                );
+                                continue;
+                            }
+                            state
+                                .owner
+                                .authorize_own_action(lease.nats(), D::API_ID, &subscribe_action)
+                                .await?;
+                            let value: Value = serde_json::from_slice(&message.payload)?;
+                            let event = D::Event::decode(value)
+                                .map_err(|error| TrellisClientError::Codec(error.to_string()))?;
+                            return Ok(Some((event, state)));
+                        }
                     }
-                    Ok(None)
                 }
-            },
-        );
+            }
+        });
 
         Ok(Box::pin(stream) as BoxStream<'static, Result<D::Event, TrellisClientError>>)
     }

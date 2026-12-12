@@ -695,6 +695,20 @@ impl TransportLease {
         self.generation.id
     }
 
+    /// Whether this generation's admitted policy authorizes subscribing to `subject`.
+    pub(crate) fn covers_subscribe(
+        &self,
+        subject: &str,
+        now_seconds: i64,
+    ) -> Result<bool, TrellisClientError> {
+        policy_covers(
+            &self.generation.admitted_policy,
+            &[],
+            &[subject.to_owned()],
+            now_seconds,
+        )
+    }
+
     /// The exact generation's lease source without retaining a lifetime pin.
     pub(crate) fn weak_generation(&self) -> Weak<TransportGeneration> {
         Arc::downgrade(&self.generation)
