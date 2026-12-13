@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.105.0] - 2026-12-13
+
 ### Added
 
 - Provisioned services can discover their workspace account at the installation URL. The TypeScript service client handles this automatically. Rust callers can use `discover_service_oauth`.
