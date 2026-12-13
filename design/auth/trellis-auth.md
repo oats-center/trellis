@@ -1301,8 +1301,10 @@ so normally only a request made under the key is refused. It retires every user 
 authority the key signed, since such a session may have been admitted with an
 OAuth admission the key signed. A service or device session admits with its own
 identity key, which the issuer key cannot forge, so it is retired only when its
-latest authority came from the revoked key. A service that renewed on the
-rotation notice keeps running. Revocation also queues the issuer notice. On it,
+latest authority came from the revoked key. Auth orders signing keys by their
+rotation sequence, with the initial key first. This keeps a service running
+even when it renewed under the successor in the same second as its previous
+authority was issued. Revocation also queues the issuer notice. On it,
 SDKs re-read the signed `issuerKey` state of each rotated-out key still inside
 its overlap, and a revoked key stops authorizing live use at once rather than at
 its deadline. A participant also re-reads a key whenever it accepts the
