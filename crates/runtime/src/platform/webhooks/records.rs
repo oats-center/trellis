@@ -31,11 +31,11 @@ pub(crate) struct Attempt {
 }
 
 /// What became of a request, written when its outcome is known.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Outcome {
-    pub(crate) outcome: &'static str,
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+pub(crate) struct Outcome<S = &'static str> {
+    pub(crate) outcome: S,
     pub(crate) reason: Option<String>,
-    pub(crate) matched_key: Option<&'static str>,
+    pub(crate) matched_key: Option<S>,
     pub(crate) verdict: Option<String>,
     pub(crate) status: Option<u16>,
     pub(crate) delivery_id: Option<String>,
@@ -78,66 +78,6 @@ impl Default for Retention {
 pub(crate) struct Records {
     pool: PgPool,
     tenant_id: String,
-}
-
-/// Backend-neutral async repository seam for webhook intake records.
-pub(crate) trait WebhookRecordsRepository: Send + Sync {
-    /// Persist a newly received webhook attempt and its initial outcome.
-    fn insert_attempt<'a>(
-        &'a self,
-        attempt: NewAttempt<'a>,
-        outcome: Outcome,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
-
-    /// Record the outcome of an existing webhook attempt.
-    fn set_attempt_outcome<'a>(
-        &'a self,
-        attempt_id: &'a str,
-        outcome: Outcome,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
-
-    /// Look up one webhook attempt by ID.
-    fn get_attempt<'a>(
-        &'a self,
-        attempt_id: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Attempt>>> + Send + 'a>>;
-
-    /// Count attempts currently awaiting verification/processing.
-    fn pending_attempts(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + '_>>;
-}
-
-impl WebhookRecordsRepository for Records {
-    fn insert_attempt<'a>(
-        &'a self,
-        attempt: NewAttempt<'a>,
-        outcome: Outcome,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.insert(attempt, outcome))
-    }
-
-    fn set_attempt_outcome<'a>(
-        &'a self,
-        attempt_id: &'a str,
-        outcome: Outcome,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.set_outcome(attempt_id, outcome))
-    }
-
-    fn get_attempt<'a>(
-        &'a self,
-        attempt_id: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Attempt>>> + Send + 'a>>
-    {
-        Box::pin(self.get(attempt_id))
-    }
-
-    fn pending_attempts(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + '_>> {
-        Box::pin(self.pending())
-    }
 }
 
 type Result<T> = std::result::Result<T, sqlx::Error>;
@@ -187,6 +127,12 @@ impl From<AttemptRow> for Attempt {
                 .and_then(|value| u64::try_from(value).ok()),
         }
     }
+}
+
+#[derive(Default)]
+pub(crate) struct EndpointSummary {
+    pub(super) recent: Vec<(String, i64)>,
+    pub(super) matches: BTreeMap<(String, i64, String), i64>,
 }
 
 impl Records {
@@ -246,7 +192,12 @@ impl Records {
         Ok(())
     }
 
-    pub(crate) async fn set_outcome(&self, attempt_id: &str, outcome: Outcome) -> Result<()> {
+    pub(crate) async fn set_outcome<S: AsRef<str>>(
+        &self,
+        attempt_id: &str,
+        expected: &str,
+        outcome: Outcome<S>,
+    ) -> Result<()> {
         let status = outcome.status.map(i32::from);
         sqlx::query!(
             r#"
@@ -260,18 +211,19 @@ impl Records {
                 reached_verification = $9,
                 claimed_until = NULL,
                 updated_at = $10
-            WHERE tenant_id = $1 AND attempt_id = $2
+            WHERE tenant_id = $1 AND attempt_id = $2 AND outcome = $11
             "#,
             &self.tenant_id,
             attempt_id,
-            outcome.outcome,
+            outcome.outcome.as_ref(),
             outcome.reason.as_deref(),
-            outcome.matched_key,
+            outcome.matched_key.as_ref().map(AsRef::as_ref),
             outcome.verdict.as_deref(),
             status,
             outcome.delivery_id.as_deref(),
             outcome.reached_verification,
             now_ms(),
+            expected,
         )
         .execute(&self.pool)
         .await?;
@@ -474,40 +426,49 @@ impl Records {
         Ok(rows.into_iter().map(Attempt::from).collect())
     }
 
-    /// Requests per outcome received since `since_ms`.
-    pub(crate) async fn counts(
+    /// Read a single time window and rotation evidence for the entire list.
+    pub(crate) async fn summaries(
         &self,
-        deployment_id: &str,
-        endpoint: &str,
+        service: Option<&str>,
         since_ms: i64,
-    ) -> Result<Vec<(String, u64)>> {
-        let rows = sqlx::query!(
-            r#"
-            SELECT outcome, COUNT(*) AS "count!"
-            FROM trellis_webhooks.webhook_attempts
-            WHERE tenant_id = $1
-              AND deployment_id = $2
-              AND endpoint = $3
-              AND received_at >= $4
-            GROUP BY outcome
-            ORDER BY outcome
-            "#,
+    ) -> Result<BTreeMap<(String, String), EndpointSummary>> {
+        let mut summaries = BTreeMap::<_, EndpointSummary>::new();
+        let counts = sqlx::query!(
+            r#"SELECT deployment_id, endpoint, outcome, count(*) AS "total!"
+               FROM trellis_webhooks.webhook_attempts
+               WHERE tenant_id = $1 AND received_at >= $2
+                 AND ($3::text IS NULL OR deployment_id = $3)
+               GROUP BY deployment_id, endpoint, outcome ORDER BY outcome"#,
             &self.tenant_id,
-            deployment_id,
-            endpoint,
             since_ms,
+            service
         )
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                (
-                    row.outcome,
-                    u64::try_from(row.count.max(0)).unwrap_or_default(),
-                )
-            })
-            .collect())
+        for row in counts {
+            summaries
+                .entry((row.deployment_id, row.endpoint))
+                .or_default()
+                .recent
+                .push((row.outcome, row.total));
+        }
+        let matches = sqlx::query!(
+            "SELECT deployment_id, endpoint, field, generation, matched_key, matched_at
+             FROM trellis_webhooks.webhook_secret_matches
+             WHERE tenant_id = $1 AND ($2::text IS NULL OR deployment_id = $2)",
+            &self.tenant_id,
+            service
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for row in matches {
+            summaries
+                .entry((row.deployment_id, row.endpoint))
+                .or_default()
+                .matches
+                .insert((row.field, row.generation, row.matched_key), row.matched_at);
+        }
+        Ok(summaries)
     }
 
     /// The outcome and reason of the newest request received since
@@ -577,31 +538,6 @@ impl Records {
         Ok(())
     }
 
-    /// When a request to `endpoint` last matched each value of its secrets,
-    /// by field, generation, and `current` or `previous`.
-    pub(crate) async fn matches(
-        &self,
-        deployment_id: &str,
-        endpoint: &str,
-    ) -> Result<BTreeMap<(String, i64, String), i64>> {
-        let rows = sqlx::query!(
-            r#"
-            SELECT field, generation, matched_key, matched_at
-            FROM trellis_webhooks.webhook_secret_matches
-            WHERE tenant_id = $1 AND deployment_id = $2 AND endpoint = $3
-            "#,
-            &self.tenant_id,
-            deployment_id,
-            endpoint,
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| ((row.field, row.generation, row.matched_key), row.matched_at))
-            .collect())
-    }
-
     /// For every deployment with records, whether or not it still has an
     /// endpoint: pending records older than its intake retention left the
     /// stream unverified, and records older than its record retention go. A
@@ -613,50 +549,68 @@ impl Records {
     ) -> Result<()> {
         let before =
             |retention: u64| now_ms.saturating_sub(i64::try_from(retention).unwrap_or(i64::MAX));
-        let deployments = sqlx::query_scalar!(
-            r#"
-            SELECT DISTINCT deployment_id
-            FROM trellis_webhooks.webhook_attempts
-            WHERE tenant_id = $1
-            "#,
+        // A cutoff shared by all deployments lets Postgres skip recent rows
+        // before looking up exceptions. Missing or removed deployments use defaults.
+        let defaults = Retention::default();
+        let mut ids = Vec::with_capacity(retention.len());
+        let mut intake = Vec::with_capacity(retention.len());
+        let mut records = Vec::with_capacity(retention.len());
+        for (id, kept) in retention {
+            ids.push(id);
+            intake.push(before(kept.intake_ms));
+            records.push(before(kept.records_ms));
+        }
+        let expire = before(defaults.intake_ms);
+        let delete = before(defaults.records_ms);
+        for _ in 0..20 {
+            let batch = sqlx::query!(
+            "WITH overrides AS (SELECT * FROM unnest($2::text[], $3::bigint[]) AS o(id, cutoff)),
+             due AS (
+                 SELECT a.attempt_id FROM trellis_webhooks.webhook_attempts a
+                 LEFT JOIN overrides o ON o.id = a.deployment_id
+                 WHERE a.tenant_id = $1 AND a.outcome = 'pending'
+                   AND a.received_at < $4 AND a.received_at < COALESCE(o.cutoff, $5)
+                 ORDER BY a.received_at LIMIT 10000 FOR UPDATE OF a SKIP LOCKED
+             )
+             UPDATE trellis_webhooks.webhook_attempts a
+             SET outcome = 'expired', stream_sequence = NULL, claimed_until = NULL, updated_at = $6
+             FROM due WHERE a.tenant_id = $1 AND a.attempt_id = due.attempt_id",
             &self.tenant_id,
+            &ids,
+            &intake,
+            intake.iter().copied().max().unwrap_or(expire).max(expire),
+            expire,
+            now_ms
         )
-        .fetch_all(&self.pool)
-        .await?;
-        for deployment_id in deployments {
-            let kept = retention.get(&deployment_id).copied().unwrap_or_default();
-            sqlx::query!(
-                r#"
-                UPDATE trellis_webhooks.webhook_attempts
-                SET outcome = 'expired',
-                    stream_sequence = NULL,
-                    claimed_until = NULL,
-                    updated_at = $4
-                WHERE tenant_id = $1
-                  AND deployment_id = $2
-                  AND outcome = 'pending'
-                  AND received_at < $3
-                "#,
-                &self.tenant_id,
-                &deployment_id,
-                before(kept.intake_ms),
-                now_ms,
-            )
             .execute(&self.pool)
             .await?;
-            sqlx::query!(
-                r#"
-                DELETE FROM trellis_webhooks.webhook_attempts
-                WHERE tenant_id = $1
-                  AND deployment_id = $2
-                  AND received_at < $3
-                "#,
-                &self.tenant_id,
-                &deployment_id,
-                before(kept.records_ms),
-            )
+            if batch.rows_affected() < 10_000 {
+                break;
+            }
+        }
+        for _ in 0..20 {
+            let batch = sqlx::query!(
+            "WITH overrides AS (SELECT * FROM unnest($2::text[], $3::bigint[]) AS o(id, cutoff)),
+             due AS (
+                 SELECT a.attempt_id FROM trellis_webhooks.webhook_attempts a
+                 LEFT JOIN overrides o ON o.id = a.deployment_id
+                 WHERE a.tenant_id = $1 AND a.received_at < $4
+                   AND a.received_at < COALESCE(o.cutoff, $5)
+                 ORDER BY a.received_at LIMIT 10000 FOR UPDATE OF a SKIP LOCKED
+             )
+             DELETE FROM trellis_webhooks.webhook_attempts a USING due
+             WHERE a.tenant_id = $1 AND a.attempt_id = due.attempt_id",
+            &self.tenant_id,
+            &ids,
+            &records,
+            records.iter().copied().max().unwrap_or(delete).max(delete),
+            delete
+        )
             .execute(&self.pool)
             .await?;
+            if batch.rows_affected() < 10_000 {
+                break;
+            }
         }
         Ok(())
     }

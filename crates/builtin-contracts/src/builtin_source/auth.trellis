@@ -100,6 +100,8 @@ import {
   AuthPasswordChangeRequest,
   AuthPasswordResetDelivery,
   AuthAccountFlowRequested,
+  AuthAccountFlowClaimRequest,
+  AuthAccountFlowClaimResponse,
   AuthPasswordResetCreateRequest,
   AuthPasswordResetCreateResponse,
   AuthUserIdentitiesListResponse,
@@ -367,6 +369,9 @@ api auth@v1 {
   rpc Users.Identities.Unlink { input AuthUserIdentitiesUnlinkRequest; output AuthUserFindMatch; errors [AuthError, UnexpectedError, ValidationError]; }
   /// Create a one-time link that lets a person set a new password.
   rpc Users.PasswordReset.Create { input AuthPasswordResetCreateRequest; output AuthPasswordResetCreateResponse; errors [AuthError, UnexpectedError, ValidationError]; }
+  /// Claim the one-time delivery token for a notify-only account flow.
+  /// Atomically clears the stored delivery copy so it can only be claimed once.
+  rpc AccountFlows.Claim { input AuthAccountFlowClaimRequest; output AuthAccountFlowClaimResponse; errors [AuthError, UnexpectedError, ValidationError]; }
 
   // trellis.auth.v1:users.manage.
   /// List OIDC providers.
@@ -665,9 +670,9 @@ api auth@v1 {
     capability accountFlows.deliver {
       administrative;
       title "Deliver account flows";
-      description "Receive blind notifications when an account reset or invite flow is requested.";
-      grants "Receives non-secret account flow metadata to deliver email notifications.";
-      allows { subscribe event AccountFlow.Requested; }
+      description "Receive blind notifications when an account reset or invite flow is requested and claim the one-time delivery token.";
+      grants "Receives account flow metadata and can claim each flow's one-time reset token once to deliver it to the recipient.";
+      allows { subscribe event AccountFlow.Requested; rpc AccountFlows.Claim; }
     }
     capability security.observe {
       title "Watch security activity";

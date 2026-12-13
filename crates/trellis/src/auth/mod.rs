@@ -43,8 +43,8 @@ pub use error::TrellisAuthError;
 pub use models::{DeviceCompanionIdentity, DeviceIdentity};
 #[cfg(feature = "native-oauth")]
 pub use native_oauth::{
-    discover_native_oauth, NativeDeviceAuthorization, NativeOAuthClient, NativeOAuthError,
-    NativeOAuthServer, NativeOAuthSession,
+    discover_native_oauth, discover_service_oauth, NativeDeviceAuthorization, NativeOAuthClient,
+    NativeOAuthError, NativeOAuthServer, NativeOAuthSession,
 };
 #[cfg(feature = "native-oauth")]
 pub use oauth_store::{

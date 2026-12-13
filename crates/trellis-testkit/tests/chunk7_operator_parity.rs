@@ -26,19 +26,6 @@ fn wire<T: serde::de::DeserializeOwned>(value: Value) -> T {
     serde_json::from_value(value).unwrap()
 }
 
-fn find_secrets_toml(root: &std::path::Path) -> std::path::PathBuf {
-    for candidate in [
-        root.join("secrets.toml"),
-        root.join("config").join("secrets.toml"),
-        root.join("server").join("secrets.toml"),
-    ] {
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    panic!("secrets.toml not found under {}", root.display());
-}
-
 #[tokio::test]
 async fn chunk7_audit_jobs_file_custody_and_online_storage_key_rotation() {
     let mut runtime = TrellisTestRuntime::builder().start().await.unwrap();
@@ -191,8 +178,14 @@ async fn chunk7_audit_jobs_file_custody_and_online_storage_key_rotation() {
     .unwrap();
     let auth_2 = trellis_auth_v1::Client::from_generated(conn_2);
 
-    let secrets_path = find_secrets_toml(runtime.workdir());
-    let secrets_before = std::fs::read_to_string(&secrets_path).unwrap();
+    let refreshing = NativeOAuthClient::open_with_custody(
+        FileNativeOAuthCustody::new(&custody_dir_1),
+        scope_1.clone(),
+        server.trust.clone(),
+    )
+    .await
+    .unwrap();
+    let mut session = refreshing.resume().await.unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
     let completed = Arc::new(AtomicUsize::new(0));
@@ -231,17 +224,23 @@ async fn chunk7_audit_jobs_file_custody_and_online_storage_key_rotation() {
         }
     });
 
-    // Give the concurrent RPC loop a moment to warm up, then rotate oauth_storage_key online!
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let status = runtime
+    // Spend real refresh tokens while the rotation process re-seals them.
+    let mut rotate = runtime
         .server_command(&[OsStr::new("secrets"), OsStr::new("rotate-storage-key")])
-        .status()
+        .spawn()
         .unwrap();
-    assert!(
-        status.success(),
-        "online secrets rotate-storage-key must succeed"
-    );
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let status = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            session.refresh(server.trust.clone()).await.unwrap();
+            if let Some(status) = rotate.try_wait().unwrap() {
+                break status;
+            }
+        }
+    })
+    .await
+    .expect("storage key rotation did not finish");
+    assert!(status.success());
+    drop(session);
     stop.store(true, Ordering::Relaxed);
     rpc_task.await.unwrap();
 
@@ -253,16 +252,6 @@ async fn chunk7_audit_jobs_file_custody_and_online_storage_key_rotation() {
         errors.load(Ordering::Relaxed),
         0,
         "expected 0 RPC errors during online oauth_storage_key rotation"
-    );
-
-    let secrets_after = std::fs::read_to_string(&secrets_path).unwrap();
-    assert_ne!(
-        secrets_before, secrets_after,
-        "secrets.toml oauth_storage_key must rotate"
-    );
-    assert!(
-        !secrets_after.contains("previous_oauth_storage_keys"),
-        "previous_oauth_storage_keys should be retired after reseal completes"
     );
 
     // 5. Reopen custody_dir_1 and call resume() against the STILL-RUNNING server

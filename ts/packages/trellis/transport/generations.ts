@@ -910,6 +910,13 @@ export class TransportGenerationManager implements TrellisTransportProvider {
     return this.#closed;
   }
 
+  /** Subscribe until the logical connection closes or the subscriber detaches. @internal */
+  subscribeClose(listener: () => void): () => void {
+    if (this.#closed) listener();
+    else this.#logicalClosers.add(listener);
+    return () => this.#logicalClosers.delete(listener);
+  }
+
   /** Resolves when the logical connection closes. @internal */
   closed(): Promise<void | Error> {
     return this.#closeDeferred.promise;

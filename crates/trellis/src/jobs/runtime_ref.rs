@@ -7,7 +7,7 @@ use futures_util::{FutureExt, StreamExt};
 use crate::jobs::bindings::JobsQueueBinding;
 use crate::jobs::projection::{is_terminal, reduce_job_event};
 use crate::jobs::types::{Job, JobEvent, JobEventType};
-use crate::jobs::updates::{validate_update, JobUpdate, JobUpdateSchema};
+use crate::jobs::updates::{update_validator, validate_update, JobUpdate, JobUpdateSchema};
 use crate::jobs::JobsError;
 
 const JOBS_STREAM: &str = "JOBS";
@@ -139,6 +139,9 @@ impl NatsJobWaiter {
                 self.queue.queue_type
             )));
         }
+        let validator = std::sync::Arc::new(
+            update_validator(schema.json).map_err(|error| jobs_message(error.to_string()))?,
+        );
         let lifecycle_subject = format!("{}.{}.*", self.queue.publish_prefix, job_id);
         let lifecycle = self
             .nats
@@ -186,6 +189,7 @@ impl NatsJobWaiter {
             move |(mut lifecycle, mut updates, mut attempt, mut sequence, mut terminal)| {
                 let job_id = job_id.clone();
                 let queue_type = queue_type.clone();
+                let validator = validator.clone();
                 async move {
                     loop {
                         let message = if terminal {
@@ -249,7 +253,7 @@ impl NatsJobWaiter {
                                 (lifecycle, updates, attempt, sequence, true),
                             ));
                         };
-                        if let Err(error) = validate_update(schema.json, update_value) {
+                        if let Err(error) = validate_update(&validator, update_value) {
                             return Some((
                                 Err(jobs_message(error.to_string())),
                                 (lifecycle, updates, attempt, sequence, true),

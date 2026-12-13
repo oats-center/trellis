@@ -14,6 +14,15 @@ an export can import into another release than the one that wrote it, which
 a backup cannot do; [Exports, backups and releases](#exports-backups-and-releases)
 says which.
 
+Each deployment keeps its workspace. If an older export contains both
+additional workspaces and deployments but lacks their ownership information,
+the preview and import stop before writing anything. Create a new export on
+the source with a version that records deployment ownership.
+
+Export workspace roles and direct grants again with a version that records
+their workspace. Older records without workspace IDs import into the default
+workspace.
+
 The file carries:
 
 - users, with their IDs, usernames and password hashes, OIDC sign-ins and

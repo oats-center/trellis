@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::PgConnection;
 
-use super::policy::{apply_policy_in_transaction, PolicyMutation};
+use super::policy::{apply_workspace_policy, PolicyMutation};
+use super::postgres::DEFAULT_TENANT_ID;
 use super::postgres::{AuthError, Mutation, PgTx, PostgresAuthorizationStore};
 
 /// A user named by access records.
@@ -48,6 +49,8 @@ pub(super) struct SignIn {
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 pub(super) struct RoleRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) tenant_id: Option<String>,
     pub(super) role_id: String,
     pub(super) title: String,
     pub(super) description: String,
@@ -70,6 +73,8 @@ pub(super) struct Member {
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 pub(super) struct GrantRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) tenant_id: Option<String>,
     pub(super) user_id: String,
     pub(super) capability: String,
     pub(super) expires_at: Option<i64>,
@@ -109,8 +114,8 @@ pub(super) async fn read_access(
     apis: Option<&[String]>,
     now: i64,
 ) -> Result<AccessDocument, AuthError> {
-    let roles: Vec<(String, i64, String, String, bool)> = sqlx::query_as(
-        "SELECT r.role_id, r.identity_generation, r.title, r.description, r.assign_to_new_users \
+    let roles: Vec<(String, i64, String, String, bool, String)> = sqlx::query_as(
+        "SELECT r.role_id, r.identity_generation, r.title, r.description, r.assign_to_new_users, r.tenant_id \
          FROM trellis_platform.roles r \
          WHERE r.state = 'active' \
            AND ($1::TEXT[] IS NULL OR EXISTS ( \
@@ -131,7 +136,7 @@ pub(super) async fn read_access(
 
     let mut document = AccessDocument::default();
     let mut users = BTreeSet::new();
-    for (role_id, generation, title, description, new_users) in roles {
+    for (role_id, generation, title, description, new_users, tenant_id) in roles {
         let capabilities: Vec<String> = sqlx::query_scalar(
             "SELECT ci.capability_id \
              FROM trellis_platform.roles r \
@@ -174,6 +179,7 @@ pub(super) async fn read_access(
             .collect();
         users.extend(members.iter().map(|member| member.user_id.clone()));
         document.roles.push(RoleRecord {
+            tenant_id: (tenant_id != DEFAULT_TENANT_ID).then_some(tenant_id),
             role_id,
             title,
             description,
@@ -183,8 +189,8 @@ pub(super) async fn read_access(
         });
     }
 
-    let grant_rows: Vec<(String, String, Option<i64>)> = sqlx::query_as(
-        "SELECT d.principal_id, d.capability_id, d.expires_at \
+    let grant_rows: Vec<(String, String, Option<i64>, String)> = sqlx::query_as(
+        "SELECT d.principal_id, d.capability_id, d.expires_at, d.tenant_id \
          FROM trellis_platform.direct_capabilities d \
          JOIN trellis_platform.capability_identities ci \
            ON ci.tenant_id = d.capability_tenant_id \
@@ -203,7 +209,8 @@ pub(super) async fn read_access(
 
     document.grants = grant_rows
         .into_iter()
-        .map(|(user_id, capability, expires_at)| GrantRecord {
+        .map(|(user_id, capability, expires_at, tenant_id)| GrantRecord {
+            tenant_id: (tenant_id != DEFAULT_TENANT_ID).then_some(tenant_id),
             user_id,
             capability,
             expires_at,
@@ -427,12 +434,17 @@ pub(super) struct AccessOutcome {
     pub(super) skipped: Vec<Value>,
 }
 
-async fn capability_exists(conn: &mut PgConnection, capability: &str) -> Result<bool, AuthError> {
+async fn capability_exists(
+    conn: &mut PgConnection,
+    capability: &str,
+    workspace: &str,
+) -> Result<bool, AuthError> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM trellis_platform.capability_identities \
-         WHERE capability_id = $1 AND state = 'active')",
+         WHERE capability_id = $1 AND state = 'active' AND tenant_id IN ($2, 'system'))",
     )
     .bind(capability)
+    .bind(workspace)
     .fetch_one(conn)
     .await?)
 }
@@ -465,9 +477,10 @@ pub(super) async fn recreate(
         )),
     };
     for role in &access.roles {
+        let workspace = role.tenant_id.as_deref().unwrap_or(DEFAULT_TENANT_ID);
         let item = json!({ "kind": "role", "roleId": role.role_id, "role": role.title });
-        let existing: Option<(i64, String, String, Vec<String>, i64)> = sqlx::query_as(
-            "SELECT identity_generation, title, description, capability_ids, revision \
+        let existing: Option<(String, String, String, Vec<String>, i64)> = sqlx::query_as(
+            "SELECT tenant_id, title, description, capability_ids, revision \
              FROM trellis_platform.roles \
              WHERE role_id = $1 AND state = 'active'",
         )
@@ -476,7 +489,7 @@ pub(super) async fn recreate(
         .await?;
         let mut available = BTreeSet::new();
         for capability in &role.capabilities {
-            if capability_exists(tx.conn(), capability).await? {
+            if capability_exists(tx.conn(), capability, workspace).await? {
                 available.insert(capability.clone());
             } else {
                 outcome.skipped.push(json!({
@@ -491,10 +504,11 @@ pub(super) async fn recreate(
         let recreated = match existing {
             // The same role, found again: the same ID and name, and nothing
             // the record lacks. It gets what it is missing.
-            Some((_generation, title, description, held_ids, revision)) => {
+            Some((owner, title, description, held_ids, revision)) => {
                 let held: BTreeSet<String> = held_ids.into_iter().collect();
                 let recorded: BTreeSet<&String> = role.capabilities.iter().collect();
-                if title != role.title
+                if owner != workspace
+                    || title != role.title
                     || description != role.description
                     || held.iter().any(|capability| !recorded.contains(capability))
                 {
@@ -514,7 +528,7 @@ pub(super) async fn recreate(
                         description: role.description.clone(),
                         capabilities: held.union(&available).cloned().collect(),
                     };
-                    attempt_policy(tx, identity, &mutation, now)
+                    attempt_policy(tx, identity, &mutation, now, workspace)
                         .await?
                         .map(|_| true)
                 }
@@ -532,7 +546,7 @@ pub(super) async fn recreate(
                     capabilities: available.iter().cloned().collect(),
                 };
                 let step_result: Result<(), AuthError> = async {
-                    apply_policy_in_transaction(tx, identity, &mutation, now).await?;
+                    apply_workspace_policy(tx, identity, &mutation, now, workspace).await?;
                     if role.new_users {
                         sqlx::query(
                             "UPDATE trellis_platform.roles SET assign_to_new_users = TRUE \
@@ -603,7 +617,7 @@ pub(super) async fn recreate(
                             expected_revision: 0,
                             expires_at: member.expires_at,
                         };
-                        attempt_policy(tx, identity, &mutation, now)
+                        attempt_policy(tx, identity, &mutation, now, workspace)
                             .await?
                             .map(|_| true)
                     }
@@ -613,6 +627,7 @@ pub(super) async fn recreate(
         }
     }
     for grant in &access.grants {
+        let workspace = grant.tenant_id.as_deref().unwrap_or(DEFAULT_TENANT_ID);
         let mut item = json!({
             "kind": "grant",
             "capability": grant.capability,
@@ -623,7 +638,7 @@ pub(super) async fn recreate(
             Ok(_) if grant.expires_at.is_some_and(|deadline| deadline <= now) => {
                 Err("the grant had expired".to_owned())
             }
-            Ok(_) if !capability_exists(tx.conn(), &grant.capability).await? => {
+            Ok(_) if !capability_exists(tx.conn(), &grant.capability, workspace).await? => {
                 Err("the capability is not in this installation's catalog".to_owned())
             }
             Ok((principal, by)) => {
@@ -635,10 +650,11 @@ pub(super) async fn recreate(
                        ON ci.tenant_id = d.capability_tenant_id \
                       AND ci.capability_id = d.capability_id \
                       AND ci.identity_generation = d.capability_generation \
-                     WHERE d.principal_id = $1 AND d.capability_id = $2 AND ci.state = 'active')",
+                     WHERE d.principal_id = $1 AND d.capability_id = $2 AND d.tenant_id = $3 AND ci.state = 'active')",
                 )
                 .bind(&principal)
                 .bind(&grant.capability)
+                .bind(workspace)
                 .fetch_one(tx.conn())
                 .await?;
                 if held {
@@ -650,7 +666,7 @@ pub(super) async fn recreate(
                         expected_revision: 0,
                         expires_at: grant.expires_at,
                     };
-                    attempt_policy(tx, identity, &mutation, now)
+                    attempt_policy(tx, identity, &mutation, now, workspace)
                         .await?
                         .map(|_| true)
                 }
@@ -683,12 +699,13 @@ async fn attempt_policy(
     identity: &Mutation,
     mutation: &PolicyMutation,
     now: i64,
+    workspace: &str,
 ) -> Result<Result<u64, String>, AuthError> {
     let saved_wake = tx.wake;
     sqlx::query("SAVEPOINT access_record")
         .execute(tx.conn())
         .await?;
-    let result = apply_policy_in_transaction(tx, identity, mutation, now).await;
+    let result = apply_workspace_policy(tx, identity, mutation, now, workspace).await;
     finish_savepoint(tx, saved_wake, result).await
 }
 
@@ -758,11 +775,6 @@ async fn add_implied_consent(
     .await?;
     PostgresAuthorizationStore::require_platform_for(tx.conn(), &identity.actor, [capability])
         .await?;
-    if !capability_exists(tx.conn(), capability).await? {
-        return Err(AuthError::NotFound(format!(
-            "capability {capability} is not in this installation's catalog"
-        )));
-    }
     let row: Option<(String, serde_json::Value)> = sqlx::query_as(
         "SELECT tenant_id, implied_capabilities_json FROM trellis_platform.oauth_clients \
          WHERE client_id = $1 AND state != 'deleted'",
@@ -772,6 +784,11 @@ async fn add_implied_consent(
     .await?;
     let (tenant_id, implied_json) =
         row.ok_or_else(|| AuthError::NotFound(format!("no app {client_id} here")))?;
+    if !capability_exists(tx.conn(), capability, &tenant_id).await? {
+        return Err(AuthError::NotFound(format!(
+            "capability {capability} is not in this installation's catalog"
+        )));
+    }
     let mut implied: Vec<String> = serde_json::from_value(implied_json)?;
     if implied.iter().any(|held| held == capability) {
         return Ok(false);

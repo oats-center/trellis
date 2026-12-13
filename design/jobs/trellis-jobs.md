@@ -25,18 +25,26 @@ cron expression (`cron "0 2 * * *";`) with an optional IANA timezone
 nonexistent local times are skipped and fall-back ambiguous local times fire
 once on the first occurrence.
 
-Scheduled jobs are fired by the leader-elected `trellis-server` jobs scheduler
-(`OwnerGroup::Jobs`), which publishes standard `Created` events with
-`trigger.kind = "schedule"`, `trigger.scheduledAt`, and a deterministic
-`Nats-Msg-Id` slot key into the job's existing queue so failover never
-double-enqueues a tick. Services may still enqueue scheduled jobs manually.
+Each active scheduler can claim due rows with `FOR UPDATE SKIP LOCKED`.
+One PostgreSQL transaction advances the slot and records the pending publish.
+Unchanged bindings leave the schedule and its update time untouched. A changed
+binding is reconciled against the locked row and preserves operator overrides.
+
+A publisher leases due attempts for 30 seconds and sends a standard `Created`
+event with `trigger.kind = "schedule"`, `trigger.scheduledAt` and a deterministic
+`Nats-Msg-Id` for the slot. It deletes the pending row after JetStream
+acknowledges the publish. A failed attempt is deferred with bounded backoff.
+After a crash another scheduler can retry an expired lease. Broker deduplication
+applies within the stream's duplicate window. Services can still enqueue manually.
+
 Scheduled jobs may omit `payload` (serialized as `{}` on the wire and projected
 as unit/`undefined` in SDKs) or declare a `payload` type whose fields are all
 optional/defaulted or satisfied by a compile-time-validated literal
 `payload { ... };` inside `schedule`.
 
 Overlap (`overlap skip;` default, or `overlap queue;`) controls whether a tick
-is skipped while a previous scheduled run is still active. Misfire
+is skipped while a previous scheduled publication is pending or a scheduled run
+is projected as pending, active or retrying. Misfire
 (`misfire skip;` default, or `misfire coalesce;`) controls whether downtime
 across missed ticks advances directly to the next future tick or enqueues at
 most one catch-up run for the latest missed slot. Operators may inspect, pause,

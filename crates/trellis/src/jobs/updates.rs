@@ -62,10 +62,16 @@ pub enum JobUpdateError {
     Validation(String),
 }
 
-pub(crate) fn validate_update(schema_json: &str, update: &Value) -> Result<(), JobUpdateError> {
+pub(crate) fn update_validator(schema_json: &str) -> Result<jsonschema::Validator, JobUpdateError> {
     let schema: Value = serde_json::from_str(schema_json)?;
-    let validator = jsonschema::validator_for(&schema)
-        .map_err(|error| JobUpdateError::InvalidSchema(error.to_string()))?;
+    jsonschema::validator_for(&schema)
+        .map_err(|error| JobUpdateError::InvalidSchema(error.to_string()))
+}
+
+pub(crate) fn validate_update(
+    validator: &jsonschema::Validator,
+    update: &Value,
+) -> Result<(), JobUpdateError> {
     if let Some(error) = validator.iter_errors(update).next() {
         return Err(JobUpdateError::Validation(error.to_string()));
     }

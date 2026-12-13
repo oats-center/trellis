@@ -909,24 +909,43 @@ pub async fn run_with_stop(
             .and_then(|o| o.runtime_servers.as_deref()),
     )?;
     let leases = config.resolve_leases()?;
-    let trellis_nats = connect_nats(&nats, &nats.trellis_creds, || {
-        stop.as_ref().is_some_and(StopHandle::is_stopped)
+    // Register the OS shutdown signal before any listener becomes observable. A
+    // host can connect to a bound port immediately, so a SIGTERM delivered
+    // during startup must already stop the runtime cooperatively instead of
+    // terminating it with its leases held. One stop serves the whole process, so
+    // a signal is observed whether a group is serving or standing by.
+    let process_stop = StopHandle::new();
+    let mut signal = Box::pin(shutdown_or_stop(stop));
+    // The first poll registers the signal handlers. A stop the owner already
+    // requested completes it before the runtime starts anything.
+    let pending = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(Future::poll(signal.as_mut(), cx).is_pending())
     })
-    .await?;
+    .await;
+    if !pending {
+        tracing::info!("runtime stop requested before startup finished");
+        return Ok(());
+    }
+    let _signal = {
+        let process_stop = process_stop.clone();
+        AbortOnDropHandle::new(tokio::spawn(async move {
+            signal.await;
+            process_stop.stop();
+        }))
+    };
+    let trellis_nats = tokio::select! {
+        biased;
+        () = process_stop.stopped() => return Ok(()),
+        client = connect_nats(&nats, &nats.trellis_creds, || process_stop.is_stopped()) => client?,
+    };
     // Nothing is created or changed on the database or broker (migrations,
     // leases, streams) until PostgreSQL connectivity, version >= 17, built-in
     // compatibility, and broker identity are verified.
-    let startup_stop = stop.clone().unwrap_or_default();
     let pool = crate::storage::connect(&config).await?;
-    crate::platform::preflight_builtin_upgrades(&config, options.mode, &pool, &startup_stop)
+    crate::platform::preflight_builtin_upgrades(&config, options.mode, &pool, &process_stop)
         .await?;
-    let confirm_pool = options
-        .mode
-        .subsystems()
-        .contains(&SubsystemName::Platform)
-        .then_some(&pool);
-    if !crate::platform::confirm_broker(&config, confirm_pool, &trellis_nats, || {
-        stop.as_ref().is_some_and(StopHandle::is_stopped)
+    if !crate::platform::confirm_broker(&config, &pool, options.mode, &trellis_nats, || {
+        process_stop.is_stopped()
     })
     .await?
     {
@@ -960,7 +979,7 @@ pub async fn run_with_stop(
                 );
             }
         },
-        startup_stop.stopped(),
+        process_stop.stopped(),
     )
     .await
     {
@@ -973,31 +992,6 @@ pub async fn run_with_stop(
             trellis_runtime_support::Halted::Permanent(error)
             | trellis_runtime_support::Halted::Unusable(error),
         ) => return Err(error),
-    };
-    // Register the OS shutdown signal before any listener becomes observable. A
-    // host can connect to a bound port immediately, so a SIGTERM delivered
-    // during startup must already stop the runtime cooperatively instead of
-    // terminating it with its leases held. One stop serves the whole process, so
-    // a signal is observed whether a group is serving or standing by.
-    let process_stop = StopHandle::new();
-    let mut signal = Box::pin(shutdown_or_stop(stop));
-    // The first poll registers the signal handlers. A stop the owner already
-    // requested, during the connection or lease setup above, completes it, and
-    // the runtime returns before it starts anything.
-    let pending = std::future::poll_fn(|cx| {
-        std::task::Poll::Ready(Future::poll(signal.as_mut(), cx).is_pending())
-    })
-    .await;
-    if !pending {
-        tracing::info!("runtime stop requested before startup finished");
-        return Ok(());
-    }
-    let _signal = {
-        let process_stop = process_stop.clone();
-        AbortOnDropHandle::new(tokio::spawn(async move {
-            signal.await;
-            process_stop.stop();
-        }))
     };
     // Streams belong to the process, whichever groups it owns. Each subsystem
     // needs its streams, so a broker without room for one is waited out, as
@@ -1052,46 +1046,69 @@ pub async fn run_with_stop(
     }
     // Under a short startup bootstrap lease, apply PostgreSQL migrations for
     // this mode and bind the broker to the installation.
-    if crate::ownership::with_bootstrap_lease(
+    let Some(_tls_renewal) = crate::ownership::with_bootstrap_lease(
         &manager,
         "bootstrap.broker_reconcile",
-        &startup_stop,
+        &process_stop,
         || async {
             crate::storage::migrate_for_mode(&pool, options.mode).await?;
             if options.mode.subsystems().contains(&SubsystemName::Platform) {
                 crate::platform::bind_broker(&config, &pool, &trellis_nats).await?;
-                if let Some(ca_path) = config
-                    .tls
-                    .as_ref()
-                    .and_then(|tls| tls.generated_ca_certificate.as_deref())
-                {
-                    let keys = crate::platform::callout_keys(&config)?;
-                    let auth_store = crate::platform::auth::PostgresAuthorizationStore::open(
-                        pool.clone(),
-                        &config,
-                        keys.target_account(),
-                    )
-                    .await?;
-                    let tls_dir = ca_path.parent().unwrap_or(std::path::Path::new("."));
-                    crate::tls::sync_generated_tls_from_postgres(
-                        &auth_store,
-                        tls_dir,
-                        &crate::installation::generated_ca_name(&config),
-                        &crate::installation::generated_hosts(&config),
-                        time::Duration::days(7),
-                    )
-                    .await?;
-                }
             }
-            Ok(())
+            if let Some(ca_path) = config
+                .tls
+                .as_ref()
+                .and_then(|tls| tls.generated_ca_certificate.as_deref())
+            {
+                let keys = crate::platform::callout_keys(&config)?;
+                let auth_store = crate::platform::auth::PostgresAuthorizationStore::open(
+                    pool.clone(),
+                    &config,
+                    keys.target_account(),
+                )
+                .await?;
+                let tls_dir = ca_path
+                    .parent()
+                    .unwrap_or(std::path::Path::new("."))
+                    .to_owned();
+                let name = crate::installation::generated_ca_name(&config);
+                let hosts = crate::installation::generated_hosts(&config);
+                let renew_within =
+                    time::Duration::try_from(crate::installation::GENERATED_TLS_RENEW_WITHIN)
+                        .expect("TLS renewal window fits");
+                crate::tls::sync_generated_tls_from_postgres(
+                    &auth_store,
+                    &tls_dir,
+                    &name,
+                    &hosts,
+                    renew_within,
+                )
+                .await?;
+                return Ok(Some(AbortOnDropHandle::new(tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(12 * 60 * 60)).await;
+                        if let Err(error) = crate::tls::sync_generated_tls_from_postgres(
+                            &auth_store,
+                            &tls_dir,
+                            &name,
+                            &hosts,
+                            renew_within,
+                        )
+                        .await
+                        {
+                            tracing::error!(%error, "failed to synchronize generated TLS");
+                        }
+                    }
+                }))));
+            }
+            Ok(None)
         },
     )
     .await?
-    .is_none()
-    {
+    else {
         tracing::info!("runtime stop requested before startup finished");
         return Ok(());
-    }
+    };
     let listener = crate::bind_http_listener(&config).await?;
     let origin = url::Url::parse(&config.public_origin()).map_err(|error| {
         RuntimeError::Config(crate::ConfigError::InvalidPublicOrigin {
@@ -1470,7 +1487,7 @@ fn preserve_run_primary(
 }
 
 /// Bound on one built-in live provider's ordinary native bootstrap.
-const BUILTIN_LIVE_PROVIDER_CONNECT_TIMEOUT_MS: u64 = 35_000;
+pub(crate) const BUILTIN_LIVE_PROVIDER_CONNECT_TIMEOUT_MS: u64 = 35_000;
 /// First wait before a provider Auth could not admit tries again.
 const PROVIDER_RETRY_INITIAL: Duration = Duration::from_millis(250);
 /// Longest wait between a provider's attempts while Auth cannot admit it.

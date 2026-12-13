@@ -250,7 +250,6 @@ impl PostgresAuthorizationStore {
     /// Requires that `actor` holds `administration` either at installation (`system`)
     /// scope OR as a workspace-scoped entitlement in `tenant_id`.
     /// System-Only capabilities always require `system` scope.
-    #[cfg(test)]
     pub(crate) async fn require_tenant_administration(
         conn: &mut PgConnection,
         actor: &str,

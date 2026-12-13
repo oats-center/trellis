@@ -200,20 +200,8 @@ where
         INSERT INTO trellis_events.projection_checkpoints (tenant_id, metadata)
         VALUES ($1, $2)
         ON CONFLICT (tenant_id) DO UPDATE
-        SET metadata = jsonb_set(
-            trellis_events.projection_checkpoints.metadata,
-            '{observed_sequence}',
-            to_jsonb(
-                GREATEST(
-                    COALESCE(
-                        (trellis_events.projection_checkpoints.metadata->>'observed_sequence')::BIGINT,
-                        0
-                    ),
-                    $3
-                )::TEXT
-            ),
-            true
-        )
+        SET metadata = trellis_events.projection_checkpoints.metadata || EXCLUDED.metadata
+        WHERE COALESCE((trellis_events.projection_checkpoints.metadata->>'observed_sequence')::BIGINT, 0) < $3
         "#,
         tenant_id,
         initial,
@@ -228,27 +216,33 @@ where
 pub(crate) async fn advance_projected_through(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     tenant_id: &str,
+    mut through: u64,
 ) -> Result<(), EventsStoreError> {
-    let mut through = projected_through_sequence(&mut **tx, tenant_id).await?;
-    let sequences = sqlx::query_scalar!(
-        r#"
+    loop {
+        let sequences = sqlx::query_scalar!(
+            r#"
         SELECT stream_sequence
         FROM trellis_events.events
         WHERE tenant_id = $1 AND stream_sequence > $2
-        ORDER BY stream_sequence
+        ORDER BY stream_sequence LIMIT 512
         "#,
-        tenant_id,
-        sql_sequence(through)?,
-    )
-    .fetch_all(&mut **tx)
-    .await?;
+            tenant_id,
+            sql_sequence(through)?,
+        )
+        .fetch_all(&mut **tx)
+        .await?;
 
-    for sequence in sequences {
-        let sequence = u64_from_i64(sequence);
-        if sequence != through + 1 {
+        let count = sequences.len();
+        for sequence in sequences {
+            let sequence = u64_from_i64(sequence);
+            if sequence != through + 1 {
+                return set_projected_through_sequence(&mut **tx, tenant_id, through).await;
+            }
+            through = sequence;
+        }
+        if count < 512 {
             break;
         }
-        through = sequence;
     }
     set_projected_through_sequence(&mut **tx, tenant_id, through).await
 }
@@ -263,9 +257,8 @@ pub(crate) async fn record_missing_through(
         return Ok(());
     }
     mark_gap(tx, tenant_id, sequence.saturating_add(1)).await?;
-    set_projected_through_sequence(&mut **tx, tenant_id, sequence).await?;
     raise_observed(&mut **tx, tenant_id, sequence).await?;
-    advance_projected_through(tx, tenant_id).await
+    advance_projected_through(tx, tenant_id, sequence).await
 }
 
 /// Record that history is complete only from `complete_from` onward.

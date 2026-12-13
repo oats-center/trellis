@@ -1,0 +1,184 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT deployment_id, job_type, service, resource_id, publish_prefix,\n                    max_deliver, default_deadline_ms, default_cron, default_timezone,\n                    default_every_ms, overlap, misfire, payload_json, next_run_at_ms\n             FROM trellis_jobs.jobs_schedules WHERE tenant_id = $1 AND active",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "deployment_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "deployment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "job_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "job_type"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "service",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "service"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "resource_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "resource_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "publish_prefix",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "publish_prefix"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "max_deliver",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "max_deliver"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "default_deadline_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "default_deadline_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "default_cron",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "default_cron"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "default_timezone",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "default_timezone"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "default_every_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "default_every_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "overlap",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "overlap"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "misfire",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "misfire"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "payload_json",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "payload_json"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "next_run_at_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.jobs_schedules",
+            "name": "next_run_at_ms"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "6e01333729008fb8edc28d50682bd6f84e1bf009bedf0a98649c35719aab7746"
+}

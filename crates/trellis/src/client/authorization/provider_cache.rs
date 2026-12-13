@@ -2464,7 +2464,8 @@ impl AuthorizationOwner {
                 .await
                 {
                     Ok(Ok(material)) => Ok(material),
-                    _ => Err("verification material unavailable".into()),
+                    Ok(Err(error)) => Err(format!("could not verify {kind:?} material: {error}")),
+                    Err(_) => Err(format!("timed out resolving {kind:?} material")),
                 }
             })
             .await

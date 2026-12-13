@@ -327,7 +327,14 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
                 &input,
             )
             .map_err(rpc_error)?;
-            let req_tid = requested_tenant(None, &input.extra);
+            let owner = oauth
+                .deployment_owner(&input.deployment_id.to_string())
+                .await
+                .map_err(rpc_error)?;
+            if requested_tenant(None, &input.extra).is_some_and(|tid| tid != owner) {
+                return Err(rpc_error(AuthError::Denied));
+            }
+            let req_tid = Some(owner.as_str());
             let target = resolve_operator_tenant(
                 &store,
                 &oauth,
@@ -368,7 +375,14 @@ pub(crate) fn register_deployment_rpc<P: ParticipantDescriptor>(
                 requested_id(&input.deployment_id, DEPLOYMENT_KINDS).map_err(rpc_error)?;
             let now = crate::clock::unix_now();
             let active = input.identity_public_key.is_some();
-            let req_tid = requested_tenant(None, &input.extra);
+            let owner = oauth
+                .deployment_owner(&input.deployment_id.to_string())
+                .await
+                .map_err(rpc_error)?;
+            if requested_tenant(None, &input.extra).is_some_and(|tid| tid != owner) {
+                return Err(rpc_error(AuthError::Denied));
+            }
+            let req_tid = Some(owner.as_str());
             let target = resolve_operator_tenant(
                 &store,
                 &oauth,
@@ -540,7 +554,8 @@ fn create_deployment_in_tx<'a, 'tx>(
             .cloned()
             .collect();
         super::service_updates::require_sharing_acknowledged(
-            super::service_updates::shared_apis_of(tx.conn(), "", expected_apis).await?,
+            super::service_updates::shared_apis_of(tx.conn(), store.tenant_id(), "", expected_apis)
+                .await?,
             input.acknowledge_shared_apis,
         )?;
         super::service_updates::require_webhooks_acknowledged(
@@ -732,7 +747,13 @@ fn apply_deployment_in_tx<'a, 'tx>(
             .cloned()
             .collect();
         super::service_updates::require_sharing_acknowledged(
-            super::service_updates::shared_apis_of(tx.conn(), &deployment, new_apis).await?,
+            super::service_updates::shared_apis_of(
+                tx.conn(),
+                store.tenant_id(),
+                &deployment,
+                new_apis,
+            )
+            .await?,
             input.acknowledge_shared_apis,
         )?;
         let install_fut: std::pin::Pin<
@@ -1696,7 +1717,9 @@ pub(super) async fn accepted_api(
     .await?;
     let mut capabilities = Vec::with_capacity(cap_ids.len());
     for id in cap_ids {
-        capabilities.push(super::rpc_policy::read_capability(&mut *conn, &id).await?);
+        capabilities.push(
+            super::rpc_policy::read_capability(&mut *conn, &id, Some(&owner_tenant_id)).await?,
+        );
     }
     Ok(AuthAcceptedApi {
         api_id: api_id.to_owned().into(),

@@ -737,8 +737,25 @@ async fn a_stop_requested_during_startup_ends_the_runtime() {
         .connect(nats.server_urls())
         .await
         .unwrap();
-    let jetstream = async_nats::jetstream::new(client);
-    let bucket = config.resolve_leases().unwrap().bucket;
+    use futures_util::StreamExt as _;
+    let leases = config.resolve_leases().unwrap();
+    let manager = crate::leases::LeaseManager::open(
+        async_nats::jetstream::new(client.clone()),
+        &leases,
+        "first",
+    )
+    .await
+    .unwrap();
+    let key = "bootstrap.broker_reconcile";
+    let guard = manager
+        .acquire(crate::leases::LeaseKey::new(key))
+        .await
+        .unwrap();
+    let mut attempts = client
+        .subscribe(format!("$KV.{}.{key}", leases.bucket))
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
 
     let pid = std::fs::read_to_string(root.join("runtime/nats-server.pid")).unwrap();
     let signal = |signal: &str| {
@@ -779,19 +796,32 @@ async fn a_stop_requested_during_startup_ends_the_runtime() {
             })
             .unwrap()
             .unwrap();
-        let leases = jetstream.get_key_value(&bucket).await.unwrap();
-        for key in [
-            "platform.owner",
-            "jobs.owner",
-            "health.owner",
-            "events.owner",
-        ] {
-            assert!(
-                leases.get(key).await.unwrap().is_none(),
-                "stopped_before_start={stopped_before_start}: {key} stayed held after the runtime stopped"
-            );
-        }
     }
+
+    // Stop a running contender only once its attempt reaches JetStream.
+    let stop = crate::shutdown::StopHandle::new();
+    let contender = crate::run_with_stop(
+        crate::RuntimeOptions {
+            mode: crate::RuntimeMode::All,
+            config,
+            reset_admin: false,
+            nats_override: None,
+        },
+        Some(stop.clone()),
+    );
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(contender, async {
+            attempts.next().await.unwrap();
+            stop.stop();
+        })
+    })
+    .await
+    .expect("runtime did not stop while waiting for bootstrap ownership");
+    result.unwrap();
+    manager
+        .release(guard)
+        .await
+        .expect("contender disturbed the first holder");
 
     tokio::task::spawn_blocking(move || broker.stop().unwrap())
         .await

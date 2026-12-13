@@ -54,16 +54,14 @@ impl Webhooks {
         )
     }
 
-    async fn describe(&self, endpoint: &Endpoint) -> Result<serde_json::Value, ServerError> {
+    fn describe(
+        &self,
+        endpoint: &Endpoint,
+        summary: super::records::EndpointSummary,
+    ) -> serde_json::Value {
         let record = &endpoint.record;
         let definition = &record.definition;
-        let (deployment, name) = endpoint.key();
-        let matches = self
-            .inner
-            .records
-            .matches(&deployment, &name)
-            .await
-            .map_err(unexpected)?;
+        let super::records::EndpointSummary { matches, recent } = summary;
         // When a request that arrived under this field's current generation
         // last matched `key`; matches of other fields and earlier generations
         // never stand in.
@@ -94,13 +92,6 @@ impl Webhooks {
                 }));
             }
         }
-        let since = super::now_ms() - 86_400_000;
-        let recent = self
-            .inner
-            .records
-            .counts(&deployment, &name, since)
-            .await
-            .map_err(unexpected)?;
         let settings = &endpoint.settings;
         let previous_urls: Vec<_> = record
             .previous_urls
@@ -120,7 +111,7 @@ impl Webhooks {
             .into_iter()
             .map(|(outcome, count)| json!({"outcome": outcome, "count": count.to_string()}))
             .collect();
-        Ok(serde_json::json!({
+        serde_json::json!({
             "service": record.deployment_id,
             "endpoint": record.endpoint,
             "title": record.title,
@@ -148,7 +139,7 @@ impl Webhooks {
                 "intakeMaxBytes": settings.intake_max_bytes.to_string(),
             },
             "recent": recent,
-        }))
+        })
     }
 
     /// Verify a stored request of `service`'s `endpoint` again with the
@@ -161,7 +152,8 @@ impl Webhooks {
         attempt_id: &str,
     ) -> Result<serde_json::Value, ServerError> {
         let records = &self.inner.records;
-        let attempt = super::records::WebhookRecordsRepository::get_attempt(records, attempt_id)
+        let attempt = records
+            .get(attempt_id)
             .await
             .map_err(unexpected)?
             .filter(|attempt| attempt.service == service && attempt.endpoint == endpoint)
@@ -186,7 +178,7 @@ impl Webhooks {
         let outcome = verdict.outcome(true);
         self.count(&endpoint.record.endpoint, outcome.outcome);
         records
-            .set_outcome(attempt_id, outcome)
+            .set_outcome(attempt_id, &attempt.outcome, outcome)
             .await
             .map_err(unexpected)?;
         let attempt = records
@@ -254,6 +246,12 @@ pub(crate) fn register<P>(
                 "trellis.webhooks.v1:attempts.query",
             )?;
             let directory = webhooks.directory();
+            let mut summaries = webhooks
+                .inner
+                .records
+                .summaries(input.service.as_deref(), super::now_ms() - 86_400_000)
+                .await
+                .map_err(unexpected)?;
             let mut endpoints = Vec::new();
             for endpoint in directory.by_name.values() {
                 if input
@@ -263,7 +261,10 @@ pub(crate) fn register<P>(
                 {
                     continue;
                 }
-                endpoints.push(webhooks.describe(endpoint).await?);
+                endpoints.push(webhooks.describe(
+                    endpoint,
+                    summaries.remove(&endpoint.key()).unwrap_or_default(),
+                ));
             }
             wire(serde_json::json!({ "endpoints": endpoints }))
         }

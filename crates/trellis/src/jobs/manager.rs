@@ -1,7 +1,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,9 @@ use crate::jobs::types::{
     Job, JobConcurrency, JobContext, JobLineage, JobLogEntry, JobProgress, JobQueuePolicy,
     JobQueuePolicyOutcome, JobState, JobTrigger, JobTriggerKind, JobWaitEdge,
 };
-use crate::jobs::updates::{validate_update, JobUpdate, JobUpdateError, JobUpdateSchema};
+use crate::jobs::updates::{
+    update_validator, validate_update, JobUpdate, JobUpdateError, JobUpdateSchema,
+};
 
 type HeartbeatHook = Arc<dyn Fn() -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
 
@@ -217,6 +219,7 @@ pub enum TerminalPublishDecision {
 }
 
 struct JobManagerInner<P, M> {
+    update_validators: Mutex<std::collections::HashMap<&'static str, Arc<jsonschema::Validator>>>,
     publisher: P,
     bindings: JobsBinding,
     meta: Arc<M>,
@@ -244,6 +247,7 @@ impl<P, M> JobManager<P, M> {
     pub(crate) fn new_with_shared_meta(publisher: P, bindings: JobsBinding, meta: Arc<M>) -> Self {
         Self {
             inner: Arc::new(JobManagerInner {
+                update_validators: Mutex::default(),
                 publisher,
                 bindings,
                 meta,
@@ -262,6 +266,7 @@ impl<P, M> JobManager<P, M> {
     ) -> Self {
         Self {
             inner: Arc::new(JobManagerInner {
+                update_validators: Mutex::default(),
                 publisher,
                 bindings,
                 meta: Arc::new(meta),
@@ -1292,7 +1297,20 @@ where
             });
         }
         let update_value = serde_json::to_value(&update).map_err(JobUpdateError::Json)?;
-        validate_update(schema.json, &update_value)?;
+        let validator = {
+            let mut validators = self
+                .inner
+                .update_validators
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match validators.entry(schema.json) {
+                std::collections::hash_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    Arc::clone(entry.insert(Arc::new(update_validator(schema.json)?)))
+                }
+            }
+        };
+        validate_update(&validator, &update_value)?;
         let envelope = JobUpdate {
             job_id: job.id.clone(),
             attempt: job.tries,

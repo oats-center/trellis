@@ -14,9 +14,6 @@ use trellis_runtime_support::postgres::{
 use crate::dead_letters::DeadLetterTransition;
 
 mod queries;
-pub mod repository;
-
-pub use repository::EventsRepository;
 
 /// Embedded `sqlx` migrations for the `trellis_events` PostgreSQL schema.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -80,12 +77,6 @@ pub struct ProjectedEvent {
     pub payload_bytes: Vec<u8>,
     /// JSON object of message headers.
     pub headers_json: String,
-    /// Decoded JSON payload cache.
-    pub payload_json: Option<String>,
-    /// UTF-8 payload cache.
-    pub payload_text: Option<String>,
-    /// Decode error for non-text payloads.
-    pub decode_error: Option<String>,
     /// Projection timestamp.
     pub projected_at: String,
 }
@@ -186,6 +177,20 @@ impl EventsStoreError {
             Self::Postgres(error)
                 if classify_sqlx_error(error) == trellis_runtime_support::Failure::Transient
         )
+    }
+
+    /// Whether retrying this storage failure can never succeed.
+    pub(crate) fn is_permanent(&self) -> bool {
+        match self {
+            Self::Postgres(error) => trellis_runtime_support::postgres::sqlstate(error)
+                .as_deref()
+                .is_some_and(|code| code.starts_with("22") || code.starts_with("23")),
+            Self::EncodeJson { .. }
+            | Self::SequenceOutOfRange(_)
+            | Self::InvalidCursor
+            | Self::InvalidTimestamp(_)
+            | Self::ContradictoryDeadLetter { .. } => true,
+        }
     }
 }
 
@@ -379,11 +384,11 @@ impl EventsStore {
         queries::events::record_retention_gap(&self.pool, &self.tenant_id, sequence).await
     }
 
-    /// Query projected event rows and return `(rows, total)`.
+    /// Query projected event rows.
     pub async fn query_events(
         &self,
         filter: &EventsFilter,
-    ) -> Result<(Vec<Value>, u64), EventsStoreError> {
+    ) -> Result<Vec<Value>, EventsStoreError> {
         queries::events::query_events(&self.pool, &self.tenant_id, filter).await
     }
 
@@ -538,9 +543,6 @@ mod tests {
             traceparent: None,
             payload_bytes: b"{}".to_vec(),
             headers_json: "{}".to_string(),
-            payload_json: Some("{}".to_string()),
-            payload_text: Some("{}".to_string()),
-            decode_error: None,
             projected_at: "2026-01-01T00:00:00Z".to_string(),
         }
     }
@@ -606,7 +608,7 @@ mod tests {
             sort_direction: "desc".to_owned(),
             ..Default::default()
         };
-        let (mut first, _) = store.query_events(&filter).await.unwrap();
+        let mut first = store.query_events(&filter).await.unwrap();
         assert_eq!(
             first
                 .iter()
@@ -617,7 +619,7 @@ mod tests {
         first.pop();
         filter.after = Some((first[1]["eventTime"].as_str().unwrap().to_owned(), 3));
         store.insert_event(&event(5)).await.unwrap();
-        let (second, _) = store.query_events(&filter).await.unwrap();
+        let second = store.query_events(&filter).await.unwrap();
         assert_eq!(
             second
                 .iter()
@@ -641,7 +643,7 @@ mod tests {
             sort_direction: "desc".to_owned(),
             ..Default::default()
         };
-        let mut first = store.query_events(&filter).await.expect("first page").0;
+        let mut first = store.query_events(&filter).await.expect("first page");
         assert_eq!(
             first
                 .iter()
@@ -651,7 +653,7 @@ mod tests {
         );
         first.pop();
         filter.after = Some(("4".to_owned(), 2));
-        let second = store.query_events(&filter).await.expect("second page").0;
+        let second = store.query_events(&filter).await.expect("second page");
         assert_eq!(
             second
                 .iter()
@@ -681,8 +683,8 @@ mod tests {
                 limit: 100,
                 ..EventsFilter::default()
             };
-            let (rows, total) = store.query_events(&filter).await.expect("search events");
-            assert_eq!(total, 1);
+            let rows = store.query_events(&filter).await.expect("search events");
+            assert_eq!(rows.len(), 1);
             assert_eq!(rows[0]["streamSequence"], sequence);
         }
     }
@@ -710,7 +712,7 @@ mod tests {
             };
             let mut sequences = Vec::new();
             loop {
-                let (mut page, _) = store.query_events(&filter).await.expect("query page");
+                let mut page = store.query_events(&filter).await.expect("query page");
                 let has_next = page.len() > filter.limit as usize;
                 if has_next {
                     page.pop();
@@ -897,11 +899,11 @@ mod tests {
             limit: 100,
             ..EventsFilter::default()
         };
-        let (events, total) = store
+        let events = store
             .query_events(&filter)
             .await
             .expect("query included events");
-        assert_eq!(total, 1);
+        assert_eq!(events.len(), 1);
         assert_eq!(events[0]["ownerEventName"], "Created");
 
         let filter = EventsFilter {
@@ -909,12 +911,13 @@ mod tests {
             limit: 100,
             ..EventsFilter::default()
         };
-        let (_, total) = store
+        let events = store
             .query_events(&filter)
             .await
             .expect("query excluded events");
         assert_eq!(
-            total, 2,
+            events.len(),
+            2,
             "excluding a resolved type keeps unresolved events"
         );
 
@@ -950,11 +953,11 @@ mod tests {
             limit: 100,
             ..EventsFilter::default()
         };
-        let (_, total) = store
+        let events = store
             .query_events(&filter)
             .await
             .expect("query integrity exceptions");
-        assert_eq!(total, 2);
+        assert_eq!(events.len(), 2);
     }
 
     #[tokio::test]
@@ -1084,7 +1087,7 @@ mod tests {
     }
 
     async fn all_sequences(store: &EventsStore) -> Vec<u64> {
-        let (rows, _) = store
+        let rows = store
             .query_events(&EventsFilter {
                 limit: 100,
                 sort_field: "streamSequence".to_owned(),
@@ -1347,6 +1350,74 @@ mod tests {
         assert_eq!(
             store_b.diagnostics().await.unwrap()["eventProjectionSequence"],
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn nul_byte_and_unicode_nul_events_preserve_raw_bytes_and_do_not_wedge_projection() {
+        let (_pg, store) = test_store().await;
+
+        // 1. Valid UTF-8 JSON containing a \u0000 Unicode escape + NUL in a header.
+        let unicode_nul_bytes = br#"{"msg":"hello\u0000world"}"#.to_vec();
+        let mut ev1 = event(1);
+        ev1.event_id = Some("EV_NUL\0_1".to_owned());
+        ev1.headers_json = serde_json::json!({ "X-Custom": ["a\0b"] }).to_string();
+        ev1.payload_bytes = unicode_nul_bytes.clone();
+
+        // 2. Raw 0x00 byte inside UTF-8 payload.
+        let raw_nul_bytes = b"hello\x00world".to_vec();
+        let mut ev2 = event(2);
+        ev2.payload_bytes = raw_nul_bytes.clone();
+
+        // 3. Normal subsequent valid JSON event.
+        let ev3 = event(3);
+
+        store
+            .insert_event(&ev1)
+            .await
+            .expect("insert event with \\u0000 JSON and NUL header");
+        store
+            .insert_event(&ev2)
+            .await
+            .expect("insert event with raw 0x00 payload");
+        store
+            .insert_event(&ev3)
+            .await
+            .expect("insert subsequent valid event");
+
+        assert_eq!(all_sequences(&store).await, vec![1, 2, 3]);
+        assert_eq!(
+            store.diagnostics().await.unwrap()["eventProjectionSequence"],
+            3
+        );
+
+        // Raw payload bytes must be preserved verbatim for both NUL-containing events.
+        let inspected1 = store
+            .inspect_event(None, Some(1))
+            .await
+            .expect("inspect event 1")
+            .expect("event 1 exists");
+        assert_eq!(
+            base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                inspected1["event"]["payload"].as_str().unwrap(),
+            )
+            .unwrap(),
+            unicode_nul_bytes
+        );
+
+        let inspected2 = store
+            .inspect_event(None, Some(2))
+            .await
+            .expect("inspect event 2")
+            .expect("event 2 exists");
+        assert_eq!(
+            base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                inspected2["event"]["payload"].as_str().unwrap(),
+            )
+            .unwrap(),
+            raw_nul_bytes
         );
     }
 }

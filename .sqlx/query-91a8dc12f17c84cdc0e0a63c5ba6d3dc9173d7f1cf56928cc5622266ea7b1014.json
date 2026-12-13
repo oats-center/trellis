@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT COUNT(*) FILTER (WHERE state = 'pending') AS \"ready!\",\n                   MIN(queue_age_anchor_nanos) FILTER (WHERE state = 'pending') AS oldest_anchor,\n                   COUNT(*) FILTER (WHERE state = 'retry') AS \"waiting_retry!\",\n                   COUNT(*) FILTER (WHERE state = 'dead') AS \"dead!\"\n            FROM trellis_jobs.jobs_projection\n            WHERE tenant_id = $1 AND state IN ('pending','retry','dead')\n              AND (state <> 'pending' OR (queue_age_anchor_nanos <= $2\n                   AND (deadline_nanos IS NULL OR deadline_nanos > $2)))\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ready!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "oldest_anchor",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "waiting_retry!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "dead!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "91a8dc12f17c84cdc0e0a63c5ba6d3dc9173d7f1cf56928cc5622266ea7b1014"
+}

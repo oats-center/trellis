@@ -14,7 +14,7 @@ use runtime_trellis::participants::runtime_trellis_operation_provider::Participa
 use serde_json::{json, Value};
 use trellis_rs::auth::{discover_native_oauth, NativeCredentialScope, NativeOAuthClient};
 use trellis_rs::client::UserConnectOptions;
-use trellis_rs::generated::Client;
+use trellis_rs::generated::{Client, ParticipantDescriptor as _};
 use trellis_rs::jobs::JobProcessError;
 use trellis_rs::service::ServiceConnectOptions;
 use trellis_runtime_apis::apis::trellis_auth_v1;
@@ -177,7 +177,8 @@ async fn administrator(runtime: &mut TrellisTestRuntime) -> trellis_auth_v1::Cli
                 "trellis.auth.v1:users.manage",
                 "trellis.auth.v1:accounts.manage",
                 "trellis.auth.v1:roles.manage",
-                "trellis.auth.v1:clients.manage"
+                "trellis.auth.v1:clients.manage",
+                "trellis.auth.v1:platform.manage"
             ],
             "optional": []
         }]))
@@ -221,6 +222,45 @@ async fn jetstream(runtime: &TrellisTestRuntime) -> async_nats::jetstream::Conte
     .await
     .unwrap();
     async_nats::jetstream::new(nats)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clearing_the_default_workspace_quota_removes_the_live_broker_limit() {
+    let mut runtime = TrellisTestRuntime::builder().start().await.unwrap();
+    let admin = administrator(&mut runtime).await;
+    let broker = jetstream(&runtime).await;
+    let original = broker.query_account().await.unwrap().limits.max_streams;
+    let mut tenant = admin
+        .tenants_get(&wire(json!({"tenantId":"default"})))
+        .await
+        .unwrap()
+        .tenant;
+    for (quotas, expected) in [
+        (json!({"maxStreams": "1234"}), Some(1234)),
+        (json!({}), original),
+    ] {
+        tenant = admin
+            .tenants_update(&wire(json!({
+                "tenantId": "default",
+                "title": tenant.title,
+                "description": tenant.description,
+                "expectedRevision": tenant.revision,
+                "quotas": quotas,
+                "idempotencyKey": key(),
+            })))
+            .await
+            .unwrap()
+            .tenant;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while broker.query_account().await.unwrap().limits.max_streams != expected {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("JetStream did not adopt stream limit {expected:?}"));
+    }
+    drop(admin);
+    runtime.shutdown().await.unwrap();
 }
 
 /// The names of the streams `jetstream` has.
@@ -492,17 +532,12 @@ fn framed(header: &[u8], entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     content
 }
 
-/// The installation export `file` with `change` made to the JSON document
-/// `document` of `deployment`'s bundle, whose manifest then lists it as it
-/// is, written to `out` under the same passphrase.
-fn changed_bundle(
+/// Rewrite an older or damaged export under the original passphrase.
+fn changed_export(
     file: &std::path::Path,
-    deployment: &str,
-    document: &str,
-    change: impl FnOnce(&mut Value),
     out: &std::path::Path,
+    change: impl FnOnce(&mut [(String, Vec<u8>)]),
 ) {
-    use sha2::Digest as _;
     use std::io::Read as _;
     use trellis_bootstrap::envelope::{Decryptor, Encryptor, INSTALLATION};
     let mut content = Vec::new();
@@ -515,34 +550,7 @@ fn changed_bundle(
     .read_to_end(&mut content)
     .unwrap();
     let mut installation = entries(&content);
-    let (_, bundle) = installation
-        .iter_mut()
-        .find(|(name, _)| *name == format!("deployments/{deployment}.bundle"))
-        .expect("the deployment's bundle");
-    let mut parts = entries(bundle);
-    let (_, bytes) = parts.iter_mut().find(|(name, _)| name == document).unwrap();
-    let mut value: Value = serde_json::from_slice(bytes).unwrap();
-    change(&mut value);
-    *bytes = serde_json::to_vec(&value).unwrap();
-    let listed: Vec<Value> = parts
-        .iter()
-        .filter(|(name, _)| name != "manifest.json")
-        .map(|(name, bytes)| {
-            let sha256: String = sha2::Sha256::digest(bytes)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            json!({ "name": name, "size": bytes.len(), "sha256": sha256 })
-        })
-        .collect();
-    let (_, manifest) = parts
-        .iter_mut()
-        .find(|(name, _)| name == "manifest.json")
-        .unwrap();
-    let mut value: Value = serde_json::from_slice(manifest).unwrap();
-    value["entries"] = Value::Array(listed);
-    *manifest = serde_json::to_vec(&value).unwrap();
-    *bundle = framed(&bundle[..20], &parts);
+    change(&mut installation);
     let mut sealed = Encryptor::new(Vec::new(), INSTALLATION, PASSPHRASE).unwrap();
     sealed
         .write(&framed(&content[..20], &installation))
@@ -593,13 +601,40 @@ async fn a_waiting_deployment_finishes_only_from_its_own_bundle() {
     // The same export with a bundle for the deployment that an import
     // refuses: the deployment is in a state there is no such thing as.
     let refused = source.workdir().join("refused.trellis-installation");
-    changed_bundle(
-        &file,
-        &deployment,
-        "deployment.json",
-        |document| document["state"] = json!("retired"),
-        &refused,
-    );
+    changed_export(&file, &refused, |installation| {
+        use sha2::Digest as _;
+        let (_, bundle) = installation
+            .iter_mut()
+            .find(|(name, _)| *name == format!("deployments/{deployment}.bundle"))
+            .expect("the deployment's bundle");
+        let mut parts = entries(bundle);
+        let (_, bytes) = parts
+            .iter_mut()
+            .find(|(name, _)| name == "deployment.json")
+            .unwrap();
+        let mut value: Value = serde_json::from_slice(bytes).unwrap();
+        value["state"] = json!("retired");
+        *bytes = serde_json::to_vec(&value).unwrap();
+        let listed: Vec<Value> = parts
+            .iter()
+            .filter(|(name, _)| name != "manifest.json")
+            .map(|(name, bytes)| {
+                let sha256: String = sha2::Sha256::digest(bytes)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                json!({ "name": name, "size": bytes.len(), "sha256": sha256 })
+            })
+            .collect();
+        let (_, manifest) = parts
+            .iter_mut()
+            .find(|(name, _)| name == "manifest.json")
+            .unwrap();
+        let mut value: Value = serde_json::from_slice(manifest).unwrap();
+        value["entries"] = Value::Array(listed);
+        *manifest = serde_json::to_vec(&value).unwrap();
+        *bundle = framed(&bundle[..20], &parts);
+    });
 
     let first = target
         .import_installation(&file, PASSPHRASE, InstallationImport::Apply, Some(&source))
@@ -891,7 +926,7 @@ async fn deployment_state(admin: &trellis_auth_v1::Client, deployment: &str) -> 
 /// installation moves: the new installation has it disabled, and its data
 /// waits, as the import reports, until someone enables it there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_disabled_deployment_stays_disabled_when_it_moves() {
+async fn moving_deployments_keeps_each_workspace_and_disabled_state() {
     let mut source = TrellisTestRuntime::builder().start().await.unwrap();
     let mut target = TrellisTestRuntime::builder().start().await.unwrap();
     let service = source
@@ -900,6 +935,23 @@ async fn a_disabled_deployment_stays_disabled_when_it_moves() {
         .unwrap();
     let deployment = service.deployment_id().to_owned();
     let admin = administrator(&mut source).await;
+    admin
+        .tenants_create(&wire(json!({
+            "tenantId":"staging", "title":"Staging", "idempotencyKey":key()
+        })))
+        .await
+        .unwrap();
+    let scoped = admin
+        .deployments_create(&wire(json!({
+            "title":"Workspace service", "kind":"service", "tenantId":"staging",
+            "participantId":Moving::ID, "packageEvidence":Moving::package_evidence(),
+            "acknowledgeSharedApis":true, "idempotencyKey":key()
+        })))
+        .await
+        .unwrap()
+        .deployment
+        .deployment_id
+        .to_string();
     let current = admin
         .deployments_get(&wire(json!({ "deploymentId": deployment })))
         .await
@@ -920,12 +972,38 @@ async fn a_disabled_deployment_stays_disabled_when_it_moves() {
         .await
         .unwrap();
 
+    // An earlier archive with two workspaces has no safe default for either
+    // deployment. Refusing it must leave both IDs available for the full import.
+    let ambiguous = source.workdir().join("ambiguous.trellis-installation");
+    changed_export(&file, &ambiguous, |entries| {
+        let (_, bytes) = entries
+            .iter_mut()
+            .find(|(name, _)| name == "meta.json")
+            .unwrap();
+        let mut meta: Value = serde_json::from_slice(bytes).unwrap();
+        meta.as_object_mut().unwrap().remove("deploymentTenants");
+        *bytes = serde_json::to_vec(&meta).unwrap();
+    });
+    assert!(target
+        .import_installation(
+            &ambiguous,
+            PASSPHRASE,
+            InstallationImport::Apply,
+            Some(&source)
+        )
+        .await
+        .is_err());
+
     // The preview already knows the deployment's data will wait: it reports
     // the same step the import does, without loading anything.
     let preview = target
         .import_installation(&file, PASSPHRASE, InstallationImport::Check, None)
         .await
         .unwrap();
+    assert!(
+        listed(&preview["import"], "created", "deployment", &scoped),
+        "{preview}"
+    );
     let previewed = pending_reason(&preview["import"], "deploymentData", &deployment);
     assert!(previewed.is_some(), "{preview}");
 
@@ -945,6 +1023,14 @@ async fn a_disabled_deployment_stays_disabled_when_it_moves() {
     );
     let admin = administrator(&mut target).await;
     assert_eq!(deployment_state(&admin, &deployment).await, "disabled");
+    let moved = admin
+        .deployments_get(&wire(json!({"deploymentId":scoped})))
+        .await
+        .unwrap();
+    assert_eq!(
+        moved.deployment.tenant_id.as_ref().map(|id| id.as_ref()),
+        Some("staging")
+    );
     drop(admin);
 
     target.shutdown().await.unwrap();

@@ -347,6 +347,32 @@ pub(crate) fn register_user_provider_rpc<P: ParticipantDescriptor>(
             .map_err(rpc_error)
         }
     });
+    let claims = Arc::clone(&engine);
+    provider.register_account_flows_claim(move |context, input| {
+        let engine = Arc::clone(&claims);
+        async move {
+            let _ = caller(&context, None).map_err(rpc_error)?;
+            let flow_id = input.flow_id.trim();
+            if flow_id.is_empty() {
+                return Err(rpc_error(AuthError::Invalid(
+                    "flowId must not be empty".into(),
+                )));
+            }
+            let token = super::oauth::account::claim_delivery_token(
+                engine.server.store(),
+                flow_id,
+                crate::clock::unix_now(),
+            )
+            .await
+            .map_err(rpc_error)?;
+            Ok(
+                trellis_runtime_apis::__types::trellis::AuthAccountFlowClaimResponse {
+                    token,
+                    extra: Default::default(),
+                },
+            )
+        }
+    });
     let links = Arc::clone(&engine);
     provider.register_users_identity_link_create(move |context, input| {
         let engine = Arc::clone(&links);

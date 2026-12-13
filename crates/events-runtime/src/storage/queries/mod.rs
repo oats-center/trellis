@@ -23,3 +23,47 @@ pub(crate) fn timestamp_nanos(value: &str) -> Result<i64, EventsStoreError> {
         .unix_timestamp_nanos();
     i64::try_from(nanos).map_err(|_| EventsStoreError::InvalidTimestamp(value.to_owned()))
 }
+
+/// Replaces NUL bytes (`\0`) that PostgreSQL `TEXT` rejects (SQLSTATE `22021`).
+pub(crate) fn sanitize_pg_text(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.contains('\0') {
+        std::borrow::Cow::Owned(value.replace('\0', "\u{FFFD}"))
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
+/// Replaces NUL characters (`\u0000`) inside JSON strings and object keys that
+/// PostgreSQL `JSONB` rejects (SQLSTATE `22P05`).
+pub(crate) fn sanitize_pg_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => {
+            if s.contains('\0') {
+                *s = s.replace('\0', "\u{FFFD}");
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                sanitize_pg_json(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let has_nul_key = map.keys().any(|key| key.contains('\0'));
+            if has_nul_key {
+                let old = std::mem::take(map);
+                for (mut key, mut val) in old {
+                    if key.contains('\0') {
+                        key = key.replace('\0', "\u{FFFD}");
+                    }
+                    sanitize_pg_json(&mut val);
+                    map.insert(key, val);
+                }
+            } else {
+                for val in map.values_mut() {
+                    sanitize_pg_json(val);
+                }
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}

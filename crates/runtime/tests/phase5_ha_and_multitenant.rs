@@ -347,6 +347,30 @@ async fn two_replica_active_active_ha_shared_tls_dpop_failover_and_reseal() {
         .await
         .expect("Replica A should acquire projector.jobs.default lease");
 
+    // A split role must reject a different PostgreSQL database even if the
+    // instance ID and broker credentials are correct.
+    let other = trellis_local_postgres::test_harness::TestPostgres::new().await;
+    let mut wrong = config_a.clone();
+    wrong.storage.as_mut().unwrap().url = other.url().to_string();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        trellis_runtime::run_with_stop(
+            RuntimeOptions {
+                mode: RuntimeMode::Jobs,
+                config: wrong,
+                reset_admin: false,
+                nats_override: None,
+            },
+            Some(trellis_runtime::shutdown::StopHandle::new()),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(RuntimeError::BrokerIdentity(_))),
+        "{result:?}"
+    );
+
     // Prepare Replica B in a completely separate data directory sharing the same DB,
     // NATS server, `secrets.toml`, and `public_origin`, listening on `port_b`.
     let replica_b_root = root.join("replica-b");
@@ -526,6 +550,25 @@ async fn two_replica_active_active_ha_shared_tls_dpop_failover_and_reseal() {
     //    unseals TLS + OAuth secrets cleanly using ONLY the new key.
     stop_runtime(stop_b, runtime_b).await;
 
+    // Give the next replica a real near-expiry leaf under A's CA, keeping
+    // the key that is already sealed in PostgreSQL. The HTTPS client still
+    // trusts only A's original CA.
+    let tls = paths_a.data.join("tls");
+    let issuer = rcgen::Issuer::from_ca_cert_pem(
+        &std::fs::read_to_string(tls.join("ca.crt")).unwrap(),
+        rcgen::KeyPair::from_pem(&std::fs::read_to_string(tls.join("ca.key")).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let leaf_key =
+        rcgen::KeyPair::from_pem(&std::fs::read_to_string(tls.join("trellis.key")).unwrap())
+            .unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+    params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(1);
+    let expiry = params.not_after.unix_timestamp();
+    let short = params.signed_by(&leaf_key, &issuer).unwrap();
+    sqlx::query("UPDATE trellis_platform.installation SET leaf_certificate_pem = $1, tls_leaf_not_after = $2 WHERE id = 1")
+        .bind(short.pem()).bind(expiry).execute(pg.pool()).await.unwrap();
+
     let secrets_path = config_dir.join(SECRETS_FILE);
     let mut secrets = Secrets::load(&secrets_path).unwrap();
     let old_key = secrets
@@ -572,8 +615,7 @@ async fn two_replica_active_active_ha_shared_tls_dpop_failover_and_reseal() {
 
     let (stop_c, runtime_c) = start_runtime(&config_c, RuntimeMode::All, &ready_b_url, &http).await;
 
-    // Verify Replica C serves the exact same CA-signed TLS cert (unsealed with
-    // the new key) and answers OAuth discovery cleanly.
+    // Confirm that the replica renewed the leaf and still answers OAuth discovery.
     let discovery = http
         .get(format!(
             "https://127.0.0.1:{port_b}/.well-known/oauth-authorization-server"
@@ -583,6 +625,14 @@ async fn two_replica_active_active_ha_shared_tls_dpop_failover_and_reseal() {
         .await
         .expect("Replica C OAuth discovery after reseal");
     assert_eq!(discovery.status(), reqwest::StatusCode::OK);
+    let renewed = discovery
+        .extensions()
+        .get::<reqwest::tls::TlsInfo>()
+        .unwrap()
+        .peer_certificate()
+        .unwrap();
+    assert_ne!(renewed, short.der().as_ref());
+    assert_ne!(renewed, leaf_der_a.as_slice());
     let doc: serde_json::Value = discovery.json().await.unwrap();
     assert_eq!(doc["issuer"], public_origin);
 

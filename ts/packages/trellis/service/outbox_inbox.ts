@@ -259,7 +259,7 @@ export function createPostgresOutboxSchema(
   const sqlTables = validateSqlOutboxTables(tables);
   return [
     `CREATE TABLE IF NOT EXISTS ${sqlTables.outbox} (id text PRIMARY KEY, kind text NOT NULL, name text NOT NULL, subject text NOT NULL, payload text NOT NULL, headers jsonb NOT NULL, state text NOT NULL, attempts integer NOT NULL, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL, next_attempt_at timestamptz, last_error text, outcome jsonb)`,
-    `CREATE INDEX IF NOT EXISTS ${sqlTables.outbox}_due_idx ON ${sqlTables.outbox} (state, next_attempt_at)`,
+    `CREATE INDEX IF NOT EXISTS ${sqlTables.outbox}_unfinished_idx ON ${sqlTables.outbox} (created_at) WHERE state <> 'dispatched'`,
     `CREATE TABLE IF NOT EXISTS ${sqlTables.inbox} (message_id text PRIMARY KEY, received_at timestamptz NOT NULL)`,
   ];
 }
@@ -439,6 +439,7 @@ export class SqlOutboxRepository implements OutboxRepository {
 
   readonly executor: SqlExecutor;
   readonly dialect: SqlDialect;
+  readonly #columns: string;
 
   constructor(
     executor: SqlExecutor,
@@ -448,6 +449,11 @@ export class SqlOutboxRepository implements OutboxRepository {
     this.executor = executor;
     this.dialect = dialect;
     this.tables = validateSqlOutboxTables(tables);
+    // A driver may already decode jsonb. Request text so a JSON string
+    // outcome passes through JSON.parse exactly once.
+    this.#columns =
+      "id, kind, name, subject, payload, headers, state, attempts, created_at, updated_at, next_attempt_at, last_error, " +
+      (dialect === "postgres" ? "outcome::text AS outcome" : "outcome");
   }
 
   async enqueue(record: PreparedOutboxRecord): Promise<OutboxMessage> {
@@ -473,7 +479,7 @@ export class SqlOutboxRepository implements OutboxRepository {
       `INSERT INTO ${this.tables.outbox} (id, kind, name, subject, payload, headers, state, attempts, created_at, updated_at, next_attempt_at, last_error, outcome) VALUES (${placeholders(
         this.dialect,
         13,
-      )}) ${conflict} RETURNING *`,
+      )}) ${conflict} RETURNING ${this.#columns}`,
       [
         message.id,
         message.kind,
@@ -499,7 +505,7 @@ export class SqlOutboxRepository implements OutboxRepository {
 
   async get(id: string): Promise<OutboxMessage | undefined> {
     const rows = await this.executor.query(
-      `SELECT id, kind, name, subject, payload, headers, state, attempts, created_at, updated_at, next_attempt_at, last_error, outcome FROM ${this.tables.outbox} WHERE id = ${placeholder(
+      `SELECT ${this.#columns} FROM ${this.tables.outbox} WHERE id = ${placeholder(
         this.dialect,
         1,
       )} LIMIT 1`,
@@ -517,23 +523,19 @@ export class SqlOutboxRepository implements OutboxRepository {
         this.dialect,
         2,
       )}, next_attempt_at = ${placeholder(this.dialect, 3)} WHERE id IN (
-        SELECT id FROM ${this.tables.outbox} WHERE state != ${placeholder(
-          this.dialect,
-          4,
-        )}
+        SELECT id FROM ${this.tables.outbox} WHERE state <> 'dispatched'
         AND (next_attempt_at IS NULL OR next_attempt_at <= ${placeholder(
           this.dialect,
-          5,
+          4,
         )})
-        ORDER BY created_at LIMIT ${placeholder(this.dialect, 6)}${
+        ORDER BY created_at LIMIT ${placeholder(this.dialect, 5)}${
           this.dialect === "postgres" ? " FOR UPDATE SKIP LOCKED" : ""
         }
-      ) RETURNING *`,
+      ) RETURNING ${this.#columns}`,
       [
         "claimed",
         now.toISOString(),
         new Date(now.getTime() + outboxClaimMs).toISOString(),
-        "dispatched",
         now.toISOString(),
         Math.max(0, limit),
       ],
@@ -1141,6 +1143,11 @@ function assertOutboxIdentity(
   }
 }
 
+function timestampField(row: SqlRow, field: string): string {
+  const value = row[field];
+  return value instanceof Date ? value.toISOString() : stringField(row, field);
+}
+
 function rowToOutboxMessage(row: SqlRow): OutboxMessage {
   return {
     id: stringField(row, "id"),
@@ -1151,9 +1158,12 @@ function rowToOutboxMessage(row: SqlRow): OutboxMessage {
     headers: parseHeaders(row["headers"]),
     state: stateField(row, "state"),
     attempts: numberField(row, "attempts"),
-    createdAt: stringField(row, "created_at"),
-    updatedAt: stringField(row, "updated_at"),
-    nextAttemptAt: optionalStringField(row, "next_attempt_at"),
+    createdAt: timestampField(row, "created_at"),
+    updatedAt: timestampField(row, "updated_at"),
+    nextAttemptAt:
+      row["next_attempt_at"] == null
+        ? undefined
+        : timestampField(row, "next_attempt_at"),
     lastError: optionalStringField(row, "last_error"),
     outcome: parseOutcome(row["outcome"]),
   };

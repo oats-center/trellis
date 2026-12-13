@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT instance_id FROM trellis_health.health_latest\n             WHERE tenant_id=$1 AND participant_kind=$2 AND contract_id=$3\n               AND ($4::text[] IS NULL OR instance_id = ANY($4))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "instance_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_latest",
+            "name": "instance_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "721b50b38352e3aceb28834729cef673bc63b9399349d769ee78069f73430281"
+}

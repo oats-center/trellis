@@ -24,9 +24,17 @@ import {
   participants,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { participants as laterParticipants } from "../../integration/fixtures/runtime-pinned/packages/runtime-trellis/index.js";
-import { apis as adminApis } from "../packages/trellis-testkit/trellis/index.js";
+import {
+  apis as adminApis,
+  types,
+} from "../packages/trellis-testkit/trellis/index.js";
+import {
+  execPostgresSql,
+  queryPostgresJson,
+} from "../packages/trellis-testkit/src/postgres.ts";
 import { withTrellisRuntime } from "./_support/runtime.ts";
-import { newId } from "@oatscenter/trellis";
+import { generateSessionSeed } from "../packages/trellis-testkit/src/auth/random.ts";
+import { createAuth, newId } from "@oatscenter/trellis";
 
 const participant = participants.WebhookService.participant;
 type Runtime = Parameters<Parameters<typeof withTrellisRuntime>[0]>[0];
@@ -85,7 +93,7 @@ async function configure(
   runtime: Runtime,
   deploymentId: string,
   change: {
-    values?: { relayRanges: string[] };
+    values?: { relayRanges: string[]; partnerUser?: string };
     secrets?: Record<string, string>;
     unset?: string[];
   },
@@ -100,24 +108,15 @@ async function configure(
   });
 }
 
-/**
- * Give `endpoint` a 5-second change overlap, and return how to read what it
- * reports about one of its secrets.
- */
-async function shortOverlap(
+/** Exercise natural expiry and revision deletion independently on the live endpoint. */
+function secretRotation(
   runtime: Runtime,
   deploymentId: string,
   endpoint: string,
+  secret: string,
 ) {
-  await runtime.callAdminRpc("authWebhooksUpdate", {
-    deploymentId: codecs.ulid.decode(deploymentId),
-    endpoint,
-    change: "set",
-    setting: "rotationOverlap",
-    value: 5_000n,
-    idempotencyKey: newId("idempotencyKey"),
-  });
-  const report = async (secret: string) => {
+  const target = { deploymentId: codecs.ulid.decode(deploymentId) };
+  const status = async () => {
     const { endpoints } = await runtime.callAdminRpc("webhooksEndpointsList", {
       service: deploymentId,
     });
@@ -125,14 +124,43 @@ async function shortOverlap(
     const reported = found.secrets.find((entry) => entry.name === secret)!;
     return {
       overlapMs: found.settings.rotationOverlapMs,
-      isSet: reported.isSet,
-      overlap: reported.previousAcceptedUntil !== null,
+      until: reported.previousAcceptedUntil,
     };
   };
-  await runtime.waitFor(
-    async () => (await report("relaySigning")).overlapMs === 5_000n,
-  );
-  return report;
+  const waitForEnd = () =>
+    runtime.waitFor(async () => (await status()).until === null);
+  return {
+    async change(value: string, end: "expiry" | "deletion") {
+      await configure(runtime, deploymentId, { secrets: { [secret]: value } });
+      // The deletion case needs a live overlap throughout verification.
+      // Otherwise the clock alone can end it before the directory reloads.
+      const overlapMs = end === "expiry" ? 5_000n : 3_600_000n;
+      await runtime.callAdminRpc("authWebhooksUpdate", {
+        ...target,
+        endpoint,
+        change: "set",
+        setting: "rotationOverlap",
+        value: overlapMs,
+        idempotencyKey: newId("idempotencyKey"),
+      });
+      await runtime.waitFor(async () => {
+        const current = await status();
+        return current.overlapMs === overlapMs && current.until !== null;
+      });
+    },
+    waitForEnd,
+    async deletePrevious() {
+      const { items } = await runtime.callAdminRpc("authConfigRevisionsList", {
+        target,
+      });
+      await runtime.callAdminRpc("authConfigRevisionsDelete", {
+        target,
+        revision: items[1]!.revision,
+        idempotencyKey: newId("idempotencyKey"),
+      });
+      await waitForEnd();
+    },
+  };
 }
 
 /** A relayed request: the sender's credential and the relay's signature. */
@@ -143,6 +171,132 @@ function relay(url: string, body: string, headers: Record<string, string>) {
     headers: { ...headers, "x-relay-signature": `sha256=${sign(body, RELAY)}` },
   });
 }
+
+test("a workspace webhook reaches only the service in its owning account", async () => {
+  await withTrellisRuntime(async (runtime) => {
+    const { service } = await install(runtime);
+    const tenantId = "staging";
+    try {
+      await runtime.callAdminRpc("authTenantsCreate", {
+        tenantId,
+        title: "Staging",
+        idempotencyKey: newId("idempotencyKey"),
+      });
+      await runtime.waitFor(async () => {
+        try {
+          return await runtime.callAdminRpc("webhooksEndpointsList", {
+            tenantId,
+          });
+        } catch {
+          // A newly created account becomes routable after reconciliation.
+          return undefined;
+        }
+      });
+      const { deployment } = await runtime.callAdminRpc(
+        "authDeploymentsCreate",
+        {
+          title: "Staging billing",
+          tenantId,
+          kind: "service",
+          participantId: participant.identity,
+          packageEvidence: types.AuthPackageEvidenceCodec.decode(
+            participant.packageEvidence,
+          ),
+          acknowledgeSharedApis: true,
+          idempotencyKey: newId("idempotencyKey"),
+        },
+      );
+      const seed = generateSessionSeed();
+      const identity = await createAuth({ sessionKeySeed: seed });
+      // Provision by deployment ID alone, as clients do from the root URL.
+      await runtime.callAdminRpc("authServiceInstancesProvision", {
+        deploymentId: deployment.deploymentId,
+        identityPublicKey: identity.sessionKey,
+        title: "billing",
+        idempotencyKey: newId("idempotencyKey"),
+      });
+      const id = String(deployment.deploymentId);
+      await configure(runtime, id, {
+        values: { partnerUser: "partner", relayRanges: RELAY_RANGES },
+        secrets: {
+          signing: SIGNING,
+          hookToken: TOKEN,
+          partnerPassword: PASSWORD,
+          relaySigning: RELAY,
+        },
+      });
+      const find = async (tenantId: string) =>
+        (
+          await runtime.callAdminRpc("webhooksEndpointsList", {
+            tenantId,
+            service: id,
+          })
+        ).endpoints.find((e) => e.endpoint === "signed");
+      const endpoint = await runtime.waitFor(async () => {
+        const entry = await find(tenantId);
+        return entry?.secrets.some((secret) => secret.isSet)
+          ? entry
+          : undefined;
+      });
+      assert.equal(await find("default"), undefined);
+      const staged = await TrellisService.connect({
+        trellisUrl: runtime.trellisUrl,
+        participant,
+        seed,
+      }).orThrow();
+      try {
+        const received: WebhookDelivery[] = [],
+          other: WebhookDelivery[] = [];
+        await service.webhooks.signed
+          .onReceived(({ event }) => {
+            other.push(event);
+          })
+          .orThrow();
+        await staged.webhooks.signed
+          .onReceived(({ event }) => {
+            received.push(event);
+          })
+          .orThrow();
+        void service.wait();
+        void staged.wait();
+        const timestamp = Math.floor(Date.now() / 1000);
+        const body = '{"id":"evt_scoped","object":"event"}';
+        const response = await fetch(endpoint.url, {
+          method: "POST",
+          body,
+          headers: {
+            "content-type": "application/json",
+            "test-signature":
+              "t=" + timestamp + ",v1=" + sign(timestamp + "." + body),
+          },
+        });
+        assert.equal(response.status, 200);
+        await runtime.waitFor(() => received[0]);
+        assert.equal(new TextDecoder().decode(received[0]!.body), body);
+        // A handler alone cannot prove that the event was signed for the
+        // staging account. Verify the projection in that account as well.
+        const projected = await runtime.waitFor(async () => {
+          const rows = await queryPostgresJson<{
+            tenant_id: string;
+            verification_status: string;
+          }>(
+            runtime.postgresUrl,
+            "SELECT tenant_id, verification_status FROM trellis_events.events WHERE owner_contract_id='trellis.webhooks@v1' AND owner_event_name='Received'",
+          );
+          return rows.length ? rows : undefined;
+        });
+        assert.deepEqual(projected, [
+          { tenant_id: tenantId, verification_status: "verified" },
+        ]);
+        assert.equal(other.length, 0);
+      } finally {
+        await staged.stop();
+      }
+    } finally {
+      await service.stop();
+    }
+  });
+});
 
 test("a signed async endpoint checks the signature before it answers, drops duplicates by the body's ID, and delivers the exact bytes", async () => {
   await withTrellisRuntime(async (runtime) => {
@@ -171,12 +325,49 @@ test("a signed async endpoint checks the signature before it answers, drops dupl
     // deduplicated by the delivery ID in its body, as Stripe sends it.
     const body =
       '{"id":"evt_1","object":"event","amount":12.50,  "note":"spaces kept"}';
-    const accepted = await post(body, {
-      "content-type": "application/json",
-      "test-signature": signed(body),
-    });
-    assert.equal(accepted.status, 200);
-    await runtime.waitFor(() => (received.length === 1 ? true : undefined));
+    // Keep JetStream available while PostgreSQL refuses the worker's claim record.
+    await execPostgresSql(
+      runtime.postgresUrl,
+      "ALTER TABLE trellis_webhooks.webhook_attempts ADD CONSTRAINT refuse_pending CHECK (outcome <> 'pending') NOT VALID",
+    );
+    try {
+      const unavailable = await post(body, {
+        "content-type": "application/json",
+        "test-signature": signed(body),
+      });
+      assert.equal(unavailable.status, 503);
+    } finally {
+      await execPostgresSql(
+        runtime.postgresUrl,
+        "ALTER TABLE trellis_webhooks.webhook_attempts DROP CONSTRAINT refuse_pending",
+      );
+    }
+    // Fail the final status write after JetStream accepts the event.
+    await execPostgresSql(
+      runtime.postgresUrl,
+      "ALTER TABLE trellis_webhooks.webhook_attempts ADD CONSTRAINT refuse_completion CHECK (outcome <> 'accepted') NOT VALID",
+    );
+    try {
+      const accepted = await post(body, {
+        "content-type": "application/json",
+        "test-signature": signed(body),
+      });
+      assert.equal(accepted.status, 200);
+      await runtime.waitFor(() => received.length === 1 || undefined);
+      assert.equal((await attempts("signed"))[0]?.outcome, "pending");
+    } finally {
+      await execPostgresSql(
+        runtime.postgresUrl,
+        "ALTER TABLE trellis_webhooks.webhook_attempts DROP CONSTRAINT refuse_completion",
+      );
+    }
+    const repaired = await runtime.waitFor(
+      async () =>
+        (await attempts("signed")).find((a) => a.outcome === "accepted"),
+      { timeoutMs: 20_000 },
+    );
+    assert.equal(repaired.deliveryId, received[0]!.deliveryId);
+    assert.equal(received.length, 1);
     assert.equal(new TextDecoder().decode(received[0]!.body), body);
     assert.equal(received[0]!.endpoint, "signed");
     assert.equal(received[0]!.dedupeKey, "evt_1");
@@ -358,16 +549,42 @@ test("a body placeholder dedupes JSON by its ID and form bodies by a field, deli
       });
       assert.equal(response.status, 200);
     };
-    const settled = (endpoint: string, count: number) =>
-      runtime.waitFor(async () => {
-        const records = await attempts(endpoint);
-        return records.length === count &&
-          records.every((attempt) => attempt.outcome !== "pending")
-          ? records.map((attempt) => attempt.outcome).sort()
+    // The worker that claims the ID first can publish either request.
+    // Match each delivered body to the exact attempt that won the claim.
+    const checkDeliveries = async (
+      endpoint: string,
+      events: WebhookRequestDelivery[],
+      keys: string[],
+    ) => {
+      const records = await runtime.waitFor(async () => {
+        const rows = await attempts(endpoint);
+        return rows.length === keys.length + 1 &&
+          rows.every((row) => row.outcome !== "pending")
+          ? rows
           : undefined;
       });
-    const keyed = (events: WebhookRequestDelivery[]) =>
-      events.map((event) => event.dedupeKey ?? "none").sort();
+      assert.deepEqual(records.map((row) => row.outcome).sort(), [
+        ...keys.map(() => "accepted"),
+        "duplicate",
+      ]);
+      await runtime.waitFor(() => events.length === keys.length);
+      assert.deepEqual(
+        events.map((event) => event.dedupeKey ?? "none").sort(),
+        keys,
+      );
+      const accepted = new Map(
+        records
+          .filter((row) => row.outcome === "accepted")
+          .map((row) => [row.deliveryId, row.bodySha256]),
+      );
+      for (const event of events) {
+        assert.equal(
+          createHash("sha256").update(event.body).digest("hex"),
+          accepted.get(event.deliveryId),
+        );
+        accepted.delete(event.deliveryId);
+      }
+    };
 
     // The same Stripe event ID is one event, whatever else the bytes say; a
     // new ID is another. A body that is not JSON, or JSON without the ID,
@@ -379,12 +596,7 @@ test("a body placeholder dedupes JSON by its ID and form bodies by a field, deli
     await stripe("not json");
     await stripe('{"object":"event"}');
     await stripe(new Uint8Array([0xff, 0xfe, 0x7b]));
-    assert.deepEqual(await settled("signed", 7), [
-      ...Array(6).fill("accepted"),
-      "duplicate",
-    ]);
-    await runtime.waitFor(() => signedEvents.length === 6 || undefined);
-    assert.deepEqual(keyed(signedEvents), [
+    await checkDeliveries("signed", signedEvents, [
       "evt_A",
       "evt_B",
       "none",
@@ -393,14 +605,17 @@ test("a body placeholder dedupes JSON by its ID and form bodies by a field, deli
       "none",
     ]);
 
-    // The views read the bytes; the bytes stay the source of truth.
-    const first = signedEvents.find((event) => event.dedupeKey === "evt_A")!;
-    assert.deepEqual(first.json().orThrow(), {
-      id: "evt_A",
+    // Verify the JSON and text views against the unambiguous payload.
+    const charge = signedEvents.find((event) => event.dedupeKey === "evt_B")!;
+    assert.deepEqual(charge.json().orThrow(), {
+      id: "evt_B",
       type: "charge.succeeded",
-      created: 1,
+      created: 3,
     });
-    assert.equal(first.text().orThrow(), new TextDecoder().decode(first.body));
+    assert.equal(
+      charge.text().orThrow(),
+      new TextDecoder().decode(charge.body),
+    );
     const plain = signedEvents.find(
       (event) => new TextDecoder().decode(event.body) === "not json",
     )!;
@@ -414,16 +629,11 @@ test("a body placeholder dedupes JSON by its ID and form bodies by a field, deli
     // A form field works the same way for form-encoded senders.
     await form("MessageSid=SM1&Body=hello+there");
     await form("MessageSid=SM1&Body=again");
-    await form("MessageSid=SM2&Body=other");
+    await form("MessageSid=SM2&Body=other+message");
     await form("Body=no+id");
-    assert.deepEqual(await settled("formed", 4), [
-      ...Array(3).fill("accepted"),
-      "duplicate",
-    ]);
-    await runtime.waitFor(() => formEvents.length === 3 || undefined);
-    assert.deepEqual(keyed(formEvents), ["SM1", "SM2", "none"]);
-    const sm1 = formEvents.find((event) => event.dedupeKey === "SM1")!;
-    assert.equal(sm1.form().orThrow().get("Body"), "hello there");
+    await checkDeliveries("formed", formEvents, ["SM1", "SM2", "none"]);
+    const sm2 = formEvents.find((event) => event.dedupeKey === "SM2")!;
+    assert.equal(sm2.form().orThrow().get("Body"), "other message");
     await service.stop();
   });
 });
@@ -1213,7 +1423,6 @@ test("a stored request verified again keeps its token check under the policy it 
   await withTrellisRuntime(async (runtime) => {
     const { key, service, url, attempts } = await install(runtime);
     void service.wait();
-    const target = { deploymentId: codecs.ulid.decode(key.deploymentId) };
     const send = async (token: string) => {
       const body = JSON.stringify({ id: ulid() });
       const response = await relay(url("relayedToken"), body, {
@@ -1230,42 +1439,27 @@ test("a stored request verified again keeps its token check under the policy it 
     };
     const again = (attemptId: string) =>
       reverify(runtime, key.deploymentId, "relayedToken", attemptId);
-    const report = await shortOverlap(
+    const rotation = secretRotation(
       runtime,
       key.deploymentId,
       "relayedToken",
+      "hookToken",
     );
-    const changeToken = async (hookToken: string) => {
-      await configure(runtime, key.deploymentId, { secrets: { hookToken } });
-      await runtime.waitFor(async () => (await report("hookToken")).overlap);
-    };
-    const overlapOver = () =>
-      runtime.waitFor(async () => !(await report("hookToken")).overlap);
 
     // Received with the replaced token during the overlap and verified again
     // after it ends: the match stands.
-    await changeToken("next-token");
+    await rotation.change("next-token", "expiry");
     const late = await send(TOKEN);
     assert.equal(late.outcome, "accepted");
-    await overlapOver();
+    await rotation.waitForEnd();
     assert.equal((await again(late.attemptId)).outcome, "accepted");
 
     // The same, but the revision holding the replaced token is deleted
     // first: it is refused.
-    await changeToken("third-token");
+    await rotation.change("third-token", "deletion");
     const revoked = await send("next-token");
     assert.equal(revoked.outcome, "accepted");
-    const { items } = await runtime.callAdminRpc("authConfigRevisionsList", {
-      target,
-    });
-    // Newest first: the change to third-token, then the revision before it,
-    // which holds next-token.
-    await runtime.callAdminRpc("authConfigRevisionsDelete", {
-      target,
-      revision: items[1]!.revision,
-      idempotencyKey: newId("idempotencyKey"),
-    });
-    await overlapOver();
+    await rotation.deletePrevious();
     const refused = await again(revoked.attemptId);
     assert.deepEqual(
       [refused.outcome, refused.reason],
@@ -1303,7 +1497,6 @@ test("a stored request whose two checks of one secret matched different values i
       })
       .orThrow();
     void service.wait();
-    const target = { deploymentId: codecs.ulid.decode(key.deploymentId) };
     // The header check runs first, the query check second.
     const send = async (header: string, query: string) => {
       const body = JSON.stringify({ id: ulid() });
@@ -1323,22 +1516,17 @@ test("a stored request whose two checks of one secret matched different values i
     };
     const again = (attemptId: string) =>
       reverify(runtime, key.deploymentId, "relayedTokens", attemptId);
-    const report = await shortOverlap(
+    const rotation = secretRotation(
       runtime,
       key.deploymentId,
       "relayedTokens",
+      "hookToken",
     );
-    const changeToken = async (hookToken: string) => {
-      await configure(runtime, key.deploymentId, { secrets: { hookToken } });
-      await runtime.waitFor(async () => (await report("hookToken")).overlap);
-    };
-    const overlapOver = () =>
-      runtime.waitFor(async () => !(await report("hookToken")).overlap);
 
     // The header carries the replaced token and the query the new one; both
     // values are still held when the request is verified again, so it
     // stands.
-    await changeToken("next-token");
+    await rotation.change("next-token", "expiry");
     const kept = await send(TOKEN, "next-token");
     assert.equal(kept.outcome, "accepted");
     await runtime.waitFor(() => (received.length === 1 ? true : undefined));
@@ -1350,27 +1538,17 @@ test("a stored request whose two checks of one secret matched different values i
         ["hmac", "current"],
       ],
     );
-    await overlapOver();
+    await rotation.waitForEnd();
     assert.equal((await again(kept.attemptId)).outcome, "accepted");
 
     // The same, but the revision holding the token the header matched is
     // deleted first. The query's match of the current token does not stand
     // in for it: the request is refused, naming the header check.
-    await changeToken("third-token");
+    await rotation.change("third-token", "deletion");
     const revoked = await send("next-token", "third-token");
     assert.equal(revoked.outcome, "accepted");
     await runtime.waitFor(() => (received.length === 2 ? true : undefined));
-    const { items } = await runtime.callAdminRpc("authConfigRevisionsList", {
-      target,
-    });
-    // Newest first: the change to third-token, then the revision before it,
-    // which holds next-token.
-    await runtime.callAdminRpc("authConfigRevisionsDelete", {
-      target,
-      revision: items[1]!.revision,
-      idempotencyKey: newId("idempotencyKey"),
-    });
-    await overlapOver();
+    await rotation.deletePrevious();
     const refused = await again(revoked.attemptId);
     assert.deepEqual(
       [refused.outcome, refused.reason],
@@ -1415,39 +1593,27 @@ test("a stored signed request keeps a replaced secret matched during its overlap
       return [attempt.outcome, attempt.reason];
     };
 
-    const target = { deploymentId: codecs.ulid.decode(key.deploymentId) };
-    const report = await shortOverlap(runtime, key.deploymentId, "relayed");
-    const changeSigning = async (signing: string) => {
-      await configure(runtime, key.deploymentId, { secrets: { signing } });
-      await runtime.waitFor(async () => (await report("signing")).overlap);
-    };
-    const overlapOver = () =>
-      runtime.waitFor(async () => !(await report("signing")).overlap);
+    const rotation = secretRotation(
+      runtime,
+      key.deploymentId,
+      "relayed",
+      "signing",
+    );
 
     // Signed with the replaced secret, received during the overlap, and
     // verified again after it ends: it is accepted.
-    await changeSigning("second-signing");
+    await rotation.change("second-signing", "expiry");
     const late = await send(SIGNING);
     assert.equal(late.status, 200);
-    await overlapOver();
+    await rotation.waitForEnd();
     assert.deepEqual(await again(late.record.attemptId), ["accepted", null]);
 
     // The same, but the revision holding the replaced secret is deleted
     // first: it is refused.
-    await changeSigning("third-signing");
+    await rotation.change("third-signing", "deletion");
     const revoked = await send("second-signing");
     assert.equal(revoked.status, 200);
-    const { items } = await runtime.callAdminRpc("authConfigRevisionsList", {
-      target,
-    });
-    // Newest first: the change to third-signing, then the revision before
-    // it, which holds second-signing.
-    await runtime.callAdminRpc("authConfigRevisionsDelete", {
-      target,
-      revision: items[1]!.revision,
-      idempotencyKey: newId("idempotencyKey"),
-    });
-    await overlapOver();
+    await rotation.deletePrevious();
     assert.deepEqual(await again(revoked.record.attemptId), [
       "rejected",
       "signature does not match",

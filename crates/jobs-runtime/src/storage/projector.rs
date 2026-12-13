@@ -211,11 +211,14 @@ pub(crate) async fn upsert_job_on_tx(
                 .map(|message| error_fingerprint(&job.service, &job.job_type, message))
         });
     let deadline_nanos = job.deadline.as_deref().map(timestamp_str_nanos);
-    let job_json = serde_json::to_value(job).map_err(|error| JobsStoreError::EncodeJson {
+    let mut job_json = serde_json::to_value(job).map_err(|error| JobsStoreError::EncodeJson {
         model: "job",
         details: error.to_string(),
     })?;
-    let search_text = build_search_text(job);
+    sanitize_pg_json(&mut job_json);
+    let raw_search_text = build_search_text(job);
+    let search_text = sanitize_pg_text(&raw_search_text);
+    let last_error_message = job.last_error.as_deref().map(sanitize_pg_text);
 
     let (current_run_enqueued_at, current_run_started_at) = match run_timestamps {
         Some(ts) => (
@@ -280,6 +283,16 @@ pub(crate) async fn upsert_job_on_tx(
         .as_ref()
         .and_then(|trigger| trigger.request_id.as_deref())
         .unwrap_or(&job.context.request_id);
+    let concurrency_key = concurrency.as_ref().map(|m| sanitize_pg_text(&m.key));
+    let concurrency_instance_id = concurrency
+        .as_ref()
+        .and_then(|m| m.instance_id.as_deref())
+        .map(sanitize_pg_text);
+    let queue_policy_reason = queue_policy
+        .as_ref()
+        .and_then(|m| m.reason.as_deref())
+        .map(sanitize_pg_text);
+    let trigger_id = trigger_id.map(sanitize_pg_text);
 
     sqlx::query!(
         r#"
@@ -294,7 +307,7 @@ pub(crate) async fn upsert_job_on_tx(
              concurrency_stale_takeover_count, queue_policy_outcome, queue_policy_reason,
              queue_policy_existing_job_id, queue_policy_replaced_job_id,
              parent_job_id, root_job_id, operation_id, trigger_kind, trigger_id,
-             payload_json, job_json, search_text)
+             job_json, search_text)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
                 $9, $10, $11, $12, $13,
                 $14, $15, $16,
@@ -305,7 +318,7 @@ pub(crate) async fn upsert_job_on_tx(
                 $28, $29, $30,
                 $31, $32,
                 $33, $34, $35, $36, $37,
-                $38, $39, $40)
+                $38, $39)
         ON CONFLICT (tenant_id, service, job_type, id) DO UPDATE SET
             state = EXCLUDED.state,
             created_at = EXCLUDED.created_at,
@@ -340,7 +353,7 @@ pub(crate) async fn upsert_job_on_tx(
             operation_id = COALESCE(EXCLUDED.operation_id, trellis_jobs.jobs_projection.operation_id),
             trigger_kind = COALESCE(EXCLUDED.trigger_kind, trellis_jobs.jobs_projection.trigger_kind),
             trigger_id = COALESCE(EXCLUDED.trigger_id, trellis_jobs.jobs_projection.trigger_id),
-            payload_json = EXCLUDED.payload_json,
+            payload_json = NULL,
             job_json = EXCLUDED.job_json,
             search_text = EXCLUDED.search_text
         "#,
@@ -362,20 +375,20 @@ pub(crate) async fn upsert_job_on_tx(
         queue_age_anchor_nanos,
         current_run_enqueued_at,
         current_run_started_at,
-        job.last_error.as_deref(),
+        last_error_message.as_deref(),
         last_error_fingerprint.as_deref(),
         job.deadline.as_deref(),
         deadline_nanos,
-        concurrency.as_ref().map(|m| m.key.as_str()),
+        concurrency_key.as_deref(),
         concurrency.as_ref().map(|m| m.key_hash.as_str()),
-        concurrency.as_ref().and_then(|m| m.instance_id.as_deref()),
+        concurrency_instance_id.as_deref(),
         concurrency.as_ref().and_then(|m| m.heartbeat_at.as_deref()),
         concurrency
             .as_ref()
             .and_then(|m| m.lease_expires_at.as_deref()),
         stale_takeover_count,
         queue_policy.as_ref().map(|m| m.outcome.as_str()),
-        queue_policy.as_ref().and_then(|m| m.reason.as_deref()),
+        queue_policy_reason.as_deref(),
         queue_policy
             .as_ref()
             .and_then(|m| m.existing_job_id.as_deref()),
@@ -386,10 +399,9 @@ pub(crate) async fn upsert_job_on_tx(
         root_job_id,
         operation_id,
         trigger_kind,
-        trigger_id,
-        &job.payload,
+        trigger_id.as_deref(),
         &job_json,
-        &search_text,
+        search_text.as_ref(),
     )
     .execute(conn)
     .await?;
@@ -515,7 +527,7 @@ pub(crate) async fn project_timeline_event_on_tx(
             model: "job raw event",
             details: error.to_string(),
         })?;
-    let progress_json = event
+    let mut progress_json = event
         .progress
         .as_ref()
         .map(serde_json::to_value)
@@ -524,7 +536,10 @@ pub(crate) async fn project_timeline_event_on_tx(
             model: "job event progress",
             details: error.to_string(),
         })?;
-    let logs_json = event
+    if let Some(ref mut value) = progress_json {
+        sanitize_pg_json(value);
+    }
+    let mut logs_json = event
         .logs
         .as_ref()
         .map(serde_json::to_value)
@@ -533,6 +548,9 @@ pub(crate) async fn project_timeline_event_on_tx(
             model: "job event logs",
             details: error.to_string(),
         })?;
+    if let Some(ref mut value) = logs_json {
+        sanitize_pg_json(value);
+    }
     let admin_reason = event
         .admin_action
         .as_ref()
@@ -541,7 +559,10 @@ pub(crate) async fn project_timeline_event_on_tx(
         .progress
         .as_ref()
         .and_then(|progress| progress.message.as_deref())
-        .or(admin_reason);
+        .or(admin_reason)
+        .map(sanitize_pg_text);
+    let error_message = event.error.as_deref().map(sanitize_pg_text);
+    let reason = reason.map(sanitize_pg_text);
     let next_seq: i64 = sqlx::query_scalar!(
         r#"
         SELECT COALESCE(MAX(sequence), 0) + 1 AS "next_seq!"
@@ -561,7 +582,9 @@ pub(crate) async fn project_timeline_event_on_tx(
     let worker_instance_id = event
         .concurrency
         .as_ref()
-        .and_then(|value| value.instance_id.as_deref());
+        .and_then(|value| value.instance_id.as_deref())
+        .map(sanitize_pg_text);
+    let raw_event_json = sanitize_pg_text(&raw_event_json);
 
     sqlx::query!(
         r#"
@@ -585,14 +608,14 @@ pub(crate) async fn project_timeline_event_on_tx(
         &event.timestamp,
         timestamp_nanos,
         tries,
-        message,
-        event.error.as_deref(),
+        message.as_deref(),
+        error_message.as_deref(),
         progress_json,
         logs_json,
-        worker_instance_id,
-        &raw_event_json,
+        worker_instance_id.as_deref(),
+        raw_event_json.as_ref(),
         projected,
-        reason,
+        reason.as_deref(),
         source_sequence,
     )
     .execute(conn)
@@ -623,11 +646,12 @@ pub(crate) async fn project_wait_edge_on_tx(
 
     match (event.event_type, event.wait_edge.as_ref()) {
         (JobEventType::Waiting, Some(wait_edge)) => {
-            let wait_edge_json =
+            let mut wait_edge_json =
                 serde_json::to_value(wait_edge).map_err(|error| JobsStoreError::EncodeJson {
                     model: "job wait edge",
                     details: error.to_string(),
                 })?;
+            sanitize_pg_json(&mut wait_edge_json);
             let target_id = wait_edge
                 .target
                 .id
@@ -693,6 +717,7 @@ pub(crate) async fn upsert_error_projection_on_tx(
     detail: &JobErrorDetail,
 ) -> Result<(), JobsStoreError> {
     let ts_nanos = timestamp_str_nanos(timestamp);
+    let message = sanitize_pg_text(&detail.message);
     sqlx::query!(
         r#"
         INSERT INTO trellis_jobs.jobs_error_projection
@@ -710,7 +735,7 @@ pub(crate) async fn upsert_error_projection_on_tx(
         "#,
         tenant_id,
         &detail.fingerprint,
-        &detail.message,
+        message.as_ref(),
         timestamp,
         ts_nanos,
         service,
@@ -725,17 +750,17 @@ pub(crate) async fn upsert_error_projection_on_tx(
 pub(super) async fn list_current_waits_on_pool(
     pool: &PgPool,
     tenant_id: &str,
-    id: &str,
+    ids: &[String],
 ) -> Result<Vec<JobWaitProjection>, JobsStoreError> {
     let rows = sqlx::query!(
         r#"
         SELECT service, job_type, id, wait_edge_json
         FROM trellis_jobs.jobs_wait_projection
-        WHERE tenant_id = $1 AND id = $2
-        ORDER BY started_at ASC, wait_id ASC
+        WHERE tenant_id = $1 AND id = ANY($2)
+        ORDER BY id, started_at ASC, wait_id ASC
         "#,
         tenant_id,
-        id,
+        ids,
     )
     .fetch_all(pool)
     .await?;
@@ -763,12 +788,21 @@ pub(super) async fn attach_waits_to_entries(
     tenant_id: &str,
     entries: &mut [JobsWorkbenchEntry],
 ) -> Result<(), JobsStoreError> {
-    for entry in entries {
-        entry.waiting_on = list_current_waits_on_pool(pool, tenant_id, &entry.job.id)
-            .await?
-            .into_iter()
-            .map(|wait| wait.wait_edge)
-            .collect();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let ids = entries
+        .iter()
+        .map(|entry| entry.job.id.clone())
+        .collect::<Vec<_>>();
+    let mut by_id = entries
+        .iter_mut()
+        .map(|entry| (entry.job.id.as_str(), &mut entry.waiting_on))
+        .collect::<std::collections::HashMap<_, _>>();
+    for wait in list_current_waits_on_pool(pool, tenant_id, &ids).await? {
+        if let Some(edges) = by_id.get_mut(wait.job_id.as_str()) {
+            edges.push(wait.wait_edge);
+        }
     }
     Ok(())
 }
@@ -870,3 +904,47 @@ pub(super) const RUNTIME_BAND_SQL: &str =
     WHEN j.runtime_ms >= 60000 THEN 'slow' \
     ELSE 'running' END ELSE 'terminal' \
     END";
+
+/// Replaces NUL bytes (`\0`) that PostgreSQL `TEXT` rejects (SQLSTATE `22021`).
+fn sanitize_pg_text(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.contains('\0') {
+        std::borrow::Cow::Owned(value.replace('\0', "\u{FFFD}"))
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
+/// Replaces NUL characters (`\u0000`) inside JSON strings and object keys that
+/// PostgreSQL `JSONB` rejects (SQLSTATE `22P05`).
+fn sanitize_pg_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => {
+            if s.contains('\0') {
+                *s = s.replace('\0', "\u{FFFD}");
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                sanitize_pg_json(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let has_nul_key = map.keys().any(|key| key.contains('\0'));
+            if has_nul_key {
+                let old = std::mem::take(map);
+                for (mut key, mut val) in old {
+                    if key.contains('\0') {
+                        key = key.replace('\0', "\u{FFFD}");
+                    }
+                    sanitize_pg_json(&mut val);
+                    map.insert(key, val);
+                }
+            } else {
+                for val in map.values_mut() {
+                    sanitize_pg_json(val);
+                }
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}

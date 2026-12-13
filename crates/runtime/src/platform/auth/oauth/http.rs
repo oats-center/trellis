@@ -43,10 +43,8 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
         (Option<std::net::IpAddr>, String),
         (Instant, u32),
     >::new()));
-    let maintenance = Arc::new(Mutex::new(Instant::now()));
     // Image fan-out cannot spend the login, consent or token request budget.
     let image_requests = Arc::new(Mutex::new(BTreeMap::new()));
-    let maintenance_engine = engine.clone();
     let page_engine = engine.clone();
     let metadata_engine = engine.clone();
     // Discovery must work before a previously unknown client is prepared.
@@ -54,17 +52,39 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
     let metadata = Router::new()
         .route(
             "/.well-known/oauth-authorization-server",
-            get(move || {
+            get(move |headers: HeaderMap| {
                 let engine = metadata_engine.clone();
                 let endpoints = nats_endpoints.clone();
                 async move {
                     let result: Result<Value, AuthError> = async {
-                        let trust = engine
-                            .server
-                            .store()
-                            .authority
-                            .runtime_authorization_trust()
+                        // The public key digest only selects discovery metadata. Admission
+                        // independently verifies the signed credential and its account.
+                        let root = &engine.server.store().authority;
+                        let mut store = Arc::clone(root);
+                        if let Some(id) = headers
+                            .get("trellis-identity-key-id")
+                            .and_then(|h| h.to_str().ok())
+                            .filter(|s| s.len() == 43)
+                        {
+                            let owner: Option<String> = sqlx::query_scalar(
+                                "SELECT tenant_id FROM trellis_platform.instances \
+                                 WHERE identity_key_id = $1 AND identity_state = 'active' \
+                                 UNION ALL SELECT tenant_id FROM trellis_platform.service_claims \
+                                 WHERE identity_key_id = $1 AND state = 'waiting' LIMIT 1",
+                            )
+                            .bind(id)
+                            .fetch_optional(root.pool())
                             .await?;
+                            if let Some(tid) = owner.filter(|t| t != "default" && t != "system") {
+                                store = engine
+                                    .tenant_cells()
+                                    .and_then(|cells| cells.get(&tid))
+                                    .ok_or(AuthError::Unavailable)?
+                                    .store
+                                    .clone();
+                            }
+                        }
+                        let trust = store.runtime_authorization_trust().await?;
                         let mut metadata = serde_json::to_value(engine.server.metadata())?;
                         let document = metadata.as_object_mut().ok_or(AuthError::Unavailable)?;
                         document.remove("introspection_endpoint");
@@ -100,6 +120,10 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
                     match result {
                         Ok(metadata) => {
                             let mut response = Json(metadata).into_response();
+                            response.headers_mut().insert(
+                                header::CACHE_CONTROL,
+                                HeaderValue::from_static("private, no-store"),
+                            );
                             if let Some(nonce) = engine
                                 .current_dpop_nonce()
                                 .and_then(|nonce| HeaderValue::from_str(&nonce).ok())
@@ -232,8 +256,6 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
             } else {
                 requests.clone()
             };
-            let maintenance = maintenance.clone();
-            let maintenance_engine = maintenance_engine.clone();
             async move {
                 // HTTP/2 supplies :authority through the URI rather than Host.
                 // If both forms are supplied, every one must select the single root origin.
@@ -335,33 +357,6 @@ pub(crate) fn router(engine: Arc<OAuthEngine>, nats_endpoints: Vec<String>) -> R
                         .headers_mut()
                         .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
                     return response;
-                }
-                let cleanup_due = {
-                    let Ok(mut last) = maintenance.lock() else {
-                        return error(failed(
-                            "could not schedule OAuth expiry cleanup",
-                            "the schedule's lock is poisoned",
-                        ));
-                    };
-                    if now.duration_since(*last) >= Duration::from_secs(60) {
-                        *last = now;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if cleanup_due {
-                    let result = maintenance_engine
-                        .server
-                        .store()
-                        .cleanup_expired(crate::clock::unix_now())
-                        .await;
-                    if result.is_err() {
-                        tracing::warn!(
-                            security_event = "oauth_cleanup_unavailable",
-                            "OAuth expiry cleanup failed"
-                        );
-                    }
                 }
                 next.run(request).await
             }
@@ -1038,21 +1033,14 @@ async fn select_workspace(
             let transaction_owned = transaction_owned.clone();
             let tenant_id_owned = tenant_id_owned.clone();
             Box::pin(async move {
-                let allowed: bool = sqlx::query_scalar(
-                    "SELECT EXISTS( \
-                         SELECT 1 \
-                         FROM trellis_platform.tenant_memberships m \
-                         JOIN trellis_platform.tenants t ON t.tenant_id = m.tenant_id \
-                         WHERE m.principal_id = $1 \
-                           AND m.tenant_id = $2 \
-                           AND t.state = 'active' \
-                     )",
+                let eligible = PostgresAuthorizationStore::workspace_tenants_for_user(
+                    tx.conn(),
+                    &principal_id,
+                    now,
+                    Some(&tenant_id_owned),
                 )
-                .bind(&principal_id)
-                .bind(&tenant_id_owned)
-                .fetch_one(tx.conn())
                 .await?;
-                if !allowed {
+                if eligible.is_empty() {
                     return Ok(false);
                 }
                 store
@@ -1289,17 +1277,14 @@ async fn consent_data(
     };
 
     // Determine workspace memberships for single-origin multi-tenant selection.
-    let prompt_select_account = match &flow.request {
-        super::portal::ConsentRequest::Authorization(pairs) => pairs
-            .iter()
-            .any(|(key, value)| key == "prompt" && value.split(' ').any(|p| p == "select_account")),
-        super::portal::ConsentRequest::Device { .. } => false,
-    };
-    let workspaces = authority
-        .workspace_tenants_for_user(&login.principal_id, now)
-        .await
-        .map_err(|cause| failed("could not read user workspaces", cause))?;
-    let _ = prompt_select_account;
+    let workspaces = PostgresAuthorizationStore::workspace_tenants_for_user(
+        authority.pool(),
+        &login.principal_id,
+        now,
+        None,
+    )
+    .await
+    .map_err(|cause| failed("could not read user workspaces", cause))?;
     let select_workspace = flow.selected_tenant_id.is_none() && workspaces.len() > 1;
     let selected_tenant_id = flow
         .selected_tenant_id
@@ -1712,12 +1697,13 @@ async fn approve(
     // Resolve the chosen workspace tenant from form input or single-workspace default.
     let selected_tenant = match form.get("tenant_id").map(String::as_str) {
         Some(requested_tenant) if !requested_tenant.is_empty() => {
-            let workspaces = match engine
-                .server
-                .store()
-                .authority
-                .workspace_tenants_for_user(&login.principal_id, now)
-                .await
+            let workspaces = match PostgresAuthorizationStore::workspace_tenants_for_user(
+                engine.server.store().authority.pool(),
+                &login.principal_id,
+                now,
+                None,
+            )
+            .await
             {
                 Ok(ws) => ws,
                 Err(cause) => return error(failed("could not verify selected workspace", cause)),

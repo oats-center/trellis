@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, RwLock},
 };
+use trellis_rs::__internal::{RuntimeOwner as _, RuntimeService as _};
 
 use crate::{
     capacity::Shortages,
@@ -38,6 +39,9 @@ pub(crate) struct TenantCell {
     pub(crate) store: Arc<PostgresAuthorizationStore>,
     pub(crate) nats: async_nats::Client,
     pub(crate) webhooks: webhooks::Webhooks,
+    pub(crate) publisher: tokio::sync::watch::Receiver<Option<trellis_rs::service::EventPublisher>>,
+    pub(crate) material: async_nats::jetstream::kv::Store,
+    pub(crate) revocations: async_nats::jetstream::kv::Store,
     pub(crate) health_console_router: Option<Arc<trellis_rs::service::Router>>,
     pub(crate) jobs_console_router: Option<Arc<trellis_rs::service::Router>>,
     pub(crate) events_console_router: Option<Arc<trellis_rs::service::Router>>,
@@ -148,8 +152,12 @@ pub(crate) struct TenantCells {
 struct TenantCellsInner {
     root_store: Arc<PostgresAuthorizationStore>,
     root_storage: OAuthStorage,
+    oauth: std::sync::Weak<auth::OAuthEngine>,
+    platform_deployment: String,
+    started_at: time::OffsetDateTime,
     root_config: RuntimeConfig,
     root_nats: ResolvedRuntimeNatsConfig,
+    system_nats: async_nats::Client,
     callout_registry: CalloutRegistry,
     shortages: Arc<Shortages>,
     leases: LeaseManager,
@@ -181,8 +189,12 @@ impl TenantCells {
     pub(crate) fn new(
         root_store: Arc<PostgresAuthorizationStore>,
         root_storage: OAuthStorage,
+        oauth: std::sync::Weak<auth::OAuthEngine>,
+        platform_deployment: String,
+        started_at: time::OffsetDateTime,
         root_config: RuntimeConfig,
         root_nats: ResolvedRuntimeNatsConfig,
+        system_nats: async_nats::Client,
         callout_registry: CalloutRegistry,
         shortages: Arc<Shortages>,
         leases: LeaseManager,
@@ -192,8 +204,12 @@ impl TenantCells {
             inner: Arc::new(TenantCellsInner {
                 root_store,
                 root_storage,
+                oauth,
+                platform_deployment,
+                started_at,
                 root_config,
                 root_nats,
+                system_nats,
                 callout_registry,
                 shortages,
                 leases,
@@ -212,6 +228,22 @@ impl TenantCells {
             .unwrap_or_else(|e| e.into_inner())
             .get(tenant_id)
             .cloned()
+    }
+
+    /// Resolve a non-default webhook through the indexed URL registry.
+    pub(crate) async fn webhook_owner(
+        &self,
+        url: &str,
+    ) -> Result<Option<webhooks::Webhooks>, sqlx::Error> {
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT tenant_id FROM trellis_platform.webhook_urls WHERE url_id = $1",
+        )
+        .bind(url)
+        .fetch_optional(self.inner.root_store.pool())
+        .await?;
+        Ok(owner
+            .and_then(|id| self.get(&id))
+            .map(|cell| cell.webhooks.clone()))
     }
 
     /// Stops every active workspace tenant runtime.
@@ -337,7 +369,10 @@ impl TenantCells {
     async fn start_tenant(&self, acct: &LoadedTenantNats) -> Result<Arc<TenantCell>, RuntimeError> {
         let stop = StopHandle::new();
         let pool = self.inner.root_store.pool().clone();
-        let tenant_store = Arc::new(self.inner.root_store.for_tenant(&acct.tenant_id));
+        let mut scoped = self.inner.root_store.for_tenant(&acct.tenant_id);
+        scoped.settings.account.clone_from(&acct.account_public_key);
+        scoped.settings.instance_id.clone_from(&acct.instance_id);
+        let tenant_store = Arc::new(scoped);
 
         let stop_check = stop.clone();
         let tenant_nats = connect_nats(&self.inner.root_nats, &acct.user_creds, move || {
@@ -355,6 +390,14 @@ impl TenantCells {
             .converge_streams(tenant_nats.clone(), &self.inner.shortages)
             .await?;
 
+        auth::framework_storage::materialize_operations(
+            &tenant_store,
+            &tenant_nats,
+            &self.inner.platform_deployment,
+            crate::clock::unix_now(),
+        )
+        .await?;
+
         let jobs_store = Arc::new(trellis_jobs_runtime::JobsStore::new(
             pool.clone(),
             acct.tenant_id.clone(),
@@ -364,20 +407,121 @@ impl TenantCells {
             acct.tenant_id.clone(),
         ));
         let health_store = crate::health::HealthStore::new(pool.clone(), acct.tenant_id.clone());
-        let (_pub_tx, pub_rx) = tokio::sync::watch::channel(None);
+        let changes = tenant_store.subscribe_webhook_signal();
+        let (material, revocations) = crate::platform::open_auth_registries(
+            tenant_nats.clone(),
+            self.inner.root_config.jetstream_replicas(),
+        )
+        .await?;
+        let own_context = Box::pin(auth::OwnContextService::start(
+            tenant_nats.clone(),
+            material.clone(),
+            tenant_store.clone(),
+        ))
+        .await
+        .map_err(|error| RuntimeError::Platform(error.to_string()))?;
+        let (publisher, published) = tokio::sync::watch::channel(None);
         let webhooks_store = webhooks::Webhooks::open(
             self.inner.root_storage.for_tenant(&acct.tenant_id),
             pool.clone(),
             acct.tenant_id.clone(),
             tenant_nats.clone(),
-            pub_rx,
+            published.clone(),
             &self.inner.root_config,
             Arc::clone(&self.inner.shortages),
         )
         .await?;
 
         let live_providers = live_provider::LiveProviderSlots::new();
-        let mut handles = Vec::new();
+        let worker = webhooks_store.clone();
+        let worker_stop = stop.clone();
+        let mut handles = vec![crate::supervisor::SubsystemHandle {
+            name: SubsystemName::Platform,
+            stop: stop.clone(),
+            join: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+                worker.run(changes, worker_stop),
+            )),
+            serving: None,
+        }];
+
+        let own_stop = stop.clone();
+        handles.push(crate::supervisor::SubsystemHandle {
+            name: SubsystemName::Platform,
+            stop: stop.clone(),
+            serving: None,
+            join: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                own_context
+                    .run(own_stop.stopped())
+                    .await
+                    .map_err(|e| RuntimeError::Platform(e.to_string()))
+            })),
+        });
+
+        // Callout registration follows cell construction. Connect asynchronously
+        // so initial reconciliation can finish before the callout starts.
+        let seed = live_provider::load_live_provider_seed(
+            &self.inner.root_config,
+            live_provider::LiveProviderRole::Platform,
+        )?;
+        let oauth = self.inner.oauth.clone();
+        let store = tenant_store.clone();
+        let nats = self.inner.root_nats.clone();
+        let hooks = webhooks_store.clone();
+        let diagnostics = auth::Diagnostics {
+            config: Arc::new(self.inner.root_config.clone()),
+            mode: self.inner.mode,
+            nats: tenant_nats.clone(),
+            shortages: self.inner.shortages.clone(),
+            leases: self.inner.leases.clone(),
+            started_at: self.inner.started_at,
+        };
+        let provider_stop = stop.clone();
+        handles.push(crate::supervisor::SubsystemHandle {
+            name: SubsystemName::Platform,
+            stop: stop.clone(),
+            serving: None,
+            join: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                let mut backoff = trellis_runtime_support::Backoff::default();
+                while let Some(engine) = oauth.upgrade() {
+                    let result = Box::pin(crate::platform::bootstrap::connect_platform_provider(
+                        store.clone(),
+                        engine,
+                        diagnostics.nats.clone(),
+                        nats.server_urls(),
+                        nats.ca_certificate.iter().cloned().collect(),
+                        nats.tls_server_name.clone(),
+                        &seed,
+                        hooks.clone(),
+                        diagnostics.clone(),
+                    ))
+                    .await;
+                    let error = match result {
+                        Ok(provider) => {
+                            backoff.succeeded();
+                            publisher.send_replace(Some(provider.event_publisher()));
+                            let owner = provider.runtime_native_owner();
+                            let result = Box::pin(provider.run()).await;
+                            publisher.send_replace(None);
+                            let _ = owner.shutdown_native_runtime().await;
+                            match result {
+                                Ok(()) => return Ok(()),
+                                Err(error) => RuntimeError::Platform(error.to_string()),
+                            }
+                        }
+                        Err(error) => error,
+                    };
+                    let delay = backoff.failed();
+                    tracing::warn!(
+                        tenant = store.tenant_id(), %error, ?delay, "workspace provider retry"
+                    );
+                    tokio::select! {
+                        () = provider_stop.stopped() => return Ok(()),
+                        () = tokio::time::sleep(delay) => {}
+                    }
+                }
+                Ok(())
+            })),
+        });
 
         let health_console_router = if self
             .inner
@@ -453,6 +597,61 @@ impl TenantCells {
             None
         };
 
+        // The projectors verify events against the material registry in their
+        // own account. A root provider cannot resolve that evidence.
+        for role in live_provider::LiveProviderRole::roles_for_mode(self.inner.mode) {
+            if role == live_provider::LiveProviderRole::Platform {
+                continue;
+            }
+            let seed = live_provider::load_live_provider_seed(&self.inner.root_config, role)?;
+            let mut trust = tenant_store.runtime_authorization_trust().await?;
+            trust.root_certificates = self
+                .inner
+                .root_nats
+                .ca_certificate
+                .iter()
+                .cloned()
+                .collect();
+            trust
+                .nats_server_name
+                .clone_from(&self.inner.root_nats.tls_server_name);
+            let servers = self.inner.root_nats.server_urls();
+            let slots = live_providers.clone();
+            let stop_role = stop.clone();
+            handles.push(crate::supervisor::SubsystemHandle {
+                name: SubsystemName::Platform,
+                stop: stop.clone(),
+                serving: None,
+                join: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                    let mut backoff = trellis_runtime_support::Backoff::default();
+                    loop {
+                        let options = crate::platform::BuiltinLiveProviderConnectOptions {
+                            nats_servers: servers.clone(),
+                            trust: trust.clone(),
+                            timeout_ms: crate::supervisor::BUILTIN_LIVE_PROVIDER_CONNECT_TIMEOUT_MS,
+                        };
+                        let connect =
+                            crate::platform::connect_builtin_live_provider(role, &seed, options);
+                        match Box::pin(connect).await {
+                            Ok(client) => {
+                                use trellis_rs::__internal::LiveProviderOwner;
+                                let client = Arc::new(client);
+                                let owner = LiveProviderOwner::from_connected_client(client);
+                                slots.install(role, owner);
+                                stop_role.stopped().await;
+                                return slots.shutdown_role(role).await;
+                            }
+                            Err(error) => {
+                                let delay = backoff.failed();
+                                tracing::warn!(?role, %error, ?delay, "workspace provider retry");
+                                tokio::time::sleep(delay).await;
+                            }
+                        }
+                    }
+                })),
+            });
+        }
+
         Ok(Arc::new(TenantCell {
             tenant_id: acct.tenant_id.clone(),
             account: acct.account_public_key.clone(),
@@ -460,6 +659,9 @@ impl TenantCells {
             store: tenant_store,
             nats: tenant_nats,
             webhooks: webhooks_store,
+            publisher: published,
+            material,
+            revocations,
             health_console_router,
             jobs_console_router,
             events_console_router,
@@ -469,81 +671,23 @@ impl TenantCells {
         }))
     }
 
-    /// Collects per-tenant entity counts from PostgreSQL and live JetStream usage
-    /// for `Tenants.List` / `Tenants.Get`.
-    pub(crate) async fn collect_tenant_telemetry(
+    /// Collects optional live JetStream and connection usage for a tenant.
+    pub(crate) async fn collect_tenant_usage(
         &self,
         tenant_id: &str,
-        _account_pub: Option<&str>,
+        account_pub: Option<&str>,
         default_nats: Option<&async_nats::Client>,
-    ) -> (
-        Option<trellis_runtime_apis::__types::trellis::AuthTenantCounts>,
-        Option<trellis_runtime_apis::__types::trellis::AuthTenantUsage>,
-    ) {
+    ) -> Option<trellis_runtime_apis::__types::trellis::AuthTenantUsage> {
         use trellis_rs::generated::Uint64;
-        use trellis_runtime_apis::__types::trellis::{AuthTenantCounts, AuthTenantUsage};
-
-        let pool = self.inner.root_store.pool();
-        let counts = match async {
-            let deployment_participants: Vec<String> = sqlx::query_scalar(
-                "SELECT participant_id FROM trellis_platform.deployments \
-                 WHERE tenant_id = $1 AND state != 'revoked'",
-            )
-            .bind(tenant_id)
-            .fetch_all(pool)
-            .await?;
-            let deployments = deployment_participants
-                .iter()
-                .filter(|participant_id| {
-                    !crate::platform::auth::tenants::is_system_participant(participant_id)
-                })
-                .count();
-            let apis: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM trellis_platform.accepted_apis \
-                 WHERE tenant_id = $1 AND api_id NOT LIKE 'trellis.%'",
-            )
-            .bind(tenant_id)
-            .fetch_one(pool)
-            .await?;
-            let roles: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM trellis_platform.roles \
-                 WHERE tenant_id = $1 AND state = 'active'",
-            )
-            .bind(tenant_id)
-            .fetch_one(pool)
-            .await?;
-            let clients: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM trellis_platform.oauth_clients \
-                 WHERE tenant_id = $1 AND state != 'revoked' \
-                   AND client_id NOT IN ('trellis.console', 'trellis.cli')",
-            )
-            .bind(tenant_id)
-            .fetch_one(pool)
-            .await?;
-            Ok::<_, sqlx::Error>(AuthTenantCounts {
-                deployments: Uint64(u64::try_from(deployments).unwrap_or(0)),
-                apis: Uint64(u64::try_from(apis).unwrap_or(0)),
-                roles: Uint64(u64::try_from(roles).unwrap_or(0)),
-                clients: Uint64(u64::try_from(clients).unwrap_or(0)),
-                extra: Default::default(),
-            })
-        }
-        .await
-        {
-            Ok(counts) => Some(counts),
-            Err(error) => {
-                tracing::warn!(%tenant_id, %error, "failed to collect tenant counts");
-                None
-            }
-        };
-
+        use trellis_runtime_apis::__types::trellis::AuthTenantUsage;
         let cell = self.get(tenant_id);
         let js_client = cell.as_ref().map(|c| c.nats.clone()).or_else(|| {
             (tenant_id == "default")
                 .then(|| default_nats.cloned())
                 .flatten()
         });
-        let js_info = if let Some(client) = js_client {
+        let client = js_client?;
+        let js_info = async {
             tokio::time::timeout(
                 std::time::Duration::from_millis(750),
                 client.request("$JS.API.INFO", bytes::Bytes::new()),
@@ -552,19 +696,219 @@ impl TenantCells {
             .ok()
             .and_then(|res| res.ok())
             .and_then(|msg| serde_json::from_slice::<serde_json::Value>(&msg.payload).ok())
-        } else {
-            None
         };
 
-        let usage = js_info.map(|info| AuthTenantUsage {
+        let connections = async {
+            match account_pub.filter(|s| !s.is_empty()) {
+                Some(pub_key) => query_account_connections(&self.inner.system_nats, pub_key).await,
+                None => 0,
+            }
+        };
+        let (js_info, connections) = tokio::join!(js_info, connections);
+        js_info.map(|info| AuthTenantUsage {
             storage_bytes: Uint64(info["storage"].as_u64().unwrap_or(0)),
             memory_bytes: Uint64(info["memory"].as_u64().unwrap_or(0)),
             streams: Uint64(info["streams"].as_u64().unwrap_or(0)),
             consumers: Uint64(info["consumers"].as_u64().unwrap_or(0)),
-            connections: Uint64(0),
+            connections: Uint64(connections),
             extra: Default::default(),
-        });
+        })
+    }
+}
 
-        (counts, usage)
+async fn query_account_connections(system_nats: &async_nats::Client, account_pub: &str) -> u64 {
+    let subject = format!("$SYS.REQ.ACCOUNT.{account_pub}.CONNZ");
+    tokio::time::timeout(
+        std::time::Duration::from_millis(750),
+        system_nats.request(subject, bytes::Bytes::new()),
+    )
+    .await
+    .ok()
+    .and_then(|res| res.ok())
+    .and_then(|msg| serde_json::from_slice::<serde_json::Value>(&msg.payload).ok())
+    .and_then(|val| val["data"]["num_connections"].as_u64())
+    .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::AsyncBufReadExt;
+
+    #[tokio::test]
+    async fn collect_tenant_usage_excludes_deleted_clients_and_counts_live_connections() {
+        let pg = trellis_local_postgres::test_harness::TestPostgres::new().await;
+        crate::storage::migrate_platform(pg.pool()).await.unwrap();
+
+        let store = Arc::new(
+            PostgresAuthorizationStore::from_pool_with_keys(
+                pg.pool().clone(),
+                ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+                [9u8; 32],
+                &[],
+                auth::postgres::AuthSettings {
+                    avatar_external_fetch_enabled: false,
+                    administration: Default::default(),
+                    instance_id: trellis_protocol::model::IdKind::Installation.generate(),
+                    account: "APP".into(),
+                    oauth_issuer: "https://auth.example".into(),
+                    console_origin: Some("https://trellis.example".into()),
+                    nats_sentinel: None,
+                    authority_lifetime_seconds: 300,
+                    clock_skew_seconds: 30,
+                    oauth_admission_lifetime_seconds: 300,
+                    issuer_activation_delay_seconds: 60,
+                    login_lifetime_seconds: 86400,
+                    enforcement_page_size: 128,
+                    jetstream_replicas: 1,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let storage = OAuthStorage::new(store.clone(), &[9u8; 32]).unwrap();
+
+        // Seed one active OAuth app and one deleted OAuth app in the default workspace.
+        let now = 1_700_000_000_i64;
+        for (client_id, state) in [("active.app", "active"), ("deleted.app", "deleted")] {
+            sqlx::query(
+                "INSERT INTO trellis_platform.oauth_clients \
+                 (client_id, tenant_id, kind, display_name, redirect_uris_json, development, \
+                  implied_capabilities_json, metadata_json, state, revision, created_at, updated_at) \
+                 VALUES ($1, 'default', 'browser', $1, '[\"https://app.example/cb\"]'::jsonb, \
+                         false, '[]'::jsonb, '{}'::jsonb, $2, 1, $3, $3)",
+            )
+            .bind(client_id)
+            .bind(state)
+            .bind(now)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+        }
+
+        // Start a real NATS server with SYS + APP accounts.
+        let directory = tempfile::tempdir().unwrap();
+        let reservation = trellis_local_nats::ReservedPort::reserve().unwrap();
+        let port = reservation.port();
+        let conf = directory.path().join("nats.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "listen: 127.0.0.1:{port}\n\
+                 jetstream {{ store_dir: '{}' }}\n\
+                 accounts {{\n\
+                   SYS {{ users: [{{user: sys, password: pw}}] }},\n\
+                   APP {{ jetstream: enabled, users: [{{user: app, password: pw}}] }}\n\
+                 }}\n\
+                 system_account: SYS\n",
+                directory.path().join("js").display()
+            ),
+        )
+        .unwrap();
+        let binary = std::env::var_os("TRELLIS_NATS_SERVER_BIN")
+            .or_else(|| std::env::var_os("TRELLIS_TEST_NATS_BIN"))
+            .unwrap_or_else(|| "nats-server".into());
+        let mut server = tokio::process::Command::new(binary)
+            .arg("-c")
+            .arg(&conf)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn nats-server");
+        let mut output = tokio::io::BufReader::new(server.stderr.take().unwrap()).lines();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(line) = output.next_line().await.unwrap() {
+                if line.contains("Server is ready") {
+                    return;
+                }
+            }
+            panic!("nats-server exited before readiness");
+        })
+        .await
+        .expect("nats-server readiness");
+        tokio::spawn(async move { while let Ok(Some(_)) = output.next_line().await {} });
+        drop(reservation);
+
+        let url = format!("nats://127.0.0.1:{port}");
+        let sys_client =
+            async_nats::ConnectOptions::with_user_and_password("sys".into(), "pw".into())
+                .request_timeout(Some(Duration::from_secs(2)))
+                .connect(&url)
+                .await
+                .unwrap();
+        let app_client_1 =
+            async_nats::ConnectOptions::with_user_and_password("app".into(), "pw".into())
+                .request_timeout(Some(Duration::from_secs(2)))
+                .connect(&url)
+                .await
+                .unwrap();
+
+        let cfg = RuntimeConfig::from_toml_str(
+            "[leases]\nbucket = \"test-leases\"\nttl_ms = 5000\nrenew_ms = 1000\nreplicas = 1\n",
+        )
+        .unwrap();
+        let leases = LeaseManager::new(&cfg.resolve_leases().unwrap(), "test-replica");
+        let cells = TenantCells::new(
+            store,
+            storage,
+            std::sync::Weak::new(),
+            String::new(),
+            time::OffsetDateTime::now_utc(),
+            cfg,
+            ResolvedRuntimeNatsConfig {
+                servers: url.clone(),
+                ca_certificate: None,
+                tls_server_name: None,
+                trellis_creds: String::new(),
+                auth_creds: None,
+                system_creds: None,
+            },
+            sys_client,
+            CalloutRegistry::default(),
+            Arc::new(Shortages::default()),
+            leases,
+            RuntimeMode::Platform,
+        );
+
+        let usage_1 = cells
+            .collect_tenant_usage("default", Some("APP"), Some(&app_client_1))
+            .await;
+        let counts = crate::platform::auth::tenants::load_tenant_counts(
+            &mut pg.pool().acquire().await.unwrap(),
+            &["default".to_owned()],
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+        assert_eq!(
+            u64::from(counts.clients),
+            1,
+            "deleted OAuth app must not be counted"
+        );
+        let usage_1 = usage_1.expect("usage collected");
+        assert_eq!(
+            u64::from(usage_1.connections),
+            1,
+            "expected 1 live connection on APP account"
+        );
+
+        let _app_client_2 =
+            async_nats::ConnectOptions::with_user_and_password("app".into(), "pw".into())
+                .request_timeout(Some(Duration::from_secs(2)))
+                .connect(&url)
+                .await
+                .unwrap();
+        let usage_2 = cells
+            .collect_tenant_usage("default", Some("APP"), Some(&app_client_1))
+            .await;
+        let usage_2 = usage_2.expect("usage collected with 2 clients");
+        assert_eq!(
+            u64::from(usage_2.connections),
+            2,
+            "expected 2 live connections on APP account"
+        );
     }
 }

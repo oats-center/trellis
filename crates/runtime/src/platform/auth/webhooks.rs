@@ -338,9 +338,9 @@ fn decode_settings_map(value: &serde_json::Value) -> BTreeMap<String, u64> {
 /// intake streams can go.
 pub(crate) async fn removed_deployments(storage: &OAuthStorage) -> Result<Vec<String>, AuthError> {
     let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT deployment_id FROM trellis_platform.deployments WHERE state = 'revoked'",
+        "SELECT deployment_id FROM trellis_platform.deployments WHERE state = 'revoked' AND tenant_id = $1",
     )
-    .fetch_all(storage.authority.pool())
+    .bind(storage.authority.tenant_id()).fetch_all(storage.authority.pool())
     .await?;
     Ok(rows)
 }
@@ -353,8 +353,9 @@ pub(crate) async fn load_retention(
     let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
         "SELECT deployment_id, webhook_settings_json \
          FROM trellis_platform.deployments \
-         WHERE webhook_settings_json != '{}'::jsonb",
+         WHERE tenant_id = $1 AND webhook_settings_json != '{}'::jsonb",
     )
+    .bind(storage.authority.tenant_id())
     .fetch_all(storage.authority.pool())
     .await?;
     let mut settings: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
@@ -419,12 +420,26 @@ pub(crate) async fn load_endpoints(
            ON p.tenant_id = d.tenant_id \
           AND p.participant_id = d.participant_id \
           AND p.revision = d.binding_installed_revision \
-         WHERE d.state != 'revoked' \
+         WHERE d.tenant_id = $1 AND e.tenant_id = d.tenant_id AND d.state != 'revoked' \
            AND d.binding_installed_revision IS NOT NULL \
          ORDER BY e.deployment_id, e.endpoint",
     )
+    .bind(storage.authority.tenant_id())
     .fetch_all(&mut *tx)
     .await?;
+    let mut urls = BTreeMap::<_, Vec<_>>::new();
+    let url_rows: Vec<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT deployment_id, endpoint, url_id, current FROM trellis_platform.webhook_urls \
+         WHERE tenant_id = $1 ORDER BY created_at DESC",
+    )
+    .bind(storage.authority.tenant_id())
+    .fetch_all(&mut *tx)
+    .await?;
+    for (deployment, endpoint, id, current) in url_rows {
+        urls.entry((deployment, endpoint))
+            .or_default()
+            .push((id, current));
+    }
     let mut graphs = BTreeMap::new();
     let mut records = Vec::new();
     for (
@@ -469,17 +484,9 @@ pub(crate) async fn load_endpoints(
         else {
             continue;
         };
-        let urls: Vec<(String, bool)> = sqlx::query_as(
-            "SELECT url_id, current \
-             FROM trellis_platform.webhook_urls \
-             WHERE deployment_id = $1 \
-               AND endpoint = $2 \
-             ORDER BY created_at DESC",
-        )
-        .bind(&deployment)
-        .bind(&endpoint)
-        .fetch_all(&mut *tx)
-        .await?;
+        let Some(urls) = urls.remove(&(deployment.clone(), endpoint.clone())) else {
+            continue;
+        };
         let mut current_url = None;
         let mut previous_urls = Vec::new();
         for (url, current) in urls {

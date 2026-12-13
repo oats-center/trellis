@@ -133,7 +133,20 @@ pub enum PostgresPoolError {
     },
 }
 
-/// Returns `url` with any inline password replaced by `<redacted>`.
+fn sensitive_parameter(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower == "options"
+        || ["pass", "secret", "token", "key", "auth", "cred", "pwd"]
+            .iter()
+            .any(|part| lower.contains(part))
+}
+
+/// Returns `url` with any inline password, sensitive query parameter values
+/// (such as `password`, `sslpassword`, `passfile`, `sslkey`, `options`, or
+/// secret/token/credential keys), and URL fragment redacted.
+///
+/// Unparseable URLs (including key-value connection strings) return
+/// `"<invalid-postgres-url>"` without echoing input bytes.
 #[must_use]
 pub fn redact_postgres_url(url: &str) -> String {
     let Ok(mut parsed) = Url::parse(url) else {
@@ -142,7 +155,44 @@ pub fn redact_postgres_url(url: &str) -> String {
     if parsed.password().is_some() {
         let _ = parsed.set_password(Some("REDACTED"));
     }
+    parsed.set_fragment(None);
+    if parsed.query().is_some() {
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| {
+                if sensitive_parameter(&k) {
+                    (k.into_owned(), "REDACTED".to_string())
+                } else {
+                    (k.into_owned(), v.into_owned())
+                }
+            })
+            .collect();
+        parsed.query_pairs_mut().clear().extend_pairs(pairs);
+    }
     parsed.to_string()
+}
+
+fn sanitize_postgres_error_message(
+    raw_url: &str,
+    redacted_url: &str,
+    password: Option<&str>,
+    message: String,
+) -> String {
+    let mut sanitized = message.replace(raw_url, redacted_url);
+    if let Some(pw) = password.filter(|pw| !pw.is_empty()) {
+        sanitized = sanitized.replace(pw, "REDACTED");
+    }
+    if let Ok(parsed) = Url::parse(raw_url) {
+        if let Some(pw) = parsed.password().filter(|pw| !pw.is_empty()) {
+            sanitized = sanitized.replace(pw, "REDACTED");
+        }
+        for (k, v) in parsed.query_pairs() {
+            if !v.is_empty() && sensitive_parameter(&k) {
+                sanitized = sanitized.replace(v.as_ref(), "REDACTED");
+            }
+        }
+    }
+    sanitized
 }
 
 /// Returns `true` if the PostgreSQL URL targets a loopback host (`127.0.0.1`, `::1`, `localhost`).
@@ -170,11 +220,18 @@ pub fn is_loopback_postgres_url(url: &str) -> bool {
 pub fn build_connect_options(
     config: &PostgresPoolConfig,
 ) -> Result<PgConnectOptions, PostgresPoolError> {
-    let mut opts =
-        PgConnectOptions::from_str(&config.url).map_err(|err| PostgresPoolError::InvalidUrl {
-            redacted_url: redact_postgres_url(&config.url),
-            message: err.to_string(),
-        })?;
+    let mut opts = PgConnectOptions::from_str(&config.url).map_err(|err| {
+        let redacted_url = redact_postgres_url(&config.url);
+        PostgresPoolError::InvalidUrl {
+            message: sanitize_postgres_error_message(
+                &config.url,
+                &redacted_url,
+                config.password.as_deref(),
+                err.to_string(),
+            ),
+            redacted_url,
+        }
+    })?;
     if let Some(password) = &config.password {
         opts = opts.password(password);
     }
@@ -427,4 +484,55 @@ pub async fn begin_serializable<'c>(
     tx.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
         .await?;
     Ok(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_postgres_url_strips_inline_passwords_query_secrets_and_fragments() {
+        let redacted = redact_postgres_url(
+            "postgres://trellis:inline-secret@db.example.com:5432/trellis?sslmode=require&password=query-secret&sslpassword=key-secret&token=tok123&options=-c%20secret=1&application_name=trellis#frag-secret",
+        );
+        assert!(!redacted.contains("inline-secret"));
+        assert!(!redacted.contains("query-secret"));
+        assert!(!redacted.contains("key-secret"));
+        assert!(!redacted.contains("tok123"));
+        assert!(!redacted.contains("frag-secret"));
+        assert!(redacted.contains("sslmode=require"));
+        assert!(redacted.contains("application_name=trellis"));
+        assert!(redacted.contains("REDACTED"));
+    }
+
+    #[test]
+    fn redact_postgres_url_hides_unparseable_connection_strings() {
+        let redacted = redact_postgres_url("host=db.example.com user=trellis password=kv-secret");
+        assert_eq!(redacted, "<invalid-postgres-url>");
+        assert!(!redacted.contains("kv-secret"));
+    }
+
+    #[test]
+    fn pool_config_debug_and_invalid_url_error_never_leak_secrets() {
+        let cfg = PostgresPoolConfig {
+            url: "postgres://trellis:inline-pw@db.example.com:notaport/trellis?password=q-pw"
+                .into(),
+            password: Some("override-pw".into()),
+            max_connections: 4,
+            connect_timeout_ms: 5_000,
+            statement_timeout_ms: 30_000,
+            tls_mode: PostgresTlsMode::Require,
+            ca_cert_file: None,
+        };
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("inline-pw"));
+        assert!(!debug.contains("q-pw"));
+        assert!(!debug.contains("override-pw"));
+
+        let err = build_connect_options(&cfg).unwrap_err();
+        let display = err.to_string();
+        assert!(!display.contains("inline-pw"));
+        assert!(!display.contains("q-pw"));
+        assert!(!display.contains("override-pw"));
+    }
 }

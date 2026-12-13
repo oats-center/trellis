@@ -445,7 +445,8 @@ test("an in-flight upload transfer finishes with exact bytes across automatic gr
     },
     {
       authorization: {
-        contextLifetimeSeconds: 40,
+        // Takeover must survive expiry of the caller context used at acceptance.
+        contextLifetimeSeconds: 20,
       },
     },
   );

@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT events_stream_sequence, metadata->>'retention_gap_sequence' AS gap,\n                metadata->>'complete_since_sequence' AS complete\n         FROM trellis_events.projection_checkpoints WHERE tenant_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "events_stream_sequence",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.projection_checkpoints",
+            "name": "events_stream_sequence"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "gap",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "complete",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "cd57c56960e6a73477c4e1d2a8b149806768babf9b37ba931153e699ab79313c"
+}

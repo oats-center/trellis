@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT heartbeat_at FROM trellis_jobs.worker_presence_projection WHERE tenant_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "heartbeat_at",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_jobs.worker_presence_projection",
+            "name": "heartbeat_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3d93410648e0cd93b59292178d259a11866fecffde93a8711c78ebe9388db9da"
+}

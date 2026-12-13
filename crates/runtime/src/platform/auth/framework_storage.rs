@@ -102,7 +102,7 @@ pub(super) async fn delete_operations(
 }
 
 /// Provision existing Operation storage before admitting an implemented provider.
-pub(super) async fn materialize_operations(
+pub(crate) async fn materialize_operations(
     store: &Arc<PostgresAuthorizationStore>,
     operational: &async_nats::Client,
     deployment: &str,
@@ -166,10 +166,24 @@ async fn materialize_operations_fenced(
                 .bind(&deployment)
                 .fetch_optional(tx.conn())
                 .await?;
-                let (tenant_id, participant, installed_revision, binding_revision, binding_json) =
-                    row.ok_or_else(|| {
-                        AuthError::NotFound(format!("no active deployment {deployment}"))
-                    })?;
+                let (
+                    participant_tenant,
+                    participant,
+                    installed_revision,
+                    binding_revision,
+                    binding_json,
+                ) = row.ok_or_else(|| {
+                    AuthError::NotFound(format!("no active deployment {deployment}"))
+                })?;
+                // The platform deployment is shared. Its durable operation buckets
+                // live in each serving account, so evidence belongs to that account.
+                let tenant_id = if participant_tenant == "system"
+                    && !matches!(store.tenant_id(), "default" | "system")
+                {
+                    store.tenant_id().to_owned()
+                } else {
+                    participant_tenant.clone()
+                };
                 let installed_revision = installed_revision.ok_or(AuthError::Denied)?;
                 let binding_revision = binding_revision.ok_or(AuthError::Denied)?;
                 let binding: DeploymentBinding =
@@ -226,6 +240,7 @@ async fn materialize_operations_fenced(
                 .await?;
                 Ok(Some((
                     tenant_id,
+                    participant_tenant,
                     participant,
                     installed_revision,
                     binding_revision,
@@ -234,7 +249,14 @@ async fn materialize_operations_fenced(
             })
         })
         .await?;
-    let Some((tenant_id, participant, installed_revision, binding_revision, materialized)) = plan
+    let Some((
+        tenant_id,
+        participant_tenant,
+        participant,
+        installed_revision,
+        binding_revision,
+        materialized,
+    )) = plan
     else {
         return Ok(());
     };
@@ -332,6 +354,7 @@ async fn materialize_operations_fenced(
         .transaction("materialize_operations_commit", |tx| {
             let deployment = deployment.to_owned();
             let tenant_id = tenant_id.clone();
+            let participant_tenant = participant_tenant.clone();
             let participant = participant.clone();
             let binding_id = binding_id.clone();
             let actual_json = actual_json.clone();
@@ -358,7 +381,7 @@ async fn materialize_operations_fenced(
                          provider_identity, actual_json, state, materialized_at \
                      ) \
                      VALUES ( \
-                         $1, 'deployment', $2, $1, $3, $4, 'framework_operation', 'operations', \
+                         $1, 'deployment', $2, $8, $3, $4, 'framework_operation', 'operations', \
                          $5, $2, $6, 'available', $7 \
                      ) \
                      ON CONFLICT ( \
@@ -376,6 +399,7 @@ async fn materialize_operations_fenced(
                 .bind(&binding_id)
                 .bind(&actual_json)
                 .bind(now)
+                .bind(&participant_tenant)
                 .execute(tx.conn())
                 .await?;
                 Ok(())

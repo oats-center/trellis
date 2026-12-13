@@ -138,16 +138,11 @@ impl JobResourceResolver for AuthJobResourceResolver {
                 let state: trellis_rs::jobs::keys::JobKeyState =
                     serde_json::from_slice(&entry.value).map_err(|error| error.to_string())?;
                 if state.key == key && state.job_type == job_type {
-                    let mut stream = jetstream
+                    let stream = jetstream
                         .get_stream(&self.jobs_stream)
                         .await
                         .map_err(|error| error.to_string())?;
-                    let jobs_horizon = stream
-                        .info()
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .state
-                        .last_sequence;
+                    let jobs_horizon = stream.cached_info().state.last_sequence;
                     return Ok(Some(JobKeySnapshot {
                         state,
                         jobs_horizon,

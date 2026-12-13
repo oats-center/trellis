@@ -54,6 +54,7 @@ rustls.workspace = true
 rust-embed = { version = "8", features = ["debug-embed"] }
 sha2.workspace = true
 sqlx.workspace = true
+struson = { version = "0.8.0", features = ["serde"] }
 tempfile.workspace = true
 ref-cast = "1.0"
 reqwest.workspace = true

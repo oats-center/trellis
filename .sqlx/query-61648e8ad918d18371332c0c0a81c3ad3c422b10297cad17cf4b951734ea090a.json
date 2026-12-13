@@ -1,0 +1,57 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                SELECT instance_id, bucket_start_ns, sample_count\n                FROM trellis_health.health_metric_buckets\n                WHERE tenant_id = $1\n                  AND participant_kind = $2\n                  AND contract_id = $3\n                  AND instance_id = ANY($4)\n                  AND bucket_start_ns >= $5\n                  AND bucket_start_ns < $6\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "instance_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_metric_buckets",
+            "name": "instance_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "bucket_start_ns",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_metric_buckets",
+            "name": "bucket_start_ns"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "sample_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trellis_health.health_metric_buckets",
+            "name": "sample_count"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "TextArray",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "61648e8ad918d18371332c0c0a81c3ad3c422b10297cad17cf4b951734ea090a"
+}

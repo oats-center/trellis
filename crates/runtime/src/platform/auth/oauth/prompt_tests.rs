@@ -286,16 +286,73 @@ async fn only_the_operators_own_apps_sign_a_signed_in_person_in_without_showing_
 
     // The third-party app's consent is remembered once the person allows it.
     let first = pending(third_party, "https://public.example/callback", None).await;
-    let view: serde_json::Value = signed
-        .http
-        .get(format!("{}/portal/authorization/{first}", signed.origin))
-        .header("Cookie", &signed.cookies)
-        .send()
-        .await
-        .unwrap()
-        .json()
+    // A second workspace is eligible at presentation but can be revoked
+    // before the user submits the picker.
+    sqlx::query(
+        "INSERT INTO trellis_platform.tenants (tenant_id, kind, title, created_at, updated_at)
+         VALUES ('staging', 'workspace', 'Staging', $1, $1)",
+    )
+    .bind(now)
+    .execute(f.store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO trellis_platform.direct_capabilities
+         SELECT $1, 'staging', principal_id, capability_tenant_id, capability_id,
+                capability_generation, 1, NULL, created_at
+         FROM trellis_platform.direct_capabilities WHERE principal_id = $2 AND capability_id = $3",
+    )
+    .bind(trellis_protocol::model::IdKind::Grant.generate())
+    .bind(&f.admin)
+    .bind(&f.read)
+    .execute(f.store.pool())
+    .await
+    .unwrap();
+    let authorization = || {
+        signed
+            .http
+            .get(format!("{}/portal/authorization/{first}", signed.origin))
+            .header("Cookie", &signed.cookies)
+            .send()
+    };
+    let picker: serde_json::Value = authorization().await.unwrap().json().await.unwrap();
+    assert_eq!(picker["selectWorkspace"], true);
+    let choose = |tenant: &str| {
+        signed
+            .http
+            .post(format!("{}/portal/select-workspace", signed.origin))
+            .header("Origin", &signed.origin)
+            .header("Cookie", &signed.cookies)
+            .form(&[
+                ("csrf", signed.session.csrf.as_str()),
+                ("transaction", first.as_str()),
+                ("tenant_id", tenant),
+            ])
+            .send()
+    };
+    let chosen = choose("staging").await.unwrap();
+    assert_eq!(
+        chosen.headers()["location"],
+        format!("/consent?transaction={first}")
+    );
+    let selected_view: serde_json::Value = authorization().await.unwrap().json().await.unwrap();
+    assert_eq!(selected_view["selectedTenantId"], "staging");
+    assert_eq!(selected_view["selectWorkspace"], false);
+    sqlx::query("DELETE FROM trellis_platform.direct_capabilities WHERE tenant_id = 'staging'")
+        .execute(f.store.pool())
         .await
         .unwrap();
+    let refused = choose("staging").await.unwrap();
+    assert_eq!(
+        refused.headers()["location"],
+        format!("/select-workspace?transaction={first}&error=workspace_unavailable")
+    );
+    let selected = choose("default").await.unwrap();
+    assert_eq!(
+        selected.headers()["location"],
+        format!("/consent?transaction={first}")
+    );
+    let view: serde_json::Value = authorization().await.unwrap().json().await.unwrap();
     let approved = signed
         .http
         .post(format!("{}/portal/approve", signed.origin))

@@ -109,67 +109,10 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                     tracing::warn!(%error, "could not push workspace tenant NATS accounts at startup");
                 }
             }
-            let jetstream = async_nats::jetstream::new(context.trellis_nats.clone());
-            let replicas = context.config.jetstream_replicas();
-            let mut buckets = Vec::new();
-            for name in [auth::MATERIAL_BUCKET, auth::REVOCATION_BUCKET] {
-                let bucket = match jetstream.get_key_value(name).await {
-                    Ok(bucket) => bucket,
-                    Err(_) => {
-                        match Box::pin(jetstream.create_key_value(
-                            async_nats::jetstream::kv::Config {
-                                bucket: name.into(),
-                                storage: async_nats::jetstream::stream::StorageType::File,
-                                history: 1,
-                                num_replicas: replicas,
-                                ..Default::default()
-                            },
-                        ))
-                        .await
-                        {
-                            Ok(bucket) => bucket,
-                            Err(create_error) => jetstream.get_key_value(name).await.map_err(
-                                |_| {
-                                    RuntimeError::Platform(format!(
-                                        "open Auth registry {name}: {create_error}"
-                                    ))
-                                },
-                            )?,
-                        }
-                    }
-                };
-                let status = bucket
-                    .status()
-                    .await
-                    .map_err(|error| RuntimeError::Platform(error.to_string()))?;
-                let need_message_ttl =
-                    name == auth::REVOCATION_BUCKET && !status.info.config.allow_message_ttl;
-                let need_replicas = status.info.config.num_replicas != replicas;
-                if need_message_ttl || need_replicas {
-                    let mut config = status.info.config.clone();
-                    if need_message_ttl {
-                        config.allow_message_ttl = true;
-                    }
-                    if need_replicas {
-                        config.num_replicas = replicas;
-                    }
-                    jetstream
-                        .update_stream(config)
-                        .await
-                        .map_err(|error| RuntimeError::Platform(error.to_string()))?;
-                }
-                if status.info.config.storage != async_nats::jetstream::stream::StorageType::File
-                    || !status.max_age().is_zero()
-                {
-                    return Err(RuntimeError::Platform(format!(
-                        "Auth registry {name} must retain durable verification evidence without expiry"
-                    )));
-                }
-                buckets.push(bucket);
-            }
-            let revocations = buckets.pop().expect("two Auth registries");
-            let material = buckets.pop().expect("two Auth registries");
-            Ok((material, revocations))
+            open_auth_registries(
+                context.trellis_nats.clone(),
+                context.config.jetstream_replicas(),
+            ).await
         },
     )
     .await?
@@ -221,7 +164,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
         &context.config,
         live_provider::LiveProviderRole::Platform,
     )?;
-    until_stored(context.stopping(), "Auth startup", || {
+    let platform = until_stored(context.stopping(), "Auth startup", || {
         bootstrap::prepare_builtin_provider::<
             trellis_runtime_apis::participants::trellis_platform::Participant,
         >(&store, &context.trellis_nats, &provider_seed)
@@ -237,6 +180,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
             &revocations,
             &system,
             &notices,
+            None,
             crate::clock::unix_now(),
         ))
         .await
@@ -303,8 +247,12 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
     let tenant_cells = crate::tenant_cells::TenantCells::new(
         store.clone(),
         engine.server.store().clone(),
+        Arc::downgrade(&engine),
+        platform.deployment_id,
+        context.started_at,
         context.config.clone(),
         nats.clone(),
+        system.clone(),
         callout.registry().clone(),
         Arc::clone(&context.shortages),
         context.leases.clone(),
@@ -320,7 +268,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
     // Sign-in, the Console, and webhook intake share the single root Trellis listener.
     let combined = router
         .merge(console::router(&context.config)?)
-        .merge(webhooks.router());
+        .merge(webhooks.router(tenant_cells.clone()));
     context.register_http_router(combined)?;
     let stop = StopHandle::new();
     let task_stop = stop.clone();
@@ -447,6 +395,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
             // starts, while processes that were connected reconnect.
             let quiet_until = crate::clock::unix_now() + auth::STARTUP_QUIET_SECONDS;
             let mut next_retirement = 0;
+            let mut next_expiry = 0;
             // A database another process holds locked, or a passing I/O error,
             // fails a pass; the work stays durable and the pass runs again.
             let mut backoff = trellis_runtime_support::Backoff::default();
@@ -471,6 +420,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                                 &revocations,
                                 &system,
                                 &notices,
+                                engine.tenant_cells().map(Arc::as_ref),
                                 crate::clock::unix_now(),
                             )
                             .await
@@ -492,11 +442,16 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                     let now = crate::clock::unix_now();
                     let cleaned = engine.server.store().clone();
                     let retire = now >= next_retirement;
-                    store.prune_expired_artifacts(now).await?;
-                    cleaned
-                        .cleanup_expired(now)
-                        .await
-                        .map_err(|error| auth::AuthError::Invalid(error.to_string()))?;
+                    if now >= next_expiry {
+                        store.prune_expired_artifacts(now).await?;
+                        let removed = cleaned
+                            .cleanup_expired(now)
+                            .await
+                            .map_err(|error| auth::AuthError::Invalid(error.to_string()))?;
+                        // Expiry is enforced on use. Drain backlogs on the next
+                        // tick, but avoid probing idle families every second.
+                        next_expiry = now + if removed >= 128 { 1 } else { 60 };
+                    }
                     if retire {
                         let retired = store.retire_offline_instances(now, quiet_until).await?;
                         let deleted = store.clean_ended_instances(now).await?;
@@ -641,7 +596,14 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                                     text(body, "occurredAt")?,
                                 )
                                 .map_err(|error| auth::AuthError::Invalid(error.to_string()))?;
-                                publisher
+                                let target = match effect.tenant_id.as_str() {
+                                    "default" | "system" => publisher.clone(),
+                                    tid => tenant_cells
+                                        .get(tid)
+                                        .and_then(|cell| cell.publisher.borrow().clone())
+                                        .ok_or(auth::AuthError::Unavailable)?,
+                                };
+                                target
                                     .publish_prepared(&event)
                                     .await
                                     .map_err(|error| auth::AuthError::Broker(error.to_string()))
@@ -1108,19 +1070,16 @@ pub(crate) async fn preflight_builtin_upgrades(
 /// bucket is touched on a broker that fails this.
 ///
 /// The broker records the installation's instance ID and the JetStream
-/// identity of the platform database bound to it. A role running the platform
-/// compares both without mutating the database or broker; binding happens once
-/// `OwnerGroup::Platform` holds its lease in [`bind_broker`]. A role apart
-/// from the platform has no platform database, so it reads the record without
-/// writing and compares the instance ID; it waits while the broker has none,
-/// until a platform of its installation binds it. Returns `false` when
-/// `stopping` ends that wait.
+/// identity of the shared PostgreSQL database. Every role checks both.
+/// Only the platform may bind a fresh broker. Other roles wait for it,
+/// returning `false` when shutdown ends that wait.
 ///
 /// Resource evidence in the platform database must never be reused against
 /// another JetStream, nor this installation's work run on another's broker.
 pub(crate) async fn confirm_broker(
     config: &RuntimeConfig,
-    pool: Option<&sqlx::PgPool>,
+    pool: &sqlx::PgPool,
+    mode: crate::RuntimeMode,
     client: &async_nats::Client,
     stopping: impl Fn() -> bool,
 ) -> Result<bool, RuntimeError> {
@@ -1141,32 +1100,33 @@ pub(crate) async fn confirm_broker(
         ))
     };
 
-    let Some(pool) = pool else {
-        let mut waiting = false;
-        loop {
-            match read().await?.1 {
-                Some(bound) if bound == installation => return Ok(true),
-                Some(bound) => return Err(other_installation(&bound)),
-                None if stopping() => return Ok(false),
-                None => {}
+    let platform = mode.subsystems().contains(&crate::SubsystemName::Platform);
+    let mut waiting = false;
+    let store = loop {
+        let (_, bound, store) = read().await?;
+        if let Some(other) = bound {
+            if other != installation {
+                return Err(other_installation(&other));
             }
-            if !waiting {
-                tracing::warn!(
-                    %installation,
-                    "the NATS broker is not bound to an installation yet; waiting for this \
-                    installation's platform to bind it before using it"
-                );
-                waiting = true;
+            if !platform && store.is_none() {
+                return Err(refuse(
+                    "the broker has no platform database identity".into(),
+                ));
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            break store;
         }
+        if platform {
+            break store;
+        }
+        if stopping() {
+            return Ok(false);
+        }
+        if !waiting {
+            tracing::warn!(%installation, "waiting for the platform to bind the broker");
+            waiting = true;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     };
-    let (_marker, bound_installation, store) = read().await?;
-    if let Some(other) = &bound_installation {
-        if *other != installation {
-            return Err(other_installation(other));
-        }
-    }
     let has_table: bool = sqlx::query_scalar(
         "SELECT EXISTS ( \
             SELECT 1 FROM information_schema.tables \
@@ -1405,4 +1365,72 @@ pub(crate) async fn prune_terminal_operations(
         }
     }
     purged
+}
+
+pub(crate) async fn open_auth_registries(
+    nats: async_nats::Client,
+    replicas: usize,
+) -> Result<
+    (
+        async_nats::jetstream::kv::Store,
+        async_nats::jetstream::kv::Store,
+    ),
+    RuntimeError,
+> {
+    let jetstream = async_nats::jetstream::new(nats);
+    let mut buckets = Vec::new();
+    for name in [auth::MATERIAL_BUCKET, auth::REVOCATION_BUCKET] {
+        let bucket = match jetstream.get_key_value(name).await {
+            Ok(bucket) => bucket,
+            Err(_) => {
+                match Box::pin(
+                    jetstream.create_key_value(async_nats::jetstream::kv::Config {
+                        bucket: name.into(),
+                        storage: async_nats::jetstream::stream::StorageType::File,
+                        history: 1,
+                        num_replicas: replicas,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                {
+                    Ok(bucket) => bucket,
+                    Err(create_error) => jetstream.get_key_value(name).await.map_err(|_| {
+                        RuntimeError::Platform(format!("open Auth registry {name}: {create_error}"))
+                    })?,
+                }
+            }
+        };
+        let status = bucket
+            .status()
+            .await
+            .map_err(|error| RuntimeError::Platform(error.to_string()))?;
+        let need_message_ttl =
+            name == auth::REVOCATION_BUCKET && !status.info.config.allow_message_ttl;
+        let need_replicas = status.info.config.num_replicas != replicas;
+        if need_message_ttl || need_replicas {
+            let mut config = status.info.config.clone();
+            if need_message_ttl {
+                config.allow_message_ttl = true;
+            }
+            if need_replicas {
+                config.num_replicas = replicas;
+            }
+            jetstream
+                .update_stream(config)
+                .await
+                .map_err(|error| RuntimeError::Platform(error.to_string()))?;
+        }
+        if status.info.config.storage != async_nats::jetstream::stream::StorageType::File
+            || !status.max_age().is_zero()
+        {
+            return Err(RuntimeError::Platform(format!(
+                "Auth registry {name} must retain durable verification evidence without expiry"
+            )));
+        }
+        buckets.push(bucket);
+    }
+    let revocations = buckets.pop().expect("two Auth registries");
+    let material = buckets.pop().expect("two Auth registries");
+    Ok((material, revocations))
 }

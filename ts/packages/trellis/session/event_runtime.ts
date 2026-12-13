@@ -720,11 +720,9 @@ async function openManagedSubscription<TA extends RuntimeApi, TRequests>(args: {
         signal.addEventListener("abort", onExternalAbort, { once: true });
       }
     }
-    void manager.closed().then(() => {
-      if (!stopController.signal.aborted) {
-        stopController.abort(new Error("transport closed"));
-      }
-    });
+    const unsubscribeClose = manager.subscribeClose(() =>
+      stopController.abort(new Error("transport closed")),
+    );
 
     const backoff = new Backoff(250, 10_000);
     const logLimit = new LogLimit(60_000);
@@ -889,6 +887,7 @@ async function openManagedSubscription<TA extends RuntimeApi, TRequests>(args: {
         active.sub.unsubscribe();
         active.lease.release();
       }
+      unsubscribeClose();
       signal?.removeEventListener("abort", onExternalAbort);
     }
   });

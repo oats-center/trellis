@@ -8,6 +8,34 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Provisioned services can discover their workspace account at the installation URL. The TypeScript service client handles this automatically. Rust callers can use `discover_service_oauth`.
+- A notification worker with `accountFlows.deliver` can call `AccountFlows.Claim` once to retrieve a pending password reset token. The notification event contains no bearer token. Review grants of this system capability before upgrading.
+- `trellis-server restore --database-url` selects a recovery database independently of the URL in the backup (#273).
+
+### Changed
+
+- Nine forward PostgreSQL migrations enforce deployment ownership, index queue and retention queries, and add a durable queue for scheduled publications. New job and event projections avoid redundant payload copies. Existing backups and the shipped initialization migrations retain their original formats.
+- Audit and event metadata searches use PostgreSQL trigram indexes when available. Allow extra disk space and write capacity. Large installations can [build the indexes concurrently before upgrading](https://oats-center.github.io/trellis/guides/running-trellis/postgres/#substring-search-indexes).
+- Background storage metrics use row estimates and on-disk sizes. Request `Health.Storage` for current counts and payload totals. The Jobs console refreshes queue metrics and the service list independently of the job list.
+- Backup streams PostgreSQL rows to disk. Restore reads whole rows in bounded batches, preserves numeric precision and resumes identity sequences. Allow memory for the largest row.
+- Rust and TypeScript SDK generation share dependency traversal. Job validation reuses compiled schemas. CI builds npm packages and test executables once for downstream suites.
+
+### Fixed
+
+- Async webhooks return 503 when intake cannot persist the attempt or queue the request. Successful event publication marks the attempt accepted in the owning workspace, even when a worker has to resume delivery (#282).
+- Scheduled jobs survive a crash between claiming and publishing. Service update decisions respect another replica's storage preparation lease. Invalid historical heartbeats no longer prevent job cleanup (#274, #285).
+- Projectors return to standby after losing a lease. Startup work stops on lease loss. Split roles check database and broker identity before changing shared resources (#283, #284).
+- Explicit session and issuer revocations proceed even when role policy reads are blocked. A concurrent policy read could previously delay revocation by a minute.
+- Routine generated certificate renewal keeps the current CA while it remains suitable. OAuth refresh coordinates with storage key rotation. PostgreSQL diagnostics redact sensitive connection parameters (#281).
+- Workspace selection rechecks active grants before consent. Delegated resource inspection respects workspace permissions. Workspace usage reports live connections, and retired roles and deleted apps no longer prevent deletion of an otherwise empty workspace (#278, #279, #287, #288).
+- Installation moves preserve workspace ownership of deployments, roles and grants. Re-export older multi-workspace installations before moving them. Restore repairs mismatched instance and webhook ownership in older backups.
+- Backup uses the workspace list from the database snapshot. Restore protects populated databases, tracks interrupted workspace stream recovery, and reports failures resetting projector consumers (#273, #275, #276).
+- `Health.Inspect` reads the current status, intervals and revision from one snapshot (#280).
+- Interrupted TypeScript uploads can restart with fresh authorization and the same invocation ID. Disposing an ephemeral event or webhook listener detaches its session close notification (#286).
+- The native benchmark builds with its checked-in lockfile again (#277).
+
 ## [0.104.1] - 2026-12-12
 
 ### Fixed

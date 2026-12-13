@@ -208,65 +208,8 @@ export function createOperationHandle(
             );
             return;
           }
-          if (!ctx.transfer || !rt.transferSupport) return;
-          const reopened = await rt.transferSupport
-            .openOperationTransfer({
-              sessionKey: runtime.callerSessionKey,
-              connectionId: runtime.caller.runtimeId,
-              contextDigest: runtime.caller.authorityDigest,
-              permission: ctx.permissions.invoke,
-              requiredCapabilities: ctx.callerCapabilities ?? [],
-              operationId: runtime.id,
-              // Both SDKs share one Operation upload policy.
-              expiresInMs:
-                transferConstants().operationUploadLifetimeSeconds * 1000,
-              maxBytes: transferConstants().operationUploadMaxBytes,
-              ...operationUploadPersistence(
-                rt,
-                () => runtime,
-                () => fence,
-              ),
-            })
-            .take();
-          if (isErr(reopened)) return;
-          let transferredOwnership = false;
-          try {
-            runtime.transferGrant = reopened.grant;
-            runtime.uploadState = {
-              stagingKey: reopened.storageKey,
-              state: "pending",
-            };
-            const current = await rt.host.loadOperationRecord(runtime.id);
-            if (!current || !rt.ownsOperation(current, fence)) {
-              runtime.cancellation.abort("operation ownership lost");
-              return;
-            }
-            runtime.revision = current.revision;
-            runtime.snapshot = { ...current.snapshot };
-            delete runtime.snapshot.transfer;
-            runtime.snapshot.revision++;
-            runtime.snapshot.updatedAt = now();
-            await rt.host.saveOperationRecord(runtime);
-            if (rt.operationRecoveryAbort.signal.aborted) {
-              return;
-            }
-            rt.operationTransferSessions.set(runtime.id, reopened);
-            transferredOwnership = true;
-          } finally {
-            if (!transferredOwnership) {
-              reopened.release?.();
-            }
-          }
-          startLeaseHeartbeat(runtime, fence);
-          watchCancellation(runtime, fence);
-          void scheduleHandler(
-            runtime,
-            fence,
-            runtime.caller,
-            reopened,
-            {},
-            true,
-          );
+          // Uncommitted attempts are invalidated at acquisition. Only a
+          // verified replay of Start may open a new grant.
           return;
         }
         if (rt.operationRecoveryAbort.signal.aborted) return;
@@ -577,6 +520,7 @@ export function createOperationHandle(
             })
           ).digest;
           let reclaimed: RuntimeOperationRecord | undefined;
+          let restart: RuntimeOperationRecord | undefined;
           const existing = await resolveOperation(rt, operationId);
           if (existing) {
             if (
@@ -616,7 +560,17 @@ export function createOperationHandle(
                 continue;
               }
             }
-            if (existing.reclaimed && !ctx.transfer) {
+            if (
+              ctx.transfer &&
+              !ctx.transfer.stream &&
+              !existing.terminal &&
+              !value.cancellationRequested &&
+              !existing.cancelRequestedAt &&
+              existing.uploadState?.state === "invalid" &&
+              Date.parse(existing.leaseExpiresAt) <= Date.now()
+            ) {
+              restart = existing;
+            } else if (existing.reclaimed && !ctx.transfer) {
               reclaimed = existing;
             } else {
               void rt.host.respondWithPayload(
@@ -632,6 +586,7 @@ export function createOperationHandle(
                   snapshot: existing.snapshot,
                   // A delivered stream cannot be sent again.
                   ...(existing.transferGrant &&
+                  existing.uploadState?.state !== "invalid" &&
                   existing.uploadState?.state !== "streamed"
                     ? { transfer: existing.transferGrant }
                     : {}),
@@ -761,11 +716,22 @@ export function createOperationHandle(
             signalWaiters: new Set(),
             cancellation: new AbortController(),
           };
+          if (restart) {
+            // Keep the invocation's durable history. The same revision CAS as
+            // recovery fences concurrent Starts on other replicas.
+            runtime.revision = restart.revision;
+            runtime.ownerEpoch = restart.ownerEpoch + 1;
+            runtime.snapshot = { ...restart.snapshot, updatedAt: createdAt };
+            delete runtime.snapshot.transfer;
+            runtime.sequence = restart.sequence;
+            runtime.signalSequence = restart.signalSequence;
+            runtime.signals = restart.signals;
+          }
           const transferFence = rt.operationFence(runtime);
           if (!reclaimed) {
             rt.operations.set(operationId, runtime);
             try {
-              await rt.host.saveOperationRecord(runtime, true);
+              await rt.host.saveOperationRecord(runtime, !restart);
               recordCatalogCounter("trellis.operation.ownership.events", 1, {
                 "trellis.action": "claim",
                 "trellis.outcome": "ok",
@@ -835,7 +801,9 @@ export function createOperationHandle(
                     operation: accepted.operation,
                   },
                   snapshot: accepted.snapshot,
-                  ...(accepted.transferGrant
+                  ...(accepted.transferGrant &&
+                  accepted.uploadState?.state !== "invalid" &&
+                  accepted.uploadState?.state !== "streamed"
                     ? { transfer: accepted.transferGrant }
                     : {}),
                 } satisfies RuntimeOperationAcceptedEnvelope),

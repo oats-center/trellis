@@ -11,6 +11,8 @@ import { TrellisServiceRuntime } from "./core.ts";
 import type { TrellisAuth as SessionAuth } from "../../auth/session_auth.ts";
 import { connectProvisioned } from "../../auth/connection.ts";
 import { acceptServerCertificateFor } from "../../native/certificate_acceptance.ts";
+import { createAuth } from "../../auth/session_auth.ts";
+import { base64urlDecode, base64urlEncode, sha256 } from "../../auth/utils.ts";
 import { discoverNativeOAuth } from "../../native/discovery.ts";
 import { Type } from "typebox";
 import { ContractResourceBindingsSchema } from "../../participant_runtime/schemas.ts";
@@ -31,7 +33,7 @@ import {
   participantAvailability,
 } from "../../participant_runtime/participant.ts";
 import { type ConnectedActionName } from "../../participant_runtime/surface_names.ts";
-import { AsyncResult, BaseError, isErr, Result } from "@oatscenter/result";
+import { AsyncResult, BaseError, Result } from "@oatscenter/result";
 import { Value } from "typebox/value";
 import { ServiceHealthRuntime } from "./health.ts";
 import { ServiceLifecycle } from "./lifecycle.ts";
@@ -819,24 +821,36 @@ export function connectServiceSession<
           args.trellisUrl,
           args.participant.identity,
         );
-        const discovered = await discoverNativeOAuth(args.trellisUrl, {
-          signal: args.signal,
-        });
-        if (isErr(discovered)) throw discovered.error;
-        const server = discovered.unwrapOrElse(() => {
-          throw new Error("Native discovery result narrowed incorrectly");
-        });
-        const provisioned = {
-          servers: [...server.natsServers],
-          trellisInstanceId: server.trust.instanceId,
-          transportAudience: server.trust.account,
-          issuers: [server.trust.issuer],
-          rotationSequence: server.trust.rotationSequence,
-          natsSentinel: server.natsSentinel,
-          seed: "",
+        const discover = async (seed?: string) => {
+          const identity = seed
+            ? await createAuth({ sessionKeySeed: seed })
+            : undefined;
+          return discoverNativeOAuth(args.trellisUrl, {
+            signal: args.signal,
+            identityKeyId: identity
+              ? base64urlEncode(
+                  await sha256(base64urlDecode(identity.sessionKey)),
+                )
+              : undefined,
+          }).then((result) =>
+            result.unwrapOrElse((error) => {
+              throw error;
+            }),
+          );
+        };
+        const server = await discover(args.seed);
+        const connectionOptions = (target: typeof server, seed: string) => ({
+          servers: [...target.natsServers],
+          trellisInstanceId: target.trust.instanceId,
+          transportAudience: target.trust.account,
+          issuers: [target.trust.issuer],
+          rotationSequence: target.trust.rotationSequence,
+          natsSentinel: target.natsSentinel,
+          seed,
           timeout: args.timeout,
           signal: args.signal,
-        };
+        });
+        let provisioned = connectionOptions(server, args.seed ?? "");
         const connect = () =>
           connectProvisioned(provisioned, "service", {
             onPreActivate: async (generation, retainAuthority) => {
@@ -884,7 +898,9 @@ export function connectServiceSession<
           participantDigest: args.participant.digest,
           log: resolveServiceLogger(args.runtime?.log),
           connect: async (seed) => {
-            provisioned.seed = seed;
+            if (seed !== provisioned.seed) {
+              provisioned = connectionOptions(await discover(seed), seed);
+            }
             connected = await connect();
             return connected;
           },

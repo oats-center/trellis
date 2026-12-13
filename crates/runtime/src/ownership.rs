@@ -324,8 +324,83 @@ async fn observe_lease_expiry(
     }
 }
 
-/// Runs a short startup reconciliation operation under a shared NATS KV lease
-/// (`bootstrap.broker_reconcile`), releasing the lease as soon as `work` finishes.
+/// Date ownership from the request, since the broker can commit before we hear back.
+async fn wait_for_lease(manager: &LeaseManager, key: &str) -> (LeaseGuard, Instant) {
+    let lease_key = LeaseKey::new(key.to_owned());
+    let mut stalled = None;
+    let mut log = trellis_runtime_support::LogLimit::default();
+    loop {
+        let started = Instant::now();
+        match manager.acquire(lease_key.clone()).await {
+            Ok(guard) => {
+                if stalled.is_some() {
+                    tracing::info!(key, "NATS expires the runtime lease records again");
+                }
+                return (guard, started);
+            }
+            Err(LeaseError::Held { .. }) => observe_lease_expiry(manager, key, &mut stalled).await,
+            Err(error) => {
+                if let Some(suppressed) = log.admit() {
+                    tracing::warn!(%error, key, suppressed, "runtime lease acquisition failed; standing by");
+                }
+            }
+        }
+        tokio::time::sleep(
+            manager.renew + renewal_jitter(&manager.owner_id, manager.renew, manager.ttl),
+        )
+        .await;
+    }
+}
+
+/// Keep renewal scoped to the work. Never wait for a broker response beyond
+/// the last confirmed term, even if the JetStream request timeout is longer.
+async fn maintain_lease(
+    manager: &LeaseManager,
+    guard: &mut LeaseGuard,
+    mut confirmed: Instant,
+    retry: bool,
+) -> RuntimeError {
+    let interval = manager.renew + renewal_jitter(&manager.owner_id, manager.renew, manager.ttl);
+    loop {
+        let deadline = confirmed + manager.ttl.saturating_sub(manager.renew);
+        tokio::time::sleep_until(confirmed + interval).await;
+        let started = Instant::now();
+        loop {
+            if Instant::now() >= deadline {
+                return RuntimeError::Platform(format!(
+                    "lease {:?} renewal deadline elapsed",
+                    guard.key()
+                ));
+            }
+            match tokio::time::timeout_at(deadline, manager.renew(guard)).await {
+                Ok(Ok(_)) => {
+                    // An adopted revision may come from the first, unacknowledged write.
+                    confirmed = started;
+                    break;
+                }
+                Ok(Err(LeaseError::Backend { .. })) if retry => {
+                    tokio::time::sleep_until((Instant::now() + RENEWAL_RETRY_DELAY).min(deadline))
+                        .await;
+                }
+                Ok(Err(error)) => {
+                    return RuntimeError::Platform(format!(
+                        "lease {:?} renewal failed: {error}",
+                        guard.key()
+                    ))
+                }
+                Err(_) => {
+                    return RuntimeError::Platform(format!(
+                        "lease {:?} renewal timed out",
+                        guard.key()
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Stop reconciling on shutdown or loss of ownership. The revision-checked
+/// release also fences completion between the last renewal and the work finishing.
 pub(crate) async fn with_bootstrap_lease<T, F, Fut>(
     manager: &LeaseManager,
     key: &str,
@@ -336,67 +411,26 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<T, RuntimeError>>,
 {
-    let lease_key = LeaseKey::new(key.to_owned());
-    let mut stalled: Option<(String, Option<Instant>)> = None;
-    let mut guard = loop {
-        if stop.is_stopped() {
-            return Ok(None);
-        }
-        match manager.acquire(lease_key.clone()).await {
-            Ok(guard) => {
-                if stalled.take().is_some() {
-                    tracing::info!(key = %key, "NATS expires the runtime lease records again");
-                }
-                break guard;
-            }
-            Err(LeaseError::Held { .. }) => {
-                observe_lease_expiry(manager, key, &mut stalled).await;
-                let wait =
-                    manager.renew + renewal_jitter(&manager.owner_id, manager.renew, manager.ttl);
-                tokio::select! {
-                    () = stop.stopped() => return Ok(None),
-                    () = tokio::time::sleep(wait) => {}
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, key, "bootstrap lease acquisition failed; retrying");
-                let wait = manager.renew;
-                tokio::select! {
-                    () = stop.stopped() => return Ok(None),
-                    () = tokio::time::sleep(wait) => {}
-                }
-            }
-        }
+    let (mut guard, acquired) = tokio::select! {
+        biased;
+        () = stop.stopped() => return Ok(None),
+        acquired = wait_for_lease(manager, key) => acquired,
     };
-
-    let renew_stop = StopHandle::new();
-    let renew_stop_clone = renew_stop.clone();
-    let renew_manager = manager.clone();
-    let renew_task = tokio::spawn(async move {
-        let mut confirmed = Instant::now();
-        loop {
-            let next = confirmed + renew_manager.renew;
-            tokio::select! {
-                () = renew_stop_clone.stopped() => break guard,
-                () = tokio::time::sleep_until(next) => {
-                    match renew_manager.renew(&mut guard).await {
-                        Ok(_) => confirmed = Instant::now(),
-                        Err(error) => {
-                            tracing::warn!(%error, "bootstrap lease renewal failed");
-                            break guard;
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    let outcome = work().await;
-    renew_stop.stop();
-    if let Ok(guard) = renew_task.await {
-        release_guard(manager, key, guard).await;
+    let outcome = tokio::select! {
+        biased;
+        () = stop.stopped() => Ok(None),
+        error = maintain_lease(manager, &mut guard, acquired, false) => return Err(error),
+        result = async { work().await } => result.map(Some),
+    };
+    let release = manager.release(guard).await;
+    if let Ok(Some(_)) = &outcome {
+        release.map_err(|error| {
+            RuntimeError::Platform(format!(
+                "cannot confirm bootstrap lease {key} at completion: {error}"
+            ))
+        })?;
     }
-    outcome.map(Some)
+    outcome
 }
 
 /// Runs a single-writer background loop (such as a per-`(tenant, stream)` JetStream projector)
@@ -411,110 +445,39 @@ pub(crate) async fn run_leased_singleton<F, Fut>(
     F: FnMut(StopHandle) -> Fut,
     Fut: std::future::Future<Output = Result<(), RuntimeError>>,
 {
-    let lease_key = LeaseKey::new(key.clone());
-    let jitter = renewal_jitter(&manager.owner_id, manager.renew, manager.ttl);
-    let mut stalled: Option<(String, Option<Instant>)> = None;
     loop {
-        if stop.is_stopped() {
-            return;
-        }
-        let mut guard = match manager.acquire(lease_key.clone()).await {
-            Ok(guard) => {
-                if stalled.take().is_some() {
-                    tracing::info!(key = %key, "NATS expires the runtime lease records again");
-                }
-                tracing::debug!(key = %key, owner = %manager.owner_id, "acquired singleton projector lease");
-                guard
-            }
-            Err(LeaseError::Held { .. }) => {
-                observe_lease_expiry(&manager, &key, &mut stalled).await;
-                tokio::select! {
-                    () = stop.stopped() => return,
-                    () = tokio::time::sleep(manager.renew + jitter) => continue,
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, key = %key, "singleton lease acquire failed; standing by");
-                tokio::select! {
-                    () = stop.stopped() => return,
-                    () = tokio::time::sleep(manager.renew + jitter) => continue,
-                }
-            }
+        let (mut guard, acquired) = tokio::select! {
+            biased;
+            () = stop.stopped() => return,
+            acquired = wait_for_lease(&manager, &key) => acquired,
         };
-
+        tracing::debug!(key, owner = %manager.owner_id, "acquired singleton projector lease");
         let work_stop = StopHandle::new();
-        let renew_stop = work_stop.clone();
-        let renew_manager = manager.clone();
-        let renew_key = key.clone();
-        let mut renew_task = tokio::spawn(async move {
-            let mut confirmed = Instant::now();
-            loop {
-                let next = confirmed + renew_manager.renew + jitter;
-                tokio::select! {
-                    () = renew_stop.stopped() => return (guard, true),
-                    () = tokio::time::sleep_until(next) => {}
-                }
-                let give_up = confirmed + renew_manager.ttl.saturating_sub(renew_manager.renew);
-                let first_attempt = Instant::now();
-                let mut renewed = false;
-                loop {
-                    match renew_manager.renew(&mut guard).await {
-                        Ok(_) => {
-                            confirmed = first_attempt;
-                            renewed = true;
-                            break;
-                        }
-                        Err(
-                            LeaseError::Held { .. }
-                            | LeaseError::NotHeld { .. }
-                            | LeaseError::Stale { .. },
-                        ) => {
-                            tracing::warn!(key = %renew_key, "lost singleton projector lease");
-                            break;
-                        }
-                        Err(error) => {
-                            if Instant::now() >= give_up || renew_stop.is_stopped() {
-                                tracing::warn!(%error, key = %renew_key, "giving up singleton projector lease after renewal failures");
-                                break;
-                            }
-                            tokio::select! {
-                                () = renew_stop.stopped() => return (guard, true),
-                                () = tokio::time::sleep(RENEWAL_RETRY_DELAY) => {}
-                            }
-                        }
-                    }
-                }
-                if !renewed {
-                    renew_stop.stop();
-                    return (guard, false);
-                }
-            }
-        });
-
         let work_fut = run_work(work_stop.clone());
         tokio::pin!(work_fut);
-        tokio::select! {
+        let owned = tokio::select! {
             biased;
             () = stop.stopped() => {
                 work_stop.stop();
                 let _ = work_fut.await;
+                true
+            }
+            error = maintain_lease(&manager, &mut guard, acquired, true) => {
+                tracing::warn!(%error, key, "lost singleton projector lease; returning to standby");
+                work_stop.stop();
+                let _ = work_fut.await;
+                false
             }
             result = &mut work_fut => {
                 work_stop.stop();
                 if let Err(error) = result {
-                    tracing::warn!(%error, key = %key, "leased singleton work exited with error; releasing lease");
+                    tracing::warn!(%error, key, "leased singleton work exited with error; releasing lease");
                 }
+                true
             }
-            _ = &mut renew_task => {
-                work_stop.stop();
-                let _ = work_fut.await;
-            }
-        }
-
-        if let Ok((guard, still_owned)) = renew_task.await {
-            if still_owned {
-                release_guard(&manager, &key, guard).await;
-            }
+        };
+        if owned {
+            release_guard(&manager, &key, guard).await;
         }
 
         if stop.is_stopped() {
@@ -955,6 +918,87 @@ mod tests {
             .await
             .unwrap();
         (server, manager, config, replies, direct)
+    }
+
+    #[tokio::test]
+    async fn singleton_reacquires_after_replacement_and_processes_more_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_server, manager, config, _replies, direct) =
+            broker_and_manager(directory.path()).await;
+        let kv = jetstream::new(direct.clone())
+            .get_key_value(&config.bucket)
+            .await
+            .unwrap();
+        let key = "projector.jobs.default";
+        let stop = StopHandle::new();
+        let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let client = direct.clone();
+        let task = tokio::spawn(run_leased_singleton(
+            manager,
+            key.into(),
+            stop.clone(),
+            move |lease| {
+                let client = client.clone();
+                let events = events.clone();
+                async move {
+                    let mut messages = client.subscribe("updates").await.unwrap();
+                    client.flush().await.unwrap();
+                    events.send("ready".to_owned()).unwrap();
+                    loop {
+                        tokio::select! {
+                            () = lease.stopped() => break,
+                            Some(message) = messages.next() => {
+                                let data = String::from_utf8(message.payload.to_vec()).unwrap();
+                                events.send(data).unwrap();
+                            }
+                        }
+                    }
+                    events.send("stopped".to_owned()).unwrap();
+                    Ok(())
+                }
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            assert_eq!(observed.recv().await.unwrap(), "ready");
+            kv.put(key, "replacement".into()).await.unwrap();
+            assert_eq!(observed.recv().await.unwrap(), "stopped");
+            kv.delete(key).await.unwrap();
+            assert_eq!(observed.recv().await.unwrap(), "ready");
+            direct.publish("updates", "next".into()).await.unwrap();
+            assert_eq!(observed.recv().await.unwrap(), "next");
+            stop.stop();
+            task.await.unwrap();
+        })
+        .await
+        .expect("standby did not resume");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_cancels_on_loss_and_checks_ownership_at_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_server, manager, config, _replies, direct) =
+            broker_and_manager(directory.path()).await;
+        let kv = jetstream::new(direct)
+            .get_key_value(&config.bucket)
+            .await
+            .unwrap();
+        let key = "bootstrap.broker_reconcile";
+        let stop = StopHandle::new();
+        for blocked in [true, false] {
+            let work = with_bootstrap_lease(&manager, key, &stop, || async {
+                kv.put(key, "replacement".into()).await.unwrap();
+                if blocked {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            });
+            tokio::time::timeout(Duration::from_secs(4), work)
+                .await
+                .expect("work continued after losing its lease")
+                .expect_err("old owner reported success");
+            assert_eq!(kv.get(key).await.unwrap().unwrap().as_ref(), b"replacement");
+            kv.delete(key).await.unwrap();
+        }
     }
 
     fn signal_broker(server: &tokio::process::Child, signal: &str) {

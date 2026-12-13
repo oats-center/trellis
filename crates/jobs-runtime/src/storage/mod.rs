@@ -20,17 +20,15 @@ mod metrics;
 mod projector;
 mod prune;
 mod queries;
-pub mod repository;
 mod schedules;
 
 pub(crate) use projector::{
     get_job_from_tx, get_job_run_timestamps_from_tx, project_timeline_event_on_tx,
     project_wait_edge_on_tx, upsert_error_projection_on_tx, upsert_job_on_tx,
 };
-pub use repository::JobsRepository;
 pub use schedules::{
     deterministic_schedule_job_id, ClaimedDueSchedule, ExportedScheduleState, JobScheduleRecord,
-    ListSchedulesFilter,
+    ListSchedulesFilter, PendingSchedulePublish,
 };
 
 /// Default tenant identifier for single-tenant installations.
@@ -180,14 +178,8 @@ pub enum JobsWorkbenchGroupBy {
 pub struct JobsWorkbenchPage {
     /// Entries in this page.
     pub entries: Vec<JobsWorkbenchEntry>,
-    /// Total matching count.
-    pub count: u64,
-    /// Requested page size limit.
-    pub limit: u64,
     /// Cursor for the next page, if more rows exist.
     pub next_after: Option<(Option<i64>, i64, String, String, String)>,
-    /// Aggregate state counts across matching jobs.
-    pub stats: JobsWorkbenchStats,
 }
 
 /// One projected Jobs workbench row.

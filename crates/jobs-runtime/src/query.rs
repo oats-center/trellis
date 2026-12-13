@@ -149,9 +149,9 @@ impl JobsQuery {
         // an expiry never yields that job twice.
         let mut after = Some((cutoff_nanos, String::new(), String::new(), String::new()));
         while let Some(position) = after.take() {
-            let page = self
+            let (jobs, next_after) = self
                 .store
-                .list_jobs(&ListJobsFilter {
+                .job_page(&ListJobsFilter {
                     service: None,
                     job_type: None,
                     states: Some(vec![JobState::Pending]),
@@ -160,7 +160,7 @@ impl JobsQuery {
                     limit: RETENTION_BATCH,
                 })
                 .await?;
-            for job in &page.jobs {
+            for job in &jobs {
                 let now = now_timestamp_string();
                 let event = expired(
                     EventMeta {
@@ -189,7 +189,7 @@ impl JobsQuery {
                     })?;
                 pass.expired += 1;
             }
-            after = page.next_after;
+            after = next_after;
         }
         loop {
             let removed = self
@@ -386,7 +386,6 @@ impl JobsQuery {
                 details: "invalid pagination".to_owned(),
             })?;
         tracing::debug!(
-            count = page.count,
             entries = page.entries.len(),
             elapsed_ms = started.elapsed().as_millis(),
             "jobs rpc query completed"
@@ -425,14 +424,14 @@ impl JobsQuery {
             after: None,
             limit: 1,
         };
-        let page = self.store.query_jobs(&filter).await?;
+        let stats = self.store.query_workbench_stats(&filter).await?;
         let groups = self.store.query_job_groups(&filter).await?;
         wire::decode_wire(
             json!({
-                "count": page.count,
+                "count": stats.total,
                 "groups": groups.iter().map(workbench_group_to_wire)
                     .collect::<Result<Vec<_>, _>>()?,
-                "stats": workbench_stats_to_wire(&page.stats)?,
+                "stats": workbench_stats_to_wire(&stats)?,
             }),
             "jobs summary response",
         )
@@ -845,9 +844,9 @@ impl JobsQuery {
         );
         let service = request.service.as_ref().map(|value| value.0.clone());
         let job_type = request.r#type.as_ref().map(|value| value.0.clone());
-        let page = self
+        let (jobs, next_after) = self
             .store
-            .list_jobs(&ListJobsFilter {
+            .job_page(&ListJobsFilter {
                 service,
                 job_type,
                 states: Some(vec![JobState::Dead]),
@@ -857,21 +856,20 @@ impl JobsQuery {
             })
             .await?;
         let mut entries = Vec::new();
-        for job in &page.jobs {
+        for job in &jobs {
             let metadata = self.job_metadata(job).await?;
             entries.push(job_to_dlq_item(job, &metadata)?);
         }
         tracing::debug!(
-            count = page.count,
             entries = entries.len(),
-            limit = page.limit,
+            limit,
             elapsed_ms = started.elapsed().as_millis(),
             "jobs rpc list_dlq completed"
         );
         wire::decode_wire(
             json!({
                 "items": entries,
-                "page": { "nextCursor": page.next_after
+                "page": { "nextCursor": next_after
                     .map(|after| trellis_protocol::encode_pagination_cursor(&query_digest, &after))
                     .transpose()
                     .map_err(|_| JobsQueryError::Validation {

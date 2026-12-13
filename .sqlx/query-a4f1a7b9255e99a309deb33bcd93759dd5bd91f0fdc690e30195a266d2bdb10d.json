@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO trellis_events.projection_checkpoints (tenant_id, metadata)\n        VALUES ($1, $2)\n        ON CONFLICT (tenant_id) DO UPDATE\n        SET metadata = trellis_events.projection_checkpoints.metadata || EXCLUDED.metadata\n        WHERE COALESCE((trellis_events.projection_checkpoints.metadata->>'observed_sequence')::BIGINT, 0) < $3\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a4f1a7b9255e99a309deb33bcd93759dd5bd91f0fdc690e30195a266d2bdb10d"
+}

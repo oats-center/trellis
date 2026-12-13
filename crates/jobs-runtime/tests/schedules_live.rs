@@ -373,3 +373,74 @@ async fn scheduler_fires_deduplicates_handles_overlap_misfire_and_overrides_over
         .expect("resume_schedule");
     assert!(!resumed.schedule.paused);
 }
+
+#[tokio::test]
+async fn scheduler_recovers_claimed_outbox_after_restart_without_losing_job() {
+    let (_nats_server, _dir, nats) = start_nats().await;
+    let js = jetstream::new(nats.clone());
+    let mut stream = js
+        .create_stream(stream::Config {
+            name: "JOBS".to_owned(),
+            subjects: vec!["trellis.jobs.>".to_owned()],
+            duplicate_window: Duration::from_secs(120),
+            ..Default::default()
+        })
+        .await
+        .expect("JOBS stream created");
+
+    let pg = TestPostgres::new().await;
+    migrate(pg.pool()).await.expect("migrate trellis_jobs");
+    let jobs_runtime = JobsRuntime::from_nats(nats.clone());
+
+    let binding = sample_binding("dep_crash", "billing", 5_000, "queue", "coalesce");
+    let now_ms = time::OffsetDateTime::now_utc().unix_timestamp() * 1_000;
+
+    // 1. Replica A syncs, forces a due slot, claims it in PostgreSQL, and
+    //    crashes before publishing to JetStream.
+    let store_a = JobsStore::new(pg.pool().clone(), DEFAULT_TENANT_ID);
+    store_a
+        .sync_schedules(&[binding], now_ms - 10_000)
+        .await
+        .expect("sync schedule");
+    store_a
+        .record_schedule_skip("dep_crash", "billing", now_ms - 1_000, 0, 0, now_ms - 1_000)
+        .await
+        .expect("set due slot");
+    let claimed = store_a
+        .claim_due_schedules(now_ms, 64)
+        .await
+        .expect("claim due schedule");
+    assert_eq!(claimed.len(), 1);
+    let expected_job_id = claimed[0].job_id.clone();
+    drop(store_a);
+    assert_eq!(
+        stream.info().await.unwrap().state.messages,
+        0,
+        "no message published before simulated crash"
+    );
+
+    // 2. Replica B starts with a fresh store handle and ticks; it must drain
+    //    the durable outbox row and publish the exact deterministic job_id.
+    let store_b = Arc::new(JobsStore::new(pg.pool().clone(), DEFAULT_TENANT_ID));
+    process_due_schedules(&jobs_runtime, &store_b)
+        .await
+        .expect("recover and publish pending outbox");
+
+    assert_eq!(stream.info().await.unwrap().state.messages, 1);
+    let raw_msg = stream.get_raw_message(1).await.expect("get raw message");
+    assert!(
+        raw_msg
+            .subject
+            .ends_with(&format!(".{expected_job_id}.created")),
+        "expected subject to end with .{expected_job_id}.created, got {}",
+        raw_msg.subject
+    );
+    assert!(
+        store_b
+            .claim_due_pending_schedule_publishes(now_ms + 60_000, 64)
+            .await
+            .expect("check outbox drained")
+            .is_empty(),
+        "outbox row must be deleted after JetStream ack"
+    );
+}

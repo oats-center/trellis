@@ -63,8 +63,18 @@ acknowledgement.
 Trellis checks every verifier, the signature included, before it answers. A
 wrong signature or credential gets 401 and a secret that isn't set gets 503,
 so a wrong secret shows up as failed deliveries in the sender's dashboard. An
-endpoint is `async` by default: once the checks pass, Trellis stores the
-request and answers 2xx, then delivers it to the service. Use `mode sync;`
+endpoint is `async` by default. Trellis records the pending attempt in
+PostgreSQL and stores the request in JetStream before answering 2xx.
+If either write fails, the sender gets 503 and can retry. A successful response
+confirms intake. The attempt becomes `accepted` when Trellis publishes the
+event. If the final database write fails, Trellis retries the status update
+using the stored decision. Service processing can still be underway.
+
+The endpoint URL selects the deployment's workspace. Trellis publishes
+the event in that workspace's NATS account. While its publisher is
+unavailable, intake returns 503 so the sender can retry.
+
+Use `mode sync;`
 when the sender reads the response, for a handshake or a reply document.
 Stripe reads only the status, so the example stays `async`: Stripe gets its
 2xx as soon as the request is stored, and events wait while the service is
@@ -136,8 +146,11 @@ await service.wait();
 
 Delivery is at least once with no ordering guarantee, so the handler must be
 safe to run twice. `dedupe` drops the sender's own retries on a best-effort
-basis, including retries that arrive at the same moment; deduplicating by
-business meaning, such as one charge per payment ID, is the service's job.
+basis, including retries that arrive at the same moment. For async endpoints,
+the worker that first claims a verified delivery ID publishes the event.
+HTTP acknowledgements do not determine which body wins when retries differ.
+Deduplicating by business meaning, such as one charge per payment ID, is
+the service's job.
 
 ## Answer handshakes with a decide handler
 

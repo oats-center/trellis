@@ -26,7 +26,9 @@ pub async fn service_options<'a>(
     selected_origin: &str,
     identity_seed: &'a str,
 ) -> Result<ServiceConnectOptions<'a>, Box<dyn std::error::Error>> {
-    let server = discover_native_oauth(selected_origin, &trust_roots()).await?;
+    let server =
+        trellis_rs::auth::discover_service_oauth(selected_origin, &trust_roots(), identity_seed)
+            .await?;
     let servers = match std::env::var("TRELLIS_NATS_URL") {
         Ok(server) => vec![server],
         Err(std::env::VarError::NotPresent) => server.nats_servers,

@@ -433,7 +433,7 @@ async fn cold_rotated_owner_resolves_builtin_catalog_signer_over_real_nats() {
     .unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         while store
-            .process_effects(&material, &revocations, &transport, &transport, now)
+            .process_effects(&material, &revocations, &transport, &transport, None, now)
             .await
             .unwrap()
             != 0

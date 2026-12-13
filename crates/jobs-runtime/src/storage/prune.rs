@@ -119,10 +119,15 @@ impl JobsStore {
         .execute(&mut *tx)
         .await?;
 
+        // Older workers could persist malformed timestamps. Discard those
+        // observations without rolling back cleanup for the entire tenant.
         sqlx::query!(
             r#"
             DELETE FROM trellis_jobs.worker_presence_projection
-            WHERE tenant_id = $1 AND heartbeat_at::timestamptz < ($2::text)::timestamptz
+            WHERE tenant_id = $1
+              AND CASE WHEN pg_input_is_valid(heartbeat_at, 'timestamptz')
+                       THEN heartbeat_at::timestamptz < ($2::text)::timestamptz
+                       ELSE TRUE END
             "#,
             &self.tenant_id,
             &cutoff_rfc,

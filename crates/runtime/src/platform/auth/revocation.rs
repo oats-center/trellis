@@ -90,6 +90,7 @@ pub(crate) struct Attachment {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingEffect {
+    pub(crate) tenant_id: String,
     pub(crate) action_id: String,
     pub(crate) kind: String,
     pub(crate) payload: Value,
@@ -219,15 +220,29 @@ pub(super) async fn retire_session(
     work: Option<&str>,
     now: i64,
 ) -> Result<bool, AuthError> {
-    let row: Option<(String, i64, Option<i64>, String)> = sqlx::query_as(
-        "SELECT state, latest_context_expiry, enforce_not_before, tenant_id \
-         FROM trellis_platform.authorization_sessions \
-         WHERE authorization_session_id = $1",
+    // A root administrator or the installation-wide enforcement worker may
+    // retire a workspace session. Sign for the session's account in either case.
+    let row = sqlx::query_as::<_, (String, i64, Option<i64>, String, String, String)>(
+        "SELECT s.state, s.latest_context_expiry, s.enforce_not_before, s.tenant_id, \
+                COALESCE(t.instance_id, $2), COALESCE(t.nats_account_public_key, $3) \
+         FROM trellis_platform.authorization_sessions s \
+         JOIN trellis_platform.tenants t ON t.tenant_id = s.tenant_id \
+         WHERE s.authorization_session_id = $1",
     )
     .bind(session)
+    .bind(&store.settings.instance_id)
+    .bind(&store.settings.account)
     .fetch_optional(tx.conn())
     .await?;
-    let Some((state, latest, enforce_not_before, session_tenant_id)) = row else {
+    let Some((
+        state,
+        latest,
+        enforce_not_before,
+        session_tenant_id,
+        trellis_instance_id,
+        transport_audience,
+    )) = row
+    else {
         return Err(AuthError::NotFound(format!("no session {session}")));
     };
     if state != "active" {
@@ -241,8 +256,8 @@ pub(super) async fn retire_session(
     let statement = SignedSessionRevocation {
         format: SESSION_REVOCATION_FORMAT_V1.into(),
         issuer_key_id: issuer.key_id.clone(),
-        trellis_instance_id: store.settings.instance_id.clone(),
-        transport_audience: store.settings.account.clone(),
+        trellis_instance_id,
+        transport_audience,
         authorization_session_id: session.into(),
         effective_cutoff: now,
         reason: reason.into(),
@@ -781,42 +796,42 @@ impl PostgresAuthorizationStore {
                     );
                     let mut retired: i64 = 0;
                     for session in &sessions {
-                        let cred = session_credential(tx.conn(), session).await?;
-                        let current = evaluate(tx.conn(), &cred, now).await;
-                        let hard = scope_hard
-                            || matches!(&current, Err(AuthError::Denied | AuthError::NotFound(_)));
-                        let should_retire = if hard {
+                        // An explicit session or issuer cutoff is unconditional.
+                        // Reading policy here can abort the transaction and mask
+                        // a retryable conflict behind the next SQL statement.
+                        let hard = if scope_hard {
                             true
                         } else {
-                            match current {
+                            let cred = session_credential(tx.conn(), session).await?;
+                            match evaluate(tx.conn(), &cred, now).await {
                                 Ok(current) => {
-                                    !current.required_missing.is_empty()
-                                        || loses_authority(tx.conn(), session, &current, now)
+                                    if current.required_missing.is_empty()
+                                        && !loses_authority(tx.conn(), session, &current, now)
                                             .await?
+                                    {
+                                        continue;
+                                    }
+                                    false
                                 }
-                                Err(
-                                    AuthError::Denied
-                                    | AuthError::RequiredMissing
-                                    | AuthError::NotFound(_),
-                                ) => true,
+                                Err(AuthError::Denied | AuthError::NotFound(_)) => true,
+                                Err(AuthError::RequiredMissing) => false,
                                 Err(error) => return Err(error),
                             }
                         };
-                        if should_retire
-                            && retire_session(
-                                self,
-                                tx,
-                                session,
-                                if hard {
-                                    "hard_revocation"
-                                } else {
-                                    "policy_reduction"
-                                },
-                                hard,
-                                Some(&work),
-                                now,
-                            )
-                            .await?
+                        if retire_session(
+                            self,
+                            tx,
+                            session,
+                            if hard {
+                                "hard_revocation"
+                            } else {
+                                "policy_reduction"
+                            },
+                            hard,
+                            Some(&work),
+                            now,
+                        )
+                        .await?
                         {
                             retired += 1;
                         }
@@ -875,8 +890,8 @@ impl PostgresAuthorizationStore {
         }
         self.transaction("claim_effects", |tx| {
             Box::pin(async move {
-                let rows: Vec<(String, String, Value, i64)> = sqlx::query_as(
-                    "SELECT action_id, kind, payload_json, attempts \
+                let rows: Vec<(String, String, String, Value, i64)> = sqlx::query_as(
+                    "SELECT action_id, tenant_id, kind, payload_json, attempts \
                  FROM trellis_platform.post_commit_actions a \
                  WHERE next_attempt_at <= $1 \
                    AND failed_at IS NULL \
@@ -898,7 +913,7 @@ impl PostgresAuthorizationStore {
                 .fetch_all(tx.conn())
                 .await?;
                 let mut effects = Vec::with_capacity(rows.len());
-                for (action_id, kind, payload, attempts) in rows {
+                for (action_id, tenant_id, kind, payload, attempts) in rows {
                     let claim_token = trellis_protocol::model::IdKind::Owner.generate();
                     sqlx::query(
                         "UPDATE trellis_platform.post_commit_actions \
@@ -911,6 +926,7 @@ impl PostgresAuthorizationStore {
                     .execute(tx.conn())
                     .await?;
                     effects.push(PendingEffect {
+                        tenant_id,
                         action_id,
                         kind,
                         payload,
@@ -1486,36 +1502,40 @@ impl PostgresAuthorizationStore {
         let cert_cutoff = now.saturating_sub(EPHEMERAL_GRACE_SECONDS);
         let stale_service_cutoff = now.saturating_sub(EPHEMERAL_GRACE_SECONDS);
 
-        let mut total = self
-            .transaction("prune_ephemeral_roots", |tx| {
-                Box::pin(async move {
-                    let mut removed = 0u64;
-                    removed += sqlx::query(
-                        "DELETE FROM trellis_platform.portal_sessions WHERE expires_at <= $1",
-                    )
-                    .bind(now)
-                    .execute(tx.conn())
-                    .await?
-                    .rows_affected();
-                    removed += sqlx::query(
-                        "DELETE FROM trellis_platform.oauth_barriers WHERE expires_at <= $1",
-                    )
-                    .bind(now)
-                    .execute(tx.conn())
-                    .await?
-                    .rows_affected();
-                    removed += sqlx::query(
-                        "DELETE FROM trellis_platform.idempotency_results \
-                     WHERE purpose != 'administrator.initialize' AND expires_at <= $1",
-                    )
-                    .bind(now)
-                    .execute(tx.conn())
-                    .await?
-                    .rows_affected();
-                    Ok(usize::try_from(removed).unwrap_or(usize::MAX))
-                })
-            })
-            .await?;
+        let mut total = 0;
+        // Bound each root deletion separately so an empty table is visited
+        // only once, even when a different table has a backlog.
+        for statement in [
+            "DELETE FROM trellis_platform.portal_sessions WHERE portal_session_id IN (
+                SELECT portal_session_id FROM trellis_platform.portal_sessions
+                WHERE expires_at <= $1 ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+            "DELETE FROM trellis_platform.oauth_barriers WHERE (kind, scope) IN (
+                SELECT kind, scope FROM trellis_platform.oauth_barriers
+                WHERE expires_at <= $1 ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+            "DELETE FROM trellis_platform.idempotency_results WHERE scope_key IN (
+                SELECT scope_key FROM trellis_platform.idempotency_results
+                WHERE purpose != 'administrator.initialize' AND expires_at <= $1
+                ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+        ] {
+            for _ in 0..MAX_BATCHES {
+                let rows = self
+                    .transaction("prune_ephemeral_roots", |tx| {
+                        Box::pin(async move {
+                            Ok(sqlx::query(statement)
+                                .bind(now)
+                                .bind(BATCH_LIMIT)
+                                .execute(tx.conn())
+                                .await?
+                                .rows_affected())
+                        })
+                    })
+                    .await?;
+                total += rows as usize;
+                if rows < BATCH_LIMIT as u64 {
+                    break;
+                }
+            }
+        }
 
         // Drain expired attachments, authorities, provider certificates, and
         // stale/orphaned authorization sessions in small per-batch transactions

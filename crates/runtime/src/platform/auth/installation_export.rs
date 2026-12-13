@@ -106,11 +106,11 @@ fn shape(kind: &str) -> Value {
             user
         }
         "roles" => {
-            let mut role = fields("roleId,title,description,newUsers,capabilities");
+            let mut role = fields("tenantId,roleId,title,description,newUsers,capabilities");
             role["members"] = json!([fields("userId,expiresAt")]);
             role
         }
-        "grants" => fields("userId,capability,expiresAt"),
+        "grants" => fields("tenantId,userId,capability,expiresAt"),
         "oidcRoleMappings" => fields("mapping_id,provider_id,claim_name,claim_value,roles"),
         "oauthClients" => fields(
             "client_id,tenant_id,kind,display_name,redirect_uris_json,development,\
@@ -132,7 +132,10 @@ fn shape(kind: &str) -> Value {
             state
         }
         "meta" => {
-            fields("format,trellisVersion,exportedAt,sourceInstallationId,sourceOrigin,kinds")
+            let mut meta =
+                fields("format,trellisVersion,exportedAt,sourceInstallationId,sourceOrigin,kinds");
+            meta["deploymentTenants"] = json!("object");
+            meta
         }
         _ => Value::Null,
     }
@@ -1108,6 +1111,7 @@ pub(crate) async fn export(
         "sourceInstallationId": settings.instance_id,
         "sourceOrigin": settings.oauth_origin(),
         "kinds": kinds,
+        "deploymentTenants": deployments.iter().map(|(tenant, id, _)| (id, tenant)).collect::<BTreeMap<_, _>>(),
     });
     out.write_all(MAGIC).map_err(io)?;
     out.write_all(&FORMAT.to_be_bytes()).map_err(io)?;
@@ -1719,7 +1723,7 @@ pub(super) async fn apply(
     tx: &mut PgTx<'_>,
     storage: &OAuthStorage,
     received: &Received,
-    bundles: &[(String, service_bundles::Bundle)],
+    bundles: &[(String, String, service_bundles::Bundle)],
     now: i64,
 ) -> Result<Outcome, AuthError> {
     let mut outcome = Outcome::default();
@@ -2276,11 +2280,12 @@ pub(super) async fn apply(
     };
 
     // Deployments.
-    for (deployment_id, bundle) in bundles {
+    for (deployment_id, tenant_id, bundle) in bundles {
+        let tenant = storage.for_tenant(tenant_id);
         let admin_ref = administrator.as_str();
         let result = attempt(tx, |tx| {
             Box::pin(async move {
-                service_bundles::apply_import(tx, storage, bundle, admin_ref, now).await
+                service_bundles::apply_import(tx, &tenant, bundle, admin_ref, now).await
             })
         })
         .await?;
@@ -2916,6 +2921,33 @@ pub(crate) async fn import(
     replace: bool,
 ) -> Result<Value, AuthError> {
     let received = receive(input, directory, MAX_RECORDS)?;
+    // Older exports carried no ownership map. Only default-only installations
+    // have an unambiguous destination for those bundles.
+    let workspaces: BTreeSet<_> = records(&received, "tenants")
+        .iter()
+        .filter_map(|tenant| tenant["tenant_id"].as_str())
+        .filter(|id| !id.is_empty() && *id != SYSTEM_TENANT_ID && *id != DEFAULT_TENANT_ID)
+        .collect();
+    let mut owners = match received.meta.get("deploymentTenants") {
+        Some(mapping) => serde_json::from_value::<BTreeMap<String, String>>(mapping.clone())
+            .map_err(|_| damaged("invalid deployment workspace mapping"))?,
+        None if workspaces.is_empty() => received.bundles.iter()
+            .map(|(id, _)| (id.clone(), DEFAULT_TENANT_ID.to_owned()))
+            .collect(),
+        None if received.bundles.is_empty() => BTreeMap::new(),
+        None => return Err(AuthError::Invalid(
+            "this export lacks deployment workspace ownership. Export the source installation again".into(),
+        )),
+    };
+    if owners.len() != received.bundles.len()
+        || owners
+            .values()
+            .any(|id| id != DEFAULT_TENANT_ID && !workspaces.contains(id.as_str()))
+    {
+        return Err(damaged(
+            "the deployment workspace mapping does not match the exported tenants and bundles",
+        ));
+    }
     let carries_state = records(&received, "state").iter().any(|record| {
         !record["value"].is_null()
             || record["values"]
@@ -2940,9 +2972,15 @@ pub(crate) async fn import(
     let mut refused = Vec::new();
     let mut in_the_way = Vec::new();
     for (deployment_id, spool) in &received.bundles {
+        let tenant_id = owners.remove(deployment_id).ok_or_else(|| {
+            damaged(format!(
+                "missing or repeated workspace assignment for {deployment_id}"
+            ))
+        })?;
+        let tenant = storage.for_tenant(&tenant_id);
         let reader = service_bundles::spool_reader(Arc::clone(spool));
         match service_bundles::prepare_import(
-            &storage.authority,
+            &tenant.authority,
             nats,
             directory,
             deployment_id,
@@ -2954,7 +2992,7 @@ pub(crate) async fn import(
                 if !replace && !replaces.is_empty() {
                     in_the_way.push((deployment_id.clone(), replaces));
                 }
-                bundles.push((deployment_id.clone(), bundle));
+                bundles.push((deployment_id.clone(), tenant_id, bundle));
             }
             Err(error) => {
                 refused.push(json!({
@@ -2969,7 +3007,7 @@ pub(crate) async fn import(
     let received = Arc::new(received);
     let bundles = Arc::new(bundles);
     let waiting: Vec<String> = if check {
-        bundles.iter().map(|(id, _)| id.clone()).collect()
+        bundles.iter().map(|(id, _, _)| id.clone()).collect()
     } else {
         Vec::new()
     };
@@ -3020,8 +3058,9 @@ pub(crate) async fn import(
     }
     let mut deployments = Vec::new();
     if !check {
-        for (deployment_id, bundle) in bundles.iter() {
-            match service_bundles::finish_import(storage, nats, bundle, replace).await {
+        for (deployment_id, tenant_id, bundle) in bundles.iter() {
+            let tenant = storage.for_tenant(tenant_id);
+            match service_bundles::finish_import(&tenant, nats, bundle, replace).await {
                 Ok(Some(report)) => {
                     let replaces = report["replaces"]
                         .as_array()
@@ -3084,11 +3123,13 @@ pub(crate) async fn import(
                    AND participant_id = $2 \
                    AND kind = 'state' \
                    AND local_name = $3 \
+                   AND tenant_id = $4 \
                    AND state = 'ready'",
             )
             .bind(deployment_id)
             .bind(participant_id)
             .bind(name)
+            .bind(record["tenantId"].as_str().unwrap_or(DEFAULT_TENANT_ID))
             .fetch_optional(&mut *conn)
             .await?;
             let physical = physical.flatten();

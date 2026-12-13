@@ -773,6 +773,26 @@ impl InboxStore for SqliteInboxStore<'_> {
     }
 }
 
+// The synchronous postgres client drives its own runtime. Enter a blocking
+// section before calling it from Tokio. A current-thread runtime cannot
+// yield its worker this way, so run the borrowed client on a scoped thread.
+#[cfg(feature = "event-store-postgres")]
+fn postgres_call<T: Send>(call: impl FnOnce() -> T + Send) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Err(_) => call(),
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(call)
+        }
+        Ok(_) => std::thread::scope(|scope| {
+            scope
+                .spawn(call)
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        }),
+    }
+}
+
 /// Postgres-backed outbox adapter. Callers own schema migrations.
 #[cfg(feature = "event-store-postgres")]
 pub struct PostgresOutboxStore<'a> {
@@ -797,8 +817,9 @@ impl<'a> PostgresOutboxStore<'a> {
 
     /// Create a minimal test schema for this adapter.
     pub fn create_schema(client: &mut PostgresClient) -> Result<(), EventStoreError> {
-        client.batch_execute(
-            "CREATE TABLE IF NOT EXISTS trellis_outbox_events (\
+        postgres_call(|| {
+            client.batch_execute(
+                "CREATE TABLE IF NOT EXISTS trellis_outbox_events (\
             id TEXT PRIMARY KEY,\
             kind TEXT NOT NULL DEFAULT 'event',\
             subject TEXT NOT NULL,\
@@ -810,8 +831,11 @@ impl<'a> PostgresOutboxStore<'a> {
             attempts INTEGER NOT NULL DEFAULT 0,\
             claimed_until BIGINT NOT NULL DEFAULT 0,\
             last_error TEXT\
-            );",
-        )?;
+            );\
+            CREATE INDEX IF NOT EXISTS trellis_outbox_unfinished_idx \
+            ON trellis_outbox_events (id) WHERE status IN ('pending', 'in_flight');",
+            )
+        })?;
         Ok(())
     }
 }
@@ -824,45 +848,45 @@ impl OutboxStore for PostgresOutboxStore<'_> {
         intent: impl Into<OutboxIntent>,
     ) -> Result<(), EventStoreError> {
         let row = OutboxRow::encode(&intent.into())?;
-        self.client.execute(
-            "INSERT INTO trellis_outbox_events (id, kind, subject, payload, headers, \
+        postgres_call(|| {
+            self.client.execute(
+                "INSERT INTO trellis_outbox_events (id, kind, subject, payload, headers, \
             event_id, event_time, status, attempts) \
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0) \
             ON CONFLICT(id) DO NOTHING",
-            &[
-                &id,
-                &row.kind,
-                &row.subject,
-                &row.payload,
-                &row.headers,
-                &row.event_id,
-                &row.event_time,
-                &OUTBOX_STATUS_PENDING,
-            ],
-        )?;
+                &[
+                    &id,
+                    &row.kind,
+                    &row.subject,
+                    &row.payload,
+                    &row.headers,
+                    &row.event_id,
+                    &row.event_time,
+                    &OUTBOX_STATUS_PENDING,
+                ],
+            )
+        })?;
         Ok(())
     }
 
     async fn claim_next(&mut self) -> Result<Option<OutboxRecord>, EventStoreError> {
-        let row = self.client.query_opt(
-            "UPDATE trellis_outbox_events \
+        let row = postgres_call(|| {
+            self.client.query_opt(
+                "UPDATE trellis_outbox_events \
             SET status = $1, attempts = attempts + 1, claimed_until = \
             EXTRACT(EPOCH \
             FROM clock_timestamp())::bigint + $2 \
             WHERE id = (SELECT id \
             FROM trellis_outbox_events \
-            WHERE status = $3 OR (status = $1 \
+            WHERE status = 'pending' OR (status = 'in_flight' \
             AND claimed_until <= EXTRACT(EPOCH \
             FROM clock_timestamp())::bigint) \
             ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) \
             RETURNING id, subject, payload, headers, event_id, event_time, \
             attempts, last_error, kind",
-            &[
-                &OUTBOX_STATUS_IN_FLIGHT,
-                &OUTBOX_CLAIM_SECONDS,
-                &OUTBOX_STATUS_PENDING,
-            ],
-        )?;
+                &[&OUTBOX_STATUS_IN_FLIGHT, &OUTBOX_CLAIM_SECONDS],
+            )
+        })?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -887,17 +911,19 @@ impl OutboxStore for PostgresOutboxStore<'_> {
     }
 
     async fn mark_published(&mut self, record: &OutboxRecord) -> Result<bool, EventStoreError> {
-        Ok(self.client.execute(
-            "UPDATE trellis_outbox_events \
+        Ok(postgres_call(|| {
+            self.client.execute(
+                "UPDATE trellis_outbox_events \
             SET status = $1 WHERE id = $2 \
             AND status = $3 AND attempts = $4",
-            &[
-                &OUTBOX_STATUS_PUBLISHED,
-                &record.id,
-                &OUTBOX_STATUS_IN_FLIGHT,
-                &(record.attempts as i32),
-            ],
-        )? == 1)
+                &[
+                    &OUTBOX_STATUS_PUBLISHED,
+                    &record.id,
+                    &OUTBOX_STATUS_IN_FLIGHT,
+                    &(record.attempts as i32),
+                ],
+            )
+        })? == 1)
     }
 
     async fn mark_failed(
@@ -905,19 +931,21 @@ impl OutboxStore for PostgresOutboxStore<'_> {
         record: &OutboxRecord,
         error: &str,
     ) -> Result<bool, EventStoreError> {
-        Ok(self.client.execute(
-            "UPDATE trellis_outbox_events \
+        Ok(postgres_call(|| {
+            self.client.execute(
+                "UPDATE trellis_outbox_events \
             SET status = $1, last_error = $2 \
             WHERE id = $3 AND status = $4 \
             AND attempts = $5",
-            &[
-                &OUTBOX_STATUS_PENDING,
-                &error,
-                &record.id,
-                &OUTBOX_STATUS_IN_FLIGHT,
-                &(record.attempts as i32),
-            ],
-        )? == 1)
+                &[
+                    &OUTBOX_STATUS_PENDING,
+                    &error,
+                    &record.id,
+                    &OUTBOX_STATUS_IN_FLIGHT,
+                    &(record.attempts as i32),
+                ],
+            )
+        })? == 1)
     }
 }
 
@@ -945,11 +973,13 @@ impl<'a> PostgresInboxStore<'a> {
 
     /// Create a minimal test schema for this adapter.
     pub fn create_schema(client: &mut PostgresClient) -> Result<(), EventStoreError> {
-        client.batch_execute(
-            "CREATE TABLE IF NOT EXISTS trellis_inbox_events (\
+        postgres_call(|| {
+            client.batch_execute(
+                "CREATE TABLE IF NOT EXISTS trellis_inbox_events (\
             event_id TEXT PRIMARY KEY\
             );",
-        )?;
+            )
+        })?;
         Ok(())
     }
 }
@@ -957,12 +987,14 @@ impl<'a> PostgresInboxStore<'a> {
 #[cfg(feature = "event-store-postgres")]
 impl InboxStore for PostgresInboxStore<'_> {
     async fn record_received(&mut self, event_id: &str) -> Result<InboxReceipt, EventStoreError> {
-        let inserted = self.client.execute(
-            "INSERT INTO trellis_inbox_events (event_id) \
+        let inserted = postgres_call(|| {
+            self.client.execute(
+                "INSERT INTO trellis_inbox_events (event_id) \
             VALUES ($1) ON CONFLICT(event_id) \
             DO NOTHING",
-            &[&event_id],
-        )?;
+                &[&event_id],
+            )
+        })?;
         if inserted == 0 {
             Ok(InboxReceipt::Duplicate)
         } else {
@@ -1201,6 +1233,37 @@ mod tests {
             headers.get(EVENT_TIME_HEADER).map(|value| value.as_str()),
             Some(prepared.event_time())
         );
+    }
+
+    #[cfg(feature = "event-store-postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn postgres_dispatch_retries_and_suppresses_duplicate_receipts() {
+        let pg = trellis_local_postgres::test_harness::TestPostgres::new().await;
+        let mut client =
+            tokio::task::block_in_place(|| PostgresClient::connect(pg.url(), postgres::NoTls))
+                .unwrap();
+        PostgresOutboxStore::create_schema(&mut client).unwrap();
+        PostgresInboxStore::create_schema(&mut client).unwrap();
+        let prepared = prepare_event::<TestDescriptor>(&test_event()).unwrap();
+        let mut outbox = PostgresOutboxStore::new(&mut client);
+        outbox.enqueue("task", &prepared).await.unwrap();
+        let first = outbox.claim_next().await.unwrap().unwrap();
+        assert!(outbox.mark_failed(&first, "temporary").await.unwrap());
+        let retry = outbox.claim_next().await.unwrap().unwrap();
+        assert_eq!(retry.intent, OutboxIntent::Event(prepared));
+        assert!(!outbox.mark_published(&first).await.unwrap());
+        assert!(outbox.mark_published(&retry).await.unwrap());
+        assert!(outbox.claim_next().await.unwrap().is_none());
+        let mut inbox = PostgresInboxStore::new(&mut client);
+        assert_eq!(
+            inbox.record_received("task").await.unwrap(),
+            InboxReceipt::Accepted
+        );
+        assert_eq!(
+            inbox.record_received("task").await.unwrap(),
+            InboxReceipt::Duplicate
+        );
+        tokio::task::block_in_place(|| drop(client));
     }
 
     #[tokio::test]

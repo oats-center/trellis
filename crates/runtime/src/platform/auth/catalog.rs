@@ -13,7 +13,7 @@ use trellis_protocol::{
     CATALOG_SNAPSHOT_FORMAT_V1,
 };
 
-use super::policy::{apply_policy_in_transaction, PolicyMutation, StoredOidcRoleMapping};
+use super::policy::{PolicyMutation, StoredOidcRoleMapping};
 use super::postgres::{
     decode, digest, json, AuthError, Mutation, PgTx, PostgresAuthorizationStore, SYSTEM_TENANT_ID,
 };
@@ -639,6 +639,9 @@ impl PostgresAuthorizationStore {
         } else {
             review.expected_revision + 1
         };
+        // Startup rehearses built-in upgrades before running migrations.
+        // Use V1 columns only. Every signature of a revision carries the
+        // same action introduction and capability membership history.
         let old_snapshot_bytes: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT signed_bytes \
              FROM trellis_platform.api_verification_snapshots \
@@ -875,7 +878,7 @@ impl PostgresAuthorizationStore {
             ) {
                 return Err(AuthError::Denied);
             }
-            apply_policy_in_transaction(tx, identity, edit, now).await?;
+            super::policy::apply_workspace_policy(tx, identity, edit, now, &tenant_id).await?;
         }
 
         let signer = self.current_signer(tx.conn()).await?;
@@ -933,7 +936,7 @@ impl PostgresAuthorizationStore {
             "SELECT s.signed_bytes \
              FROM trellis_platform.accepted_apis a \
              JOIN trellis_platform.api_verification_snapshots s \
-               ON s.tenant_id = a.tenant_id \
+               ON s.tenant_id = a.tenant_id AND s.source_digest IS NULL \
               AND s.api_id = a.api_id \
               AND s.generation = a.generation \
               AND s.accepted_revision = a.accepted_revision \

@@ -5,15 +5,20 @@ description: Run multiple isolated environments such as production and staging o
 
 # Isolate environments with tenants
 
-A single Trellis installation (one PostgreSQL 17+ database and one NATS cluster, with one or more active-active `trellis-server` replicas) can run multiple isolated **workspace tenants** (for example, `default` for production and `krishi-dev` for staging) without modifying your compiled Trellis services or apps.
+A Trellis installation can manage multiple workspace tenants in one
+PostgreSQL database. Provision services in their intended workspace. The
+TypeScript service client discovers the workspace account from its provisioned
+identity at the root URL. In Rust, use `discover_service_oauth` with the service
+seed to obtain the initial trust and endpoints. A credential for another
+workspace cannot connect to the default account through ordinary discovery.
 
 ## How tenant isolation works
 
-- **Dedicated NATS account per workspace tenant:** Every non-default workspace tenant receives its own NATS Account (`A_<TENANT>`) pushed live to NATS via `$SYS.REQ.CLAIMS.UPDATE`, with strict subject, KV, Object Store, Job, and Event isolation enforced by multi-account `AuthCallout`.
+- **Dedicated NATS account per workspace tenant:** Every non-default workspace tenant receives its own NATS Account (`A_<TENANT>`) pushed live to NATS via `$SYS.REQ.CLAIMS.UPDATE`.
 - **Shared PostgreSQL 17+ database:** All tenants share the five fixed PostgreSQL schemas (`trellis_platform`, `trellis_webhooks`, `trellis_health`, `trellis_events`, `trellis_jobs`), with every tenant-owned row keyed by `tenant_id`.
 - **Single canonical root URL:** Users, services, devices, and apps all connect to the same root `public_origin` (no `/t/<tenant>` path prefixes or subdomain routing):
-  - **Services and devices** derive their tenant automatically from their enrollment secret or provisioned identity key.
-  - **Users** sign in once at the root Portal; when a user belongs to multiple workspaces (or re-authorizes with `prompt=select_account`), the Portal displays a workspace selector and stamps the chosen tenant into the signed non-critical `trellis.tenant.v1` session authority extension.
+  - **Services and devices** have a workspace recorded on their deployment.
+  - **Users** sign in once at the root Portal; when a user has active grants in multiple workspaces, the Portal displays a workspace selector and stamps the chosen tenant into the signed non-critical `trellis.tenant.v1` session authority extension.
 
 ## Create and manage tenants
 
@@ -78,7 +83,7 @@ Roles belong to either the `system` tenant (installation-wide administration) or
 - **System-Only capabilities** (`accounts.manage`, `platform.manage`, `config.manage`, `config.manageSecrets`, `accountFlows.deliver`) can only be granted to `system` roles.
 - **Workspace-scopable capabilities** (such as `roles.manage`, `users.manage`, `apis.accept`, `clients.manage`, `audit.read`, and `jobs`/`events`/`health`/`webhooks` admin capabilities) can be granted to a role in a workspace tenant.
 - Console and CLI sessions carry a signed `trellis.adminScope.v1` authority extension computed directly from `role_assignments` and `roles`, scoping Workspace Admins to their administered workspace(s).
-- When a Workspace Admin creates a password reset for a user who also holds access in another tenant or `system`, Trellis withholds the raw reset token and delivers it via the blind `AccountFlow.Requested` event (`delivery: "notify"`).
+- For a user with access outside the administrator's workspaces, request a password reset with `delivery: "notify"`. Trellis rejects a direct token request in this case. The notification flow emits `AccountFlow.Requested`. The event contains no reset token. A trusted delivery service with the system capability `accountFlows.deliver` uses the flow ID to call `AccountFlows.Claim` once and sends the reset link to the recipient.
 
 ## Backups and installation exports
 

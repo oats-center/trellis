@@ -548,7 +548,7 @@ async fn list_jobs_uses_mutation_safe_keyset_pagination() {
 
 #[tokio::test]
 async fn workbench_keyset_uses_equal_sort_tie_breakers_across_mutation() {
-    let (_pg, store) = test_store().await;
+    let (pg, store) = test_store().await;
     for id in ["b", "c", "d"] {
         store
             .upsert_job(&job(
@@ -575,7 +575,35 @@ async fn workbench_keyset_uses_equal_sort_tie_breakers_across_mutation() {
         after: None,
         limit: 2,
     };
+    let other = JobsStore::new(pg, ulid::Ulid::generate().to_string());
+    let owner = job(
+        "b",
+        "svc",
+        "type",
+        "2026-01-01T00:00:00Z",
+        JobState::Pending,
+    );
+    other.upsert_job(&owner).await.unwrap();
+    for (tenant, id) in [(&store, "second"), (&other, "unrelated"), (&store, "first")] {
+        let mut wait = event(
+            &owner,
+            JobEventType::Waiting,
+            JobState::Active,
+            "2026-01-01T00:01:00Z",
+        );
+        wait.wait_edge = Some(wait_edge(id, "child"));
+        tenant.project_wait_edge(&wait).await.unwrap();
+    }
     let first = store.query_jobs(&filter).await.unwrap();
+    assert_eq!(
+        first.entries[0]
+            .waiting_on
+            .iter()
+            .map(|edge| edge.id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert!(first.entries[1].waiting_on.is_empty());
     assert_eq!(
         first
             .entries
@@ -645,7 +673,7 @@ async fn query_jobs_sanitizes_fts_search() {
         .await
         .expect("sanitized search should not leak syntax errors");
 
-    assert_eq!(page.count, 1);
+    assert_eq!(page.entries.len(), 1);
     assert_eq!(page.entries[0].job.id, "job-1");
     store
         .query_jobs(&JobsWorkbenchFilter {
@@ -809,7 +837,12 @@ async fn query_jobs_groups_and_sorts() {
 
     assert_eq!(page.entries[0].job.id, "active");
     assert_eq!(page.entries[0].runtime_band.as_deref(), Some("slow"));
-    assert_eq!(page.stats.by_state.get("failed"), Some(&1));
+    let stats = store.query_workbench_stats(&filter).await.unwrap();
+    assert_eq!(stats.slow, Some(1));
+    assert_eq!(stats.by_state.get("failed"), Some(&1));
+    assert_eq!(groups[1].state.as_deref(), Some("failed"));
+    assert_eq!(groups[1].failure_rate, Some(1.0));
+    assert_eq!(groups[2].depth, Some(1));
     assert_eq!(
         groups
             .iter()
@@ -848,7 +881,22 @@ async fn query_metrics_groups_by_job_type_and_buckets_events() {
         JobState::Pending,
     );
 
-    for job in [&completed, &failed, &queued] {
+    let retry = job(
+        "retry-export",
+        "svc",
+        "export",
+        "2026-01-01T00:06:00Z",
+        JobState::Retry,
+    );
+    let mut active = job(
+        "active-export",
+        "svc",
+        "export",
+        "2026-01-01T00:09:00Z",
+        JobState::Active,
+    );
+    active.started_at = Some("2026-01-01T00:07:00Z".into());
+    for job in [&completed, &failed, &queued, &retry, &active] {
         store.upsert_job(job).await.expect("job should project");
     }
     store
@@ -918,6 +966,21 @@ async fn query_metrics_groups_by_job_type_and_buckets_events() {
     assert_eq!(import.failed, Some(1));
     assert_eq!(import.runtime.count, 2);
     assert_eq!(import.queue_wait.count, 2);
+    assert_eq!(import.queue_wait.p50_ms, Some(60_000));
+    assert_eq!(import.queue_wait.p95_ms, Some(60_000));
+    assert_eq!(import.queue_wait.max_ms, Some(120_000));
+    assert_eq!(import.slow, Some(0));
+    assert_eq!(import.failure_rate, Some(0.5));
+    let export = metrics
+        .summary
+        .iter()
+        .find(|group| group.key == "export")
+        .unwrap();
+    assert_eq!(export.queued, Some(2));
+    assert_eq!(export.running, Some(1));
+    assert_eq!(export.slow, Some(1));
+    assert_eq!(export.queue_wait.count, 1);
+    assert_eq!(export.queue_wait.p50_ms, Some(420_000));
 
     let first_bucket_import = metrics.buckets[0]
         .groups
@@ -927,6 +990,15 @@ async fn query_metrics_groups_by_job_type_and_buckets_events() {
     assert_eq!(first_bucket_import.submitted, 1);
     assert_eq!(first_bucket_import.started, 1);
     assert_eq!(first_bucket_import.failed, 1);
+    assert_eq!(first_bucket_import.queue_wait.p95_ms, Some(60_000));
+    assert_eq!(first_bucket_import.runtime.count, 2);
+    let second_bucket_export = metrics.buckets[1]
+        .groups
+        .iter()
+        .find(|group| group.key == "export")
+        .unwrap();
+    assert_eq!(second_bucket_export.runtime.max_ms, Some(120_000));
+    assert_eq!(second_bucket_export.queue_wait.max_ms, Some(420_000));
 }
 
 #[tokio::test]
@@ -1461,7 +1533,7 @@ async fn search(store: &JobsStore, text: &str) -> Vec<String> {
 
 #[tokio::test]
 async fn pruning_removes_settled_jobs_in_batches_and_keeps_replayable_ones() {
-    let (_pg, store) = test_store().await;
+    let (pool, store) = test_store().await;
     let old = "2026-01-01T00:00:00Z";
     let cutoff = OffsetDateTime::parse("2026-02-01T00:00:00Z", &Rfc3339).unwrap();
     for (id, state) in [
@@ -1513,6 +1585,15 @@ async fn pruning_removes_settled_jobs_in_batches_and_keeps_replayable_ones() {
         .upsert_worker_presence(&worker("svc", "import", "live", "2026-03-01T00:00:00Z"))
         .await
         .expect("live worker");
+    assert!(matches!(
+        store
+            .upsert_worker_presence(&worker("svc", "import", "broken", "yesterday"))
+            .await,
+        Err(JobsStoreError::Validation { .. })
+    ));
+    // An already-persisted bad heartbeat must not strand settled jobs.
+    sqlx::query("UPDATE trellis_jobs.worker_presence_projection SET heartbeat_at = 'invalid' WHERE tenant_id = $1 AND instance_id = 'gone'")
+        .bind(&store.tenant_id).execute(&pool).await.unwrap();
     assert_eq!(search(&store, "obsoletetoken").await, vec!["completed"]);
 
     assert_eq!(
@@ -1665,4 +1746,237 @@ async fn concurrent_two_pool_claim_due_schedules_produces_zero_duplicates() {
         .await
         .expect("follow-up claim")
         .is_empty());
+
+    // Queue permits another slot while the first is unpublished. Hold the
+    // outbox so reconciliation sees the pre-claim versions of the schedules.
+    let mut gate = pg.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE trellis_jobs.pending_schedule_publishes IN SHARE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let peer = JobsStore::new(race.pool_b, DEFAULT_TENANT_ID);
+    let next_slot = fire_ms + 60_000;
+    let reconcile = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                 WHERE relation = 'trellis_jobs.pending_schedule_publishes'::regclass
+                   AND NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap()
+            {
+                tokio::task::yield_now().await;
+            }
+            peer.sync_schedules(&bindings, next_slot + 1).await.unwrap();
+        })
+        .await
+        .expect("unchanged bindings must not contend with the pending claim");
+        gate.commit().await.unwrap();
+    };
+    let (claimed, ()) = tokio::join!(store_check.claim_due_schedules(next_slot, 64), reconcile);
+    assert_eq!(claimed.unwrap().len(), schedule_count);
+    assert!(peer
+        .claim_due_schedules(next_slot + 2, 64)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn claimed_schedule_outbox_survives_restart_and_clears_after_delivery() {
+    let pg = TestPostgres::new().await;
+    migrate(pg.pool()).await.expect("migrate trellis_jobs");
+    let store_before_restart = JobsStore::new(pg.pool().clone(), DEFAULT_TENANT_ID);
+
+    let base_ms: i64 = 1_800_000_000_000;
+    let binding = ScheduledJobBinding {
+        deployment_id: "dep_restart".to_owned(),
+        resource_id: "res_restart".to_owned(),
+        service: "acme/maintenance.Worker".to_owned(),
+        job_type: "nightly".to_owned(),
+        publish_prefix: "trellis.jobs.ns1.nightly".to_owned(),
+        max_deliver: 5,
+        default_deadline_ms: Some(30_000),
+        cron: None,
+        timezone: None,
+        every_ms: Some(60_000),
+        overlap: "skip".to_owned(),
+        misfire: "coalesce".to_owned(),
+        payload: json!({ "mode": "full" }),
+    };
+    store_before_restart
+        .sync_schedules(std::slice::from_ref(&binding), base_ms)
+        .await
+        .expect("sync schedule");
+
+    // Claim the due slot and simulate a crash before publishing to JetStream.
+    let fire_ms = base_ms + 65_000;
+    let claimed = store_before_restart
+        .claim_due_schedules(fire_ms, 64)
+        .await
+        .expect("claim due schedule");
+    assert_eq!(claimed.len(), 1);
+    let claimed_item = &claimed[0];
+    drop(store_before_restart);
+
+    // After restart, a brand-new store handle must recover the pending publish
+    // with the exact deterministic msg_id and last_job_id committed in DB.
+    let store_after_restart = JobsStore::new(pg.pool().clone(), DEFAULT_TENANT_ID);
+    store_after_restart
+        .sync_schedules(std::slice::from_ref(&binding), fire_ms + 1)
+        .await
+        .unwrap();
+    let schedule_row = store_after_restart
+        .get_schedule("acme/maintenance.Worker", "nightly", Some("dep_restart"))
+        .await
+        .expect("get schedule")
+        .expect("schedule row exists");
+    assert_eq!(
+        schedule_row.last_job_id.as_deref(),
+        Some(claimed_item.job_id.as_str())
+    );
+
+    assert_eq!(schedule_row.updated_at_ms, fire_ms);
+    let due = store_after_restart
+        .claim_due_pending_schedule_publishes(fire_ms, 64)
+        .await
+        .expect("list due pending publishes");
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].msg_id, claimed_item.msg_id);
+    assert_eq!(due[0].job_id, claimed_item.job_id);
+    assert_eq!(due[0].fired_slot_ms, claimed_item.fired_slot_ms);
+    assert_eq!(due[0].attempts, 0);
+
+    // Transient publish failure persists bounded retry deferral.
+    store_after_restart
+        .defer_pending_schedule_publish(&claimed_item.msg_id, fire_ms + 1_000, "nats unavailable")
+        .await
+        .expect("defer pending publish");
+    assert!(store_after_restart
+        .claim_due_pending_schedule_publishes(fire_ms + 500, 64)
+        .await
+        .expect("deferred not yet due")
+        .is_empty());
+    let retried = store_after_restart
+        .claim_due_pending_schedule_publishes(fire_ms + 1_000, 64)
+        .await
+        .expect("deferred now due");
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].attempts, 1);
+    assert_eq!(retried[0].last_error.as_deref(), Some("nats unavailable"));
+
+    let peer = JobsStore::new(pg.second_pool().await, DEFAULT_TENANT_ID);
+    assert!(peer
+        .claim_due_pending_schedule_publishes(fire_ms + 1_001, 64)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(peer
+        .claim_due_schedules(fire_ms + 60_000, 64)
+        .await
+        .unwrap()
+        .is_empty());
+    let recovered = peer
+        .claim_due_pending_schedule_publishes(fire_ms + 60_000, 64)
+        .await
+        .unwrap();
+    assert_eq!(recovered[0].msg_id, claimed_item.msg_id);
+
+    // Completing delivery removes the outbox row.
+    store_after_restart
+        .complete_pending_schedule_publish(&claimed_item.msg_id)
+        .await
+        .expect("complete pending publish");
+    assert!(store_after_restart
+        .claim_due_pending_schedule_publishes(fire_ms + 120_000, 64)
+        .await
+        .expect("outbox empty after completion")
+        .is_empty());
+    assert_eq!(
+        peer.claim_due_schedules(fire_ms + 120_000, 64)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn project_job_with_nul_bytes_succeeds_and_preserves_raw_event_json() {
+    let (_pool, store) = test_store().await;
+
+    let mut nul_job = job(
+        "J_NUL_1",
+        "svc",
+        "import",
+        "2026-01-01T00:01:00Z",
+        JobState::Failed,
+    );
+    nul_job.payload = json!({ "bad\0key": "hello\0world", "nested": ["a\0b"] });
+    nul_job.last_error = Some("failed with \0 byte".to_owned());
+    nul_job.logs = Some(vec![JobLogEntry {
+        level: JobLogLevel::Error,
+        message: "log\0line".to_owned(),
+        timestamp: "2026-01-01T00:01:00Z".to_owned(),
+    }]);
+
+    let mut nul_event = event(
+        &nul_job,
+        JobEventType::Failed,
+        JobState::Failed,
+        "2026-01-01T00:01:00Z",
+    );
+    nul_event.payload = Some(nul_job.payload.clone());
+    nul_event.logs = nul_job.logs.clone();
+    let raw_event = serde_json::to_value(&nul_event).expect("serialize raw event");
+
+    // Must not fail with PG 22021 / 22P05.
+    store
+        .upsert_job(&nul_job)
+        .await
+        .expect("upsert job containing NUL bytes");
+    store
+        .project_timeline_event(&nul_event, &raw_event, Some(true), Some("bad\0reason"))
+        .await
+        .expect("project timeline event containing NUL bytes");
+
+    // A subsequent normal job must also project cleanly.
+    let valid_job = job(
+        "J_VALID_2",
+        "svc",
+        "import",
+        "2026-01-01T00:02:00Z",
+        JobState::Completed,
+    );
+    store
+        .upsert_job(&valid_job)
+        .await
+        .expect("upsert subsequent valid job");
+
+    let fetched_nul = store
+        .get_job("svc", "import", "J_NUL_1")
+        .await
+        .expect("get NUL job")
+        .expect("NUL job exists");
+    assert_eq!(fetched_nul.id, "J_NUL_1");
+    assert_eq!(fetched_nul.state, JobState::Failed);
+
+    let timeline = store
+        .list_timeline_events("J_NUL_1", 10)
+        .await
+        .expect("list timeline");
+    assert_eq!(timeline.len(), 1);
+    assert!(
+        timeline[0].raw_event_json.contains("\\u0000"),
+        "raw_event_json should preserve the original \\u0000 JSON escape"
+    );
+
+    let fetched_valid = store
+        .get_job("svc", "import", "J_VALID_2")
+        .await
+        .expect("get valid job")
+        .expect("valid job exists");
+    assert_eq!(fetched_valid.state, JobState::Completed);
 }

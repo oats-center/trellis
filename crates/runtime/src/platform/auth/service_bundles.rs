@@ -3614,7 +3614,11 @@ fn validate(bundle: &Bundle, devices: bool) -> Result<Vec<String>, AuthError> {
 }
 
 /// Why this installation cannot take the bundle, naming what is in the way.
-async fn conflicts(conn: &mut PgConnection, bundle: &Bundle) -> Result<(), AuthError> {
+async fn conflicts(
+    conn: &mut PgConnection,
+    tenant_id: &str,
+    bundle: &Bundle,
+) -> Result<(), AuthError> {
     let deployment = &bundle.deployment;
     let refuse = |detail: String| Err(AuthError::Conflict(detail));
     if let Some(title) = sqlx::query_scalar::<_, String>(
@@ -3633,10 +3637,11 @@ async fn conflicts(conn: &mut PgConnection, bundle: &Bundle) -> Result<(), AuthE
     if let Some((existing, title)) = sqlx::query_as::<_, (String, String)>(
         "SELECT deployment_id, title \
          FROM trellis_platform.deployments \
-         WHERE participant_id = $1 \
+         WHERE participant_id = $1 AND tenant_id = $2 \
            AND state != 'revoked'",
     )
     .bind(&deployment.participant_id)
+    .bind(tenant_id)
     .fetch_optional(&mut *conn)
     .await?
     {
@@ -3729,7 +3734,7 @@ fn apply<'a, 'tx>(
         let store = &storage.authority;
         let tenant_id = store.tenant_id();
         require_operator(tx.conn(), actor).await?;
-        conflicts(tx.conn(), bundle).await?;
+        conflicts(tx.conn(), tenant_id, bundle).await?;
         let deployment = &bundle.deployment;
         let deployment_id = deployment.deployment_id.as_str();
         let participant_id = deployment.participant_id.as_str();
@@ -3781,7 +3786,8 @@ fn apply<'a, 'tx>(
             .cloned()
             .collect();
         super::service_updates::require_sharing_acknowledged(
-            super::service_updates::shared_apis_of(tx.conn(), "", expected_apis).await?,
+            super::service_updates::shared_apis_of(tx.conn(), store.tenant_id(), "", expected_apis)
+                .await?,
             input.acknowledge_shared_apis,
         )?;
         super::service_updates::require_webhooks_acknowledged(
@@ -4253,7 +4259,7 @@ async fn import(
         // What the Auth database names is reported before what NATS holds,
         // so an existing deployment is named rather than one of its streams.
         let mut conn = store.pool().acquire().await?;
-        if let Err(error) = conflicts(&mut conn, &bundle).await {
+        if let Err(error) = conflicts(&mut conn, store.tenant_id(), &bundle).await {
             return Err(refused(&store, &actor, &deployment_id, error).await);
         }
     }
@@ -5090,15 +5096,18 @@ pub(super) async fn prepare_import(
         .map_err(|_| AuthError::Unavailable)??;
     let (present, pending) = {
         let mut conn = store.pool().acquire().await?;
-        let present: bool = sqlx::query_scalar(
-            "SELECT EXISTS( \
-                 SELECT 1 FROM trellis_platform.deployments WHERE deployment_id = $1 \
-             )",
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT tenant_id FROM trellis_platform.deployments WHERE deployment_id = $1",
         )
         .bind(deployment_id)
-        .fetch_one(&mut *conn)
+        .fetch_optional(&mut *conn)
         .await?;
-        (present, importing(&mut conn, deployment_id).await?)
+        if owner.as_deref().is_some_and(|id| id != store.tenant_id()) {
+            return Err(AuthError::Invalid(format!(
+                "deployment {deployment_id} belongs to another workspace here"
+            )));
+        }
+        (owner.is_some(), importing(&mut conn, deployment_id).await?)
     };
     same_import(deployment_id, pending.as_deref(), &bundle)?;
     // A deployment already restored here has nothing left to load, so
@@ -5145,10 +5154,15 @@ pub(super) async fn finish_import(
 ) -> Result<Option<Value>, AuthError> {
     let store = Arc::clone(&storage.authority);
     let deployment_id = bundle.deployment.deployment_id.clone();
-    let pending = {
-        let mut conn = store.pool().acquire().await?;
-        importing(&mut conn, &deployment_id).await?
-    };
+    let pending: Option<String> = sqlx::query_scalar(
+        "SELECT import_digest FROM trellis_platform.deployments \
+         WHERE deployment_id = $1 AND tenant_id = $2 AND importing = TRUE",
+    )
+    .bind(&deployment_id)
+    .bind(store.tenant_id())
+    .fetch_optional(store.pool())
+    .await?
+    .flatten();
     if pending.as_deref() != Some(bundle.received.digest.as_str()) {
         return Ok(None);
     }

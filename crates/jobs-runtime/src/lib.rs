@@ -32,7 +32,8 @@ pub use router::build_router_with_query;
 pub use scheduler::run_scheduler_loop;
 pub use storage::{
     migrate, ClaimedDueSchedule, ExportedScheduleState, JobRunTimestamps, JobScheduleRecord,
-    JobsStore, JobsStoreError, ListJobsFilter, ListSchedulesFilter, DEFAULT_TENANT_ID, MIGRATOR,
+    JobsStore, JobsStoreError, ListJobsFilter, ListSchedulesFilter, PendingSchedulePublish,
+    DEFAULT_TENANT_ID, MIGRATOR,
 };
 pub use watch::register_jobs_watch_live;
 pub use worker_presence::{start_worker_presence_projector, WorkerPresenceProjectorHandle};

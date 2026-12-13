@@ -45,6 +45,11 @@ Before pushing, run every suite the pipeline runs:
 npm test
 ```
 
+After generation, the Pipeline builds the four npm packages once in parallel
+with the native binaries. Type checks, demos and examples restore those outputs. The demo job packs the verified
+build for publication. The fixture producer stages executables from the current
+Cargo invocation in a private directory.
+
 The pipeline and local `npm test` use the same suite runners. CI runs SDK package tests with the TypeScript checks and starts live integration as soon as the executable fixtures arrive. Local `npm test` runs all these suites on one host. It
 builds once (contract artifacts, the embedded Console and Portal, npm packages,
 and every executable the jobs launch), copies the executables to
@@ -65,6 +70,11 @@ and ordinary CI runs use development builds. Release candidates run the same acc
 testkit crate bundle and its artifact-only consumer, the npm testkit package,
 the upgrade from the previous release, and the runtime and Console images with the runtime image's smoke test beside
 a NATS container (Docker or Podman). To run one job, use `scripts/check.sh <job>`.
+
+For a long-lived checkout, inspect `target/debug/incremental`,
+`target/debug/deps` and any separate consumer targets before reclaiming space.
+Wait for active builds and test runs to finish. Start with stale incremental
+outputs. Keep staged executables until the suites using them finish.
 
 For the pipeline's fast checks alone, run:
 

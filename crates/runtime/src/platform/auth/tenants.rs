@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use futures_util::{stream, StreamExt};
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use tokio::sync::Mutex;
@@ -156,21 +157,20 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 .map_err(rpc_error)?;
             if let Some(cells) = engine.tenant_cells() {
                 let default_nats = engine.operational();
-                for item in &mut page.items {
-                    let (counts, usage) = cells
-                        .collect_tenant_telemetry(
-                            item.tenant_id.as_ref(),
-                            item.transport_audience.as_deref(),
-                            default_nats,
-                        )
-                        .await;
-                    if let Some(c) = counts {
-                        item.counts = Some(c);
-                    }
-                    if let Some(u) = usage {
-                        item.usage = Some(u);
-                    }
-                }
+                page.items = stream::iter(page.items)
+                    .map(|mut item| async move {
+                        item.usage = cells
+                            .collect_tenant_usage(
+                                item.tenant_id.as_ref(),
+                                item.transport_audience.as_deref(),
+                                default_nats,
+                            )
+                            .await;
+                        item
+                    })
+                    .buffered(8)
+                    .collect()
+                    .await;
             }
             Ok(page)
         }
@@ -187,19 +187,13 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 .map_err(rpc_error)?;
             if let Some(cells) = engine.tenant_cells() {
                 let default_nats = engine.operational();
-                let (counts, usage) = cells
-                    .collect_tenant_telemetry(
+                resp.tenant.usage = cells
+                    .collect_tenant_usage(
                         resp.tenant.tenant_id.as_ref(),
                         resp.tenant.transport_audience.as_deref(),
                         default_nats,
                     )
                     .await;
-                if let Some(c) = counts {
-                    resp.tenant.counts = Some(c);
-                }
-                if let Some(u) = usage {
-                    resp.tenant.usage = Some(u);
-                }
             }
             Ok(resp)
         }
@@ -439,9 +433,9 @@ struct TenantRow {
 }
 
 impl TenantRow {
-    async fn into_wire(
+    fn into_wire(
         self,
-        conn: &mut PgConnection,
+        counts: AuthTenantCounts,
         default_account: &str,
     ) -> Result<AuthTenant, AuthError> {
         let kind = if self.kind == "system" {
@@ -459,7 +453,6 @@ impl TenantRow {
             DEFAULT_TENANT_ID | SYSTEM_TENANT_ID => Some(default_account.to_owned()),
             _ => self.nats_account_public_key,
         };
-        let counts = load_tenant_counts(conn, &self.tenant_id).await?;
         let revision = u64::try_from(self.revision).unwrap_or(1);
         Ok(AuthTenant {
             tenant_id: self.tenant_id.into(),
@@ -479,45 +472,47 @@ impl TenantRow {
     }
 }
 
-/// Real SQL counts for any tenant in the shared PostgreSQL database (#262).
+/// Load one result per requested ID, in page order, independently of NATS availability.
 pub(crate) async fn load_tenant_counts(
     conn: &mut PgConnection,
-    tenant_id: &str,
-) -> Result<AuthTenantCounts, AuthError> {
-    let deployments: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM trellis_platform.deployments \
-         WHERE tenant_id = $1 AND state != 'revoked'",
+    ids: &[String],
+) -> Result<Vec<AuthTenantCounts>, AuthError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query!(
+        r#"SELECT
+            ARRAY(SELECT participant_id FROM trellis_platform.deployments
+                   WHERE tenant_id = t.id AND state != 'revoked') AS "participants!",
+            (SELECT COUNT(*) FROM trellis_platform.accepted_apis
+              WHERE tenant_id = t.id AND api_id NOT LIKE 'trellis.%') AS "apis!",
+            (SELECT COUNT(*) FROM trellis_platform.roles
+              WHERE tenant_id = t.id AND state = 'active') AS "roles!",
+            (SELECT COUNT(*) FROM trellis_platform.oauth_clients
+              WHERE tenant_id = t.id AND state != 'deleted'
+                AND client_id NOT IN ('trellis.console','trellis.cli')) AS "clients!"
+           FROM unnest($1::text[]) WITH ORDINALITY AS t(id, pos) ORDER BY t.pos"#,
+        ids,
     )
-    .bind(tenant_id)
-    .fetch_one(&mut *conn)
+    .fetch_all(conn)
     .await?;
-    let apis: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM trellis_platform.accepted_apis WHERE tenant_id = $1",
-    )
-    .bind(tenant_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    let roles: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM trellis_platform.roles \
-         WHERE tenant_id = $1 AND state = 'active'",
-    )
-    .bind(tenant_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    let clients: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM trellis_platform.oauth_clients \
-         WHERE tenant_id = $1 AND state != 'deleted'",
-    )
-    .bind(tenant_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok(AuthTenantCounts {
-        deployments: u64::try_from(deployments.max(0)).unwrap_or(0).into(),
-        apis: u64::try_from(apis.max(0)).unwrap_or(0).into(),
-        roles: u64::try_from(roles.max(0)).unwrap_or(0).into(),
-        clients: u64::try_from(clients.max(0)).unwrap_or(0).into(),
-        extra: Default::default(),
-    })
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let deployments = r
+                .participants
+                .iter()
+                .filter(|id| !is_system_participant(id))
+                .count();
+            AuthTenantCounts {
+                deployments: u64::try_from(deployments).unwrap_or(0).into(),
+                apis: u64::try_from(r.apis).unwrap_or(0).into(),
+                roles: u64::try_from(r.roles).unwrap_or(0).into(),
+                clients: u64::try_from(r.clients).unwrap_or(0).into(),
+                extra: Default::default(),
+            }
+        })
+        .collect())
 }
 
 async fn load_tenant(
@@ -535,7 +530,13 @@ async fn load_tenant(
     .fetch_optional(&mut *conn)
     .await?;
     match row {
-        Some(r) => Ok(Some(r.into_wire(conn, default_account).await?)),
+        Some(r) => {
+            let counts = load_tenant_counts(conn, std::slice::from_ref(&r.tenant_id))
+                .await?
+                .pop()
+                .ok_or(sqlx::Error::RowNotFound)?;
+            Ok(Some(r.into_wire(counts, default_account)?))
+        }
         None => Ok(None),
     }
 }
@@ -723,34 +724,29 @@ pub(crate) async fn list_tenants(
         _ => (0u8, raw),
     });
 
-    let rows: Vec<TenantRow> = sqlx::query_as(
-        "SELECT tenant_id, kind, state, title, description, nats_account_public_key, \
-                quotas_json, revision, created_at, updated_at \
-         FROM trellis_platform.tenants \
-         ORDER BY CASE WHEN kind = 'system' THEN 1 ELSE 0 END ASC, tenant_id ASC",
+    let mut rows: Vec<TenantRow> = sqlx::query_as(
+        "SELECT tenant_id, kind, state, title, description, nats_account_public_key,
+                quotas_json, revision, created_at, updated_at
+         FROM trellis_platform.tenants
+         WHERE ($1::text IS NULL OR strpos(lower(tenant_id || ' ' || title || ' ' || description), $1) > 0)
+           AND ($2::boolean IS NULL OR (kind = 'system', tenant_id COLLATE \"C\") > ($2, $3))
+         ORDER BY kind = 'system', tenant_id COLLATE \"C\" LIMIT $4",
     )
+    .bind(search)
+    .bind(cursor_key.map(|(rank,_)| rank == 1))
+    .bind(cursor_key.map(|(_,id)| id))
+    .bind(i64::try_from(limit + 1).unwrap_or(201))
     .fetch_all(&mut *conn)
     .await?;
-
-    let mut filtered = Vec::new();
-    for row in rows {
-        if let Some((after_rank, after_id)) = cursor_key {
-            let row_rank = if row.kind == "system" { 1u8 } else { 0u8 };
-            if (row_rank, row.tenant_id.as_str()) <= (after_rank, after_id) {
-                continue;
-            }
-        }
-        if let Some(ref needle) = search {
-            let hay = format!("{} {} {}", row.tenant_id, row.title, row.description).to_lowercase();
-            if !hay.contains(needle) {
-                continue;
-            }
-        }
-        filtered.push(row.into_wire(&mut conn, &store.settings.account).await?);
-    }
-
-    let has_more = filtered.len() > limit;
-    let items: Vec<AuthTenant> = filtered.into_iter().take(limit).collect();
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+    let ids = rows.iter().map(|r| r.tenant_id.clone()).collect::<Vec<_>>();
+    let counts = load_tenant_counts(&mut conn, &ids).await?;
+    let items = rows
+        .into_iter()
+        .zip(counts)
+        .map(|(row, counts)| row.into_wire(counts, &store.settings.account))
+        .collect::<Result<Vec<_>, _>>()?;
     let next_cursor = if has_more {
         items.last().map(|t| {
             let rank = if t.kind == AuthTenantKind::System {
@@ -852,6 +848,27 @@ pub(crate) async fn create_tenant(
                     return Err(AuthError::Conflict(format!(
                         "tenant '{tenant_id}' already exists"
                     )));
+                }
+                // A new broker account cannot resume the old account's stream
+                // cursors. Split-role installations may have only some schemas.
+                for table in [
+                    "trellis_jobs.jobs_projection_checkpoint",
+                    "trellis_jobs.jobs_schedules",
+                    "trellis_jobs.pending_schedule_publishes",
+                    "trellis_events.projection_checkpoints",
+                    "trellis_health.health_projection_meta",
+                    "trellis_webhooks.webhook_attempts",
+                    "trellis_webhooks.webhook_secret_matches",
+                ] {
+                    let installed: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                        .bind(table).fetch_one(tx.conn()).await?;
+                    if installed && sqlx::query_scalar::<_,bool>(sqlx::AssertSqlSafe(format!(
+                        "SELECT EXISTS(SELECT 1 FROM {table} WHERE tenant_id=$1)"
+                    ))).bind(&tenant_id).fetch_one(tx.conn()).await? {
+                        return Err(AuthError::Conflict(format!(
+                            "tenant '{tenant_id}' still has retained data from a previous account"
+                        )));
+                    }
                 }
                 sqlx::query(
                     "INSERT INTO trellis_platform.tenants ( \
@@ -1125,19 +1142,58 @@ pub(crate) async fn delete_tenant(
                          {api_count} APIs, {role_count} roles, and {client_count} apps"
                     )));
                 }
-                // Remove revoked deployments and deleted clients/roles referencing this tenant
-                // before deleting the tenant row itself.
-                sqlx::query(
+                // Remove revoked/deleted/retired records referencing this tenant in
+                // foreign-key dependency order before deleting the tenant row itself.
+                for statement in [
+                    "DELETE FROM trellis_platform.attachments WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.session_authorities WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.authorization_sessions WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.oauth_artifacts WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.oauth_families WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.oauth_grants WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.remembered_consent \
+                     WHERE tenant_id = $1 OR capability_tenant_id = $1",
+                    "DELETE FROM trellis_platform.account_flows WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.service_export_spools WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.role_assignments \
+                     WHERE tenant_id = $1 \
+                        OR (role_id, role_generation) IN ( \
+                            SELECT role_id, identity_generation \
+                            FROM trellis_platform.roles \
+                            WHERE tenant_id = $1 AND state != 'active' \
+                        )",
+                    "DELETE FROM trellis_platform.roles \
+                     WHERE tenant_id = $1 AND state != 'active'",
+                    "DELETE FROM trellis_platform.direct_capabilities \
+                     WHERE tenant_id = $1 OR capability_tenant_id = $1",
+                    "DELETE FROM trellis_platform.config_secret_generations WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.config_revisions WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.oauth_clients \
+                     WHERE tenant_id = $1 AND state = 'deleted'",
+                    "DELETE FROM trellis_platform.provider_certificates WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.service_claims \
+                     WHERE tenant_id = $1 AND state != 'waiting'",
+                    "DELETE FROM trellis_platform.service_updates WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.identity_tombstones WHERE tenant_id = $1",
                     "DELETE FROM trellis_platform.deployments \
                      WHERE tenant_id = $1 AND state = 'revoked'",
-                )
-                .bind(&id)
-                .execute(tx.conn())
-                .await?;
-                sqlx::query("DELETE FROM trellis_platform.idempotency_results WHERE tenant_id = $1")
-                    .bind(&id)
-                    .execute(tx.conn())
-                    .await?;
+                    "UPDATE trellis_platform.principals SET tenant_id = NULL WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.resource_binding_evidence \
+                     WHERE tenant_id = $1 OR participant_tenant_id = $1",
+                    "DELETE FROM trellis_platform.installed_participants WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.package_evidence WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.resource_removals WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.resources WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.capability_identities WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.api_verification_snapshots WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.api_reviews WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.issuer_rotations WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.post_commit_actions WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.enforcement_work WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.idempotency_results WHERE tenant_id = $1",
+                ] {
+                    sqlx::query(statement).bind(&id).execute(tx.conn()).await?;
+                }
                 sqlx::query("DELETE FROM trellis_platform.tenants WHERE tenant_id = $1")
                     .bind(&id)
                     .execute(tx.conn())
@@ -1278,6 +1334,27 @@ mod tests {
             Some(50)
         );
 
+        let mut query: AuthTenantsListRequest =
+            serde_json::from_value(serde_json::json!({"page":{"limit":1}})).unwrap();
+        let mut tenants = Vec::new();
+        loop {
+            let page = list_tenants(store, &admin, &query).await.unwrap();
+            tenants.extend(page.items);
+            let Some(cursor) = page.page.next_cursor else {
+                break;
+            };
+            assert!(tenants.len() < 3);
+            query.page.as_mut().unwrap().cursor = Some(cursor);
+        }
+        assert_eq!(
+            tenants
+                .iter()
+                .map(|t| t.tenant_id.as_ref())
+                .collect::<Vec<&str>>(),
+            [DEFAULT_TENANT_ID, "krishi-dev", SYSTEM_TENANT_ID]
+        );
+        assert_eq!(tenants[1].counts, created.tenant.counts);
+
         // Replay with same idempotency key returns identical result without Conflict.
         let replayed = create_tenant(&storage, &m, &create_req, 1_011)
             .await
@@ -1352,6 +1429,13 @@ mod tests {
             idempotency_key: delete_key.clone(),
             extra: Default::default(),
         };
+        // Deleting the platform tenant leaves its independently managed
+        // projector checkpoint. A fresh broker account must never inherit it.
+        crate::storage::migrate_all(store.pool()).await.unwrap();
+        trellis_events_runtime::EventsStore::new(store.pool().clone(), "krishi-dev")
+            .initialize_tenant()
+            .await
+            .unwrap();
         let deleted = delete_tenant(
             store,
             &make_mutation(&admin, &delete_key, &delete_req),
@@ -1371,6 +1455,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(audit_count, 4);
+
+        let mut recreate = create_req;
+        recreate.idempotency_key = key();
+        let actor = make_mutation(&admin, &recreate.idempotency_key, &recreate);
+        assert!(matches!(
+            create_tenant(&storage, &actor, &recreate, 1_050).await,
+            Err(AuthError::Conflict(_))
+        ));
     }
 
     #[tokio::test]
@@ -1781,5 +1873,176 @@ mod tests {
         assert_eq!(val["event"]["kind"], "password_reset");
         assert_eq!(val["event"]["principalId"], prod_user);
         assert!(val["event"].get("token").is_none());
+
+        // 3d. A trusted delivery worker claims the one-time delivery token via
+        //     AccountFlows.Claim (`claim_delivery_token`); the claimed token
+        //     matches the pending flow's token_hash, and a second claim fails.
+        let flow_id = res_notify.flow_id.as_deref().unwrap();
+        let claimed = super::super::oauth::account::claim_delivery_token(&storage, flow_id, now)
+            .await
+            .expect("first claim of notify-only delivery token must succeed");
+        assert!(!claimed.is_empty());
+        let stored_hash: String = sqlx::query_scalar(
+            "SELECT token_hash FROM trellis_platform.account_flows WHERE flow_id = $1",
+        )
+        .bind(flow_id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        use sha2::Digest as _;
+        let expected_hash = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(sha2::Sha256::digest(claimed.as_bytes()));
+        assert_eq!(
+            stored_hash, expected_hash,
+            "claimed delivery token must match the pending Portal reset token"
+        );
+        let second = super::super::oauth::account::claim_delivery_token(&storage, flow_id, now)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(second, AuthError::NotFound(_)),
+            "delivery token must be cleared atomically after first claim"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_empty_workspace_succeeds_after_retiring_role_and_deleting_oauth_app() {
+        let (_pg, storage, admin) = open_pg_storage().await;
+        let store = &storage.authority;
+        let now = 2_000_i64;
+
+        let create_key = key();
+        let create_req = AuthTenantCreateRequest {
+            tenant_id: "retire-cleanup".to_owned().into(),
+            title: "Retire Cleanup".to_owned().into(),
+            description: Some(
+                "Workspace with retired role and deleted app"
+                    .to_owned()
+                    .into(),
+            ),
+            quotas: None,
+            idempotency_key: create_key.clone(),
+            extra: Default::default(),
+        };
+        let created = create_tenant(
+            &storage,
+            &make_mutation(&admin, &create_key, &create_req),
+            &create_req,
+            now,
+        )
+        .await
+        .expect("create workspace");
+        let rev = created.tenant.revision.0;
+
+        // Seed an active role + assignment and an active OAuth client in the workspace.
+        let role_id = IdKind::Role.generate();
+        sqlx::query(
+            "INSERT INTO trellis_platform.roles \
+             (role_id, identity_generation, tenant_id, revision, title, description, state, created_at, updated_at) \
+             VALUES ($1, 1, 'retire-cleanup', 1, 'Temporary Role', 'desc', 'active', $2, $2)",
+        )
+        .bind(&role_id)
+        .bind(now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO trellis_platform.role_assignments \
+             (assignment_id, tenant_id, principal_id, role_id, role_generation, revision, created_at) \
+             VALUES ($1, 'retire-cleanup', $2, $3, 1, 1, $4)",
+        )
+        .bind("asgn-retire-cleanup-1")
+        .bind(&admin)
+        .bind(&role_id)
+        .bind(now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO trellis_platform.oauth_clients \
+             (client_id, tenant_id, kind, display_name, redirect_uris_json, development, \
+              implied_capabilities_json, metadata_json, state, revision, created_at, updated_at) \
+             VALUES ('retire.app', 'retire-cleanup', 'browser', 'Retire App', \
+                     '[\"https://app.example/cb\"]'::jsonb, false, '[]'::jsonb, '{}'::jsonb, \
+                     'active', 1, $1, $1)",
+        )
+        .bind(now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // While active, deletion is rejected with Conflict.
+        let blocked_key = key();
+        let blocked_req = AuthTenantDeleteRequest {
+            tenant_id: "retire-cleanup".to_owned().into(),
+            expected_revision: rev,
+            idempotency_key: blocked_key.clone(),
+            extra: Default::default(),
+        };
+        let err = delete_tenant(
+            store,
+            &make_mutation(&admin, &blocked_key, &blocked_req),
+            &blocked_req,
+            now + 1,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AuthError::Conflict(_)));
+
+        // Retire the role and delete the OAuth app (leaving soft-deleted rows in Postgres).
+        sqlx::query(
+            "UPDATE trellis_platform.roles \
+             SET state = 'deleted', revision = revision + 1, updated_at = $2 \
+             WHERE role_id = $1",
+        )
+        .bind(&role_id)
+        .bind(now + 2)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE trellis_platform.oauth_clients \
+             SET state = 'deleted', revision = revision + 1, updated_at = $1 \
+             WHERE client_id = 'retire.app'",
+        )
+        .bind(now + 2)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let mut conn = store.pool().acquire().await.unwrap();
+        let counts = load_tenant_counts(&mut conn, &["retire-cleanup".to_owned()])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(u64::from(counts.roles), 0);
+        assert_eq!(u64::from(counts.clients), 0);
+        drop(conn);
+
+        // Now the empty workspace must delete cleanly without FK violations.
+        let del_key = key();
+        let del_req = AuthTenantDeleteRequest {
+            tenant_id: "retire-cleanup".to_owned().into(),
+            expected_revision: rev,
+            idempotency_key: del_key.clone(),
+            extra: Default::default(),
+        };
+        delete_tenant(
+            store,
+            &make_mutation(&admin, &del_key, &del_req),
+            &del_req,
+            now + 3,
+        )
+        .await
+        .expect("delete empty workspace after retiring role and deleting app");
+
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM trellis_platform.tenants WHERE tenant_id = 'retire-cleanup'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(remaining, 0);
     }
 }

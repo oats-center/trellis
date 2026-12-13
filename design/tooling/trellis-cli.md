@@ -428,7 +428,7 @@ trellis-server tls status [--config <path> | --user | --system]
 trellis-server nats new --out <dir> [--servers <n>] [--hosts <name,...>] [--listen <ip>] ...
 trellis-server nats <system|trellis|auth> [--config <path> | --user | --system] [--print] [<nats args>...]
 trellis-server backup <dir> [--config <path> | --user | --system]
-trellis-server restore <dir> [--config <path> | --user | --system] [--force]
+trellis-server restore <dir> [--config <path> | --user | --system] [--database-url <url>] [--force]
 trellis-server export --out <file> [--passphrase-file <path|->] [--config <path> | --user | --system]
 trellis-server import <file> [--passphrase-file <path|->] [--check] [--replace-existing] [--config <path> | --user | --system]
 trellis-server upgrade [--check] [--prerelease]
@@ -448,8 +448,6 @@ no default folder follows the working directory. It never uses the shared temp
 directory, so with none of `HOME`, `XDG_STATE_HOME` or `XDG_RUNTIME_DIR` set it
 stops and names them. The system
 installation uses `/run/trellis`; a folder installation uses `var/run`.
-`check` copies each SQLite database into a working folder of its own beside
-that database, which it removes when it ends.
 `<mode>` is `all` (the default), `platform`, `jobs`, `health` or `events`.
 Options go after the subcommand, and each subcommand takes only its own. Those
 that report a result accept `--format json` for scripts.
@@ -525,28 +523,20 @@ or starts NATS.
 
 ### Recovery
 
-The default installation is one Trellis server and one NATS server with one
-copy of each stream. Its state is the SQLite databases in the data folder and
-JetStream on the broker. A Trellis or NATS process restart loses nothing; a
-power loss can lose JetStream writes within its `sync_interval` (two minutes
-by default); losing the disk or corrupting a database or the JetStream store
-needs a restore. Leases choose which process runs a role and move no data. A
-standby takes a role over only with the same broker and, for Auth, the same
-platform database, `.issuer-keys` folder and `secrets.toml`, shared or
-restored; it never recovers a dead server's local disk. Replicated storage is
-not part of the default deployment.
+Recovery requires the PostgreSQL database, the associated JetStream data
+and the installation's configuration and secrets. Replicas share the database,
+broker and `secrets.toml`. A lease transfer cannot replace lost storage.
 
 `backup` writes a new or empty owner-only folder from a running or stopped
 installation whose NATS is reachable: `config.toml`, `secrets.toml`,
 `nats.conf`, every file the config names (inside the installation folder by
-relative path, outside it by absolute path), a copy of each subsystem database
-made with SQLite's online backup in one step, the issuer-key folder, the data
-folder's `tls/`, and a JetStream snapshot (`$JS.API.STREAM.SNAPSHOT`, with
-consumers) of every stream in the Trellis account except the lease bucket.
+relative path, outside it by absolute path), one repeatable-read snapshot of
+all five PostgreSQL schemas in `databases/postgres.json`, the data folder's
+`tls/`, and JetStream stream snapshots with consumers for the installation
+and its workspace tenants, excluding the lease bucket.
 `manifest.json` comes last, with the format, versions, instance ID, JetStream
 identity, times, and each file's SHA-256 and mode; a folder without it is not a
-backup. Databases are copied before streams, so every stream entry a database
-refers to is in the snapshot. A snapshot can hold a projector consumer
+backup. Stream snapshots follow the PostgreSQL snapshot. A snapshot can hold a projector consumer
 position later than its projection's copy, so loading the streams deletes the
 durable `jobs-projector-*`, `health-projector-*` and `events-projector-*`
 consumers; each projection then replays its stream, and projecting an event
@@ -556,6 +546,13 @@ record as a start does: it must name the configuration's instance ID and,
 when the platform database was copied, that database's JetStream identity. A
 broker with no record, or one bound to another installation or database,
 fails the backup before its manifest is written.
+
+The PostgreSQL writer streams rows into the existing JSON arrays within the
+same transaction as the tenant roster. Restore indexes batch offsets before
+migrating the target. This lets it read older alphabetical dumps in foreign-key
+order without a second file or a whole table in memory. Batches split only
+between rows. Truncation, all the inserts and identity sequence restoration
+share one transaction.
 
 `restore` restores a backup of its own release as it is. From the first
 stable release it also restores one an earlier stable release took and then
@@ -580,9 +577,11 @@ changes nothing. See
 holding another installation, and an outside file that exists with other
 contents, unless `--force`. The target's ID is the one its start would use:
 `[auth] instance_id` from its `config.toml`, else the one in `secrets.toml`; a
-`config.toml` that can't be loaded is refused too. It writes the files,
-removes any SQLite journal beside a database it replaces, replaces the
-issuer-key folder, and stages the stream snapshots with the manifest in the
+`config.toml` that can't be loaded is refused too. The target database comes from
+`--database-url`, `TRELLIS_STORAGE_URL` or the archived configuration.
+Restoring to a populated database outside the current installation requires
+`--force`. Restore writes the files, restores the PostgreSQL schemas and
+sequence state, and stages the stream snapshots with the manifest in the
 data folder's `restore/`. The next start of a role including the platform
 loads each staged stream (`$JS.API.STREAM.RESTORE`) after pushing the NATS
 accounts and before the runtime starts, refusing a broker that already has

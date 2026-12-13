@@ -133,7 +133,7 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
     // than one batch holds, so drain until a turn finds nothing to do.
     while f
         .store
-        .process_effects(&material, &revocations, &system, &system, NOW)
+        .process_effects(&material, &revocations, &system, &system, None, NOW)
         .await
         .unwrap()
         != 0
@@ -167,7 +167,7 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
         .unwrap();
     while f
         .store
-        .process_effects(&material, &revocations, &system, &system, NOW)
+        .process_effects(&material, &revocations, &system, &system, None, NOW)
         .await
         .unwrap()
         != 0
@@ -202,7 +202,7 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
     .unwrap();
     while f
         .store
-        .process_effects(&material, &revocations, &system, &system, NOW + 2)
+        .process_effects(&material, &revocations, &system, &system, None, NOW + 2)
         .await
         .unwrap()
         != 0
@@ -240,7 +240,7 @@ async fn real_broker_publishes_signed_cutoff_and_closes_only_the_matching_marker
         .unwrap();
     while f
         .store
-        .process_effects(&material, &revocations, &system, &system, NOW + 1)
+        .process_effects(&material, &revocations, &system, &system, None, NOW + 1)
         .await
         .unwrap()
         != 0
@@ -350,6 +350,10 @@ async fn hard_grant_revocation_blocks_offline_reissue_and_preserves_signed_cutof
 async fn targeted_enforcement_preempts_a_queued_broad_scan_and_wakes_workers() {
     let f = fixture().await;
     drain(&f.store, NOW).await;
+    let issued = issue_authority(&f.store, &f.admission, None, NOW)
+        .await
+        .unwrap();
+    let session = issued.authority.unsigned.authorization_session_id;
     let mut queued = f.store.work_signal();
     queued.mark_unchanged();
     let tenant_id = f.store.tenant_id().to_owned();
@@ -373,23 +377,35 @@ async fn targeted_enforcement_preempts_a_queued_broad_scan_and_wakes_workers() {
         .store
         .transaction("test_enqueue_targeted", |tx| {
             let tenant_id = tenant_id.clone();
+            let scope = EnforcementScope::Session(session.clone());
             Box::pin(async move {
-                super::super::revocation::enqueue_scope(
-                    tx,
-                    &tenant_id,
-                    &EnforcementScope::Session(trellis_protocol::model::IdKind::Session.generate()),
-                    NOW,
-                )
-                .await
+                super::super::revocation::enqueue_scope(tx, &tenant_id, &scope, NOW).await
             })
         })
         .await
         .unwrap();
     assert!(queued.has_changed().unwrap());
-    assert_eq!(
-        f.store.enforce_next_page(NOW).await.unwrap(),
-        Some(targeted)
-    );
+
+    // An explicit session cutoff must still take effect while policy storage
+    // is locked for maintenance. It does not depend on the user's roles.
+    let mut maintenance = f.store.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE trellis_platform.roles IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *maintenance)
+        .await
+        .unwrap();
+    let enforced = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        f.store.enforce_next_page(NOW),
+    )
+    .await;
+    maintenance.rollback().await.unwrap();
+    assert_eq!(enforced.unwrap().unwrap(), Some(targeted));
+    assert!(f
+        .store
+        .resolve_revocation(&session)
+        .await
+        .unwrap()
+        .is_some());
     assert_eq!(f.store.enforce_next_page(NOW).await.unwrap(), Some(broad));
     queued.mark_unchanged();
     sqlx::query_scalar::<_, i32>("SELECT 1")

@@ -32,53 +32,36 @@ use super::{Administration, EnforcementScope};
 /// Lease duration in seconds for cross-replica `service_updates.materializing_until`.
 const MATERIALIZING_LEASE_SECONDS: i64 = 120;
 
-/// Claims the cross-replica materialization lease on `update_id` using
-/// `FOR UPDATE SKIP LOCKED`. Returns `true` if claimed, `false` if another
-/// replica currently holds a live lease.
-async fn try_claim_materializing(
+/// Each successful claim has a later deadline than its predecessor. Return
+/// that deadline so an expired worker cannot release its successor's claim.
+async fn claim_materializing(
     store: &PostgresAuthorizationStore,
     update_id: &str,
     now: i64,
-) -> Result<bool, AuthError> {
-    let lease_until = now.saturating_add(MATERIALIZING_LEASE_SECONDS);
-    let mut tx = store.pool().begin().await?;
-    let claimed: Option<String> = sqlx::query_scalar(
-        "SELECT update_id \
-         FROM trellis_platform.service_updates \
-         WHERE update_id = $1 \
-           AND (materializing_until IS NULL OR materializing_until <= $2) \
-         FOR UPDATE SKIP LOCKED",
+) -> Result<i64, AuthError> {
+    sqlx::query_scalar(
+        "UPDATE trellis_platform.service_updates SET materializing_until = $3 \
+         WHERE update_id IN (SELECT update_id FROM trellis_platform.service_updates \
+             WHERE update_id = $1 AND (materializing_until IS NULL OR materializing_until <= $2) \
+             FOR UPDATE SKIP LOCKED) RETURNING materializing_until",
     )
     .bind(update_id)
     .bind(now)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if claimed.is_some() {
-        sqlx::query(
-            "UPDATE trellis_platform.service_updates \
-             SET materializing_until = $2 \
-             WHERE update_id = $1",
-        )
-        .bind(update_id)
-        .bind(lease_until)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(true)
-    } else {
-        tx.rollback().await?;
-        Ok(false)
-    }
+    .bind(now.saturating_add(MATERIALIZING_LEASE_SECONDS))
+    .fetch_optional(store.pool())
+    .await?
+    .ok_or(AuthError::Unavailable)
 }
 
 /// Releases the cross-replica materialization lease on `update_id`.
-async fn clear_materializing(store: &PostgresAuthorizationStore, update_id: &str) {
+async fn clear_materializing(store: &PostgresAuthorizationStore, update_id: &str, lease: i64) {
     let _ = sqlx::query(
         "UPDATE trellis_platform.service_updates \
          SET materializing_until = NULL \
-         WHERE update_id = $1",
+         WHERE update_id = $1 AND materializing_until = $2",
     )
     .bind(update_id)
+    .bind(lease)
     .execute(store.pool())
     .await;
 }
@@ -142,12 +125,14 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
             if let Some((decided_by, decided_at, scope)) = enforcement {
                 let deployment = update.deployment_id.to_string();
                 let update_id = update.update_id.to_string();
-                let _ = try_claim_materializing(&store, &update_id, now).await;
+                let lease = claim_materializing(&store, &update_id, now)
+                    .await
+                    .map_err(rpc_error)?;
                 let mat_result =
                     super::resources::materialize_native_kv(&store, &operational, &deployment, now)
                         .await;
                 if let Err(err) = mat_result {
-                    clear_materializing(&store, &update_id).await;
+                    clear_materializing(&store, &update_id, lease).await;
                     return Err(rpc_error(err));
                 }
                 let finalize_result = store
@@ -166,14 +151,14 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                                 decided_at,
                                 &scope,
                                 Some(&session),
-                                finalized_at,
+                                (lease, finalized_at),
                             )
                             .await?;
                             read_update(tx.conn(), &store, &update_id).await
                         })
                     })
                     .await;
-                clear_materializing(&store, &update_id).await;
+                clear_materializing(&store, &update_id, lease).await;
                 update = finalize_result.map_err(rpc_error)?;
             }
             Ok(AuthServiceUpdateResponse {
@@ -257,11 +242,21 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
     provider.register_service_updates_list(move |context, input| {
         let store = Arc::clone(&list_store);
         async move {
-            use super::repository::ServiceUpdateRepository as _;
             let actor =
                 caller(&context, Some(Administration::ManagePrincipals)).map_err(rpc_error)?;
-            store
-                .list_service_updates(&actor, &input)
+            let mut conn = store
+                .pool()
+                .acquire()
+                .await
+                .map_err(|e| rpc_error(e.into()))?;
+            PostgresAuthorizationStore::require_administration(
+                &mut conn,
+                &actor,
+                Administration::ManagePrincipals,
+            )
+            .await
+            .map_err(rpc_error)?;
+            read_updates(&mut conn, &store, &input)
                 .await
                 .map_err(rpc_error)
         }
@@ -368,7 +363,9 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
             let decision = input.decision.clone();
             let idempotency_actor = identity.actor.clone();
             let idempotency_request_id = identity.request_id.clone();
-            let _ = try_claim_materializing(&store, &update_id, now).await;
+            let lease = claim_materializing(&store, &update_id, now)
+                .await
+                .map_err(rpc_error)?;
             let result: Result<AuthServiceUpdateResponse, AuthError> = async {
                 let (mut response, mut enforcement) =
                     decide(&store, oauth.server.store(), &identity, &input, now).await?;
@@ -402,7 +399,7 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                                     decided_at,
                                     &scope,
                                     None,
-                                    finalized_at,
+                                    (lease, finalized_at),
                                 )
                                 .await?;
                                 let finalized = AuthServiceUpdateResponse {
@@ -433,7 +430,7 @@ pub(crate) fn register_service_update_rpc<P: ParticipantDescriptor>(
                 Ok(response)
             }
             .await;
-            clear_materializing(&store, &update_id).await;
+            clear_materializing(&store, &update_id, lease).await;
             result.map_err(rpc_error)
         }
     });
@@ -524,14 +521,14 @@ async fn pending_resource_reconcile(
 /// Atomically marks a pending service update `applied`, queues its durable
 /// policy-change enforcement, and removes any pending `resource_reconcile`
 /// post-commit action for the same update.
-pub(super) async fn finalize_reconciled_update(
+async fn finalize_reconciled_update(
     tx: &mut PgTx<'_>,
     update_id: &str,
     decided_by: &str,
     decided_at: i64,
     scope: &EnforcementScope,
     defer_session: Option<&str>,
-    now: i64,
+    (lease, now): (i64, i64),
 ) -> Result<(), AuthError> {
     let changed = sqlx::query(
         "UPDATE trellis_platform.service_updates \
@@ -541,28 +538,30 @@ pub(super) async fn finalize_reconciled_update(
              materializing_until = NULL, \
              revision = revision + 1 \
          WHERE update_id = $1 \
-           AND state = 'pending'",
+           AND state = 'pending' AND materializing_until = $4 AND $4 > $5",
     )
     .bind(update_id)
     .bind(decided_at)
     .bind(decided_by)
+    .bind(lease)
+    .bind(now)
     .execute(tx.conn())
     .await?
     .rows_affected();
-    let deleted = sqlx::query(
+    if changed == 0 {
+        return Err(AuthError::Unavailable);
+    }
+    sqlx::query(
         "DELETE FROM trellis_platform.post_commit_actions \
          WHERE kind = 'resource_reconcile' \
            AND payload_json->>'updateId' = $1",
     )
     .bind(update_id)
     .execute(tx.conn())
-    .await?
-    .rows_affected();
-    if changed > 0 || deleted > 0 {
-        PostgresAuthorizationStore::policy_changed(tx, scope, now).await?;
-        if let Some(session) = defer_session {
-            super::revocation::defer_caller_enforcement(tx.conn(), session, scope, now).await?;
-        }
+    .await?;
+    PostgresAuthorizationStore::policy_changed(tx, scope, now).await?;
+    if let Some(session) = defer_session {
+        super::revocation::defer_caller_enforcement(tx.conn(), session, scope, now).await?;
     }
     Ok(())
 }
@@ -594,9 +593,7 @@ pub(super) async fn process_resource_reconcile(
         (Some("principal"), Some(id)) => EnforcementScope::Principal(id.to_owned()),
         _ => return Err(AuthError::Denied),
     };
-    if !try_claim_materializing(store, &update_id, now).await? {
-        return Err(AuthError::Unavailable);
-    }
+    let lease = claim_materializing(store, &update_id, now).await?;
     let result: Result<(), AuthError> = async {
         // If a bundle import is currently restoring this deployment's resources,
         // treat it as a transient conflict (`Unavailable`) so the background worker
@@ -625,7 +622,7 @@ pub(super) async fn process_resource_reconcile(
                         decided_at,
                         &scope,
                         defer_session.as_deref(),
-                        finalized_at,
+                        (lease, finalized_at),
                     )
                     .await
                 })
@@ -633,7 +630,7 @@ pub(super) async fn process_resource_reconcile(
             .await
     }
     .await;
-    clear_materializing(store, &update_id).await;
+    clear_materializing(store, &update_id, lease).await;
     result
 }
 
@@ -664,34 +661,29 @@ async fn submitting_instance(
 /// split callers' requests with it at random.
 pub(super) async fn shared_apis_of(
     conn: &mut PgConnection,
+    tenant_id: &str,
     deployment: &str,
     apis: impl IntoIterator<Item = String>,
 ) -> Result<Vec<String>, AuthError> {
-    let mut shared = Vec::new();
-    for api in apis {
-        let served: bool = sqlx::query_scalar(
-            "SELECT EXISTS( \
-                 SELECT 1 \
-                 FROM trellis_platform.deployments d, \
-                      jsonb_array_elements(COALESCE(d.binding_json->'providedApis', '[]'::jsonb)) p \
-                 WHERE d.deployment_id != $1 \
-                   AND d.state != 'revoked' \
-                   AND (p->>'api_id' = $2 OR p->>'apiId' = $2) \
-             )",
-        )
-        .bind(deployment)
-        .bind(&api)
-        .fetch_one(&mut *conn)
-        .await?;
-        if served {
-            shared.push(api);
-        }
+    let requested: Vec<_> = apis.into_iter().collect();
+    if requested.is_empty() {
+        return Ok(requested);
     }
+    let shared = sqlx::query_scalar(
+        "SELECT DISTINCT coalesce(p->>'api_id', p->>'apiId') AS api \
+         FROM trellis_platform.deployments d \
+         CROSS JOIN LATERAL jsonb_array_elements(d.binding_json->'providedApis') p \
+         WHERE d.tenant_id = $1 AND d.deployment_id != $2 AND d.state != 'revoked' \
+           AND coalesce(p->>'api_id', p->>'apiId') = ANY($3) ORDER BY api",
+    )
+    .bind(tenant_id)
+    .bind(deployment)
+    .bind(&requested)
+    .fetch_all(conn)
+    .await?;
     Ok(shared)
 }
 
-/// Sharing an API with another deployment is never implied: whoever installs
-/// it, through any client, must say they intend it.
 pub(super) fn require_sharing_acknowledged(
     shared: Vec<String>,
     acknowledged: Option<bool>,
@@ -1027,17 +1019,13 @@ async fn changes(
         .iter()
         .map(ToString::to_string)
         .collect();
-    let mut shared_apis = Vec::new();
-    for identity in definition.implements() {
-        let api = identity.to_string();
-        if !current.apis.contains(&api)
-            && !shared_apis_of(&mut *conn, deployment, [api.clone()])
-                .await?
-                .is_empty()
-        {
-            shared_apis.push(api);
-        }
-    }
+    let added: Vec<_> = definition
+        .implements()
+        .iter()
+        .map(ToString::to_string)
+        .filter(|api| !current.apis.contains(api))
+        .collect();
+    let shared_apis = shared_apis_of(conn, &current.tenant_id, deployment, added).await?;
     let accepted_apis =
         apis_to_accept(&mut *conn, &current.tenant_id, &candidate.graph, definition).await?;
     let accepted_used_apis =

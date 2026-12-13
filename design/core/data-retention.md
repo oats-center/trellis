@@ -114,27 +114,13 @@ Auth startup drain, enforcement, effect, event-publication, cleanup and
 disconnect work, the Jobs and worker-presence projectors, the Events projector
 and exhaustion advisories, and the Health projector, deadlines and outbox.
 
-Every connection to a runtime database, the webhook records beside the Auth
-database and the migration and backup connections included, waits for a lock
-another connection holds for its subsystem's `[<subsystem>.storage]
-busy_timeout_ms`, five seconds when unset. A failure is then one of three kinds:
+Runtime subsystems share PostgreSQL. The pool applies the configured
+`[storage] statement_timeout_ms`. A blocked statement can time out and abort
+the transaction. PostgreSQL rolls back uncommitted changes.
 
-- It can pass: the lock is held longer, the database is busy, an I/O was
-  interrupted or failed, or the disk is full. The same work is tried again,
-  indefinitely, with a warning each time: 250 milliseconds after the first
-  failure, doubling up to 30 seconds, or for Health at its next tick (logged at
-  most once a minute while it repeats) and a heartbeat redelivered after five
-  seconds. Durable work stays queued and a projector retries the same batch.
-  Startup waits the same way, logging each failed attempt with the work it was
-  doing: the migrations, and Auth, Jobs, Events and Health startup each retry
-  every step that writes their database, so a server started while any of its
-  databases is locked, or one locked part way through startup, starts once the
-  lock is released. A stop request ends the wait at once. The Auth effect and
-  event-publication loops also stop part way through a pass the lock holds up;
-  what the pass has not committed stays queued for the next start. Once its
-  shutdown has finished, trellis-server waits at most one second for store
-  calls still waiting on a lock, logs a warning with how many there were, and
-  exits; SQLite keeps none of what they had not committed.
+- For transient failures, retry the whole transaction after serialization
+  failures or deadlocks. Keep durable effects queued until publication
+  succeeds. Projectors acknowledge committed work and can resume after restart.
 - It fails the same way on every attempt, such as a constraint violation or a
   value that cannot be decoded, for one item. That item is logged once at
   error with its ID and set aside, and the loop goes on with the next one. An
@@ -161,8 +147,8 @@ busy_timeout_ms`, five seconds when unset. A failure is then one of three kinds:
   previous release" section describes the rule and the Pipeline test that
   checks it. A failure that is not tied to one item, such as a projector's batch
   bookkeeping, is retried and logged at error.
-- The database file is corrupt or not a database. Its subsystem stops, and
-  with it trellis-server, with a message naming that database.
+- A damaged PostgreSQL installation requires operator recovery. Restore a
+  consistent database and its associated JetStream data together.
 
 `Health.Storage` also reports JetStream capacity: the Trellis account's storage
 and memory used and reserved against its limits, the server's from the system
@@ -183,10 +169,12 @@ refused is removed. `trellis storage` and the Console Health page show it.
 `Health.Storage` and the `trellis.storage.bytes`, `trellis.storage.records`, and
 `trellis.storage.oldest.age` gauges (attribute `trellis.data_class`) report each
 class's size, record count, and oldest retained record from JetStream stream
-state and read-only SQLite queries. A stream the process's mode does not create,
-or a database file not on its host, is absent rather than zero. Database size is
-the file plus its write-ahead log; the recorded-events and dead-letter rows are
-estimates of their stored bytes.
+state and read-only PostgreSQL queries. The background sampler polls
+JetStream every 15 seconds. Every five minutes it uses PostgreSQL live row
+estimates, on-disk table sizes and indexed oldest timestamps. The on-demand
+report counts rows and sums recorded event and dead-letter payloads directly.
+A class that cannot be measured may be absent. Platform storage covers its schema. Tenant-specific counts
+and byte estimates come from the tenant's projected rows and payloads.
 
 ## Retention table
 
@@ -203,16 +191,16 @@ estimates of their stored bytes.
 | Failed delivery log (`deadLetterJournal`) | `trellis_consumer_dlq`          | no age or size limit; resolved and dismissed entries purged after 90 days                                                | `[events] dead_letter_retention_days`                       | Dead-letter projection rebuilds, replay (the revision-one record holds the only copy of the original), command idempotency, exhaustion deduplication |
 | Delivery retries (`replayStream`)         | `trellis_consumer_replays`      | 90 days, one envelope per generation                                                                                     | `[events] dead_letter_retention_days`                       | Targeted replay delivery and once-per-generation dispatch                                                                                            |
 
-### SQLite databases
+### PostgreSQL schemas
 
-| Data class (`Health.Storage` name)           | Database          | Default policy                                                                                                                                                                                                                                                                           | Setting                                                                | Depends on it                                                                                                                |
-| -------------------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Event history (`recordedEvents`)             | `events.sqlite`   | 90 days after it was recorded                                                                                                                                                                                                                                                            | `[events] history_retention_days`                                      | `Events.Query`, `Inspect`, `Metrics`, `Diagnostics`                                                                          |
-| Failed deliveries (`deadLetters`)            | `events.sqlite`   | open entries kept; resolved and dismissed entries removed after 90 days unchanged, with their journal records                                                                                                                                                                            | `[events] dead_letter_retention_days`                                  | `DeadLetters.*`, replay and dismiss commands                                                                                 |
-| Jobs database (`jobsDatabase`)               | `jobs.sqlite`     | completed, cancelled, expired, skipped, stale, and dismissed jobs removed 30 days after their last change, with timeline, metadata, lineage, waits, and search entries; error groups and worker registrations unseen for 30 days                                                         | `[jobs] history_retention_days`                                        | Jobs admin queries; `Retry` and `ReplayDLQ` publish the payload from this row                                                |
-| Health database (`healthDatabase`)           | `health.sqlite`   | 30 days of intervals, metric buckets, rejections, and published outbox rows; latest state while the participant is known                                                                                                                                                                 | `[health] history_retention_days`                                      | `Health.*`                                                                                                                   |
-| Sign-in and access database (`authDatabase`) | `platform.sqlite` | expired OAuth artifacts, API reviews, and barriers removed every second; set-aside effects and event publications removed 30 days after they were set aside, in batches of 1,000 every five minutes; security audit, authorization contexts, revocations, and package evidence permanent | none                                                                   | Event verification and audit (authorization contexts are referenced by every recorded event)                                 |
-| Retired and removed service instances        | `platform.sqlite` | the instance, its identity key, and its settings overrides deleted 30 days after it was retired or removed, in batches of 1,000 every five minutes; the principal and a key tombstone (fingerprint and outcome) permanent                                                                | `Auth.InstancePolicy` `retiredRecordDays` (Auth DB, not configuration) | A returning key-file host learns whether its key was removed or retired; audit and authorization contexts name the principal |
+| Data class (`Health.Storage` name)           | Schema             | Default policy                                                                                                                                                                                                                                                                           | Setting                                                                | Depends on it                                                                                                                |
+| -------------------------------------------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Event history (`recordedEvents`)             | `trellis_events`   | 90 days after it was recorded                                                                                                                                                                                                                                                            | `[events] history_retention_days`                                      | `Events.Query`, `Inspect`, `Metrics`, `Diagnostics`                                                                          |
+| Failed deliveries (`deadLetters`)            | `trellis_events`   | open entries kept; resolved and dismissed entries removed after 90 days unchanged, with their journal records                                                                                                                                                                            | `[events] dead_letter_retention_days`                                  | `DeadLetters.*`, replay and dismiss commands                                                                                 |
+| Jobs database (`jobsDatabase`)               | `trellis_jobs`     | completed, cancelled, expired, skipped, stale, and dismissed jobs removed 30 days after their last change, with timeline, metadata, lineage, waits, and search entries; error groups and worker registrations unseen for 30 days                                                         | `[jobs] history_retention_days`                                        | Jobs admin queries; `Retry` and `ReplayDLQ` publish the payload from this row                                                |
+| Health database (`healthDatabase`)           | `trellis_health`   | 30 days of intervals, metric buckets, rejections, and published outbox rows; latest state while the participant is known                                                                                                                                                                 | `[health] history_retention_days`                                      | `Health.*`                                                                                                                   |
+| Sign-in and access database (`authDatabase`) | `trellis_platform` | expired OAuth artifacts, API reviews, and barriers removed every second; set-aside effects and event publications removed 30 days after they were set aside, in batches of 1,000 every five minutes; security audit, authorization contexts, revocations, and package evidence permanent | none                                                                   | Event verification and audit (authorization contexts are referenced by every recorded event)                                 |
+| Retired and removed service instances        | `trellis_platform` | the instance, its identity key, and its settings overrides deleted 30 days after it was retired or removed, in batches of 1,000 every five minutes; the principal and a key tombstone (fingerprint and outcome) permanent                                                                | `Auth.InstancePolicy` `retiredRecordDays` (Auth DB, not configuration) | A returning key-file host learns whether its key was removed or retired; audit and authorization contexts name the principal |
 
 ### Other runtime data
 
@@ -302,7 +290,7 @@ evicting live work:
   `[platform] audit_retention_days` (default `90`). Rows older than the
   retention window are exported in bounded batches to a gzipped JSONL archive
   with a detached Ed25519-signed manifest (covering the archive's SHA-256
-  digest, row count, and keyset range) before being compacted from SQLite.
+  digest, row count, and keyset range) before being compacted from PostgreSQL.
 - **Auth session & idempotency tables**: expired `auth_idempotency_results`,
   `auth_oauth_barriers`, and `auth_portal_sessions` are pruned past expiry;
   retired `auth_session_authorities` and ended `auth_session_attachments` are

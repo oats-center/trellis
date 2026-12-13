@@ -1,0 +1,72 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT owner_contract_id, owner_event_name, resolution AS \"resolution?\",\n                  verification_status AS \"verification_status?\", count(*) AS \"count!\"\n           FROM trellis_events.events\n           WHERE tenant_id = $1 AND ($2::bigint IS NULL OR event_time_ns >= $2)\n           GROUP BY GROUPING SETS ((owner_contract_id,owner_event_name), (resolution), (verification_status))\n           ORDER BY count(*) DESC, owner_contract_id, owner_event_name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_contract_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "owner_contract_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_event_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "owner_event_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "resolution?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "resolution"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "verification_status?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "verification_status"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "e1113365d28ace00060201991502686e001edbe01bc7e582561d84fa107aae20"
+}

@@ -485,9 +485,13 @@ pub(crate) struct RestoreArgs {
     pub(crate) profile: crate::InstallationArgs,
     /// Folder a `trellis-server backup` wrote.
     pub(crate) source: PathBuf,
-    /// Replace an installation with another ID or a `config.toml` that
-    /// can't be loaded, and files outside the installation folder that exist
-    /// with other contents.
+    /// PostgreSQL connection URL to restore into instead of the archived
+    /// config's `[storage] url` (also read from `TRELLIS_STORAGE_URL`).
+    #[arg(long, value_name = "URL")]
+    pub(crate) database_url: Option<String>,
+    /// Replace an installation with another ID, an already-populated
+    /// PostgreSQL database, a `config.toml` that can't be loaded, and files
+    /// outside the installation folder that exist with other contents.
     #[arg(long)]
     pub(crate) force: bool,
     /// Print the result as text or JSON.
@@ -887,10 +891,15 @@ pub(crate) async fn backup(args: BackupArgs) -> miette::Result<()> {
 /// Restores a backup into a stopped or fresh installation folder.
 pub(crate) async fn restore(args: RestoreArgs) -> miette::Result<()> {
     let paths = args.profile.paths(|name| std::env::var_os(name))?;
-    let manifest =
-        trellis_runtime::backup::restore(&args.source, &paths.config, paths.defaults(), args.force)
-            .await
-            .into_diagnostic()?;
+    let manifest = trellis_runtime::backup::restore_with_database_url(
+        &args.source,
+        &paths.config,
+        paths.defaults(),
+        args.force,
+        args.database_url.as_deref(),
+    )
+    .await
+    .into_diagnostic()?;
     let streams = manifest.streams().count();
     if args.format == OutputFormat::Json {
         print_json(&json!({

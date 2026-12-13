@@ -326,9 +326,6 @@ async fn cross_replica_watch_fanout_delivers_projected_events_per_tenant() {
         traceparent: None,
         payload_bytes: b"{}".to_vec(),
         headers_json: "{}".to_owned(),
-        payload_json: Some("{}".to_owned()),
-        payload_text: Some("{}".to_owned()),
-        decode_error: None,
         projected_at: "2026-01-01T00:00:00Z".to_owned(),
     };
 

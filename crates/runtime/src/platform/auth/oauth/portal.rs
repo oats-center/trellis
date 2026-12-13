@@ -233,25 +233,31 @@ impl super::OAuthEngine {
 impl PostgresAuthorizationStore {
     /// Lists active workspace tenants (`tenant_id`, `title`) that `principal_id`
     /// belongs to via active role assignments or direct capabilities.
-    pub(crate) async fn workspace_tenants_for_user(
-        &self,
+    pub(super) async fn workspace_tenants_for_user<'a>(
+        executor: impl sqlx::PgExecutor<'a>,
         principal_id: &str,
         now: i64,
+        tenant_id: Option<&str>,
     ) -> Result<Vec<(String, String)>, AuthError> {
-        let mut conn = self.pool().acquire().await?;
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT t.tenant_id, t.title \
              FROM trellis_platform.tenants t \
              WHERE t.kind = 'workspace' AND t.state = 'active' \
+               AND ($3::text IS NULL OR t.tenant_id = $3) \
                AND ( \
                    EXISTS( \
                        SELECT 1 FROM trellis_platform.role_assignments ra \
-                       WHERE ra.tenant_id = t.tenant_id AND ra.principal_id = $1 \
+                       JOIN trellis_platform.roles r ON r.tenant_id = ra.tenant_id \
+                         AND r.role_id = ra.role_id AND r.identity_generation = ra.role_generation \
+                       WHERE ra.tenant_id = t.tenant_id AND ra.principal_id = $1 AND r.state = 'active' \
                          AND (ra.expires_at IS NULL OR ra.expires_at > $2) \
                    ) \
                    OR EXISTS( \
                        SELECT 1 FROM trellis_platform.direct_capabilities dc \
-                       WHERE dc.tenant_id = t.tenant_id AND dc.principal_id = $1 \
+                       JOIN trellis_platform.capability_identities c \
+                         ON c.tenant_id = dc.capability_tenant_id AND c.capability_id = dc.capability_id \
+                        AND c.identity_generation = dc.capability_generation \
+                       WHERE dc.tenant_id = t.tenant_id AND dc.principal_id = $1 AND c.state = 'active' \
                          AND (dc.expires_at IS NULL OR dc.expires_at > $2) \
                    ) \
                ) \
@@ -259,7 +265,8 @@ impl PostgresAuthorizationStore {
         )
         .bind(principal_id)
         .bind(now)
-        .fetch_all(&mut *conn)
+        .bind(tenant_id)
+        .fetch_all(executor)
         .await?;
         Ok(rows)
     }

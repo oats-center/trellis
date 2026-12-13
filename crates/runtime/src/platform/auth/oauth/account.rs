@@ -201,7 +201,6 @@ async fn action(
 /// Atomically reads and clears the sealed delivery token for a notify-only
 /// password reset flow (#269) so a mail/notification worker can deliver the
 /// reset link once to the user without ever exposing it to the requesting admin.
-#[expect(dead_code)]
 pub(crate) async fn claim_delivery_token(
     storage: &OAuthStorage,
     flow_id: &str,
@@ -214,20 +213,30 @@ pub(crate) async fn claim_delivery_token(
             let flow_id_owned = flow_id_owned.clone();
             Box::pin(async move {
                 let row: Option<Option<Vec<u8>>> = sqlx::query_scalar(
-                    "UPDATE trellis_platform.account_flows \
-                     SET sealed_delivery_token = NULL, version = version + 1 \
+                    "SELECT sealed_delivery_token FROM trellis_platform.account_flows \
                      WHERE flow_id = $1 AND state = 'pending' \
                        AND sealed_delivery_token IS NOT NULL \
                        AND (expires_at IS NULL OR expires_at > $2) \
-                     RETURNING sealed_delivery_token",
+                     FOR UPDATE",
                 )
                 .bind(&flow_id_owned)
                 .bind(now)
                 .fetch_optional(tx.conn())
                 .await?;
-                row.flatten().ok_or(AuthError::NotFound(format!(
-                    "no pending delivery token for account flow {flow_id_owned}"
-                )))
+                let Some(sealed) = row.flatten() else {
+                    return Err(AuthError::NotFound(format!(
+                        "no pending delivery token for account flow {flow_id_owned}"
+                    )));
+                };
+                sqlx::query(
+                    "UPDATE trellis_platform.account_flows \
+                     SET sealed_delivery_token = NULL, version = version + 1 \
+                     WHERE flow_id = $1",
+                )
+                .bind(&flow_id_owned)
+                .execute(tx.conn())
+                .await?;
+                Ok(sealed)
             })
         })
         .await?;

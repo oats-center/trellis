@@ -88,11 +88,15 @@ export type NativeOAuthServer = Readonly<{
 /** Discover only the selected HTTPS origin (literal loopback HTTP is allowed), without redirects. Retained custody never repins from discovery. */
 export async function discoverNativeOAuth(
   origin: string,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; identityKeyId?: string } = {},
 ): Promise<Result<NativeOAuthServer, AuthError>> {
   try {
-    const get = (url: string) =>
+    const get = (url: string, authorizationServer = true) =>
       installationFetch(url, {
+        headers:
+          authorizationServer && options.identityKeyId
+            ? { "Trellis-Identity-Key-Id": options.identityKeyId }
+            : undefined,
         redirect: "error",
         credentials: "omit",
         signal: AbortSignal.any([
@@ -122,7 +126,10 @@ export async function discoverNativeOAuth(
     ) {
       // The Console's address names its sign-in in protected resource
       // metadata (RFC 9728), so people can log in with the address they use.
-      const named = await get(`${issuer}/.well-known/oauth-protected-resource`);
+      const named = await get(
+        `${issuer}/.well-known/oauth-protected-resource`,
+        false,
+      );
       if (!named.ok) throw new AuthError({ reason: "OAuthUnavailable" });
       const resource = resourceSchema.parse(await boundedJson(named));
       if (issuerOf(resource.resource) !== issuer)

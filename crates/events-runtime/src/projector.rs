@@ -357,6 +357,29 @@ async fn persist_message(store: EventsStore, message: jetstream::Message, event:
             let _ = message.ack().await;
             observation.finish("ok");
         }
+        Err(error) if error.is_permanent() => {
+            tracing::error!(
+                %error,
+                subject = %message.subject,
+                stream_sequence = event.stream_sequence,
+                "skipping permanently unprojectable Events message"
+            );
+            if let Err(skip_error) = store.skip_sequence(event.stream_sequence).await {
+                tracing::warn!(
+                    error = %skip_error,
+                    subject = %message.subject,
+                    stream_sequence = event.stream_sequence,
+                    "retrying Events skip after permanent persistence failure"
+                );
+                let _ = message
+                    .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
+                    .await;
+                observation.finish("retry");
+                return;
+            }
+            let _ = message.ack().await;
+            observation.finish("rejected");
+        }
         Err(error) => {
             tracing::warn!(%error, subject = %message.subject, "retrying Events persistence");
             let _ = message
@@ -422,7 +445,6 @@ pub(crate) async fn project_message_inner(
         .as_deref()
         .and_then(trace_id_from_traceparent)
         .map(str::to_string);
-    let (payload_json, payload_text, decode_error) = decode_payload(&message.payload);
     let (owner_contract_id, owner_event_name) = publisher
         .as_ref()
         .map(|publisher| {
@@ -471,9 +493,6 @@ pub(crate) async fn project_message_inner(
         traceparent,
         payload_bytes: message.payload.to_vec(),
         headers_json: headers.to_string(),
-        payload_json,
-        payload_text,
-        decode_error,
         projected_at: now_timestamp_string(),
     })
 }
@@ -615,18 +634,6 @@ fn classify_rejection(error: &str) -> &'static str {
         "missing-session"
     } else {
         "invalid-signature"
-    }
-}
-
-fn decode_payload(payload: &[u8]) -> (Option<String>, Option<String>, Option<String>) {
-    match std::str::from_utf8(payload) {
-        Ok(text) => {
-            let payload_json = serde_json::from_str::<Value>(text)
-                .ok()
-                .map(|value| value.to_string());
-            (payload_json, Some(text.to_string()), None)
-        }
-        Err(error) => (None, None, Some(error.to_string())),
     }
 }
 

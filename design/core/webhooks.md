@@ -51,12 +51,19 @@ an endpoint goes through four steps:
 
 Each endpoint has a **mode** that decides when Trellis answers the sender:
 
-- **`async`** runs the standard verifiers, stores the request, and answers 2xx.
-  The decide handler and delivery happen afterwards, so nothing is lost while
-  the service is down.
+- **`async`** runs the standard verifiers and requires both a PostgreSQL
+  attempt and a retained JetStream request before answering 2xx. The worker
+  runs any service decision and publishes accepted deliveries as events.
+  If PostgreSQL refuses the final update, the worker stores the verdict in
+  the deduplication bucket and requests redelivery. The next worker repairs
+  the pending attempt from that receipt before acknowledging intake. It
+  skips verification, service decisions and publication during repair.
 - **`sync`** also waits for the decide handler and for the event to be stored
   before it answers. Handshakes, and senders that read the response body, need
   this mode.
+
+Intake returns 503 when the owning workspace lacks an event publisher. A
+publisher for a different NATS account cannot serve that workspace.
 
 In both modes a request that fails a standard verifier gets 401, so a wrong
 secret shows at the sender instead of hiding behind a 2xx. The refused request
@@ -379,11 +386,12 @@ previous matched before the change.
    `address`), then removes the credential.
 2. Trellis runs `hmac`. A failure gets 401, and the request is kept as a
    refused `sync` request is.
-3. Trellis writes the request to the intake stream and waits until NATS
+3. Trellis commits the pending delivery attempt to PostgreSQL, then
+   writes the request to the intake stream and waits until NATS
    JetStream confirms the write. The intake stream is a JetStream stream, one per
    deployment, that holds each request's method, URL, headers without the
    credential, body, client address, receive time, and intake verdicts.
-4. Trellis answers the declared status, or 503 if the write failed.
+4. Trellis answers the declared status, or 503 if either write failed.
 5. A worker reads the request back, checks `hmac` again under the secrets in
    force, runs the decide handler, and checks for duplicates. A request that
    passes becomes a `Received` event.

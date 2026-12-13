@@ -146,16 +146,19 @@ fn to_i64(value: u64) -> Result<i64, AuthError> {
 
 pub(super) async fn capability_with_tenant(
     conn: &mut PgConnection,
+    workspace: Option<&str>,
     capability_id: &str,
 ) -> Result<(String, CapabilityAuthority), AuthError> {
     let row: Option<(String, i64, i64)> = sqlx::query_as(
         "SELECT tenant_id, identity_generation, consent_revision \
          FROM trellis_platform.capability_identities \
          WHERE capability_id = $1 AND state = 'active' \
+           AND ($2::text IS NULL OR tenant_id IN ($2, 'system')) \
          ORDER BY (tenant_id = 'system') DESC, tenant_id ASC \
          LIMIT 1",
     )
     .bind(capability_id)
+    .bind(workspace)
     .fetch_optional(conn)
     .await?;
     let (tenant_id, generation, consent_revision) =
@@ -174,7 +177,7 @@ pub(super) async fn capability(
     conn: &mut PgConnection,
     capability_id: &str,
 ) -> Result<CapabilityAuthority, AuthError> {
-    Ok(capability_with_tenant(conn, capability_id).await?.1)
+    Ok(capability_with_tenant(conn, None, capability_id).await?.1)
 }
 
 pub(super) async fn role_with_tenant(
@@ -210,14 +213,24 @@ pub(super) async fn current_members(
     conn: &mut PgConnection,
     id: &str,
 ) -> Result<Option<Vec<String>>, AuthError> {
+    current_members_in(conn, id, None).await
+}
+
+async fn current_members_in(
+    conn: &mut PgConnection,
+    id: &str,
+    workspace: Option<&str>,
+) -> Result<Option<Vec<String>>, AuthError> {
     let row: Option<(String, Vec<String>)> = sqlx::query_as(
         "SELECT tenant_id, member_capability_ids \
          FROM trellis_platform.capability_identities \
          WHERE capability_id = $1 AND state = 'active' AND kind = 'group' \
+           AND ($2::text IS NULL OR tenant_id IN ($2, 'system')) \
          ORDER BY (tenant_id = 'system') DESC, tenant_id ASC \
          LIMIT 1",
     )
     .bind(id)
+    .bind(workspace)
     .fetch_optional(&mut *conn)
     .await?;
     let Some((tenant_id, member_ids)) = row else {
@@ -468,6 +481,11 @@ pub(super) async fn evaluate(
         now,
     )
     .await?;
+    let workspace = root
+        .native
+        .as_ref()
+        .map(|instance| instance.tenant_id.clone());
+    let workspace = workspace.as_deref();
     let mut result = Evaluation {
         principal_id: root.principal_id,
         principal_kind: root.principal_kind,
@@ -493,16 +511,17 @@ pub(super) async fn evaluate(
         .collect();
     let mut apis = BTreeMap::new();
     for selected in selected {
-        let current = match capability(conn, &selected).await {
-            Ok(value) => Some(value),
+        let current = match capability_with_tenant(conn, workspace, &selected).await {
+            Ok((_, value)) => Some(value),
             Err(AuthError::NotFound(_)) => None,
             Err(error) => return Err(error),
         };
         let is_required = required.contains(&selected);
         let consent_deadline = root.consent_deadlines.get(&selected).copied();
-        if let (Some(current), Some(members)) =
-            (current.as_ref(), current_members(conn, &selected).await?)
-        {
+        if let (Some(current), Some(members)) = (
+            current.as_ref(),
+            current_members_in(conn, &selected, workspace).await?,
+        ) {
             // A group stands for its current members. Approval covers the
             // group's `grants` wording, exactly as for a capability.
             let consented = if root
@@ -517,7 +536,7 @@ pub(super) async fn evaluate(
             let mut granted = 0;
             for member in &consented {
                 if let Some(entitlement) = entitled.get(member) {
-                    let member_cap = capability(conn, member).await?;
+                    let (_, member_cap) = capability_with_tenant(conn, workspace, member).await?;
                     grant(
                         conn,
                         &mut result,
@@ -566,7 +585,7 @@ pub(super) async fn evaluate(
             "SELECT a.api_id, a.generation, a.accepted_revision, s.snapshot_digest \
              FROM trellis_platform.accepted_apis a \
              JOIN trellis_platform.api_verification_snapshots s \
-               ON s.tenant_id = a.tenant_id \
+               ON s.tenant_id = a.tenant_id AND s.source_digest IS NULL \
               AND s.api_id = a.api_id \
               AND s.generation = a.generation \
               AND s.accepted_revision = a.accepted_revision \
@@ -575,11 +594,13 @@ pub(super) async fn evaluate(
                   WHERE is_current = TRUE \
               ) \
              WHERE a.api_id = $1 AND a.generation = $2 \
+               AND ($3::text IS NULL OR a.tenant_id IN ($3, 'system')) \
              ORDER BY (a.tenant_id = 'system') DESC, a.tenant_id ASC \
              LIMIT 1",
         )
         .bind(&provider.api_id)
         .bind(to_i64(provider.generation.get())?)
+        .bind(workspace)
         .fetch_optional(&mut *conn)
         .await?;
         let (api_id, generation, accepted_revision, catalog_snapshot_digest) =
@@ -635,7 +656,7 @@ async fn grant(
          JOIN trellis_platform.accepted_apis a \
            ON a.tenant_id = c.tenant_id AND a.api_id = c.api_id \
          JOIN trellis_platform.api_verification_snapshots s \
-           ON s.tenant_id = a.tenant_id \
+           ON s.tenant_id = a.tenant_id AND s.source_digest IS NULL \
           AND s.api_id = a.api_id \
           AND s.generation = a.generation \
           AND s.accepted_revision = a.accepted_revision \
@@ -644,10 +665,17 @@ async fn grant(
               WHERE is_current = TRUE \
           ) \
          WHERE c.capability_id = $1 AND c.state = 'active' \
+           AND ($2::text IS NULL OR c.tenant_id IN ($2, 'system')) \
          ORDER BY (c.tenant_id = 'system') DESC, c.tenant_id ASC \
          LIMIT 1",
     )
     .bind(id)
+    .bind(
+        result
+            .native
+            .as_ref()
+            .map(|instance| instance.tenant_id.as_str()),
+    )
     .fetch_one(conn)
     .await?;
     let api = AuthorityApi {
@@ -672,6 +700,16 @@ pub(super) async fn apply_policy_in_transaction(
     identity: &Mutation,
     mutation: &PolicyMutation,
     now: i64,
+) -> Result<u64, AuthError> {
+    apply_workspace_policy(tx, identity, mutation, now, DEFAULT_TENANT_ID).await
+}
+
+pub(super) async fn apply_workspace_policy(
+    tx: &mut PgTx<'_>,
+    identity: &Mutation,
+    mutation: &PolicyMutation,
+    now: i64,
+    workspace: &str,
 ) -> Result<u64, AuthError> {
     let required = match mutation {
         PolicyMutation::ClientState { .. } => Some(Administration::ManageClients),
@@ -712,7 +750,7 @@ pub(super) async fn apply_policy_in_transaction(
         involved.iter().map(String::as_str),
     )
     .await?;
-    let (scope, revision) = apply_policy(tx, mutation, now).await?;
+    let (scope, revision) = apply_policy(tx, mutation, now, workspace).await?;
     PostgresAuthorizationStore::policy_changed(tx, &scope, now).await?;
     tx.mark_work_queued();
     Ok(revision)
@@ -744,10 +782,11 @@ fn already_held(
     }
 }
 
-pub(super) async fn apply_policy(
+async fn apply_policy(
     tx: &mut PgTx<'_>,
     mutation: &PolicyMutation,
     now: i64,
+    workspace: &str,
 ) -> Result<(EnforcementScope, u64), AuthError> {
     match mutation {
         PolicyMutation::RolePut {
@@ -768,7 +807,8 @@ pub(super) async fn apply_policy(
             let mut cap_refs = Vec::new();
             let mut cap_ids = Vec::new();
             for name in capabilities.iter().collect::<BTreeSet<_>>() {
-                let (cap_tenant_id, cap) = capability_with_tenant(tx.conn(), name).await?;
+                let (cap_tenant_id, cap) =
+                    capability_with_tenant(tx.conn(), Some(workspace), name).await?;
                 cap_refs.push(RoleCapabilityRef {
                     tenant_id: cap_tenant_id,
                     capability_id: name.clone(),
@@ -778,9 +818,10 @@ pub(super) async fn apply_policy(
             }
             let caps_json = serde_json::to_value(&cap_refs)?;
 
-            let current = role(tx.conn(), role_id).await;
+            let current = role_with_tenant(tx.conn(), role_id).await;
             match current {
-                Ok((generation, revision)) if revision == *expected_revision => {
+                Ok((owner, _, _)) if owner != workspace => return Err(AuthError::Denied),
+                Ok((_, generation, revision)) if revision == *expected_revision => {
                     sqlx::query(
                         "UPDATE trellis_platform.roles \
                          SET title = $1, description = $2, revision = revision + 1, \
@@ -813,7 +854,7 @@ pub(super) async fn apply_policy(
                     )
                     .bind(role_id)
                     .bind(generation)
-                    .bind(DEFAULT_TENANT_ID)
+                    .bind(workspace)
                     .bind(title)
                     .bind(description)
                     .bind(now)
@@ -969,7 +1010,8 @@ pub(super) async fn apply_policy(
             if expires_at.is_some_and(|deadline| deadline <= now) {
                 return Err(AuthError::Invalid("expired grant".into()));
             }
-            let (cap_tenant_id, cap) = capability_with_tenant(tx.conn(), capability_id).await?;
+            let (cap_tenant_id, cap) =
+                capability_with_tenant(tx.conn(), Some(workspace), capability_id).await?;
             if capability_id == super::deployments::SELF_HEALTH_CAPABILITY {
                 let native: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM trellis_platform.principals \
@@ -983,7 +1025,7 @@ pub(super) async fn apply_policy(
                 }
                 super::deployments::native_health_capability(tx.conn()).await?;
             }
-            let grant_tenant_id = DEFAULT_TENANT_ID;
+            let grant_tenant_id = workspace;
             let saved: Option<(i64, Option<i64>)> = sqlx::query_as(
                 "SELECT revision, expires_at \
                  FROM trellis_platform.direct_capabilities \
@@ -1045,30 +1087,33 @@ pub(super) async fn apply_policy(
             capability_id,
             expected_revision,
         } => {
-            let (cap_tenant_id, cap) = capability_with_tenant(tx.conn(), capability_id).await?;
+            let (cap_tenant_id, cap) =
+                capability_with_tenant(tx.conn(), Some(workspace), capability_id).await?;
             let deleted = sqlx::query(
                 "DELETE FROM trellis_platform.direct_capabilities \
                  WHERE principal_id = $1 AND capability_tenant_id = $2 \
                    AND capability_id = $3 AND capability_generation = $4 \
-                   AND revision = $5",
+                   AND revision = $5 AND tenant_id = $6",
             )
             .bind(principal_id)
             .bind(&cap_tenant_id)
             .bind(capability_id)
             .bind(to_i64(cap.identity_generation.get())?)
             .bind(to_i64(*expected_revision)?)
+            .bind(workspace)
             .execute(tx.conn())
             .await?;
             if deleted.rows_affected() != 1 {
                 let granted: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM trellis_platform.direct_capabilities \
                      WHERE principal_id = $1 AND capability_tenant_id = $2 \
-                       AND capability_id = $3 AND capability_generation = $4)",
+                       AND capability_id = $3 AND capability_generation = $4 AND tenant_id = $5)",
                 )
                 .bind(principal_id)
                 .bind(&cap_tenant_id)
                 .bind(capability_id)
                 .bind(to_i64(cap.identity_generation.get())?)
+                .bind(workspace)
                 .fetch_one(tx.conn())
                 .await?;
                 let target = format!("grant of capability {capability_id} to {principal_id}");

@@ -604,6 +604,13 @@ export async function acquireOperation(
   )
     return null;
 
+  // An interrupted staged upload needs new bytes and a freshly verified
+  // caller. Leave the invalid attempt available for Start or cancellation.
+  const upload = !durable.cancelRequestedAt && durable.uploadState;
+  if (upload && upload.state === "invalid") return null;
+  const restart =
+    upload && (upload.state === "pending" || upload.state === "uploading");
+
   const existing = await resolveOperation(rt, durable.invocationId);
   if (!existing || existing.revision !== durable.revision) return null;
   // Supersede any prior local execution before taking a new epoch so an
@@ -619,7 +626,15 @@ export async function acquireOperation(
   runtime.ownerInstanceId = rt.operationOwnerId;
   runtime.ownerConnectionId = rt.operationConnectionId;
   runtime.ownerEpoch = durable.ownerEpoch + 1;
-  runtime.leaseExpiresAt = new Date(Date.now() + 30_000).toISOString();
+  if (restart) {
+    const now = new Date().toISOString();
+    runtime.uploadState = { stagingKey: upload.stagingKey, state: "invalid" };
+    runtime.leaseExpiresAt = now;
+    runtime.snapshot = { ...runtime.snapshot, updatedAt: now };
+    delete runtime.snapshot.transfer;
+  } else {
+    runtime.leaseExpiresAt = new Date(Date.now() + 30_000).toISOString();
+  }
   try {
     await rt.host.saveOperationRecord(runtime);
   } catch (cause) {
@@ -632,6 +647,12 @@ export async function acquireOperation(
     if (rt.operations.get(runtime.id) === runtime) {
       rt.operations.delete(runtime.id);
     }
+    return null;
+  }
+  if (restart) {
+    const previous = rt.activeOperationFences.get(runtime.id);
+    if (previous && previous.ownerEpoch < runtime.ownerEpoch)
+      rt.releaseOperationFence(runtime.id, previous);
     return null;
   }
   runtime.reclaimed = true;

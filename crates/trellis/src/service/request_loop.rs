@@ -947,6 +947,22 @@ pub(crate) enum DispatchResponse {
 }
 
 impl HandlerResponse {
+    pub(crate) fn into_frames(self) -> Result<Vec<Bytes>, ServerError> {
+        match self {
+            Self::Frames(frames) => Ok(frames),
+            Self::Error(payload) => Ok(vec![payload]),
+            Self::LivePrepared(_) => Err(ServerError::Internal(
+                "a live response requires a live owner and cannot be collected".to_owned(),
+            )),
+        }
+    }
+
+    pub(crate) fn into_first_frame(self, subject: &str) -> Result<Bytes, ServerError> {
+        self.into_frames()?.into_iter().next().ok_or_else(|| {
+            ServerError::Internal(format!("handler for '{subject}' returned no response"))
+        })
+    }
+
     /// Whether this response is a unary RPC for the server duration family.
     ///
     /// Stream, Live and live responses have their own lifetimes and must never

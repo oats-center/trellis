@@ -31,11 +31,11 @@ source "$root/scripts/lib/tmpdir.sh"
 fast_jobs=(lint clippy rust typescript-checks typescript-tests testkit-tests demos examples browser)
 heavy_jobs=(rust-testkit typescript-testkit upgrade images)
 
-# Packages are built once per runner; staged local jobs share one build.
+# Staged local jobs and CI consumers share the package producer’s build.
 # Every job that uses them first makes a worktree resolve its own packages.
 build_packages() {
   node ts/tools/link_checkout_modules.ts
-  [[ -n "${TRELLIS_TEST_STAGED:-}" ]] || npm run build:packages
+  [[ -n "${TRELLIS_TEST_STAGED:-}" || "${TRELLIS_PACKAGES_READY:-}" == 1 ]] || npm run build:packages
 }
 
 # The native CLI and server archives, one per binary with its checksum, that
@@ -88,6 +88,7 @@ job_lint() {
   each \
     "cargo fmt --manifest-path Cargo.toml --all --check" \
     "cargo deny check" \
+    "cargo metadata --locked --manifest-path benchmarks/runtime/native/Cargo.toml --format-version 1 > /dev/null" \
     "npm exec -- prettier $ignores --check ts/packages ts/tools" \
     "node docs/scripts/build_llms_full.ts --check"
 }
@@ -109,18 +110,29 @@ job_clippy() {
 
 # The integration fixture helpers, the health_watch example and the testkit
 # test binaries, built into target/debug for the jobs that run them.
-job_build_fixtures() {
+job_build_fixtures() (
+  local work name executable live=
+  local dest="${1:-$root/target/debug}"
   mkdir -p "$temp"
+  work="$(mktemp -d "$temp/fixtures.XXXXXXXX")"
+  trap 'rm -rf -- "$work"' EXIT
   CARGO_TARGET_DIR="$root/target" cargo build --bins --example health_watch --message-format=json-render-diagnostics \
     --manifest-path integration/fixtures/runtime/Cargo.toml \
     --config "patch.crates-io.trellis-rs.path=\"$root/crates/trellis\"" \
     --config "patch.crates-io.trellis-protocol.path=\"$root/crates/protocol\"" \
-    --config "patch.crates-io.trellis-models.path=\"$root/crates/models\"" > "$temp/runtime-fixtures.json"
+    --config "patch.crates-io.trellis-models.path=\"$root/crates/models\"" > "$work/runtime.json"
+  # Parse before copying. A failing process substitution would leave the
+  # loop successful even when Cargo's output was truncated.
+  jq -r 'select(.executable != null and .target.kind == ["bin"]) | .executable' \
+    "$work/runtime.json" > "$work/bins"
+  [[ -s "$work/bins" ]] || { echo "no runtime fixtures built" >&2; exit 1; }
   if [[ -n "${1:-}" ]]; then
-    mkdir -p "$1"
+    mkdir -p "$dest/fixtures" "$dest/examples"
     while IFS= read -r executable; do
-      cp "$executable" "$1/"
-    done < <(jq -r 'select(.executable != null and .target.kind == ["bin"]) | .executable' "$temp/runtime-fixtures.json")
+      cp "$executable" "$dest/fixtures/"
+    done < "$work/bins"
+    executable="$(jq -r 'select(.executable != null and .target.kind == ["example"] and .target.name == "health_watch") | .executable' "$work/runtime.json")"
+    cp "$executable" "$dest/examples/health_watch"
   fi
   CARGO_TARGET_DIR="$root/target" cargo test --no-run \
     --manifest-path integration/fixtures/testkit/Cargo.toml \
@@ -129,22 +141,23 @@ job_build_fixtures() {
     --config "patch.crates-io.trellis-rs.path=\"$root/crates/trellis\"" \
     --config "patch.crates-io.trellis-testkit.path=\"$root/crates/trellis-testkit\"" \
     --tests \
-    --message-format=json > "$temp/testkit-tests.json"
-  mkdir -p target/debug/testkit-tests
-  local name executable
-  while read -r name executable; do
+    --message-format=json > "$work/testkit.json"
+  jq -r 'select(.executable != null and .target.kind[0] == "test") |
+    [.target.name, .executable] | @tsv' "$work/testkit.json" > "$work/tests"
+  mkdir -p "$dest/testkit-tests"
+  while IFS=$'\t' read -r name executable; do
     if [[ "$name" == live ]]; then
-      cp "$executable" target/debug/trellis-testkit-live
+      live="$executable"
     else
-      cp "$executable" "target/debug/testkit-tests/$name"
+      cp "$executable" "$dest/testkit-tests/$name"
     fi
-  done < <(jq -r 'select(.executable != null and .target.kind[0] == "test") |
-    "\(.target.name) \(.executable)"' "$temp/testkit-tests.json")
-  [[ -x target/debug/trellis-testkit-live ]] || {
+  done < "$work/tests"
+  [[ -x "$live" ]] || {
     echo "failed to locate the testkit live test binary" >&2
     exit 1
   }
-}
+  cp "$live" "$dest/trellis-testkit-live"
+)
 
 # CI installs the current stable Rust; another local compiler can pass lints
 # that CI rejects, or the reverse. This warns rather than fails: the repository
@@ -410,9 +423,9 @@ job_images() {
 }
 
 job_prepare_tests() {
-  local staged="${1:-$root/target/debug}"
+  local staged="${1:-$root/target/check-bin}"
   cargo build -p trellis-cli --bin trellis -p trellis-server --bin trellis-server
-  job_build_fixtures "$staged/fixtures"
+  job_build_fixtures "$staged"
   TRELLIS_TEST_EVENTS_BIN="$staged/fixtures/events" TRELLIS_TEST_STAGED=1 TRELLIS_TEST_BUILD_ONLY=1 bash scripts/run-rust-tests.sh
 }
 
@@ -453,9 +466,7 @@ bash "$root/scripts/check.sh" prepare-tests "$staged" > "$logs/build.log" 2>&1 \
   || { echo "build failed; see $logs/build.log" >&2; exit 1; }
 # The jobs run copies, as CI jobs run the producer's executables: the rust job
 # still builds into target/debug and re-links what it finds stale there.
-cp target/debug/trellis target/debug/trellis-server target/debug/trellis-testkit-live "$staged/"
-cp target/debug/examples/health_watch "$staged/examples/"
-cp -R target/debug/testkit-tests "$staged/"
+cp target/debug/trellis target/debug/trellis-server "$staged/"
 export TRELLIS_TEST_CLI_BIN="$staged/trellis" TRELLIS_TEST_SERVER_BIN="$staged/trellis-server"
 export TRELLIS_TEST_EVENTS_BIN="$staged/fixtures/events" TRELLIS_TEST_FIXTURE_BIN_DIR="$staged/fixtures"
 export TRELLIS_TESTKIT_LIVE_BIN="$staged/trellis-testkit-live" TRELLIS_TESTKIT_TESTS_DIR="$staged/testkit-tests"

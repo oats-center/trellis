@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT EXISTS (\n            SELECT 1 FROM trellis_jobs.jobs_projection\n            WHERE tenant_id = $1 AND service = $2 AND job_type = $3\n              AND state IN ('pending', 'active', 'retry') AND trigger_kind = 'schedule'\n        ) OR EXISTS (\n            SELECT 1 FROM trellis_jobs.pending_schedule_publishes\n            WHERE tenant_id = $1 AND deployment_id = $4 AND job_type = $3\n        ) AS \"active!\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "active!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a7bff24caeeb18aed82f3d584c8ed21fdb3bdd54979d0cde02341beeeae8a161"
+}

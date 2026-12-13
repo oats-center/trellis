@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH overrides AS (SELECT * FROM unnest($2::text[], $3::bigint[]) AS o(id, cutoff)),\n             due AS (\n                 SELECT a.attempt_id FROM trellis_webhooks.webhook_attempts a\n                 LEFT JOIN overrides o ON o.id = a.deployment_id\n                 WHERE a.tenant_id = $1 AND a.outcome = 'pending'\n                   AND a.received_at < $4 AND a.received_at < COALESCE(o.cutoff, $5)\n                 ORDER BY a.received_at LIMIT 10000 FOR UPDATE OF a SKIP LOCKED\n             )\n             UPDATE trellis_webhooks.webhook_attempts a\n             SET outcome = 'expired', stream_sequence = NULL, claimed_until = NULL, updated_at = $6\n             FROM due WHERE a.tenant_id = $1 AND a.attempt_id = due.attempt_id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "Int8Array",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f258244475a96bcd6043dcda1584251540d314425a1d14c6e7be73e6ec0d5a14"
+}

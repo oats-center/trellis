@@ -432,6 +432,77 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
             .items
             .remove(0)
     };
+    // Only the staging workspace delegates inspection of its KV bucket.
+    sqlx::query(
+        "INSERT INTO trellis_platform.tenants (tenant_id, kind, title, created_at, updated_at)
+         VALUES ('staging', 'workspace', 'Staging', $1, $1)",
+    )
+    .bind(NOW)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let inspect = super::super::PolicyMutation::CapabilityGrant {
+        principal_id: f.principal.clone(),
+        capability_id: Administration::InspectResourceData
+            .capability_id()
+            .to_owned(),
+        expected_revision: 0,
+        expires_at: None,
+    };
+    let grant = mutation(&f.admin, &inspect);
+    store
+        .transaction("grant_inspection", |tx| {
+            let (grant, inspect) = (&grant, &inspect);
+            Box::pin(async move {
+                super::super::policy::apply_workspace_policy(tx, grant, inspect, NOW, "staging")
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+    let resource_id = URL_SAFE_NO_PAD.encode([27; 32]);
+    sqlx::query(
+        "INSERT INTO trellis_platform.resources
+         (tenant_id, resource_id, allocation_id, owner_kind, owner_id, kind, local_name,
+          commitment_json, physical_id, state, binding_revision, revision, created_at, updated_at)
+         VALUES ('staging', $1, 'allocation', 'user', $2, 'kv', 'notes', '{}', 'UNRELATED',
+                 'ready', 1, 1, $3, $3)",
+    )
+    .bind(&resource_id)
+    .bind(&f.principal)
+    .bind(NOW)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let entry = AuthResourceEntryGetRequest {
+        tenant_id: None,
+        resource_id: resource_id.into(),
+        key: "untouched".into(),
+        extra: Default::default(),
+    };
+    let staging = Arc::new(store.for_tenant("staging"));
+    let list = AuthResourceEntriesListRequest {
+        resource_id: entry.resource_id.clone(),
+        tenant_id: None,
+        prefix: None,
+        cursor: None,
+        limit: None,
+        extra: Default::default(),
+    };
+    let entries =
+        super::super::resource_inspector::list_entries(&staging, &nats, &f.principal, &list)
+            .await
+            .unwrap();
+    assert_eq!(entries.items[0].key, "untouched");
+    let value = super::super::resource_inspector::get_entry(&staging, &nats, &f.principal, &entry)
+        .await
+        .unwrap();
+    assert_eq!(value.text.as_deref(), Some("unrelated-data"));
+    assert!(matches!(
+        super::super::resource_inspector::get_entry(&store, &nats, &f.principal, &entry).await,
+        Err(AuthError::Denied)
+    ));
+
     let detached_query = AuthResourcesListRequest {
         state: Some(AuthResourceState::Detached),
         ..query.clone()
@@ -1090,7 +1161,7 @@ async fn removal_during_operation_storage_preparation_leaves_no_storage_behind()
         async move {
             for _ in 0..32 {
                 if let Ok(0) = store
-                    .process_effects(material, revocations, nats, nats, now)
+                    .process_effects(material, revocations, nats, nats, None, now)
                     .await
                 {
                     return;

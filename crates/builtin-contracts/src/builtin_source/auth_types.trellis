@@ -928,6 +928,14 @@ model AuthAccountFlowRequested {
   tenantId?: AuthTenantId;
   expiresAt: timestamp;
 }
+model AuthAccountFlowClaimRequest {
+  /// The flow ID from `AccountFlow.Requested`.
+  flowId: string;
+}
+model AuthAccountFlowClaimResponse {
+  /// One-time bearer token for completing the account flow on the Portal.
+  token: string;
+}
 model AuthPasswordResetCreateRequest {
   userId: ulid;
   tenantId?: AuthTenantId;

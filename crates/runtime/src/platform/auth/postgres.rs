@@ -306,7 +306,8 @@ struct SealedBlob {
     ciphertext: String,
 }
 
-pub(crate) struct SealKeyring {
+struct SealKeyring {
+    stamp: Option<(std::time::SystemTime, u64)>,
     primary_key_id: String,
     primary: LessSafeKey,
     previous: Vec<(String, LessSafeKey)>,
@@ -329,6 +330,7 @@ impl SealKeyring {
             previous.push((storage_key_id(bytes), key));
         }
         Ok(Self {
+            stamp: None,
             primary_key_id,
             primary,
             previous,
@@ -378,9 +380,12 @@ impl SealKeyring {
             .decode(&blob.ciphertext)
             .map_err(|_| AuthError::Unavailable)?;
         let associated = format!("{kind}:{key}");
-        for (_, candidate) in std::iter::once((&self.primary_key_id, &self.primary))
+        for (id, candidate) in std::iter::once((&self.primary_key_id, &self.primary))
             .chain(self.previous.iter().map(|(id, k)| (id, k)))
         {
+            if blob.key_id.as_ref().is_some_and(|expected| expected != id) {
+                continue;
+            }
             let mut buf = ciphertext.clone();
             if let Ok(plain) = candidate.open_in_place(
                 Nonce::assume_unique_for_key(nonce),
@@ -399,9 +404,116 @@ pub(crate) fn storage_key_id(key: &[u8; 32]) -> String {
     URL_SAFE_NO_PAD.encode(&digest[..16])
 }
 
+fn file_stamp_from_metadata(meta: &std::fs::Metadata) -> Option<(std::time::SystemTime, u64)> {
+    let modified = meta.modified().ok()?;
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let id = meta.len();
+    Some((modified, id))
+}
+
+/// OAuth artifacts and platform secrets follow the same atomic key-file
+/// replacements. Serialize reloads so a slow reader cannot reinstall an old key.
+#[derive(Clone)]
+pub(crate) struct StorageKeys {
+    ring: Arc<RwLock<SealKeyring>>,
+    pub(super) path: Option<std::path::PathBuf>,
+}
+
+impl StorageKeys {
+    pub(super) fn new(primary: &[u8; 32], previous: &[[u8; 32]]) -> Result<Self, AuthError> {
+        Ok(Self {
+            ring: Arc::new(RwLock::new(SealKeyring::new(primary, previous)?)),
+            path: None,
+        })
+    }
+
+    fn current(&self) -> Result<std::sync::RwLockReadGuard<'_, SealKeyring>, AuthError> {
+        let ring = self.ring.read().map_err(|_| AuthError::Unavailable)?;
+        let Some(path) = &self.path else {
+            return Ok(ring);
+        };
+        let stamp = std::fs::metadata(path)
+            .ok()
+            .and_then(|meta| file_stamp_from_metadata(&meta))
+            .ok_or(AuthError::Unavailable)?;
+        if ring.stamp == Some(stamp) {
+            return Ok(ring);
+        }
+        drop(ring);
+        {
+            use std::io::Read as _;
+            let mut ring = self.ring.write().map_err(|_| AuthError::Unavailable)?;
+            let mut file = std::fs::File::open(path).map_err(|_| AuthError::Unavailable)?;
+            let stamp = file
+                .metadata()
+                .ok()
+                .and_then(|meta| file_stamp_from_metadata(&meta))
+                .ok_or(AuthError::Unavailable)?;
+            if ring.stamp != Some(stamp) {
+                let mut raw = String::new();
+                file.read_to_string(&mut raw)
+                    .map_err(|_| AuthError::Unavailable)?;
+                let secrets: crate::config::Secrets =
+                    toml::from_str(&raw).map_err(|_| AuthError::Unavailable)?;
+                let decode = |key: &str| {
+                    decode_custody_key(key, "oauth_storage_key").map_err(|_| AuthError::Unavailable)
+                };
+                let primary = decode(
+                    secrets
+                        .oauth_storage_key
+                        .as_deref()
+                        .ok_or(AuthError::Unavailable)?,
+                )?;
+                let previous = secrets
+                    .previous_oauth_storage_keys
+                    .iter()
+                    .map(|key| decode(key))
+                    .collect::<Result<Vec<_>, _>>()?;
+                *ring = SealKeyring::new(&primary, &previous)?;
+                ring.stamp = Some(stamp);
+            }
+        }
+        self.ring.read().map_err(|_| AuthError::Unavailable)
+    }
+
+    pub(super) fn primary_key_id(&self) -> Result<String, AuthError> {
+        Ok(self.current()?.primary_key_id.clone())
+    }
+
+    pub(super) fn seal(
+        &self,
+        kind: &str,
+        key: &str,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, AuthError> {
+        self.current()?.seal_bytes(kind, key, plaintext)
+    }
+
+    pub(super) fn unseal(
+        &self,
+        kind: &str,
+        key: &str,
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, AuthError> {
+        // In-flight transactions may still see ciphertext from before retirement.
+        let ring = self.ring.read().map_err(|_| AuthError::Unavailable)?;
+        match ring.unseal_bytes(kind, key, sealed) {
+            Err(AuthError::Unavailable) if self.path.is_some() => {
+                drop(ring);
+                self.current()?.unseal_bytes(kind, key, sealed)
+            }
+            result => result,
+        }
+    }
+}
+
 struct SharedState {
     signer: SigningKey,
-    keyring: RwLock<SealKeyring>,
     current_key: Mutex<Option<(String, SigningKey)>>,
     client_origins: RwLock<Arc<BTreeSet<String>>>,
     work_signal: tokio::sync::watch::Sender<u64>,
@@ -421,6 +533,7 @@ pub(crate) struct PostgresAuthorizationStore {
     pool: PgPool,
     tenant_id: String,
     shared: Arc<SharedState>,
+    pub(super) keys: StorageKeys,
     pub(crate) settings: AuthSettings,
 }
 
@@ -506,9 +619,12 @@ impl PostgresAuthorizationStore {
             enforcement_page_size: 128,
             jetstream_replicas: config.jetstream_replicas(),
         };
-        Self::from_pool_with_keys(pool, signer, storage_key, &previous_keys, settings)
-            .await
-            .map_err(|error| RuntimeError::Platform(error.to_string()))
+        let mut store =
+            Self::from_pool_with_keys(pool, signer, storage_key, &previous_keys, settings)
+                .await
+                .map_err(|error| RuntimeError::Platform(error.to_string()))?;
+        store.keys.path.clone_from(&config.secrets_path);
+        Ok(store)
     }
 
     /// Constructs a store from an already-migrated `PgPool`, initial issuer signer, and settings
@@ -551,11 +667,10 @@ impl PostgresAuthorizationStore {
             ));
         }
 
-        let keyring = SealKeyring::new(&storage_key, previous_storage_keys)?;
+        let keys = StorageKeys::new(&storage_key, previous_storage_keys)?;
         let origins = super::queries::oauth::load_client_origins(&pool).await?;
         let shared = Arc::new(SharedState {
             signer,
-            keyring: RwLock::new(keyring),
             current_key: Mutex::new(None),
             client_origins: RwLock::new(Arc::new(origins)),
             work_signal: tokio::sync::watch::Sender::new(0),
@@ -572,6 +687,7 @@ impl PostgresAuthorizationStore {
             pool,
             tenant_id: DEFAULT_TENANT_ID.to_string(),
             shared,
+            keys,
             settings,
         })
     }
@@ -583,6 +699,7 @@ impl PostgresAuthorizationStore {
             pool: self.pool.clone(),
             tenant_id: tenant_id.into(),
             shared: Arc::clone(&self.shared),
+            keys: self.keys.clone(),
             settings: self.settings.clone(),
         }
     }
@@ -640,11 +757,7 @@ impl PostgresAuthorizationStore {
         key: &str,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, AuthError> {
-        self.shared
-            .keyring
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .seal_bytes(kind, key, plaintext)
+        self.keys.seal(kind, key, plaintext)
     }
 
     /// Unseals AEAD-protected bytes with the installation's primary or previous
@@ -655,11 +768,7 @@ impl PostgresAuthorizationStore {
         key: &str,
         sealed: &[u8],
     ) -> Result<Vec<u8>, AuthError> {
-        self.shared
-            .keyring
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .unseal_bytes(kind, key, sealed)
+        self.keys.unseal(kind, key, sealed)
     }
 
     /// Seals a 32-byte successor issuer private seed for DB persistence in `authorization_issuers`.

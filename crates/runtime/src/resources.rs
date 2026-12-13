@@ -539,9 +539,6 @@ mod tests {
                     traceparent: None,
                     payload_bytes: vec![b'p'; 1000],
                     headers_json: "{}".to_owned(),
-                    payload_json: None,
-                    payload_text: None,
-                    decode_error: None,
                     projected_at: "2026-01-01T00:00:00Z".to_owned(),
                 })
                 .await

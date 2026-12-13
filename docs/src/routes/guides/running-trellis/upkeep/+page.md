@@ -94,9 +94,10 @@ still starts.
 ## Generated certificates
 
 An installation with `mode = "generated"` serves a certificate Trellis made
-from its own CA. Trellis reissues it from the same CA when it has less than 30
-days left, checking twice a day, so nobody has to accept anything new. The
-listener picks up the new certificate within seconds.
+from its own CA. Each replica checks PostgreSQL at startup and twice a day.
+When the certificate has 30 days or less left, Trellis renews it under the
+same CA if the hostnames are unchanged and the CA has more than 30 days left.
+Each listener picks up the new files within seconds of its check.
 `trellis-server tls status` shows when it expires and the CA's fingerprint.
 
 Certificates you supply (`mode = "tls"`) are yours to renew. Replace the files
@@ -126,8 +127,12 @@ exits cleanly: it logs the ownership leases it couldn't release, and those
 lapse on their own. A broker Trellis runs itself keeps the
 `max_file_store` and `max_memory_store` you set in the `jetstream` block of
 `nats.conf`.
-The same numbers go to your metrics as `trellis.storage.bytes`,
-`trellis.storage.records` and `trellis.storage.oldest.age`.
+The `trellis.storage.bytes`, `trellis.storage.records` and
+`trellis.storage.oldest.age` gauges refresh every 15 seconds for JetStream
+and every five minutes for PostgreSQL. Database gauges use PostgreSQL's
+estimated row counts and on-disk sizes. Run `trellis storage` for fresh
+counts and the logical size of recorded events and dead letters. On-disk
+sizes can include space freed by expired records.
 
 Trellis removes old data on its own. These settings in `config.toml` change how
 long it keeps it:
@@ -162,20 +167,17 @@ offline longer than that, raise the setting before then.
 
 ## What a failure costs
 
-The default installation is one Trellis server and one NATS server, and
-Trellis creates each stream with one copy. Its state lives in two places: the
-SQLite databases in the data folder, and JetStream on the NATS server, which
-holds jobs, events, KV buckets and stored files.
+[PostgreSQL](/guides/running-trellis/postgres) holds the platform, Jobs,
+Health, Events and Webhooks schemas. JetStream holds the event and job streams,
+KV buckets and stored files. Keep the installation configuration and secrets
+with your recovery material.
 
-- Trellis crashes, is killed or restarts: nothing is lost. SQLite commits
-  before Trellis answers, and a job or file is in JetStream before Trellis
-  reports it stored. A job that was running runs again.
-- The NATS process restarts: nothing is lost, and services reconnect by
-  themselves.
-- Another program holds a database locked longer than Trellis waits for it,
-  such as an `sqlite3` session left in a transaction: nothing is lost. Trellis
-  logs a warning and tries again, whether it is starting or running, and
-  carries on once the lock is released.
+- After a Trellis restart, workers can receive an unfinished job again. A
+  scheduled job committed to the PostgreSQL outbox stays there until
+  JetStream acknowledges publication.
+- After a NATS restart, services reconnect and resume from retained data.
+- A long-running transaction can hold up writes. If requests time out,
+  check PostgreSQL for blocked transactions and the server logs for failed work.
 - One item fails the same way every time it is tried: Trellis logs it once at
   error with its ID and goes on with the rest. An Auth step that can't finish,
   such as publishing a revocation or an event, is set aside in the platform
@@ -183,26 +185,17 @@ holds jobs, events, KV buckets and stored files.
   that keeps failing is tried again every minute, logged once an hour, and
   shows as degraded Auth health on the Console's Health page, naming the work,
   until it succeeds.
-- The machine loses power or its kernel crashes: SQLite loses nothing it
-  committed. JetStream flushes to disk every two minutes by default, so writes
-  from the last two minutes can be gone. `sync_interval: always` in the
-  `jetstream` block of the NATS config flushes every write, at a cost in
-  throughput.
-- The disk is lost, or a database or the JetStream store is corrupted:
-  restore the latest backup. Everything since that backup is gone.
+- After a power failure, recovery depends on PostgreSQL durability settings,
+  storage and the NATS JetStream `sync_interval`. With a single copy of a
+  stream, a longer flush interval puts more recent writes at risk.
+- If storage is lost, restore a complete backup. Changes since that recovery
+  point may be lost.
 
-Leases decide which server runs Auth, jobs, health and events. They don't move
-data. A second server that takes over a role needs the same NATS, and for Auth
-the same platform database, `platform.issuer-keys/` and `secrets.toml`. It
-can't take over from a dead server's disk. Put those on storage both servers
-reach, or restore the latest backup on the standby before you start it.
-
-Trellis ties its database to the NATS data it was created with. Point a
-database at a different or empty NATS store and Trellis refuses to start,
-because jobs and stored files would silently go missing. If a signing key in
-`platform.issuer-keys/` goes missing, restore it from a backup; Trellis won't
-make a new one in its place. Recreating NATS streams or buckets by hand
-doesn't bring back lost jobs or files either.
+Point replicas at the same PostgreSQL database and NATS cluster and use the
+same `secrets.toml`. Leases coordinate ownership of some background work.
+Schedulers can claim different due jobs concurrently. Trellis checks the
+database's JetStream identity at startup. Recreating empty streams by hand
+cannot recover the data.
 
 ## Find a failure from its reference
 
@@ -259,7 +252,7 @@ header carries the same ID.
 trellis-server backup /backups/trellis-$(date +%F)
 ```
 
-The server can keep running. NATS has to be reachable, so back up a `--dev`
+The server can keep running. PostgreSQL and NATS must be reachable. Back up a `--dev`
 installation while it runs: its NATS runs only while Trellis does. Name the
 installation with `--config`, `--user` or `--system` as for every command. The
 folder must be new or empty, and only its owner can read it, since it holds
@@ -272,18 +265,20 @@ A backup holds:
 - `config.toml`, `secrets.toml`, `nats.conf` when there is one, and every file
   the config names: the NATS `system.creds` and operator signing key, the NATS
   CA, and the certificate and key of `tls` transport
-- a copy of each database (`platform`, `jobs`, `health`, `events`) taken with
-  SQLite's online backup, so a database the server is writing is copied as
-  one consistent state
-- `platform.issuer-keys/` and the generated TLS in the data folder's `tls/`
-- a snapshot of every JetStream stream in Trellis's NATS account, consumers
-  included, except the lease bucket
+- `databases/postgres.json`, one consistent logical snapshot of all five
+  PostgreSQL schemas, including their sequence state
+- generated TLS files in the data folder's `tls/` directory
+- JetStream snapshots for the installation and workspace tenants, including
+  consumers and excluding the lease bucket
 - `manifest.json`, written last, with the versions, the installation's ID,
   the JetStream identity, the time, and a SHA-256 for every file
 
-The databases are copied first and the streams after them, so the streams hold
-everything the databases refer to. A folder without `manifest.json` is a
-backup that didn't finish.
+The PostgreSQL snapshot precedes the stream snapshots. A folder without
+`manifest.json` is incomplete. Backup streams PostgreSQL rows to disk.
+Restore scans the file for row boundaries, then reads batches in foreign-key
+order. Allow disk space for all retained history. Large individual rows
+still need to fit in memory, and binary data takes about twice its original
+size in the JSON file.
 
 Before it copies the streams, `backup` checks that the NATS it reached belongs
 to this installation and this platform database, the same check a start
@@ -306,12 +301,19 @@ one, and `restore` migrates its databases forward. Before then, `restore`
 refuses a backup from another release; move the installation with
 [`trellis-server export` and `import`](/guides/move-an-installation) instead.
 
-Stop the server, then restore into a fresh folder, or over the same
-installation:
+Stop the installation before restoring it. For a recovery drill, use an
+isolated broker and an empty PostgreSQL database. A fresh configuration folder
+alone does not change the database named by the backup.
 
 ```sh
-trellis-server restore /backups/trellis-2026-11-18 --config /srv/trellis
+trellis-server restore /backups/trellis-2026-11-18 --config /srv/trellis \
+  --database-url "$RECOVERY_DATABASE_URL"
 ```
+
+`--database-url` or `TRELLIS_STORAGE_URL` selects the restore destination.
+Otherwise Trellis uses the archived storage URL. A populated target requires
+`--force` unless restoring the same installation to its existing database.
+**Forcing a restore can overwrite the target's Trellis data.**
 
 `restore` checks every file against the manifest before it writes anything.
 It refuses a folder that holds an installation with another ID, and a file the
@@ -336,8 +338,8 @@ backup. That start first deletes the streams the interrupted one loaded,
 provided NATS holds nothing else, then loads them all again.
 
 After loading, the Jobs, Health and Events projections replay their streams
-from the start, so they catch up on whatever reached the streams after their
-databases were copied. Leases start over.
+from the start, so they catch up on whatever reached the streams after the
+PostgreSQL snapshot. Leases start over.
 
 Test a restore. Restore a recent backup on a spare machine or folder, start
 it, and sign in. Trellis's test suite runs this drill on every change: it
@@ -489,9 +491,8 @@ installation is running it stops at the port that's taken. Edit `port` under
 `--local-nats-ports=4223,8223,8081` (native, monitoring, WebSocket) moves NATS
 without touching the installation.
 
-A folder installation keeps everything the server writes in its `var/` folder:
-databases, NATS data, logs and the pid file. Two installations share nothing
-but the NATS download in `~/.cache/trellis`.
+Use a separate PostgreSQL database and NATS store for each installation.
+Removing a configuration folder leaves data in any external database.
 
 Never point one installation's database at another's NATS data. Trellis
 notices and refuses to start, but it's better not to find out that way.

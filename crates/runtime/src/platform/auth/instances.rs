@@ -1040,13 +1040,24 @@ pub(super) async fn http_enroll(
             &"Trellis is not connected to NATS",
         );
     };
-    if let Err(error) = super::resources::prepare_for_instance(
-        &store,
-        operational,
-        &response.deployment_id.to_string(),
-        now,
-    )
-    .await
+    let deployment = response.deployment_id.to_string();
+    let owner = match engine.deployment_owner(&deployment).await {
+        Ok(owner) => owner,
+        Err(error) => return unavailable("could not locate enrolled deployment", &error),
+    };
+    let cell = engine.tenant_cells().and_then(|cells| cells.get(&owner));
+    let (store, operational) = match cell.as_ref() {
+        Some(cell) => (&cell.store, &cell.nats),
+        None if owner == "default" || owner == "system" => (&store, operational),
+        None => {
+            return unavailable(
+                "enrolled instance resources not ready yet",
+                &AuthError::Unavailable,
+            )
+        }
+    };
+    if let Err(error) =
+        super::resources::prepare_for_instance(store, operational, &deployment, now).await
     {
         return unavailable("enrolled instance resources not ready yet", &error);
     }

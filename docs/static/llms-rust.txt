@@ -142,6 +142,10 @@ and the returned trust carries it into the broker connection. A known CA file
 still works through `discover_native_oauth(issuer, &[ca_path])`. Never disable
 certificate verification.
 
+For a provisioned service, use `discover_service_oauth(issuer, &roots, seed)`
+to discover the deployment's workspace account. Only a public key digest is
+sent. Use the returned endpoints and trust with the same service seed.
+
 The broker connection uses TLS when its URL is `tls://` or `wss://` or the
 broker requires it; the trusted CA only says what to trust, so a plaintext
 loopback `nats://` broker still connects. A broker certificate not issued for

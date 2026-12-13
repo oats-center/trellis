@@ -170,56 +170,9 @@ where
         payload: Bytes,
         context: RequestContext,
     ) -> Result<Bytes, ServerError> {
-        let session_key = String::new();
-
-        if context
-            .proof
-            .as_deref()
-            .map(|proof| proof.is_empty())
-            .unwrap_or(true)
-        {
-            return Err(ServerError::MissingProof {
-                subject: subject.to_string(),
-            });
-        }
-
-        let context = self.context_with_required_capabilities(subject, &payload, context)?;
-        let validation = if context.handler_authorizes {
-            self.validator
-                .validate_possession(subject, &payload, &context)
-                .await?
-        } else {
-            self.validator.validate(subject, &payload, &context).await?
-        };
-        if !validation.allowed {
-            return Err(ServerError::RequestDenied {
-                subject: subject.to_string(),
-                session_key,
-            });
-        }
-
-        validate_reply_inbox(
-            subject,
-            &session_key,
-            validation.inbox_prefix.as_deref(),
-            context.reply_to.as_deref(),
-        )?;
-
-        let context = RequestContext {
-            caller: validation.caller,
-            ..context
-        };
-        let target = if let Some(ref resolver) = self.tenant_resolver {
-            resolver(subject, &payload, &context)?
-        } else {
-            None
-        };
-        let router = target.as_deref().unwrap_or(&self.router);
-        let result = router
-            .handle_request(subject, payload, context.clone())
-            .await;
-        require_authorized_opening(subject, &context)?;
-        result
+        self.handle_request_response(subject, payload, context)
+            .await?
+            .into_first_frame(subject)
     }
 
     #[doc = concat!("Asynchronous Trellis API operation `", stringify!(handle_request_frames), "`.")]
@@ -229,56 +182,9 @@ where
         payload: Bytes,
         context: RequestContext,
     ) -> Result<Vec<Bytes>, ServerError> {
-        let session_key = String::new();
-
-        if context
-            .proof
-            .as_deref()
-            .map(|proof| proof.is_empty())
-            .unwrap_or(true)
-        {
-            return Err(ServerError::MissingProof {
-                subject: subject.to_string(),
-            });
-        }
-
-        let context = self.context_with_required_capabilities(subject, &payload, context)?;
-        let validation = if context.handler_authorizes {
-            self.validator
-                .validate_possession(subject, &payload, &context)
-                .await?
-        } else {
-            self.validator.validate(subject, &payload, &context).await?
-        };
-        if !validation.allowed {
-            return Err(ServerError::RequestDenied {
-                subject: subject.to_string(),
-                session_key,
-            });
-        }
-
-        validate_reply_inbox(
-            subject,
-            &session_key,
-            validation.inbox_prefix.as_deref(),
-            context.reply_to.as_deref(),
-        )?;
-
-        let context = RequestContext {
-            caller: validation.caller,
-            ..context
-        };
-        let target = if let Some(ref resolver) = self.tenant_resolver {
-            resolver(subject, &payload, &context)?
-        } else {
-            None
-        };
-        let router = target.as_deref().unwrap_or(&self.router);
-        let result = router
-            .handle_request_frames(subject, payload, context.clone())
-            .await;
-        require_authorized_opening(subject, &context)?;
-        result
+        self.handle_request_response(subject, payload, context)
+            .await?
+            .into_frames()
     }
 
     #[doc = concat!("Asynchronous Trellis API operation `", stringify!(handle_request_response), "`.")]

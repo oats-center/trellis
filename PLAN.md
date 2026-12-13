@@ -564,7 +564,7 @@ _These are in a sensible order of work. None is a gate, and the tree need not bu
    - Includes `auth_security_audit_archives`, `auth_installation_tls` and the `preparing_operations` fence.
 3. **Query modules**
    - Move every statement in the three runtime crates (about 1,140 in 66 files) out of handlers and policy code into per-domain modules of checked, `async` `sqlx` queries with typed rows; callers become `async` and the blocking-pool store offload goes.
-   - Events and Jobs behind `EventsRepository` and `JobsRepository`; a Postgres `HealthStore`; Platform and Webhooks.
+   - Updated after implementation review. Jobs, Events, Health, Platform and Webhooks use concrete PostgreSQL stores and domain query modules. The forwarding repository traits had one implementation each. Service update authorization stays in the Platform request path.
    - `SERIALIZABLE` Platform writes with retry; transaction bodies hold no effects outside the database.
    - `SKIP LOCKED` claiming for schedules, webhook deliveries, the enforcement outbox and service-update materialization, woken over NATS.
    - Remove `rusqlite`, `refinery`, the `sqlite-storage` feature and the SQLite migrations.

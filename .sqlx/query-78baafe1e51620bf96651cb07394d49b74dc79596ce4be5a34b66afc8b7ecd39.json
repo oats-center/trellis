@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n            ARRAY(SELECT participant_id FROM trellis_platform.deployments\n                   WHERE tenant_id = t.id AND state != 'revoked') AS \"participants!\",\n            (SELECT COUNT(*) FROM trellis_platform.accepted_apis\n              WHERE tenant_id = t.id AND api_id NOT LIKE 'trellis.%') AS \"apis!\",\n            (SELECT COUNT(*) FROM trellis_platform.roles\n              WHERE tenant_id = t.id AND state = 'active') AS \"roles!\",\n            (SELECT COUNT(*) FROM trellis_platform.oauth_clients\n              WHERE tenant_id = t.id AND state != 'deleted'\n                AND client_id NOT IN ('trellis.console','trellis.cli')) AS \"clients!\"\n           FROM unnest($1::text[]) WITH ORDINALITY AS t(id, pos) ORDER BY t.pos",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "participants!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "apis!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "roles!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "clients!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "78baafe1e51620bf96651cb07394d49b74dc79596ce4be5a34b66afc8b7ecd39"
+}

@@ -5,25 +5,21 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use futures_util::TryStreamExt as _;
 use oauth_as::authorization::{AuthorizationCodeRecord, AuthorizationCodeState};
 use oauth_as::client::{Client, ClientAuth, ClientId};
 use oauth_as::device::{normalize_user_code, DeviceGrant, DeviceGrantState};
 use oauth_as::store::{RevocationWindow, Storage, StorageError, WriteOutcome};
 use oauth_as::token::{IssuedToken, RefreshTokenRecord};
+#[cfg(test)]
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 
-use super::super::postgres::{AuthError, PgTx, PostgresAuthorizationStore};
+use super::super::postgres::{AuthError, PgTx, PostgresAuthorizationStore, StorageKeys};
 use super::super::revocation::enqueue_scope;
 use super::super::EnforcementScope;
-
-struct StorageKeyring {
-    primary_key_id: String,
-    primary: LessSafeKey,
-    previous: Vec<(String, LessSafeKey)>,
-}
 
 /// Summary of rows re-sealed during an `oauth_storage_key` rotation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -83,9 +79,7 @@ impl ResealReport {
 #[derive(Clone)]
 pub(crate) struct OAuthStorage {
     pub(crate) authority: Arc<PostgresAuthorizationStore>,
-    keyring: Arc<std::sync::RwLock<StorageKeyring>>,
-    secrets_path: Option<std::path::PathBuf>,
-    secrets_stamp: Arc<std::sync::Mutex<Option<(std::time::SystemTime, u64)>>>,
+    keys: StorageKeys,
 }
 
 struct Record<'a, T> {
@@ -106,28 +100,6 @@ struct Sealed {
     key_id: Option<String>,
     nonce: String,
     ciphertext: String,
-}
-
-pub(crate) fn storage_key_id(key: &[u8; 32]) -> String {
-    let digest = Sha256::digest(key);
-    URL_SAFE_NO_PAD.encode(&digest[..16])
-}
-
-fn file_stamp_from_metadata(meta: &std::fs::Metadata) -> Option<(std::time::SystemTime, u64)> {
-    let modified = meta.modified().ok()?;
-    #[cfg(unix)]
-    let id = {
-        use std::os::unix::fs::MetadataExt as _;
-        meta.ino()
-    };
-    #[cfg(not(unix))]
-    let id = meta.len();
-    Some((modified, id))
-}
-
-fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    file_stamp_from_metadata(&meta)
 }
 
 fn is_sealed_with(sealed: &[u8], expected_key_id: &str) -> bool {
@@ -184,9 +156,7 @@ impl OAuthStorage {
     pub(crate) fn for_tenant(&self, tenant_id: &str) -> Self {
         Self {
             authority: Arc::new(self.authority.for_tenant(tenant_id)),
-            keyring: Arc::clone(&self.keyring),
-            secrets_path: self.secrets_path.clone(),
-            secrets_stamp: Arc::clone(&self.secrets_stamp),
+            keys: self.keys.clone(),
         }
     }
 
@@ -645,7 +615,6 @@ impl OAuthStorage {
                         },
                     )
                     .await
-                    .map_err(|e| AuthError::Broker(e.to_string()))
                 })
             })
             .await
@@ -741,7 +710,6 @@ impl OAuthStorage {
                         },
                     )
                     .await
-                    .map_err(|e| AuthError::Broker(e.to_string()))
                 })
             })
             .await
@@ -943,7 +911,6 @@ impl OAuthStorage {
                         },
                     )
                     .await
-                    .map_err(|e| AuthError::Broker(e.to_string()))
                 })
             })
             .await
@@ -1002,7 +969,6 @@ impl OAuthStorage {
                         },
                     )
                     .await
-                    .map_err(|e| AuthError::Broker(e.to_string()))
                 })
             })
             .await
@@ -1324,33 +1290,9 @@ impl OAuthStorage {
                 &authority.settings.instance_id,
             ))
         });
-        let primary = LessSafeKey::new(
-            UnboundKey::new(&AES_256_GCM, key)
-                .map_err(|_| StorageError::new("invalid OAuth sealing key"))?,
-        );
-        let primary_key_id = storage_key_id(key);
-        let mut previous = Vec::with_capacity(previous_keys.len());
-        for prev in previous_keys {
-            let id = storage_key_id(prev);
-            if id != primary_key_id {
-                previous.push((
-                    id,
-                    LessSafeKey::new(
-                        UnboundKey::new(&AES_256_GCM, prev)
-                            .map_err(|_| StorageError::new("invalid previous OAuth sealing key"))?,
-                    ),
-                ));
-            }
-        }
         Ok(Self {
             authority,
-            keyring: Arc::new(std::sync::RwLock::new(StorageKeyring {
-                primary_key_id,
-                primary,
-                previous,
-            })),
-            secrets_path: None,
-            secrets_stamp: Arc::new(std::sync::Mutex::new(None)),
+            keys: StorageKeys::new(key, previous_keys)?,
         })
     }
 
@@ -1363,25 +1305,16 @@ impl OAuthStorage {
         config: &crate::config::RuntimeConfig,
     ) -> Result<Self, crate::RuntimeError> {
         let primary = super::super::postgres::oauth_storage_key(config)?;
-        let previous: Vec<[u8; 32]> = config
-            .secrets
-            .previous_oauth_storage_keys
-            .iter()
-            .filter_map(|value| {
-                URL_SAFE_NO_PAD
-                    .decode(value.trim())
-                    .ok()
-                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-            })
-            .collect();
-        let mut storage = Self::with_previous_keys(authority, &primary, &previous)
-            .map_err(|error| crate::RuntimeError::Platform(error.to_string()))?;
-        storage.secrets_path = config.secrets_path.clone();
-        if storage.secrets_path.is_some() {
-            storage
-                .reload_keyring_from_disk()
-                .map_err(|error| crate::RuntimeError::Platform(error.to_string()))?;
-        }
+        authority.avatar_signer().get_or_init(|| {
+            Arc::new(super::super::avatars::AvatarSigner::new(
+                &primary,
+                &authority.settings.instance_id,
+            ))
+        });
+        let storage = Self {
+            keys: authority.keys.clone(),
+            authority,
+        };
         storage
             .verify_stored_ciphertext()
             .await
@@ -1389,207 +1322,35 @@ impl OAuthStorage {
         Ok(storage)
     }
 
-    /// Reload the in-memory keyring if `secrets.toml` changed on disk so live
-    /// writers switch to the newly rotated primary key before sealing new rows.
-    fn refresh_keyring_if_changed(&self) -> Result<(), StorageError> {
-        let Some(ref path) = self.secrets_path else {
-            return Ok(());
-        };
-        let current = file_stamp(path).ok_or_else(|| {
-            StorageError::new("OAuth storage secrets file unavailable for keyring reload")
-        })?;
-        let changed = self
-            .secrets_stamp
-            .lock()
-            .map_err(|_| StorageError::new("OAuth keyring stamp lock unavailable"))?
-            .as_ref()
-            != Some(&current);
-        if changed {
-            self.reload_keyring_from_disk()?;
-        }
-        Ok(())
-    }
-
-    fn reload_keyring_from_disk(&self) -> Result<(), StorageError> {
-        use std::io::Read as _;
-        let Some(ref path) = self.secrets_path else {
-            return Ok(());
-        };
-        let mut file = std::fs::File::open(path).map_err(|e| {
-            StorageError::new(format!("open OAuth storage secrets file failed: {e}"))
-        })?;
-        let stamp = file
-            .metadata()
-            .ok()
-            .and_then(|meta| file_stamp_from_metadata(&meta))
-            .ok_or_else(|| {
-                StorageError::new("stat OAuth storage secrets file failed during keyring reload")
-            })?;
-        let mut raw = String::new();
-        file.read_to_string(&mut raw).map_err(|e| {
-            StorageError::new(format!("read OAuth storage secrets file failed: {e}"))
-        })?;
-        let secrets = toml::from_str::<crate::config::Secrets>(&raw).map_err(|e| {
-            StorageError::new(format!("parse OAuth storage secrets file failed: {e}"))
-        })?;
-        let primary_str = secrets
-            .oauth_storage_key
-            .ok_or_else(|| StorageError::new("OAuth storage key missing from secrets file"))?;
-        let primary_bytes = URL_SAFE_NO_PAD
-            .decode(primary_str.trim())
-            .map_err(|_| StorageError::new("invalid OAuth storage key encoding"))?;
-        let primary_arr: [u8; 32] = primary_bytes
-            .try_into()
-            .map_err(|_| StorageError::new("invalid OAuth storage key length"))?;
-        let primary_unbound = UnboundKey::new(&AES_256_GCM, &primary_arr)
-            .map_err(|_| StorageError::new("invalid OAuth storage key material"))?;
-        let primary_key_id = storage_key_id(&primary_arr);
-        let mut previous = Vec::new();
-        for prev_str in &secrets.previous_oauth_storage_keys {
-            if let Ok(bytes) = URL_SAFE_NO_PAD.decode(prev_str.trim()) {
-                if let Ok(arr) = <[u8; 32]>::try_from(bytes) {
-                    let id = storage_key_id(&arr);
-                    if id != primary_key_id {
-                        if let Ok(unbound) = UnboundKey::new(&AES_256_GCM, &arr) {
-                            previous.push((id, LessSafeKey::new(unbound)));
-                        }
-                    }
-                }
-            }
-        }
-        let mut ring = self
-            .keyring
-            .write()
-            .map_err(|_| StorageError::new("OAuth keyring lock unavailable"))?;
-        *ring = StorageKeyring {
-            primary_key_id,
-            primary: LessSafeKey::new(primary_unbound),
-            previous,
-        };
-        let mut guard = self
-            .secrets_stamp
-            .lock()
-            .map_err(|_| StorageError::new("OAuth keyring stamp lock unavailable"))?;
-        *guard = Some(stamp);
-        Ok(())
-    }
-
-    /// Return the active primary sealing key ID.
-    pub(crate) fn primary_key_id(&self) -> Result<String, StorageError> {
-        self.keyring
-            .read()
-            .map(|ring| ring.primary_key_id.clone())
-            .map_err(|_| StorageError::new("OAuth keyring unavailable"))
-    }
-
     fn seal_raw(&self, kind: &str, key: &str, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
-        self.refresh_keyring_if_changed()?;
-        let mut nonce = [0; 12];
-        getrandom::fill(&mut nonce).map_err(failure)?;
-        let mut buf = plaintext.to_vec();
-        let associated = format!("{kind}:{key}");
-        let ring = self
-            .keyring
-            .read()
-            .map_err(|_| StorageError::new("OAuth keyring unavailable"))?;
-        ring.primary
-            .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(associated.as_bytes()),
-                &mut buf,
-            )
-            .map_err(|_| StorageError::new("OAuth record sealing failed"))?;
-        serde_json::to_vec(&Sealed {
-            key_id: Some(ring.primary_key_id.clone()),
-            nonce: URL_SAFE_NO_PAD.encode(nonce),
-            ciphertext: URL_SAFE_NO_PAD.encode(buf),
-        })
-        .map_err(failure)
+        self.keys.seal(kind, key, plaintext).map_err(failure)
     }
 
     fn unseal_raw(&self, kind: &str, key: &str, sealed: &[u8]) -> Result<Vec<u8>, StorageError> {
-        let sealed: Sealed = serde_json::from_slice(sealed).map_err(failure)?;
-        let nonce: [u8; 12] = URL_SAFE_NO_PAD
-            .decode(sealed.nonce)
-            .map_err(failure)?
-            .try_into()
-            .map_err(|_| StorageError::new("invalid OAuth record nonce"))?;
-        let ciphertext_bytes = URL_SAFE_NO_PAD.decode(sealed.ciphertext).map_err(failure)?;
-        let associated = format!("{kind}:{key}");
-        for attempt_idx in 0..2 {
-            let ring = self
-                .keyring
-                .read()
-                .map_err(|_| StorageError::new("OAuth keyring unavailable"))?;
-            if let Some(ref key_id) = sealed.key_id {
-                let maybe_key = if key_id == &ring.primary_key_id {
-                    Some(&ring.primary)
-                } else {
-                    ring.previous
-                        .iter()
-                        .find(|(id, _)| id == key_id)
-                        .map(|(_, k)| k)
-                };
-                if let Some(sealing_key) = maybe_key {
-                    let mut buf = ciphertext_bytes;
-                    let plaintext = sealing_key
-                        .open_in_place(
-                            Nonce::assume_unique_for_key(nonce),
-                            Aad::from(associated.as_bytes()),
-                            &mut buf,
-                        )
-                        .map_err(|_| StorageError::new("OAuth record authentication failed"))?;
-                    return Ok(plaintext.to_vec());
-                }
-                drop(ring);
-                if attempt_idx == 0 && self.reload_keyring_from_disk().is_ok() {
-                    continue;
-                }
-                return Err(StorageError::new("unknown OAuth record keyId"));
-            }
-            // Legacy blob without keyId: try primary, then previous keys.
-            let mut buf = ciphertext_bytes.clone();
-            if let Ok(plaintext) = ring.primary.open_in_place(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(associated.as_bytes()),
-                &mut buf,
-            ) {
-                return Ok(plaintext.to_vec());
-            }
-            for (_, prev_key) in &ring.previous {
-                let mut attempt = ciphertext_bytes.clone();
-                if let Ok(plaintext) = prev_key.open_in_place(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(associated.as_bytes()),
-                    &mut attempt,
-                ) {
-                    return Ok(plaintext.to_vec());
-                }
-            }
-            drop(ring);
-            if attempt_idx == 0 && self.reload_keyring_from_disk().is_ok() {
-                continue;
-            }
-            return Err(StorageError::new("OAuth record authentication failed"));
-        }
-        Err(StorageError::new("OAuth record authentication failed"))
+        self.keys.unseal(kind, key, sealed).map_err(failure)
     }
 
     /// Re-seal all encrypted PostgreSQL blobs that are not already sealed under
     /// the active primary key ID across all encrypted `trellis_platform.*` tables.
     pub(crate) async fn reseal_all_tables(&self) -> Result<ResealReport, StorageError> {
-        let primary_id = self.primary_key_id()?;
+        let primary_id = self.keys.primary_key_id()?;
         let mut report = ResealReport::default();
 
         // 1. oauth_artifacts (AAD: "{kind}:{lookup_hash}")
-        let artifact_keys: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
-            "SELECT kind, lookup_hash, sealed_record FROM trellis_platform.oauth_artifacts",
-        )
-        .fetch_all(self.authority.pool())
-        .await
-        .map_err(failure)?;
-        for chunk in artifact_keys.chunks(64) {
-            let chunk_vec = chunk.to_vec();
+        let mut after: Option<(String, String)> = None;
+        loop {
+            let chunk_vec: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
+                "SELECT kind, lookup_hash, sealed_record FROM trellis_platform.oauth_artifacts \
+                 WHERE ($1::text IS NULL OR (kind, lookup_hash) > ($1,$2)) ORDER BY kind, lookup_hash LIMIT 64",
+            )
+            .bind(after.as_ref().map(|k| &k.0))
+            .bind(after.as_ref().map(|k| &k.1))
+            .persistent(false)
+            .fetch_all(self.authority.pool())
+            .await
+            .map_err(failure)?;
+            let Some(last) = chunk_vec.last() else { break };
+            after = Some((last.0.clone(), last.1.clone()));
             let primary_id = primary_id.clone();
             let count = self
                 .authority
@@ -1632,15 +1393,20 @@ impl OAuthStorage {
         }
 
         // 2. oidc_providers (AAD: "upstreamSecret:{hash(provider_id)}")
-        let provider_rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
-            "SELECT provider_id, sealed_client_secret FROM trellis_platform.oidc_providers \
-             WHERE sealed_client_secret IS NOT NULL",
-        )
-        .fetch_all(self.authority.pool())
-        .await
-        .map_err(failure)?;
-        for chunk in provider_rows.chunks(64) {
-            let chunk_vec = chunk.to_vec();
+        let mut after: Option<String> = None;
+        loop {
+            let chunk_vec: Vec<(String, Vec<u8>)> = sqlx::query_as(
+                "SELECT provider_id, sealed_client_secret FROM trellis_platform.oidc_providers \
+             WHERE sealed_client_secret IS NOT NULL \
+             AND ($1::text IS NULL OR provider_id > $1) ORDER BY provider_id LIMIT 64",
+            )
+            .bind(after.as_deref())
+            .persistent(false)
+            .fetch_all(self.authority.pool())
+            .await
+            .map_err(failure)?;
+            let Some(last) = chunk_vec.last() else { break };
+            after = Some(last.0.clone());
             let primary_id = primary_id.clone();
             let count = self
                 .authority
@@ -1683,15 +1449,20 @@ impl OAuthStorage {
         }
 
         // 3. package_registries (AAD: "packageRegistry:{name}")
-        let registry_rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
-            "SELECT name, sealed_secret FROM trellis_platform.package_registries \
-             WHERE sealed_secret IS NOT NULL",
-        )
-        .fetch_all(self.authority.pool())
-        .await
-        .map_err(failure)?;
-        for chunk in registry_rows.chunks(64) {
-            let chunk_vec = chunk.to_vec();
+        let mut after: Option<String> = None;
+        loop {
+            let chunk_vec: Vec<(String, Vec<u8>)> = sqlx::query_as(
+                "SELECT name, sealed_secret FROM trellis_platform.package_registries \
+             WHERE sealed_secret IS NOT NULL \
+             AND ($1::text IS NULL OR name > $1) ORDER BY name LIMIT 64",
+            )
+            .bind(after.as_deref())
+            .persistent(false)
+            .fetch_all(self.authority.pool())
+            .await
+            .map_err(failure)?;
+            let Some(last) = chunk_vec.last() else { break };
+            after = Some(last.0.clone());
             let primary_id = primary_id.clone();
             let count = self
                 .authority
@@ -1733,16 +1504,23 @@ impl OAuthStorage {
         }
 
         // 4. config_revisions (AAD: "configSecrets:{target_key}")
-        let config_rows: Vec<(String, String, i64, Vec<u8>)> = sqlx::query_as(
-            "SELECT tenant_id, target_key, revision, sealed_secrets \
-             FROM trellis_platform.config_revisions \
-             WHERE sealed_secrets IS NOT NULL",
-        )
-        .fetch_all(self.authority.pool())
-        .await
-        .map_err(failure)?;
-        for chunk in config_rows.chunks(64) {
-            let chunk_vec = chunk.to_vec();
+        let mut after: Option<(String, String, i64)> = None;
+        loop {
+            let chunk_vec: Vec<(String, String, i64, Vec<u8>)> = sqlx::query_as(
+                "SELECT tenant_id, target_key, revision, sealed_secrets \
+                 FROM trellis_platform.config_revisions \
+                 WHERE sealed_secrets IS NOT NULL \
+                 AND ($1::text IS NULL OR (tenant_id, target_key, revision) > ($1,$2,$3)) ORDER BY tenant_id, target_key, revision LIMIT 64",
+            )
+            .bind(after.as_ref().map(|k| &k.0))
+            .bind(after.as_ref().map(|k| &k.1))
+            .bind(after.as_ref().map(|k| k.2))
+            .persistent(false)
+            .fetch_all(self.authority.pool())
+            .await
+            .map_err(failure)?;
+            let Some(last) = chunk_vec.last() else { break };
+            after = Some((last.0.clone(), last.1.clone(), last.2));
             let primary_id = primary_id.clone();
             let count = self
                 .authority
@@ -1788,19 +1566,24 @@ impl OAuthStorage {
 
         // 5. tenants (AAD: "tenantNats{Account,Signing,User}:{tenant_id}")
         type SealedTenantRow = (String, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
-        let tenant_rows: Vec<SealedTenantRow> = sqlx::query_as(
-            "SELECT tenant_id, sealed_nats_account_seed, sealed_nats_signing_seed, \
+        let mut after: Option<String> = None;
+        loop {
+            let chunk_vec: Vec<SealedTenantRow> = sqlx::query_as(
+                "SELECT tenant_id, sealed_nats_account_seed, sealed_nats_signing_seed, \
                     sealed_nats_user_creds \
              FROM trellis_platform.tenants \
-             WHERE sealed_nats_account_seed IS NOT NULL \
+             WHERE (sealed_nats_account_seed IS NOT NULL \
                 OR sealed_nats_signing_seed IS NOT NULL \
-                OR sealed_nats_user_creds IS NOT NULL",
-        )
-        .fetch_all(self.authority.pool())
-        .await
-        .map_err(failure)?;
-        for chunk in tenant_rows.chunks(64) {
-            let chunk_vec = chunk.to_vec();
+                OR sealed_nats_user_creds IS NOT NULL) \
+             AND ($1::text IS NULL OR tenant_id > $1) ORDER BY tenant_id LIMIT 64",
+            )
+            .bind(after.as_deref())
+            .persistent(false)
+            .fetch_all(self.authority.pool())
+            .await
+            .map_err(failure)?;
+            let Some(last) = chunk_vec.last() else { break };
+            after = Some(last.0.clone());
             let primary_id = primary_id.clone();
             let count = self
                 .authority
@@ -2012,15 +1795,20 @@ impl OAuthStorage {
         }
 
         // 7. authorization_issuers (AAD: "issuer_seed:{key_id}")
-        let issuer_rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
-            "SELECT key_id, sealed_private_seed FROM trellis_platform.authorization_issuers \
-             WHERE sealed_private_seed IS NOT NULL",
-        )
-        .fetch_all(self.authority.pool())
-        .await
-        .map_err(failure)?;
-        for chunk in issuer_rows.chunks(64) {
-            let chunk_vec = chunk.to_vec();
+        let mut after: Option<String> = None;
+        loop {
+            let chunk_vec: Vec<(String, Vec<u8>)> = sqlx::query_as(
+                "SELECT key_id, sealed_private_seed FROM trellis_platform.authorization_issuers \
+             WHERE sealed_private_seed IS NOT NULL \
+             AND ($1::text IS NULL OR key_id > $1) ORDER BY key_id LIMIT 64",
+            )
+            .bind(after.as_deref())
+            .persistent(false)
+            .fetch_all(self.authority.pool())
+            .await
+            .map_err(failure)?;
+            let Some(last) = chunk_vec.last() else { break };
+            after = Some(last.0.clone());
             let primary_id = primary_id.clone();
             let count = self
                 .authority
@@ -2062,15 +1850,20 @@ impl OAuthStorage {
         }
 
         // 8. account_flows (AAD: "account-delivery-token:{flow_id}")
-        let flow_rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
-            "SELECT flow_id, sealed_delivery_token FROM trellis_platform.account_flows \
-             WHERE sealed_delivery_token IS NOT NULL",
-        )
-        .fetch_all(self.authority.pool())
-        .await
-        .map_err(failure)?;
-        for chunk in flow_rows.chunks(64) {
-            let chunk_vec = chunk.to_vec();
+        let mut after: Option<String> = None;
+        loop {
+            let chunk_vec: Vec<(String, Vec<u8>)> = sqlx::query_as(
+                "SELECT flow_id, sealed_delivery_token FROM trellis_platform.account_flows \
+             WHERE sealed_delivery_token IS NOT NULL \
+             AND ($1::text IS NULL OR flow_id > $1) ORDER BY flow_id LIMIT 64",
+            )
+            .bind(after.as_deref())
+            .persistent(false)
+            .fetch_all(self.authority.pool())
+            .await
+            .map_err(failure)?;
+            let Some(last) = chunk_vec.last() else { break };
+            after = Some(last.0.clone());
             let primary_id = primary_id.clone();
             let count = self
                 .authority
@@ -2114,14 +1907,19 @@ impl OAuthStorage {
         }
 
         // 9. service_export_spools (AAD: "export_spool_key:{export_token_hash}")
-        let spool_rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
-            "SELECT export_token_hash, sealed_key FROM trellis_platform.service_export_spools",
-        )
-        .fetch_all(self.authority.pool())
-        .await
-        .map_err(failure)?;
-        for chunk in spool_rows.chunks(64) {
-            let chunk_vec = chunk.to_vec();
+        let mut after: Option<String> = None;
+        loop {
+            let chunk_vec: Vec<(String, Vec<u8>)> = sqlx::query_as(
+                "SELECT export_token_hash, sealed_key FROM trellis_platform.service_export_spools \
+                 WHERE ($1::text IS NULL OR export_token_hash > $1) ORDER BY export_token_hash LIMIT 64",
+            )
+            .bind(after.as_deref())
+            .persistent(false)
+            .fetch_all(self.authority.pool())
+            .await
+            .map_err(failure)?;
+            let Some(last) = chunk_vec.last() else { break };
+            after = Some(last.0.clone());
             let primary_id = primary_id.clone();
             let count = self
                 .authority
@@ -2165,8 +1963,11 @@ impl OAuthStorage {
         }
 
         // 10. idempotency_results (5 encrypted purposes)
-        let idemp_rows: Vec<(String, String, String, String, serde_json::Value)> = sqlx::query_as(
-            "SELECT scope_key, purpose, signer_id, request_id, result_json \
+        let mut after: Option<String> = None;
+        loop {
+            let chunk_vec: Vec<(String, String, String, String, serde_json::Value)> =
+                sqlx::query_as(
+                    "SELECT scope_key, purpose, signer_id, request_id, result_json \
              FROM trellis_platform.idempotency_results \
              WHERE purpose IN ( \
                  'rpc.users.passwordReset.create', \
@@ -2174,13 +1975,16 @@ impl OAuthStorage {
                  'rpc.device.provision', \
                  'administrator.initialize', \
                  'administrator.reset' \
-             )",
-        )
-        .fetch_all(self.authority.pool())
-        .await
-        .map_err(failure)?;
-        for chunk in idemp_rows.chunks(64) {
-            let chunk_vec = chunk.to_vec();
+             ) \
+             AND ($1::text IS NULL OR scope_key > $1) ORDER BY scope_key LIMIT 64",
+                )
+                .bind(after.as_deref())
+                .persistent(false)
+                .fetch_all(self.authority.pool())
+                .await
+                .map_err(failure)?;
+            let Some(last) = chunk_vec.last() else { break };
+            after = Some(last.0.clone());
             let primary_id = primary_id.clone();
             let count = self
                 .authority
@@ -2345,22 +2149,30 @@ impl OAuthStorage {
         &self,
         conn: &mut PgConnection,
         record: Record<'_, T>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<(), AuthError> {
+        // Acquire the normal INSERT lock before choosing a sealing key. Rotation
+        // waits for pre-switch writers to commit before scanning their rows.
+        sqlx::query("LOCK TABLE trellis_platform.oauth_artifacts IN ROW EXCLUSIVE MODE")
+            .execute(&mut *conn)
+            .await?;
         let key = hash(record.key);
-        let sealed = self.encode(record.kind, &key, record.value)?;
+        let sealed = self
+            .keys
+            .seal(record.kind, &key, &serde_json::to_vec(record.value)?)?;
         let family = record.family.map(hash);
         if record.kind == "refresh" {
             let family = family
                 .as_ref()
-                .ok_or_else(|| StorageError::new("refresh family missing"))?;
+                .ok_or_else(|| AuthError::Invalid("refresh family missing".into()))?;
             let grant = record
                 .grant
-                .ok_or_else(|| StorageError::new("refresh grant missing"))?;
+                .ok_or_else(|| AuthError::Invalid("refresh grant missing".into()))?;
             let expires = record
                 .expires
                 .map(seconds)
-                .transpose()?
-                .ok_or_else(|| StorageError::new("absolute refresh expiry missing"))?;
+                .transpose()
+                .map_err(|e| AuthError::Invalid(e.to_string()))?
+                .ok_or_else(|| AuthError::Invalid("absolute refresh expiry missing".into()))?;
             // Only the engine's initial refresh artifact establishes the absolute
             // family deadline. Access-token expiry is unrelated, and rotations
             // must never slide the original deadline.
@@ -2377,10 +2189,14 @@ impl OAuthStorage {
             .bind(grant)
             .bind(expires)
             .execute(&mut *conn)
-            .await
-            .map_err(failure)?;
+            .await?;
         }
-        let expires_at = record.expires.map(seconds).transpose()?.unwrap_or(i64::MAX);
+        let expires_at = record
+            .expires
+            .map(seconds)
+            .transpose()
+            .map_err(|e| AuthError::Invalid(e.to_string()))?
+            .unwrap_or(i64::MAX);
         sqlx::query(
             "INSERT INTO trellis_platform.oauth_artifacts \
              (lookup_hash, kind, client_id, user_code_hash, grant_established_at_ns, \
@@ -2400,14 +2216,13 @@ impl OAuthStorage {
         .bind(record.kind)
         .bind(record.client)
         .bind(record.user_code)
-        .bind(nanos(record.established)?)
+        .bind(nanos(record.established).map_err(|e| AuthError::Invalid(e.to_string()))?)
         .bind(family)
         .bind(record.grant)
         .bind(&sealed)
         .bind(expires_at)
         .execute(conn)
-        .await
-        .map_err(failure)?;
+        .await?;
         Ok(())
     }
 
@@ -2479,11 +2294,7 @@ impl OAuthStorage {
         Ok(is_revoked)
     }
 
-    async fn access(
-        &self,
-        conn: &mut PgConnection,
-        token: &IssuedToken,
-    ) -> Result<(), StorageError> {
+    async fn access(&self, conn: &mut PgConnection, token: &IssuedToken) -> Result<(), AuthError> {
         self.write(
             conn,
             Record {
@@ -2505,7 +2316,7 @@ impl OAuthStorage {
         &self,
         conn: &mut PgConnection,
         token: &RefreshTokenRecord,
-    ) -> Result<(), StorageError> {
+    ) -> Result<(), AuthError> {
         self.write(
             conn,
             Record {
@@ -2523,11 +2334,7 @@ impl OAuthStorage {
         .await
     }
 
-    async fn device(
-        &self,
-        conn: &mut PgConnection,
-        grant: &DeviceGrant,
-    ) -> Result<(), StorageError> {
+    async fn device(&self, conn: &mut PgConnection, grant: &DeviceGrant) -> Result<(), AuthError> {
         self.write(
             conn,
             Record {
@@ -2549,7 +2356,7 @@ impl OAuthStorage {
         &self,
         conn: &mut PgConnection,
         code: &AuthorizationCodeRecord,
-    ) -> Result<(), StorageError> {
+    ) -> Result<(), AuthError> {
         self.write(
             conn,
             Record {
@@ -2764,11 +2571,7 @@ impl Storage for OAuthStorage {
         self.authority
             .transaction("oauth_put_device_grant", |tx: &mut PgTx<'_>| {
                 let grant = grant.clone();
-                Box::pin(async move {
-                    self.device(tx.conn(), &grant)
-                        .await
-                        .map_err(|e| AuthError::Broker(e.to_string()))
-                })
+                Box::pin(async move { self.device(tx.conn(), &grant).await })
             })
             .await
             .map_err(failure)
@@ -2829,9 +2632,7 @@ impl Storage for OAuthStorage {
                     {
                         return Ok(false);
                     }
-                    self.device(tx.conn(), &updated)
-                        .await
-                        .map_err(|e| AuthError::Broker(e.to_string()))?;
+                    self.device(tx.conn(), &updated).await?;
                     Ok(true)
                 })
             })
@@ -2846,11 +2647,7 @@ impl Storage for OAuthStorage {
         self.authority
             .transaction("oauth_put_authorization_code", |tx: &mut PgTx<'_>| {
                 let code = code.clone();
-                Box::pin(async move {
-                    self.code(tx.conn(), &code)
-                        .await
-                        .map_err(|e| AuthError::Broker(e.to_string()))
-                })
+                Box::pin(async move { self.code(tx.conn(), &code).await })
             })
             .await
             .map_err(failure)
@@ -2877,9 +2674,7 @@ impl Storage for OAuthStorage {
                     {
                         return Ok(false);
                     }
-                    self.code(tx.conn(), &updated)
-                        .await
-                        .map_err(|e| AuthError::Broker(e.to_string()))?;
+                    self.code(tx.conn(), &updated).await?;
                     Ok(true)
                 })
             })
@@ -2911,9 +2706,7 @@ impl Storage for OAuthStorage {
                     {
                         return Ok(WriteOutcome::RefusedRevoked);
                     }
-                    self.access(tx.conn(), &token)
-                        .await
-                        .map_err(|e| AuthError::Broker(e.to_string()))?;
+                    self.access(tx.conn(), &token).await?;
                     Ok(WriteOutcome::Applied)
                 })
             })
@@ -2952,9 +2745,7 @@ impl Storage for OAuthStorage {
                     {
                         return Ok(WriteOutcome::RefusedRevoked);
                     }
-                    self.refresh(tx.conn(), &token)
-                        .await
-                        .map_err(|e| AuthError::Broker(e.to_string()))?;
+                    self.refresh(tx.conn(), &token).await?;
                     Ok(WriteOutcome::Applied)
                 })
             })
@@ -3008,16 +2799,10 @@ impl Storage for OAuthStorage {
                     {
                         return Ok(false);
                     }
-                    self.refresh(tx.conn(), &spent)
-                        .await
-                        .map_err(|e| AuthError::Broker(e.to_string()))?;
-                    self.access(tx.conn(), &access)
-                        .await
-                        .map_err(|e| AuthError::Broker(e.to_string()))?;
+                    self.refresh(tx.conn(), &spent).await?;
+                    self.access(tx.conn(), &access).await?;
                     if let Some(ref next) = next {
-                        self.refresh(tx.conn(), next)
-                            .await
-                            .map_err(|e| AuthError::Broker(e.to_string()))?;
+                        self.refresh(tx.conn(), next).await?;
                     }
                     Ok(true)
                 })
@@ -3135,8 +2920,7 @@ impl Storage for OAuthStorage {
                             expires: Some(expires_at),
                         },
                     )
-                    .await
-                    .map_err(|e| AuthError::Broker(e.to_string()))?;
+                    .await?;
                     Ok(true)
                 })
             })
@@ -3312,6 +3096,19 @@ pub async fn rotate_oauth_storage_key(
         Arc::new(PostgresAuthorizationStore::open(pool, &effective, keys.target_account()).await?);
     let storage = OAuthStorage::with_previous_keys(authority, &active_key, &previous_keys)
         .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
+    // New writers reload the new primary. Drain transactions that already
+    // selected the old key without blocking refreshes during the reseal scan.
+    let mut barrier = storage
+        .authority
+        .pool()
+        .begin()
+        .await
+        .map_err(AuthError::from)?;
+    sqlx::query("LOCK TABLE trellis_platform.oauth_artifacts IN SHARE MODE")
+        .execute(&mut *barrier)
+        .await
+        .map_err(AuthError::from)?;
+    barrier.commit().await.map_err(AuthError::from)?;
     let mut report = storage
         .reseal_all_tables()
         .await
@@ -3335,6 +3132,7 @@ pub async fn rotate_oauth_storage_key(
     // 3. Verify zero non-primary-key rows remain across all encrypted tables
     //    and retire `previous_oauth_storage_keys` in `secrets.toml`.
     let primary_id = storage
+        .keys
         .primary_key_id()
         .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
     let mut still_old = 0usize;
@@ -3354,17 +3152,18 @@ pub async fn rotate_oauth_storage_key(
         "SELECT sealed_delivery_token FROM trellis_platform.account_flows WHERE sealed_delivery_token IS NOT NULL",
         "SELECT sealed_key FROM trellis_platform.service_export_spools",
     ] {
-        let rows: Vec<(Vec<u8>,)> = sqlx::query_as(sql)
-            .fetch_all(pool)
+        let mut rows = sqlx::query_scalar::<_, Vec<u8>>(sql).fetch(pool);
+        while let Some(bytes) = rows
+            .try_next()
             .await
-            .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
-        for (bytes,) in rows {
+            .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?
+        {
             if !is_sealed_with(&bytes, &primary_id) {
                 still_old += 1;
             }
         }
     }
-    let idemp_rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+    let mut idemp_rows = sqlx::query_as::<_, (String, serde_json::Value)>(
         "SELECT purpose, result_json FROM trellis_platform.idempotency_results \
          WHERE purpose IN ( \
              'rpc.users.passwordReset.create', \
@@ -3374,10 +3173,12 @@ pub async fn rotate_oauth_storage_key(
              'administrator.reset' \
          )",
     )
-    .fetch_all(pool)
-    .await
-    .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?;
-    for (purpose, result_json) in idemp_rows {
+    .fetch(pool);
+    while let Some((purpose, result_json)) = idemp_rows
+        .try_next()
+        .await
+        .map_err(|e| crate::RuntimeError::Platform(e.to_string()))?
+    {
         let is_current = if purpose == "administrator.initialize" {
             serde_json::from_value::<super::super::initialization::InitializationResult>(
                 result_json,

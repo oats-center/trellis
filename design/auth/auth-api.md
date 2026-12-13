@@ -109,22 +109,22 @@ A mutation that can't be done says why, in a message the CLI and Console show
 as it is:
 
 - An unknown target is `AuthError` `not_found`, naming its kind and ID: "no
-  user <id>", "no issuer key <id>", "deployment <id> has no webhook endpoint
-  <url>".
+  user `<id>`", "no issuer key `<id>`", "deployment `<id>` has no webhook endpoint
+  `<url>`".
 - A target in the wrong state is a validation error saying what state it is in
-  and, where it helps, what to do instead: "issuer key <id> is already
-  revoked", "session <id> has already ended", "service update <id> is already
-  rejected", "role <id> already exists; edit it instead". A role assignment
+  and, where it helps, what to do instead: "issuer key `<id>` is already
+  revoked", "session `<id>` has already ended", "service update `<id>` is already
+  rejected", "role `<id>` already exists; edit it instead". A role assignment
   or direct grant created at revision 0 when one is saved is refused this way
-  too. An active one says "<user> already has role <role>"; an expired one
+  too. An active one says "`<user>` already has role `<role>`"; an expired one
   gives no access, so it says when it ended and which revision to update:
-  "<user>'s role <role> expired at <time>; renew it by updating revision <n>".
+  "`<user>`'s role `<role>` expired at `<time>`; renew it by updating revision `<n>`".
   `RoleAssignments.Assign` and `CapabilityGrants.Grant` at that revision renew
   it with the new `expiresAt`, or none.
 - A real conflict is `AuthError` `revision_conflict`, saying what changed:
-  "user <id> changed since revision 3; reload and try again". Someone else
+  "user `<id>` changed since revision 3; reload and try again". Someone else
   changed the target after the caller read it, or a retry reused an
-  idempotency key for a different request ("idempotency key <key> was already
+  idempotency key for a different request ("idempotency key `<key>` was already
   used for a different request"). A taken username is a conflict too.
 
 Repeating a request with the same idempotency key returns its first result,
@@ -141,7 +141,7 @@ stored after ordinary rotation; explicit issuer revocation remains separate.
 
 `Issuers.Rotate` refuses a stale `expectedCurrentKeyId` with a validation error
 naming the current key. `Issuers.Revoke` revokes only a key that isn't current:
-an unknown key ID is `AuthError` `not_found` ("no issuer key <id>"), the current
+an unknown key ID is `AuthError` `not_found` ("no issuer key `<id>`"), the current
 signing key is a validation error that says to rotate first, and a key already
 revoked is a validation error saying so. A retried request with the same
 idempotency key still returns the original result.
@@ -408,19 +408,21 @@ account lifecycle nor its profile. Owner edits continue through
 `Auth.Users.Profile.Update` with the self account's profile revision. Creation
 does not provide a zero-revision bypass for updating existing profiles.
 
-`Auth.Users.PasswordReset.Create` accepts a target `userId` and returns a
-one-use token that lasts 24 hours. Open `/account/reset?token=...` on the
-Trellis origin to complete it with an Origin-checked, CSRF-protected
-native form. Creating the token does not change the password. Completion checks
-credential CAS, the target's protected-administrator status, and that the
-requester still holds `trellis.auth.v1:accounts.manage` and still reaches the
-target. It does not need the requester's session, so the token keeps working
-after they sign out. It atomically changes the credential, consumes
-the action, and revokes existing logins, OAuth grants, and refresh families.
-Bootstrap administrators cannot use this RPC reset path; their existing local
-recovery path remains authoritative. Replay responses keep the same bearer token
-under existing OAuth sealing custody; replaying creation never makes a consumed
-action usable again.
+`Auth.Users.PasswordReset.Create` takes a target `userId`. The token lasts
+24 hours and works once. Direct delivery returns the token to the caller.
+Workspace administrators requesting a reset for a user with access outside
+their workspaces must request `delivery: "notify"`. The notification
+contains the flow ID. A trusted service with `accountFlows.deliver` calls
+`Auth.AccountFlows.Claim` with that ID to retrieve the token. The claim
+clears the delivery copy, so a duplicate notification cannot retrieve it again.
+
+The recipient opens `/account/reset?token=...` on the Trellis origin.
+The form checks Origin and CSRF. Completion verifies the credential revision,
+the target's protected status and the requester's current authority over the
+target. The requester can sign out before completion. One transaction changes
+the password, consumes the action, and revokes existing logins, OAuth grants
+and refresh families. Bootstrap administrators use local recovery.
+Replaying creation cannot make a consumed action usable again.
 
 `Auth.UserIdentities.List`, `Auth.UserIdentities.Unlink`, and
 `Auth.Users.IdentityLink.Create` target the current user in the current generated

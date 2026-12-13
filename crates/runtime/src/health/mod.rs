@@ -282,13 +282,20 @@ fn build_router(
     let mut router = Router::new();
     let storage_config = std::sync::Arc::new(config);
     let storage_pool = store.pool().clone();
+    let storage_tenant = store.tenant_id.clone();
     router.register_rpc::<HealthStorageRpc, _, _>(move |_context, _input| {
         let config = std::sync::Arc::clone(&storage_config);
         let nats = nats.clone();
         let pool = storage_pool.clone();
+        let tenant_id = storage_tenant.clone();
         let shortages = std::sync::Arc::clone(&shortages);
         async move {
-            let classes = storage::collect(&config, &nats, &pool).await;
+            let is_default = tenant_id == "default";
+            let classes = if is_default {
+                storage::collect(&config, &nats, &pool).await
+            } else {
+                storage::collect_for_tenant(&config, &nats, &pool, &tenant_id).await
+            };
             let format = |at: OffsetDateTime| {
                 at.format(&time::format_description::well_known::Rfc3339)
                     .unwrap_or_default()
@@ -301,7 +308,8 @@ fn build_router(
                     "limit": usage.limit.map(|limit| limit.to_string()),
                 })
             };
-            let jetstream = match crate::capacity::Capacity::read(&nats, shortages.system()).await {
+            let system_client = is_default.then(|| shortages.system()).flatten();
+            let jetstream = match crate::capacity::Capacity::read(&nats, system_client).await {
                 Ok(capacity) => {
                     let mut problems = capacity.pressure();
                     problems.extend(shortages.outstanding());

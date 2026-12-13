@@ -1,8 +1,8 @@
 # PostgreSQL 17+ Storage & Active-Active Multi-Replica Architecture
 
-Trellis `0.104.0` uses **PostgreSQL 17+** (`sqlx 0.9.1`, `tls-rustls-ring-native-roots`) as the sole persistent relational backend for all runtime subsystems, replacing SQLite completely. Every `trellis-server` replica connects to the same PostgreSQL database via a single top-level `[storage]` pool and serves HTTP, OAuth, AuthCallout, Webhooks, and built-in RPCs **active-active**.
+Trellis uses **PostgreSQL 17+** (`sqlx 0.9.1`, `tls-rustls-ring-native-roots`) as the sole persistent relational backend for all runtime subsystems, replacing SQLite completely. Every `trellis-server` replica connects to the same PostgreSQL database via a single top-level `[storage]` pool and serves HTTP, OAuth, AuthCallout, Webhooks, and built-in RPCs **active-active**.
 
-## Five Fixed Schemas (73 Consolidated Tables, 0 Triggers)
+## Five schemas and 74 application tables
 
 Every query is explicitly schema-qualified (`<schema>.<table>`). `SET search_path` and `LISTEN`/`NOTIFY` are never used. Each schema maintains its own `<schema>._sqlx_migrations` table.
 
@@ -23,24 +23,32 @@ Canonical signed or digest-verified payloads (`definition_json`, `projection_jso
 
 ### 3. `trellis_health` (7 tables)
 
-- `health_projection_state`, `health_latest`, `health_samples` (`GENERATED ALWAYS AS IDENTITY`), `health_transition_outbox`, `health_daily_rollups`, `health_daily_rollup_state`, `health_history_pruned_before` — all partitioned by `tenant_id`.
+- `health_projection_meta` and `health_latest` hold the checkpoint and current state. `health_status_intervals` records changes. `health_metric_buckets` and `health_check_metric_buckets` aggregate measurements. `health_transition_outbox` and `health_rejections` keep publication and rejection records. All seven tables scope rows by `tenant_id`. Inspection reads the latest state, intervals and revision in one repeatable snapshot.
 
 ### 4. `trellis_events` (4 tables)
 
-- `projection_checkpoints`, `events`, `consumer_dead_letters` (with inline `transitions JSONB`), `consumer_dlq_commands` (`GENERATED ALWAYS AS IDENTITY`) — all partitioned by `tenant_id`.
+- `projection_checkpoints`, `events`, `consumer_dead_letters` (with inline `transitions JSONB`), `consumer_dlq_commands` (`GENERATED ALWAYS AS IDENTITY`) — all scoped by `tenant_id`.
 
-### 5. `trellis_jobs` (7 tables)
+### 5. `trellis_jobs` (8 tables)
 
-- `jobs_projection_checkpoint`, `jobs_projection` (absorbing 1:1 metadata & lineage + generated `search_tsv` GIN + `current_run_enqueued_at`/`current_run_started_at`), `worker_presence_projection`, `jobs_events_projection`, `jobs_wait_projection`, `jobs_error_projection`, `jobs_schedules` (`claimed_until` for `FOR UPDATE SKIP LOCKED` active-active claiming) — all partitioned by `tenant_id`.
+- `jobs_projection_checkpoint`, `jobs_projection` (absorbing 1:1 metadata & lineage + generated `search_tsv` GIN + `current_run_enqueued_at`/`current_run_started_at`), `worker_presence_projection`, `jobs_events_projection`, `jobs_wait_projection`, `jobs_error_projection`, `jobs_schedules` (`claimed_until` for `FOR UPDATE SKIP LOCKED` active-active claiming), and `pending_schedule_publishes` for scheduled slots awaiting publication. Each row is scoped by `tenant_id`.
+
+The job projection stores the complete job in `job_json`. Event projections keep the original payload bytes. Older rows and backups can still contain derived payload columns. New projection writes omit those copies. Schedules retain their own input because a scheduled job may not exist yet.
+
+Within Platform, composite foreign keys tie instances and webhook endpoints to the owning deployment and URLs to the owning endpoint. The independent projection schemas can run separately. Workspace creation refuses to reuse an ID while retained projections or webhook history still refer to it.
 
 ## Active-Active Multi-Replica Coordination
 
 1. **Zero Standby Gating for HTTP/RPC/OAuth/AuthCallout:** Every replica connects to PostgreSQL, serves the single canonical root URL, runs `AuthCallout`, runs `OAuthEngine` with the DB-shared HMAC DPoP nonce secret, runs `Jobs`/`Events`/`Health` RPCs and `Watch` subscriptions, and claims `jobs_schedules`, `webhook_attempts`, `post_commit_actions`, `enforcement_work`, and `service_updates` concurrently via `FOR UPDATE SKIP LOCKED`.
-2. **Startup Bootstrap Lease (`bootstrap.broker_reconcile`):** A short NATS KV lease serializes startup migrations, broker identity binding, NATS account JWT pushes, and generated TLS synchronization across replicas booting concurrently.
-3. **Leased Single-Writer JetStream Projectors:** Each `(tenant_id, subsystem)` JetStream projector (`projector.jobs.<tenant>`, `projector.events.<tenant>`, `projector.health.<tenant>`) acquires a NATS KV lease via `run_leased_singleton`. On graceful `SIGTERM`, the lease is released immediately for sub-second failover; on `SIGKILL`, standby replicas take over when the KV TTL expires.
+2. **Startup Bootstrap Lease (`bootstrap.broker_reconcile`):** A short NATS KV lease serializes startup migrations, broker identity binding, NATS account JWT pushes, and generated TLS synchronization across replicas booting concurrently. Shutdown interrupts acquisition and reconciliation. Losing ownership cancels the operation, and a revision-checked release confirms ownership at completion. Every role verifies the broker against the shared database before changing resources. Generated TLS also synchronizes every 12 hours under the PostgreSQL advisory lock. A leaf renewed for unchanged hosts keeps the installation CA while that CA is outside its own renewal window.
+3. **Leased Single-Writer JetStream Projectors:** Each `(tenant_id, subsystem)` JetStream projector (`projector.jobs.<tenant>`, `projector.events.<tenant>`, `projector.health.<tenant>`) acquires a NATS KV lease via `run_leased_singleton`. On graceful `SIGTERM`, the lease is released immediately for sub-second failover; on `SIGKILL`, standby replicas take over when the KV TTL expires. A projector that loses renewal stops its work and returns to standby in the same process.
 4. **Cross-Replica Control Bus + 30s Fallback Sweep:** Post-commit `WakeHints` publish lightweight invalidation signals on `trellis.internal.control.v1.<kind>` (evicting issuer/OIDC caches, refreshing OAuth client CORS origins, waking effect workers, and triggering tenant reconciliation), backed by a 30-second periodic DB sweep.
 5. **Transaction Isolation:** Platform mutations run at `SERIALIZABLE` isolation with automatic bounded retry on SQLSTATE `40001` (`serialization_failure`) and `40P01` (`deadlock_detected`). Post-commit wake hints and audit notifications are buffered on `PgTx` and emitted strictly after `COMMIT`.
 
 ## Logical Backup & Restore (`FORMAT = 1`)
 
-`trellis-server backup` dumps all 5 schemas inside a single `REPEATABLE READ READ ONLY` transaction (`SET LOCAL bytea_output = 'hex'`) using PostgreSQL `to_jsonb(t)` plus identity sequence high-water marks, followed by root and workspace-tenant JetStream snapshots and `secrets.toml`. `trellis-server restore` truncates and restores tables in dynamic FK topological order via `jsonb_populate_recordset` with `OVERRIDING SYSTEM VALUE`, resets identity sequences via `setval`, and records restored tenant streams in `tenants.restored_streams_json` so interrupted restores resume cleanly.
+`trellis-server backup` reads all five schemas in one `REPEATABLE READ READ ONLY` transaction with hex byte output. It streams each row as PostgreSQL JSON text and records identity sequence positions. This preserves database numeric precision and bounds working memory by the largest row. The workspace list comes from that same snapshot. The backup then captures the root and corresponding workspace JetStream streams.
+
+`trellis-server restore` checks the backup and destination before replacement. It indexes row boundaries in the dump and restores batches of whole rows in foreign-key order. It resets identity sequences and uses the deployment's workspace for instances, webhook endpoints and webhook URLs. Restoring a dump that predates scheduled publications clears the destination's pending publications.
+
+Startup restores the staged streams before starting projectors. It tracks workspace streams across interruptions and propagates consumer reset failures so an operator can retry recovery.

@@ -119,7 +119,7 @@ test("active waits persist wait edges and resume after both success and failure"
 
 test("republishing a completed prepared submission after broker deduplication does not execute it again", async () => {
   await withBroker(async (fixture) => {
-    const { manager, jsm, host, settled, completed, nc, encode } = fixture;
+    const { manager, jsm, host, settled, completed } = fixture;
     await jsm.streams.update("ADAPTER_JOBS", { duplicate_window: 100_000_000 });
     const submission = prepareJobSubmission({
       submissionId: newId("jobSubmission"),
@@ -135,62 +135,15 @@ test("republishing a completed prepared submission after broker deduplication do
     const job = await manager.createPrepared(submission);
     await settled();
     const original = await completed(job);
-    for (let index = 0; index < 50_000; index++) {
-      const eventType = index % 2 === 0 ? "progress" : "logged";
-      nc.publish(
-        `adapter.jobs.svc.refresh.${job.id}.${eventType}`,
-        encode({
-          ...original,
-          eventType,
-          state: "active",
-          previousState: "active",
-        }),
-      );
-    }
-    await nc.flush();
-    await waitFor(
-      async () =>
-        (await jsm.streams.info("ADAPTER_JOBS")).state.messages >= 50_003,
+    await fixture.checkRecovery(
+      { ...original, state: "active", previousState: "active" },
+      async () => {
+        // Exercise the broker's actual finite deduplication contract.
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        await manager.createPrepared(submission);
+      },
     );
-    let recoveryReads = 0;
-    const scanSubjects = new Set<string>();
-    const reads = [
-      "$JS.API.DIRECT.GET.ADAPTER_JOBS",
-      "$JS.API.DIRECT.GET.ADAPTER_JOBS.>",
-    ].map((subject) =>
-      nc.subscribe(subject, {
-        callback: (_error, message) => {
-          recoveryReads++;
-          if (message.subject === "$JS.API.DIRECT.GET.ADAPTER_JOBS") {
-            const query = message.json<{ next_by_subj?: string }>();
-            if (query.next_by_subj) scanSubjects.add(query.next_by_subj);
-          }
-        },
-      }),
-    );
-    // This wait exercises the broker's actual finite deduplication contract.
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    await manager.createPrepared(submission);
-    await settled();
-    await nc.flush();
-    for (const subscription of reads) subscription.unsubscribe();
     assert.deepEqual(executions, 1);
-    assert(
-      scanSubjects.size > 0,
-      "the probe must observe historical scan requests",
-    );
-    assert(
-      [...scanSubjects].every(
-        (subject) => !subject.includes("*") && !subject.includes(">"),
-      ),
-      `recovery must not scan observation wildcards: ${JSON.stringify([
-        ...scanSubjects,
-      ])}`,
-    );
-    assert(
-      recoveryReads > 0 && recoveryReads < 32,
-      `terminal recovery must exclude 50,000 observations, got ${recoveryReads} direct reads`,
-    );
     assert.deepEqual((await completed(job)).result, original.result);
     assert.deepEqual(
       (await jsm.consumers.info("ADAPTER_JOBS", "worker")).ack_floor
@@ -227,63 +180,18 @@ test("deadline recovery excludes retained observation traffic before invoking cl
       timestamp: new Date().toISOString(),
     };
     await f.js.publish(`${prefix}.${job.id}.started`, f.encode(started));
-    for (let index = 0; index < 50_000; index++) {
-      const eventType = index % 2 === 0 ? "progress" : "logged";
-      f.nc.publish(
-        `${prefix}.${job.id}.${eventType}`,
-        f.encode({ ...started, eventType }),
-      );
-    }
-    await f.nc.flush();
-    await waitFor(
-      async () =>
-        (await f.jsm.streams.info("ADAPTER_JOBS")).state.messages >= 50_002,
-    );
-    let recoveryReads = 0;
-    const scanSubjects = new Set<string>();
-    const reads = [
-      "$JS.API.DIRECT.GET.ADAPTER_JOBS",
-      "$JS.API.DIRECT.GET.ADAPTER_JOBS.>",
-    ].map((subject) =>
-      f.nc.subscribe(subject, {
-        callback: (_error, message) => {
-          recoveryReads++;
-          if (message.subject === "$JS.API.DIRECT.GET.ADAPTER_JOBS") {
-            const query = message.json<{ next_by_subj?: string }>();
-            if (query.next_by_subj) scanSubjects.add(query.next_by_subj);
-          }
-        },
-      }),
-    );
     let cleanups = 0;
-    await f.host(async (active) => {
-      assert.deepEqual(
-        active.cancellationToken().reason(),
-        "deadline-exceeded",
-      );
-      cleanups++;
-      return { reconciled: true };
+    await f.checkRecovery(started, async () => {
+      await f.host(async (active) => {
+        assert.deepEqual(
+          active.cancellationToken().reason(),
+          "deadline-exceeded",
+        );
+        cleanups++;
+        return { reconciled: true };
+      });
     });
-    await f.settled();
-    await f.nc.flush();
-    for (const subscription of reads) subscription.unsubscribe();
     assert.deepEqual(cleanups, 1);
-    assert(
-      scanSubjects.size > 0,
-      "the probe must observe historical scan requests",
-    );
-    assert(
-      [...scanSubjects].every(
-        (subject) => !subject.includes("*") && !subject.includes(">"),
-      ),
-      `recovery must not scan observation wildcards: ${JSON.stringify([
-        ...scanSubjects,
-      ])}`,
-    );
-    assert(
-      recoveryReads > 0 && recoveryReads < 32,
-      `deadline cleanup must exclude observations, got ${recoveryReads} direct reads`,
-    );
     assert.deepEqual(
       (await getLatestLifecycleEvent(f.jsm.direct, "ADAPTER_JOBS", prefix, job))
         ?.state,
@@ -468,6 +376,66 @@ async function brokerFixture(nats: TrellisTestRuntime, keyed: boolean) {
       const info = await jsm.consumers.info("ADAPTER_JOBS", "worker");
       return info.num_pending === 0 && info.num_ack_pending === 0;
     });
+  const checkRecovery = async (
+    event: JobEvent,
+    recover: () => Promise<void>,
+  ) => {
+    const before = (await jsm.streams.info("ADAPTER_JOBS")).state.messages;
+    const progress = encode({ ...event, eventType: "progress" });
+    const logged = encode({ ...event, eventType: "logged" });
+    // Keep the event loop available for the worker's pull heartbeats.
+    for (let batch = 0; batch < 50; batch++) {
+      for (let i = 0; i < 500; i++) {
+        nc.publish(`${prefix}.${event.jobId}.progress`, progress);
+        nc.publish(`${prefix}.${event.jobId}.logged`, logged);
+      }
+      await nc.flush();
+    }
+    await waitFor(
+      async () =>
+        (await jsm.streams.info("ADAPTER_JOBS")).state.messages >=
+        before + 50_000,
+    );
+    let recoveryReads = 0;
+    const scanSubjects = new Set<string>();
+    const reads = [
+      "$JS.API.DIRECT.GET.ADAPTER_JOBS",
+      "$JS.API.DIRECT.GET.ADAPTER_JOBS.>",
+    ].map((subject) =>
+      nc.subscribe(subject, {
+        callback: (_error, message) => {
+          recoveryReads++;
+          if (message.subject === "$JS.API.DIRECT.GET.ADAPTER_JOBS") {
+            const query = message.json<{ next_by_subj?: string }>();
+            if (query.next_by_subj) scanSubjects.add(query.next_by_subj);
+          }
+        },
+      }),
+    );
+    try {
+      await recover();
+      await settled();
+      await nc.flush();
+    } finally {
+      for (const subscription of reads) subscription.unsubscribe();
+    }
+    assert(
+      scanSubjects.size > 0,
+      "the probe must observe historical scan requests",
+    );
+    assert(
+      [...scanSubjects].every(
+        (subject) => !subject.includes("*") && !subject.includes(">"),
+      ),
+      `recovery must not scan observation wildcards: ${JSON.stringify([
+        ...scanSubjects,
+      ])}`,
+    );
+    assert(
+      recoveryReads > 0 && recoveryReads < 32,
+      `recovery must exclude 50,000 observations, got ${recoveryReads} direct reads`,
+    );
+  };
   const host = async (
     handler: Parameters<typeof startNatsWorkerHostFromBinding>[1]["handler"],
     concurrency = 1,
@@ -522,6 +490,7 @@ async function brokerFixture(nats: TrellisTestRuntime, keyed: boolean) {
     event,
     keyState,
     completed,
+    checkRecovery,
     settled,
     host,
     slot,

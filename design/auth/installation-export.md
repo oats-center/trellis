@@ -61,11 +61,23 @@ derivation's labels use the same name, so a service bundle never opens as an
 installation export or the other way round. Inside is the content:
 
 ```text
-TRELLIS-INSTALL\n, then a 4-byte container format (2; format 1 remains accepted on import)
-meta.json                   container format, Trellis version, source installation and origin, each kind's format
-records/<kind>.json         { "kind", "format", "records": [...] }, one or more per record kind (including `tenants` in format 2)
+TRELLIS-INSTALL\n, then a 4-byte container format (1)
+meta.json                   container format, Trellis version, source installation and origin, each kind's format, deploymentTenants
+records/<kind>.json         { "kind", "format", "records": [...] }, one or more per record kind (including `tenants`)
 deployments/<id>.bundle     the content of one service bundle per service or device deployment
 ```
+
+Roles and direct grants in non-default workspaces include `tenantId`.
+Records without this field use the default workspace. Older exports omitted
+this ownership, so re-export from the source before moving workspace policies.
+
+`deploymentTenants` maps every bundled deployment ID to its source workspace.
+Preview, creation and resumed data loading use that workspace. Deployment IDs
+are unique across the installation. The same participant can run in separate
+workspaces. Earlier archives without the map can still move deployments when
+the source had only the default workspace. If there are other workspaces and
+the archive includes deployments, import stops before applying any records.
+Re-export the source to include the mapping.
 
 Each entry is a 2-byte name length, the name, and chunks of a 4-byte length
 and that many bytes, ended by a zero length. The passphrase proves the file

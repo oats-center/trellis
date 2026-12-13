@@ -530,8 +530,8 @@ impl Webhooks {
     }
 
     /// The webhook routes on the Trellis listener.
-    pub(crate) fn router(&self) -> axum::Router {
-        intake::router(self.clone())
+    pub(crate) fn router(&self, cells: crate::tenant_cells::TenantCells) -> axum::Router {
+        intake::router(self.clone(), cells)
     }
 
     pub(crate) fn directory(&self) -> Arc<Directory> {
@@ -808,21 +808,24 @@ impl Webhooks {
                     // Commits often come in bursts; take them as one reload.
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     changed.mark_unchanged();
-                    if let Err(error) = self.reload().await {
-                        tracing::warn!(%error, "webhook endpoints could not be reloaded");
+                    let mut backoff = trellis_runtime_support::Backoff::default();
+                    while let Err(error) = self.reload().await {
+                        let delay = backoff.failed();
+                        tracing::warn!(%error, ?delay, "retrying webhook directory reload");
+                        tokio::select! {
+                            () = stop.stopped() => return Ok(()),
+                            () = tokio::time::sleep(delay) => {}
+                        }
                     }
-                    // A deployment no longer served loses its worker before
-                    // its stream goes, so the worker cannot create it again.
-                    workers.retain(|deployment, _| {
-                        self.directory().deployments().contains_key(deployment)
-                    });
+                    let active = self.directory().deployments();
+                    workers.retain(|deployment, _| active.contains_key(deployment));
                     self.release_removed().await;
                 }
                 _ = sweep.tick() => {
                     self.release_removed().await;
                     self.sweep().await;
                     if let Ok(count) =
-                        records::WebhookRecordsRepository::pending_attempts(&self.inner.records)
+                        self.inner.records.pending()
                             .await
                     {
                         pending.store(count, std::sync::atomic::Ordering::Relaxed);

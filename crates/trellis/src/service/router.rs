@@ -857,23 +857,23 @@ impl Router {
                             }
                         };
                         let lease = accepted_generation(&owner, &ctx).await?;
-                        let reserved = live_router::reserve_live::<D, _>(
+                        let reserved = live_router::reserve_session(
                             owner.client(),
                             lease,
                             owner.manager()?,
-                            &live_router::LiveOpenRequest {
+                            live_router::SessionOpenRequest {
                                 request: ctx,
-                                inputs: live_router::LiveOpenInputs {
-                                    base_subject: handler_subject,
-                                },
+                                base_subject: handler_subject,
                                 opening: meta,
-                                encoded_input,
+                                api_id: D::API_ID,
+                                key: D::KEY,
+                                source: live_router::SessionSource::Live(encoded_input),
                                 cancellation,
                             },
                             source_factory,
                         )
                         .await?;
-                        Ok(HandlerResponse::LivePrepared(Box::new(reserved.prepared)))
+                        Ok(HandlerResponse::LivePrepared(Box::new(reserved)))
                     })
                 }),
             }),
@@ -1058,22 +1058,30 @@ impl Router {
                                     ))
                                 };
                                 let lease = accepted_generation(&owner, &ctx).await?;
-                                let reserved = live_router::reserve_operation_watch::<D, _>(
+                                let reserved = live_router::reserve_session(
                                     owner.client(),
                                     lease,
                                     owner.manager()?,
-                                    &live_router::OperationWatchOpenRequest {
+                                    live_router::SessionOpenRequest {
                                         request: ctx,
-                                        inputs: live_router::OperationWatchOpenInputs {
-                                            base_subject: subject,
+                                        base_subject: subject,
+                                        api_id: D::API_ID,
+                                        key: D::KEY,
+                                        opening: live_router::LiveOpeningMeta {
+                                            open_id: opening.open_id,
+                                            receive_max_payload_bytes: opening
+                                                .receive_max_payload_bytes,
                                         },
-                                        opening,
+                                        source: live_router::SessionSource::Operation {
+                                            operation_id: opening.operation_id,
+                                            include_updates,
+                                        },
                                         cancellation,
                                     },
                                     source_factory,
                                 )
                                 .await?;
-                                Ok(HandlerResponse::LivePrepared(Box::new(reserved.prepared)))
+                                Ok(HandlerResponse::LivePrepared(Box::new(reserved)))
                             }
                             "cancel" if D::CANCELABLE => {
                                 Ok(HandlerResponse::Frames(vec![snapshot_frame::<D>(
@@ -1150,13 +1158,9 @@ impl Router {
         payload: Bytes,
         context: RequestContext,
     ) -> Result<Bytes, ServerError> {
-        let mut frames = self
-            .handle_request_frames(subject, payload, context)
-            .await?;
-        let first = frames.drain(..).next().ok_or_else(|| {
-            ServerError::Internal(format!("handler for '{subject}' returned no response"))
-        })?;
-        Ok(first)
+        self.handle_request_response(subject, payload, context)
+            .await?
+            .into_first_frame(subject)
     }
 
     /// Return declared capabilities required for the routed request payload.
@@ -1221,16 +1225,9 @@ impl Router {
         payload: Bytes,
         context: RequestContext,
     ) -> Result<Vec<Bytes>, ServerError> {
-        match self
-            .handle_request_response(subject, payload, context)
+        self.handle_request_response(subject, payload, context)
             .await?
-        {
-            HandlerResponse::Frames(frames) => Ok(frames),
-            HandlerResponse::Error(payload) => Ok(vec![payload]),
-            HandlerResponse::LivePrepared(_) => Err(ServerError::Internal(
-                "a live response requires a live owner and cannot be collected".to_owned(),
-            )),
-        }
+            .into_frames()
     }
 
     /// Dispatch one request to the registered handler for its subject.

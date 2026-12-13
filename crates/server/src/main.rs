@@ -952,21 +952,6 @@ async fn run(policy: StartupPolicy) -> miette::Result<()> {
             println!("{}", serde_json::json!({"adminAccountUrl":url}));
         }
     }
-    let renewal = (policy.operation == Operation::Run).then(|| {
-        let config = config.clone();
-        let data = paths.data.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(12 * 60 * 60));
-            loop {
-                interval.tick().await;
-                if let Err(renew_error) =
-                    trellis_runtime::installation::renew_generated_tls(&config, &data)
-                {
-                    error!(%renew_error, "failed to renew generated TLS");
-                }
-            }
-        })
-    });
     let result = if policy.operation == Operation::Check {
         let report = trellis_runtime::check(
             policy.mode,
@@ -997,9 +982,6 @@ async fn run(policy: StartupPolicy) -> miette::Result<()> {
         .await
         .into_diagnostic()
     };
-    if let Some(renewal) = renewal {
-        renewal.abort();
-    }
     if let Some(server) = managed.as_mut() {
         info!("stopping managed NATS");
         if let Err(stop_error) = server.stop() {

@@ -55,7 +55,7 @@ pub(super) fn register_inspector_rpc<P: ParticipantDescriptor>(
             )
             .await
             .map_err(rpc_error)?;
-            list_entries_inner(&target.store, &target.nats, &actor, &input)
+            list_entries(&target.store, &target.nats, &actor, &input)
                 .await
                 .map_err(rpc_error)
         }
@@ -81,7 +81,7 @@ pub(super) fn register_inspector_rpc<P: ParticipantDescriptor>(
             )
             .await
             .map_err(rpc_error)?;
-            get_entry_inner(&target.store, &target.nats, &actor, &input)
+            get_entry(&target.store, &target.nats, &actor, &input)
                 .await
                 .map_err(rpc_error)
         }
@@ -94,9 +94,10 @@ async fn load_inspectable_resource(
     resource_id: &str,
 ) -> Result<ResourceTarget, AuthError> {
     let mut conn = store.pool().acquire().await?;
-    PostgresAuthorizationStore::require_administration(
+    PostgresAuthorizationStore::require_tenant_administration(
         &mut conn,
         actor,
+        store.tenant_id(),
         Administration::InspectResourceData,
     )
     .await?;
@@ -137,17 +138,7 @@ fn format_offset_time(dt: time::OffsetDateTime) -> Option<Timestamp> {
         .and_then(|s| s.parse().ok())
 }
 
-#[expect(dead_code, reason = "retained for direct internal inspection callers")]
-pub(crate) async fn list_entries(
-    store: &Arc<PostgresAuthorizationStore>,
-    operational: &async_nats::Client,
-    actor: &str,
-    input: &AuthResourceEntriesListRequest,
-) -> Result<AuthResourceEntriesListResponse, AuthError> {
-    list_entries_inner(store, operational, actor, input).await
-}
-
-async fn list_entries_inner(
+pub(super) async fn list_entries(
     store: &Arc<PostgresAuthorizationStore>,
     operational: &async_nats::Client,
     actor: &str,
@@ -369,17 +360,7 @@ async fn list_entries_inner(
     }
 }
 
-#[expect(dead_code, reason = "retained for direct internal inspection callers")]
-pub(crate) async fn get_entry(
-    store: &Arc<PostgresAuthorizationStore>,
-    operational: &async_nats::Client,
-    actor: &str,
-    input: &AuthResourceEntryGetRequest,
-) -> Result<AuthResourceEntryGetResponse, AuthError> {
-    get_entry_inner(store, operational, actor, input).await
-}
-
-async fn get_entry_inner(
+pub(super) async fn get_entry(
     store: &Arc<PostgresAuthorizationStore>,
     operational: &async_nats::Client,
     actor: &str,

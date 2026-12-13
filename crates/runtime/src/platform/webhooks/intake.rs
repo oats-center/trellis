@@ -24,10 +24,10 @@ const MAX_HEADERS: usize = 100;
 const MAX_HEADER_BYTES: usize = 32 << 10;
 
 /// The webhook routes. They never send CORS headers.
-pub(crate) fn router(webhooks: Webhooks) -> Router {
+pub(crate) fn router(webhooks: Webhooks, cells: crate::tenant_cells::TenantCells) -> Router {
     Router::new()
         .route("/webhooks/{service}/{id}", any(handle))
-        .with_state(webhooks)
+        .with_state((webhooks, cells))
 }
 
 /// Error responses have an empty body, so they tell a prober nothing.
@@ -98,7 +98,7 @@ fn reject(status: StatusCode, reason: &'static str) -> Refusal {
 }
 
 async fn handle(
-    State(webhooks): State<Webhooks>,
+    State((mut webhooks, cells)): State<(Webhooks, crate::tenant_cells::TenantCells)>,
     Path((service, id)): Path<(String, String)>,
     request: Request,
 ) -> Response {
@@ -112,7 +112,17 @@ async fn handle(
             return empty(StatusCode::NOT_FOUND);
         }
     }
-    let directory = webhooks.directory();
+    let mut directory = webhooks.directory();
+    if !directory.by_url.contains_key(&id) && id.len() == 28 {
+        match cells.webhook_owner(&id).await {
+            Ok(Some(owner)) => {
+                webhooks = owner;
+                directory = webhooks.directory();
+            }
+            Ok(None) => {}
+            Err(_) => return empty(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    }
     let Some(endpoint) = directory
         .by_url
         .get(&id)
@@ -123,7 +133,10 @@ async fn handle(
         return empty(StatusCode::NOT_FOUND);
     };
     // A disabled deployment or endpoint stores nothing from the request.
-    if !endpoint.record.deployment_enabled || !endpoint.record.endpoint_enabled {
+    if !endpoint.record.deployment_enabled
+        || !endpoint.record.endpoint_enabled
+        || webhooks.inner.publisher.borrow().is_none()
+    {
         return empty(StatusCode::SERVICE_UNAVAILABLE);
     }
     let client = request
@@ -596,7 +609,8 @@ async fn intake(
                     }
                 }
             }
-            let _ = records
+            // The worker can claim only a committed pending attempt.
+            if records
                 .insert(
                     new(),
                     Outcome {
@@ -605,7 +619,16 @@ async fn intake(
                         ..Outcome::default()
                     },
                 )
-                .await;
+                .await
+                .is_err()
+            {
+                return Ok((
+                    "unavailable",
+                    503,
+                    empty(StatusCode::SERVICE_UNAVAILABLE),
+                    size,
+                ));
+            }
             match webhooks.store(&stored).await {
                 Ok(sequence) => {
                     let _ = records.set_stream_sequence(attempt_id, sequence).await;
@@ -624,17 +647,18 @@ async fn intake(
                         super::StoreFailure::Other(_) => "intake storage unavailable".to_owned(),
                         known => known.to_string(),
                     };
-                    let _ = super::records::WebhookRecordsRepository::set_attempt_outcome(
-                        records,
-                        attempt_id,
-                        Outcome {
-                            outcome: "unavailable",
-                            reason: Some(reason),
-                            status: Some(503),
-                            ..Outcome::default()
-                        },
-                    )
-                    .await;
+                    let _ = records
+                        .set_outcome(
+                            attempt_id,
+                            "pending",
+                            Outcome {
+                                outcome: "unavailable",
+                                reason: Some(reason),
+                                status: Some(503),
+                                ..Outcome::default()
+                            },
+                        )
+                        .await;
                     Ok((
                         "unavailable",
                         503,
@@ -651,9 +675,7 @@ async fn intake(
             let outcome = verdict.outcome(false);
             let label = outcome.outcome;
             let status = outcome.status.unwrap_or(definition.status);
-            let _ =
-                super::records::WebhookRecordsRepository::insert_attempt(records, new(), outcome)
-                    .await;
+            let _ = records.insert(new(), outcome).await;
             if matches!(verdict, Verdict::Rejected { .. }) {
                 webhooks
                     .inner

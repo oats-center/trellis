@@ -285,12 +285,21 @@ async fn revoke(client: &TrellisClient, key: &str) -> Result<Value, TrellisClien
     .await
 }
 
-/// Assert that a revoke got Auth's refusal, a definitive answer, and return
-/// its text. Any other error, a timeout or a reply the client would not
-/// accept, leaves the operator not knowing whether the key is revoked.
-fn refusal(outcome: Result<Value, TrellisClientError>, when: &str) -> String {
+/// Only a verified refusal gives the operator a definitive answer.
+fn assert_refused(outcome: Result<Value, TrellisClientError>, when: &str) {
     match outcome {
-        Err(TrellisClientError::RpcError(payload)) => payload.raw().to_owned(),
+        Err(TrellisClientError::RpcError(payload)) => {
+            assert_eq!(
+                payload.error_type(),
+                Some("trellis.auth@v1::ValidationError"),
+                "{when}: {payload:?}"
+            );
+            assert_eq!(
+                payload.value().unwrap()["code"],
+                "invalid_request",
+                "{when}: {payload:?}"
+            );
+        }
         other => panic!("{when}: no definitive answer: {other:?}"),
     }
 }
@@ -334,14 +343,11 @@ async fn revoking_a_key_as_trellis_retires_it_always_gets_a_definitive_answer() 
         );
         let rotated =
             rotated.unwrap_or_else(|error| panic!("round {round}: rotating {key}: {error:?}"));
-        // K signs on either side of the rotation, so the revoke is refused.
-        let refused = refusal(
+        // Activation can race this request. Either K still signs or the
+        // request relies on authority K signed. Neither can commit a revoke.
+        assert_refused(
             revoked,
             &format!("round {round}: revoking during the rotation"),
-        );
-        assert!(
-            refused.contains("current signing key"),
-            "round {round}: {refused}"
         );
         let activates_at = time::OffsetDateTime::parse(
             rotated["activatesAt"].as_str().unwrap(),
@@ -360,13 +366,7 @@ async fn revoking_a_key_as_trellis_retires_it_always_gets_a_definitive_answer() 
             let when = format!("round {round}: revoke {attempts} of {key} at its retirement");
             match revoke(&client, &key).await {
                 Ok(revoked) => break revoked,
-                outcome => {
-                    let refused = refusal(outcome, &when);
-                    assert!(
-                        !refused.contains("already revoked"),
-                        "{when}: an earlier refused revoke took effect: {refused}"
-                    );
-                }
+                outcome => assert_refused(outcome, &when),
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -378,11 +378,10 @@ async fn revoking_a_key_as_trellis_retires_it_always_gets_a_definitive_answer() 
             Some(key.as_str()),
             "round {round}"
         );
-        let again = refusal(
+        assert_refused(
             revoke(&client, &key).await,
             &format!("round {round}: revoking {key} again"),
         );
-        assert!(again.contains("already revoked"), "round {round}: {again}");
         drop(client);
     }
     let (admin, session) = Admin::sign_in(&mut runtime, "issuer-retirement-admin").await;

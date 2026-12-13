@@ -23,11 +23,11 @@ pub struct EventsRuntime {
 impl EventsRuntime {
     /// Return the current retained sequence bounds for diagnostics.
     pub async fn stream_bounds(&self) -> Result<(u64, u64), String> {
-        let mut stream = jetstream::new(self.nats.clone())
+        let stream = jetstream::new(self.nats.clone())
             .get_stream(EVENT_STREAM)
             .await
             .map_err(|error| error.to_string())?;
-        let info = stream.info().await.map_err(|error| error.to_string())?;
+        let info = stream.cached_info();
         Ok((info.state.first_sequence, info.state.last_sequence))
     }
 
@@ -35,7 +35,7 @@ impl EventsRuntime {
     /// stream no longer holds it because it expired, was purged, or was deleted.
     pub async fn stream_message_subject(&self, sequence: u64) -> Result<Option<String>, String> {
         let stream = jetstream::new(self.nats.clone())
-            .get_stream(EVENT_STREAM)
+            .get_stream_no_info(EVENT_STREAM)
             .await
             .map_err(|error| error.to_string())?;
         match stream.get_raw_message(sequence).await {
@@ -65,7 +65,7 @@ impl EventsRuntime {
     /// Open a new-only ephemeral event stream consumer.
     pub async fn live_events(&self) -> Result<EventsMessageStream, String> {
         let stream = jetstream::new(self.nats.clone())
-            .get_stream(EVENT_STREAM)
+            .get_stream_no_info(EVENT_STREAM)
             .await
             .map_err(|error| error.to_string())?;
         let consumer = stream
@@ -101,7 +101,7 @@ impl EventsRuntime {
         replay_all: bool,
     ) -> Result<consumer::Consumer<consumer::pull::Config>, String> {
         let stream = jetstream::new(self.nats.clone())
-            .get_stream(EVENT_STREAM)
+            .get_stream_no_info(EVENT_STREAM)
             .await
             .map_err(|error| error.to_string())?;
         stream
@@ -127,7 +127,7 @@ impl EventsRuntime {
     /// Return Events stream consumer metadata.
     pub async fn consumers(&self) -> Result<Vec<consumer::Info>, String> {
         let stream = jetstream::new(self.nats.clone())
-            .get_stream(EVENT_STREAM)
+            .get_stream_no_info(EVENT_STREAM)
             .await
             .map_err(|error| error.to_string())?;
         let mut consumers = stream.consumers();
@@ -141,7 +141,7 @@ impl EventsRuntime {
     /// Return the live consumers on the dead-letter stream.
     pub async fn dlq_consumers(&self) -> Result<Vec<consumer::Info>, String> {
         let stream = jetstream::new(self.nats.clone())
-            .get_stream(DLQ_STREAM)
+            .get_stream_no_info(DLQ_STREAM)
             .await
             .map_err(|error| error.to_string())?;
         let mut consumers = stream.consumers();
@@ -155,7 +155,7 @@ impl EventsRuntime {
     /// Return metadata for one Events stream consumer.
     pub async fn consumer(&self, name: &str) -> Result<consumer::Info, String> {
         let stream = jetstream::new(self.nats.clone())
-            .get_stream(EVENT_STREAM)
+            .get_stream_no_info(EVENT_STREAM)
             .await
             .map_err(|error| error.to_string())?;
         stream

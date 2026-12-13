@@ -153,14 +153,26 @@
   let watchStatus = $state("Unavailable");
   let jobsSequence = 0;
   let metricsSequence = 0;
+  let servicesSequence = 0;
+  let refreshSequence = 0;
   let disposed = false;
   let liveWatch: LiveWatch | null = null;
   const refreshScheduler = new RefreshScheduler({
     canRefresh: () => !disposed && document.visibilityState === "visible",
-    onRefresh: () => refresh(false),
+    onRefresh: () => loadJobs(false),
     onRefreshError: (cause) => {
       error = errorMessage(cause);
     },
+  });
+  const metricsScheduler = new RefreshScheduler({
+    canRefresh: () => !disposed && document.visibilityState === "visible",
+    delayMs: 5_000,
+    onRefresh: loadMetrics,
+  });
+  const servicesScheduler = new RefreshScheduler({
+    canRefresh: () => !disposed && document.visibilityState === "visible",
+    delayMs: 30_000,
+    onRefresh: loadServices,
   });
   const selectedJobs = new SvelteSet<string>();
   let bulkBusy = $state(false);
@@ -587,77 +599,73 @@
     error = null;
     unavailableMessage = null;
     const query = buildQuery();
-    // The job query is the primary result; service discovery and summary are
-    // independent panels whose failure must not discard it.
-    const [queryResult, servicesResult, summaryResult] =
-      await Promise.allSettled([
-        loadJobsQueryPage(
-          {
-            queryJobs: (input) =>
-              trellis.jobsQuery(input, { timeout: rpcTimeout }),
-          },
-          query,
-        ),
-        loadJobsServices({
-          listServices: (input) =>
-            trellis.listServices(input, { timeout: rpcTimeout }),
-        }),
-        loadJobsSummary(
-          {
-            summarizeJobs: (input) =>
-              trellis.jobsSummary(input, { timeout: rpcTimeout }),
-          },
-          summaryScope(query),
-        ),
-      ]);
-    if (sequence !== jobsSequence || disposed) return;
+    const summary = loadSummary(query, sequence);
     try {
-      if (queryResult.status === "fulfilled") {
-        if (queryResult.value.available) {
-          jobs = queryResult.value.jobs;
-          nextCursor = queryResult.value.nextCursor;
-        } else {
-          unavailableMessage = queryResult.value.message;
-          jobs = [];
-          nextCursor = undefined;
-        }
+      const result = await loadJobsQueryPage(
+        {
+          queryJobs: (input) =>
+            trellis.jobsQuery(input, { timeout: rpcTimeout }),
+        },
+        query,
+      );
+      if (sequence !== jobsSequence || disposed) return;
+      if (result.available) {
+        jobs = result.jobs;
+        nextCursor = result.nextCursor;
+        lastUpdated = new Date();
       } else {
-        throw queryResult.reason;
-      }
-      if (
-        servicesResult.status === "fulfilled" &&
-        servicesResult.value.available
-      ) {
-        services = servicesResult.value.services;
-        servicesError = null;
-      } else {
-        services = [];
-        servicesError =
-          servicesResult.status === "rejected"
-            ? errorMessage(servicesResult.reason)
-            : (servicesResult.value as { message: string }).message;
-      }
-      if (
-        summaryResult.status === "fulfilled" &&
-        summaryResult.value.available
-      ) {
-        groups = summaryResult.value.groups;
-        stats = summaryResult.value.stats;
-        summaryError = null;
-      } else {
-        groups = [];
-        stats = { byState: {}, total: 0n };
-        summaryError =
-          summaryResult.status === "rejected"
-            ? errorMessage(summaryResult.reason)
-            : (summaryResult.value as { message: string }).message;
+        unavailableMessage = result.message;
+        jobs = [];
+        nextCursor = undefined;
       }
     } catch (cause) {
+      if (sequence !== jobsSequence || disposed) return;
       error = errorMessage(cause);
       jobs = [];
       nextCursor = undefined;
     } finally {
-      loading = false;
+      if (sequence === jobsSequence && !disposed) loading = false;
+    }
+    // Render rows immediately, then let the scheduler coalesce further changes
+    // until the matching summary finishes.
+    await summary;
+  }
+
+  async function loadServices() {
+    const sequence = ++servicesSequence;
+    try {
+      const result = await loadJobsServices({
+        listServices: (input) =>
+          trellis.listServices(input, { timeout: rpcTimeout }),
+      });
+      if (sequence !== servicesSequence || disposed) return;
+      services = result.available ? result.services : [];
+      servicesError = result.available ? null : result.message;
+    } catch (cause) {
+      if (sequence !== servicesSequence || disposed) return;
+      services = [];
+      servicesError = errorMessage(cause);
+    }
+  }
+
+  async function loadSummary(query: apis.jobs.QueryInput, sequence: number) {
+    try {
+      const result = await loadJobsSummary(
+        {
+          summarizeJobs: (input) =>
+            trellis.jobsSummary(input, { timeout: rpcTimeout }),
+        },
+        summaryScope(query),
+      );
+      if (sequence !== jobsSequence || disposed) return;
+      groups = result.available ? result.groups : [];
+      stats = result.available ? result.stats : { byState: {}, total: 0n };
+      summaryError = result.available ? null : result.message;
+    } catch (cause) {
+      if (sequence !== jobsSequence || disposed) return;
+      groups = [];
+      stats = { byState: {}, total: 0n };
+      summaryError = errorMessage(cause);
     }
   }
 
@@ -700,10 +708,14 @@
   }
 
   async function refresh(showLoading = false) {
+    const sequence = ++refreshSequence;
     if (!showLoading) refreshing = true;
-    await Promise.all([loadJobs(showLoading), loadMetrics()]);
-    lastUpdated = new Date();
-    refreshing = false;
+    await Promise.all([
+      loadJobs(showLoading),
+      metricsScheduler.refreshNow(),
+      servicesScheduler.refreshNow(),
+    ]);
+    if (sequence === refreshSequence && !disposed) refreshing = false;
   }
 
   function selectFocus(value: Focus) {
@@ -1100,13 +1112,24 @@
 
   function startWatch() {
     stopWatch();
+    let opened = false;
     liveWatch = watchLive({
       open: (signal) =>
         trellis.jobsWatch({ includeInitial: false }, { signal }),
       onOpen: () => {
-        if (!disposed) refreshScheduler.notify();
+        if (disposed) return;
+        refreshScheduler.notify();
+        if (opened) {
+          void metricsScheduler.refreshNow();
+          void servicesScheduler.refreshNow();
+        }
+        opened = true;
       },
-      onItem: () => refreshScheduler.notify(),
+      onItem: () => {
+        refreshScheduler.notify();
+        metricsScheduler.notify();
+        servicesScheduler.notify();
+      },
       onStatus: (status) => {
         if (!disposed)
           watchStatus =
@@ -1134,7 +1157,10 @@
   });
 
   function handleVisibilityChange(): void {
-    if (document.visibilityState === "visible") refreshScheduler.resume();
+    if (document.visibilityState !== "visible") return;
+    refreshScheduler.resume();
+    metricsScheduler.resume();
+    servicesScheduler.resume();
   }
 
   onDestroy(() => {
@@ -1143,6 +1169,8 @@
     ++metricsSequence;
     stopWatch();
     refreshScheduler.dispose();
+    metricsScheduler.dispose();
+    servicesScheduler.dispose();
   });
 </script>
 

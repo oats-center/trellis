@@ -841,8 +841,7 @@ pub(crate) async fn run_health_sampler(
 
 /// Publishes each data class's disk use, record count and oldest record age.
 ///
-/// The read is the same one `Health.Storage` answers with; a class this
-/// process cannot see is absent rather than zero.
+/// Use relation sizes and PostgreSQL live row estimates on background polls.
 pub(crate) async fn run_storage_sampler(
     config: crate::RuntimeConfig,
     nats: async_nats::Client,
@@ -860,19 +859,37 @@ pub(crate) async fn run_storage_sampler(
             ObservableFamily::StorageOldestAge,
         ],
     );
+    // Database statistics change more slowly than stream state.
+    let mut database_sample = Vec::new();
+    let mut refresh_at = Instant::now();
     loop {
         tokio::select! {
             _ = tokio::time::sleep(SAMPLER_INTERVAL) => {}
             _ = stop.stopped() => return,
         }
         let poll = SourcePoll::start();
-        let Some(classes) = poll
-            .within(crate::health::storage::collect(&config, &nats, &pool))
+        let Some(mut classes) = poll
+            .within(crate::health::storage::streams(&config, &nats))
             .await
         else {
             source.record_failure("storage", "timeout");
             continue;
         };
+        if Instant::now() >= refresh_at {
+            refresh_at = Instant::now() + Duration::from_secs(300);
+            match poll
+                .within(crate::health::storage::databases(
+                    &config,
+                    &pool,
+                    crate::health::storage::Measurement::Estimate,
+                ))
+                .await
+            {
+                Some(measured) => database_sample = measured,
+                None => source.record_failure("storage", "timeout"),
+            }
+        }
+        classes.extend(database_sample.iter().cloned());
         if stop.is_stopped() {
             return;
         }

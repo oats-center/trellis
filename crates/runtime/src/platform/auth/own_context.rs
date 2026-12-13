@@ -569,13 +569,14 @@ impl PostgresAuthorizationStore {
                        ON a.authorization_session_id = s.authorization_session_id \
                      WHERE s.runtime_id = $1 \
                        AND s.session_public_key = $2 \
-                       AND a.attachment_id = $3 \
+                       AND a.attachment_id = $3 AND s.tenant_id = $4 \
                        AND s.state = 'active' \
                        AND a.state IN ('pending', 'admitted')",
                 )
                 .bind(&request.request.runtime_id)
                 .bind(&request.request.session_public_key)
                 .bind(&request.request.attachment_id)
+                .bind(self.tenant_id())
                 .fetch_optional(tx.conn())
                 .await?;
                 let (session, attachment, admitted) = record.ok_or(AuthError::Denied)?;

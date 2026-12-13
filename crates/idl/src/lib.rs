@@ -10,6 +10,7 @@ mod lexer;
 mod parser;
 pub mod project;
 mod projection;
+pub mod reachability;
 mod semantic;
 pub mod webhook;
 

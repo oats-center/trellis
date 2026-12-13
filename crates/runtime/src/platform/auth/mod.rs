@@ -18,7 +18,7 @@ pub(crate) use diagnostics::{register_rpc as register_diagnostics_rpc, Diagnosti
 mod installation_export;
 mod instances;
 pub(crate) use instances::STARTUP_QUIET_SECONDS;
-mod framework_storage;
+pub(crate) mod framework_storage;
 mod initialization;
 pub(crate) use initialization::{console_registration, CONSOLE_CLIENT_ID};
 mod lifecycle;
@@ -35,7 +35,6 @@ mod profiles;
 mod registries;
 mod release_check;
 mod remote_http;
-mod repository;
 mod resource_inspector;
 mod resources;
 mod state;

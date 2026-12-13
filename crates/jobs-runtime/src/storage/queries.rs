@@ -109,7 +109,7 @@ impl JobsStore {
         &self,
         id: &str,
     ) -> Result<Vec<JobWaitProjection>, JobsStoreError> {
-        list_current_waits_on_pool(&self.pool, &self.tenant_id, id).await
+        list_current_waits_on_pool(&self.pool, &self.tenant_id, &[id.to_owned()]).await
     }
 
     /// Fetches one current active wait by globally addressable job ID and wait ID.
@@ -393,6 +393,20 @@ impl JobsStore {
         let count_i64: i64 = count_qb.build_query_scalar().fetch_one(&self.pool).await?;
         let count = u64::try_from(count_i64).unwrap_or(0);
 
+        let (jobs, next_after) = self.job_page(filter).await?;
+        Ok(JobsPage {
+            jobs,
+            count,
+            limit: filter.limit,
+            next_after,
+        })
+    }
+
+    /// Cursor-only reads for retention and dead letters. Neither needs a total.
+    pub(crate) async fn job_page(
+        &self,
+        filter: &ListJobsFilter,
+    ) -> Result<(Vec<Job>, Option<(i64, String, String, String)>), JobsStoreError> {
         let mut list_qb = QueryBuilder::<Postgres>::new(
             "SELECT job_json FROM trellis_jobs.jobs_projection WHERE tenant_id = ",
         );
@@ -438,12 +452,7 @@ impl JobsStore {
             )
         });
 
-        Ok(JobsPage {
-            jobs,
-            count,
-            limit: filter.limit,
-            next_after,
-        })
+        Ok((jobs, next_after))
     }
 
     /// Queries projected jobs for the Jobs workbench.
@@ -452,14 +461,6 @@ impl JobsStore {
         filter: &JobsWorkbenchFilter,
     ) -> Result<JobsWorkbenchPage, JobsStoreError> {
         let search = sanitize_fts_query(filter.search.as_deref())?;
-
-        let mut count_qb = QueryBuilder::<Postgres>::new("SELECT COUNT(*) ");
-        push_workbench_from_where(&mut count_qb, &self.tenant_id, filter, search.as_deref());
-        let count_i64: i64 = count_qb.build_query_scalar().fetch_one(&self.pool).await?;
-        let count = u64::try_from(count_i64).unwrap_or(0);
-
-        let stats =
-            query_workbench_stats(&self.pool, &self.tenant_id, filter, search.as_deref()).await?;
 
         let mut list_qb = QueryBuilder::<Postgres>::new(
             "SELECT j.job_json, j.runtime_ms, j.queue_age_anchor_nanos, \
@@ -487,7 +488,9 @@ impl JobsStore {
             .push(" LIMIT ")
             .push_bind(u64_to_i64(filter.limit.saturating_add(1)));
 
-        let rows = list_qb.build().fetch_all(&self.pool).await?;
+        let mut rows = list_qb.build().fetch_all(&self.pool).await?;
+        let has_more = rows.len() > filter.limit as usize;
+        rows.truncate(filter.limit as usize);
         let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
             let job_json: serde_json::Value = row.try_get(0)?;
@@ -504,17 +507,13 @@ impl JobsStore {
         }
         attach_waits_to_entries(&self.pool, &self.tenant_id, &mut entries).await?;
 
-        let next_after = (entries.len() > filter.limit as usize).then(|| {
-            entries.pop();
-            workbench_cursor(entries.last().expect("non-empty full page"), filter.sort)
-        });
-
+        let next_after = entries
+            .last()
+            .filter(|_| has_more)
+            .map(|entry| workbench_cursor(entry, filter.sort));
         Ok(JobsWorkbenchPage {
             entries,
-            count,
-            limit: filter.limit,
             next_after,
-            stats,
         })
     }
 
@@ -527,7 +526,6 @@ impl JobsStore {
             return Ok(Vec::new());
         };
         let search = sanitize_fts_query(filter.search.as_deref())?;
-        let (key_sql, label_sql, state_sql) = workbench_group_sql(group_by);
         let order_sql = match filter.sort.field {
             JobsWorkbenchSortField::Depth => "depth DESC, key ASC",
             JobsWorkbenchSortField::FailureRate => "failure_rate DESC, key ASC",
@@ -535,36 +533,28 @@ impl JobsStore {
         };
 
         let mut qb = QueryBuilder::<Postgres>::new("SELECT ");
-        qb.push(key_sql)
-            .push(" AS key, ")
-            .push(label_sql)
-            .push(
-                " AS label, COUNT(*) AS count, \
-                 SUM(CASE WHEN j.state IN ('pending', 'retry') THEN 1 ELSE 0 END)::bigint AS depth, \
-                 SUM(CASE WHEN j.state IN ('failed', 'dead') THEN 1 ELSE 0 END)::double precision \
-                     / COUNT(*)::double precision AS failure_rate, \
-                 MAX(j.updated_at) AS latest_updated_at, \
-                 MIN(j.created_at) AS oldest_created_at, ",
-            )
-            .push(state_sql)
-            .push(" AS state ");
+        qb.push(workbench_group_sql(group_by)).push(
+            " AS key, COUNT(*) AS count, \
+                 COUNT(*) FILTER (WHERE j.state IN ('pending', 'retry')) AS depth, \
+                 COUNT(*) FILTER (WHERE j.state IN ('failed', 'dead'))::double precision \
+                     / COUNT(*) AS failure_rate, MAX(j.updated_at), MIN(j.created_at) ",
+        );
         push_workbench_from_where(&mut qb, &self.tenant_id, filter, search.as_deref());
-        qb.push(" GROUP BY 1, 2, 8 ORDER BY ").push(order_sql);
+        qb.push(" GROUP BY 1 ORDER BY ").push(order_sql);
 
         let rows = qb.build().fetch_all(&self.pool).await?;
         let mut groups = Vec::with_capacity(rows.len());
         for row in rows {
-            let count_i64: i64 = row.try_get(2)?;
-            let depth_opt: Option<i64> = row.try_get(3)?;
+            let key: String = row.try_get(0)?;
             groups.push(JobsWorkbenchGroup {
-                key: row.try_get(0)?,
-                label: row.try_get(1)?,
-                count: i64_to_u64(count_i64).unwrap_or(0),
-                depth: depth_opt.and_then(i64_to_u64),
-                failure_rate: row.try_get(4)?,
-                latest_updated_at: row.try_get(5)?,
-                oldest_created_at: row.try_get(6)?,
-                state: row.try_get(7)?,
+                label: key.clone(),
+                state: (group_by == JobsWorkbenchGroupBy::State).then(|| key.clone()),
+                key,
+                count: i64_to_u64(row.try_get(1)?).unwrap_or(0),
+                depth: i64_to_u64(row.try_get(2)?),
+                failure_rate: row.try_get(3)?,
+                latest_updated_at: row.try_get(4)?,
+                oldest_created_at: row.try_get(5)?,
             });
         }
         Ok(groups)
@@ -686,11 +676,17 @@ impl JobsStore {
         }))
     }
 
-    /// Upserts one worker-presence projection row.
+    /// Upserts worker presence, rejecting invalid RFC 3339 heartbeat timestamps.
     pub async fn upsert_worker_presence(
         &self,
         worker: &WorkerPresenceRecord,
     ) -> Result<(), JobsStoreError> {
+        OffsetDateTime::parse(&worker.heartbeat_at, &Rfc3339).map_err(|error| {
+            JobsStoreError::Validation {
+                field: "heartbeatAt",
+                details: error.to_string(),
+            }
+        })?;
         let record_json =
             serde_json::to_value(worker).map_err(|error| JobsStoreError::EncodeJson {
                 model: "worker presence",
@@ -1013,58 +1009,51 @@ fn push_workbench_after_predicate(
     }
 }
 
-pub(super) fn workbench_group_sql(
-    group_by: JobsWorkbenchGroupBy,
-) -> (&'static str, &'static str, &'static str) {
+pub(super) fn workbench_group_sql(group_by: JobsWorkbenchGroupBy) -> &'static str {
     match group_by {
-        JobsWorkbenchGroupBy::Service => ("j.service", "j.service", "NULL::text"),
-        JobsWorkbenchGroupBy::Type => ("j.job_type", "j.job_type", "NULL::text"),
-        JobsWorkbenchGroupBy::State => ("j.state", "j.state", "j.state"),
-        JobsWorkbenchGroupBy::QueueKey => (
-            "COALESCE(j.concurrency_key, 'unkeyed')",
-            "COALESCE(j.concurrency_key, 'unkeyed')",
-            "NULL::text",
-        ),
-        JobsWorkbenchGroupBy::RuntimeBand => (RUNTIME_BAND_SQL, RUNTIME_BAND_SQL, "NULL::text"),
-        JobsWorkbenchGroupBy::Trigger => (
-            "COALESCE(j.trigger_kind, 'unknown')",
-            "COALESCE(j.trigger_kind, 'unknown')",
-            "NULL::text",
-        ),
+        JobsWorkbenchGroupBy::Service => "j.service",
+        JobsWorkbenchGroupBy::Type => "j.job_type",
+        JobsWorkbenchGroupBy::State => "j.state",
+        JobsWorkbenchGroupBy::QueueKey => "COALESCE(j.concurrency_key, 'unkeyed')",
+        JobsWorkbenchGroupBy::RuntimeBand => RUNTIME_BAND_SQL,
+        JobsWorkbenchGroupBy::Trigger => "COALESCE(j.trigger_kind, 'unknown')",
     }
 }
 
-async fn query_workbench_stats(
-    pool: &PgPool,
-    tenant_id: &str,
-    filter: &JobsWorkbenchFilter,
-    search: Option<&str>,
-) -> Result<JobsWorkbenchStats, JobsStoreError> {
-    let mut qb = QueryBuilder::<Postgres>::new("SELECT j.state, COUNT(*) ");
-    push_workbench_from_where(&mut qb, tenant_id, filter, search);
-    qb.push(" GROUP BY j.state");
-    let rows = qb.build().fetch_all(pool).await?;
+impl JobsStore {
+    /// Summarizes the full result set without fetching page rows or waits.
+    pub async fn query_workbench_stats(
+        &self,
+        filter: &JobsWorkbenchFilter,
+    ) -> Result<JobsWorkbenchStats, JobsStoreError> {
+        let search = sanitize_fts_query(filter.search.as_deref())?;
+        let mut qb = QueryBuilder::<Postgres>::new(
+            "SELECT j.state, COUNT(*),
+                COUNT(*) FILTER (WHERE j.state = 'active' AND j.runtime_ms >= 60000) ",
+        );
+        push_workbench_from_where(&mut qb, &self.tenant_id, filter, search.as_deref());
+        qb.push(" GROUP BY j.state");
+        let rows = qb.build().fetch_all(&self.pool).await?;
 
-    let mut stats = JobsWorkbenchStats::default();
-    for row in rows {
-        let state: String = row.try_get(0)?;
-        let count_i64: i64 = row.try_get(1)?;
-        let count = i64_to_u64(count_i64).unwrap_or(0);
-        stats.total = stats.total.saturating_add(count);
-        stats.by_state.insert(state.clone(), count);
-        match state.as_str() {
-            "pending" | "retry" => stats.queued = Some(stats.queued.unwrap_or(0) + count),
-            "active" => stats.running = Some(stats.running.unwrap_or(0) + count),
-            "failed" => stats.failed = Some(stats.failed.unwrap_or(0) + count),
-            "dead" => stats.dead = Some(stats.dead.unwrap_or(0) + count),
-            _ => {}
+        let mut stats = JobsWorkbenchStats::default();
+        for row in rows {
+            let state: String = row.try_get(0)?;
+            let count_i64: i64 = row.try_get(1)?;
+            let count = i64_to_u64(count_i64).unwrap_or(0);
+            if state == "active" {
+                stats.slow = i64_to_u64(row.try_get(2)?).filter(|n| *n > 0);
+            }
+            stats.total = stats.total.saturating_add(count);
+            stats.by_state.insert(state.clone(), count);
+            match state.as_str() {
+                "pending" | "retry" => stats.queued = Some(stats.queued.unwrap_or(0) + count),
+                "active" => stats.running = Some(stats.running.unwrap_or(0) + count),
+                "failed" => stats.failed = Some(stats.failed.unwrap_or(0) + count),
+                "dead" => stats.dead = Some(stats.dead.unwrap_or(0) + count),
+                _ => {}
+            }
         }
-    }
 
-    let mut slow_qb = QueryBuilder::<Postgres>::new("SELECT COUNT(*) ");
-    push_workbench_from_where(&mut slow_qb, tenant_id, filter, search);
-    slow_qb.push(" AND j.state = 'active' AND j.runtime_ms >= 60000");
-    let slow: i64 = slow_qb.build_query_scalar().fetch_one(pool).await?;
-    stats.slow = i64_to_u64(slow).filter(|count| *count > 0);
-    Ok(stats)
+        Ok(stats)
+    }
 }

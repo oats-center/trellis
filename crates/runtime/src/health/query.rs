@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::PgExecutor;
 use trellis_protocol::{
     decode_pagination_cursor, encode_pagination_cursor, pagination_query_digest,
 };
 use trellis_runtime_apis::__types::trellis::HealthHeartbeatSampleChecksItem;
-use trellis_runtime_apis::__types::{CursorPageInfo, CursorQuery};
+use trellis_runtime_apis::__types::CursorPageInfo;
 use trellis_runtime_apis::types::{
     HealthInspectRequest, HealthInspectResponse, HealthInspectResponseHistoryItem,
     HealthInspectResponseHistoryItemChecksItem, HealthInspectResponseInstancesItem,
@@ -72,12 +72,12 @@ impl ParticipantGroup {
 }
 
 impl HealthStore {
-    pub(crate) async fn query(
+    async fn filtered_groups(
         &self,
         request: &HealthQueryRequest,
         now_ns: i64,
-    ) -> Result<HealthQueryResponse, HealthStoreError> {
-        let rows = load_latest(&self.pool, &self.tenant_id).await?;
+    ) -> Result<Vec<ParticipantGroup>, HealthStoreError> {
+        let rows = load_latest(&self.pool, &self.tenant_id, None).await?;
         let mut groups = BTreeMap::<(String, String), ParticipantGroup>::new();
 
         // Filter in memory until participant cardinality proves SQL composition necessary.
@@ -134,7 +134,7 @@ impl HealthStore {
             .search
             .as_ref()
             .map(|value| value.as_ref().to_lowercase());
-        let mut entries = groups
+        Ok(groups
             .into_values()
             .filter(|group| {
                 matches_filter(request.statuses.as_ref(), group.effective_status())
@@ -143,6 +143,18 @@ impl HealthStore {
                             || group.contract_id.to_lowercase().contains(search)
                     })
             })
+            .collect())
+    }
+
+    pub(crate) async fn query(
+        &self,
+        request: &HealthQueryRequest,
+        now_ns: i64,
+    ) -> Result<HealthQueryResponse, HealthStoreError> {
+        let mut entries = self
+            .filtered_groups(request, now_ns)
+            .await?
+            .into_iter()
             .map(|group| {
                 let effective_status = group.effective_status().to_string();
                 Ok(HealthQueryResponseEntriesItem {
@@ -208,24 +220,9 @@ impl HealthStore {
         request: &HealthSummaryRequest,
         now_ns: i64,
     ) -> Result<HealthSummaryResponse, HealthStoreError> {
-        let mut query_request: HealthQueryRequest =
+        let query_request: HealthQueryRequest =
             serde_json::from_value(serde_json::to_value(request)?)?;
-        let mut count = 0usize;
-        loop {
-            query_request.page = Some(CursorQuery {
-                cursor: query_request.page.and_then(|page| page.cursor),
-                limit: Some(200),
-            });
-            let page = self.query(&query_request, now_ns).await?;
-            count += page.items.len();
-            let Some(cursor) = page.page.next_cursor else {
-                break;
-            };
-            query_request.page = Some(CursorQuery {
-                cursor: Some(cursor),
-                limit: Some(200),
-            });
-        }
+        let count = self.filtered_groups(&query_request, now_ns).await?.len();
         let projection = projection_meta(&self.pool, &self.tenant_id).await?;
         Ok(HealthSummaryResponse {
             as_of: rfc3339(now_ns)?,
@@ -252,19 +249,13 @@ impl HealthStore {
         request: &HealthInspectRequest,
         now_ns: i64,
     ) -> Result<Option<HealthInspectResponse>, HealthStoreError> {
-        let mut rows = load_latest(&self.pool, &self.tenant_id)
-            .await?
-            .into_iter()
-            .filter(|row| {
-                row.participant_kind == request.participant_kind.as_str()
-                    && row.contract_id == request.contract_id.as_ref()
-                    && request
-                        .instance_id
-                        .as_ref()
-                        .is_none_or(|instance_id| row.instance_id == instance_id.as_ref())
-            })
-            .collect::<Vec<_>>();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let mut rows = load_latest(&mut *tx, &self.tenant_id, Some(request)).await?;
         if rows.is_empty() {
+            tx.commit().await?;
             return Ok(None);
         }
         rows.sort_by(|left, right| left.instance_id.cmp(&right.instance_id));
@@ -364,7 +355,7 @@ impl HealthStore {
             history_since_ns,
             history_limit,
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
 
         let mut history = Vec::with_capacity(history_rows.len());
@@ -393,7 +384,8 @@ impl HealthStore {
             });
         }
 
-        let projection = projection_meta(&self.pool, &self.tenant_id).await?;
+        let projection = projection_meta(&mut *tx, &self.tenant_id).await?;
+        tx.commit().await?;
         Ok(Some(HealthInspectResponse {
             participant: HealthInspectResponseParticipant {
                 participant_kind: wire(&request.participant_kind)?,
@@ -440,18 +432,30 @@ impl HealthStore {
         if start_ns >= end_ns || step_ns < 300_000_000_000 {
             return Err(HealthStoreError::TimestampRange);
         }
-        let mut instance_ids = load_latest(&self.pool, &self.tenant_id)
-            .await?
-            .into_iter()
-            .filter(|row| {
-                row.participant_kind == request.participant_kind.as_str()
-                    && row.contract_id == request.contract_id.as_ref()
-                    && matches_filter(request.instance_ids.as_ref(), &row.instance_id)
-            })
-            .map(|row| row.instance_id)
-            .collect::<Vec<_>>();
-        instance_ids.sort();
-        instance_ids.dedup();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let selected = request
+            .instance_ids
+            .as_ref()
+            .filter(|ids| !ids.is_empty())
+            .map(|ids| {
+                ids.iter()
+                    .map(|id| id.as_ref().to_owned())
+                    .collect::<Vec<String>>()
+            });
+        let instance_ids = sqlx::query_scalar!(
+            "SELECT DISTINCT instance_id FROM trellis_health.health_latest
+             WHERE tenant_id=$1 AND participant_kind=$2 AND contract_id=$3
+               AND ($4::text[] IS NULL OR instance_id = ANY($4))",
+            &self.tenant_id,
+            request.participant_kind.as_str(),
+            request.contract_id.as_ref(),
+            selected.as_deref()
+        )
+        .fetch_all(&mut *tx)
+        .await?;
 
         let bucket_count = usize::try_from((end_ns - start_ns + step_ns - 1) / step_ns)
             .map_err(|_| HealthStoreError::TimestampRange)?;
@@ -464,8 +468,9 @@ impl HealthStore {
         let mut summary_samples = 0_i64;
         let mut summary_transitions = 0_i64;
         let mut series = Vec::with_capacity(instance_ids.len());
-        for instance_id in instance_ids {
-            let mut buckets = (0..bucket_count)
+        let mut by_instance = BTreeMap::new();
+        for instance_id in &instance_ids {
+            let buckets = (0..bucket_count)
                 .map(|index| {
                     let bucket_start =
                         start_ns + step_ns * i64::try_from(index).unwrap_or(i64::MAX);
@@ -473,9 +478,11 @@ impl HealthStore {
                 })
                 .collect::<Vec<_>>();
 
-            let intervals = sqlx::query!(
-                r#"
-                SELECT
+            by_instance.insert(instance_id.clone(), buckets);
+        }
+        let intervals = sqlx::query!(
+            r#"
+                SELECT instance_id,
                     started_at_ns,
                     COALESCE(ended_at_ns, $5) AS "ended_at_ns!",
                     effective_status
@@ -483,62 +490,70 @@ impl HealthStore {
                 WHERE tenant_id = $1
                   AND participant_kind = $2
                   AND contract_id = $3
-                  AND instance_id = $4
+                  AND instance_id = ANY($4)
                   AND started_at_ns < $5
                   AND COALESCE(ended_at_ns, $5) > $6
                 "#,
-                &self.tenant_id,
-                request.participant_kind.as_str(),
-                request.contract_id.as_ref(),
-                &instance_id,
-                end_ns,
-                start_ns,
-            )
-            .fetch_all(&self.pool)
-            .await?;
-            summary_transitions +=
-                i64::try_from(intervals.len().saturating_sub(1)).unwrap_or(i64::MAX);
-            for interval in intervals {
-                for bucket in &mut buckets {
-                    let overlap_ns = interval.ended_at_ns.min(bucket.end_ns)
-                        - interval.started_at_ns.max(bucket.start_ns);
-                    if overlap_ns > 0 {
-                        bucket.add_status(&interval.effective_status, overlap_ns / 1_000_000);
-                    }
+            &self.tenant_id,
+            request.participant_kind.as_str(),
+            request.contract_id.as_ref(),
+            &instance_ids,
+            end_ns,
+            start_ns,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut seen = BTreeSet::new();
+        for interval in intervals {
+            if !seen.insert(interval.instance_id.clone()) {
+                summary_transitions += 1;
+            }
+            let Some(buckets) = by_instance.get_mut(&interval.instance_id) else {
+                continue;
+            };
+            for bucket in buckets {
+                let overlap_ns = interval.ended_at_ns.min(bucket.end_ns)
+                    - interval.started_at_ns.max(bucket.start_ns);
+                if overlap_ns > 0 {
+                    bucket.add_status(&interval.effective_status, overlap_ns / 1_000_000);
                 }
             }
+        }
 
-            let metric_start = start_ns - start_ns.rem_euclid(300_000_000_000);
-            let sample_rows = sqlx::query!(
-                r#"
-                SELECT bucket_start_ns, sample_count
+        let metric_start = start_ns - start_ns.rem_euclid(300_000_000_000);
+        let sample_rows = sqlx::query!(
+            r#"
+                SELECT instance_id, bucket_start_ns, sample_count
                 FROM trellis_health.health_metric_buckets
                 WHERE tenant_id = $1
                   AND participant_kind = $2
                   AND contract_id = $3
-                  AND instance_id = $4
+                  AND instance_id = ANY($4)
                   AND bucket_start_ns >= $5
                   AND bucket_start_ns < $6
                 "#,
-                &self.tenant_id,
-                request.participant_kind.as_str(),
-                request.contract_id.as_ref(),
-                &instance_id,
-                metric_start,
-                end_ns,
-            )
-            .fetch_all(&self.pool)
-            .await?;
-            for row in sample_rows {
-                if let Some(bucket) = metric_bucket_mut(&mut buckets, row.bucket_start_ns) {
-                    bucket.sample_count += row.sample_count;
-                    summary_samples += row.sample_count;
-                }
+            &self.tenant_id,
+            request.participant_kind.as_str(),
+            request.contract_id.as_ref(),
+            &instance_ids,
+            metric_start,
+            end_ns,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in sample_rows {
+            if let Some(bucket) = by_instance
+                .get_mut(&row.instance_id)
+                .and_then(|buckets| metric_bucket_mut(buckets, row.bucket_start_ns))
+            {
+                bucket.sample_count += row.sample_count;
+                summary_samples += row.sample_count;
             }
+        }
 
-            let check_rows = sqlx::query!(
-                r#"
-                SELECT
+        let check_rows = sqlx::query!(
+            r#"
+                SELECT instance_id,
                     bucket_start_ns,
                     check_name,
                     sample_count,
@@ -551,34 +566,38 @@ impl HealthStore {
                 WHERE tenant_id = $1
                   AND participant_kind = $2
                   AND contract_id = $3
-                  AND instance_id = $4
+                  AND instance_id = ANY($4)
                   AND bucket_start_ns >= $5
                   AND bucket_start_ns < $6
                 "#,
-                &self.tenant_id,
-                request.participant_kind.as_str(),
-                request.contract_id.as_ref(),
-                &instance_id,
-                metric_start,
-                end_ns,
-            )
-            .fetch_all(&self.pool)
-            .await?;
-            for row in check_rows {
-                if !matches_filter(request.check_names.as_ref(), &row.check_name) {
-                    continue;
-                }
-                if let Some(bucket) = metric_bucket_mut(&mut buckets, row.bucket_start_ns) {
-                    let check = bucket.checks.entry(row.check_name).or_default();
-                    check.sample_count += row.sample_count;
-                    check.ok_count += row.ok_count;
-                    check.degraded_count += row.degraded_count;
-                    check.failed_count += row.failed_count;
-                    check.latency_sum_ms += row.latency_sum_ms;
-                    check.latency_max_ms = check.latency_max_ms.max(row.latency_max_ms);
-                }
+            &self.tenant_id,
+            request.participant_kind.as_str(),
+            request.contract_id.as_ref(),
+            &instance_ids,
+            metric_start,
+            end_ns,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in check_rows {
+            if !matches_filter(request.check_names.as_ref(), &row.check_name) {
+                continue;
             }
+            if let Some(bucket) = by_instance
+                .get_mut(&row.instance_id)
+                .and_then(|buckets| metric_bucket_mut(buckets, row.bucket_start_ns))
+            {
+                let check = bucket.checks.entry(row.check_name).or_default();
+                check.sample_count += row.sample_count;
+                check.ok_count += row.ok_count;
+                check.degraded_count += row.degraded_count;
+                check.failed_count += row.failed_count;
+                check.latency_sum_ms += row.latency_sum_ms;
+                check.latency_max_ms = check.latency_max_ms.max(row.latency_max_ms);
+            }
+        }
 
+        for (instance_id, buckets) in by_instance {
             let response_buckets = buckets
                 .into_iter()
                 .map(|bucket| {
@@ -634,7 +653,8 @@ impl HealthStore {
             });
         }
 
-        let projection = projection_meta(&self.pool, &self.tenant_id).await?;
+        let projection = projection_meta(&mut *tx, &self.tenant_id).await?;
+        tx.commit().await?;
         Ok(HealthMetricsResponse {
             series,
             summary: HealthMetricsResponseSummary {
@@ -767,7 +787,11 @@ fn wire<T: DeserializeOwned, S: Serialize>(value: S) -> Result<T, HealthStoreErr
     Ok(serde_json::from_value(serde_json::to_value(value)?)?)
 }
 
-async fn load_latest(pool: &PgPool, tenant_id: &str) -> Result<Vec<LatestRow>, sqlx::Error> {
+async fn load_latest<'e, E: PgExecutor<'e>>(
+    executor: E,
+    tenant_id: &str,
+    inspect: Option<&HealthInspectRequest>,
+) -> Result<Vec<LatestRow>, sqlx::Error> {
     sqlx::query_as!(
         LatestRow,
         r#"
@@ -785,14 +809,18 @@ async fn load_latest(pool: &PgPool, tenant_id: &str) -> Result<Vec<LatestRow>, s
             started_at,
             runtime,
             version,
-            latest_sample_json
+            CASE WHEN $2::text IS NULL THEN 'null'::jsonb ELSE latest_sample_json END AS "latest_sample_json!"
         FROM trellis_health.health_latest
-        WHERE tenant_id = $1
+        WHERE tenant_id = $1 AND ($2::text IS NULL OR participant_kind = $2 AND contract_id = $3)
+          AND ($4::text IS NULL OR instance_id = $4)
         ORDER BY participant_kind, contract_id, instance_id
         "#,
         tenant_id,
+        inspect.map(|r| r.participant_kind.as_str()),
+        inspect.map(|r| r.contract_id.as_ref()),
+        inspect.and_then(|r| r.instance_id.as_ref().map(|id| id.as_ref())),
     )
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await
 }
 
@@ -805,8 +833,8 @@ struct ProjectionMeta {
     complete_since: Option<String>,
 }
 
-async fn projection_meta(
-    pool: &PgPool,
+async fn projection_meta<'e, E: PgExecutor<'e>>(
+    executor: E,
     tenant_id: &str,
 ) -> Result<ProjectionMeta, HealthStoreError> {
     let row = sqlx::query!(
@@ -822,7 +850,7 @@ async fn projection_meta(
         "#,
         tenant_id,
     )
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
     Ok(ProjectionMeta {
         last_stream_sequence: row.last_stream_sequence,
@@ -839,4 +867,105 @@ fn parse_rfc3339_ns(value: &str) -> Result<i64, HealthStoreError> {
             .map_err(|_| HealthStoreError::TimestampRange)?
             .unix_timestamp_nanos();
     i64::try_from(timestamp).map_err(|_| HealthStoreError::TimestampRange)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::health::store::HeartbeatIdentity;
+    use trellis_runtime_apis::__types::trellis::HealthHeartbeatSample;
+
+    #[tokio::test]
+    async fn inspect_reads_consistent_snapshot_under_concurrent_transitions() {
+        let pg = trellis_local_postgres::test_harness::TestPostgres::new().await;
+        crate::storage::migrate_health(pg.pool()).await.unwrap();
+        let store = HealthStore::new(pg.pool().clone(), "default");
+        store.ensure_initialized().await.unwrap();
+
+        let base_ns = 1_767_225_600_000_000_000_i64;
+        let identity = HeartbeatIdentity {
+            session_key: "sess-snapshot".into(),
+            participant_kind: "service".into(),
+            contract_id: "example.snapshot@v1".into(),
+            contract_digest: "digest-snapshot".into(),
+            deployment_id: "dep-snapshot".into(),
+            instance_id: "inst-snapshot".into(),
+        };
+        let make_sample = |seq: u64, status: &str| -> HealthHeartbeatSample {
+            serde_json::from_value(serde_json::json!({
+                "sample": { "id": format!("HB{seq:026}"), "time": "2026-01-01T00:00:00Z" },
+                "participant": {
+                    "contractDigest": "digest-snapshot",
+                    "contractId": "example.snapshot@v1",
+                    "info": {},
+                    "instanceId": "inst-snapshot",
+                    "kind": "service",
+                    "name": "Snapshot Worker",
+                    "publishIntervalMs": "30000",
+                    "runtime": "rust",
+                    "startedAt": "2026-01-01T00:00:00Z"
+                },
+                "reportedStatus": status,
+                "checks": [{ "latencyMs": 1.0, "name": "nats", "status": if status == "healthy" { "ok" } else { "degraded" } }]
+            }))
+            .unwrap()
+        };
+
+        // Initial healthy sample -> revision 1, 1 interval.
+        store
+            .project_sample(&identity, &make_sample(1, "healthy"), base_ns, base_ns, 1)
+            .await
+            .unwrap();
+
+        let writer_store = store.clone();
+        let writer_identity = identity.clone();
+        let writer = tokio::spawn(async move {
+            for seq in 2..=40_u64 {
+                let status = if seq % 2 == 0 { "degraded" } else { "healthy" };
+                let observed = base_ns + i64::try_from(seq).unwrap() * 1_000_000;
+                writer_store
+                    .project_sample(
+                        &writer_identity,
+                        &make_sample(seq, status),
+                        observed,
+                        observed,
+                        seq,
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let req = HealthInspectRequest {
+            tenant_id: None,
+            contract_id: "example.snapshot@v1".to_string().into(),
+            history_limit: None,
+            history_since: None,
+            instance_id: None,
+            participant_kind: wire("service").unwrap(),
+            extra: Default::default(),
+        };
+        for _ in 0..50 {
+            let resp = store
+                .inspect(&req, base_ns + 1_000_000_000)
+                .await
+                .unwrap()
+                .expect("participant exists");
+            assert_eq!(resp.instances.len(), 1);
+            let latest_status = serde_json::to_value(&resp.instances[0].effective_status).unwrap();
+            let newest_interval_status =
+                serde_json::to_value(&resp.history[0].effective_status).unwrap();
+            assert_eq!(
+                latest_status, newest_interval_status,
+                "latest instance status and newest status interval must come from one snapshot"
+            );
+            assert_eq!(
+                resp.history.len() as u64,
+                resp.projection.revision.0,
+                "history interval count must match projection revision from the same snapshot"
+            );
+        }
+
+        writer.await.unwrap();
+    }
 }

@@ -304,6 +304,8 @@ config, `secrets.toml` and the files the config names, a consistent
 JetStream stream in Trellis's root and workspace-tenant accounts except the
 lease bucket, and a checksummed `manifest.json`; it fails, without a manifest,
 when the broker isn't bound to this installation and its platform database.
+Backup streams PostgreSQL rows to disk. Restore indexes batch offsets and
+loads whole rows in foreign-key order. Allow memory for the largest row.
 Multiple `trellis-server` replicas pointing at the same PostgreSQL database,
 NATS cluster, and `secrets.toml` run active-active at a single canonical root
 URL (no `/t/<tenant>` or subdomain routing); workspace tenants share the
@@ -318,7 +320,9 @@ with their IDs, password hashes and OIDC sign-ins, roles, members and direct
 grants, sign-in settings, OIDC providers and package registries with their
 secrets, apps with their client IDs and remembered consent, Portal themes,
 the State values of users and devices, and every service and device
-deployment as a service bundle with its data and waiting jobs. Sessions, NATS
+deployment as a service bundle with its data and waiting jobs. Import preserves
+the workspace of each deployment. Re-export older installations if the archive
+has multiple workspaces and lacks deployment ownership. Sessions, NATS
 keys, TLS, issuer keys and history are not carried. `trellis-server import
 <file> [--check]` adds it to an installation that has started once and is
 stopped, with its NATS running. Installation-wide settings (sign-in settings,
@@ -716,7 +720,9 @@ changed limit is applied to the existing streams at the next start.
 `Health.Storage`, the Console Health page, `trellis storage`, and the
 `trellis.storage.bytes`, `trellis.storage.records` and
 `trellis.storage.oldest.age` gauges report each data class's size and oldest
-record. `Health.Storage` also reports JetStream storage and memory used and
+record. Background database gauges refresh every five minutes and use
+estimated row counts and on-disk sizes. Request `Health.Storage` for current
+row counts and payload totals. `Health.Storage` also reports JetStream storage and memory used and
 reserved against the account's and the server's limits (in a cluster, the
 most committed server for each); it is `degraded` at
 85% of a limit or while JetStream refuses a Trellis stream for lack of room,
@@ -1338,14 +1344,17 @@ information. Operators disable all
 remote-derived images, including cached ones, with
 `auth.avatar.external_fetch_enabled=false`.
 
-`Users.PasswordReset.Create` targets `userId` and returns a one-use token that
-lasts 24 hours, for `/account/reset?token=...` on the Trellis origin. Completion
-checks Origin/CSRF, credential CAS, and that the requester still holds
-`trellis.auth.v1:accounts.manage` with the target in reach; it doesn't need the
-requester's session, so the token works after they sign out. It then
-atomically changes the password
-and revokes login/grant families. Bootstrap administrators use local recovery
-instead.
+`Users.PasswordReset.Create` targets `userId`. The one-use token lasts
+24 hours and opens `/account/reset?token=...` on the Trellis origin.
+With `delivery: "token"`, the administrator receives the token directly.
+Workspace administrators must use `delivery: "notify"` for users with
+access outside the workspaces they administer. A trusted notification
+service with `trellis.auth.v1:accountFlows.deliver` receives
+`AccountFlow.Requested` and calls `AccountFlows.Claim` with `flowId` to
+retrieve the token once. Keep the token out of logs. Completion checks
+Origin, CSRF, the credential revision and the requester's current authority.
+The requester can sign out before completion. Resetting the password revokes
+login and grant families. Bootstrap administrators use local recovery.
 
 `UserIdentities.List`, `UserIdentities.Unlink`, and `Users.IdentityLink.Create`
 target the current user. `Users.IdentityLink.Providers` lists the providers, by
@@ -1522,7 +1531,9 @@ to `"UTC"` and is valid only with `cron`; DST spring-forward skips nonexistent
 local times and fall-back fires once on the first occurrence). Scheduled jobs
 may omit `payload` (unit/`{}`) or declare a payload whose fields are optional or
 satisfied by a compile-time-validated literal `payload { ... };` inside
-`schedule`. The leader-elected `trellis-server` scheduler enqueues ticks with
+`schedule`. Active schedulers claim slots in PostgreSQL and retry pending
+publications until JetStream acknowledges them. `overlap skip` covers pending
+publications and active projected runs. Scheduled events carry
 `trigger.kind = "schedule"`, `trigger.scheduledAt`, and deterministic
 `Nats-Msg-Id` deduplication; services can still enqueue manually. Operators
 inspect, pause, resume, trigger, override (`cron`/`timezone`/`every`), and reset
@@ -1702,8 +1713,12 @@ consumer. Keys, tokens, and passwords name `secret` settings of the same
 service; set them with `trellis svc <name> config set-secret`. Every verifier,
 `hmac` included, runs before Trellis answers in both modes: a wrong
 credential or signature gets 401 and an unset secret 503, so a wrong secret
-shows at the sender. `mode async` (the default) then stores the request,
-answers 2xx, and runs the decide handler and delivery afterwards; `mode sync`
+shows at the sender. `mode async` (the default) commits the pending attempt to
+PostgreSQL and the request to JetStream before answering 2xx. Either write
+failing returns 503. Webhooks publish in the deployment's workspace.
+Intake returns 503 until its publisher is ready. The decide handler and delivery
+run after async intake. `accepted` records publication of the event. Service
+processing may still be underway. `mode sync`
 also waits for those and can return the service's decide-handler response,
 for handshakes. `decide { deadline 2s; }` lets the service accept, ignore, or
 reject after the standard verifiers. `dedupe "<template>"` names the sender's
@@ -1836,7 +1851,8 @@ Operation before retrying. Once commit is underway, wire cancellation cannot
 promise an uncommitted outcome. Durable transfer progress is monotonic and may be
 coalesced: `chunkIndex`/`chunkBytes` identify the latest credited frame
 represented, and the final persisted `transferredBytes` is exact. Interrupted
-uploads restart from byte zero.
+uncommitted uploads restart from byte zero on a fresh, authenticated Start
+with the same invocation ID and input.
 
 Declare `stream;` instead of `upload;` on an Operation to deliver caller bytes
 directly to its running handler with no staging. The handler reads them once,

@@ -62,17 +62,23 @@ impl LiveProviderOwner {
     }
 }
 
-/// Inputs for one provider Live opening.
-pub(crate) struct LiveOpenInputs {
-    pub base_subject: String,
+/// The action-specific data signed into the logical opening identity.
+pub(crate) enum SessionSource {
+    Live(serde_json::Value),
+    Operation {
+        operation_id: String,
+        include_updates: bool,
+    },
 }
 
-/// The consumer's verified opening request for one provider session.
-pub(crate) struct LiveOpenRequest {
+/// Verified opening shared by standalone Lives and Operation watches.
+pub(crate) struct SessionOpenRequest {
     pub request: RequestContext,
-    pub inputs: LiveOpenInputs,
+    pub base_subject: String,
     pub opening: LiveOpeningMeta,
-    pub encoded_input: serde_json::Value,
+    pub api_id: &'static str,
+    pub key: &'static str,
+    pub source: SessionSource,
     pub cancellation: crate::live::LiveCancellation,
 }
 
@@ -180,19 +186,6 @@ pub(crate) struct LiveOpening<TInput> {
 pub(crate) struct LiveOpeningMeta {
     pub open_id: String,
     pub receive_max_payload_bytes: u64,
-}
-
-/// Inputs for one provider Operation watch opening.
-pub(crate) struct OperationWatchOpenInputs {
-    pub base_subject: String,
-}
-
-/// The consumer's verified Operation watch opening for one provider session.
-pub(crate) struct OperationWatchOpenRequest {
-    pub request: RequestContext,
-    pub inputs: OperationWatchOpenInputs,
-    pub opening: OperationWatchOpening,
-    pub cancellation: crate::live::LiveCancellation,
 }
 
 /// Parse and validate one Operation watch opening body.
@@ -369,16 +362,6 @@ where
     }))
 }
 
-/// One reserved provider Live open ready to return its offer.
-pub(crate) struct ReservedLive {
-    pub prepared: LivePreparedResponse,
-}
-
-/// One reserved provider Operation watch open ready to return its offer.
-pub(crate) struct ReservedOperationWatch {
-    pub prepared: LivePreparedResponse,
-}
-
 /// Reserve one Live session, publish its activation challenge task, and build
 /// the signed offer reply.
 ///
@@ -386,25 +369,27 @@ pub(crate) struct ReservedOperationWatch {
 ///
 /// Returns a setup error when the manager is unavailable, the transport epoch
 /// changed, admission is exhausted, or the offer cannot be authenticated.
-pub(crate) async fn reserve_live<D, F>(
+pub(crate) async fn reserve_session<F>(
     client: &TrellisClient,
     lease: crate::client::TransportLease,
     manager: &std::sync::Arc<LiveSessionManager>,
-    request: &LiveOpenRequest,
+    request: SessionOpenRequest,
     source_factory: F,
-) -> Result<ReservedLive, ServerError>
+) -> Result<LivePreparedResponse, ServerError>
 where
-    D: crate::generated::LiveDescriptor,
     F: FnOnce() -> std::pin::Pin<
             Box<dyn futures_util::Stream<Item = Result<SourceItem, String>> + Send>,
         > + Send
         + 'static,
 {
     let context = &request.request;
-    let inputs = &request.inputs;
     let opening = &request.opening;
-    let encoded_input = request.encoded_input.clone();
-    let cancellation = request.cancellation.clone();
+    let operation = matches!(request.source, SessionSource::Operation { .. });
+    let kind = if operation {
+        LiveSessionKind::Operation
+    } else {
+        LiveSessionKind::Standalone
+    };
     manager.is_available().map_err(|unavailable| {
         ServerError::Internal(format!("live manager unavailable: {unavailable:?}"))
     })?;
@@ -415,10 +400,16 @@ where
             subject: context.subject.clone(),
             session_key: context.session_key.clone().unwrap_or_default(),
         })?;
-    let request_id = context
-        .request_id
-        .clone()
-        .ok_or_else(|| ServerError::Internal("live request is missing a request id".to_owned()))?;
+    let request_id = context.request_id.clone().ok_or_else(|| {
+        ServerError::Internal(
+            if operation {
+                "operation watch request is missing a request id"
+            } else {
+                "live request is missing a request id"
+            }
+            .to_owned(),
+        )
+    })?;
     let own_context_digest = client
         .authorization_owner()
         .own_authority()
@@ -432,14 +423,30 @@ where
         principal_id: caller.principal_id.clone(),
         binding: caller.binding.clone(),
     };
-    let action_name = D::KEY.split_once('.').map_or(D::KEY, |(_, action)| action);
-    let observer_action = LiveAction {
-        api_id: D::API_ID.to_owned(),
-        identity: CatalogActionIdentity {
+    let identity = match &request.source {
+        SessionSource::Live(_) => CatalogActionIdentity {
             kind: ApiSurfaceKind::Live,
-            name: action_name.to_owned(),
+            name: request
+                .key
+                .split_once('.')
+                .map_or(request.key, |(_, name)| name)
+                .to_owned(),
             direction: PermissionAction::Subscribe,
         },
+        SessionSource::Operation { .. } => CatalogActionIdentity {
+            kind: ApiSurfaceKind::Operation,
+            name: request
+                .key
+                .split_once(":operation:")
+                .expect("generated canonical Operation identity")
+                .1
+                .to_owned(),
+            direction: PermissionAction::Observe,
+        },
+    };
+    let observer_action = LiveAction {
+        api_id: request.api_id.to_owned(),
+        identity,
     };
     let own_guard = LiveAuthorityGuard::retain(
         client.authorization_owner(),
@@ -468,29 +475,41 @@ where
     )
     .map_err(|error| ServerError::Validation {
         issues: Box::new(vec![ValidationIssue {
-            path: "/receiveMaxPayloadBytes".to_owned(),
+            path: if operation {
+                "/observation/receiveMaxPayloadBytes"
+            } else {
+                "/receiveMaxPayloadBytes"
+            }
+            .to_owned(),
             message: error.to_string(),
         }]),
     })?;
+    let (live_input, operation_id, include_updates) = match request.source {
+        SessionSource::Live(input) => (Some(input), None, None),
+        SessionSource::Operation {
+            operation_id,
+            include_updates,
+        } => (None, Some(operation_id), Some(include_updates)),
+    };
     let canonical_open_hash =
         trellis_protocol::logical_open_hash(&trellis_protocol::LogicalOpenIdentity {
-            kind: LiveSessionKind::Standalone,
-            base_subject: inputs.base_subject.clone(),
+            kind,
+            base_subject: request.base_subject.clone(),
             open_id: opening.open_id.clone(),
             consumer_connection_id: consumer.connection_id.clone(),
             consumer_session_key: trellis_protocol::encode_subject_token(&consumer.session_key),
             consumer_principal_id: consumer.principal_id.clone(),
             consumer_binding: consumer.binding.clone(),
             receive_max_payload_bytes: opening.receive_max_payload_bytes,
-            live_input: Some(encoded_input),
-            operation_id: None,
-            include_updates: None,
+            live_input,
+            operation_id,
+            include_updates,
         })
         .map_err(|error| ServerError::Internal(error.to_string()))?;
     let now_ms = crate::client::now_iat_seconds() * 1_000;
     let open_request = ProviderOpenRequest {
-        kind: LiveSessionKind::Standalone,
-        base_subject: inputs.base_subject.clone(),
+        kind,
+        base_subject: request.base_subject.clone(),
         open_id: opening.open_id.clone(),
         consumer: consumer.clone(),
         consumer_max_payload_bytes: opening.receive_max_payload_bytes,
@@ -508,8 +527,7 @@ where
                     &opening.open_id,
                     &request_id,
                     code,
-                )
-                .map(|prepared| ReservedLive { prepared });
+                );
             }
         };
     let limits = LiveOfferLimits {
@@ -530,7 +548,7 @@ where
         source_factory: std::sync::Mutex::new(Some(Box::new(source_factory))),
         cleanup: std::sync::Mutex::new(Vec::new()),
         terminal: std::sync::Mutex::new(None),
-        cancellation: cancellation.clone(),
+        cancellation: request.cancellation,
         source_started: std::sync::atomic::AtomicBool::new(false),
         max_data_body_bytes: negotiated,
         deadlines: std::sync::Mutex::new(LiveDeadlines::reserved(tokio::time::Instant::now())),
@@ -583,227 +601,11 @@ where
     )
     .await
     .map_err(|code| ServerError::Internal(format!("live control subscription failed: {code:?}")))?;
-    Ok(ReservedLive {
-        prepared: LivePreparedResponse {
-            offer,
-            headers,
-            manager: std::sync::Arc::clone(manager),
-            request_id,
-        },
-    })
-}
-
-/// Reserve one Operation watch session, publish its activation challenge task,
-/// and build the signed offer reply.
-///
-/// # Errors
-///
-/// Returns a setup error when the manager is unavailable, the transport epoch
-/// changed, admission is exhausted, or the offer cannot be authenticated.
-pub(crate) async fn reserve_operation_watch<D, F>(
-    client: &TrellisClient,
-    lease: crate::client::TransportLease,
-    manager: &std::sync::Arc<LiveSessionManager>,
-    request: &OperationWatchOpenRequest,
-    source_factory: F,
-) -> Result<ReservedOperationWatch, ServerError>
-where
-    D: super::operations::OperationDescriptor,
-    F: FnOnce() -> std::pin::Pin<
-            Box<dyn futures_util::Stream<Item = Result<SourceItem, String>> + Send>,
-        > + Send
-        + 'static,
-{
-    let context = &request.request;
-    let inputs = &request.inputs;
-    let opening = &request.opening;
-    let cancellation = request.cancellation.clone();
-    manager.is_available().map_err(|unavailable| {
-        ServerError::Internal(format!("live manager unavailable: {unavailable:?}"))
-    })?;
-    let caller = context
-        .caller
-        .as_ref()
-        .ok_or_else(|| ServerError::RequestDenied {
-            subject: context.subject.clone(),
-            session_key: context.session_key.clone().unwrap_or_default(),
-        })?;
-    let request_id = context.request_id.clone().ok_or_else(|| {
-        ServerError::Internal("operation watch request is missing a request id".to_owned())
-    })?;
-    let own_context_digest = client
-        .authorization_owner()
-        .own_authority()
-        .map_err(|error| ServerError::Internal(error.to_string()))?
-        .digest()
-        .to_owned();
-
-    let consumer = PinnedPeerIdentity {
-        connection_id: caller.runtime_id.clone(),
-        session_key: caller.session_public_key.clone(),
-        principal_id: caller.principal_id.clone(),
-        binding: caller.binding.clone(),
-    };
-    let action_name = D::KEY
-        .split_once(":operation:")
-        .expect("generated canonical Operation identity")
-        .1;
-    let observer_action = LiveAction {
-        api_id: D::API_ID.to_owned(),
-        identity: CatalogActionIdentity {
-            kind: ApiSurfaceKind::Operation,
-            name: action_name.to_owned(),
-            direction: PermissionAction::Observe,
-        },
-    };
-    let own_guard = LiveAuthorityGuard::retain(
-        client.authorization_owner(),
-        lease.nats(),
-        &own_context_digest,
-        LiveGuardRequirement::PeerProvider {
-            expected: client
-                .own_pinned_identity()
-                .map_err(|error| ServerError::Internal(error.to_string()))?,
-            action: observer_action.clone(),
-        },
-    )
-    .await
-    .map_err(|lost| ServerError::Internal(format!("provider authority unavailable: {lost:?}")))?;
-    let caller_guard = LiveAuthorityGuard::retain(
-        client.authorization_owner(),
-        lease.nats(),
-        &caller.authority_digest,
-        LiveGuardRequirement::Observer(observer_action),
-    )
-    .await
-    .map_err(|lost| ServerError::Internal(format!("caller authority unavailable: {lost:?}")))?;
-    let negotiated = trellis_protocol::negotiate_max_data_body_bytes(
-        opening.receive_max_payload_bytes,
-        lease.nats().max_payload() as u64,
-    )
-    .map_err(|error| ServerError::Validation {
-        issues: Box::new(vec![ValidationIssue {
-            path: "/observation/receiveMaxPayloadBytes".to_owned(),
-            message: error.to_string(),
-        }]),
-    })?;
-    let canonical_open_hash =
-        trellis_protocol::logical_open_hash(&trellis_protocol::LogicalOpenIdentity {
-            kind: LiveSessionKind::Operation,
-            base_subject: inputs.base_subject.clone(),
-            open_id: opening.open_id.clone(),
-            consumer_connection_id: consumer.connection_id.clone(),
-            consumer_session_key: trellis_protocol::encode_subject_token(&consumer.session_key),
-            consumer_principal_id: consumer.principal_id.clone(),
-            consumer_binding: consumer.binding.clone(),
-            receive_max_payload_bytes: opening.receive_max_payload_bytes,
-            live_input: None,
-            operation_id: Some(opening.operation_id.clone()),
-            include_updates: Some(opening.include_updates),
-        })
-        .map_err(|error| ServerError::Internal(error.to_string()))?;
-    let now_ms = crate::client::now_iat_seconds() * 1_000;
-    let open_request = ProviderOpenRequest {
-        kind: LiveSessionKind::Operation,
-        base_subject: inputs.base_subject.clone(),
-        open_id: opening.open_id.clone(),
-        consumer: consumer.clone(),
-        consumer_max_payload_bytes: opening.receive_max_payload_bytes,
-        canonical_open_hash,
-    };
-    let (session, permit) =
-        match ProviderSessionRecord::reserve(manager, &open_request, now_ms).await {
-            Ok(reserved) => reserved,
-            Err(code) => {
-                return refuse_open(
-                    client,
-                    manager,
-                    &own_context_digest,
-                    context,
-                    &opening.open_id,
-                    &request_id,
-                    code,
-                )
-                .map(|prepared| ReservedOperationWatch { prepared });
-            }
-        };
-    let limits = LiveOfferLimits {
-        max_data_body_bytes: negotiated,
-        window_frames: trellis_protocol::WINDOW_FRAMES,
-        window_bytes: trellis_protocol::WINDOW_BYTES,
-        reservation_ms: OPEN_RESERVATION_MS,
-        heartbeat_interval_ms: trellis_protocol::HEARTBEAT_INTERVAL_MS,
-        peer_inactivity_ms: trellis_protocol::PEER_INACTIVITY_MS,
-        consumer_stall_ms: trellis_protocol::CONSUMER_STALL_MS,
-    };
-    let record = std::sync::Arc::new(ProviderSessionRecord {
-        session: std::sync::Arc::clone(&session),
-        manager: std::sync::Arc::downgrade(manager),
-        permit: std::sync::Mutex::new(Some(permit)),
-        own_guard,
-        caller_guard: std::sync::Arc::new(caller_guard),
-        source_factory: std::sync::Mutex::new(Some(Box::new(source_factory))),
-        cleanup: std::sync::Mutex::new(Vec::new()),
-        terminal: std::sync::Mutex::new(None),
-        cancellation: cancellation.clone(),
-        source_started: std::sync::atomic::AtomicBool::new(false),
-        max_data_body_bytes: negotiated,
-        deadlines: std::sync::Mutex::new(LiveDeadlines::reserved(tokio::time::Instant::now())),
-        deadline_notify: tokio::sync::Notify::new(),
-        finished: std::sync::atomic::AtomicBool::new(false),
-        telemetry: std::sync::Mutex::new(crate::live::telemetry::LiveTelemetryOwner::new_prepared(
-            session.kind,
-            crate::live::telemetry::LiveSide::Provider,
-        )),
-        output_lane: tokio::sync::Mutex::new(()),
-        source_task: std::sync::Mutex::new(None),
-        cleanup_driver_started: std::sync::atomic::AtomicBool::new(false),
-        cleanup_result: std::sync::Mutex::new(None),
-        control_receipt: std::sync::Mutex::new(None),
-        pending_close_ack: std::sync::Mutex::new(None),
-        end_sent: std::sync::atomic::AtomicBool::new(false),
-        _generation_lease: Some(lease),
-    });
-    manager.insert_provider_session(session.session_id.clone(), std::sync::Arc::clone(&record));
-    let offer = record
-        .offer_body(
-            &request_id,
-            &client
-                .own_pinned_identity()
-                .map_err(|error| ServerError::Internal(error.to_string()))?,
-            &consumer,
-            limits,
-        )
-        .map_err(|code| ServerError::Internal(format!("offer build failed: {code:?}")))?;
-    // Authenticate the exact offer bytes with the provider's live proof.
-    let headers = crate::service::live_router::sign_live_offer(
-        client.auth(),
-        &own_context_digest,
-        &context.reply_to.clone().unwrap_or_default(),
-        &offer,
-    )
-    .map_err(|error| ServerError::Internal(error.to_string()))?;
-    // Install the owner-control subscription before the offer is published so
-    // an immediate activation cannot be lost.
-    spawn_session_drivers(
-        record
-            ._generation_lease
-            .as_ref()
-            .expect("reserved session generation lease")
-            .nats()
-            .clone(),
-        std::sync::Arc::clone(&record),
-        negotiated,
-    )
-    .await
-    .map_err(|code| ServerError::Internal(format!("live control subscription failed: {code:?}")))?;
-    Ok(ReservedOperationWatch {
-        prepared: LivePreparedResponse {
-            offer,
-            headers,
-            manager: std::sync::Arc::clone(manager),
-            request_id,
-        },
+    Ok(LivePreparedResponse {
+        offer,
+        headers,
+        manager: std::sync::Arc::clone(manager),
+        request_id,
     })
 }
 

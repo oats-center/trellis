@@ -211,7 +211,13 @@ pub(crate) async fn query_audit_filtered(
 
     if let Some(tid) = tenant_filter {
         push_cond(&mut qb, &mut has_where);
-        qb.push("COALESCE(tenant_id, 'default') = ").push_bind(tid);
+        // Keep the raw tenant key usable by the ordered index. Historical
+        // rows with no owner are visible only in the default workspace.
+        if tid == "default" {
+            qb.push("(tenant_id = 'default' OR tenant_id IS NULL)");
+        } else {
+            qb.push("tenant_id = ").push_bind(tid);
+        }
     }
     if let Some(ref actor_id) = actor_filter {
         push_cond(&mut qb, &mut has_where);

@@ -357,23 +357,12 @@ jobs:
       # tests, the testkit live test binary and the health_watch example. Built
       # once here so the tests do not compile Rust while they run.
       - name: Build integration fixture helpers and testkit test binaries
-        run: bash scripts/check.sh build-fixtures
-
-      # Multithreaded zstd instead of the upload's single-threaded compression;
-      # the tar preserves executable modes.
-      - name: Stage fixture binaries
         run: |
           set -euo pipefail
           umask 077
-          staging="$RUNNER_TEMP/fixture-binaries"
-          rm -rf "$staging"
-          mkdir -p "$staging/fixtures" "$staging/examples"
-          cp target/debug/trellis-testkit-live "$staging/"
-          cp -R target/debug/testkit-tests "$staging/"
-          for bin in trellis-runtime-acceptance caller resources events live_probe live_probe_caller live_application_versions empty_watch finite_rpc rpc_distribution operation_target operation_storage_upload operation_lease_loss device_companion transport_growth_subject transport_growth_operation transfer_generation stream_transfer jobs service_update configured_growth configured_secrets graceful_service; do
-            cp "target/debug/${bin}" "$staging/fixtures/"
-          done
-          cp target/debug/examples/health_watch "$staging/examples/"
+          staging="$(mktemp -d "$RUNNER_TEMP/fixture-binaries.XXXXXXXX")"
+          bash scripts/check.sh build-fixtures "$staging"
+          # Keep executable modes when the consumer unpacks the archive.
           find "$staging" -type f -exec strip --strip-unneeded {} +
           tar -C "$staging" -cf - . | zstd -T0 -q -o "$RUNNER_TEMP/fixture-binaries.tar.zst"
 
@@ -699,9 +688,10 @@ jobs:
           RUST_LOG: warn,trellis_rs=debug
         run: bash scripts/check.sh rust
 
-  typescript-checks:
-    name: TypeScript checks and SDK tests
-    needs: [install, build]
+  # No native build or live test needs the packaged SDKs.
+  build-packages:
+    name: Build npm packages
+    needs: [install]
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-general"]') }}
     timeout-minutes: 20
     steps:
@@ -712,6 +702,39 @@ jobs:
         uses: ./.github/actions/check-inputs
         with:
           generated: true
+          protocol-wasm: true
+          node: true
+
+      - name: Install Node workspace dependencies
+        run: npm ci
+
+      - name: Build npm packages for downstream checks
+        run: |
+          npm run build:packages
+          tar -czf "$RUNNER_TEMP/check-packages.tar.gz" ts/packages/{result,trellis,trellis-testkit,trellis-svelte}/npm
+
+      - name: Upload npm package builds
+        uses: actions/upload-artifact@v7
+        with:
+          name: check-packages
+          path: ${{ runner.temp }}/check-packages.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  typescript-checks:
+    name: TypeScript checks and SDK tests
+    needs: [install, build, build-packages]
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-general"]') }}
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Restore pipeline inputs
+        uses: ./.github/actions/check-inputs
+        with:
+          generated: true
+          packages: true
           protocol-wasm: true
           node: true
 
@@ -740,7 +763,7 @@ jobs:
 
   demos:
     name: Demo consumers
-    needs: [install, build]
+    needs: [install, build, build-packages]
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-general"]') }}
     timeout-minutes: 20
     steps:
@@ -751,6 +774,7 @@ jobs:
         uses: ./.github/actions/check-inputs
         with:
           generated: true
+          packages: true
           protocol-wasm: true
           portal: true
           node: true
@@ -922,7 +946,7 @@ jobs:
 
   examples:
     name: Documented examples
-    needs: [install, build]
+    needs: [install, build, build-packages]
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-general"]') }}
     timeout-minutes: 30
     steps:
@@ -933,6 +957,7 @@ jobs:
         uses: ./.github/actions/check-inputs
         with:
           generated: true
+          packages: true
           protocol-wasm: true
           node: true
 

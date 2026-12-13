@@ -200,11 +200,8 @@ impl StateRuntime {
                 let declaration = state
                     .normal_declaration(context.request(), &input.resource_name.0)
                     .await?;
-                let entry = state
-                    .authoritative_entry(&declaration)
-                    .await?
-                    .map(|entry| project_entry(&declaration, &entry))
-                    .transpose()?;
+                let (_, current) = state.authoritative_entry(&declaration).await?;
+                let entry = current.map(|entry| public_entry(entry.revision, &entry.envelope));
                 serde_json::from_value(json!({ "entry": entry })).map_err(ServerError::from)
             }
         });
@@ -222,18 +219,8 @@ impl StateRuntime {
                     .watch(&declaration.resource_id)
                     .await
                     .map_err(kv_error)?;
-                let raw = state.authoritative_raw(&declaration.resource_id).await?;
-                let baseline = raw.as_ref().map_or(0, |(_, revision, _)| *revision);
-                let initial = raw
-                    .filter(|(put, _, _)| *put)
-                    .map(|(_, revision, payload)| {
-                        let entry = PhysicalEntry {
-                            revision,
-                            envelope: serde_json::from_slice(&payload)?,
-                        };
-                        project_entry(&declaration, &entry)
-                    })
-                    .transpose()?;
+                let (baseline, current) = state.authoritative_entry(&declaration).await?;
+                let initial = current.map(|entry| public_entry(entry.revision, &entry.envelope));
                 let initial: StateGetResponse = serde_json::from_value(json!({"entry":initial}))?;
                 let updates = updates.filter_map(move |entry| {
                     let value = match entry {
@@ -241,13 +228,8 @@ impl StateRuntime {
                         Err(error) => Some(Err(kv_error(error))),
                         Ok(entry) => Some((|| {
                             let current = if entry.operation == kv::Operation::Put {
-                                Some(project_entry(
-                                    &declaration,
-                                    &PhysicalEntry {
-                                        revision: entry.revision,
-                                        envelope: serde_json::from_slice(&entry.value)?,
-                                    },
-                                )?)
+                                let envelope = decode_stored(&declaration, &entry.value)?;
+                                Some(public_entry(entry.revision, &envelope))
                             } else {
                                 None
                             };
@@ -292,8 +274,8 @@ impl StateRuntime {
                     &input.value,
                     false,
                 )?;
-                let current = if mode == "set" {
-                    None
+                let (baseline, current) = if mode == "set" {
+                    (0, None)
                 } else {
                     state.authoritative_entry(&declaration).await?
                 };
@@ -301,7 +283,7 @@ impl StateRuntime {
                     || (mode == "replace"
                         && current.as_ref().map(|entry| entry.revision) != revision)
                 {
-                    return Err(conflict(current.as_ref(), &declaration)?);
+                    return Err(conflict(current.as_ref()));
                 }
                 let now = timestamp(OffsetDateTime::now_utc())?;
                 let envelope = StoredEnvelope {
@@ -319,36 +301,13 @@ impl StateRuntime {
                         .put(key, encode(&envelope)?)
                         .await
                         .map_err(|error| write_failure(&declaration, error)),
-                    "replace" => state
+                    // A zero baseline requires absence. A tombstone carries its
+                    // own revision, so a concurrent recreation still conflicts.
+                    "create" | "replace" => state
                         .store
-                        .update(
-                            key,
-                            encode(&envelope)?,
-                            revision.ok_or_else(|| {
-                                validation("/revision", "replace requires revision")
-                            })?,
-                        )
+                        .update(key, encode(&envelope)?, baseline)
                         .await
                         .map_err(|error| write_failure(&declaration, error)),
-                    "create" => match current {
-                        Some(_) => return Err(conflict(current.as_ref(), &declaration)?),
-                        None => match state.authoritative_raw(key).await? {
-                            Some((false, tombstone_revision, _)) => state
-                                .store
-                                .update(key, encode(&envelope)?, tombstone_revision)
-                                .await
-                                .map_err(|error| write_failure(&declaration, error)),
-                            Some((true, _, _)) => {
-                                let latest = state.authoritative_entry(&declaration).await?;
-                                return Err(conflict(latest.as_ref(), &declaration)?);
-                            }
-                            None => state
-                                .store
-                                .create(key, encode(&envelope)?)
-                                .await
-                                .map_err(|error| write_failure(&declaration, error)),
-                        },
-                    },
                     _ => return Err(validation("/mode", "mode is invalid")),
                 };
                 match result {
@@ -357,9 +316,9 @@ impl StateRuntime {
                     }))
                     .map_err(ServerError::from),
                     Err(error) if mode != "set" => {
-                        let current = state.authoritative_entry(&declaration).await?;
+                        let (_, current) = state.authoritative_entry(&declaration).await?;
                         if current.as_ref().map(|entry| entry.revision) != revision {
-                            Err(conflict(current.as_ref(), &declaration)?)
+                            Err(conflict(current.as_ref()))
                         } else {
                             Err(error)
                         }
@@ -381,7 +340,7 @@ impl StateRuntime {
                     .map(|value| parse_revision(&value.0))
                     .transpose()?;
                 if expected.is_none() {
-                    let deleted = state.authoritative_entry(&declaration).await?.is_some();
+                    let deleted = state.authoritative_entry(&declaration).await?.1.is_some();
                     state
                         .store
                         .delete(&declaration.resource_id)
@@ -392,11 +351,11 @@ impl StateRuntime {
                         extra: Default::default(),
                     });
                 }
-                let Some(current) = state.authoritative_entry(&declaration).await? else {
-                    return Err(conflict(None, &declaration)?);
+                let (_, Some(current)) = state.authoritative_entry(&declaration).await? else {
+                    return Err(conflict(None));
                 };
                 if expected.is_some_and(|expected| expected != current.revision) {
-                    return Err(conflict(Some(&current), &declaration)?);
+                    return Err(conflict(Some(&current)));
                 }
                 match state
                     .store
@@ -408,9 +367,9 @@ impl StateRuntime {
                         extra: Default::default(),
                     }),
                     Err(error) => {
-                        let latest = state.authoritative_entry(&declaration).await?;
+                        let (_, latest) = state.authoritative_entry(&declaration).await?;
                         if latest.as_ref().map(|entry| entry.revision) != Some(current.revision) {
-                            Err(conflict(latest.as_ref(), &declaration)?)
+                            Err(conflict(latest.as_ref()))
                         } else {
                             Err(kv_error(error))
                         }
@@ -459,37 +418,18 @@ impl StateRuntime {
             .map_err(unexpected)
     }
 
+    /// Return the observed revision even for a tombstone. Only absent
+    /// keys have revision zero.
     async fn authoritative_entry(
         &self,
         declaration: &Declaration,
-    ) -> Result<Option<PhysicalEntry>, ServerError> {
-        let Some((put, revision, payload)) =
-            self.authoritative_raw(&declaration.resource_id).await?
-        else {
-            return Ok(None);
-        };
-        if !put {
-            return Ok(None);
-        }
-        let envelope: StoredEnvelope = serde_json::from_slice(&payload)
-            .map_err(|_| representation_error("CorruptRepresentation", declaration, 0))?;
-        validate_representation(
-            declaration,
-            envelope.representation_version,
-            &envelope.value,
-            true,
-        )?;
-        parse_timestamp(&envelope.created_at)?;
-        parse_timestamp(&envelope.updated_at)?;
-        Ok(Some(PhysicalEntry { revision, envelope }))
-    }
-
-    async fn authoritative_raw(
-        &self,
-        key: &str,
-    ) -> Result<Option<(bool, u64, Bytes)>, ServerError> {
-        let stream = self.jetstream.get_stream(STREAM).await.map_err(kv_error)?;
-        let subject = format!("{SUBJECT_PREFIX}{key}");
+    ) -> Result<(u64, Option<PhysicalEntry>), ServerError> {
+        let stream = self
+            .jetstream
+            .get_stream_no_info(STREAM)
+            .await
+            .map_err(kv_error)?;
+        let subject = format!("{SUBJECT_PREFIX}{}", declaration.resource_id);
         match stream.get_last_raw_message_by_subject(&subject).await {
             Ok(message) => {
                 let put = match message
@@ -501,12 +441,34 @@ impl StateRuntime {
                     Some("PUT") | None => true,
                     Some(_) => return Err(unexpected("stored State operation is invalid")),
                 };
-                Ok(Some((put, message.sequence, message.payload)))
+                let entry = if put {
+                    Some(PhysicalEntry {
+                        revision: message.sequence,
+                        envelope: decode_stored(declaration, &message.payload)?,
+                    })
+                } else {
+                    None
+                };
+                Ok((message.sequence, entry))
             }
-            Err(error) if error.kind() == LastRawMessageErrorKind::NoMessageFound => Ok(None),
+            Err(error) if error.kind() == LastRawMessageErrorKind::NoMessageFound => Ok((0, None)),
             Err(error) => Err(kv_error(error)),
         }
     }
+}
+
+fn decode_stored(declaration: &Declaration, payload: &[u8]) -> Result<StoredEnvelope, ServerError> {
+    let envelope: StoredEnvelope = serde_json::from_slice(payload)
+        .map_err(|_| representation_error("CorruptRepresentation", declaration, 0))?;
+    validate_representation(
+        declaration,
+        envelope.representation_version,
+        &envelope.value,
+        true,
+    )?;
+    parse_timestamp(&envelope.created_at)?;
+    parse_timestamp(&envelope.updated_at)?;
+    Ok(envelope)
 }
 
 fn validate_representation(
@@ -576,28 +538,12 @@ fn public_entry(revision: u64, envelope: &StoredEnvelope) -> Value {
     })
 }
 
-fn project_entry(declaration: &Declaration, entry: &PhysicalEntry) -> Result<Value, ServerError> {
-    validate_representation(
-        declaration,
-        entry.envelope.representation_version,
-        &entry.envelope.value,
-        true,
-    )?;
-    Ok(public_entry(entry.revision, &entry.envelope))
-}
-
-fn conflict(
-    current: Option<&PhysicalEntry>,
-    declaration: &Declaration,
-) -> Result<ServerError, ServerError> {
-    let current = current
-        .map(|entry| project_entry(declaration, entry))
-        .transpose()?;
-    Ok(ServerError::DeclaredRpc(DeclaredRpcError::new(
+fn conflict(current: Option<&PhysicalEntry>) -> ServerError {
+    ServerError::DeclaredRpc(DeclaredRpcError::new(
         "trellis.state@v1::Conflict",
         "State revision conflict",
-        current.map(|value| ("current", value)),
-    )))
+        current.map(|entry| ("current", public_entry(entry.revision, &entry.envelope))),
+    ))
 }
 
 fn representation_error(error: &str, declaration: &Declaration, version: u32) -> ServerError {

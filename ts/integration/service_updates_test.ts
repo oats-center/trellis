@@ -24,8 +24,12 @@ import { participants } from "../../integration/fixtures/runtime/packages/runtim
 import { participants as removedParticipants } from "../../integration/fixtures/runtime-removed/packages/runtime-trellis/index.js";
 import { participants as extendedParticipants } from "../../integration/fixtures/runtime-pinned/packages/runtime-trellis/index.js";
 import { participants as majorTwo } from "../../integration/fixtures/runtime/v2/packages/runtime-trellis/index.js";
+import { execPostgresSql } from "../packages/trellis-testkit/src/postgres.ts";
 import { spawnTracked } from "./_support/process.ts";
-import { types } from "../packages/trellis-testkit/trellis/index.js";
+import {
+  apis as adminApis,
+  types,
+} from "../packages/trellis-testkit/trellis/index.js";
 import { rustFixtureArgv, withTrellisRuntime } from "./_support/runtime.ts";
 import { newId } from "@oatscenter/trellis";
 
@@ -66,15 +70,31 @@ test("a service update waits for approval only when it asks for new access", asy
       pending.reviewUrl,
       `${runtime.consoleUrl}/console/admin/services/${pending.deploymentId}?update=${pending.updateId}`,
     );
-    const { update: approved } = await runtime.callAdminRpc(
-      "authServiceUpdatesDecide",
-      {
+    const approve = () =>
+      runtime.callAdminRpc("authServiceUpdatesDecide", {
         updateId: pending.updateId,
         decision: "approved",
         expectedRevision: pending.revision,
         idempotencyKey: newId("idempotencyKey"),
-      },
+      });
+    // A competing replica holds the materialization lease. A rejected
+    // decision must leave it in place until the holder releases it.
+    await execPostgresSql(
+      runtime.postgresUrl,
+      "UPDATE trellis_platform.service_updates SET materializing_until = extract(epoch FROM now())::bigint + 120 WHERE state = 'pending'",
     );
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await assert.rejects(approve(), (error) => {
+        assert(error instanceof adminApis.auth.UnexpectedError);
+        assert.equal(error.data.code, "temporarily_unavailable");
+        return true;
+      });
+    }
+    await execPostgresSql(
+      runtime.postgresUrl,
+      "UPDATE trellis_platform.service_updates SET materializing_until = NULL WHERE state = 'pending'",
+    );
+    const { update: approved } = await approve();
     assert.equal(approved.state, "applied");
     const first = await waiting;
     await first.kv.extended.put("kept", { value: "before rollback" }).orThrow();

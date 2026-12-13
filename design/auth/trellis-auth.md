@@ -152,9 +152,12 @@ path.
    grant, login, identity, principal, or deployment runs in a targeted lane
    ahead of broad scans (an API, capability, role, client, provider, issuer, or
    everything), which yield at page boundaries.
-3. A worker pages the sessions in scope through indexed lookups, reevaluates
-   each with the same compiler, and compares with its live authorities.
-4. A session that lost authority is retired; one whose root is gone is revoked.
+3. A worker pages the sessions in scope through indexed lookups. For explicit
+   session or issuer revocation the scope already identifies every session to
+   revoke. For policy changes the worker reevaluates each session and compares
+   the result with its live authorities.
+4. A session that lost authority is retired. A session whose root is gone or
+   that matches an explicit revocation is revoked.
    Retirement records its cutoff, signed revocation, and exact attachment kicks
    atomically.
 5. The effect publisher sends signed revocations before the kicks that depend
@@ -1744,15 +1747,21 @@ validating old events.
 
 ### Multi-environment workspace tenants
 
-One `trellis-server` + `nats-server` installation runs isolated workspace
-tenants (`default` on the root databases and `trellis` NATS account for
-zero-downtime upgrade continuity; non-default workspaces as isolated
-`TenantCell`s with dedicated NATS accounts pushed live via
-`$SYS.REQ.CLAIMS.UPDATE` and `<data_dir>/tenants/<tenant_id>/*.sqlite`
-databases). Users and Portal sign-in remain global in `root_store`; services and
-apps address workspaces via `/t/<tenant>` or an optional
-`[auth] tenant_base_domain` subdomain (`<tenant>.<tenant_base_domain>`). Console
-and CLI sessions carry a signed non-critical
+The default workspace uses the root `trellis` NATS account. Non-default
+workspaces have `TenantCell` runtimes with dedicated NATS accounts pushed
+through `$SYS.REQ.CLAIMS.UPDATE`. They share the PostgreSQL schemas and scope
+their records by tenant. Users and Portal sign-in remain global.
+
+Service discovery at the root origin accepts a Trellis-Identity-Key-Id
+header carrying the digest of the provisioned public key. It selects the
+workspace instance and transport audience. Discovery grants no authority.
+Callout checks the signed admission against that account and the credential's
+stored owner. System providers serve multiple accounts with separate sessions.
+Each account keeps its own signed catalog evidence, verification registry,
+operation storage and webhook publisher. The shared outbox uses the committed
+tenant to select the account when publishing.
+
+Console and CLI sessions carry a signed non-critical
 `UnsignedSessionAuthority.extensions["trellis.adminScope.v1"]` summary used by
 root-to-cell operator dispatch (`tenantId`) and the Console Workspace Switcher.
 

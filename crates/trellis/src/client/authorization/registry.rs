@@ -80,7 +80,9 @@ impl AuthorizationRegistryReader {
         )
         .await?
         .ok_or_else(|| {
-            TrellisClientError::AuthorizationUnavailable("verification material unavailable".into())
+            TrellisClientError::AuthorizationUnavailable(
+                "record missing from the verification registry".into(),
+            )
         })?;
         let material = match kind {
             MaterialKind::Authority => {

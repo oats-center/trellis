@@ -406,7 +406,7 @@ pub(crate) fn requested_tenant<'a>(
 /// are refused with `AuthError::Denied`.
 pub(crate) async fn resolve_operator_tenant_capability(
     root_store: &Arc<PostgresAuthorizationStore>,
-    _oauth: &super::OAuthEngine,
+    oauth: &super::OAuthEngine,
     root_nats: &async_nats::Client,
     actor: &str,
     requested_tenant: Option<&str>,
@@ -433,6 +433,16 @@ pub(crate) async fn resolve_operator_tenant_capability(
         if !active {
             return Err(AuthError::NotFound(format!("tenant '{tid}' is not active")));
         }
+        let cell = oauth
+            .tenant_cells()
+            .and_then(|cells| cells.get(tid))
+            .ok_or(AuthError::Unavailable)?;
+        return Ok(OperatorTenantTarget {
+            tenant_id: tid.to_owned(),
+            is_system_admin,
+            store: cell.store.clone(),
+            nats: cell.nats.clone(),
+        });
     }
     let scoped = Arc::new(root_store.for_tenant(tid));
     Ok(OperatorTenantTarget {

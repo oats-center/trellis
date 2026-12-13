@@ -79,12 +79,40 @@ pub async fn discover_native_oauth(
     selected_origin: &str,
     root_certificates: &[PathBuf],
 ) -> Result<NativeOAuthServer, NativeOAuthError> {
+    discover(selected_origin, root_certificates, None).await
+}
+
+/// Discover the account of a provisioned service at the selected OAuth origin.
+/// Only the public key digest is sent. The service must still prove possession
+/// of its seed during admission.
+///
+/// # Errors
+///
+/// Returns an error if the seed is invalid or discovery fails.
+pub async fn discover_service_oauth(
+    selected_origin: &str,
+    root_certificates: &[PathBuf],
+    identity_seed: &str,
+) -> Result<NativeOAuthServer, NativeOAuthError> {
+    let identity = SessionAuth::from_seed_base64url(identity_seed)
+        .map_err(|_| NativeOAuthError::InvalidResponse)?;
+    discover(selected_origin, root_certificates, Some(identity.key_id())).await
+}
+
+async fn discover(
+    selected_origin: &str,
+    root_certificates: &[PathBuf],
+    identity_key_id: Option<String>,
+) -> Result<NativeOAuthServer, NativeOAuthError> {
     let mut issuer = issuer_of(selected_origin)?;
     let http = oauth_http_client(root_certificates)?;
     let mut followed = false;
     let (bytes, dpop_nonce) = loop {
-        let response = http
-            .get(format!("{issuer}/.well-known/oauth-authorization-server"))
+        let mut request = http.get(format!("{issuer}/.well-known/oauth-authorization-server"));
+        if let Some(id) = &identity_key_id {
+            request = request.header("trellis-identity-key-id", id);
+        }
+        let response = request
             .send()
             .await
             .map_err(|_| NativeOAuthError::Unavailable)?;

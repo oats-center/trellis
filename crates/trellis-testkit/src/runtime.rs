@@ -15,7 +15,7 @@ use crate::identity::{
     TestClientIdentity, TestRegisteredNativeClient, TestServiceIdentity, TestUserIdentity,
 };
 use crate::sandbox::{
-    create_private_dir, ensure_supported_platform, PortLease, Sandbox, WorkdirRetention,
+    create_private_dir, ensure_supported_platform, PortLease, PortSet, Sandbox, WorkdirRetention,
 };
 
 /// Where the real managed NATS executable comes from.
@@ -307,20 +307,13 @@ impl Drop for Infrastructure {
     }
 }
 
-#[derive(Clone, Copy)]
-struct BrokerPorts {
-    nats: u16,
-    monitor: u16,
-    websocket: u16,
-}
-
 /// Starts the broker from the installation's configuration and waits for it to serve.
 async fn start_broker(
     infrastructure: &mut Infrastructure,
     nats: &Path,
     config_dir: &Path,
     workdir: &Path,
-    ports: BrokerPorts,
+    ports: PortSet,
 ) -> Result<(), TrellisTestError> {
     infrastructure.nats = Some(Process::spawn(
         Command::new(nats)
@@ -648,11 +641,7 @@ async fn start_once(
             &distribution.nats,
             &config_dir,
             &workdir,
-            BrokerPorts {
-                nats: ports.nats,
-                monitor: ports.monitor,
-                websocket: ports.websocket,
-            },
+            ports,
         )
         .await?;
         // Seeding the administrator also creates the installation's keys and
@@ -695,11 +684,7 @@ async fn start_once(
             nats_url,
             websocket_url,
             postgres_url,
-            BrokerPorts {
-                nats: ports.nats,
-                monitor: ports.monitor,
-                websocket: ports.websocket,
-            },
+            ports,
             admin,
             admin_principal_id,
         ))
@@ -716,7 +701,7 @@ async fn start_once(
             nats_url,
             websocket_url,
             postgres_url,
-            broker_ports,
+            ports,
             admin,
             admin_principal_id,
         )) => {
@@ -731,8 +716,8 @@ async fn start_once(
                 nats_url,
                 websocket_url,
                 postgres_url,
-                monitor_url: format!("http://127.0.0.1:{}", broker_ports.monitor),
-                broker_ports,
+                monitor_url: format!("http://127.0.0.1:{}", ports.monitor),
+                ports,
                 admin: Some(admin),
                 admin_principal_id,
                 infrastructure,
@@ -875,7 +860,7 @@ pub struct TrellisTestRuntime {
     websocket_url: String,
     postgres_url: String,
     monitor_url: String,
-    broker_ports: BrokerPorts,
+    ports: PortSet,
     admin: Option<AdminSession>,
     admin_principal_id: String,
     infrastructure: Infrastructure,
@@ -1099,9 +1084,9 @@ impl TrellisTestRuntime {
     }
 
     /// Recovers the installation from `backup` as after losing its disk:
-    /// stops the server and its NATS broker, deletes the installation (its
-    /// config, keys, certificates and databases) and the broker's JetStream
-    /// store, restores `backup` with `trellis-server restore`, then starts a
+    /// stops the server, NATS and PostgreSQL, deletes the installation and
+    /// both data stores, starts an empty PostgreSQL cluster, restores
+    /// `backup` with `trellis-server restore`, then starts a
     /// broker on an empty store and the server, which loads the streams.
     /// Only the broker's own `nats-server` config survives, as it would on a
     /// NATS host that is configured apart from its data.
@@ -1138,6 +1123,7 @@ impl TrellisTestRuntime {
             config_dir.join("var"),
             config_dir.join("nats/data"),
             self.workdir.join("certificates"),
+            self.workdir.join("postgres"),
         ];
         let files = [
             self.config.clone(),
@@ -1191,16 +1177,30 @@ impl TrellisTestRuntime {
                 nats.stop(self.timeouts.shutdown).await?;
             }
             if let Some(backup) = restore {
+                if let Some(postgres) = self.infrastructure.postgres.as_mut() {
+                    postgres
+                        .stop_with_signal(self.timeouts.shutdown, libc::SIGINT)
+                        .await?;
+                }
                 for folder in folders {
                     std::fs::remove_dir_all(folder)?;
                 }
                 for file in files {
                     std::fs::remove_file(file)?;
                 }
+                start_postgres(
+                    &mut self.infrastructure,
+                    &self.distribution.postgres_dir,
+                    &self.workdir,
+                    self.ports.postgres,
+                )
+                .await?;
                 crate::process::run(
                     Command::new(&self.distribution.server)
                         .arg("restore")
                         .arg(&backup)
+                        .arg("--database-url")
+                        .arg(&self.postgres_url)
                         .arg("--config")
                         .arg(&self.config),
                     &self.workdir.join("logs/restore.log"),
@@ -1214,7 +1214,7 @@ impl TrellisTestRuntime {
                 &self.distribution.nats,
                 self.config.parent().expect("config file in a directory"),
                 &self.workdir,
-                self.broker_ports,
+                self.ports,
             )
             .await?;
         }

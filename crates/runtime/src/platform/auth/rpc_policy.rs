@@ -10,6 +10,7 @@ use trellis_runtime_apis::{
     apis::trellis_auth_v1::Provider,
 };
 
+use super::policy::{apply_workspace_policy, capability_with_tenant};
 use super::postgres::{
     digest, timestamp, AuthError, Mutation, PostgresAuthorizationStore, DEFAULT_TENANT_ID,
     SYSTEM_TENANT_ID,
@@ -573,11 +574,11 @@ pub(super) async fn put_role(
                         .map(ToString::to_string)
                         .collect(),
                 };
-                super::policy::apply_policy_in_transaction(tx, &identity, &command, now).await?;
+                apply_workspace_policy(tx, &identity, &command, now, &effective_tenant).await?;
                 sqlx::query(
                     "UPDATE trellis_platform.roles \
-                     SET assign_to_new_users = $1, tenant_id = $2 \
-                     WHERE role_id = $3 AND state = 'active'",
+                     SET assign_to_new_users = $1 \
+                     WHERE tenant_id = $2 AND role_id = $3 AND state = 'active'",
                 )
                 .bind(input.assign_to_new_users)
                 .bind(&effective_tenant)
@@ -658,8 +659,9 @@ pub(super) async fn assign_role(
                 super::policy::apply_policy_in_transaction(tx, &identity, &command, now).await?;
                 let (generation, _) = super::policy::role(tx.conn(), &role_id).await?;
                 let gen_i64 = i64::try_from(generation).map_err(|_| AuthError::Unavailable)?;
-                let assignment_id: String = sqlx::query_scalar(
-                    "SELECT assignment_id FROM trellis_platform.role_assignments \
+                let row = sqlx::query_as(
+                    "SELECT assignment_id, principal_id, role_id, role_generation, revision, expires_at \
+                     FROM trellis_platform.role_assignments \
                      WHERE tenant_id = $1 AND principal_id = $2 \
                        AND role_id = $3 AND role_generation = $4",
                 )
@@ -670,7 +672,7 @@ pub(super) async fn assign_role(
                 .fetch_one(tx.conn())
                 .await?;
                 Ok(AuthRoleAssignResponse {
-                    assignment: read_assignment(tx.conn(), &assignment_id).await?,
+                    assignment: decode_assignment(row)?,
                     enforcement: None,
                     extra: Default::default(),
                 })
@@ -690,11 +692,17 @@ pub(super) async fn revoke_assignment(
             let identity = identity.clone();
             let input = input.clone();
             Box::pin(async move {
-                let assignment = read_assignment(
-                    tx.conn(),
-                    &requested_id(&input.assignment_id, &[IdKind::RoleAssignment])?,
+                let assignment_id = requested_id(&input.assignment_id, &[IdKind::RoleAssignment])?;
+                let row = sqlx::query_as(
+                    "SELECT assignment_id, principal_id, role_id, role_generation, revision, expires_at \
+                     FROM trellis_platform.role_assignments \
+                     WHERE assignment_id = $1 AND tenant_id = $2",
                 )
-                .await?;
+                .bind(&assignment_id)
+                .bind(store.tenant_id())
+                .fetch_optional(tx.conn()).await?
+                .ok_or_else(|| AuthError::NotFound(format!("no role assignment {assignment_id}")))?;
+                let assignment = decode_assignment(row)?;
                 let (generation, _) =
                     super::policy::role(tx.conn(), &assignment.role_id.to_string()).await?;
                 if generation != assignment.role_identity_generation.0 .0 {
@@ -754,24 +762,29 @@ pub(super) async fn grant_capability(
                     expected_revision: input.expected_revision.0,
                     expires_at,
                 };
-                super::policy::apply_policy_in_transaction(tx, &identity, &command, now).await?;
-                let capability = super::policy::capability(tx.conn(), &capability_id).await?;
+                apply_workspace_policy(tx, &identity, &command, now, &tenant_id).await?;
+                let (owner, capability) = capability_with_tenant(
+                    tx.conn(), Some(&tenant_id), &capability_id,
+                ).await?;
                 let gen_i64 = i64::try_from(capability.identity_generation.get())
                     .map_err(|_| AuthError::Unavailable)?;
-                let grant_id: String = sqlx::query_scalar(
-                    "SELECT grant_id FROM trellis_platform.direct_capabilities \
+                let row = sqlx::query_as(
+                    "SELECT grant_id, principal_id, capability_id, capability_generation, revision, expires_at \
+                     FROM trellis_platform.direct_capabilities \
                      WHERE tenant_id = $1 AND principal_id = $2 \
                        AND capability_id = $3 AND capability_generation = $4 \
+                       AND capability_tenant_id = $5 \
                      LIMIT 1",
                 )
                 .bind(&tenant_id)
                 .bind(&principal_id)
                 .bind(&capability_id)
                 .bind(gen_i64)
+                .bind(owner)
                 .fetch_one(tx.conn())
                 .await?;
                 Ok(AuthCapabilityGrantResponse {
-                    grant: read_grant(tx.conn(), &grant_id).await?,
+                    grant: decode_grant(row)?,
                     enforcement: None,
                     extra: Default::default(),
                 })
@@ -791,13 +804,21 @@ pub(super) async fn revoke_grant(
             let identity = identity.clone();
             let input = input.clone();
             Box::pin(async move {
-                let grant = read_grant(
-                    tx.conn(),
-                    &requested_id(&input.grant_id, &[IdKind::Grant])?,
+                let grant_id = requested_id(&input.grant_id, &[IdKind::Grant])?;
+                let row = sqlx::query_as(
+                    "SELECT grant_id, principal_id, capability_id, capability_generation, revision, expires_at \
+                     FROM trellis_platform.direct_capabilities \
+                     WHERE grant_id = $1 AND tenant_id = $2",
                 )
-                .await?;
+                .bind(&grant_id)
+                .bind(store.tenant_id())
+                .fetch_optional(tx.conn()).await?
+                .ok_or_else(|| AuthError::NotFound(format!("no capability grant {grant_id}")))?;
+                let grant = decode_grant(row)?;
                 let capability =
-                    super::policy::capability(tx.conn(), &grant.capability.capability_id).await?;
+                    capability_with_tenant(
+                        tx.conn(), Some(store.tenant_id()), &grant.capability.capability_id,
+                    ).await?.1;
                 if capability.identity_generation.get()
                     != grant.capability.identity_generation.0 .0
                 {
@@ -812,7 +833,7 @@ pub(super) async fn revoke_grant(
                     expected_revision: input.expected_revision.0 .0,
                 };
                 let revision =
-                    super::policy::apply_policy_in_transaction(tx, &identity, &command, now)
+                    apply_workspace_policy(tx, &identity, &command, now, store.tenant_id())
                         .await?;
                 Ok(AuthMutationResult {
                     revision: AuthRevision(revision.into()),
@@ -824,20 +845,12 @@ pub(super) async fn revoke_grant(
         .await
 }
 
-async fn read_assignment(
-    conn: &mut PgConnection,
-    assignment_id: &str,
+// Assignment and grant pages project the same identity, generation and expiry.
+type PolicyRow = (String, String, String, i64, i64, Option<i64>);
+
+fn decode_assignment(
+    (assignment_id, principal, role, generation, revision, expiry): PolicyRow,
 ) -> Result<AuthRoleAssignment, AuthError> {
-    let row: Option<(String, String, i64, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT principal_id, role_id, role_generation, revision, expires_at \
-         FROM trellis_platform.role_assignments \
-         WHERE assignment_id = $1",
-    )
-    .bind(assignment_id)
-    .fetch_optional(conn)
-    .await?;
-    let (principal, role, generation, revision, expiry) =
-        row.ok_or_else(|| AuthError::NotFound(format!("no role assignment {assignment_id}")))?;
     let gen_u64 = u64::try_from(generation).map_err(|_| AuthError::Unavailable)?;
     let rev_u64 = u64::try_from(revision).map_err(|_| AuthError::Unavailable)?;
     Ok(AuthRoleAssignment {
@@ -851,20 +864,9 @@ async fn read_assignment(
     })
 }
 
-async fn read_grant(
-    conn: &mut PgConnection,
-    grant_id: &str,
+fn decode_grant(
+    (grant_id, principal, capability, generation, revision, expiry): PolicyRow,
 ) -> Result<AuthCapabilityGrant, AuthError> {
-    let row: Option<(String, String, i64, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT principal_id, capability_id, capability_generation, revision, expires_at \
-         FROM trellis_platform.direct_capabilities \
-         WHERE grant_id = $1",
-    )
-    .bind(grant_id)
-    .fetch_optional(conn)
-    .await?;
-    let (principal, capability, generation, revision, expiry) =
-        row.ok_or_else(|| AuthError::NotFound(format!("no capability grant {grant_id}")))?;
     let gen_u64 = u64::try_from(generation).map_err(|_| AuthError::Unavailable)?;
     let rev_u64 = u64::try_from(revision).map_err(|_| AuthError::Unavailable)?;
     Ok(AuthCapabilityGrant {
@@ -897,8 +899,9 @@ pub(super) async fn read_assignments(
         .as_ref()
         .map(|id| requested_id(id, &[IdKind::Role]))
         .transpose()?;
-    let mut ids: Vec<String> = sqlx::query_scalar(
-        "SELECT assignment_id FROM trellis_platform.role_assignments \
+    let mut rows: Vec<PolicyRow> = sqlx::query_as(
+        "SELECT assignment_id, principal_id, role_id, role_generation, revision, expires_at \
+         FROM trellis_platform.role_assignments \
          WHERE tenant_id = $1 \
            AND assignment_id > $2 \
            AND ($3::TEXT IS NULL OR principal_id = $3) \
@@ -913,12 +916,12 @@ pub(super) async fn read_assignments(
     .bind((limit + 1) as i64)
     .fetch_all(&mut *conn)
     .await?;
-    let next_cursor = (ids.len() > limit).then(|| ids[limit - 1].clone());
-    ids.truncate(limit);
-    let mut items = Vec::with_capacity(ids.len());
-    for id in &ids {
-        items.push(read_assignment(conn, id).await?);
-    }
+    let next_cursor = (rows.len() > limit).then(|| rows[limit - 1].0.clone());
+    rows.truncate(limit);
+    let items = rows
+        .into_iter()
+        .map(decode_assignment)
+        .collect::<Result<_, _>>()?;
     Ok(CursorPage {
         items,
         page: CursorPageInfo { next_cursor },
@@ -936,8 +939,9 @@ pub(super) async fn read_grants(
         .as_ref()
         .map(|id| requested_id(id, PRINCIPAL_KINDS))
         .transpose()?;
-    let mut ids: Vec<String> = sqlx::query_scalar(
-        "SELECT grant_id FROM trellis_platform.direct_capabilities \
+    let mut rows: Vec<PolicyRow> = sqlx::query_as(
+        "SELECT grant_id, principal_id, capability_id, capability_generation, revision, expires_at \
+         FROM trellis_platform.direct_capabilities \
          WHERE tenant_id = $1 \
            AND grant_id > $2 \
            AND ($3::TEXT IS NULL OR principal_id = $3) \
@@ -952,12 +956,12 @@ pub(super) async fn read_grants(
     .bind((limit + 1) as i64)
     .fetch_all(&mut *conn)
     .await?;
-    let next_cursor = (ids.len() > limit).then(|| ids[limit - 1].clone());
-    ids.truncate(limit);
-    let mut items = Vec::with_capacity(ids.len());
-    for id in &ids {
-        items.push(read_grant(conn, id).await?);
-    }
+    let next_cursor = (rows.len() > limit).then(|| rows[limit - 1].0.clone());
+    rows.truncate(limit);
+    let items = rows
+        .into_iter()
+        .map(decode_grant)
+        .collect::<Result<_, _>>()?;
     Ok(CursorPage {
         items,
         page: CursorPageInfo { next_cursor },
@@ -1097,7 +1101,7 @@ pub(super) async fn read_capabilities(
     ids.truncate(limit);
     let mut items = Vec::with_capacity(ids.len());
     for id in &ids {
-        items.push(read_capability(conn, id).await?);
+        items.push(read_capability(conn, id, Some(tenant_id)).await?);
     }
     Ok(CursorPage {
         items,
@@ -1108,6 +1112,7 @@ pub(super) async fn read_capabilities(
 pub(super) async fn read_capability(
     conn: &mut PgConnection,
     capability_id: &str,
+    workspace: Option<&str>,
 ) -> Result<AuthCapabilityDefinition, AuthError> {
     type Row = (
         i64,
@@ -1124,10 +1129,11 @@ pub(super) async fn read_capability(
         "SELECT identity_generation, consent_revision, api_id, title, \
                 description, grants, kind, member_capability_ids, actions_json \
          FROM trellis_platform.capability_identities \
-         WHERE capability_id = $1 AND state = 'active' \
-         LIMIT 1",
+         WHERE capability_id = $1 AND state = 'active' AND ($2::text IS NULL OR tenant_id IN ('system',$2)) \
+         ORDER BY (tenant_id = 'system') DESC, tenant_id LIMIT 1",
     )
     .bind(capability_id)
+    .bind(workspace)
     .fetch_optional(&mut *conn)
     .await?;
     let (
@@ -1161,9 +1167,10 @@ pub(super) async fn read_capability(
         for member in &members {
             let member_actions: Option<serde_json::Value> = sqlx::query_scalar(
                 "SELECT actions_json FROM trellis_platform.capability_identities \
-                 WHERE capability_id = $1 AND state = 'active' LIMIT 1",
+                 WHERE capability_id = $1 AND state = 'active' AND ($2::text IS NULL OR tenant_id IN ('system',$2)) ORDER BY (tenant_id = 'system') DESC, tenant_id LIMIT 1",
             )
             .bind(member)
+            .bind(workspace)
             .fetch_optional(&mut *conn)
             .await?;
             if let Some(member_actions) = member_actions {
@@ -1233,7 +1240,7 @@ pub(super) async fn read_effective_access(
         },
     ) in entitlements
     {
-        let definition = read_capability(&mut *conn, &id).await?;
+        let definition = read_capability(&mut *conn, &id, None).await?;
         let mut sources = Vec::with_capacity(origins.len());
         for origin in origins {
             let role_id = origin

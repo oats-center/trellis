@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            DELETE FROM trellis_jobs.worker_presence_projection\n            WHERE tenant_id = $1\n              AND CASE WHEN pg_input_is_valid(heartbeat_at, 'timestamptz')\n                       THEN heartbeat_at::timestamptz < ($2::text)::timestamptz\n                       ELSE TRUE END\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "09d82939c099876c5a1f63231d8183163dd7951f92e3429f941d3020d415980c"
+}

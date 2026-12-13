@@ -9,6 +9,9 @@ inputs:
   protocol-wasm:
     description: Download the protocol WASM packages.
     default: "false"
+  packages:
+    description: Restore the four npm package builds for local consumers.
+    default: "false"
   portal:
     description: Download the embedded browser apps.
     default: "false"
@@ -30,6 +33,20 @@ runs:
       with:
         name: check-protocol-wasm
         path: ts/packages/trellis/auth/protocol_wasm
+
+    - name: Download npm package builds
+      if: inputs.packages == 'true'
+      uses: actions/download-artifact@v8
+      with:
+        name: check-packages
+        path: ${{ runner.temp }}
+
+    - name: Restore npm package builds
+      if: inputs.packages == 'true'
+      shell: bash
+      run: |
+        tar -xzf "$RUNNER_TEMP/check-packages.tar.gz"
+        echo "TRELLIS_PACKAGES_READY=1" >> "$GITHUB_ENV"
 
     - name: Download embedded browser apps
       if: inputs.portal == 'true'

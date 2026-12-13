@@ -167,7 +167,10 @@ breakage is explicitly approved.
 
 Upload/download staging is platform-managed rather than mapped to a participant
 Store. Committed staged bytes survive executor replacement. An interrupted
-in-flight upload is invalidated and restarted from byte zero. Generated transfer
+in-flight upload is invalidated and restarted from byte zero. Recovery clears
+uncommitted progress and releases the lease. A fresh, authenticated Start for
+the same invocation claims the next epoch and opens a grant with the caller’s
+current authority. The expired attempt cannot authorize a new transfer. Generated transfer
 handles keep grant metadata outside application output types.
 Both SDKs return the original logical file metadata after takeover; the physical
 staging locator remains private and is used only to open the staged object.

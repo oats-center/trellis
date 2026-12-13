@@ -1,7 +1,7 @@
 //! PostgreSQL persistence and active-active `FOR UPDATE SKIP LOCKED` claiming
 //! for recurring job schedules and operator overrides.
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgConnection, Postgres, QueryBuilder, Row};
@@ -12,7 +12,7 @@ use crate::bindings::ScheduledJobBinding;
 use super::{u64_to_i64, JobsStore, JobsStoreError};
 
 /// Persisted schedule state for one `(tenant_id, deployment_id, job_type)` queue.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct JobScheduleRecord {
     /// Owning deployment ULID.
     pub deployment_id: String,
@@ -78,24 +78,32 @@ impl JobScheduleRecord {
     /// Returns `(effective_cron, effective_every_ms, effective_timezone)`.
     #[must_use]
     pub fn effective_cadence(&self) -> (Option<&str>, Option<u64>, &str) {
-        if let Some(every_ms) = self.override_every_ms {
-            (None, Some(every_ms), "UTC")
-        } else if let Some(cron) = self.override_cron.as_deref() {
-            let tz = self
-                .override_timezone
-                .as_deref()
-                .or(self.default_timezone.as_deref())
-                .unwrap_or("UTC");
-            (Some(cron), None, tz)
-        } else if let Some(every_ms) = self.default_every_ms {
-            (None, Some(every_ms), "UTC")
+        self.cadence_with_defaults(
+            self.default_cron.as_deref(),
+            self.default_every_ms,
+            self.default_timezone.as_deref(),
+        )
+    }
+
+    fn cadence_with_defaults<'a>(
+        &'a self,
+        cron: Option<&'a str>,
+        every_ms: Option<u64>,
+        timezone: Option<&'a str>,
+    ) -> (Option<&'a str>, Option<u64>, &'a str) {
+        let zone = self
+            .override_timezone
+            .as_deref()
+            .or(timezone)
+            .unwrap_or("UTC");
+        if let Some(interval) = self.override_every_ms {
+            (None, Some(interval), "UTC")
+        } else if let Some(expression) = self.override_cron.as_deref() {
+            (Some(expression), None, zone)
+        } else if every_ms.is_some() {
+            (None, every_ms, "UTC")
         } else {
-            let tz = self
-                .override_timezone
-                .as_deref()
-                .or(self.default_timezone.as_deref())
-                .unwrap_or("UTC");
-            (self.default_cron.as_deref(), None, tz)
+            (cron, None, zone)
         }
     }
 }
@@ -113,6 +121,28 @@ pub struct ClaimedDueSchedule {
     pub job_id: String,
     /// Deterministic `Nats-Msg-Id` deduplication key.
     pub msg_id: String,
+}
+
+/// One durable pending scheduled job publish persisted atomically with
+/// [`JobsStore::claim_due_schedules`] and drained by the scheduler loop.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingSchedulePublish {
+    /// Deterministic `Nats-Msg-Id` deduplication key.
+    pub msg_id: String,
+    /// Deterministic job ID already persisted as `last_job_id`.
+    pub job_id: String,
+    /// Due slot timestamp in epoch milliseconds.
+    pub fired_slot_ms: i64,
+    /// Schedule record snapshot captured when the slot was claimed.
+    pub schedule: JobScheduleRecord,
+    /// Epoch milliseconds when this outbox row was created.
+    pub created_at_ms: i64,
+    /// Number of failed publish attempts recorded so far.
+    pub attempts: u64,
+    /// Earliest epoch milliseconds for the next publish attempt.
+    pub next_attempt_ms: i64,
+    /// Last publish error recorded, if any.
+    pub last_error: Option<String>,
 }
 
 /// Filter for listing persisted schedules.
@@ -209,7 +239,7 @@ async fn fetch_schedule_on_conn(
 ) -> Result<Option<JobScheduleRecord>, JobsStoreError> {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {SELECT_SCHEDULE_COLUMNS} FROM trellis_jobs.jobs_schedules \
-         WHERE tenant_id = $1 AND deployment_id = $2 AND job_type = $3"
+         WHERE tenant_id = $1 AND deployment_id = $2 AND job_type = $3 FOR UPDATE"
     )))
     .bind(tenant_id)
     .bind(deployment_id)
@@ -225,26 +255,26 @@ async fn fetch_schedule_on_conn(
 async fn has_active_scheduled_job_on_conn(
     conn: &mut PgConnection,
     tenant_id: &str,
-    service: &str,
-    job_type: &str,
+    schedule: &JobScheduleRecord,
 ) -> Result<bool, JobsStoreError> {
-    let count: i64 = sqlx::query_scalar!(
+    Ok(sqlx::query_scalar!(
         r#"
-        SELECT COUNT(*) AS "count!"
-        FROM trellis_jobs.jobs_projection
-        WHERE tenant_id = $1
-          AND service = $2
-          AND job_type = $3
-          AND state IN ('pending', 'active', 'retry')
-          AND job_json->'trigger'->>'kind' = 'schedule'
+        SELECT EXISTS (
+            SELECT 1 FROM trellis_jobs.jobs_projection
+            WHERE tenant_id = $1 AND service = $2 AND job_type = $3
+              AND state IN ('pending', 'active', 'retry') AND trigger_kind = 'schedule'
+        ) OR EXISTS (
+            SELECT 1 FROM trellis_jobs.pending_schedule_publishes
+            WHERE tenant_id = $1 AND deployment_id = $4 AND job_type = $3
+        ) AS "active!"
         "#,
-        tenant_id,
-        service,
-        job_type,
+        &tenant_id,
+        &schedule.service,
+        &schedule.job_type,
+        &schedule.deployment_id,
     )
     .fetch_one(conn)
-    .await?;
-    Ok(count > 0)
+    .await?)
 }
 
 impl JobsStore {
@@ -263,11 +293,41 @@ impl JobsStore {
     ) -> Result<(), JobsStoreError> {
         let mut tx = self.begin_tx().await?;
 
-        let mut seen: HashSet<(String, String)> = HashSet::with_capacity(bindings.len());
+        // The snapshot is only a fast path. Decisions about changed schedules
+        // use the current row under lock, after any claim or operator change.
+        let rows = sqlx::query!(
+            "SELECT deployment_id, job_type, service, resource_id, publish_prefix,
+                    max_deliver, default_deadline_ms, default_cron, default_timezone,
+                    default_every_ms, overlap, misfire, payload_json, next_run_at_ms
+             FROM trellis_jobs.jobs_schedules WHERE tenant_id = $1 AND active",
+            &self.tenant_id,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut active = rows
+            .iter()
+            .map(|row| ((row.deployment_id.as_str(), row.job_type.as_str()), row))
+            .collect::<BTreeMap<_, _>>();
         for binding in bindings {
-            seen.insert((binding.deployment_id.clone(), binding.job_type.clone()));
+            let key = (binding.deployment_id.as_str(), binding.job_type.as_str());
             let default_every_i64 = binding.every_ms.and_then(|v| i64::try_from(v).ok());
-
+            if let Some(prev) = active.remove(&key) {
+                if prev.next_run_at_ms.is_some()
+                    && prev.service == binding.service
+                    && prev.resource_id == binding.resource_id
+                    && prev.publish_prefix == binding.publish_prefix
+                    && prev.max_deliver == binding.max_deliver
+                    && prev.default_deadline_ms == binding.default_deadline_ms
+                    && prev.default_cron == binding.cron
+                    && prev.default_timezone == binding.timezone
+                    && prev.default_every_ms == default_every_i64
+                    && prev.overlap == binding.overlap
+                    && prev.misfire == binding.misfire
+                    && prev.payload_json == binding.payload
+                {
+                    continue;
+                }
+            }
             let existing = fetch_schedule_on_conn(
                 &mut tx,
                 &self.tenant_id,
@@ -276,87 +336,31 @@ impl JobsStore {
             )
             .await?;
 
-            if let Some(prev) = existing {
-                let default_changed = prev.default_cron != binding.cron
-                    || prev.default_timezone != binding.timezone
-                    || prev.default_every_ms != binding.every_ms;
-                let overridden = prev.is_overridden();
-                let next_run_at_ms = if prev.next_run_at_ms.is_none()
-                    || (!overridden && default_changed)
-                {
-                    let (eff_cron, eff_every, eff_tz) = if overridden {
-                        if prev.override_every_ms.is_some() {
-                            (None, prev.override_every_ms, "UTC")
-                        } else {
-                            let cron = prev.override_cron.as_deref().or(binding.cron.as_deref());
-                            let every = if cron.is_some() {
-                                None
-                            } else {
-                                binding.every_ms
-                            };
-                            let tz = prev
-                                .override_timezone
-                                .as_deref()
-                                .or(binding.timezone.as_deref())
-                                .unwrap_or("UTC");
-                            (cron, every, tz)
-                        }
-                    } else {
-                        (
-                            binding.cron.as_deref(),
-                            binding.every_ms,
-                            binding.timezone.as_deref().unwrap_or("UTC"),
-                        )
-                    };
-                    next_fire_after_ms(eff_cron, eff_every, eff_tz, now_ms).ok()
-                } else {
-                    prev.next_run_at_ms
-                };
-
-                sqlx::query!(
-                    r#"
-                    UPDATE trellis_jobs.jobs_schedules
-                    SET service = $4,
-                        resource_id = $5,
-                        publish_prefix = $6,
-                        max_deliver = $7,
-                        default_deadline_ms = $8,
-                        default_cron = $9,
-                        default_timezone = $10,
-                        default_every_ms = $11,
-                        overlap = $12,
-                        misfire = $13,
-                        payload_json = $14,
-                        active = TRUE,
-                        next_run_at_ms = $15,
-                        updated_at_ms = $16
-                    WHERE tenant_id = $1 AND deployment_id = $2 AND job_type = $3
-                    "#,
-                    &self.tenant_id,
-                    &binding.deployment_id,
-                    &binding.job_type,
-                    &binding.service,
-                    &binding.resource_id,
-                    &binding.publish_prefix,
-                    binding.max_deliver,
-                    binding.default_deadline_ms,
+            // If another replica wins a first insert, it owns the slot.
+            // Only update a row we locked and used to compute its next fire.
+            let updating = existing.is_some();
+            let next_run_at_ms = if let Some(prev) = existing {
+                let cadence = prev.cadence_with_defaults(
                     binding.cron.as_deref(),
+                    binding.every_ms,
                     binding.timezone.as_deref(),
-                    default_every_i64,
-                    &binding.overlap,
-                    &binding.misfire,
-                    &binding.payload,
-                    next_run_at_ms,
+                );
+                if prev.next_run_at_ms.is_some() && cadence == prev.effective_cadence() {
+                    prev.next_run_at_ms
+                } else {
+                    next_fire_after_ms(cadence.0, cadence.1, cadence.2, now_ms).ok()
+                }
+            } else {
+                next_fire_after_ms(
+                    binding.cron.as_deref(),
+                    binding.every_ms,
+                    binding.timezone.as_deref().unwrap_or("UTC"),
                     now_ms,
                 )
-                .execute(&mut *tx)
-                .await?;
-            } else {
-                let tz = binding.timezone.as_deref().unwrap_or("UTC");
-                let next_run_at_ms =
-                    next_fire_after_ms(binding.cron.as_deref(), binding.every_ms, tz, now_ms).ok();
-                sqlx::query!(
-                    r#"
+                .ok()
+            };
+            sqlx::query!(
+                r#"
                     INSERT INTO trellis_jobs.jobs_schedules (
                         tenant_id, deployment_id, service, job_type, resource_id, publish_prefix,
                         max_deliver, default_deadline_ms, default_cron, default_timezone,
@@ -381,58 +385,46 @@ impl JobsStore {
                         misfire = EXCLUDED.misfire,
                         payload_json = EXCLUDED.payload_json,
                         active = TRUE,
-                        next_run_at_ms = COALESCE(trellis_jobs.jobs_schedules.next_run_at_ms, EXCLUDED.next_run_at_ms),
+                        next_run_at_ms = EXCLUDED.next_run_at_ms,
                         updated_at_ms = EXCLUDED.updated_at_ms
+                    WHERE $17
                     "#,
-                    &self.tenant_id,
-                    &binding.deployment_id,
-                    &binding.service,
-                    &binding.job_type,
-                    &binding.resource_id,
-                    &binding.publish_prefix,
-                    binding.max_deliver,
-                    binding.default_deadline_ms,
-                    binding.cron.as_deref(),
-                    binding.timezone.as_deref(),
-                    default_every_i64,
-                    &binding.overlap,
-                    &binding.misfire,
-                    &binding.payload,
-                    next_run_at_ms,
-                    now_ms,
-                )
-                .execute(&mut *tx)
-                .await?;
-            }
+                &self.tenant_id,
+                &binding.deployment_id,
+                &binding.service,
+                &binding.job_type,
+                &binding.resource_id,
+                &binding.publish_prefix,
+                binding.max_deliver,
+                binding.default_deadline_ms,
+                binding.cron.as_deref(),
+                binding.timezone.as_deref(),
+                default_every_i64,
+                &binding.overlap,
+                &binding.misfire,
+                &binding.payload,
+                next_run_at_ms,
+                now_ms,
+                updating,
+            )
+            .execute(&mut *tx)
+            .await?;
         }
 
-        let active_rows = sqlx::query!(
-            r#"
-            SELECT deployment_id, job_type
-            FROM trellis_jobs.jobs_schedules
-            WHERE tenant_id = $1 AND active = TRUE
-            "#,
-            &self.tenant_id,
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-
-        for row in active_rows {
-            if !seen.contains(&(row.deployment_id.clone(), row.job_type.clone())) {
-                sqlx::query!(
-                    r#"
+        for row in active.into_values() {
+            sqlx::query!(
+                r#"
                     UPDATE trellis_jobs.jobs_schedules
                     SET active = FALSE, updated_at_ms = $4
                     WHERE tenant_id = $1 AND deployment_id = $2 AND job_type = $3
                     "#,
-                    &self.tenant_id,
-                    &row.deployment_id,
-                    &row.job_type,
-                    now_ms,
-                )
-                .execute(&mut *tx)
-                .await?;
-            }
+                &self.tenant_id,
+                &row.deployment_id,
+                &row.job_type,
+                now_ms,
+            )
+            .execute(&mut *tx)
+            .await?;
         }
 
         tx.commit().await?;
@@ -595,13 +587,7 @@ impl JobsStore {
             let skipped_misfire_delta = i64::from(missed);
 
             if schedule.overlap == "skip"
-                && has_active_scheduled_job_on_conn(
-                    &mut tx,
-                    &self.tenant_id,
-                    &schedule.service,
-                    &schedule.job_type,
-                )
-                .await?
+                && has_active_scheduled_job_on_conn(&mut tx, &self.tenant_id, &schedule).await?
             {
                 sqlx::query!(
                     r#"
@@ -662,6 +648,29 @@ impl JobsStore {
                 .saturating_add(u64::from(missed));
             schedule.updated_at_ms = now_ms;
 
+            let schedule_json =
+                serde_json::to_value(&schedule).map_err(|error| JobsStoreError::EncodeJson {
+                    model: "job schedule",
+                    details: error.to_string(),
+                })?;
+            sqlx::query(
+                "INSERT INTO trellis_jobs.pending_schedule_publishes \
+                 (tenant_id, msg_id, deployment_id, job_type, job_id, fired_slot_ms, \
+                  schedule_json, created_at_ms, attempts, next_attempt_ms) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $8) \
+                 ON CONFLICT (tenant_id, msg_id) DO NOTHING",
+            )
+            .bind(&self.tenant_id)
+            .bind(&msg_id)
+            .bind(&schedule.deployment_id)
+            .bind(&schedule.job_type)
+            .bind(&job_id)
+            .bind(latest_due_ms)
+            .bind(&schedule_json)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+
             claimed.push(ClaimedDueSchedule {
                 schedule,
                 fired_slot_ms: latest_due_ms,
@@ -675,15 +684,94 @@ impl JobsStore {
         Ok(claimed)
     }
 
-    /// Returns whether a previous scheduled job for `(service, job_type)` is
-    /// still active (`pending`, `active`, or `retry`) in `trellis_jobs.jobs_projection`.
-    pub async fn has_active_scheduled_job(
+    /// Leases due attempts for 30 seconds. A crashed publisher needs no
+    /// cleanup, and no transaction is held across broker I/O.
+    pub async fn claim_due_pending_schedule_publishes(
         &self,
-        service: &str,
-        job_type: &str,
-    ) -> Result<bool, JobsStoreError> {
-        let mut conn = self.pool.acquire().await?;
-        has_active_scheduled_job_on_conn(&mut conn, &self.tenant_id, service, job_type).await
+        now_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<PendingSchedulePublish>, JobsStoreError> {
+        let rows = sqlx::query(
+            "WITH due AS (
+                SELECT msg_id, next_attempt_ms FROM trellis_jobs.pending_schedule_publishes
+                WHERE tenant_id = $1 AND next_attempt_ms <= $2
+                ORDER BY next_attempt_ms, created_at_ms, msg_id LIMIT $3 FOR UPDATE SKIP LOCKED
+             ), claimed AS (
+                UPDATE trellis_jobs.pending_schedule_publishes p SET next_attempt_ms = $2 + 30000
+                FROM due WHERE p.tenant_id = $1 AND p.msg_id = due.msg_id
+                RETURNING p.msg_id, job_id, fired_slot_ms, schedule_json, created_at_ms,
+                          attempts, p.next_attempt_ms, last_error, due.next_attempt_ms AS due_at
+             ) SELECT * FROM claimed ORDER BY due_at, created_at_ms, msg_id",
+        )
+        .bind(&self.tenant_id)
+        .bind(now_ms)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut pending = Vec::with_capacity(rows.len());
+        for row in rows {
+            let schedule_json: serde_json::Value = row.try_get(3)?;
+            let schedule: JobScheduleRecord =
+                serde_json::from_value(schedule_json).map_err(|error| {
+                    JobsStoreError::DecodeJson {
+                        model: "job schedule",
+                        details: error.to_string(),
+                    }
+                })?;
+            let attempts: i64 = row.try_get(5)?;
+            pending.push(PendingSchedulePublish {
+                msg_id: row.try_get(0)?,
+                job_id: row.try_get(1)?,
+                fired_slot_ms: row.try_get(2)?,
+                schedule,
+                created_at_ms: row.try_get(4)?,
+                attempts: u64::try_from(attempts).unwrap_or(0),
+                next_attempt_ms: row.try_get(6)?,
+                last_error: row.try_get(7)?,
+            });
+        }
+        Ok(pending)
+    }
+
+    /// Deletes a pending scheduled job publish after JetStream acknowledges it.
+    pub async fn complete_pending_schedule_publish(
+        &self,
+        msg_id: &str,
+    ) -> Result<(), JobsStoreError> {
+        sqlx::query(
+            "DELETE FROM trellis_jobs.pending_schedule_publishes \
+             WHERE tenant_id = $1 AND msg_id = $2",
+        )
+        .bind(&self.tenant_id)
+        .bind(msg_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Persists a bounded retry backoff for a pending scheduled job publish
+    /// whose JetStream publish failed.
+    pub async fn defer_pending_schedule_publish(
+        &self,
+        msg_id: &str,
+        next_attempt_ms: i64,
+        last_error: &str,
+    ) -> Result<(), JobsStoreError> {
+        sqlx::query(
+            "UPDATE trellis_jobs.pending_schedule_publishes \
+             SET attempts = attempts + 1, \
+                 next_attempt_ms = $3, \
+                 last_error = $4 \
+             WHERE tenant_id = $1 AND msg_id = $2",
+        )
+        .bind(&self.tenant_id)
+        .bind(msg_id)
+        .bind(next_attempt_ms)
+        .bind(last_error)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Records a scheduled job fire and advances `next_run_at_ms`.

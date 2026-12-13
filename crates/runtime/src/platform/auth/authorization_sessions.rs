@@ -823,7 +823,7 @@ impl PostgresAuthorizationStore {
             (Credential::ProvisionedIdentity(_), None) => i64::MAX,
             _ => return Err(AuthError::Denied),
         };
-        let current = match evaluate(tx.conn(), &admission.credential, now).await {
+        let mut current = match evaluate(tx.conn(), &admission.credential, now).await {
             Ok(current) => current,
             Err(
                 error @ (AuthError::Denied | AuthError::RequiredMissing | AuthError::NotFound(_)),
@@ -847,6 +847,17 @@ impl PostgresAuthorizationStore {
             }
             Err(error) => return Err(error),
         };
+        if !matches!(self.tenant_id(), "default" | "system") {
+            for api in &mut current.apis {
+                let catalog = self.catalog_in_transaction(tx.conn(), &api.api_id).await?;
+                if api.generation != catalog.generation
+                    || api.accepted_revision != catalog.accepted_revision
+                {
+                    return Err(AuthError::Denied);
+                }
+                api.catalog_snapshot_digest = catalog.digest()?;
+            }
+        }
         let binding_key = digest(&(&current.principal_id, &current.binding))?;
         let mut session = if let Some(session) = renew_session {
             let exact: bool = sqlx::query_scalar(
@@ -1367,11 +1378,11 @@ impl PostgresAuthorizationStore {
         conn: &mut PgConnection,
         api: &str,
     ) -> Result<trellis_protocol::SignedCatalogSnapshot, AuthError> {
-        let bytes: Vec<u8> = sqlx::query_scalar(
-            "SELECT s.signed_bytes \
+        let (source, bytes): (String, Vec<u8>) = sqlx::query_as(
+            "SELECT s.snapshot_digest, COALESCE(w.signed_bytes, s.signed_bytes) \
              FROM trellis_platform.accepted_apis a \
              JOIN trellis_platform.api_verification_snapshots s \
-               ON s.tenant_id = a.tenant_id \
+               ON s.tenant_id = a.tenant_id AND s.source_digest IS NULL \
               AND s.api_id = a.api_id \
               AND s.generation = a.generation \
               AND s.accepted_revision = a.accepted_revision \
@@ -1379,6 +1390,8 @@ impl PostgresAuthorizationStore {
                   SELECT key_id FROM trellis_platform.authorization_issuers \
                   WHERE is_current = TRUE \
               ) \
+             LEFT JOIN trellis_platform.api_verification_snapshots w \
+               ON w.tenant_id = $2 AND w.source_digest = s.snapshot_digest \
              WHERE a.api_id = $1 AND a.tenant_id IN ($2, 'system') \
              ORDER BY CASE WHEN a.tenant_id = $2 THEN 0 ELSE 1 END \
              LIMIT 1",
@@ -1387,7 +1400,38 @@ impl PostgresAuthorizationStore {
         .bind(self.tenant_id())
         .fetch_one(&mut *conn)
         .await?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let mut catalog: trellis_protocol::SignedCatalogSnapshot = serde_json::from_slice(&bytes)?;
+        if catalog.transport_audience == self.settings.account
+            && catalog.trellis_instance_id == self.settings.instance_id
+        {
+            return Ok(catalog);
+        }
+        // A shared definition must still be signed for this account. Retain
+        // the issuance time so concurrent admissions derive identical bytes.
+        catalog
+            .transport_audience
+            .clone_from(&self.settings.account);
+        catalog
+            .trellis_instance_id
+            .clone_from(&self.settings.instance_id);
+        let catalog = catalog.sign(&self.current_signer(conn).await?)?;
+        sqlx::query(
+            "INSERT INTO trellis_platform.api_verification_snapshots \
+                (tenant_id, source_digest, snapshot_digest, signed_bytes, api_id, \
+                 generation, accepted_revision, issuer_key_id, created_at) \
+             SELECT $1, snapshot_digest, $3, $4, api_id, generation, accepted_revision, \
+                    issuer_key_id, created_at \
+             FROM trellis_platform.api_verification_snapshots \
+             WHERE snapshot_digest = $2 AND tenant_id IN ($1, 'system') \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(self.tenant_id())
+        .bind(source)
+        .bind(catalog.digest()?)
+        .bind(serde_json::to_vec(&catalog)?)
+        .execute(conn)
+        .await?;
+        Ok(catalog)
     }
 
     /// The persisted logical lifecycle and its signed retirement evidence, read in
@@ -1780,14 +1824,14 @@ async fn resign_current_catalogs(
         "SELECT s.tenant_id, s.signed_bytes \
          FROM trellis_platform.accepted_apis a \
          JOIN trellis_platform.api_verification_snapshots s \
-           ON s.tenant_id = a.tenant_id \
+           ON s.tenant_id = a.tenant_id AND s.source_digest IS NULL \
           AND s.api_id = a.api_id \
           AND s.generation = a.generation \
           AND s.accepted_revision = a.accepted_revision \
          WHERE s.issuer_key_id = $1 \
            AND NOT EXISTS ( \
                SELECT 1 FROM trellis_platform.api_verification_snapshots n \
-               WHERE n.tenant_id = s.tenant_id \
+               WHERE n.tenant_id = s.tenant_id AND n.source_digest IS NULL \
                  AND n.api_id = s.api_id \
                  AND n.generation = s.generation \
                  AND n.accepted_revision = s.accepted_revision \

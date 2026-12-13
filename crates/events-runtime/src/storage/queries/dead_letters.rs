@@ -13,7 +13,7 @@ use crate::dead_letters::{
 use crate::storage::{now_timestamp_string, EventsStoreError};
 use crate::telemetry::DlqTelemetrySnapshot;
 
-use super::{sql_sequence, timestamp_nanos, u64_from_i64};
+use super::{sanitize_pg_json, sanitize_pg_text, sql_sequence, timestamp_nanos, u64_from_i64};
 
 /// Verification status of a dead letter whose original retention removed.
 const REMOVED_ORIGINAL_STATUS: &str = "unavailable: removed by retention";
@@ -328,6 +328,7 @@ pub(crate) async fn project_dead_letter(
             .replay_stream_sequence
             .map(sql_sequence)
             .transpose()?;
+        let last_error = transition.last_error.as_deref().map(sanitize_pg_text);
         sqlx::query!(
             r#"
             UPDATE trellis_events.consumer_dead_letters
@@ -351,7 +352,7 @@ pub(crate) async fn project_dead_letter(
             &transition.occurred_at,
             occurred_at_ns,
             deliveries,
-            transition.last_error.as_deref(),
+            last_error.as_deref(),
             replay_stream_sequence,
             journal_sequence_i64,
             transition_patch,
@@ -415,12 +416,17 @@ pub(crate) async fn project_dead_letter(
             original
         };
 
-        let headers_json = serde_json::to_value(&original.headers).map_err(|error| {
+        let mut headers_json = serde_json::to_value(&original.headers).map_err(|error| {
             EventsStoreError::EncodeJson {
                 model: "dead-letter headers",
                 details: error.to_string(),
             }
         })?;
+        sanitize_pg_json(&mut headers_json);
+        let event_id = original.event_id.as_deref().map(sanitize_pg_text);
+        let subject = sanitize_pg_text(&original.subject);
+        let context_digest = original.context_digest.as_deref().map(sanitize_pg_text);
+        let last_error = transition.last_error.as_deref().map(sanitize_pg_text);
         let replay_stream_sequence = transition
             .replay_stream_sequence
             .map(sql_sequence)
@@ -456,16 +462,16 @@ pub(crate) async fn project_dead_letter(
             &original.stream,
             sql_sequence(original.sequence)?,
             original_record_sequence,
-            original.event_id.as_deref(),
-            &original.subject,
+            event_id.as_deref(),
+            subject.as_ref(),
             original.payload_bytes.as_slice(),
             headers_json,
             original.api_id.as_deref(),
             original.event_name.as_deref(),
-            original.context_digest.as_deref(),
+            context_digest.as_deref(),
             &original.verification_status,
             deliveries,
-            transition.last_error.as_deref(),
+            last_error.as_deref(),
             replay_stream_sequence,
             journal_sequence_i64,
             transition_patch,

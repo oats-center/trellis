@@ -212,14 +212,16 @@ impl PostgresAuthorizationStore {
              FROM trellis_platform.instances \
              WHERE identity_key_id = $1 \
                AND identity_state = 'active' \
+               AND tenant_id IN ($2, 'system') \
                AND identity_public_key IS NOT NULL \
              UNION ALL \
              SELECT identity_public_key \
              FROM trellis_platform.service_claims \
-             WHERE identity_key_id = $1 AND state = 'waiting' \
+             WHERE identity_key_id = $1 AND state = 'waiting' AND tenant_id = $2 \
              LIMIT 1",
         )
         .bind(&unsigned.credential.credential_id)
+        .bind(self.tenant_id())
         .fetch_optional(&mut *conn)
         .await?;
         let public_key = public_key.ok_or(AuthError::Denied)?;
@@ -470,7 +472,17 @@ impl OAuthEngine {
         let _ = self.tenant_cells.set(cells);
     }
 
-    /// Returns the shared multi-tenant NATS cell manager once installed.
+    /// Resolve resource placement from the persisted deployment.
+    pub(crate) async fn deployment_owner(&self, deployment: &str) -> Result<String, AuthError> {
+        sqlx::query_scalar(
+            "SELECT tenant_id FROM trellis_platform.deployments WHERE deployment_id = $1",
+        )
+        .bind(deployment)
+        .fetch_optional(self.server.store().authority.pool())
+        .await?
+        .ok_or_else(|| AuthError::NotFound(format!("no deployment {deployment}")))
+    }
+
     pub(crate) fn tenant_cells(&self) -> Option<&Arc<crate::tenant_cells::TenantCells>> {
         self.tenant_cells.get()
     }

@@ -747,6 +747,39 @@ impl Webhooks {
             .info()
             .map(|info| u32::try_from(info.delivered).unwrap_or(u32::MAX))
             .unwrap_or(1);
+        // Only failed final writes leave a receipt. A redelivery with a
+        // receipt must not repeat a service decision or publish another event.
+        let receipt = format!("outcome.{}", request.attempt_id);
+        if attempt > 1 {
+            let repair = async {
+                let Some(bytes) = self.inner.dedupe.get(&receipt).await? else {
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(false);
+                };
+                let outcome: Outcome<String> = serde_json::from_slice(&bytes)?;
+                self.inner
+                    .records
+                    .set_outcome(&request.attempt_id, "pending", outcome)
+                    .await?;
+                Ok(true)
+            }
+            .await;
+            match repair {
+                Ok(true) => {
+                    let _ = message.ack().await;
+                    return;
+                }
+                Err(error) => {
+                    if attempt.is_power_of_two() {
+                        tracing::warn!(%error, attempt_id = %request.attempt_id, "webhook outcome repair deferred");
+                    }
+                    let _ = message
+                        .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
+                        .await;
+                    return;
+                }
+                Ok(false) => {}
+            }
+        }
         let endpoint = self
             .directory()
             .by_name
@@ -818,11 +851,29 @@ impl Webhooks {
         };
         let outcome = verdict.outcome(true);
         self.count(&endpoint.record.endpoint, outcome.outcome);
-        let _ = self
+        if let Err(error) = self
             .inner
             .records
-            .set_outcome(&request.attempt_id, outcome)
-            .await;
+            .set_outcome(&request.attempt_id, "pending", outcome.clone())
+            .await
+        {
+            tracing::warn!(%error, attempt_id = %request.attempt_id, "webhook outcome write failed");
+            if retry.is_none() {
+                // Preserve just the terminal metadata in the existing dedupe
+                // bucket. The original intake message remains the retry driver.
+                let bytes = serde_json::to_vec(&outcome).expect("scalar webhook outcome");
+                if let Err(error) = self.inner.dedupe.put(&receipt, bytes.into()).await {
+                    tracing::error!(%error, attempt_id = %request.attempt_id, "could not retain webhook outcome");
+                    // Do not explicitly replay a completed decision when both
+                    // stores are unavailable. The claim still fences redelivery.
+                    return;
+                }
+                let _ = message
+                    .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
+                    .await;
+                return;
+            }
+        }
         let _ = match retry {
             Some(delay) => message.ack_with(AckKind::Nak(Some(delay))).await,
             None => message.ack().await,

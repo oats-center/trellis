@@ -144,6 +144,10 @@ export const adminMethods = {
     apis.auth.API.actions["rpc:Devices.Provision"],
     (client, input) => client.devicesProvision(input).orThrow(),
   ),
+  authTenantsCreate: adminMethod(
+    apis.auth.API.actions["rpc:Tenants.Create"],
+    (client, input) => client.tenantsCreate(input).orThrow(),
+  ),
   authDeploymentsCreate: adminMethod(
     apis.auth.API.actions["rpc:Deployments.Create"],
     (client, input) => client.deploymentsCreate(input).orThrow(),

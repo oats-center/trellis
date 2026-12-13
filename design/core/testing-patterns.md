@@ -86,7 +86,7 @@ asks git which files are ignored, makes that tree its own repository.
 
 ### Case-Owned Runtime
 
-Each live test owns real NATS and temporary SQLite state. TypeScript harnesses
+Each live test owns real NATS and isolated PostgreSQL state. TypeScript harnesses
 and executable acceptance own a real `trellis-server` process; the Rust testkit
 owns the linked production runtime task. Built-in Jobs and Events run in the
 ordinary production runtime. Tests use generated participants from a small

@@ -115,62 +115,51 @@ pub(crate) async fn sync_generated_tls_from_postgres(
                         .execute(tx.conn())
                         .await?;
                     let existing = load_generated_tls(tx.conn()).await?;
-                    let needs_issue = match &existing {
-                        Some(stored) => {
-                            stored.tls_hosts_json != wanted_hosts_json
-                                || stored.tls_leaf_not_after <= renew_cutoff
-                                || stored.tls_ca_not_after <= renew_cutoff
-                        }
-                        None => true,
-                    };
-                    if !needs_issue {
-                        if let Some(stored) = existing {
-                            let ca_key_pem = String::from_utf8(store.unseal_bytes(
-                                "generated_tls_ca",
-                                "installation",
-                                &stored.sealed_ca_private_key,
-                            )?)
-                            .map_err(|_| crate::platform::auth::AuthError::Unavailable)?;
-                            let leaf_key_pem = String::from_utf8(store.unseal_bytes(
-                                "generated_tls_leaf",
-                                "installation",
-                                &stored.sealed_leaf_private_key,
-                            )?)
-                            .map_err(|_| crate::platform::auth::AuthError::Unavailable)?;
-                            return Ok((
-                                stored.ca_certificate_pem,
-                                ca_key_pem,
-                                stored.leaf_certificate_pem,
-                                leaf_key_pem,
-                            ));
-                        }
-                    }
-
-                    // Generate or renew using `trellis_bootstrap::ensure_generated_tls`
-                    // in a private temp dir.
                     let temp = tempfile::tempdir()
                         .map_err(|_| crate::platform::auth::AuthError::Unavailable)?;
                     if let Some(stored) = &existing {
                         if stored.tls_hosts_json == wanted_hosts_json
                             && stored.tls_ca_not_after > renew_cutoff
                         {
-                            if let Ok(ca_key_bytes) = store.unseal_bytes(
+                            let leaf_key = String::from_utf8(store.unseal_bytes(
+                                "generated_tls_leaf",
+                                "installation",
+                                &stored.sealed_leaf_private_key,
+                            )?)
+                            .map_err(|_| crate::platform::auth::AuthError::Unavailable)?;
+                            if stored.tls_leaf_not_after > renew_cutoff {
+                                return Ok((
+                                    stored.ca_certificate_pem.clone(),
+                                    stored.leaf_certificate_pem.clone(),
+                                    leaf_key,
+                                ));
+                            }
+                            // The issuer checks SAN continuity against the previous leaf.
+                            // A missing leaf would cause a fresh trust root to be issued.
+                            let ca_key = store.unseal_bytes(
                                 "generated_tls_ca",
                                 "installation",
                                 &stored.sealed_ca_private_key,
-                            ) {
-                                let _ = std::fs::write(
-                                    temp.path().join("ca.crt"),
-                                    &stored.ca_certificate_pem,
-                                );
-                                let _ = std::fs::write(temp.path().join("ca.key"), ca_key_bytes);
+                            )?;
+                            for (name, bytes) in [
+                                ("ca.crt", stored.ca_certificate_pem.as_bytes()),
+                                ("ca.key", ca_key.as_slice()),
+                                ("trellis.crt", stored.leaf_certificate_pem.as_bytes()),
+                                ("trellis.key", leaf_key.as_bytes()),
+                            ] {
+                                trellis_bootstrap::write_private_file(
+                                    temp.path().join(name),
+                                    bytes,
+                                )
+                                .map_err(|_| crate::platform::auth::AuthError::Unavailable)?;
                             }
                         }
                     } else {
                         for name in ["ca.crt", "ca.key", "trellis.crt", "trellis.key"] {
                             let src = tls_dir_owned.join(name);
                             if src.is_file() {
-                                let _ = std::fs::copy(&src, temp.path().join(name));
+                                std::fs::copy(&src, temp.path().join(name))
+                                    .map_err(|_| crate::platform::auth::AuthError::Unavailable)?;
                             }
                         }
                     }
@@ -214,19 +203,19 @@ pub(crate) async fn sync_generated_tls_from_postgres(
                         tls_revision: existing.map_or(1, |s| s.tls_revision),
                     };
                     store_generated_tls(tx.conn(), &stored, now).await?;
-                    Ok((ca_pem, ca_key_pem, leaf_pem, leaf_key_pem))
+                    Ok((ca_pem, leaf_pem, leaf_key_pem))
                 })
             },
         )
         .await
         .map_err(|e| crate::supervisor::RuntimeError::Platform(e.to_string()))?;
 
-    let (ca_pem, _ca_key_pem, leaf_pem, leaf_key_pem) = winning;
+    let (ca_pem, leaf_pem, leaf_key_pem) = winning;
     std::fs::create_dir_all(tls_dir)
         .map_err(|e| crate::supervisor::RuntimeError::Platform(e.to_string()))?;
     write_tls_file(&tls_dir.join("ca.crt"), &ca_pem, false)?;
-    write_tls_file(&tls_dir.join("trellis.crt"), &leaf_pem, false)?;
     write_tls_file(&tls_dir.join("trellis.key"), &leaf_key_pem, true)?;
+    write_tls_file(&tls_dir.join("trellis.crt"), &leaf_pem, false)?;
     Ok(())
 }
 
@@ -236,18 +225,21 @@ fn write_tls_file(
     private: bool,
 ) -> Result<(), crate::supervisor::RuntimeError> {
     use std::io::Write as _;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
+    if std::fs::read(path).is_ok_and(|current| current == content.as_bytes()) {
+        return Ok(());
     }
-    let mut file = opts
-        .open(path)
-        .map_err(|e| crate::supervisor::RuntimeError::Platform(e.to_string()))?;
-    file.write_all(content.as_bytes())
-        .map_err(|e| crate::supervisor::RuntimeError::Platform(e.to_string()))?;
-    let _ = file.sync_all();
-    Ok(())
+    let write = || -> std::io::Result<()> {
+        let mut file =
+            tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
+        file.write_all(content.as_bytes())?;
+        #[cfg(unix)]
+        if !private {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        }
+        file.persist(path)?;
+        Ok(())
+    };
+    write().map_err(|e| crate::supervisor::RuntimeError::Platform(e.to_string()))
 }

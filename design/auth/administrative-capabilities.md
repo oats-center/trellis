@@ -107,5 +107,9 @@ workspace tenant ID such as `krishi-dev`).
   `Users.PasswordReset.Create`, raw `resetToken` return (`delivery: "token"`) is
   allowed only if the target user is not the bootstrap administrator and holds
   zero roles or grants outside the caller's administered workspace(s).
-  Otherwise, `delivery: "notify"` mints the flow without returning the token and
-  emits the blind `AccountFlow.Requested` event (`accountFlows.deliver`).
+  A direct token request outside that scope is denied. The bootstrap administrator
+  uses local recovery. For other users, `delivery: "notify"` creates the flow and
+  emits `AccountFlow.Requested` without the token. A trusted service with
+  `accountFlows.deliver` can call `AccountFlows.Claim` with the flow ID.
+  A successful claim clears the sealed delivery copy in the same transaction.
+  A second claim, an expired flow or a completed flow yields no token.

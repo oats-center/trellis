@@ -166,6 +166,7 @@ pub(crate) fn run_release(repo_root: &Path, command: ReleaseCommand) -> Result<(
             let components = components::changed_components(repo_root, stable_release)?;
             let mut changed = prepare_with_components(repo_root, &release, &components)?;
             changed.extend(refresh_rust_demo_lockfiles(repo_root, &release)?);
+            changed.extend(refresh_benchmark_lockfiles(repo_root)?);
             if changelog {
                 changed.push(repo_root.join("CHANGELOG.md"));
             }
@@ -198,7 +199,8 @@ pub(crate) fn run_release(repo_root: &Path, command: ReleaseCommand) -> Result<(
         ReleaseCommand::Bump { from, to } => {
             require_stable_version(&from, "--from")?;
             require_stable_version(&to, "--to")?;
-            let changed = bump_versions(repo_root, &from, &to)?;
+            let mut changed = bump_versions(repo_root, &from, &to)?;
+            changed.extend(refresh_benchmark_lockfiles(repo_root)?);
             println!(
                 "Bumped release-managed Trellis versions from {from} to {to} in {} file(s).",
                 changed.len()
@@ -315,6 +317,44 @@ fn refresh_rust_demo_lockfiles(
         }
     }
     Ok(updated)
+}
+
+/// Refresh standalone benchmark Cargo.lock files so `--locked` resolution matches
+/// the workspace crate versions after a release prepare or bump (#277).
+fn refresh_benchmark_lockfiles(repo_root: &Path) -> Result<Vec<PathBuf>> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let dir = repo_root.join("benchmarks/runtime/native");
+    let manifest = dir.join("Cargo.toml");
+    if !manifest.is_file() {
+        return Ok(Vec::new());
+    }
+    let lockfile = dir.join("Cargo.lock");
+    let before = std::fs::read(&lockfile).ok();
+    let status = std::process::Command::new(&cargo)
+        .arg("update")
+        .arg("--workspace")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .status()
+        .into_diagnostic()
+        .wrap_err_with(|| {
+            format!(
+                "running cargo update --workspace for {}",
+                manifest.display()
+            )
+        })?;
+    if !status.success() {
+        return Err(miette!(
+            "cargo update --workspace --manifest-path {} failed with status {status}",
+            manifest.display()
+        ));
+    }
+    let after = std::fs::read(&lockfile).ok();
+    Ok(if before == after {
+        Vec::new()
+    } else {
+        vec![lockfile]
+    })
 }
 
 #[cfg(test)]

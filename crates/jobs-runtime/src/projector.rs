@@ -442,7 +442,7 @@ fn is_permanent(error: &JobsStoreError) -> bool {
     match error {
         JobsStoreError::Sqlx(sqlx_err) => sqlstate(sqlx_err)
             .as_deref()
-            .is_some_and(|code| code.starts_with("23")),
+            .is_some_and(|code| code.starts_with("22") || code.starts_with("23")),
         JobsStoreError::EncodeJson { .. }
         | JobsStoreError::DecodeJson { .. }
         | JobsStoreError::Validation { .. } => true,

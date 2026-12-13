@@ -210,13 +210,11 @@ impl PostgresAuthorizationStore {
         revocations: &kv::Store,
         system: &Client,
         notices: &Client,
+        cells: Option<&crate::tenant_cells::TenantCells>,
         now: i64,
     ) -> Result<usize, AuthError> {
         let started = std::time::Instant::now();
-        let enforcement_progress =
-            super::repository::SessionAuthorityRepository::enforce_next_page(self, now)
-                .await?
-                .is_some();
+        let enforcement_progress = self.enforce_next_page(now).await?.is_some();
         let effects = self.claim_effects(8, now, 10, false).await?;
         // An empty enforcement page still advances durable work. In particular,
         // startup must drain bootstrap scopes before accepting policy mutations.
@@ -233,6 +231,23 @@ impl PostgresAuthorizationStore {
             }
         }
         for effect in effects {
+            // One shared outbox worker serves all workspaces. Before cell startup
+            // (or while disabled), leave account-local work for a later turn.
+            // Kicks use the system connection and must survive a disabled cell.
+            let cell = if matches!(effect.tenant_id.as_str(), "default" | "system")
+                || effect.kind == "kick"
+            {
+                None
+            } else if let Some(cell) = cells.and_then(|cells| cells.get(&effect.tenant_id)) {
+                Some(cell)
+            } else {
+                self.retry_effect(&effect, now).await?;
+                continue;
+            };
+            let (store, material, revocations, notices) = match cell.as_ref() {
+                Some(cell) => (&cell.store, &cell.material, &cell.revocations, &cell.nats),
+                None => (self, material, revocations, notices),
+            };
             let result = async {
                 match effect.kind.as_str() {
                     "authority_publish" => {
@@ -248,7 +263,8 @@ impl PostgresAuthorizationStore {
                                 .ok_or(AuthError::Denied)?
                                 .to_owned()
                         };
-                        self.publish_verification_material(material, kind, &key)
+                        store
+                            .publish_verification_material(material, kind, &key)
                             .await?;
                         Ok(())
                     }
@@ -256,7 +272,7 @@ impl PostgresAuthorizationStore {
                         let session = effect.payload["authorizationSessionId"]
                             .as_str()
                             .ok_or(AuthError::Denied)?;
-                        let signed = self.resolve_revocation(session).await?.ok_or_else(|| {
+                        let signed = store.resolve_revocation(session).await?.ok_or_else(|| {
                             AuthError::NotFound(format!("no revocation for session {session}"))
                         })?;
                         if signed.latest_context_expiry > now {
@@ -304,7 +320,7 @@ impl PostgresAuthorizationStore {
                         let sequence = effect.payload["sequence"]
                             .as_u64()
                             .ok_or(AuthError::Denied)?;
-                        self.activate_issuer(sequence, now).await
+                        store.activate_issuer(sequence, now).await
                     }
                     "providers_notice" => {
                         let api = effect.payload["apiId"].as_str().ok_or(AuthError::Denied)?;
@@ -339,11 +355,12 @@ impl PostgresAuthorizationStore {
                         let deployment = effect.payload["deploymentId"]
                             .as_str()
                             .ok_or(AuthError::Denied)?;
-                        super::framework_storage::delete_operations(self, notices, deployment).await
+                        super::framework_storage::delete_operations(store, notices, deployment)
+                            .await
                     }
                     "resource_reconcile" => {
                         super::service_updates::process_resource_reconcile(
-                            self,
+                            store,
                             notices,
                             &effect.payload,
                             now,
