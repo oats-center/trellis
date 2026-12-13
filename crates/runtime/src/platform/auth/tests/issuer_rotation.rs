@@ -1,6 +1,43 @@
 use super::*;
 
 #[tokio::test]
+async fn revoking_a_predecessor_keeps_a_service_renewed_in_the_same_second() {
+    let f = fixture().await;
+    let provider = f
+        .store
+        .initialize_builtin_provider::<
+            trellis_runtime_apis::participants::trellis_health_runtime::Participant,
+        >(&URL_SAFE_NO_PAD.encode([47; 32]), NOW)
+        .await
+        .unwrap();
+    let admission = AdmissionIdentity {
+        credential: Credential::ProvisionedIdentity(provider.identity_key_id),
+        refresh_family_id: None,
+        ..f.admission.clone()
+    };
+    let original = issue_authority(&f.store, &admission, None, NOW)
+        .await
+        .unwrap();
+    let session = &original.authority.unsigned.authorization_session_id;
+    let rotation = rotate_issuer(&f.store, &f.admin, NOW).await.unwrap();
+    issue_authority(&f.store, &admission, Some(session), NOW)
+        .await
+        .unwrap();
+    let scope = EnforcementScope::Issuer(rotation.previous_key_id);
+    revoke_root(&f.store, &mutation(&f.admin, &scope), &scope, NOW + 1)
+        .await
+        .unwrap();
+    while f.store.enforce_next_page(NOW + 1).await.unwrap().is_some() {}
+    let renewed = issue_authority(&f.store, &admission, Some(session), NOW + 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        renewed.authority.unsigned.issuer_key_id,
+        rotation.next_key_id
+    );
+}
+
+#[tokio::test]
 async fn issuer_revocation_uses_only_issuer_privilege_and_preserves_other_scope_gates() {
     let f = fixture().await;
     let delegate = create_user(&f.store, &f.admin, NOW).await;

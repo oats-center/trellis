@@ -432,7 +432,9 @@ fn session_scope(scope: &EnforcementScope) -> (&'static str, Option<&str>) {
         // A user session may have been admitted with an admission the key
         // signed, so any authority from it retires the session. A service or
         // device admits with its own key, which the issuer key cannot forge, so
-        // only current authority from the key does.
+        // only current authority from the key does. Two issuers can sign in
+        // the same second. The rotation sequence orders them, with the
+        // original signer preceding every recorded successor.
         EnforcementScope::Issuer(key) => (
             "EXISTS ( \
                 SELECT 1 FROM trellis_platform.session_authorities a \
@@ -442,8 +444,10 @@ fn session_scope(scope: &EnforcementScope) -> (&'static str, Option<&str>) {
                 s.credential_kind = 'oauthGrant' \
                 OR ( \
                     SELECT a.issuer_key_id FROM trellis_platform.session_authorities a \
+                    LEFT JOIN trellis_platform.issuer_rotations r \
+                      ON r.tenant_id = a.tenant_id AND r.next_key_id = a.issuer_key_id \
                     WHERE a.authorization_session_id = s.authorization_session_id \
-                    ORDER BY a.issued_at DESC, a.context_digest DESC LIMIT 1 \
+                    ORDER BY r.sequence DESC NULLS LAST LIMIT 1 \
                 ) = $1 \
              )",
             Some(key),

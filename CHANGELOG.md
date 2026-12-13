@@ -30,6 +30,7 @@ and this project adheres to
 - Scheduled jobs survive a crash between claiming and publishing. Service update decisions respect another replica's storage preparation lease. Invalid historical heartbeats no longer prevent job cleanup (#274, #285).
 - Projectors return to standby after losing a lease. Startup work stops on lease loss. Split roles check database and broker identity before changing shared resources (#283, #284).
 - Explicit session and issuer revocations proceed even when role policy reads are blocked. A concurrent policy read could previously delay revocation by a minute.
+- Revoking a retired signing key preserves service and device sessions that renewed under its successor in the same second.
 - Routine generated certificate renewal keeps the current CA while it remains suitable. OAuth refresh coordinates with storage key rotation. PostgreSQL diagnostics redact sensitive connection parameters (#281).
 - Workspace selection rechecks active grants before consent. Delegated resource inspection respects workspace permissions. Workspace usage reports live connections, and retired roles and deleted apps no longer prevent deletion of an otherwise empty workspace (#278, #279, #287, #288).
 - Installation moves preserve workspace ownership of deployments, roles and grants. Re-export older multi-workspace installations before moving them. Restore repairs mismatched instance and webhook ownership in older backups.
