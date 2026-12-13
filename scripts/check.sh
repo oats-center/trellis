@@ -88,7 +88,6 @@ job_lint() {
   each \
     "cargo fmt --manifest-path Cargo.toml --all --check" \
     "cargo deny check" \
-    "cargo metadata --locked --manifest-path benchmarks/runtime/native/Cargo.toml --format-version 1 > /dev/null" \
     "npm exec -- prettier $ignores --check ts/packages ts/tools" \
     "node docs/scripts/build_llms_full.ts --check"
 }
@@ -97,6 +96,8 @@ job_clippy() {
   # Locally, other jobs build concurrently; a separate target directory keeps
   # this lint from holding their Cargo lock.
   [[ -z "${TRELLIS_TEST_STAGED:-}" ]] || export CARGO_TARGET_DIR="$root/target/clippy"
+  # The native benchmark depends on the SDK restored by this job.
+  cargo metadata --locked --manifest-path benchmarks/runtime/native/Cargo.toml --format-version 1 > /dev/null
   cargo clippy --manifest-path Cargo.toml --workspace --all-targets \
     --features trellis-rs/event-store-sqlite,trellis-rs/event-store-postgres -- -D warnings
   for features in "" native-oauth device telemetry-otlp; do
