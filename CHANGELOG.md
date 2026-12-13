@@ -33,6 +33,7 @@ and this project adheres to
 - Installation moves preserve workspace ownership of deployments, roles and grants. Re-export older multi-workspace installations before moving them. Restore repairs mismatched instance and webhook ownership in older backups.
 - Backup uses the workspace list from the database snapshot. Restore protects populated databases, tracks interrupted workspace stream recovery, and reports failures resetting projector consumers (#273, #275, #276).
 - `Health.Inspect` reads the current status, intervals and revision from one snapshot (#280).
+- Refreshing the Events console while “Show more” is loading now keeps the requested page of services or failed deliveries.
 - Interrupted TypeScript uploads can restart with fresh authorization and the same invocation ID. Disposing an ephemeral event or webhook listener detaches its session close notification (#286).
 - The native benchmark builds with its checked-in lockfile again (#277).
 

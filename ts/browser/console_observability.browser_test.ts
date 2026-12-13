@@ -1695,9 +1695,17 @@ test("Z11 Events renders before its delivery panels, which load one page at a ti
             .getByRole("button", { name: "Show more failed deliveries" })
             .waitFor({ state: "detached", timeout: 15_000 });
 
+          // A refresh that starts while the next page is in flight must
+          // honor the operator's request to expand the service list.
+          const moreServices = wired.gate.armNextReply(EVENTS_CONSUMERS_QUERY);
           await services
             .getByRole("button", { name: "Show more services" })
             .click();
+          await moreServices;
+          await main
+            .getByRole("button", { name: "Refresh", exact: true })
+            .click();
+          wired.releaseToPage();
           await runtime.waitFor(
             async () => ((await serviceRows.count()) > 20 ? true : undefined),
             { timeoutMs: 15_000 },

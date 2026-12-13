@@ -13,9 +13,9 @@ const MAX_PAGE_LIMIT = 500;
 /**
  * A side panel's list that loads one bounded page at a time.
  *
- * A refresh asks for as many rows as the panel already shows, in one request,
- * so a list someone expanded stays expanded; a change of filter starts over at
- * one page. A newer read always wins over an older one still in flight, and a
+ * A refresh asks for the rows already shown plus any page the operator is
+ * loading, so a list stays expanded. A change of filter starts over at one
+ * page. A newer read always wins over an older one still in flight, and a
  * failed read never shows as an empty list.
  */
 export class PanelPages<T> {
@@ -85,10 +85,11 @@ export class PanelPages<T> {
   async reload(): Promise<void> {
     const key = this.#filterKey();
     const sameFilter = key === this.#loadedKey;
-    const limit = Math.min(
-      MAX_PAGE_LIMIT,
-      Math.max(this.#pageSize, sameFilter ? this.#items.length : 0),
-    );
+    const requested =
+      this.#items.length + (this.#loadingMore ? this.#pageSize : 0);
+    const limit = sameFilter
+      ? Math.min(MAX_PAGE_LIMIT, Math.max(this.#pageSize, requested))
+      : this.#pageSize;
     const sequence = ++this.#sequence;
     if (!sameFilter) this.#state = "pending";
     try {
