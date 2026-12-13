@@ -1009,11 +1009,14 @@ test("Z08 page discards superseded results and drains the latest query", async (
           });
           await rowA.first().waitFor({ state: "visible", timeout: 15_000 });
 
+          // Trigger a live refresh of A. If an earlier live update claims the
+          // gate first, the same A query is held and we can still commit B.
+          // Clicking Refresh here can block on the held query until it times out.
           const mark = wired.gate.requestMark();
           const heldA = wired.gate.armNextReply(EVENTS_QUERY);
-          await main
-            .getByRole("button", { name: "Refresh", exact: true })
-            .click();
+          await seededA.service
+            .publishChanged({ value: `z08-refresh-${ulid()}` })
+            .orThrow();
           await heldA;
 
           // Commit B while A's read is pending: it must be queued, not parallel.
