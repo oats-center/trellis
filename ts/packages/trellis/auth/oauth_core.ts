@@ -64,12 +64,15 @@ export function clockOffsetFromResponse(
   const dateHeader = response.headers.get("date");
   const serverDateMs = dateHeader ? Date.parse(dateHeader) : Number.NaN;
   if (!Number.isFinite(serverDateMs)) return undefined;
+  // Date identifies a whole second. If it overlaps the request, the clocks
+  // can already agree. Advancing a synchronized clock could date a signed
+  // event in the next second, across a revocation cutoff.
+  if (serverDateMs <= receivedAtMs && sentAtMs < serverDateMs + 1000) return 0;
   return estimateMidpointClockOffsetMs({
     requestStartedAtMs: sentAtMs,
     responseReceivedAtMs: receivedAtMs,
-    // HTTP Date truncates to seconds. Use the end of that second so that
-    // a peer issued authority just after a tick is already valid. This can
-    // expire a credential slightly early, but never extends its lifetime.
+    // When correction is needed, the end of the reported second covers
+    // peers issued authority just across a second boundary.
     serverNowSeconds: (serverDateMs + 999) / 1000,
   });
 }

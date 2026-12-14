@@ -26,3 +26,16 @@ test("an OAuth clock sample just before a second boundary covers newly issued pe
     assert.equal(correctedIatSeconds(local + 5, offset), issuedAt);
   }
 });
+
+test("HTTP Date precision does not shift an event across the next second's revocation cutoff", () => {
+  const publishedAt = 1_700_000_000_950;
+  const response = new Response(null, {
+    headers: { Date: new Date(publishedAt - 800).toUTCString() },
+  });
+  const offset = clockOffsetFromResponse(
+    response,
+    publishedAt - 805,
+    publishedAt - 795,
+  );
+  assert.equal(correctedIatSeconds(publishedAt, offset), 1_700_000_000);
+});
