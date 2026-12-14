@@ -67,7 +67,10 @@ export function clockOffsetFromResponse(
   return estimateMidpointClockOffsetMs({
     requestStartedAtMs: sentAtMs,
     responseReceivedAtMs: receivedAtMs,
-    serverNowSeconds: serverDateMs / 1000,
+    // HTTP Date truncates to seconds. Use the end of that second so that
+    // a peer issued authority just after a tick is already valid. This can
+    // expire a credential slightly early, but never extends its lifetime.
+    serverNowSeconds: (serverDateMs + 999) / 1000,
   });
 }
 

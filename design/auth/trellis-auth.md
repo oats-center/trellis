@@ -145,8 +145,10 @@ path.
 
 TypeScript OAuth clients estimate the issuer's clock from HTTP `Date` during
 discovery and token exchange. They use that clock for admission, issuer and
-session verification, and request proofs. HTTP dates have whole-second
-precision. Once the client verifies the issuer signature and binds the
+session verification, and request proofs. HTTP dates truncate the fractional
+second. Clients estimate from the end of that second so they can verify a
+peer whose authority was just issued across a second boundary. Once the
+client verifies the issuer signature and binds the
 admission reply to its request, the reply's issue time sets a lower bound on
 the session clock. The signed authority's validity window stays unchanged.
 
