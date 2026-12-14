@@ -5,10 +5,15 @@ import { Value } from "typebox/value";
 import { TypedKV } from "../packages/trellis/kv.ts";
 import { fixedTransportProvider } from "../packages/trellis/transport/generations.ts";
 import {
+  getSqlOutboxMigrations,
   type KvOutboxRecord,
   KvOutboxRecordSchema,
   NatsKvOutboxRepository,
 } from "../packages/trellis/service/outbox_inbox.ts";
+import {
+  execPostgresSql,
+  queryPostgresJson,
+} from "../packages/trellis-testkit/src/postgres.ts";
 import { withTrellisRuntime } from "./_support/runtime.ts";
 
 test("NATS KV outbox claims recover with CAS-fenced completion", async () => {
@@ -88,6 +93,42 @@ test("NATS KV outbox claims recover with CAS-fenced completion", async () => {
       assert.deepEqual((await recovered.get("event"))?.state, "dispatched");
     } finally {
       await nats.close();
+    }
+  });
+});
+
+test("PostgreSQL upgrades both shipped outbox histories without losing queued work", async () => {
+  await withTrellisRuntime(async ({ postgresUrl }) => {
+    // Checksums recorded by applications installing 0.104.1 and 0.105.0.
+    for (const recorded of [
+      "fnv1a64:475148d1080cf8cf",
+      "fnv1a64:adedca2698ba246f",
+    ]) {
+      const [first, upgrade] = getSqlOutboxMigrations({
+        dialect: "postgres",
+        appliedV1Checksum:
+          recorded === "fnv1a64:475148d1080cf8cf" ? undefined : recorded,
+      });
+      assert.equal(first.checksum, recorded);
+      await execPostgresSql(
+        postgresUrl,
+        [
+          ...first.up,
+          "INSERT INTO trellis_outbox (id,kind,name,subject,payload,headers,state,attempts,created_at,updated_at) VALUES ('pending','event','updated','events.updated','{}','{}','pending',0,now(),now())",
+          ...upgrade.up,
+        ].join(";"),
+      );
+      const rows = await queryPostgresJson(
+        postgresUrl,
+        "SELECT id, to_regclass('trellis_outbox_unfinished_idx') IS NOT NULL AS indexed, to_regclass('trellis_outbox_due_idx') IS NULL AS replaced FROM trellis_outbox WHERE state <> 'dispatched' ORDER BY created_at",
+      );
+      assert.deepEqual(rows, [
+        { id: "pending", indexed: true, replaced: true },
+      ]);
+      await execPostgresSql(
+        postgresUrl,
+        [...(upgrade.down ?? []), ...(first.down ?? [])].join(";"),
+      );
     }
   });
 });

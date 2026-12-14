@@ -174,6 +174,8 @@ export type SqlOutboxMigration = {
 export type SqlOutboxMigrationOptions = {
   /** SQL dialect targeted by the generated migration artifacts. */
   readonly dialect: SqlDialect;
+  /** Recorded v1 checksum, to reproduce the PostgreSQL v1 variant shipped in 0.105.0. */
+  readonly appliedV1Checksum?: string;
   /** Optional helper-table names; omitted names use Trellis defaults. */
   readonly tables?: Partial<SqlOutboxTables>;
 };
@@ -223,21 +225,47 @@ export function getSqlOutboxMigrations(
   options: SqlOutboxMigrationOptions,
 ): readonly SqlOutboxMigration[] {
   const tables = resolveSqlOutboxTables(options.tables);
-  const up =
-    options.dialect === "postgres"
-      ? createPostgresOutboxSchema(tables)
-      : createSqliteOutboxSchema(tables);
-  const down = createSqlOutboxDownSchema(tables);
-  return Object.freeze([
+  const { dialect } = options;
+  const migration = (
+    version: number,
+    up: readonly string[],
+    down: readonly string[],
+  ) =>
     Object.freeze({
-      id: `trellis_sql_outbox_inbox_${options.dialect}_v1`,
-      version: 1,
-      dialect: options.dialect,
+      id: `trellis_sql_outbox_inbox_${dialect}_v${version}`,
+      version,
+      dialect,
       up,
       down,
       checksum: checksumMigrationSql(up, down),
-    }),
-  ]);
+    });
+  const down = createSqlOutboxDownSchema(tables);
+  if (dialect === "sqlite") {
+    return Object.freeze([
+      migration(1, createSqliteOutboxSchema(tables), down),
+    ]);
+  }
+
+  // Reproduce only a known shipped checksum. Never trust arbitrary history
+  // by copying a caller-supplied checksum onto a different artifact.
+  const original = migration(1, postgresSchema(tables, dueIndex(tables)), down);
+  const alternate = migration(1, createPostgresOutboxSchema(tables), down);
+  const v1 =
+    options.appliedV1Checksum === alternate.checksum ? alternate : original;
+  const v2 = migration(
+    2,
+    [unfinishedIndex(tables), `DROP INDEX IF EXISTS ${tables.outbox}_due_idx`],
+    [dueIndex(tables), `DROP INDEX IF EXISTS ${tables.outbox}_unfinished_idx`],
+  );
+  return Object.freeze([v1, v2]);
+}
+
+function dueIndex({ outbox }: SqlOutboxTables): string {
+  return `CREATE INDEX IF NOT EXISTS ${outbox}_due_idx ON ${outbox} (state, next_attempt_at)`;
+}
+
+function unfinishedIndex({ outbox }: SqlOutboxTables): string {
+  return `CREATE INDEX IF NOT EXISTS ${outbox}_unfinished_idx ON ${outbox} (created_at) WHERE state <> 'dispatched'`;
 }
 
 /** Returns SQLite DDL for Trellis outbox and inbox tables. */
@@ -247,7 +275,7 @@ export function createSqliteOutboxSchema(
   const sqlTables = validateSqlOutboxTables(tables);
   return [
     `CREATE TABLE IF NOT EXISTS ${sqlTables.outbox} (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, subject TEXT NOT NULL, payload TEXT NOT NULL, headers TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, next_attempt_at TEXT, last_error TEXT, outcome TEXT)`,
-    `CREATE INDEX IF NOT EXISTS ${sqlTables.outbox}_due_idx ON ${sqlTables.outbox} (state, next_attempt_at)`,
+    dueIndex(sqlTables),
     `CREATE TABLE IF NOT EXISTS ${sqlTables.inbox} (message_id TEXT PRIMARY KEY, received_at TEXT NOT NULL)`,
   ];
 }
@@ -257,9 +285,16 @@ export function createPostgresOutboxSchema(
   tables: SqlOutboxTables = defaultSqlOutboxTables,
 ): readonly string[] {
   const sqlTables = validateSqlOutboxTables(tables);
+  return postgresSchema(sqlTables, unfinishedIndex(sqlTables));
+}
+
+function postgresSchema(
+  sqlTables: SqlOutboxTables,
+  index: string,
+): readonly string[] {
   return [
     `CREATE TABLE IF NOT EXISTS ${sqlTables.outbox} (id text PRIMARY KEY, kind text NOT NULL, name text NOT NULL, subject text NOT NULL, payload text NOT NULL, headers jsonb NOT NULL, state text NOT NULL, attempts integer NOT NULL, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL, next_attempt_at timestamptz, last_error text, outcome jsonb)`,
-    `CREATE INDEX IF NOT EXISTS ${sqlTables.outbox}_unfinished_idx ON ${sqlTables.outbox} (created_at) WHERE state <> 'dispatched'`,
+    index,
     `CREATE TABLE IF NOT EXISTS ${sqlTables.inbox} (message_id text PRIMARY KEY, received_at timestamptz NOT NULL)`,
   ];
 }

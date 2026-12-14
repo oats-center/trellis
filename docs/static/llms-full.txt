@@ -2058,7 +2058,9 @@ one entry without the root, use its subpath, named as in the root namespace:
 declared errors), `orders-trellis/participants/<Participant>` (exports
 `participant`), `orders-trellis/apps/<App>` (exports `request`), and
 `orders-trellis/types`. For example
-`import { API } from "orders-trellis/apis/orders"`. A browser app that imports
+`import { API } from "orders-trellis/apis/orders"`. For a small browser bundle,
+import codecs by name from `orders-trellis/types` so the bundler can drop
+unused model initializers. A browser app that imports
 only APIs or app requests this way bundles no participant descriptors or
 `.trellis` source; package evidence is attached only to participants and to app
 requests that declare settings. Output is
@@ -2516,7 +2518,11 @@ Here `orders` and `tx` belong to the application. The transaction-scoped event
 tree is an outbox API, unlike ordinary flat publish methods; normal event
 facades do not expose `enqueue`. Job submission intents use the callback's `job`
 tree. `getSqlOutboxMigrations(...)` returns Trellis helper-table migration
-artifacts for the application's migration tool to apply.
+artifacts for the application's migration tool to apply. Apply PostgreSQL
+migrations in order. If your tool recorded v1 with Trellis 0.105.0, pass its
+recorded checksum as `appliedV1Checksum` with the original table names to
+reproduce that release's v1 during validation. Keep checksum checks enabled.
+Both v1 histories converge on the same unfinished-message index in v2.
 
 Applications adapt their chosen database and transaction handles to the generic
 `SqlExecutor` interface; Trellis does not provide ORM-specific adapters.
