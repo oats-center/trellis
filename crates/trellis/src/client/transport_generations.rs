@@ -162,6 +162,9 @@ struct Opening {
 
 /// One immutable physical NATS attachment with an exact admitted policy.
 pub(crate) struct TransportGeneration {
+    // A service connection has one installed jobs namespace. The KV handle
+    // belongs to this physical attachment and holds no transport lease.
+    job_keys: tokio::sync::OnceCell<Arc<crate::jobs::keys::NatsKeyCoordinator>>,
     id: u64,
     nats: async_nats::Client,
     context_digest: String,
@@ -668,6 +671,29 @@ impl TransportLease {
     /// The pinned physical NATS connection.
     pub(crate) fn nats(&self) -> &async_nats::Client {
         &self.generation.nats
+    }
+
+    /// Open the service's keys bucket once on this connection. Failed opens
+    /// leave the cell empty for the next attempt.
+    pub(crate) async fn job_keys(
+        &self,
+        namespace: &str,
+    ) -> Result<
+        Arc<crate::jobs::keys::NatsKeyCoordinator>,
+        crate::jobs::keys::NatsKeyCoordinatorError,
+    > {
+        self.generation
+            .job_keys
+            .get_or_try_init(|| async {
+                crate::jobs::keys::NatsKeyCoordinator::open_for_service(
+                    self.nats().clone(),
+                    namespace,
+                )
+                .await
+                .map(Arc::new)
+            })
+            .await
+            .cloned()
     }
 
     /// Retain notice of the broker refusing a later subscription to `subject`
@@ -2830,6 +2856,7 @@ async fn open_generation(
     let (lease_wake, _) = watch::channel(0u64);
     let (disposal_force, _) = watch::channel(false);
     let generation = Arc::new(TransportGeneration {
+        job_keys: Default::default(),
         id,
         nats,
         context_digest: marker.clone(),

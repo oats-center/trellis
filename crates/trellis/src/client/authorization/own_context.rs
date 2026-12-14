@@ -27,7 +27,7 @@ struct Candidate {
     authorization: Option<serde_json::Value>,
     resources: crate::service::ServiceResourceBindings,
     actions: Vec<crate::generated::CatalogActionProjection>,
-    capabilities: Vec<trellis_protocol::CapabilityAuthority>,
+    capabilities: std::collections::BTreeSet<String>,
 }
 
 /// Own-authority installation controller shared by all retained connection handles.
@@ -233,7 +233,19 @@ impl AuthorizationContextCache {
             crate::service::ServiceResourceBindings::default()
         };
         let mut actions = Vec::new();
-        let mut capabilities = Vec::new();
+        let mut capabilities = std::collections::BTreeSet::new();
+        let grants = authority
+            .authority()
+            .capabilities
+            .iter()
+            .map(|grant| {
+                (
+                    grant.capability_id.as_str(),
+                    grant.identity_generation,
+                    grant.consent_revision,
+                )
+            })
+            .collect::<std::collections::BTreeSet<_>>();
         for reference in &authority.authority().apis {
             let material = Box::pin(self.owner.material(
                 transport,
@@ -256,28 +268,26 @@ impl AuthorizationContextCache {
             {
                 return Err(unavailable());
             }
-            for action in &catalog.actions {
-                if catalog.authorizes(authority.signed(), &action.identity) {
-                    actions.push(crate::generated::CatalogActionProjection {
-                        api_id: reference.api_id.clone(),
-                        action: action.identity.clone(),
-                    });
+            // The authenticated catalog has verified each membership against
+            // an existing action and bounded both revisions by its accepted
+            // revision. The exact revision match above lets this advisory
+            // projection visit granted memberships directly. Dispatch still
+            // authorizes the individual action against the signed records.
+            for accepted in &catalog.capabilities {
+                if grants.contains(&(
+                    accepted.capability_id.as_str(),
+                    accepted.identity_generation,
+                    accepted.consent_revision,
+                )) {
+                    capabilities.insert(accepted.capability_id.clone());
+                    actions.extend(accepted.memberships.iter().map(|member| {
+                        crate::generated::CatalogActionProjection {
+                            api_id: reference.api_id.clone(),
+                            action: member.action.clone(),
+                        }
+                    }));
                 }
             }
-            capabilities.extend(
-                authority
-                    .authority()
-                    .capabilities
-                    .iter()
-                    .filter(|selected| {
-                        catalog.capabilities.iter().any(|accepted| {
-                            accepted.capability_id == selected.capability_id
-                                && accepted.identity_generation == selected.identity_generation
-                                && accepted.consent_revision == selected.consent_revision
-                        })
-                    })
-                    .cloned(),
-            );
         }
         self.owner.assert_prepared_current(&authority)?;
         let _transition = self.lock_own_transition()?;
@@ -318,14 +328,8 @@ impl AuthorizationContextCache {
             candidate.authority.clone(),
             candidate.expected_digest.as_deref(),
         )?;
-        *self.installed.write().map_err(|_| unavailable())? = Some(AuthorizationInstallation {
-            authority: candidate.authority.clone(),
-            transport_authorization: candidate.transport.clone(),
-            authorization: candidate.authorization.clone(),
-        });
-        let resources = candidate.resources.clone();
-        let actions = candidate.actions.clone();
-        let capabilities = candidate.capabilities.clone();
+        let mut installed = self.installed.write().map_err(|_| unavailable())?;
+        let candidate = slot.take().ok_or_else(unavailable)?;
         let body = candidate.authority.authority();
         let state_owner = matches!(
             (body.principal_kind, &body.binding),
@@ -339,15 +343,20 @@ impl AuthorizationContextCache {
             )
         )
         .then(|| body.principal_id.clone());
-        *slot = None;
+        *installed = Some(AuthorizationInstallation {
+            authority: candidate.authority,
+            transport_authorization: candidate.transport,
+            authorization: candidate.authorization,
+        });
+        drop(installed);
         // Surface availability is projected separately from catalog authorization.
         // Every action still resolves against the owner's signed catalogs.
         let previous = self.availability.borrow().clone();
         let next = crate::generated::AvailabilitySnapshot::replacing(
-            actions,
-            capabilities,
+            candidate.actions,
+            candidate.capabilities,
             state_owner,
-            resources,
+            candidate.resources,
             &previous,
         );
         self.availability

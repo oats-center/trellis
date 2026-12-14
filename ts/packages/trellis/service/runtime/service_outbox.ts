@@ -1,4 +1,4 @@
-import type { ServiceEventLeaf } from "./service_types.ts";
+import type { ResourceBindingJobs, ServiceEventLeaf } from "./service_types.ts";
 // Every service serves requests: select the provider protocol build before
 // anything uses the protocol.
 import "../../auth/protocol_wasm_provider.ts";
@@ -9,10 +9,6 @@ import { AsyncResult, isErr, Result } from "@oatscenter/result";
 import type { ActiveEventFacade } from "../../session.ts";
 import { UnexpectedError, ValidationError } from "../../errors/index.ts";
 import { prepareJobSubmission } from "./internal_jobs/job-manager.ts";
-import type {
-  JobKeyConcurrencyBinding,
-  JobQueuePolicyBinding,
-} from "./internal_jobs/key-coordinator.ts";
 import {
   defaultSqlOutboxTables,
   type OutboxMessage,
@@ -22,30 +18,6 @@ import {
   SqlOutboxRepository,
   type SqlOutboxTables,
 } from "../outbox_inbox.ts";
-
-type ResourceBindingJobsQueue = {
-  queueType: string;
-  publishPrefix: string;
-  workSubject: string;
-  consumerName: string;
-  payload: { schema: string };
-  update?: { schema: string };
-  updatesPrefix?: string;
-  result?: { schema: string };
-  maxDeliver: number;
-  backoffMs: number[];
-  ackWaitMs: number;
-  defaultDeadlineMs?: number;
-  keyConcurrency?: JobKeyConcurrencyBinding;
-  queue?: JobQueuePolicyBinding;
-};
-
-type ResourceBindingJobs = {
-  serviceName: string;
-  namespace: string;
-  workStream?: string;
-  queues: Record<string, ResourceBindingJobsQueue>;
-};
 
 import type {
   SqlOutboxEventEnqueueFacade,

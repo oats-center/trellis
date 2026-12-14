@@ -642,7 +642,8 @@ where
     Fut: Future<Output = Result<Value, JobProcessError<E>>> + Send + 'static,
     E: ToString + Send + 'static,
 {
-    binding: JobsRuntimeBinding,
+    jobs: Arc<crate::jobs::JobsBinding>,
+    work_stream: String,
     queue_types: Vec<String>,
     queue_concurrency: BTreeMap<String, u32>,
     publisher_factory: PF,
@@ -695,29 +696,31 @@ where
         let mut key_coordinators = BTreeMap::new();
         let mut cancellation_listeners = Vec::new();
         for queue_type in &self.queue_types {
-            let queue = self.binding.jobs.queues[queue_type].clone();
+            let queue = self.jobs.queues[queue_type].clone();
             let lifecycle = lifecycle_stream(&jetstream).await.map_err(|error| {
                 WorkerHostError::WorkerStartup {
                     queue_type: queue_type.clone(),
                     details: error.to_string(),
                 }
             })?;
-            let consumer = ensure_worker_consumer(&jetstream, &self.binding.work_stream, &queue)
+            let consumer = ensure_worker_consumer(&jetstream, &self.work_stream, &queue)
                 .await
                 .map_err(|error| WorkerHostError::WorkerStartup {
                     queue_type: queue_type.clone(),
                     details: error.to_string(),
                 })?;
-            let key_coordinator = key_coordinator_for_queue(
-                nats.clone(),
-                self.binding.jobs.namespace.as_str(),
-                &queue,
-            )
-            .await
-            .map_err(|error| WorkerHostError::WorkerStartup {
-                queue_type: queue_type.clone(),
-                details: error.to_string(),
-            })?;
+            let key_coordinator = if queue.key_concurrency.is_some() {
+                let coordinator = lease
+                    .job_keys(&self.jobs.namespace)
+                    .await
+                    .map_err(|error| WorkerHostError::WorkerStartup {
+                        queue_type: queue_type.clone(),
+                        details: error.to_string(),
+                    })?;
+                Some((*coordinator).clone())
+            } else {
+                None
+            };
             cancellation_listeners.push(
                 prepare_cancellation_listener(
                     &nats,
@@ -828,10 +831,11 @@ where
                         let source = &reservation.0;
                         // Lifecycle and update traffic stays on this receive's
                         // transport through final disposition, never current.
-                        let manager = JobManager::new_with_shared_meta(
+                        let manager = JobManager::from_shared(
                             (owner.publisher_factory)(lease.nats().clone()),
-                            owner.binding.jobs.clone(),
+                            owner.jobs.clone(),
                             Arc::clone(&meta),
+                            None,
                         );
                         let (queue, lifecycle_stream, consumer) =
                             source.queues[&queue_type].clone();
@@ -1227,7 +1231,8 @@ where
         .map(|count| *count as usize)
         .sum();
     let owner = Arc::new(JobsWorkerIntake {
-        binding,
+        jobs: Arc::new(binding.jobs),
+        work_stream: binding.work_stream,
         queue_types: queue_types.clone(),
         queue_concurrency,
         publisher_factory,
@@ -1272,8 +1277,8 @@ where
         let heartbeat = crate::jobs::registry::start_managed_worker_heartbeat_loop(
             client.transport_generations(),
             WorkerHeartbeatOptions {
-                service: owner.binding.jobs.service_name.clone(),
-                subject_service: owner.binding.jobs.namespace.clone(),
+                service: owner.jobs.service_name.clone(),
+                subject_service: owner.jobs.namespace.clone(),
                 job_type: queue_type.clone(),
                 instance_id: instance_id.clone(),
                 concurrency: Some(owner.queue_concurrency[queue_type]),

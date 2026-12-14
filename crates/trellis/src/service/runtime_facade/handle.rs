@@ -1,5 +1,7 @@
 use super::durable_events::*;
 use super::*;
+use crate::jobs::api::jobs_message;
+use crate::jobs::{JobsBinding, JobsQueueBinding};
 
 /// Cloneable handle to a connected Trellis service runtime.
 #[derive(Clone)]
@@ -8,8 +10,7 @@ pub struct ServiceHandle {
     pub(super) client: Arc<TrellisClient>,
     pub(super) transport: crate::service::router::GenerationPin,
     pub(super) service_name: Arc<str>,
-    pub(super) binding: CoreBootstrapBinding,
-    pub(super) resources: ServiceResourceBindings,
+    pub(super) binding: Arc<CoreBootstrapBinding>,
     pub(super) event_listeners: SharedDurableEventListeners,
     pub(super) event_failures: mpsc::UnboundedSender<ServiceRuntimeError>,
     pub(super) auth: LocalAuthVerifier,
@@ -85,19 +86,12 @@ impl ServiceHandle {
 
     /// Return all typed resource bindings resolved during service bootstrap.
     pub fn resources(&self) -> &ServiceResourceBindings {
-        &self.resources
+        &self.binding.resources
     }
 
     /// Return one KV/state resource binding by contract-local resource name.
     pub fn kv_binding(&self, name: &str) -> Result<&KvResourceBinding, ServerError> {
-        self.resources
-            .kv
-            .get(name)
-            .ok_or_else(|| ServerError::MissingResourceBinding {
-                service_name: self.service_name().to_string(),
-                resource_kind: "kv".to_string(),
-                resource_name: name.to_string(),
-            })
+        self.binding.kv_binding(self.service_name(), name)
     }
 
     /// Open one generated typed KV resource against its installed binding.
@@ -110,46 +104,18 @@ impl ServiceHandle {
     where
         T: crate::generated::Codec + Send + 'static,
     {
-        let binding = self.kv_binding(name)?;
-        validate_kv_binding(self.service_name(), name, binding)?;
-        // The logical handle owns no generation: every KV call acquires a
-        // suitable generation for this resource's exact subject family.
-        let client = crate::service::resources::backend::BoundKvResourceClient::managed(
-            self.client().transport_generations(),
-            binding.clone(),
-            self.client().timeout_ms(),
-        );
-        Ok(KvResourceHandle::from_generated(
-            name,
-            binding.clone(),
-            codec,
-            client,
-            self.client.watch_availability(),
-        ))
+        self.binding
+            .generated_kv_handle(self.service_name(), self.client(), name, codec)
     }
 
     /// Return one object-store resource binding by contract-local resource name.
     pub fn store_binding(&self, name: &str) -> Result<&StoreResourceBinding, ServerError> {
-        self.resources
-            .store
-            .get(name)
-            .ok_or_else(|| ServerError::MissingResourceBinding {
-                service_name: self.service_name().to_string(),
-                resource_kind: "store".to_string(),
-                resource_name: name.to_string(),
-            })
+        self.binding.store_binding(self.service_name(), name)
     }
 
     /// Return the service-private jobs resource binding.
     pub fn jobs_binding(&self) -> Result<&JobsResourceBinding, ServerError> {
-        self.resources
-            .jobs
-            .as_ref()
-            .ok_or_else(|| ServerError::MissingResourceBinding {
-                service_name: self.service_name().to_string(),
-                resource_kind: "jobs".to_string(),
-                resource_name: "jobs".to_string(),
-            })
+        self.binding.jobs_binding(self.service_name())
     }
 
     /// Return an event publisher backed by the connected Trellis client.
@@ -168,7 +134,10 @@ impl ServiceHandle {
     where
         D: JobDescriptor,
     {
-        let (manager, queue, _lease) = self.job_manager::<D>().await?;
+        let (jobs, queue, lease) = self.job_queue(D::QUEUE_TYPE).await?;
+        let manager = JobManager::for_queue(&lease, jobs, queue)
+            .await
+            .map_err(jobs_message)?;
         let job = manager
             .create(D::QUEUE_TYPE, payload)
             .await
@@ -181,8 +150,8 @@ impl ServiceHandle {
         Ok(JobRef::from_runtime(
             job,
             self.client().clone(),
-            manager.bindings().clone(),
-            queue,
+            Arc::clone(jobs),
+            queue.clone(),
             D::UPDATE_SCHEMA,
         ))
     }
@@ -199,18 +168,21 @@ impl ServiceHandle {
     {
         use crate::jobs::manager::JobSubmitOutcome as Submitted;
         use crate::jobs::JobSubmitOutcome;
-        let (manager, queue, _lease) = self.job_manager::<D>().await?;
+        let (jobs, queue, lease) = self.job_queue(D::QUEUE_TYPE).await?;
+        let manager = JobManager::for_queue(&lease, jobs, queue)
+            .await
+            .map_err(jobs_message)?;
         let job_ref = |job| {
             JobRef::from_runtime(
                 job,
                 self.client().clone(),
-                manager.bindings().clone(),
+                Arc::clone(jobs),
                 queue.clone(),
                 D::UPDATE_SCHEMA,
             )
         };
         let identity = |id: String| crate::jobs::JobIdentity {
-            service: manager.bindings().service_name.clone(),
+            service: jobs.service_name.clone(),
             job_type: D::QUEUE_TYPE.to_owned(),
             id,
         };
@@ -265,18 +237,11 @@ impl ServiceHandle {
         let schema = D::UPDATE_SCHEMA.ok_or_else(|| JobsError::Message {
             message: format!("jobs queue '{}' does not declare updates", D::QUEUE_TYPE),
         })?;
-        let (_, queue, _) = self.job_manager::<D>().await?;
-        let lease = self
-            .client()
-            .transport_generations()
-            .acquire_application_published()
-            .map_err(|error| JobsError::Message {
-                message: error.to_string(),
-            })?;
+        let (_, queue, lease) = self.job_queue(D::QUEUE_TYPE).await?;
         let waiter = crate::jobs::runtime_ref::NatsJobWaiter::new(
             self.client().clone(),
             lease.nats().clone(),
-            queue,
+            queue.clone(),
             Duration::from_secs(30),
         );
         let updates = waiter.updates(job_id, schema).await?;
@@ -297,21 +262,14 @@ impl ServiceHandle {
     where
         D: JobDescriptor,
     {
-        let binding = self
-            .binding
-            .jobs_runtime_binding()
-            .map_err(|error| JobsError::Message {
-                message: error.to_string(),
-            })?;
+        let (jobs, _) = self.binding.jobs_runtime_binding().map_err(jobs_message)?;
         crate::jobs::manager::prepare_submission::<_, String>(
             &TrellisJobMetaSource,
-            &binding.jobs,
+            jobs,
             D::QUEUE_TYPE,
             payload,
         )
-        .map_err(|error| JobsError::Message {
-            message: error.to_string(),
-        })
+        .map_err(jobs_message)
     }
 
     /// Return a dispatcher that publishes this service's outboxed events and
@@ -322,44 +280,23 @@ impl ServiceHandle {
         }
     }
 
-    pub(super) async fn job_manager<D>(
-        &self,
-    ) -> Result<
-        (
-            JobManager<TrellisJobEventPublisher, TrellisJobMetaSource>,
-            crate::jobs::JobsQueueBinding,
-            crate::client::TransportLease,
-        ),
-        JobsError,
-    >
-    where
-        D: JobDescriptor,
-    {
-        self.job_manager_for(D::QUEUE_TYPE).await
-    }
-
-    pub(super) async fn job_manager_for(
+    // Keep the acquired lease through submission or the lifetime of the
+    // subscription. Merely observing updates never opens the keys bucket.
+    async fn job_queue(
         &self,
         queue_type: &str,
     ) -> Result<
         (
-            JobManager<TrellisJobEventPublisher, TrellisJobMetaSource>,
-            crate::jobs::JobsQueueBinding,
+            &Arc<JobsBinding>,
+            &JobsQueueBinding,
             crate::client::TransportLease,
         ),
         JobsError,
     > {
-        let binding = self
-            .binding
-            .jobs_runtime_binding()
-            .map_err(|error| JobsError::Message {
-                message: error.to_string(),
-            })?;
-        let queue = binding
-            .jobs
+        let (jobs, _) = self.binding.jobs_runtime_binding().map_err(jobs_message)?;
+        let queue = jobs
             .queues
             .get(queue_type)
-            .cloned()
             .ok_or_else(|| JobsError::Message {
                 message: format!("missing jobs queue binding '{}'", queue_type),
             })?;
@@ -367,31 +304,8 @@ impl ServiceHandle {
             .client()
             .acquire_transport(&[], &[], self.client().transport_deadline())
             .await
-            .map_err(|error| JobsError::Message {
-                message: error.to_string(),
-            })?;
-        let publisher = TrellisJobEventPublisher::new(lease.nats().clone());
-        let manager = if queue.key_concurrency.is_some() {
-            let coordinator = crate::jobs::keys::NatsKeyCoordinator::open_for_service(
-                lease.nats().clone(),
-                &binding.jobs.namespace,
-            )
-            .await
-            .map_err(|error| JobsError::Message {
-                message: error.to_string(),
-            })?;
-            JobManager::new_with_key_coordinator(
-                publisher,
-                binding.jobs,
-                TrellisJobMetaSource,
-                Arc::new(coordinator),
-            )
-        } else {
-            JobManager::new(publisher, binding.jobs, TrellisJobMetaSource)
-        };
-        // The manager publishes on this generation's connection, so the caller
-        // holds the lease until its submission has finished.
-        Ok((manager, queue, lease))
+            .map_err(jobs_message)?;
+        Ok((jobs, queue, lease))
     }
 
     /// Start a descriptor-backed event listener.
@@ -431,22 +345,8 @@ impl ServiceHandle {
 
     /// Open a bound object-store resource client by contract-local resource name.
     pub async fn store_client(&self, name: &str) -> Result<StoreHandle, ServerError> {
-        let binding = self.store_binding(name)?;
-        validate_store_binding(self.service_name(), name, binding)?;
-        // The logical handle owns no generation: every store call acquires a
-        // suitable generation for this resource's exact subject family.
-        let client = crate::service::resources::backend::BoundStoreResourceClient::managed(
-            self.client().transport_generations(),
-            binding.clone(),
-            self.client().timeout_ms(),
-        );
-        Ok(StoreResourceHandle::new(
-            self.service_name(),
-            name,
-            binding.clone(),
-            client,
-            self.client.watch_availability(),
-        ))
+        self.binding
+            .store_client(self.service_name(), self.client(), name)
     }
 
     /// Subscribe and run an upload transfer endpoint backed by the connected NATS client.
@@ -615,35 +515,38 @@ impl crate::client::OutboxDispatcher for ServiceOutboxDispatcher {
         use crate::jobs::{JobIdentity, JobManagerError, OutboxJobOutcome};
         let job_id = job.job_id().to_owned();
         let queue_type = job.queue().to_owned();
-        let binding = self
+        let (jobs, _) = self
             .handle
             .binding
             .jobs_runtime_binding()
             .map_err(|error| error.to_string())?;
-        if !binding.jobs.queues.contains_key(&queue_type) {
+        let Some(queue) = jobs.queues.get(&queue_type) else {
             return Ok(OutboxJobOutcome::Invalid {
                 job_id,
                 error: format!("this service has no jobs queue '{queue_type}'"),
             });
-        }
+        };
         let identity = |id: String| JobIdentity {
-            service: binding.jobs.service_name.clone(),
+            service: jobs.service_name.clone(),
             job_type: queue_type.clone(),
             id,
         };
         // A dispatcher that crashed before marking its record comes back with a
         // job that may have finished and freed its key slot. Admitting it again
         // would reserve a slot that no delivery ever clears.
-        let keyed = binding.jobs.queues[&queue_type].key_concurrency.is_some();
+        let keyed = queue.key_concurrency.is_some();
         let created = keyed
             && crate::jobs::history::read(self.handle.client(), &queue_type, &job_id)
                 .await
                 .map_err(|error| error.to_string())?
                 .iter()
                 .any(|(_, event)| event.event_type == crate::jobs::types::JobEventType::Created);
-        let (manager, _, _lease) = self
-            .handle
-            .job_manager_for(&queue_type)
+        let client = self.handle.client();
+        let lease = client
+            .acquire_transport(&[], &[], client.transport_deadline())
+            .await
+            .map_err(|error| error.to_string())?;
+        let manager = JobManager::for_queue(&lease, jobs, queue)
             .await
             .map_err(|error| error.to_string())?;
         let submitted = if created {

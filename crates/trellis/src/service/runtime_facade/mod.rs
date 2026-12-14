@@ -19,8 +19,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use trellis_protocol::event_patterns_overlap;
 
 pub use super::core_bootstrap::CoreBootstrapBinding;
-use super::resources::{validate_kv_binding, validate_store_binding};
-use super::resources::{KvHandle, KvResourceHandle, StoreHandle, StoreResourceHandle};
+use super::resources::{KvHandle, StoreHandle};
 use super::transfer::{
     spawn_download_transfer_endpoint, spawn_upload_transfer_endpoint_with_completion,
     spawn_upload_transfer_endpoint_with_progress_and_completion,
@@ -39,7 +38,7 @@ use crate::client::{
 };
 use crate::jobs::{
     start_worker_host_from_client, JobDescriptor, JobManager, JobProcessError, JobRef, JobsError,
-    TrellisJobEventPublisher, TrellisJobMetaSource, WorkerHostHandle, WorkerHostOptions,
+    TrellisJobMetaSource, WorkerHostHandle, WorkerHostOptions,
 };
 use crate::service::local_validator::LocalAuthVerifier;
 

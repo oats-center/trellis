@@ -403,6 +403,12 @@ in canonical source are positional (`d0`, `d1`). Generated implementations are
 disposable build/release artifacts, not committed source; run generation before
 building local consumers and package generated code when distributing them.
 
+Both generators use the same graph of reachable APIs and types. Generated
+code supplies contract-specific types, descriptors and adapters. The SDK
+owns reusable execution logic. TypeScript exports each model codec as an
+independent, side-effect-free initializer so bundlers can discard unused
+models when consumers import a named codec from the types subpath.
+
 ## Pagination
 
 A paginated RPC has optional `page: CursorQuery` input and returns

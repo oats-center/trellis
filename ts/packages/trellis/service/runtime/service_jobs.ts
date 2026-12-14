@@ -1,4 +1,9 @@
-import type { ManagedJobsFacade, ManagedJobWorkers } from "./service_types.ts";
+import type {
+  ResourceBindingJobs,
+  ResourceBindingJobsQueue,
+  ManagedJobsFacade,
+  ManagedJobWorkers,
+} from "./service_types.ts";
 import { MANAGED_JOB_WORKERS } from "./service_types.ts";
 import type { RegisteredJobHandler } from "./service.ts";
 // Every service serves requests: select the provider protocol build before
@@ -57,10 +62,6 @@ import { startManagedJobWorkerHost } from "./internal_jobs/managed-worker.ts";
 import { ActiveJobCancellationRegistry } from "./internal_jobs/cancellation-registry.ts";
 import { createNatsJobKeyCoordinator } from "./internal_jobs/key-coordinator.ts";
 import type {
-  JobKeyConcurrencyBinding,
-  JobQueuePolicyBinding,
-} from "./internal_jobs/key-coordinator.ts";
-import type {
   JobsBinding,
   JobsQueueBinding,
 } from "./internal_jobs/bindings.ts";
@@ -70,30 +71,6 @@ import {
   type JobEvent as InternalJobEvent,
   JobEventSchema,
 } from "./internal_jobs/types.ts";
-
-type ResourceBindingJobsQueue = {
-  queueType: string;
-  publishPrefix: string;
-  workSubject: string;
-  consumerName: string;
-  payload: { schema: string };
-  update?: { schema: string };
-  updatesPrefix?: string;
-  result?: { schema: string };
-  maxDeliver: number;
-  backoffMs: number[];
-  ackWaitMs: number;
-  defaultDeadlineMs?: number;
-  keyConcurrency?: JobKeyConcurrencyBinding;
-  queue?: JobQueuePolicyBinding;
-};
-
-type ResourceBindingJobs = {
-  serviceName: string;
-  namespace: string;
-  workStream?: string;
-  queues: Record<string, ResourceBindingJobsQueue>;
-};
 
 import type { ServiceJobQueue } from "./service_types.ts";
 import { normalizeResourceJobsBinding } from "./service_types.ts";

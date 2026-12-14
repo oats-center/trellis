@@ -21,8 +21,12 @@ handwritten authority evidence.
 
 Generated participant facades reference one shared package semantic-evidence
 projection and retain their exact lexical participant path. Cursor traversal and
-pagination errors live in the common SDK runtime; generated methods remain typed
-adapters. Service/device connection paths submit identity/proof inputs;
+pagination errors live in the common SDK runtime. Selected clients delegate
+pagination to their API client using the same authenticated connection and
+optional-action selection. Each action keeps its own declared error enum and
+uses the API's error discriminators to decode responses.
+
+Service/device connection paths submit identity/proof inputs;
 the server resolves assignments, approvals, exact grants, routes, and resources.
 Generated device options do not accept a reusable session seed.
 
@@ -136,6 +140,8 @@ Generated optional-action adapters consult one advisory projection of the
 verified whole-capability authority and its exact accepted signed catalogs.
 Capability identity generations, consent revisions, API generations, and
 accepted revisions remain significant; generated names do not confer authority.
+Each installed snapshot indexes accepted grants by capability and exact action
+identity, including direction. Replacing a snapshot replaces its indexes.
 Dispatch still performs the authorization owner's live signed-catalog check.
 
 Availability reports each selected optional capability and group, and each

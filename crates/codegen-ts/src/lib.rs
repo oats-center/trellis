@@ -508,10 +508,10 @@ fn has_distinct_input_type(
 
 fn local_input_type_name(package: &SemanticPackage, name: &str) -> String {
     let is_taken = |candidate: &str| {
-        package.types().keys().any(|id| {
-            let other = id.as_str();
-            other == candidate || (other != name && format!("{other}Input") == candidate)
-        })
+        package.types().contains_key(candidate)
+            || candidate
+                .strip_suffix("Input")
+                .is_some_and(|other| other != name && package.types().contains_key(other))
     };
     let base = format!("{name}Input");
     if !is_taken(&base) {
@@ -883,8 +883,10 @@ fn render_types(
                 "export const {name}Codec: {codec_type} = /* @__PURE__ */ codecs.recursive(() => {codec_body});"
             ));
         } else {
+            // Include nested codec construction and property reads in the pure
+            // expression so bundlers can discard an unused model as a unit.
             lines.push(format!(
-                "export const {name}Codec: {codec_type} = /* @__PURE__ */ {codec_body};"
+                "export const {name}Codec: {codec_type} = /* @__PURE__ */ (() => {codec_body})();"
             ));
         }
         lines.push(String::new());

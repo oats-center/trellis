@@ -59,7 +59,11 @@ import type {
 import { createTrellisInternal } from "../../session.ts";
 import { ServiceTransfer } from "./transfer.ts";
 import { type LoggerLike } from "../../globals.ts";
-import { SERVICE_DEPLOYMENT_ID, type ProviderRuntime } from "../../provider.ts";
+import {
+  createProviderRuntime,
+  SERVICE_DEPLOYMENT_ID,
+  type ProviderRuntime,
+} from "../../provider.ts";
 import { ConfigHandle, loadConfig, ownReading } from "../config.ts";
 import { API as AUTH_API } from "../../internal_sdk/generated/apis/auth/mod.js";
 import type { AuthOwnConfigResponse } from "../../internal_sdk/generated/types/index.js";
@@ -70,10 +74,6 @@ import {
   ValidationError,
 } from "../../errors/index.ts";
 import { ActiveJob as PublicActiveJob } from "../../jobs.ts";
-import type {
-  JobKeyConcurrencyBinding,
-  JobQueuePolicyBinding,
-} from "./internal_jobs/key-coordinator.ts";
 import {
   observeNatsTrellisConnection,
   startConnectionTelemetry,
@@ -128,30 +128,6 @@ const ServiceSignedAuthorizationSchema = Type.Object({
   participantDigest: Type.String(),
   resourceRuntime: ContractResourceBindingsSchema,
 });
-
-export type ResourceBindingJobsQueue = {
-  queueType: string;
-  publishPrefix: string;
-  workSubject: string;
-  consumerName: string;
-  payload: { schema: string };
-  update?: { schema: string };
-  updatesPrefix?: string;
-  result?: { schema: string };
-  maxDeliver: number;
-  backoffMs: number[];
-  ackWaitMs: number;
-  defaultDeadlineMs?: number;
-  keyConcurrency?: JobKeyConcurrencyBinding;
-  queue?: JobQueuePolicyBinding;
-};
-
-export type ResourceBindingJobs = {
-  serviceName: string;
-  namespace: string;
-  workStream?: string;
-  queues: Record<string, ResourceBindingJobsQueue>;
-};
 
 export * from "./service_types.ts";
 
@@ -793,12 +769,7 @@ export function connectServiceSession<
 >(
   args: TrellisServiceConnectArgs<TContract>,
 ): AsyncResult<
-  TrellisServiceSession<
-    ParticipantOwnedApi<TContract>,
-    ParticipantTrellisApi<TContract>,
-    ParticipantJobsOf<TContract>,
-    ParticipantKvOf<TContract>
-  >,
+  ConnectedTrellisService<TContract>,
   AuthError | TransportError | UnexpectedError
 > {
   return AsyncResult.from(
@@ -1110,7 +1081,9 @@ export function connectServiceSession<
           void manager.closed().finally(() => watching.retire());
         }
         transitionConnectionAvailability(service.connection, true, "connected");
-        return Result.ok(service);
+        return Result.ok(
+          createProviderRuntime(service, args.participant, contract),
+        );
       } catch (cause) {
         telemetry.dispose();
         lifecycle?.set("stopped");

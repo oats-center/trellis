@@ -115,7 +115,7 @@ where
 pub struct AvailabilitySnapshot {
     usable: bool,
     actions: Arc<[CatalogActionProjection]>,
-    capabilities: Arc<[trellis_protocol::CapabilityAuthority]>,
+    capabilities: Arc<std::collections::BTreeSet<String>>,
     state_owner: Option<String>,
     resources: Arc<crate::service::ServiceResourceBindings>,
     resource_generations: Arc<std::collections::BTreeMap<(ResourceKind, String), u64>>,
@@ -128,6 +128,20 @@ pub(crate) struct CatalogActionProjection {
     pub(crate) action: trellis_protocol::CatalogActionIdentity,
 }
 
+// The discriminants are only an in-memory ordering, never wire values.
+type ActionKey<'a> = (&'a str, &'a str, usize, usize);
+
+impl CatalogActionProjection {
+    fn key(&self) -> ActionKey<'_> {
+        (
+            &self.api_id,
+            &self.action.name,
+            self.action.kind as usize,
+            self.action.direction as usize,
+        )
+    }
+}
+
 impl AvailabilitySnapshot {
     pub(crate) fn is_usable(&self) -> bool {
         self.usable
@@ -138,16 +152,24 @@ impl AvailabilitySnapshot {
         actions: Vec<CatalogActionProjection>,
         resources: crate::service::ServiceResourceBindings,
     ) -> Self {
-        Self::replacing(actions, Vec::new(), None, resources, &Self::default())
+        Self::replacing(
+            actions,
+            Default::default(),
+            None,
+            resources,
+            &Self::default(),
+        )
     }
 
     pub(crate) fn replacing(
-        actions: Vec<CatalogActionProjection>,
-        capabilities: Vec<trellis_protocol::CapabilityAuthority>,
+        mut actions: Vec<CatalogActionProjection>,
+        capabilities: std::collections::BTreeSet<String>,
         state_owner: Option<String>,
         resources: crate::service::ServiceResourceBindings,
         previous: &Self,
     ) -> Self {
+        actions.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+        actions.dedup();
         let mut generations = (*previous.resource_generations).clone();
         let next = generations.values().copied().max().unwrap_or(0) + 1;
         let candidate = Self {
@@ -280,22 +302,15 @@ impl AvailabilitySnapshot {
     }
 
     fn grants_action(&self, action: OptionalAction) -> bool {
-        self.actions.iter().any(|allowed| {
-            allowed.api_id == action.api_id
-                && allowed.action.kind == action.surface
-                && allowed.action.name == action.name
-                && allowed.action.direction == action.action
-        })
+        self.actions
+            .binary_search_by(|allowed| allowed.key().cmp(&action.key()))
+            .is_ok()
     }
 
     /// Test a whole capability whose signed identity and meaning match its accepted catalog.
     #[doc(hidden)]
     pub fn allows_capability(&self, capability_id: &str) -> bool {
-        self.usable
-            && self
-                .capabilities
-                .iter()
-                .any(|capability| capability.capability_id == capability_id)
+        self.usable && self.capabilities.contains(capability_id)
     }
 
     /// Reject an optional action absent from this installed snapshot.
@@ -309,7 +324,17 @@ impl AvailabilitySnapshot {
         optional_actions: &[OptionalAction],
         action: OptionalAction,
     ) -> Result<(), crate::client::TrellisClientError> {
-        if !optional_actions.contains(&action) || self.grants_action(action) {
+        if !optional_actions.contains(&action) {
+            return Ok(());
+        }
+        self.require_grant(action)
+    }
+
+    fn require_grant(
+        &self,
+        action: OptionalAction,
+    ) -> Result<(), crate::client::TrellisClientError> {
+        if self.grants_action(action) {
             return Ok(());
         }
         Err(crate::client::TrellisClientError::AuthorizationUnavailable(
@@ -374,6 +399,15 @@ pub struct OptionalAction {
 }
 
 impl OptionalAction {
+    fn key(self) -> ActionKey<'static> {
+        (
+            self.api_id,
+            self.name,
+            self.surface as usize,
+            self.action as usize,
+        )
+    }
+
     /// Declare an optional RPC call.
     pub const fn rpc(api_id: &'static str, name: &'static str) -> Self {
         Self {
@@ -678,7 +712,7 @@ where
 #[derive(Clone)]
 pub struct Client {
     client: Arc<crate::client::TrellisClient>,
-    optional_actions: &'static [OptionalAction],
+    optional_actions: Arc<[OptionalAction]>,
     /// A device's live settings, when it declares any.
     config: Option<Arc<crate::service::config::LiveConfig>>,
 }
@@ -687,7 +721,7 @@ impl Client {
     pub(crate) fn from_client(client: Arc<crate::client::TrellisClient>) -> Self {
         Self {
             client,
-            optional_actions: &[],
+            optional_actions: Arc::default(),
             config: None,
         }
     }
@@ -695,7 +729,9 @@ impl Client {
     /// Attach participant-specific optional action identities.
     #[doc(hidden)]
     pub fn with_optional_actions(mut self, optional_actions: &'static [OptionalAction]) -> Self {
-        self.optional_actions = optional_actions;
+        let mut actions = optional_actions.to_vec();
+        actions.sort_unstable_by_key(|action| action.key());
+        self.optional_actions = actions.into();
         self
     }
 
@@ -703,9 +739,14 @@ impl Client {
         &self,
         action: OptionalAction,
     ) -> Result<(), crate::client::TrellisClientError> {
-        self.client
-            .availability()
-            .require_action(self.optional_actions, action)
+        if self
+            .optional_actions
+            .binary_search_by_key(&action.key(), |a| a.key())
+            .is_err()
+        {
+            return Ok(());
+        }
+        self.client.availability().require_grant(action)
     }
 
     /// Connect using a durable user login session.
@@ -782,9 +823,11 @@ impl Client {
 
     /// Return the independently authenticated companion client, when available.
     pub fn companion(&self) -> Option<Self> {
-        self.client
-            .companion()
-            .map(|inner| Self::from_client(inner).with_optional_actions(self.optional_actions))
+        self.client.companion().map(|inner| Self {
+            client: inner,
+            optional_actions: self.optional_actions.clone(),
+            config: None,
+        })
     }
 
     /// Invoke one generated RPC descriptor.

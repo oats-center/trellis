@@ -20,7 +20,7 @@ import type {
 } from "./service/config.ts";
 import {
   type GeneratedParticipant,
-  getParticipantRuntime,
+  type ParticipantRuntime,
 } from "./participant_runtime/participant.ts";
 import {
   lowerCamelSurfaceName,
@@ -308,6 +308,7 @@ export function createProviderRuntime<
 >(
   connectedService: TService,
   contract: TContract,
+  runtime: ParticipantRuntime,
 ): ProviderRuntime<TContract, TService> {
   const service = connectedService as TService & ProviderService;
   const connection = service.connection as TrellisConnection;
@@ -364,6 +365,7 @@ export function createProviderRuntime<
   const caller = createCallerRuntime(
     service[PROVIDER_CALLER],
     contract,
+    runtime.actions,
   ) as Record<string, unknown> & CallerRuntime<TContract>;
   provider.webhooks = createWebhookEndpoints(
     contract.resources as Readonly<Record<string, { readonly kind: string }>>,
@@ -376,7 +378,7 @@ export function createProviderRuntime<
   provider.availability = caller.availability;
   provider.watchAvailability = caller.watchAvailability;
   provider.transfer = caller.transfer;
-  for (const action of getParticipantRuntime(contract).actions) {
+  for (const action of runtime.actions) {
     const connected = caller[action.connectedName];
     if (
       action.descriptor.kind === "event" &&
@@ -413,18 +415,14 @@ export function createProviderRuntime<
     }
   }
 
-  for (const name of Object.keys(
-    getParticipantRuntime(contract).ownedApi.rpc,
-  )) {
+  for (const name of Object.keys(runtime.ownedApi.rpc)) {
     const [group, leaf] = surfacePath(name);
     const register = service.handle.rpc![group]![leaf]!;
     provider[`handle${pascalSurfaceName(name)}`] = (
       handler: (args: Record<string, unknown>) => unknown,
     ) => register((args) => handler({ ...args, client: provider }));
   }
-  for (const name of Object.keys(
-    getParticipantRuntime(contract).ownedApi.operations,
-  )) {
+  for (const name of Object.keys(runtime.ownedApi.operations)) {
     const [group, leaf] = surfacePath(name);
     const register = service.handle.operation![group]![leaf]!;
     const expose = (handler: (args: Record<string, unknown>) => unknown) =>
@@ -437,18 +435,14 @@ export function createProviderRuntime<
         : {}),
     });
   }
-  for (const name of Object.keys(
-    getParticipantRuntime(contract).ownedApi.lives ?? {},
-  )) {
+  for (const name of Object.keys(runtime.ownedApi.lives ?? {})) {
     const [group, leaf] = surfacePath(name);
     const register = service.handle.live![group]![leaf]!;
     provider[`handle${pascalSurfaceName(name)}`] = (
       handler: (args: Record<string, unknown>) => unknown,
     ) => register((args) => handler({ ...args, client: provider }));
   }
-  for (const name of Object.keys(
-    getParticipantRuntime(contract).ownedApi.events,
-  )) {
+  for (const name of Object.keys(runtime.ownedApi.events)) {
     provider[`on${pascalSurfaceName(name)}`] = (
       handler: (args: Record<string, unknown>) => unknown,
       subjectData?: Record<string, unknown>,

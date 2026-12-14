@@ -100,6 +100,44 @@ export type TrellisAvailability = Readonly<{
   resources: Readonly<Record<string, boolean>>;
 }>;
 
+type AuthorityGrants = {
+  actions: ReadonlySet<string>;
+  capabilities: ReadonlySet<string>;
+};
+
+const grantsBySnapshot = new WeakMap<OwnAuthoritySnapshot, AuthorityGrants>();
+
+/** Exact action identity used only for local availability lookups. @internal */
+export function actionKey(
+  apiId: string,
+  kind: string,
+  name: string,
+  direction: string,
+): string {
+  return JSON.stringify([apiId, kind, name, direction]);
+}
+
+/** Index one immutable projection without extending the lifetime of its authority. @internal */
+export function authorityGrants(
+  snapshot: OwnAuthoritySnapshot,
+): AuthorityGrants {
+  let grants = grantsBySnapshot.get(snapshot);
+  if (!grants) {
+    grants = {
+      actions: new Set(
+        snapshot.actions.map(({ apiId, action }) =>
+          actionKey(apiId, action.kind, action.name, action.direction),
+        ),
+      ),
+      capabilities: new Set(
+        snapshot.capabilities.map((grant) => grant.capabilityId),
+      ),
+    };
+    grantsBySnapshot.set(snapshot, grants);
+  }
+  return grants;
+}
+
 const EMPTY_AVAILABILITY: TrellisAvailability = Object.freeze({
   capabilities: Object.freeze({}),
   declined: Object.freeze({}),
@@ -201,12 +239,12 @@ export class TrellisConnection {
     name: string,
     direction: string,
   ): boolean | undefined {
-    return this.#ownAuthority?.current?.actions.some(
-      (allowed) =>
-        allowed.apiId === apiId &&
-        allowed.action.kind === kind &&
-        allowed.action.name === name &&
-        allowed.action.direction === direction,
+    const snapshot = this.#ownAuthority?.current;
+    return (
+      snapshot &&
+      authorityGrants(snapshot).actions.has(
+        actionKey(apiId, kind, name, direction),
+      )
     );
   }
 

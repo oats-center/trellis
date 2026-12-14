@@ -296,14 +296,17 @@ export function connectNativeClient<const T extends AppRequestDescriptor>(
           timeoutMs: options.timeout ?? 30_000,
         });
         return Result.ok(
-          Object.assign(createCallerRuntime(trellis, options.request), {
-            ownAuthority,
-            config,
-            refreshAuthority: async () => {
-              await connected.refreshAuthority();
-              await ownAuthority.refresh();
+          Object.assign(
+            createCallerRuntime(trellis, options.request, runtime.actions),
+            {
+              ownAuthority,
+              config,
+              refreshAuthority: async () => {
+                await connected.refreshAuthority();
+                await ownAuthority.refresh();
+              },
             },
-          }),
+          ),
         );
       } catch (cause) {
         await connected.close();

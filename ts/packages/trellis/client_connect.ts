@@ -502,6 +502,7 @@ export function connectClientWithDeps<T extends AppRequestDescriptor>(
               createCallerRuntime(
                 trellis,
                 args.request,
+                runtime.actions,
                 {},
                 requestApproval,
                 () => [...grantAsked, ...askedOptional(oauth)],

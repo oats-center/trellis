@@ -221,7 +221,7 @@ pub enum TerminalPublishDecision {
 struct JobManagerInner<P, M> {
     update_validators: Mutex<std::collections::HashMap<&'static str, Arc<jsonschema::Validator>>>,
     publisher: P,
-    bindings: JobsBinding,
+    bindings: Arc<JobsBinding>,
     meta: Arc<M>,
     key_coordinator: Option<Arc<dyn JobKeyCoordinator>>,
 }
@@ -238,20 +238,45 @@ impl<P, M> Clone for JobManager<P, M> {
     }
 }
 
+impl JobManager<crate::jobs::TrellisJobEventPublisher, TrellisJobMetaSource> {
+    pub(crate) async fn for_queue(
+        lease: &crate::client::TransportLease,
+        jobs: &Arc<JobsBinding>,
+        queue: &JobsQueueBinding,
+    ) -> Result<Self, crate::jobs::keys::NatsKeyCoordinatorError> {
+        let coordinator: Option<Arc<dyn JobKeyCoordinator>> = if queue.key_concurrency.is_some() {
+            Some(lease.job_keys(&jobs.namespace).await?)
+        } else {
+            None
+        };
+        Ok(Self::from_shared(
+            crate::jobs::TrellisJobEventPublisher::new(lease.nats().clone()),
+            Arc::clone(jobs),
+            Arc::new(TrellisJobMetaSource),
+            coordinator,
+        ))
+    }
+}
+
 impl<P, M> JobManager<P, M> {
     #[doc = concat!("Trellis API operation `", stringify!(new), "`.")]
     pub fn new(publisher: P, bindings: JobsBinding, meta: M) -> Self {
-        Self::new_with_shared_meta(publisher, bindings, Arc::new(meta))
+        Self::from_shared(publisher, Arc::new(bindings), Arc::new(meta), None)
     }
 
-    pub(crate) fn new_with_shared_meta(publisher: P, bindings: JobsBinding, meta: Arc<M>) -> Self {
+    pub(crate) fn from_shared(
+        publisher: P,
+        bindings: Arc<JobsBinding>,
+        meta: Arc<M>,
+        key_coordinator: Option<Arc<dyn JobKeyCoordinator>>,
+    ) -> Self {
         Self {
             inner: Arc::new(JobManagerInner {
                 update_validators: Mutex::default(),
                 publisher,
                 bindings,
                 meta,
-                key_coordinator: None,
+                key_coordinator,
             }),
         }
     }
@@ -264,15 +289,12 @@ impl<P, M> JobManager<P, M> {
         meta: M,
         key_coordinator: Arc<dyn JobKeyCoordinator>,
     ) -> Self {
-        Self {
-            inner: Arc::new(JobManagerInner {
-                update_validators: Mutex::default(),
-                publisher,
-                bindings,
-                meta: Arc::new(meta),
-                key_coordinator: Some(key_coordinator),
-            }),
-        }
+        Self::from_shared(
+            publisher,
+            Arc::new(bindings),
+            Arc::new(meta),
+            Some(key_coordinator),
+        )
     }
 
     #[doc = concat!("Trellis API operation `", stringify!(publisher), "`.")]

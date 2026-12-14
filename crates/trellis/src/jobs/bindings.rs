@@ -135,7 +135,7 @@ pub enum JobQueueWhenFull {
 }
 
 /// Errors returned while decoding jobs bindings from core bootstrap data.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[doc = concat!("Public Trellis value set `", stringify!(JobsBindingError), "`.")]
 pub enum JobsBindingError {
     #[error("bindings response is missing resources.jobs")]
@@ -158,61 +158,13 @@ struct JobsQueueBindingValue {
     ack_wait_ms: u64,
     default_deadline_ms: Option<u64>,
     update: Option<JobUpdateBindingValue>,
-    key_concurrency: Option<JobKeyConcurrencyBindingValue>,
-    queue: Option<JobQueueDepthBindingValue>,
+    key_concurrency: Option<JobKeyConcurrencyBinding>,
+    queue: Option<JobQueueDepthBinding>,
 }
 
 #[derive(Debug, Deserialize)]
 struct JobUpdateBindingValue {
     schema: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JobKeyConcurrencyBindingValue {
-    key: Vec<String>,
-    max_active: u32,
-    heartbeat_interval_ms: u64,
-    heartbeat_ttl_ms: u64,
-    stale_policy: JobKeyStalePolicyValue,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum JobKeyStalePolicyValue {
-    FailStale,
-    Block,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JobQueueDepthBindingValue {
-    max_queued_per_key: u64,
-    when_full: JobQueueWhenFullValue,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum JobQueueWhenFullValue {
-    Reject,
-    Coalesce,
-    ReplaceOldest,
-}
-
-#[derive(Debug)]
-struct NormalizedJobsQueueBinding {
-    queue_type: String,
-    publish_prefix: String,
-    updates_prefix: Option<String>,
-    work_subject: String,
-    consumer_name: String,
-    max_deliver: u64,
-    backoff_ms: Vec<u64>,
-    ack_wait_ms: u64,
-    default_deadline_ms: Option<u64>,
-    update: Option<String>,
-    key_concurrency: Option<JobKeyConcurrencyBinding>,
-    queue: Option<JobQueueDepthBinding>,
 }
 
 /// Parse a raw jobs binding map into the handwritten runtime binding type.
@@ -222,16 +174,43 @@ pub fn parse_jobs_binding(
     namespace: &str,
     queues: &BTreeMap<String, Value>,
 ) -> Result<JobsBinding, JobsBindingError> {
-    let normalized = queues
-        .iter()
-        .map(|(queue_type, value)| normalize_json_queue_binding(queue_type, value))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(build_jobs_binding(
-        service_name.to_string(),
-        namespace.to_string(),
-        normalized,
-    ))
+    let mut bindings = BTreeMap::new();
+    for (queue_type, value) in queues {
+        let parsed = JobsQueueBindingValue::deserialize(value).map_err(|error| {
+            JobsBindingError::InvalidQueueBinding {
+                queue_type: queue_type.to_string(),
+                details: error.to_string(),
+            }
+        })?;
+        if parsed.update.is_some() != parsed.updates_prefix.is_some() {
+            return Err(JobsBindingError::InvalidQueueBinding {
+                queue_type: queue_type.to_string(),
+                details: "update and updatesPrefix must be present together".to_string(),
+            });
+        }
+        bindings.insert(
+            queue_type.clone(),
+            JobsQueueBinding {
+                queue_type: queue_type.to_string(),
+                publish_prefix: parsed.publish_prefix,
+                updates_prefix: parsed.updates_prefix,
+                work_subject: parsed.work_subject,
+                consumer_name: parsed.consumer_name,
+                max_deliver: parsed.max_deliver,
+                backoff_ms: parsed.backoff_ms,
+                ack_wait_ms: parsed.ack_wait_ms,
+                default_deadline_ms: parsed.default_deadline_ms,
+                update: parsed.update.map(|update| update.schema),
+                key_concurrency: parsed.key_concurrency,
+                queue: parsed.queue,
+            },
+        );
+    }
+    Ok(JobsBinding {
+        service_name: service_name.to_owned(),
+        namespace: namespace.to_owned(),
+        queues: bindings,
+    })
 }
 
 impl TryFrom<&ServiceResourceBindings> for JobsRuntimeBinding {
@@ -242,11 +221,11 @@ impl TryFrom<&ServiceResourceBindings> for JobsRuntimeBinding {
             .jobs
             .as_ref()
             .ok_or(JobsBindingError::MissingJobsResource)?;
-        let normalized = jobs
-            .queues
-            .iter()
-            .map(|(queue_type, queue)| {
-                Ok(NormalizedJobsQueueBinding {
+        let mut queues = BTreeMap::new();
+        for (queue_type, queue) in &jobs.queues {
+            queues.insert(
+                queue.queue_type.clone(),
+                JobsQueueBinding {
                     queue_type: queue.queue_type.clone(),
                     publish_prefix: queue.publish_prefix.clone(),
                     updates_prefix: queue.updates_prefix.clone(),
@@ -267,9 +246,9 @@ impl TryFrom<&ServiceResourceBindings> for JobsRuntimeBinding {
                     update: queue.update.as_ref().map(|update| update.schema.clone()),
                     key_concurrency: queue.key_concurrency.clone(),
                     queue: queue.queue.clone(),
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+                },
+            );
+        }
 
         let work_stream = jobs
             .work_stream
@@ -277,106 +256,13 @@ impl TryFrom<&ServiceResourceBindings> for JobsRuntimeBinding {
             .ok_or(JobsBindingError::MissingWorkStream)?;
 
         Ok(Self {
-            jobs: build_jobs_binding(
-                jobs.service_name.clone(),
-                jobs.namespace.clone(),
-                normalized,
-            ),
+            jobs: JobsBinding {
+                service_name: jobs.service_name.clone(),
+                namespace: jobs.namespace.clone(),
+                queues,
+            },
             work_stream,
         })
-    }
-}
-
-fn build_jobs_binding(
-    service_name: String,
-    namespace: String,
-    queues: Vec<NormalizedJobsQueueBinding>,
-) -> JobsBinding {
-    JobsBinding {
-        service_name,
-        namespace,
-        queues: queues
-            .into_iter()
-            .map(|queue| {
-                let queue_type = queue.queue_type.clone();
-                (queue_type, jobs_queue_binding_from_normalized(queue))
-            })
-            .collect(),
-    }
-}
-
-fn jobs_queue_binding_from_normalized(queue: NormalizedJobsQueueBinding) -> JobsQueueBinding {
-    JobsQueueBinding {
-        queue_type: queue.queue_type,
-        publish_prefix: queue.publish_prefix,
-        updates_prefix: queue.updates_prefix,
-        work_subject: queue.work_subject,
-        consumer_name: queue.consumer_name,
-        max_deliver: queue.max_deliver,
-        backoff_ms: queue.backoff_ms,
-        ack_wait_ms: queue.ack_wait_ms,
-        default_deadline_ms: queue.default_deadline_ms,
-        update: queue.update,
-        key_concurrency: queue.key_concurrency,
-        queue: queue.queue,
-    }
-}
-
-fn normalize_json_queue_binding(
-    queue_type: &str,
-    value: &Value,
-) -> Result<NormalizedJobsQueueBinding, JobsBindingError> {
-    let parsed: JobsQueueBindingValue = serde_json::from_value(value.clone()).map_err(|error| {
-        JobsBindingError::InvalidQueueBinding {
-            queue_type: queue_type.to_string(),
-            details: error.to_string(),
-        }
-    })?;
-    if parsed.update.is_some() != parsed.updates_prefix.is_some() {
-        return Err(JobsBindingError::InvalidQueueBinding {
-            queue_type: queue_type.to_string(),
-            details: "update and updatesPrefix must be present together".to_string(),
-        });
-    }
-    Ok(NormalizedJobsQueueBinding {
-        queue_type: queue_type.to_string(),
-        publish_prefix: parsed.publish_prefix,
-        updates_prefix: parsed.updates_prefix,
-        work_subject: parsed.work_subject,
-        consumer_name: parsed.consumer_name,
-        max_deliver: parsed.max_deliver,
-        backoff_ms: parsed.backoff_ms,
-        ack_wait_ms: parsed.ack_wait_ms,
-        default_deadline_ms: parsed.default_deadline_ms,
-        update: parsed.update.map(|update| update.schema),
-        key_concurrency: parsed.key_concurrency.map(job_key_concurrency_from_value),
-        queue: parsed.queue.map(job_queue_depth_from_value),
-    })
-}
-
-fn job_key_concurrency_from_value(
-    value: JobKeyConcurrencyBindingValue,
-) -> JobKeyConcurrencyBinding {
-    JobKeyConcurrencyBinding {
-        key: value.key,
-        max_active: value.max_active,
-        heartbeat_interval_ms: value.heartbeat_interval_ms,
-        heartbeat_ttl_ms: value.heartbeat_ttl_ms,
-        stale_policy: match value.stale_policy {
-            JobKeyStalePolicyValue::FailStale => JobKeyStalePolicy::FailStale,
-            JobKeyStalePolicyValue::Block => JobKeyStalePolicy::Block,
-        },
-    }
-}
-
-fn job_queue_depth_from_value(value: JobQueueDepthBindingValue) -> JobQueueDepthBinding {
-    JobQueueDepthBinding {
-        max_queued_per_key: value.max_queued_per_key,
-        when_full: match value.when_full {
-            JobQueueWhenFullValue::Reject => JobQueueWhenFull::Reject,
-            JobQueueWhenFullValue::Coalesce => JobQueueWhenFull::Coalesce,
-            JobQueueWhenFullValue::ReplaceOldest => JobQueueWhenFull::ReplaceOldest,
-        },
     }
 }
 

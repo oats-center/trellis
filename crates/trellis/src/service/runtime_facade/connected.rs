@@ -7,8 +7,7 @@ pub struct ConnectedServiceRuntime<C> {
     pub(super) transfer_tasks: Arc<crate::service::transfer::TransferTasks>,
     pub(super) _transfer_cleanup: crate::service::transfer::TransferTasksCleanup,
     pub(super) client: Arc<TrellisClient>,
-    pub(super) binding: CoreBootstrapBinding,
-    pub(super) resources: ServiceResourceBindings,
+    pub(super) binding: Arc<CoreBootstrapBinding>,
     pub(super) store_handles: BTreeMap<String, StoreHandle>,
     pub(super) event_listeners: SharedDurableEventListeners,
     pub(super) event_failures: mpsc::UnboundedSender<ServiceRuntimeError>,
@@ -63,7 +62,6 @@ impl<C> ConnectedServiceRuntime<C> {
         api_id: impl Into<String>,
         lifecycle: crate::service::lifecycle::ServiceLifecycle,
     ) -> Self {
-        let resources = binding.resource_bindings();
         let event_listeners = SharedDurableEventListeners::default();
         let transfer_tasks = Arc::new(crate::service::transfer::TransferTasks::default());
         let (event_failures, event_failure_receiver) = mpsc::unbounded_channel();
@@ -89,8 +87,7 @@ impl<C> ConnectedServiceRuntime<C> {
             transfer_tasks: Arc::clone(&transfer_tasks),
             _transfer_cleanup: crate::service::transfer::TransferTasksCleanup(transfer_tasks),
             client,
-            binding,
-            resources,
+            binding: Arc::new(binding),
             store_handles: BTreeMap::new(),
             event_listeners: Arc::clone(&event_listeners),
             event_failures,
@@ -165,7 +162,7 @@ impl<C> ConnectedServiceRuntime<C> {
 
     /// Return all typed resource bindings resolved during service bootstrap.
     pub fn resources(&self) -> &ServiceResourceBindings {
-        &self.resources
+        &self.binding.resources
     }
 
     /// Return an opened generic object-store handle when bootstrap installed the resource.
@@ -176,14 +173,7 @@ impl<C> ConnectedServiceRuntime<C> {
 
     /// Return one KV/state resource binding by contract-local resource name.
     pub fn kv_binding(&self, name: &str) -> Result<&KvResourceBinding, ServerError> {
-        self.resources
-            .kv
-            .get(name)
-            .ok_or_else(|| ServerError::MissingResourceBinding {
-                service_name: self.service_name().to_string(),
-                resource_kind: "kv".to_string(),
-                resource_name: name.to_string(),
-            })
+        self.binding.kv_binding(self.service_name(), name)
     }
 
     /// Open one generated typed KV resource against its installed binding.
@@ -196,46 +186,18 @@ impl<C> ConnectedServiceRuntime<C> {
     where
         T: crate::generated::Codec + Send + 'static,
     {
-        let binding = self.kv_binding(name)?;
-        validate_kv_binding(self.service_name(), name, binding)?;
-        // The logical handle owns no generation: every KV call acquires a
-        // suitable generation for this resource's exact subject family.
-        let client = crate::service::resources::backend::BoundKvResourceClient::managed(
-            self.client().transport_generations(),
-            binding.clone(),
-            self.client().timeout_ms(),
-        );
-        Ok(KvResourceHandle::from_generated(
-            name,
-            binding.clone(),
-            codec,
-            client,
-            self.client.watch_availability(),
-        ))
+        self.binding
+            .generated_kv_handle(self.service_name(), self.client(), name, codec)
     }
 
     /// Return one object-store resource binding by contract-local resource name.
     pub fn store_binding(&self, name: &str) -> Result<&StoreResourceBinding, ServerError> {
-        self.resources
-            .store
-            .get(name)
-            .ok_or_else(|| ServerError::MissingResourceBinding {
-                service_name: self.service_name().to_string(),
-                resource_kind: "store".to_string(),
-                resource_name: name.to_string(),
-            })
+        self.binding.store_binding(self.service_name(), name)
     }
 
     /// Return the service-private jobs resource binding.
     pub fn jobs_binding(&self) -> Result<&JobsResourceBinding, ServerError> {
-        self.resources
-            .jobs
-            .as_ref()
-            .ok_or_else(|| ServerError::MissingResourceBinding {
-                service_name: self.service_name().to_string(),
-                resource_kind: "jobs".to_string(),
-                resource_name: "jobs".to_string(),
-            })
+        self.binding.jobs_binding(self.service_name())
     }
 
     /// Return the Jobs-domain transport used by Trellis infrastructure services.
@@ -374,16 +336,21 @@ impl<C> ConnectedServiceRuntime<C> {
         Fut: Future<Output = Result<D::Result, JobProcessError<E>>> + Send + 'static,
         E: ToString + Send + 'static,
     {
-        let mut binding = self.binding.jobs_runtime_binding()?;
-        binding
-            .jobs
-            .queues
-            .retain(|queue, _| queue == D::QUEUE_TYPE);
-        if binding.jobs.queues.is_empty() {
-            return Err(ServiceRuntimeError::MissingJobQueue {
-                queue_type: D::QUEUE_TYPE.to_string(),
-            });
-        }
+        let (jobs, work_stream) = self.binding.jobs_runtime_binding()?;
+        let queue =
+            jobs.queues
+                .get(D::QUEUE_TYPE)
+                .ok_or_else(|| ServiceRuntimeError::MissingJobQueue {
+                    queue_type: D::QUEUE_TYPE.to_string(),
+                })?;
+        let binding = crate::jobs::JobsRuntimeBinding {
+            jobs: crate::jobs::JobsBinding {
+                service_name: jobs.service_name.clone(),
+                namespace: jobs.namespace.clone(),
+                queues: BTreeMap::from([(D::QUEUE_TYPE.to_string(), queue.clone())]),
+            },
+            work_stream: work_stream.clone(),
+        };
         let host = start_worker_host_from_client(
             Arc::clone(self.client()),
             binding,
@@ -454,22 +421,8 @@ impl<C> ConnectedServiceRuntime<C> {
 
     /// Open a bound object-store resource client by contract-local resource name.
     pub async fn store_client(&self, name: &str) -> Result<StoreHandle, ServerError> {
-        let binding = self.store_binding(name)?;
-        validate_store_binding(self.service_name(), name, binding)?;
-        // The logical handle owns no generation: every store call acquires a
-        // suitable generation for this resource's exact subject family.
-        let client = crate::service::resources::backend::BoundStoreResourceClient::managed(
-            self.client().transport_generations(),
-            binding.clone(),
-            self.client().timeout_ms(),
-        );
-        Ok(StoreResourceHandle::new(
-            self.service_name(),
-            name,
-            binding.clone(),
-            client,
-            self.client.watch_availability(),
-        ))
+        self.binding
+            .store_client(self.service_name(), self.client(), name)
     }
 
     /// Return the service instance name used during bootstrap.
@@ -1116,7 +1069,6 @@ impl<C> ConnectedServiceRuntime<C> {
             client: Arc::clone(&self.client),
             service_name: Arc::from(self.service_name.as_str()),
             binding: self.binding.clone(),
-            resources: self.resources.clone(),
             event_listeners: Arc::clone(&self.event_listeners),
             event_failures: self.event_failures.clone(),
             auth: self.auth.clone(),
@@ -1270,9 +1222,9 @@ impl<C: crate::generated::ParticipantDescriptor> ConnectedServiceRuntime<C> {
                     ),
                 );
             }
-            for name in runtime.resources.store.keys().cloned().collect::<Vec<_>>() {
-                let handle = runtime.store_client(&name).await?;
-                runtime.store_handles.insert(name, handle);
+            for name in runtime.binding.resources.store.keys() {
+                let handle = runtime.store_client(name).await?;
+                runtime.store_handles.insert(name.clone(), handle);
             }
             Ok(runtime)
         })

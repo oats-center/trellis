@@ -241,7 +241,7 @@ where
 {
     let client = &service.client;
     let auth = service.auth.clone();
-    let bindings = &service.resources.event_consumers;
+    let bindings = &service.resources().event_consumers;
     let event_listeners = Arc::clone(&service.event_listeners);
     let failures = service.event_failures.clone();
     let event_api_id = event_api_id.to_owned();

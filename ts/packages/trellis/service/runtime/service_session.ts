@@ -37,11 +37,7 @@ import type {
 } from "../../session.ts";
 import { type DownloadSource, ServiceTransfer } from "./transfer.ts";
 import { type LoggerLike } from "../../globals.ts";
-import {
-  createProviderRuntime,
-  PROVIDER_CALLER,
-  type ProviderCaller,
-} from "../../provider.ts";
+import { PROVIDER_CALLER, type ProviderCaller } from "../../provider.ts";
 import { ConfigHandle, type ParticipantConfig } from "../config.ts";
 import {
   AuthError,
@@ -56,10 +52,6 @@ import { JobNotEnqueuedError } from "../../jobs.ts";
 import { JobManager as InternalJobManager } from "./internal_jobs/job-manager.ts";
 import { readJobHistory } from "./internal_jobs/history.ts";
 import { createNatsJobKeyCoordinator } from "./internal_jobs/key-coordinator.ts";
-import type {
-  JobKeyConcurrencyBinding,
-  JobQueuePolicyBinding,
-} from "./internal_jobs/key-coordinator.ts";
 import {
   type PreparedJobSubmission as InternalPreparedJobSubmission,
   PreparedJobSubmissionSchema,
@@ -102,31 +94,8 @@ import {
 } from "./service_outbox.ts";
 import { createJobsFacade, operationOutputsEqual } from "./service_jobs.ts";
 
-type ResourceBindingJobsQueue = {
-  queueType: string;
-  publishPrefix: string;
-  workSubject: string;
-  consumerName: string;
-  payload: { schema: string };
-  update?: { schema: string };
-  updatesPrefix?: string;
-  result?: { schema: string };
-  maxDeliver: number;
-  backoffMs: number[];
-  ackWaitMs: number;
-  defaultDeadlineMs?: number;
-  keyConcurrency?: JobKeyConcurrencyBinding;
-  queue?: JobQueuePolicyBinding;
-};
-
-type ResourceBindingJobs = {
-  serviceName: string;
-  namespace: string;
-  workStream?: string;
-  queues: Record<string, ResourceBindingJobsQueue>;
-};
-
 import type {
+  ResourceBindingJobs,
   ManagedJobWorkers,
   ProviderIngressOwner,
   ServiceHandleFacade,
@@ -764,18 +733,7 @@ export class TrellisServiceSession<
     ConnectedTrellisService<TContract>,
     AuthError | TransportError | UnexpectedError
   > {
-    return AsyncResult.from(
-      (async () => {
-        const connected = await connectServiceSession(args);
-        if (isErr(connected)) {
-          return connected;
-        }
-        const service = connected.unwrapOrElse(() => {
-          throw new Error("Connected service result narrowed incorrectly");
-        });
-        return Result.ok(createProviderRuntime(service, args.participant));
-      })(),
-    );
+    return connectServiceSession(args);
   }
 
   /**

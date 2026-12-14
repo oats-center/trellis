@@ -181,7 +181,7 @@ pub struct JobRef<TPayload, TResult, TUpdate = NoJobUpdates> {
     seed: Job,
     client: std::sync::Arc<crate::client::TrellisClient>,
     generations: TransportGenerationManager,
-    binding: JobsBinding,
+    binding: Arc<JobsBinding>,
     queue: JobsQueueBinding,
     update: Option<JobUpdateSchema>,
     _types: Typed<TPayload, TResult, TUpdate>,
@@ -220,7 +220,7 @@ where
     pub(crate) fn from_runtime(
         seed: Job,
         client: std::sync::Arc<crate::client::TrellisClient>,
-        binding: JobsBinding,
+        binding: Arc<JobsBinding>,
         queue: JobsQueueBinding,
         update: Option<JobUpdateSchema>,
     ) -> Self {
@@ -305,23 +305,9 @@ where
         if is_terminal(current.state) {
             return JobSnapshot::try_from(current);
         }
-        let publisher = TrellisJobEventPublisher::new(lease.nats().clone());
-        let manager = if self.queue.key_concurrency.is_some() {
-            let coordinator = crate::jobs::keys::NatsKeyCoordinator::open_for_service(
-                lease.nats().clone(),
-                &self.binding.namespace,
-            )
+        let manager = JobManager::for_queue(&lease, &self.binding, &self.queue)
             .await
             .map_err(jobs_message)?;
-            JobManager::new_with_key_coordinator(
-                publisher,
-                self.binding.clone(),
-                TrellisJobMetaSource,
-                Arc::new(coordinator),
-            )
-        } else {
-            JobManager::new(publisher, self.binding.clone(), TrellisJobMetaSource)
-        };
         manager.cancel(&current).await.map_err(jobs_message)?;
         waiter.wait_for_terminal(current).await?;
         JobSnapshot::try_from(waiter.get(self.seed.clone()).await?)
@@ -559,7 +545,7 @@ where
     }
 }
 
-fn jobs_message(error: impl ToString) -> JobsError {
+pub(crate) fn jobs_message(error: impl ToString) -> JobsError {
     JobsError::Message {
         message: error.to_string(),
     }

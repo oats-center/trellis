@@ -56,6 +56,13 @@ pub fn split_package_qualified(id: &str) -> Option<(&str, &str)> {
     Some((&id[..dot], &id[dot + 1..]))
 }
 identifier!(TypeId);
+
+impl std::borrow::Borrow<str> for TypeId {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 identifier!(ApiId);
 identifier!(ParticipantId);
 identifier!(AppRequestId);

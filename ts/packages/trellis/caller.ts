@@ -7,7 +7,11 @@ import {
   type Result,
 } from "@oatscenter/result";
 import type { LiveSubscription } from "./live/subscription.ts";
-import type { TrellisConnection } from "./connection.ts";
+import {
+  actionKey,
+  authorityGrants,
+  type TrellisConnection,
+} from "./connection.ts";
 import { TransferError, type TransportError } from "./errors/index.ts";
 import { decodeTransferGrant, type ReceiveTransferGrant } from "./transfer.ts";
 import type { TypedKV } from "./kv.ts";
@@ -15,7 +19,6 @@ import type { OperationInvoker } from "./operations.ts";
 import type { TypedStore } from "./store.ts";
 import {
   type GeneratedCaller,
-  getCallerRuntime,
   type RuntimeSelectedAction,
 } from "./participant_runtime/participant.ts";
 import { createActionUnavailableError } from "./session.ts";
@@ -351,51 +354,45 @@ export type CallerApproval = (
 export function createCallerRuntime<TContract extends GeneratedCaller>(
   session: object,
   contract: TContract,
+  selections: readonly RuntimeSelectedAction[],
   resources: { kv?: object; store?: object } = {},
   requestApproval?: CallerApproval,
   asked: () => readonly string[] = () => [],
 ): CallerRuntime<TContract> {
   const runtime = session as Trellis;
-  const selections = getCallerRuntime(contract).actions;
-  if (runtime.ownAuthority)
+  if (runtime.ownAuthority) {
+    // A request reports groups and the individual member capabilities of
+    // selected actions. Keep empty groups so they remain visible too.
+    const requiredActions = new Map<string, string[]>();
+    for (const selection of contract.uses) {
+      for (const id of selection.optionalCapabilities)
+        requiredActions.set(id, []);
+    }
+    for (const action of selections) {
+      if (!action.optionalCapabilities.length) continue;
+      const { kind, descriptorName } = action.descriptor;
+      const key = actionKey(
+        action.api.identity,
+        kind,
+        descriptorName.slice(kind.length + 1),
+        action.direction,
+      );
+      for (const id of action.optionalCapabilities) {
+        const keys = requiredActions.get(id);
+        if (keys) keys.push(key);
+        else requiredActions.set(id, [key]);
+      }
+    }
     runtime.connection.bindAuthorityAvailability(
       runtime.ownAuthority,
       (snapshot, installed) => {
         const capabilities: Record<string, boolean> = {};
-        for (const selection of contract.uses) {
-          // A requested group also reports each member that allows a selected
-          // action, so an app can gate on one member held without the group.
-          const keys = new Set([
-            ...selection.optionalCapabilities,
-            ...selection.actions.flatMap(
-              (action) => action.optionalCapabilities,
-            ),
-          ]);
-          for (const capability of keys) {
-            // An authority carries a group's members, not the group itself.
-            capabilities[capability] =
-              snapshot !== undefined &&
-              (isGroup(capability) ||
-                snapshot.capabilities.some(
-                  (granted) => granted.capabilityId === capability,
-                )) &&
-              selections
-                .filter((action) =>
-                  action.optionalCapabilities.includes(capability),
-                )
-                .every((action) =>
-                  snapshot.actions.some(
-                    (allowed) =>
-                      allowed.apiId === action.api.identity &&
-                      allowed.action.kind === action.descriptor.kind &&
-                      allowed.action.name ===
-                        action.descriptor.descriptorName.slice(
-                          action.descriptor.kind.length + 1,
-                        ) &&
-                      allowed.action.direction === action.direction,
-                  ),
-                );
-          }
+        const grants = snapshot && authorityGrants(snapshot);
+        for (const [id, keys] of requiredActions) {
+          capabilities[id] =
+            grants !== undefined &&
+            (isGroup(id) || grants.capabilities.has(id)) &&
+            keys.every((key) => grants.actions.has(key));
         }
         const askedAbout = new Set(asked());
         return {
@@ -415,6 +412,7 @@ export function createCallerRuntime<TContract extends GeneratedCaller>(
         };
       },
     );
+  }
   const caller: Record<string, unknown> = {
     connection: runtime.connection,
     availability: () => runtime.connection.availability(),

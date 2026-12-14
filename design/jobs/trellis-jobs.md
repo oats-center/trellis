@@ -16,6 +16,12 @@ structured logs, retries, and dead-job lifecycle are always enabled. Authored
 feature switches, heartbeat, ack-wait, max-delivery, and transport knobs do not
 exist.
 
+The Rust SDK normalizes queue settings once per installed service binding.
+Submissions, cancellation and workers share the service's keyed coordinator
+on the same physical NATS connection. A replacement connection opens its own
+bucket handle. Failed opens can be retried. Reading job updates only needs the
+queue binding and a current transport lease.
+
 ### Scheduled Jobs
 
 A `job` may declare one `schedule { ... }` block specifying either a 5-field

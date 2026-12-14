@@ -734,11 +734,14 @@ export async function connectDeviceWithDeps<TContract extends DeviceContract>(
         .catch(() => undefined);
     }
     transitionConnectionAvailability(connection, true, "connected");
-    return Object.assign(createCallerRuntime(trellis, args.participant), {
-      health,
-      companion,
-      config: settings,
-    }) as TrellisDeviceConnection<TContract>;
+    return Object.assign(
+      createCallerRuntime(trellis, args.participant, runtime.actions),
+      {
+        health,
+        companion,
+        config: settings,
+      },
+    ) as TrellisDeviceConnection<TContract>;
   } catch (error) {
     await companion?.connection.close();
     await connected.manager.close();
