@@ -566,27 +566,51 @@ impl ManagedPostgresServer {
         })
     }
 
-    /// Stops PostgreSQL cleanly (`SIGINT` fast shutdown, escalating to `SIGKILL` after timeout).
+    /// Request fast shutdown, then let PostgreSQL stop its own children if
+    /// the checkpoint stalls. An immediate shutdown requires recovery on restart.
     pub fn stop(&mut self) -> Result<(), LocalPostgresError> {
         let Some(mut child) = self.child.take() else {
             return Ok(());
         };
         let pid = child.id() as libc::pid_t;
-        // PostgreSQL fast shutdown uses SIGINT.
-        // SAFETY: `pid` is our direct child process.
-        unsafe {
-            let _ = libc::kill(pid, libc::SIGINT);
-        }
+        // Reserve the end of the shutdown budget for PostgreSQL's immediate
+        // shutdown. The postmaster gives children five seconds before killing
+        // stragglers. Killing only the postmaster can strand shared memory.
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = child.try_wait() {
-                return Ok(());
+        for (signal, until) in [
+            (libc::SIGINT, deadline - Duration::from_secs(6)),
+            (libc::SIGQUIT, deadline),
+        ] {
+            // SAFETY: the owned child has not been reaped.
+            unsafe {
+                libc::kill(pid, signal);
             }
-            std::thread::sleep(Duration::from_millis(50));
+            loop {
+                if child
+                    .try_wait()
+                    .map_err(|source| LocalPostgresError::Io {
+                        path: self.data_dir.clone(),
+                        source,
+                    })?
+                    .is_some()
+                {
+                    return Ok(());
+                }
+                if Instant::now() >= until {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
         let _ = child.kill();
         let _ = child.wait();
-        Ok(())
+        Err(LocalPostgresError::Command {
+            program: "postgres",
+            message: format!(
+                "forced shutdown after {SHUTDOWN_TIMEOUT:?}: {}",
+                tail_log(&self.log_file)
+            ),
+        })
     }
 }
 

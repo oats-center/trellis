@@ -423,7 +423,7 @@ output = "crates/performance-trellis"
         .unwrap();
         crate::install_projects(&root, &["benchmarks/runtime"], true).unwrap();
         assert!(std::process::Command::new("cargo")
-            .args(["tree", "--locked", "--offline", "--depth", "1"])
+            .args(["tree", "--locked", "--depth", "1"])
             .current_dir(&native)
             .status()
             .unwrap()

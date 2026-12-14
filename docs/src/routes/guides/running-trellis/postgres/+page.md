@@ -47,6 +47,8 @@ trellis-server --dev --local-postgres /path/to/postgres-18
 
 Or pass `--postgres-download` to fetch the pinned PostgreSQL 18 binary into the local cache automatically.
 
+On shutdown, Trellis asks the managed server to finish its checkpoint. If the checkpoint stalls, Trellis requests PostgreSQL's immediate shutdown so it can stop its child processes. PostgreSQL then performs crash recovery on the next start. This applies only to managed local PostgreSQL.
+
 ## Active-Active Multi-Replica Operation
 
 To run multiple `trellis-server` replicas behind a load balancer:
