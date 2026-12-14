@@ -143,6 +143,13 @@ path.
 7. The Callout returns an authorized-user JWT carrying that transport policy.
    The SDK verifies its signed authority before any application work.
 
+TypeScript OAuth clients estimate the issuer's clock from HTTP `Date` during
+discovery and token exchange. They use that clock for admission, issuer and
+session verification, and request proofs. HTTP dates have whole-second
+precision. Once the client verifies the issuer signature and binds the
+admission reply to its request, the reply's issue time sets a lower bound on
+the session clock. The signed authority's validity window stays unchanged.
+
 ## Enforcement pipeline
 
 1. Every policy change is an idempotent aggregate mutation. It authorizes the

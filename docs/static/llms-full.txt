@@ -2143,6 +2143,11 @@ larger provider build automatically through `@oatscenter/trellis/service` and
 `@oatscenter/trellis/device`; import that entrypoint before using any other
 Trellis API in the process.
 
+Browser and native TypeScript OAuth clients correct for fast and slow client
+clocks using the issuer's HTTP `Date` header. Preserve that header through
+proxies and expose it to cross-origin browser clients on discovery and token
+responses.
+
 Missing live authority is not optional-capability denial. Requests await
 verified authority before publication within their original deadline and
 cancellation; current authority that excludes the action still denies it.

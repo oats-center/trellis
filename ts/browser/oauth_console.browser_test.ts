@@ -18,6 +18,9 @@ test("the Console signs in without asking for access and uses the real authentic
       env: browserTrustEnvironment(),
     });
     const page = await browser.newPage();
+    // The token exchange and local verification of the signed admission
+    // must agree even when the browser is well ahead of the issuer.
+    await page.clock.install({ time: Date.now() + 90_000 });
     const diagnostics: string[] = [];
     page.on("console", (message) =>
       diagnostics.push(`console ${message.type()}: ${message.text()}`),
@@ -77,6 +80,9 @@ test("the Console signs in without asking for access and uses the real authentic
       strictEqual(asked, false);
       strictEqual(callback?.origin, origin);
       strictEqual(callback?.pathname, "/console/login");
+      // Reopen the saved grant on a slow clock. The new session must use
+      // its own measurement when it authenticates and reads Users.
+      await page.clock.setSystemTime(Date.now() - 90_000);
       await page.reload();
       await page
         .getByRole("cell", { name: username, exact: true })

@@ -11,9 +11,17 @@ export async function authenticateIssuerChain(
   issuer: string,
   anchor: RuntimeAuthorizationTrust,
   target: RuntimeAuthorizationTrust,
-  signal?: AbortSignal,
-  existingOwner?: SessionAuthorityOwner,
-  request: HttpFetch = fetch,
+  {
+    signal,
+    existingOwner,
+    request = fetch,
+    now,
+  }: {
+    signal?: AbortSignal;
+    existingOwner?: SessionAuthorityOwner;
+    request?: HttpFetch;
+    now?: () => number;
+  },
 ): Promise<SessionAuthorityOwner> {
   const owner =
     existingOwner ??
@@ -22,6 +30,7 @@ export async function authenticateIssuerChain(
       account: anchor.account,
       issuers: [anchor.issuer],
       rotationSequence: anchor.rotationSequence,
+      now,
     });
   try {
     if (

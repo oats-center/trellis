@@ -1418,6 +1418,7 @@ export class SessionAuthorityOwner {
     try {
       const response = await requestIssuerMetadata({
         ...transport,
+        now: this.#now,
         instanceId: this.instanceId,
         account: this.account,
         query,

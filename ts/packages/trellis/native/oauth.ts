@@ -437,9 +437,12 @@ export class NativeOAuthClient {
       this.scope.issuer,
       this.trust,
       discovered.orThrow().trust,
-      signal,
-      this.#owner,
-      installationFetch,
+      {
+        signal,
+        existingOwner: this.#owner,
+        request: installationFetch,
+        now: this.auth.currentIat,
+      },
     );
     try {
       await this.#retainTrust(owner);

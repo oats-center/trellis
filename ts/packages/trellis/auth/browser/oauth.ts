@@ -2,6 +2,7 @@ import { err, isErr, ok, type Result } from "@oatscenter/result";
 import { z } from "zod";
 import { AuthError } from "../../errors/AuthError.ts";
 import { authenticateIssuerChain } from "../issuer_trust.ts";
+import { correctedIatSeconds } from "../time.ts";
 import { createAuth, type TrellisAuth } from "../session_auth.ts";
 import { base64urlEncode, sha256, utf8, toArrayBuffer } from "../utils.ts";
 import { BrowserSessionStore, type BrowserOAuthScope } from "./storage.ts";
@@ -561,8 +562,10 @@ export class BrowserOAuthClient {
         issuer: active[0],
         rotationSequence: metadata.trellis.rotationSequence,
       },
-      undefined,
-      this.#owner,
+      {
+        existingOwner: this.#owner,
+        now: () => correctedIatSeconds(Date.now(), this.#clockOffsetMs),
+      },
     );
     try {
       await this.store.retainTrust(owner);

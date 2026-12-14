@@ -330,13 +330,9 @@ test("authenticating the issuer chain accepts links its shared owner already hol
     try {
       await owner.acceptIssuerRotation(rotated.rotation);
       assert.equal(
-        await authenticateIssuerChain(
-          runtime.trellisUrl,
-          anchor,
-          target,
-          undefined,
-          owner,
-        ),
+        await authenticateIssuerChain(runtime.trellisUrl, anchor, target, {
+          existingOwner: owner,
+        }),
         owner,
       );
       assert.deepEqual(owner.trustForCredential(anchor), target);

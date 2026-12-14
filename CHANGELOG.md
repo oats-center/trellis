@@ -8,6 +8,14 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- Trellis binaries now use Rust's `ecdsa` 0.17.1.
+
+### Fixed
+
+- Browser and native TypeScript clients now use the issuer's clock for OAuth sign-in, session verification and signed requests when the client clock runs fast or slow.
+
 ## [0.105.1] - 2026-12-14
 
 ### Changed

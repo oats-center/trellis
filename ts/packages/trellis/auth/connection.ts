@@ -217,6 +217,7 @@ export async function connectAdmitted(options: {
     account: options.transportAudience,
     issuers: options.issuers,
     rotationSequence: options.rotationSequence,
+    now: options.auth.currentIat,
   });
   options.auth.authorityOwner = owner;
   const transport = options.transport ?? (await loadDefaultRuntimeTransport());
@@ -321,6 +322,16 @@ export async function connectAdmitted(options: {
         timeoutMs: options.timeout ?? 30_000,
         signal,
       });
+      // HTTP Date drops fractional seconds. If issuance crossed a second
+      // boundary, this verified, nonce-bound reply gives a newer lower bound
+      // on the issuer's clock before we check the authority's notBefore.
+      if (
+        options.kind === "user" &&
+        context.issuedAt > options.auth.currentIat()
+      )
+        options.auth.setServerClockOffsetMs(
+          context.issuedAt * 1000 - Date.now(),
+        );
       const registry = registrySchema.parse(context.registry);
       // Broker diagnostics only correlate the physical attachment. Authority and
       // policy still come exclusively from the issuer-signed pending reply.

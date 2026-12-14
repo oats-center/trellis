@@ -15,6 +15,7 @@ export async function requestIssuerMetadata(options: {
   instanceId: string;
   account: string;
   query: IssuerMetadataQuery;
+  now: () => number;
   /** Resolve only from authenticated pins or their verified rotation chain. */
   issuer: (keyId: string) => Promise<AuthorityIssuerKey>;
   assertCurrent: () => void;
@@ -65,7 +66,7 @@ export async function requestIssuerMetadata(options: {
             request,
             requestSubject: subject,
             replySubject: message.subject,
-            nowUnixSeconds: Math.floor(Date.now() / 1000),
+            nowUnixSeconds: options.now(),
           });
           options.assertCurrent();
           if (!ended) pending.resolve(verified);
