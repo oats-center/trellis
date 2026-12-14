@@ -48,11 +48,15 @@ test("a client trusting only the runtime's CA reaches a webhook URL, and one tru
         },
       },
     });
-    const { endpoints } = await runtime.callAdminRpc("webhooksEndpointsList", {
-      service: key.deploymentId,
+    const url = await runtime.waitFor(async () => {
+      const { endpoints } = await runtime.callAdminRpc(
+        "webhooksEndpointsList",
+        {
+          service: key.deploymentId,
+        },
+      );
+      return endpoints.find((entry) => entry.endpoint === "token")?.url;
     });
-    const url = endpoints.find((entry) => entry.endpoint === "token")?.url;
-    assert.ok(url, "the token endpoint is listed");
 
     // Any HTTP status means the TLS handshake passed; the endpoint may still
     // be loading the secrets just set.

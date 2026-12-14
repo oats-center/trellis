@@ -34,21 +34,22 @@ test("an administrator sees a service's webhook endpoints and their requests, an
         },
       },
     });
-    const { endpoints } = await runtime.callAdminRpc("webhooksEndpointsList", {
-      service: key.deploymentId,
-    });
-    const url = endpoints.find(
-      (endpoint) => endpoint.endpoint === "token",
-    )!.url;
-    // Intake follows settings as they change; once it holds the token, a
-    // wrong one is refused.
-    await runtime.waitFor(async () => {
-      const refused = await fetch(url, {
+    // The webhook directory and intake settings follow deployment creation.
+    const url = await runtime.waitFor(async () => {
+      const { endpoints } = await runtime.callAdminRpc(
+        "webhooksEndpointsList",
+        {
+          service: key.deploymentId,
+        },
+      );
+      const token = endpoints.find((endpoint) => endpoint.endpoint === "token");
+      if (!token) return;
+      const refused = await fetch(token.url, {
         method: "POST",
         body: "{}",
         headers: { "x-hook-token": "wrong-token-value" },
       });
-      return refused.status === 401 ? true : undefined;
+      return refused.status === 401 ? token.url : undefined;
     });
 
     const admin = await launchProfile(runtime);
