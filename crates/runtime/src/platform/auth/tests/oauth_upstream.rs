@@ -28,7 +28,12 @@ async fn dex_login(
         let response = if response.status().is_redirection() {
             response
         } else {
-            assert!(response.status().is_success(), "IdP login page failed");
+            assert!(
+                response.status().is_success(),
+                "IdP login page {} returned {}",
+                next.path(),
+                response.status()
+            );
             let body = response.text().await.unwrap();
             let (target, method, fields) = {
                 let document = scraper::Html::parse_document(&body);
@@ -115,7 +120,6 @@ async fn upstream_oidc_verifies_nonce_and_maps_real_signed_group_claims_into_tre
     let origin = format!("https://{}", portal_socket.local_addr().unwrap());
     let callback = url::Url::parse(&format!("{origin}/portal/oidc/callback")).unwrap();
     let config = certificate.directory.path().join("dex.yaml");
-    let database = certificate.directory.path().join("dex.sqlite");
     let user_id = trellis_protocol::model::IdKind::User.generate();
     let newcomer_id = trellis_protocol::model::IdKind::User.generate();
     let secret = "upstream-integration-client-secret";
@@ -124,9 +128,7 @@ async fn upstream_oidc_verifies_nonce_and_maps_real_signed_group_claims_into_tre
         format!(
             r#"issuer: {issuer}
 storage:
-  type: sqlite3
-  config:
-    file: {}
+  type: memory
 web:
   https: {idp_address}
   tlsCert: {}
@@ -150,7 +152,6 @@ staticPasswords:
   userID: {newcomer_id}
   hash: '$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W'
 "#,
-            database.display(),
             certificate.certificate.display(),
             certificate.private_key.display()
         ),
