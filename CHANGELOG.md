@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.105.1] - 2026-12-14
+
 ### Changed
 
 - TypeScript SDK generation resolves model names faster on large contracts. Bundlers can discard unused codecs when applications import individual models from the generated `/types` subpath.
@@ -17,6 +19,8 @@ and this project adheres to
 
 ### Fixed
 
+- If a shutdown checkpoint stalls in a development installation, Trellis now asks PostgreSQL to stop its child processes so the same installation can restart.
+- The TypeScript testkit discards queued replies when their original proxy connection has already closed, including during authorization changes.
 - PostgreSQL outbox migrations restore the original v1 checksum and add the unfinished-message index in v2. If your migration tool recorded v1 with Trellis 0.105.0, pass its recorded checksum as `appliedV1Checksum` to `getSqlOutboxMigrations` when validating history. Both versions upgrade without rewriting queued messages. SQLite is unchanged.
 - Workspace usage sums client connections across active NATS brokers, including accounts with over 1,024 connections. Incomplete measurements no longer appear as zero.
 - Refreshing Events delivery panels preserves expanded lists beyond 500 rows, including a page still loading.
