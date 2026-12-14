@@ -8,8 +8,19 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- TypeScript SDK generation resolves model names faster on large contracts. Bundlers can discard unused codecs when applications import individual models from the generated `/types` subpath.
+- Generated Rust clients share pagination logic and error handling while keeping each action's typed errors and selected methods.
+- Rust and TypeScript clients index optional capabilities and actions when checking availability. Rust services reuse queue bindings and keyed job coordinators on the active connection.
+- Native releases use Cargo's parallel optimization defaults to shorten builds. CLI and server binaries may be larger.
+
 ### Fixed
 
+- PostgreSQL outbox migrations restore the original v1 checksum and add the unfinished-message index in v2. If your migration tool recorded v1 with Trellis 0.105.0, pass its recorded checksum as `appliedV1Checksum` to `getSqlOutboxMigrations` when validating history. Both versions upgrade without rewriting queued messages. SQLite is unchanged.
+- Workspace usage sums client connections across active NATS brokers, including accounts with over 1,024 connections. Incomplete measurements no longer appear as zero.
+- Refreshing Events delivery panels preserves expanded lists beyond 500 rows, including a page still loading.
+- A clean release checkout can bump versions before generating the benchmark SDK. `cargo xtask install --update` refreshes its Cargo lock after generation.
 - Rust clients use an issuer key verified by a concurrent request during rotation, avoiding a spurious `unknown issuer` failure while still enforcing retirement and revocation.
 
 ## [0.105.0] - 2026-12-13
