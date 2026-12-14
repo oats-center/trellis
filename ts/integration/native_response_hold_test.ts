@@ -267,11 +267,11 @@ test("closed physical connections discard retained PONGs and replies without dis
         assert.deepEqual(held.connectionId, firstId);
 
         // Both real frames are retained before explicitly ending their owner.
-        // Observe the proxy's physical close, not just the client close promise.
+        // Release immediately, while the proxy may still be handling EOF.
         await first.close();
+        await Promise.all([gate.release(), responseHold.release()]);
         await runtime.waitFor(() => gate.isClosed(firstId));
         assert(await requestRejected, "the closed owner's request must reject");
-        await Promise.all([gate.release(), responseHold.release()]);
         const oldResponseHold = responseHold;
         await oldResponseHold.release();
 

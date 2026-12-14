@@ -183,14 +183,17 @@ class SerializedWriter implements SerialWriter {
   }
 
   write(bytes: Uint8Array): Promise<void> {
-    const result = this.#chain.then(
-      () =>
-        new Promise<void>((resolve, reject) => {
-          this.#writer.write(bytes, (error) =>
-            error ? reject(error) : resolve(),
-          );
-        }),
-    );
+    const result = this.#chain.then(() => {
+      // The peer can send FIN after the gate releases a frame but before
+      // its turn in this queue. The proxy tears down both directions on
+      // EOF, so the frame has no remaining destination.
+      if (this.#writer.readableEnded || this.#writer.destroyed) return;
+      return new Promise<void>((resolve, reject) => {
+        this.#writer.write(bytes, (error) =>
+          error ? reject(error) : resolve(),
+        );
+      });
+    });
     // Keep a rejected write from poisoning later ordered operations; the caller
     // still observes the failure through the returned promise.
     this.#chain = result.catch(() => undefined);
