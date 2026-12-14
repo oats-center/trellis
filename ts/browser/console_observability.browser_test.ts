@@ -1500,12 +1500,17 @@ test("Z11 Events renders before its delivery panels, which load one page at a ti
           .orThrow();
       }
       const manager = await jetstreamManager(broker);
-      for (let index = 0; index < 20; index++) {
-        await manager.consumers.add("trellis", {
-          durable_name: `z11-outside-${index}`,
-          ack_policy: AckPolicy.Explicit,
-          filter_subject: "events.v1.>",
-        });
+      // Cross the maximum single-request limit with real broker consumers.
+      for (let start = 0; start < 520; start += 20) {
+        await Promise.all(
+          Array.from({ length: 20 }, (_, offset) =>
+            manager.consumers.add("trellis", {
+              durable_name: `z11-outside-${start + offset}`,
+              ack_policy: AckPolicy.Explicit,
+              filter_subject: "events.v1.>",
+            }),
+          ),
+        );
       }
       await runtime.waitFor(
         async () => {
@@ -1595,21 +1600,29 @@ test("Z11 Events renders before its delivery panels, which load one page at a ti
             .getByRole("button", { name: "Show more failed deliveries" })
             .waitFor({ state: "detached", timeout: 15_000 });
 
+          const more = services.getByRole("button", {
+            name: "Show more services",
+          });
+          for (let depth = 40; depth <= 500; depth += 20) {
+            await more.click();
+            await serviceRows.nth(depth - 1).waitFor({ state: "attached" });
+          }
           // A refresh that starts while the next page is in flight must
           // honor the operator's request to expand the service list.
           const moreServices = wired.gate.armNextReply(EVENTS_CONSUMERS_QUERY);
-          await services
-            .getByRole("button", { name: "Show more services" })
-            .click();
+          await more.click();
           await moreServices;
           await main
             .getByRole("button", { name: "Refresh", exact: true })
             .click();
           wired.releaseToPage();
-          await runtime.waitFor(
-            async () => ((await serviceRows.count()) > 20 ? true : undefined),
-            { timeoutMs: 15_000 },
-          );
+          await serviceRows
+            .nth(519)
+            .waitFor({ state: "attached", timeout: 15_000 });
+          await more.click();
+          await serviceRows
+            .nth(520)
+            .waitFor({ state: "attached", timeout: 15_000 });
           await assertNoBrowserErrors(errors);
         } finally {
           wired.gate.dispose();

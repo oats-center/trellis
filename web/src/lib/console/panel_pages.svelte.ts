@@ -87,16 +87,23 @@ export class PanelPages<T> {
     const sameFilter = key === this.#loadedKey;
     const requested =
       this.#items.length + (this.#loadingMore ? this.#pageSize : 0);
-    const limit = sameFilter
-      ? Math.min(MAX_PAGE_LIMIT, Math.max(this.#pageSize, requested))
+    const depth = sameFilter
+      ? Math.max(this.#pageSize, requested)
       : this.#pageSize;
     const sequence = ++this.#sequence;
     if (!sameFilter) this.#state = "pending";
     try {
-      const page = await this.#read({ limit });
-      if (!this.#owns(sequence)) return;
-      this.#items = this.#unique(page.items);
-      this.#nextCursor = page.nextCursor;
+      const items: T[] = [];
+      let cursor: string | undefined;
+      do {
+        const limit = Math.min(MAX_PAGE_LIMIT, depth - items.length);
+        const page = await this.#read({ cursor, limit });
+        if (!this.#owns(sequence)) return;
+        items.push(...page.items);
+        cursor = page.nextCursor;
+      } while (cursor !== undefined && items.length < depth);
+      this.#items = this.#unique(items);
+      this.#nextCursor = cursor;
       this.#state = "ready";
       this.#error = null;
       this.#moreError = null;
