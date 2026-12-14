@@ -1,0 +1,13 @@
+# These CLI cases repeatedly start and checkpoint persistent databases.
+# Run after the parallel startup and consumer-build load has drained.
+[[profile.default.overrides]]
+filter = 'package(trellis-rs) & binary(integration) & test(/^cli::/)'
+priority = -100
+threads-required = "num-test-threads"
+
+# The cross-language replay case owns a full installation and both client
+# and provider processes. Keep the short RPC deadlines meaningful.
+[[profile.default.overrides]]
+filter = 'package(trellis-testkit) & binary(durable_events)'
+priority = -90
+threads-required = "num-test-threads"
