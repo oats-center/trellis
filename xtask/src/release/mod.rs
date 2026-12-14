@@ -175,8 +175,7 @@ pub(crate) fn run_release(repo_root: &Path, command: ReleaseCommand) -> Result<(
         ReleaseCommand::Bump { from, to } => {
             require_stable_version(&from, "--from")?;
             require_stable_version(&to, "--to")?;
-            let mut changed = bump_versions(repo_root, &from, &to)?;
-            changed.extend(refresh_benchmark_lockfiles(repo_root)?);
+            let changed = bump_versions(repo_root, &from, &to)?;
             println!(
                 "Bumped release-managed Trellis versions from {from} to {to} in {} file(s).",
                 changed.len()
@@ -296,8 +295,8 @@ fn refresh_rust_demo_lockfiles(
 }
 
 /// Refresh standalone benchmark Cargo.lock files so `--locked` resolution matches
-/// the workspace crate versions after a release prepare or bump (#277).
-fn refresh_benchmark_lockfiles(repo_root: &Path) -> Result<Vec<PathBuf>> {
+/// the workspace crate versions after release preparation or SDK generation.
+pub(super) fn refresh_benchmark_lockfiles(repo_root: &Path) -> Result<Vec<PathBuf>> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let dir = repo_root.join("benchmarks/runtime/native");
     let manifest = dir.join("Cargo.toml");
@@ -370,6 +369,66 @@ mod tests {
             updated,
             "{\n  \"name\": \"@oatscenter/trellis\",\n  \"version\": \"0.9.0\"\n}\n"
         );
+    }
+
+    #[test]
+    fn clean_bump_then_update_produces_a_locked_native_benchmark() {
+        let root = temp_repo_root();
+        let project = root.join("benchmarks/runtime");
+        let native = project.join("native");
+        fs::create_dir_all(native.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"0.8.2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            project.join("trellis.toml"),
+            r#"
+[package]
+name = "performance-trellis"
+version = "0.100.1"
+[sources]
+performance = "contract.trellis"
+[generate.rust]
+output = "crates/performance-trellis"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            project.join("contract.trellis"),
+            "model Item { name: string; }",
+        )
+        .unwrap();
+        let workspace = crate::repo_root().unwrap();
+        let benchmark = workspace.join("benchmarks/runtime/native");
+        fs::copy(benchmark.join("Cargo.lock"), native.join("Cargo.lock")).unwrap();
+        let manifest = fs::read_to_string(benchmark.join("Cargo.toml")).unwrap();
+        fs::write(
+            native.join("Cargo.toml"),
+            manifest.replace(
+                "../../../crates/",
+                &format!("{}/crates/", workspace.display()),
+            ),
+        )
+        .unwrap();
+        fs::write(native.join("src/main.rs"), "fn main() {}").unwrap();
+        super::run_release(
+            &root,
+            super::ReleaseCommand::Bump {
+                from: "0.8.2".into(),
+                to: "0.8.3".into(),
+            },
+        )
+        .unwrap();
+        crate::install_projects(&root, &["benchmarks/runtime"], true).unwrap();
+        assert!(std::process::Command::new("cargo")
+            .args(["tree", "--locked", "--offline", "--depth", "1"])
+            .current_dir(&native)
+            .status()
+            .unwrap()
+            .success());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

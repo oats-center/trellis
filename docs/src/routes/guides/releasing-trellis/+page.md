@@ -195,8 +195,9 @@ The `Pipeline` workflow runs the same Rust release tooling used locally:
 - `release check-published` refuses a packaged crate whose version crates.io already has with different contents
 - `release write-notes` extracts the matching `CHANGELOG.md` section for GitHub release notes
 
-After changing versions and regenerating consumers, refresh the committed locks
-for standalone Cargo workspaces, including `benchmarks/runtime/native/Cargo.lock`.
+After changing versions, run `cargo xtask install --update`. It regenerates the
+benchmark SDK before refreshing `benchmarks/runtime/native/Cargo.lock`. Commit
+the updated standalone Cargo locks with the release.
 Verify the benchmark with Performance's ordinary command:
 `cargo build --release --locked --manifest-path benchmarks/runtime/native/Cargo.toml --target-dir target`.
 Performance consumes that frozen lock; it does not repair it during execution.

@@ -154,9 +154,27 @@ const TRELLIS_PROJECTS: &[&str] = &[
 /// SDKs consume, including the protocol WASM unless `protocol_wasm` is false.
 fn run_install(update: bool, protocol_wasm: bool) -> Result<()> {
     let root = repo_root()?;
-    let runtime = tokio::runtime::Runtime::new().into_diagnostic()?;
     generate_builtin_package(&root).wrap_err("generating built-in package")?;
-    for project in TRELLIS_PROJECTS {
+    install_projects(&root, TRELLIS_PROJECTS, update)?;
+    std::fs::copy(
+        root.join("crates/local-nats/nats-binaries.json"),
+        root.join("ts/packages/trellis-testkit/src/nats-binaries.json"),
+    )
+    .into_diagnostic()?;
+    std::fs::copy(
+        root.join("crates/local-postgres/postgres-binaries.json"),
+        root.join("ts/packages/trellis-testkit/src/postgres-binaries.json"),
+    )
+    .into_diagnostic()?;
+    if protocol_wasm {
+        generate_protocol_wasm()?;
+    }
+    Ok(())
+}
+
+fn install_projects(root: &Path, projects: &[&str], update: bool) -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new().into_diagnostic()?;
+    for project in projects {
         let project = root.join(project);
         let project_label = project.display().to_string();
         if update {
@@ -176,18 +194,9 @@ fn run_install(update: bool, protocol_wasm: bool) -> Result<()> {
                 .wrap_err_with(|| format!("installing {project_label}"))?;
         }
     }
-    std::fs::copy(
-        root.join("crates/local-nats/nats-binaries.json"),
-        root.join("ts/packages/trellis-testkit/src/nats-binaries.json"),
-    )
-    .into_diagnostic()?;
-    std::fs::copy(
-        root.join("crates/local-postgres/postgres-binaries.json"),
-        root.join("ts/packages/trellis-testkit/src/postgres-binaries.json"),
-    )
-    .into_diagnostic()?;
-    if protocol_wasm {
-        generate_protocol_wasm()?;
+    if update {
+        // The native benchmark depends on the SDK just generated above.
+        release::refresh_benchmark_lockfiles(root)?;
     }
     Ok(())
 }
@@ -222,7 +231,8 @@ fn generate_builtin_package(root: &Path) -> Result<()> {
     )
     .into_diagnostic()?;
     let aliases =
-        trellis_codegen_rust::render_rust_models(&graph, &[model_binding]).into_diagnostic()?;
+        trellis_codegen_rust::render_rust_models(&graph, std::slice::from_ref(&model_binding))
+            .into_diagnostic()?;
     std::fs::write(fresh.join("__types.rs"), format!("{HEADER}{aliases}")).into_diagnostic()?;
     let models = root.join("crates/models");
     let models_target = models.join("generated");
@@ -283,8 +293,17 @@ fn generate_builtin_package(root: &Path) -> Result<()> {
     }
     std::fs::write(fresh.join("modules.rs"), format!("{HEADER}{modules}")).into_diagnostic()?;
     let testkit = root.join("crates/trellis-testkit");
-    let (testkit_stage, testkit_fresh, testkit_target) =
-        stage_bindings(&graph, &testkit, "trellis-testkit-bindings")?;
+    let runtime_apis = root.join("crates/runtime-apis");
+    let testkit_target = testkit.join("generated");
+    let runtime_apis_target = runtime_apis.join("generated");
+    let testkit_fresh = staged.path().join("testkit");
+    let runtime_apis_fresh = staged.path().join("runtime-apis");
+    trellis_codegen_rust::generate_rust_modules(
+        &graph,
+        &[&testkit_fresh, &runtime_apis_fresh],
+        &[model_binding],
+    )
+    .into_diagnostic()?;
     std::fs::copy(
         root.join("crates/local-nats/nats-binaries.json"),
         testkit_fresh.join("nats-binaries.json"),
@@ -301,9 +320,6 @@ fn generate_builtin_package(root: &Path) -> Result<()> {
     )
     .into_diagnostic()?;
     ensure_generated(&testkit_fresh, &testkit_target)?;
-    let runtime_apis = root.join("crates/runtime-apis");
-    let (runtime_apis_stage, runtime_apis_fresh, runtime_apis_target) =
-        stage_bindings(&graph, &runtime_apis, "trellis-runtime-apis")?;
     std::fs::write(
         runtime_apis_fresh.join("modules.rs"),
         "#[path = \"src/lib.rs\"] mod generated;\npub use generated::*;\n",
@@ -347,7 +363,6 @@ fn generate_builtin_package(root: &Path) -> Result<()> {
         ),
         (&staging, &target, &backup),
     ])?;
-    drop((testkit_stage, runtime_apis_stage));
     Ok(())
 }
 
@@ -387,39 +402,6 @@ fn ensure_generated(fresh: &Path, target: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Generates the built-in API bindings a crate includes from its `generated`
-/// directory, staged beside it. Returns the staging guard, the staged output,
-/// and the target.
-fn stage_bindings(
-    graph: &trellis_idl::PackageGraph,
-    crate_dir: &Path,
-    package_name: &str,
-) -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
-    let stage = tempfile::Builder::new()
-        .prefix(".generated-staging-")
-        .tempdir_in(crate_dir)
-        .into_diagnostic()?;
-    let fresh = stage.path().join("new");
-    trellis_codegen_rust::generate_rust_package(
-        graph,
-        &fresh,
-        package_name,
-        &[
-            trellis_codegen_rust::RustModelBinding::from_package_manifest(
-                graph,
-                include_str!("../../crates/models/Cargo.toml"),
-            )
-            .into_diagnostic()?,
-        ],
-    )
-    .into_diagnostic()?;
-    // These bindings are package-relative modules, not a nested Cargo package.
-    // Cargo excludes nested packages even when their sources are included explicitly.
-    std::fs::remove_file(fresh.join("Cargo.toml")).into_diagnostic()?;
-    let target = crate_dir.join("generated");
-    Ok((stage, fresh, target))
 }
 
 fn same_generated_tree(staged: &Path, target: &Path) -> std::io::Result<bool> {
