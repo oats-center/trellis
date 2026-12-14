@@ -5,6 +5,7 @@
 //! All workspace tenants share the single PostgreSQL database, single root
 //! `OAuthEngine`, and single root HTTP origin.
 
+use futures_util::{stream, StreamExt};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, RwLock},
@@ -671,63 +672,112 @@ impl TenantCells {
         }))
     }
 
-    /// Collects optional live JetStream and connection usage for a tenant.
-    pub(crate) async fn collect_tenant_usage(
+    /// Query account totals once per page, then bound concurrent JetStream reads.
+    pub(crate) async fn populate_usage(
+        &self,
+        tenants: &mut [trellis_runtime_apis::types::AuthTenant],
+        default_nats: Option<&async_nats::Client>,
+    ) {
+        let accounts = tenants
+            .iter()
+            .filter_map(|t| t.transport_audience.clone())
+            .collect();
+        let totals = query_account_connections(&self.inner.system_nats, accounts).await;
+        let totals = &totals;
+        stream::iter(tenants)
+            .for_each_concurrent(8, |tenant| async move {
+                let count = tenant
+                    .transport_audience
+                    .as_ref()
+                    .and_then(|a| totals.get(a));
+                tenant.usage = self
+                    .collect_tenant_usage(tenant.tenant_id.as_ref(), count.copied(), default_nats)
+                    .await;
+            })
+            .await;
+    }
+
+    async fn collect_tenant_usage(
         &self,
         tenant_id: &str,
-        account_pub: Option<&str>,
+        connections: Option<u64>,
         default_nats: Option<&async_nats::Client>,
     ) -> Option<trellis_runtime_apis::__types::trellis::AuthTenantUsage> {
         use trellis_rs::generated::Uint64;
         use trellis_runtime_apis::__types::trellis::AuthTenantUsage;
+        let connections = connections?;
         let cell = self.get(tenant_id);
-        let js_client = cell.as_ref().map(|c| c.nats.clone()).or_else(|| {
-            (tenant_id == "default")
-                .then(|| default_nats.cloned())
-                .flatten()
-        });
-        let client = js_client?;
-        let js_info = async {
-            tokio::time::timeout(
-                std::time::Duration::from_millis(750),
-                client.request("$JS.API.INFO", bytes::Bytes::new()),
-            )
-            .await
-            .ok()
-            .and_then(|res| res.ok())
-            .and_then(|msg| serde_json::from_slice::<serde_json::Value>(&msg.payload).ok())
-        };
-
-        let connections = async {
-            match account_pub.filter(|s| !s.is_empty()) {
-                Some(pub_key) => query_account_connections(&self.inner.system_nats, pub_key).await,
-                None => 0,
-            }
-        };
-        let (js_info, connections) = tokio::join!(js_info, connections);
-        js_info.map(|info| AuthTenantUsage {
-            storage_bytes: Uint64(info["storage"].as_u64().unwrap_or(0)),
-            memory_bytes: Uint64(info["memory"].as_u64().unwrap_or(0)),
-            streams: Uint64(info["streams"].as_u64().unwrap_or(0)),
-            consumers: Uint64(info["consumers"].as_u64().unwrap_or(0)),
+        let client = cell
+            .as_ref()
+            .map(|c| &c.nats)
+            .or_else(|| (tenant_id == "default").then_some(default_nats).flatten())?;
+        let msg = tokio::time::timeout(
+            std::time::Duration::from_millis(750),
+            client.request("$JS.API.INFO", bytes::Bytes::new()),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let info: serde_json::Value = serde_json::from_slice(&msg.payload).ok()?;
+        Some(AuthTenantUsage {
+            storage_bytes: Uint64(info["storage"].as_u64()?),
+            memory_bytes: Uint64(info["memory"].as_u64()?),
+            streams: Uint64(info["streams"].as_u64()?),
+            consumers: Uint64(info["consumers"].as_u64()?),
             connections: Uint64(connections),
             extra: Default::default(),
         })
     }
 }
 
-async fn query_account_connections(system_nats: &async_nats::Client, account_pub: &str) -> u64 {
-    let subject = format!("$SYS.REQ.ACCOUNT.{account_pub}.CONNZ");
-    tokio::time::timeout(
-        std::time::Duration::from_millis(750),
-        system_nats.request(subject, bytes::Bytes::new()),
-    )
+// STATZ reports local client counts without enumerating sockets. Ask even
+// idle brokers to reply so a timeout cannot turn partial data into a total.
+async fn query_account_connections(
+    system: &async_nats::Client,
+    accounts: BTreeSet<String>,
+) -> BTreeMap<String, u64> {
+    if accounts.is_empty() {
+        // An empty filter would request every account on the broker.
+        return BTreeMap::new();
+    }
+    tokio::time::timeout(std::time::Duration::from_millis(750), async {
+        let ping = system
+            .request("$SYS.REQ.SERVER.PING", "{}".into())
+            .await
+            .ok()?;
+        let status: serde_json::Value = serde_json::from_slice(&ping.payload).ok()?;
+        let expected = usize::try_from(status["statsz"]["active_servers"].as_u64()?).ok()?;
+        let inbox = system.new_inbox();
+        let mut replies = system.subscribe(inbox.clone()).await.ok()?;
+        let filter = serde_json::json!({"accounts":accounts, "include_unused":true});
+        system
+            .publish_with_reply(
+                "$SYS.REQ.ACCOUNT.PING.STATZ",
+                inbox,
+                filter.to_string().into(),
+            )
+            .await
+            .ok()?;
+        let mut seen = BTreeSet::new();
+        let mut totals = BTreeMap::new();
+        while seen.len() < expected {
+            let reply = replies.next().await?;
+            let reply: serde_json::Value = serde_json::from_slice(&reply.payload).ok()?;
+            let data = &reply["data"];
+            if !seen.insert(data["server_id"].as_str()?.to_owned()) {
+                continue;
+            }
+            for row in data["account_statz"].as_array()? {
+                let account = row["acc"].as_str()?;
+                *totals.entry(account.to_owned()).or_default() += row["conns"].as_u64()?;
+            }
+        }
+        Some(totals)
+    })
     .await
     .ok()
-    .and_then(|res| res.ok())
-    .and_then(|msg| serde_json::from_slice::<serde_json::Value>(&msg.payload).ok())
-    .and_then(|val| val["data"]["num_connections"].as_u64())
-    .unwrap_or(0)
+    .flatten()
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -787,51 +837,62 @@ mod tests {
             .unwrap();
         }
 
-        // Start a real NATS server with SYS + APP accounts.
+        // A connection on each broker must contribute to the same account total.
         let directory = tempfile::tempdir().unwrap();
-        let reservation = trellis_local_nats::ReservedPort::reserve().unwrap();
-        let port = reservation.port();
-        let conf = directory.path().join("nats.conf");
-        std::fs::write(
-            &conf,
-            format!(
-                "listen: 127.0.0.1:{port}\n\
+        let ports: Vec<_> = (0..4)
+            .map(|_| trellis_local_nats::ReservedPort::reserve().unwrap())
+            .collect();
+        let mut servers = Vec::new();
+        for index in 0..2 {
+            let port = ports[index].port();
+            let route = ports[2 + index].port();
+            let peer = ports[3 - index].port();
+            let conf = directory.path().join(format!("nats-{index}.conf"));
+            std::fs::write(
+                &conf,
+                format!(
+                    "listen: 127.0.0.1:{port}\n\
+                 server_name: usage-{index}\n\
+                 cluster {{ name: usage, listen: 127.0.0.1:{route},\n\
+                 routes: [nats-route://127.0.0.1:{peer}] }}\n\
                  jetstream {{ store_dir: '{}' }}\n\
                  accounts {{\n\
                    SYS {{ users: [{{user: sys, password: pw}}] }},\n\
                    APP {{ jetstream: enabled, users: [{{user: app, password: pw}}] }}\n\
                  }}\n\
                  system_account: SYS\n",
-                directory.path().join("js").display()
-            ),
-        )
-        .unwrap();
-        let binary = std::env::var_os("TRELLIS_NATS_SERVER_BIN")
-            .or_else(|| std::env::var_os("TRELLIS_TEST_NATS_BIN"))
-            .unwrap_or_else(|| "nats-server".into());
-        let mut server = tokio::process::Command::new(binary)
-            .arg("-c")
-            .arg(&conf)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn nats-server");
-        let mut output = tokio::io::BufReader::new(server.stderr.take().unwrap()).lines();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while let Some(line) = output.next_line().await.unwrap() {
-                if line.contains("Server is ready") {
-                    return;
+                    directory.path().join(format!("js-{index}")).display()
+                ),
+            )
+            .unwrap();
+            let binary = std::env::var_os("TRELLIS_NATS_SERVER_BIN")
+                .or_else(|| std::env::var_os("TRELLIS_TEST_NATS_BIN"))
+                .unwrap_or_else(|| "nats-server".into());
+            let mut server = tokio::process::Command::new(binary)
+                .arg("-c")
+                .arg(&conf)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn nats-server");
+            let mut output = tokio::io::BufReader::new(server.stderr.take().unwrap()).lines();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(line) = output.next_line().await.unwrap() {
+                    if line.contains("Server is ready") {
+                        return;
+                    }
                 }
-            }
-            panic!("nats-server exited before readiness");
-        })
-        .await
-        .expect("nats-server readiness");
-        tokio::spawn(async move { while let Ok(Some(_)) = output.next_line().await {} });
-        drop(reservation);
-
-        let url = format!("nats://127.0.0.1:{port}");
+                panic!("nats-server exited before readiness");
+            })
+            .await
+            .expect("nats-server readiness");
+            tokio::spawn(async move { while let Ok(Some(_)) = output.next_line().await {} });
+            servers.push(server);
+        }
+        let url = format!("nats://127.0.0.1:{}", ports[0].port());
+        let peer = format!("nats://127.0.0.1:{}", ports[1].port());
+        drop(ports);
         let sys_client =
             async_nats::ConnectOptions::with_user_and_password("sys".into(), "pw".into())
                 .request_timeout(Some(Duration::from_secs(2)))
@@ -872,9 +933,28 @@ mod tests {
             RuntimeMode::Platform,
         );
 
-        let usage_1 = cells
-            .collect_tenant_usage("default", Some("APP"), Some(&app_client_1))
-            .await;
+        let usage_1 = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let totals = query_account_connections(
+                    &cells.inner.system_nats,
+                    BTreeSet::from(["APP".into()]),
+                )
+                .await;
+                if let Some(usage) = cells
+                    .collect_tenant_usage(
+                        "default",
+                        totals.get("APP").copied(),
+                        Some(&app_client_1),
+                    )
+                    .await
+                {
+                    return usage;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("JetStream ready");
         let counts = crate::platform::auth::tenants::load_tenant_counts(
             &mut pg.pool().acquire().await.unwrap(),
             &["default".to_owned()],
@@ -888,7 +968,6 @@ mod tests {
             1,
             "deleted OAuth app must not be counted"
         );
-        let usage_1 = usage_1.expect("usage collected");
         assert_eq!(
             u64::from(usage_1.connections),
             1,
@@ -898,12 +977,25 @@ mod tests {
         let _app_client_2 =
             async_nats::ConnectOptions::with_user_and_password("app".into(), "pw".into())
                 .request_timeout(Some(Duration::from_secs(2)))
-                .connect(&url)
+                .connect(&peer)
                 .await
                 .unwrap();
+        let totals = query_account_connections(
+            &cells.inner.system_nats,
+            BTreeSet::from(["APP".into(), "MISSING".into()]),
+        )
+        .await;
         let usage_2 = cells
-            .collect_tenant_usage("default", Some("APP"), Some(&app_client_1))
+            .collect_tenant_usage("default", totals.get("APP").copied(), Some(&app_client_1))
             .await;
+        assert!(cells
+            .collect_tenant_usage(
+                "default",
+                totals.get("MISSING").copied(),
+                Some(&app_client_1)
+            )
+            .await
+            .is_none());
         let usage_2 = usage_2.expect("usage collected with 2 clients");
         assert_eq!(
             u64::from(usage_2.connections),

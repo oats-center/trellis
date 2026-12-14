@@ -2,7 +2,6 @@
 
 use std::sync::{Arc, OnceLock};
 
-use futures_util::{stream, StreamExt};
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use tokio::sync::Mutex;
@@ -156,20 +155,8 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 .await
                 .map_err(rpc_error)?;
             if let Some(cells) = engine.tenant_cells() {
-                let default_nats = engine.operational();
-                page.items = stream::iter(page.items)
-                    .map(|mut item| async move {
-                        item.usage = cells
-                            .collect_tenant_usage(
-                                item.tenant_id.as_ref(),
-                                item.transport_audience.as_deref(),
-                                default_nats,
-                            )
-                            .await;
-                        item
-                    })
-                    .buffered(8)
-                    .collect()
+                cells
+                    .populate_usage(&mut page.items, engine.operational())
                     .await;
             }
             Ok(page)
@@ -186,13 +173,8 @@ pub(super) fn register_rpc<P: ParticipantDescriptor>(
                 .await
                 .map_err(rpc_error)?;
             if let Some(cells) = engine.tenant_cells() {
-                let default_nats = engine.operational();
-                resp.tenant.usage = cells
-                    .collect_tenant_usage(
-                        resp.tenant.tenant_id.as_ref(),
-                        resp.tenant.transport_audience.as_deref(),
-                        default_nats,
-                    )
+                cells
+                    .populate_usage(std::slice::from_mut(&mut resp.tenant), engine.operational())
                     .await;
             }
             Ok(resp)

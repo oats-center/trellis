@@ -46,6 +46,8 @@ trellis tenants disable krishi-dev
 trellis tenants enable krishi-dev
 ```
 
+The live connection count includes NATS clients in the workspace's account across active brokers. If broker statistics or JetStream usage are unavailable, Trellis omits live usage. Inventory counts still come from PostgreSQL.
+
 You can also manage tenants, view live usage, and edit or clear exact byte-cap quotas in the Console under **Platform → Tenants** (`/console/admin/tenants`).
 
 ## Switch workspaces in the CLI and Console
