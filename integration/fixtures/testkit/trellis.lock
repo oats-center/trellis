@@ -3,9 +3,9 @@ root = "localhost/trellis-test-fixture"
 
 [[packages]]
 id = "localhost/trellis-test-fixture"
-version = "0.105.1"
+version = "0.105.2"
 digest = "nF9YFdDafgNWLxldBKTQFkLefuB8VOiLbkG2L8Gj8yw"
-distribution-digest = "sha256:4d38c9ed0830081893637736e98f10d8ffea663e82b84260a0d5df80494cc45c"
+distribution-digest = "sha256:48ee0e6c2c3aabca9379b64b347be69bd40a78115884fe4464c134f879ee0ad9"
 
 [[packages.dependencies]]
 id = "trellis"

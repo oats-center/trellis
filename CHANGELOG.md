@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.105.2] - 2026-12-14
+
 ### Changed
 
 - Trellis binaries now use Rust's `ecdsa` 0.17.1.
