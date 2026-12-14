@@ -684,14 +684,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn projector_consumer_name_includes_projection_identity() {
-        assert_eq!(
-            projector_consumer_name("0123456789abcdef"),
-            "jobs-projector-0123456789abcdef"
-        );
-    }
-
     #[tokio::test]
     async fn project_job_event_upserts_sql_projection() {
         let (_pg, store) = test_store().await;

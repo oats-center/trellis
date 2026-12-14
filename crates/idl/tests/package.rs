@@ -1598,10 +1598,10 @@ fn operation_declares_distinct_progress_and_update_schemas() {
     );
 
     let canonical = canonical_package(&graph, graph.root(), CanonicalMode::Semantic).unwrap();
-    assert!(canonical.contains("progress Status;"));
-    assert!(canonical.contains("update Preview;"));
-    // Canonical output recompiles unchanged.
     let recompiled = compile_operation(&canonical);
+    let restored = recompiled.action_codecs(api.identity(), action).unwrap();
+    assert_eq!(restored.progress, Some(progress));
+    assert_eq!(restored.update, Some(update));
     assert_eq!(
         canonical_package(&recompiled, recompiled.root(), CanonicalMode::Semantic).unwrap(),
         canonical
@@ -1624,8 +1624,10 @@ fn operation_update_is_optional_and_extends_the_contract() {
         "no dedicated update schema reuses progress"
     );
     let canonical = canonical_package(&graph, graph.root(), CanonicalMode::Semantic).unwrap();
-    assert!(canonical.contains("progress Status;"));
-    assert!(!canonical.contains("update Preview;"));
+    let recompiled = compile_operation(&canonical);
+    let restored = recompiled.action_codecs(api.identity(), action).unwrap();
+    assert_eq!(restored.progress.as_ref(), Some(&progress));
+    assert_eq!(restored.update, Some(progress));
 
     let with_update = compile_operation(OPERATION_SOURCE);
     let previous = graph.api(api.identity()).unwrap();

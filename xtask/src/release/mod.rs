@@ -1,7 +1,5 @@
 use std::path::{Path, PathBuf};
 
-#[cfg(test)]
-use clap::Parser;
 use clap::Subcommand;
 use miette::{miette, Context, IntoDiagnostic, Result};
 
@@ -9,7 +7,6 @@ mod changelog;
 mod components;
 mod github;
 mod package;
-mod runner;
 mod versioning;
 
 use changelog::{check_changelog, release_changelog, write_release_notes};
@@ -103,27 +100,6 @@ fn normalize_git_ref(value: &str) -> std::result::Result<String, String> {
     } else {
         Ok(value.to_string())
     }
-}
-
-#[cfg(test)]
-#[derive(Debug, Parser)]
-#[command(name = "release")]
-struct ReleaseCli {
-    #[command(subcommand)]
-    command: ReleaseCommand,
-}
-
-#[cfg(test)]
-pub(crate) fn parse_release_command<I>(args: I) -> Result<ReleaseCommand>
-where
-    I: Iterator<Item = String>,
-{
-    let argv = std::iter::once("release".to_string()).chain(args);
-    let command = ReleaseCli::try_parse_from(argv)
-        .map_err(|error| miette!("{error}"))?
-        .command;
-    validate_release_command(&command)?;
-    Ok(command)
 }
 
 pub(crate) fn validate_release_command(command: &ReleaseCommand) -> Result<()> {
@@ -360,77 +336,24 @@ fn refresh_benchmark_lockfiles(repo_root: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::changelog::extract_changelog_section;
-    use super::github::{pretag_dispatch_command, pretag_list_command, pretag_watch_command};
-    use super::runner::command_text;
     use super::versioning::{
         collect_versions, prepare_release, rewrite_cargo_manifest_versions,
         rewrite_cargo_manifest_versions_for_release, rewrite_js_internal_npm_dependency_versions,
         rewrite_json_manifest_version, version_base, ReleaseVersion,
     };
-    use super::{parse_release_command, ReleaseCommand};
     use std::fs;
 
     #[test]
-    fn parse_release_bump_command() {
-        let command = parse_release_command(
-            ["bump", "--from", "0.8.2", "--to", "0.9.0"]
-                .into_iter()
-                .map(str::to_string),
-        )
-        .expect("parse release bump");
-        assert_eq!(
-            command,
-            ReleaseCommand::Bump {
-                from: "0.8.2".to_string(),
-                to: "0.9.0".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn parse_release_pretag_check_defaults_ref() {
-        assert_eq!(
-            parse_release_command(
-                ["pretag-check", "--tag", "v0.9.0-rc.1"]
+    fn pretag_check_requires_a_release_tag_before_dispatch() {
+        let parse = |tag| {
+            crate::parse_command(
+                ["release", "pretag-check", "--tag", tag]
                     .into_iter()
-                    .map(str::to_string)
+                    .map(str::to_string),
             )
-            .expect("parse release pretag-check"),
-            ReleaseCommand::PretagCheck {
-                tag: "v0.9.0-rc.1".to_string(),
-                git_ref: "main".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn parse_release_pretag_check_rejects_invalid_tag() {
-        let error = parse_release_command(
-            ["pretag-check", "--tag", "0.9.0"]
-                .into_iter()
-                .map(str::to_string),
-        )
-        .expect_err("pretag-check should reject invalid tag");
-        assert!(error.to_string().contains("invalid release tag"));
-    }
-
-    #[test]
-    fn pretag_check_command_specs_construct_gh_invocations() {
-        assert_eq!(
-            command_text(&pretag_dispatch_command("v0.9.0", "main")),
-            "gh workflow run .github/workflows/release.yml --ref main -f tag=v0.9.0 \
-            -f publish=false"
-        );
-        assert_eq!(
-            command_text(&pretag_list_command("main")),
-            "gh run list --workflow .github/workflows/release.yml --event \
-            workflow_dispatch --branch main --limit 20 --json databaseId --jq \
-            '.[].databaseId'"
-        );
-        assert_eq!(
-            command_text(&pretag_watch_command("12345")),
-            "gh run watch 12345 --exit-status"
-        );
+        };
+        assert!(parse("v0.9.0-rc.1").unwrap().is_some());
+        assert!(parse("0.9.0").is_err());
     }
 
     #[test]

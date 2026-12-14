@@ -2568,14 +2568,17 @@ impl AuthorizationOwner {
         }
         match self.forward_issuer(transport, key_id).await {
             Ok(issuer) => return Ok(issuer),
-            Err(error) => {
+            Err(_) => {
+                // Another resolver can authenticate the key while our chain
+                // read is in flight. Apply its current lifecycle state just
+                // as on a cache hit, including retirement and revocation.
                 let state = self.state.read().map_err(|_| {
                     TrellisClientError::AuthorizationUnavailable(
                         "authority owner unavailable".into(),
                     )
                 })?;
-                if state.issuers.contains_key(key_id) {
-                    return Err(error);
+                if let Some(issuer) = state.issuer(key_id, self.policy().now_unix_seconds) {
+                    return Ok(issuer);
                 }
             }
         }

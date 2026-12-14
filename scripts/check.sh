@@ -265,9 +265,8 @@ job_upgrade() {
   export TRELLIS_TEST_CLI_BIN="${TRELLIS_TEST_CLI_BIN:-$root/target/debug/trellis}"
   export TRELLIS_TEST_CACHE_DIR="${TRELLIS_TEST_CACHE_DIR:-$temp/trellis-testkit-cache}"
   mkdir -p -m 700 "$TRELLIS_TEST_CACHE_DIR"
-  "$tests/upgrade" --test-threads=2 "$@"
-  "$tests/installation_move" --test-threads=2 "$@"
-  "$tests/service_move" --test-threads=2 "$@"
+  printf '%s\n' upgrade installation_move service_move |
+    xargs -P 2 -I '{}' env "$tests/{}" --test-threads=2 "$@"
 }
 
 job_demos() {
@@ -279,7 +278,7 @@ job_demos() {
     (
       # Both source trees stay independent and Cargo fingerprints their paths.
       # Reuse registry dependencies across locked and fresh consumer builds.
-      export CARGO_TARGET_DIR="$root/target/demo-consumers"
+      export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/demo-consumers}"
       cd "demos/rust/$demo"
       PATH="$(dirname "${TRELLIS_TEST_CLI_BIN:-$root/target/debug/trellis}"):$PATH" trellis generate
       cargo check --locked --config "$root/.cargo/publication.toml"
@@ -309,12 +308,9 @@ job_browser() {
   bash scripts/run-browser-tests.sh "$@"
 }
 
-# Packages the public crates and stages the artifact-only verification bundle
-# at $1, then (locally, or when CI passes --consume) verifies it from the
-# bundle alone, without this checkout.
 # Each public crate's Rust API must fit its version bump against the latest
 # stable release on crates.io; a release candidate is never the baseline.
-semver_checks() {
+job_rust_packages() {
   local crate baseline
   for crate in trellis-protocol trellis-models trellis-rs trellis-testkit; do
     baseline="$(curl -fsSL -A "trellis-check (https://github.com/oats-center/trellis)" \
@@ -326,30 +322,33 @@ semver_checks() {
     fi
     cargo semver-checks check-release -p "$crate" --baseline-version "$baseline"
   done
-}
 
-job_rust_testkit() {
-  ensure_test_postgres
-  local output="${1:-$temp/rust-testkit-bundle.tar.gz}" version bundle
-  semver_checks
-  version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f 2)"
   cargo package --manifest-path Cargo.toml --allow-dirty --locked --no-verify \
     -p trellis-protocol -p trellis-models -p trellis-rs -p trellis-testkit \
     --config .cargo/publication.toml
-  mkdir -p "$temp"
-  local publication
-  publication="$(mktemp -d "$temp/rust-publication.XXXXXX")"
-  bash scripts/prepare-rust-publication.sh target/package "$publication" \
+  # The dry-run deletes each old archive before checking the new package,
+  # but its registry dependencies can be reused across runs.
+  bash scripts/prepare-rust-publication.sh target/package target/publication \
     trellis-protocol trellis-models trellis-rs trellis-testkit
-  rm -rf "$publication"
-  bundle="$temp/testkit-bundle"
-  rm -rf "$bundle"
-  mkdir -p "$bundle/packages" "$bundle/nats" "$bundle/postgres" "$bundle/native" "$bundle/consumer"
+  rm -rf dist/rust-packages
+  mkdir -p dist/rust-packages
   # Exactly the versions just packaged; target/package keeps earlier ones.
   cargo metadata --format-version 1 --no-deps |
     jq -r '.packages[] | select(.name | IN("trellis-protocol", "trellis-models",
       "trellis-rs", "trellis-testkit")) | "target/package/\(.name)-\(.version).crate"' |
-    xargs cp -t "$bundle/packages/"
+    xargs cp -t dist/rust-packages/
+}
+
+# Use the same xtask that compared the archives, staged by the install job
+# in CI or built during local package verification.
+job_rust_testkit_bundle() {
+  ensure_test_postgres
+  local output="${1:-$temp/rust-testkit-bundle.tar.gz}" bundle
+  mkdir -p "$temp"
+  bundle="$temp/testkit-bundle"
+  rm -rf "$bundle"
+  mkdir -p "$bundle/packages" "$bundle/nats" "$bundle/postgres" "$bundle/native" "$bundle/consumer"
+  cp dist/rust-packages/*.crate "$bundle/packages/"
   native_archive "$bundle/native"
   cp -RL "$TRELLIS_TEST_POSTGRES_DIR/." "$bundle/postgres/"
   cp -R integration/fixtures/testkit/package-consumer \
@@ -357,13 +356,19 @@ job_rust_testkit() {
   cp -R integration/fixtures/compiler-portable "$bundle/consumer/compiler-project"
   bash scripts/acquire-test-nats.sh --dest "$bundle/nats"
   cp scripts/verify-rust-test-package.sh "$bundle/"
-  cargo xtask release stage-testkit-bundle \
+  target/debug/xtask release stage-testkit-bundle \
     --bundle "$bundle" \
     --output "$output" \
     --source-sha "${GITHUB_SHA:-$(git rev-parse HEAD)}" \
     --target "$(rustc -vV | sed -n 's/^host: //p')" \
-    --version "$version"
+    --version "$(native_version)"
   rm -rf "$bundle"
+}
+
+job_rust_testkit() {
+  local output="${1:-$temp/rust-testkit-bundle.tar.gz}"
+  job_rust_packages
+  job_rust_testkit_bundle "$output"
   # CI verifies the bundle in a separate job that has no checkout.
   [[ -n "${CI:-}" ]] || job_rust_testkit_consumer "$output"
 }

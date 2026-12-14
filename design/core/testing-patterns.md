@@ -70,17 +70,11 @@ Executable Rust and Node tests are the catalog. Cross-language behavior is
 proved by the smallest live test that crosses the real transport boundary;
 Rust-only runtime behavior remains in ordinary Rust integration tests.
 
-Tests never write to the system `/tmp` outside a CI runner. Every test entry
-point (`scripts/check.sh`, the `scripts/run-*.sh` runners and
-`ts/tools/run_unit_tests.ts`) sets `TMPDIR` through `scripts/lib/tmpdir.sh`
-before it runs anything: it keeps a `TMPDIR` the caller already set, otherwise
-uses a folder for the job in the GitHub Actions runner's own `/tmp`, otherwise
-an ignored directory under `target/` in the checkout. On the self-hosted
-runners that `/tmp` is a private 8 GB tmpfs for each runner container, while
-their work disk is btrfs on 7200 RPM spinning disks, where many test servers'
-write syncs at once are too slow for readiness deadlines. Builds that need more
-room use `RUNNER_TEMP` on disk explicitly. Tests take
-temporary paths from the language's temp-dir API, so they follow it. A test
+The test runners keep temporary state off the system `/tmp`, which may be a
+small RAM disk. `scripts/lib/tmpdir.sh` keeps an explicit `TMPDIR`, otherwise
+selects the job's `RUNNER_TEMP` in GitHub Actions or the checkout's ignored
+`target/tmp` locally. GitHub Actions cleans its own job directory. Tests use
+the language's temp-dir API so they follow the same setting. A test
 whose temporary tree is sensitive to an enclosing checkout, such as one that
 asks git which files are ignored, makes that tree its own repository.
 
@@ -217,7 +211,9 @@ Verification has three explicit tiers:
   and the matching TypeScript and Rust live tests.
 - **Tier 3, integrated gate:** the `Pipeline` workflow owns formatting,
   lint/type checks, generated freshness, package tests, and the complete
-  unfiltered live suites with no hidden skips. Ordinary CI runs use development
+  unfiltered live suites with no hidden skips. CI partitions the same complete
+  TypeScript integration and browser file lists as local runs by Node test
+  shard. Every shard must pass. Ordinary CI runs use development
   runtime binaries. Release candidates exercise the optimized binaries produced
   by that same run. On a release branch its publish
   jobs follow the acceptance gate and publish that run's verified packages,

@@ -181,62 +181,9 @@ async fn insert_raw_projected_job_json(
 }
 
 #[tokio::test]
-async fn schema_migration_is_idempotent() {
-    let (pool, _store) = test_store().await;
-    migrate(&pool)
-        .await
-        .expect("re-running migration should be idempotent");
-    let tables: i64 = sqlx::query_scalar!(
-        r#"
-        SELECT COUNT(*) AS "count!"
-        FROM information_schema.tables
-        WHERE table_schema = 'trellis_jobs'
-          AND table_name IN (
-              'jobs_projection_checkpoint',
-              'jobs_projection',
-              'worker_presence_projection',
-              'jobs_events_projection',
-              'jobs_wait_projection',
-              'jobs_error_projection',
-              'jobs_schedules'
-          )
-        "#,
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("query schema tables");
-    assert_eq!(tables, 7);
-}
-
-#[tokio::test]
-async fn projection_id_is_stable_across_reopens_and_isolated_by_tenant() {
+async fn reopening_preserves_the_projection_and_keeps_tenants_independent() {
     let (pool, first) = test_store().await;
-    let first_id = first
-        .projection_id()
-        .await
-        .expect("projection id should exist");
-
-    let second = JobsStore::new(pool, first.tenant_id());
-    let second_id = second
-        .projection_id()
-        .await
-        .expect("projection id should persist");
-
-    assert_eq!(first_id, second_id);
-    assert_eq!(first_id.len(), 32);
-    assert!(first_id.chars().all(|value| value.is_ascii_hexdigit()));
-
-    let other_tenant = first.for_tenant(format!("{}-other", first.tenant_id()));
-    let other_id = other_tenant
-        .projection_id()
-        .await
-        .expect("other tenant projection id");
-    assert_ne!(first_id, other_id);
-}
-
-#[tokio::test]
-async fn upsert_and_get_job() {
-    let (_pg, store) = test_store().await;
+    let consumer = crate::projector_consumer_name(&first.projection_id().await.unwrap());
     let mut projected = job(
         "job-1",
         "svc",
@@ -244,24 +191,51 @@ async fn upsert_and_get_job() {
         "2026-01-01T00:00:00Z",
         JobState::Pending,
     );
-    store
-        .upsert_job(&projected)
-        .await
-        .expect("insert should succeed");
-    projected.state = JobState::Active;
-    projected.updated_at = "2026-01-01T00:01:00Z".to_string();
-    store
-        .upsert_job(&projected)
-        .await
-        .expect("update should succeed");
+    first.upsert_job(&projected).await.unwrap();
 
-    let fetched = store
+    migrate(&pool).await.unwrap();
+    let reopened = JobsStore::new(pool, first.tenant_id());
+    let saved = reopened
         .get_job("svc", "import", "job-1")
         .await
-        .expect("get should succeed")
-        .expect("job should exist");
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.state, JobState::Pending);
+    assert_eq!(saved.payload, projected.payload);
+    let other = first.for_tenant(format!("{}-other", first.tenant_id()));
+    assert_eq!(
+        crate::projector_consumer_name(&reopened.projection_id().await.unwrap()),
+        consumer
+    );
+    assert_ne!(
+        crate::projector_consumer_name(&other.projection_id().await.unwrap()),
+        consumer
+    );
+    assert!(other
+        .get_job("svc", "import", "job-1")
+        .await
+        .unwrap()
+        .is_none());
+    other.upsert_job(&projected).await.unwrap();
+    projected.state = JobState::Active;
+    projected.updated_at = "2026-01-01T00:01:00Z".to_string();
+    reopened.upsert_job(&projected).await.unwrap();
+    let fetched = first
+        .get_job("svc", "import", "job-1")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(fetched.state, JobState::Active);
-    assert_eq!(fetched.updated_at, "2026-01-01T00:01:00Z");
+    assert_eq!(fetched.updated_at, projected.updated_at);
+    assert_eq!(
+        other
+            .get_job("svc", "import", "job-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::Pending
+    );
 }
 
 #[tokio::test]

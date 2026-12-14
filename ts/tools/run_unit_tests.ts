@@ -18,7 +18,7 @@ const files = process.argv.slice(2).flatMap((directory) =>
 if (files.length === 0) throw new Error("No unit tests discovered");
 const concurrency = process.env.TRELLIS_TEST_CONCURRENCY;
 // scripts/lib/tmpdir.sh decides where temporary files go: a caller's TMPDIR
-// is kept, else this CI job's folder in the runner's own /tmp, else an
+// is kept, else this CI job's RUNNER_TEMP, else an
 // ignored directory in the checkout.
 const temp =
   process.env.TMPDIR ||

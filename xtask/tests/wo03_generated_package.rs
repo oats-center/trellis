@@ -144,13 +144,7 @@ fn generated_package_exercises_wo03_b2_b4() {
     trellis_codegen_rust::generate_rust_package(&graph, &rust, "wo03-fixture", &[]).unwrap();
     trellis_codegen_ts::generate_ts_package(&graph, &typescript, "@fixture/wo03").unwrap();
 
-    let runtime = repo.join("crates/trellis").canonicalize().unwrap();
-    let manifest = fs::read_to_string(rust.join("Cargo.toml"))
-        .unwrap()
-        .replace(
-            "trellis-rs = \"0.100.0\"",
-            &format!("trellis-rs = {{ path = {runtime:?} }}"),
-        );
+    let manifest = fs::read_to_string(rust.join("Cargo.toml")).unwrap();
     // Repository-owned temporary output must not join the enclosing workspace.
     fs::write(
         rust.join("Cargo.toml"),
@@ -303,6 +297,10 @@ fn codecs_errors_and_generated_surfaces_compile() {
                 "patch.crates-io.trellis-models.path={:?}",
                 repo.join("crates/models")
             ))
+            .env(
+                "CARGO_TARGET_DIR",
+                repo.join("target/codegen-consumers/wo03"),
+            )
             .current_dir(&rust),
         "generated Rust test",
     );

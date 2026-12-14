@@ -284,42 +284,22 @@ test("Result class", async (t) => {
     assert.deepEqual(error.error.message, "e3");
   });
 
-  await t.test("Result.try catches exceptions", () => {
-    const success = Result.try(() => JSON.parse('{"a":1}'));
-    assert.deepEqual(success.isOk(), true);
-    const value = success.take();
-    assert(!Result.isErr(value));
-    assert.deepEqual(value.a, 1);
+  await t.test(
+    "Result.try returns the parsed value or preserves the input on failure",
+    () => {
+      const parse = (input: string) =>
+        Result.try(() => JSON.parse(input), { input });
+      assert.deepEqual(parse('{"name":"Alice","age":30}').orThrow(), {
+        name: "Alice",
+        age: 30,
+      });
 
-    const failure = Result.try(() => JSON.parse("invalid"));
-    assert.deepEqual(failure.isErr(), true);
-    const error = failure.take();
-    assert(Result.isErr(error));
-    assert.deepEqual(error.error.name, "UnexpectedError");
-  });
-
-  await t.test("Result.try with context", () => {
-    const data = "invalid json";
-    const result = Result.try(() => JSON.parse(data), { input: data });
-
-    assert.deepEqual(result.isErr(), true);
-    const error = result.take();
-    assert(Result.isErr(error));
-    assert.deepEqual(error.error.name, "UnexpectedError");
-  });
-
-  await t.test("Result.try practical example", () => {
-    const data = '{"name":"Alice","age":30}';
-    const obj = Result.try(() =>
-      typeof data === "string" ? JSON.parse(data) : data,
-    );
-
-    const value = obj.take();
-    if (!Result.isErr(value)) {
-      assert.deepEqual(value.name, "Alice");
-      assert.deepEqual(value.age, 30);
-    }
-  });
+      const failure = parse("invalid json");
+      assert(failure.isErr());
+      assert.equal(failure.error.getContext().input, "invalid json");
+      assert(failure.error.cause instanceof SyntaxError);
+    },
+  );
 });
 
 test("AsyncResult class", async (t) => {
@@ -702,64 +682,23 @@ test("AsyncResult class", async (t) => {
     assert.deepEqual(error2.error.message, "Password too short");
   });
 
-  await t.test("AsyncResult.try catches async exceptions", async () => {
-    const success = AsyncResult.try(async () => {
-      return Promise.resolve(42);
-    });
-    const value = await success.take();
-    assert(!Result.isErr(value));
-    assert.deepEqual(value, 42);
+  await t.test(
+    "AsyncResult.try resolves the value or preserves rejection and context",
+    async () => {
+      const success = AsyncResult.try(() =>
+        Promise.resolve({ name: "Alice", id: "123" }),
+      );
+      assert.deepEqual(await success.orThrow(), { name: "Alice", id: "123" });
 
-    const failure = AsyncResult.try(async () => {
-      throw new Error("async error");
-    });
-    const error = await failure.take();
-    assert(Result.isErr(error));
-    assert.deepEqual(error.error.name, "UnexpectedError");
-  });
-
-  await t.test("AsyncResult.try with fetch example", async () => {
-    const mockFetch = async (url: string) => {
-      if (url.includes("error")) {
-        throw new Error("Network error");
-      }
-      return { json: async () => ({ name: "Alice", id: "123" }) };
-    };
-
-    const user = AsyncResult.try(async () => {
-      const response = await mockFetch("/api/user");
-      return await response.json();
-    });
-
-    const value = await user.take();
-    if (!Result.isErr(value)) {
-      assert.deepEqual(value.name, "Alice");
-      assert.deepEqual(value.id, "123");
-    }
-
-    const error = AsyncResult.try(async () => {
-      const response = await mockFetch("/api/error");
-      return await response.json();
-    });
-
-    const errorValue = await error.take();
-    assert(Result.isErr(errorValue));
-    assert.deepEqual(errorValue.error.name, "UnexpectedError");
-  });
-
-  await t.test("AsyncResult.try with context", async () => {
-    const url = "/api/data";
-    const result = AsyncResult.try(
-      async () => {
-        throw new Error("Failed to fetch");
-      },
-      { url },
-    );
-
-    const error = await result.take();
-    assert(Result.isErr(error));
-    assert.deepEqual(error.error.name, "UnexpectedError");
-  });
+      const cause = new Error("Network error");
+      const failure = await AsyncResult.try(() => Promise.reject(cause), {
+        url: "/api/data",
+      });
+      assert(failure.isErr());
+      assert.equal(failure.error.getContext().url, "/api/data");
+      assert.equal(failure.error.cause, cause);
+    },
+  );
 });
 
 test("MaybeAsync consumers handle synchronous and asynchronous results uniformly", async () => {

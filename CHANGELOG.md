@@ -8,6 +8,10 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Rust clients use an issuer key verified by a concurrent request during rotation, avoiding a spurious `unknown issuer` failure while still enforcing retirement and revocation.
+
 ## [0.105.0] - 2026-12-13
 
 ### Added

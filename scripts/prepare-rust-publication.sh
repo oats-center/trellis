@@ -5,6 +5,10 @@ set -euo pipefail
 accepted="$1"
 target="$2"
 shift 2
+if [[ -z "${TRELLIS_XTASK_BIN:-}" ]]; then
+  cargo build --locked -p xtask
+  TRELLIS_XTASK_BIN="${CARGO_TARGET_DIR:-target}/debug/xtask"
+fi
 versions="$(cargo metadata --format-version 1 --no-deps --locked)"
 
 for crate in "$@"; do
@@ -19,7 +23,7 @@ for crate in "$@"; do
   rm -f -- "$archive"
   cargo package --manifest-path Cargo.toml --allow-dirty --locked --no-verify \
     --target-dir "$target" --config .cargo/publication.toml -p "$crate"
-  cargo xtask release compare-crate \
+  "$TRELLIS_XTASK_BIN" release compare-crate \
     "$accepted/$crate-$version.crate" "$archive"
   cargo publish --allow-dirty --locked --dry-run \
     --target-dir "$target" --config .cargo/publication.toml -p "$crate"

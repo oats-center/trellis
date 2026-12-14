@@ -41,9 +41,9 @@ export TRELLIS_TEST_CLI_BIN="$cli_bin" TRELLIS_TEST_SERVER_BIN="$server_bin"
 export TRELLIS_TEST_DEX_BIN="$dex_bin" TRELLIS_TEST_REGISTRY_BIN="$registry_bin"
 export TRELLIS_CACHE_DIR="${TRELLIS_CACHE_DIR:-$root/target/trellis-nats-cache}"
 
-if [[ $# -eq 0 ]]; then
+if [[ $# -eq 0 || ( $# -eq 1 && $1 == --test-shard=* ) ]]; then
   # The browser tests and the unit tests of the harness they share.
-  set -- ts/browser/*_test.ts
+  set -- "$@" ts/browser/*_test.ts
 fi
 cores="$(nproc)"
 # Each file drives Chromium plus PostgreSQL, NATS, and trellis-server; cap default

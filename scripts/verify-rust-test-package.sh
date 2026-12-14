@@ -59,6 +59,7 @@ safe_extract() {
 # which kills the link with SIGBUS. Without a runner or caller temp directory
 # the work goes beside the bundle, since no checkout is available.
 temp="${RUNNER_TEMP:-${TMPDIR:-$(dirname "$bundle")}}"
+export TMPDIR="$temp"
 work="$(mktemp -d "$temp/rust-test-package.XXXXXX")"
 extracted=""
 cleanup() { rm -rf "$work" ${extracted:+"$extracted"}; }

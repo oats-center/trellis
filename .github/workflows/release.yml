@@ -189,6 +189,15 @@ jobs:
       - name: Install generated artifacts and the protocol WASM
         run: rm -rf "$RUNNER_TEMP/trellis-cache" && TRELLIS_CACHE="$RUNNER_TEMP/trellis-cache" cargo xtask install
 
+      - name: Stage the existing xtask for package verification and bundling
+        run: strip -o "$RUNNER_TEMP/xtask" target/debug/xtask
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: testkit-bundle-helper
+          path: ${{ runner.temp }}/xtask
+          retention-days: 1
+
       - name: Report installation cache input size
         if: always()
         run: du -sh target/ 2>/dev/null || true
@@ -307,7 +316,7 @@ jobs:
   build-fixtures:
     name: Build integration fixture binaries
     needs: [install]
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-general"]') }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || fromJSON('["self-hosted", "Linux", "X64", "trellis-general"]') }}
     timeout-minutes: 30
     steps:
       - name: Check out repository
@@ -569,7 +578,7 @@ jobs:
       !cancelled() && needs.install.result == 'success' && needs.build.result == 'success' &&
       needs.build-fixtures.result == 'success' && (needs.rust-compile.result == 'success' ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-rust"]') }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || fromJSON('["self-hosted", "Linux", "X64", "trellis-rust"]') }}
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '0' || '1' }}
@@ -673,8 +682,10 @@ jobs:
         if: runner.environment == 'self-hosted'
         run: echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TOOL_CACHE/ms-playwright" >> "$GITHUB_ENV"
 
+      # Playwright 1.59's archive extraction stalls with Node 26. Only the
+      # installer uses Node 24. Browser clients still run under NODE_VERSION.
       - name: Install Chromium for Rust-owned browser acceptance
-        run: npx playwright install ${{ runner.environment == 'github-hosted' && '--with-deps' || '' }} chromium
+        run: npm exec --yes --package=node@24 -- node node_modules/playwright/cli.js install --only-shell ${{ runner.environment == 'github-hosted' && '--with-deps' || '' }} chromium
 
       - name: Provide NSS certutil for generated-CA browser trust
         run: command -v certutil >/dev/null || sudo apt-get install --yes --no-install-recommends libnss3-tools
@@ -692,7 +703,7 @@ jobs:
   build-packages:
     name: Build npm packages
     needs: [install]
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-general"]') }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-ts"]') }}
     timeout-minutes: 20
     steps:
       - name: Check out repository
@@ -722,9 +733,31 @@ jobs:
           retention-days: 1
 
   typescript-checks:
-    name: TypeScript checks and SDK tests
+    name: TypeScript type checks
+    needs: [install, build-packages]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Restore pipeline inputs
+        uses: ./.github/actions/check-inputs
+        with:
+          generated: true
+          packages: true
+          protocol-wasm: true
+          node: true
+
+      - name: Check packages, integration clients, Console and Portal
+        run: |
+          npm ci
+          bash scripts/check.sh typescript-checks
+
+  sdk-tests:
+    name: TypeScript SDK tests
     needs: [install, build, build-packages]
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-general"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Check out repository
@@ -750,21 +783,18 @@ jobs:
       - name: Install Node workspace dependencies
         run: npm ci
 
-      # Each check reports even when another fails.
-      - name: Check and test TypeScript
+      - name: Test TypeScript packages
         env:
           TRELLIS_TEST_CLI_BIN: ${{ github.workspace }}/dist/runtime-binaries/trellis
           TRELLIS_TEST_SERVER_BIN: ${{ github.workspace }}/dist/runtime-binaries/trellis-server
           TRELLIS_TEST_NATS_BIN: ${{ github.workspace }}/dist/runtime-binaries/nats/nats-server
           TRELLIS_TEST_POSTGRES_DIR: ${{ github.workspace }}/dist/runtime-binaries/postgres
-        run: |
-          bash scripts/check.sh typescript-checks
-          bash scripts/run-sdk-tests.sh
+        run: bash scripts/run-sdk-tests.sh
 
   demos:
     name: Demo consumers
     needs: [install, build, build-packages]
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-general"]') }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-build"]') }}
     timeout-minutes: 20
     steps:
       - name: Check out repository
@@ -803,6 +833,10 @@ jobs:
       - name: Install workspace dependencies
         run: npm ci
 
+      - name: Reuse Cargo dependencies for demo consumers
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=${TRELLIS_CI_TARGET_ROOT:-$RUNNER_TOOL_CACHE/trellis/$GITHUB_REPOSITORY}/demos" >> "$GITHUB_ENV"
+
       - name: Check demos and the TypeScript publication
         run: bash scripts/check.sh demos
 
@@ -816,11 +850,14 @@ jobs:
           retention-days: 3
 
   typescript-tests:
-    name: TypeScript integration tests
+    name: TypeScript integration tests (shard ${{ matrix.shard }})
     needs: [install, build, build-fixtures]
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-ts"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 45
-    # One runner runs every test file, as many at once as it has cores.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -856,12 +893,12 @@ jobs:
           TRELLIS_TEST_SERVER_BIN: ${{ github.workspace }}/target/debug/trellis-server
           TRELLIS_TEST_NATS_BIN: ${{ github.workspace }}/target/debug/nats/nats-server
           TRELLIS_TEST_POSTGRES_DIR: ${{ github.workspace }}/target/debug/postgres
-        run: bash scripts/run-ts-integration.sh
+        run: bash scripts/run-ts-integration.sh --test-shard=${{ matrix.shard }}/${{ strategy.job-total }}
 
   testkit-tests:
     name: Rust testkit tests
     needs: [install, build, build-fixtures]
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-general"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - name: Check out repository
@@ -910,7 +947,7 @@ jobs:
   upgrade:
     name: Upgrade from the previous release
     needs: [install, build, build-fixtures]
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-general"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Check out repository
@@ -947,7 +984,7 @@ jobs:
   examples:
     name: Documented examples
     needs: [install, build, build-packages]
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-general"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Check out repository
@@ -983,11 +1020,14 @@ jobs:
           bash scripts/check.sh examples
 
   browser:
-    name: Browser tests
+    name: Browser tests (shard ${{ matrix.shard }})
     needs: [install, build]
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-browser"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
-    # One runner runs every browser test file, several at once.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -1015,15 +1055,9 @@ jobs:
       - name: Install Node workspace dependencies
         run: npm ci
 
-      # The hosts' shared browser directory is read-only to the runners; keep
-      # each runner's browsers in its own persistent tool cache instead.
-      - name: Keep Playwright browsers in the runner's tool cache
-        if: runner.environment == 'self-hosted'
-        run: echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TOOL_CACHE/ms-playwright" >> "$GITHUB_ENV"
-
-      - name: Install pinned Chromium and browser dependencies
-        working-directory: ts
-        run: npm exec --yes --package=playwright@1.59.1 -- playwright install ${{ runner.environment == 'github-hosted' && '--with-deps' || '' }} chromium
+      # Use the same installer as the Rust browser tests.
+      - name: Install pinned headless Chromium and browser dependencies
+        run: npm exec --yes --package=node@24 -- node node_modules/playwright/cli.js install --only-shell --with-deps chromium
 
       - name: Provide NSS certutil for generated-CA browser trust
         run: command -v certutil >/dev/null || sudo apt-get install --yes --no-install-recommends libnss3-tools
@@ -1034,21 +1068,21 @@ jobs:
           TRELLIS_TEST_CLI_BIN: ${{ github.workspace }}/target/debug/trellis
           TRELLIS_TEST_NATS_BIN: ${{ github.workspace }}/target/debug/nats/nats-server
           TRELLIS_TEST_POSTGRES_DIR: ${{ github.workspace }}/target/debug/postgres
-        run: bash scripts/check.sh browser
+        run: bash scripts/check.sh browser --test-shard=${{ matrix.shard }}/${{ strategy.job-total }}
 
       - name: Upload sanitized failure artifacts
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: browser-failure
+          name: browser-failure-${{ matrix.shard }}
           path: |
             ts/browser/test-results/**
           if-no-files-found: ignore
           retention-days: 3
 
-  rust-testkit-package:
-    name: Rust testkit bundle
-    needs: [install, build]
+  rust-packages:
+    name: Verify public Rust packages
+    needs: [install]
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-build"]') }}
     timeout-minutes: 45
     steps:
@@ -1083,23 +1117,53 @@ jobs:
         with:
           tool: cargo-semver-checks
 
-      - name: Download production native archives
-        uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8
+        with:
+          name: testkit-bundle-helper
+          path: ${{ runner.temp }}
+
+      - name: Check API compatibility and dry-run publication
+        env:
+          TRELLIS_XTASK_BIN: ${{ runner.temp }}/xtask
+        run: |
+          chmod +x "$TRELLIS_XTASK_BIN"
+          bash scripts/check.sh rust-packages
+
+      - name: Upload this run's verified packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-testkit-packages
+          path: dist/rust-packages/*.crate
+          retention-days: 3
+
+  rust-testkit-package:
+    name: Rust testkit bundle
+    needs: [rust-packages, build]
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-build"]') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v8
+        with:
+          name: check-generated
+      - uses: actions/download-artifact@v8
+        with:
+          name: rust-testkit-packages
+          path: dist/rust-packages
+      - uses: actions/download-artifact@v8
+        with:
+          name: testkit-bundle-helper
+          path: target/debug
+      - uses: actions/download-artifact@v8
         with:
           name: trellis-cli-x86_64-unknown-linux-gnu
           path: dist/native
 
-      # Packages the public crates and stages the artifact-only bundle that
-      # the next job verifies without a checkout.
-      - name: Package the public crates and the verification bundle
-        run: bash scripts/check.sh rust-testkit "$RUNNER_TEMP/rust-testkit-bundle.tar.gz"
-
-      - name: Upload public Rust packages
-        uses: actions/upload-artifact@v7
-        with:
-          name: rust-testkit-packages
-          path: target/package/*.crate
-          retention-days: 3
+      - name: Stage the verified packages and native executables
+        run: |
+          chmod +x target/debug/xtask
+          bash scripts/check.sh rust-testkit-bundle "$RUNNER_TEMP/rust-testkit-bundle.tar.gz"
 
       - name: Upload the verification bundle
         uses: actions/upload-artifact@v7
@@ -1253,7 +1317,7 @@ jobs:
   typescript-testkit-package:
     name: npm packages on Node ${{ matrix.node }}
     needs: [install, demos, build]
-    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "trellis-general"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -1299,6 +1363,8 @@ jobs:
       - clippy
       - rust
       - typescript-checks
+      - sdk-tests
+      - rust-packages
       - demos
       - examples
       - browser

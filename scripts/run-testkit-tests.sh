@@ -59,9 +59,9 @@ export TRELLIS_CACHE_DIR="${TRELLIS_CACHE_DIR:-$root/target/trellis-nats-cache}"
 
 # Tests resolve the checkout from the package root, as `cargo test` runs them.
 cd integration/fixtures/testkit
-status=0
-for target in "${targets[@]}"; do
-  echo "running testkit $target"
-  "$staged/$target" --test-threads="${TRELLIS_TEST_CONCURRENCY:-4}" "$@" || status=$?
-done
-exit "$status"
+# Split the existing thread budget across independent binaries. Each target
+# owns its own installation. Keep running the remaining targets after failures.
+threads="${TRELLIS_TEST_CONCURRENCY:-4}"
+workers=$((threads >= 2 ? 2 : 1))
+printf '%s\n' "${targets[@]}" |
+  xargs -P "$workers" -I '{}' env "$staged/{}" --test-threads="$((threads / workers))" "$@"

@@ -7,7 +7,11 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const SERVER: &str = env!("CARGO_BIN_EXE_trellis-server");
+fn server_bin() -> PathBuf {
+    std::env::var_os("TRELLIS_TEST_SERVER_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_trellis-server").into())
+}
 
 fn reserve(count: usize) -> Vec<trellis_local_nats::ReservedPort> {
     (0..count)
@@ -19,15 +23,26 @@ fn nats_cache() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/trellis-test-cache")
 }
 
-/// Signals the process group `child` leads and waits for it to exit.
+/// Let Trellis drain while its managed NATS and PostgreSQL are still available.
 async fn stop(mut child: tokio::process::Child) {
-    let group = child.id().unwrap() as i32;
-    // SAFETY: signals the process group this test started and owns.
-    unsafe { libc::kill(-group, libc::SIGTERM) };
-    tokio::time::timeout(Duration::from_secs(30), child.wait())
-        .await
-        .unwrap()
-        .unwrap();
+    let pid = child.id().unwrap() as i32;
+    // SAFETY: this unreaped child was started by this test.
+    let result = unsafe { libc::kill(pid, libc::SIGTERM) };
+    assert_eq!(
+        result,
+        0,
+        "signal server: {}",
+        std::io::Error::last_os_error()
+    );
+    match tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
+        Ok(status) => assert!(status.unwrap().success(), "server failed during shutdown"),
+        Err(_) => {
+            // SAFETY: the unreaped server leads its own isolated process group.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            child.wait().await.unwrap();
+            panic!("server did not shut down within 30 seconds");
+        }
+    }
 }
 
 /// A one-server NATS cluster from `trellis-server nats new`, run the way an
@@ -42,7 +57,7 @@ impl OperatorNats {
     async fn start(folder: PathBuf) -> Self {
         let reserved = reserve(4);
         let ports = [reserved[0].port(), reserved[1].port(), reserved[2].port()];
-        let made = tokio::process::Command::new(SERVER)
+        let made = tokio::process::Command::new(server_bin())
             .args(["nats", "new", "--servers", "1", "--out"])
             .arg(&folder)
             .args(["--client-port", &ports[0].to_string()])
@@ -103,7 +118,7 @@ fn quoted(path: &Path) -> String {
 
 /// Starts `trellis-server --config <folder>` with `args`.
 fn start_trellis(folder: &Path, args: &[&str], ca: Option<&Path>) -> tokio::process::Child {
-    let mut command = tokio::process::Command::new(SERVER);
+    let mut command = tokio::process::Command::new(server_bin());
     command
         .arg("--config")
         .arg(folder)
@@ -140,7 +155,7 @@ async fn a_development_installation_keeps_its_nats_to_itself() {
     ];
     // The first start creates the installation; a check stops there, and
     // reports the database it hasn't created yet.
-    let created = tokio::process::Command::new(SERVER)
+    let created = tokio::process::Command::new(server_bin())
         .arg("check")
         .arg("--config")
         .arg(&folder)
@@ -609,7 +624,7 @@ async fn three_node_cluster_replicates_all_streams_and_survives_node_loss() {
 
     let ([client_port, cluster_port, websocket_port, monitor_port], held) =
         reserve_cluster_port_triples();
-    let json_out = tokio::process::Command::new(SERVER)
+    let json_out = tokio::process::Command::new(server_bin())
         .args(["nats", "new", "--servers", "3", "--format", "json", "--out"])
         .arg(&json_dir)
         .args(["--client-port", &client_port.to_string()])
@@ -627,7 +642,7 @@ async fn three_node_cluster_replicates_all_streams_and_survives_node_loss() {
     let json_report: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
     assert_eq!(json_report["replicas"], 3);
 
-    let text_out = tokio::process::Command::new(SERVER)
+    let text_out = tokio::process::Command::new(server_bin())
         .args(["nats", "new", "--servers", "3", "--out"])
         .arg(&nats_dir)
         .args(["--client-port", &client_port.to_string()])
@@ -742,7 +757,7 @@ async fn three_node_cluster_replicates_all_streams_and_survives_node_loss() {
     drop(trellis_port);
     let stderr_log = directory.path().join("trellis.stderr");
     let stderr_file = std::fs::File::create(&stderr_log).unwrap();
-    let mut running = tokio::process::Command::new(SERVER)
+    let mut running = tokio::process::Command::new(server_bin())
         .arg("--config")
         .arg(&folder)
         .arg("--isolated-process-group")

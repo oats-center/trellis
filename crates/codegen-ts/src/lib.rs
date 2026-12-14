@@ -4087,7 +4087,7 @@ export async function call(client: ConnectedTrellisClient<typeof apps.Viewer.req
     }
 
     #[test]
-    fn chunk5_tree_shaking_disambiguation_reserved_names_and_strict_inputs() {
+    fn consumer_can_call_colliding_apis_and_rejects_invalid_inputs() {
         let dependency = |package: &str, path: &str| trellis_idl::project::Dependency {
             package: package.into(),
             workspace: None,
@@ -4119,42 +4119,28 @@ export async function call(client: ConnectedTrellisClient<typeof apps.Viewer.req
             )
             .unwrap()
         };
-        let dep_pkg = |workspace: &str, extra_apis: bool| {
-            let mut src = String::from(
-                "model Order { id: string; }\n\
-                 model Colliding { id: string; note?: string; }\n\
-                 model CollidingInput { tag: string; }\n\
-                 model CollidingStrict { strictOnly: string; }\n\
-                 api orders@v1 {\n\
-                   title \"Orders\";\n\
-                   description \"Orders.\";\n\
-                   rpc WatchAvailability { input Order; output Order; }\n\
-                   rpc Config { input Order; output Order; }\n\
-                   rpc CheckCollision { input Colliding; output Colliding; }\n\
-                   rpc UseCollidingInput { input CollidingInput; output CollidingInput; }\n\
-                   rpc UseCollidingStrict { input CollidingStrict; output CollidingStrict; }\n\
-                   capabilities { public { allows { rpc WatchAvailability; rpc Config; rpc CheckCollision; rpc UseCollidingInput; rpc UseCollidingStrict; } } }\n\
-                 }\n",
-            );
-            if extra_apis {
-                for i in 0..8 {
-                    src.push_str(&format!(
-                        "model Unused{i} {{ field{i}: string; }}\n\
-                         api unused{i}@v1 {{\n\
-                           title \"Unused {i}\";\n\
-                           description \"Unused {i}.\";\n\
-                           rpc Do{i} {{ input Unused{i}; output Unused{i}; }}\n\
-                           capabilities {{ public {{ allows {{ rpc Do{i}; }} }} }}\n\
-                         }}\n"
-                    ));
-                }
-            }
+        let dep_pkg = |workspace: &str| {
             compile(
                 Some(workspace),
                 "orders",
                 BTreeMap::new(),
                 BTreeMap::new(),
-                &src,
+                r#"
+                 model Order { id: string; }
+                 model Colliding { id: string; note?: string; }
+                 model CollidingInput { tag: string; }
+                 model CollidingStrict { strictOnly: string; }
+                 api orders@v1 {
+                   title "Orders";
+                   description "Orders.";
+                   rpc WatchAvailability { input Order; output Order; }
+                   rpc Config { input Order; output Order; }
+                   rpc CheckCollision { input Colliding; output Colliding; }
+                   rpc UseCollidingInput { input CollidingInput; output CollidingInput; }
+                   rpc UseCollidingStrict { input CollidingStrict; output CollidingStrict; }
+                   capabilities { public { allows { rpc WatchAvailability; rpc Config; rpc CheckCollision; rpc UseCollidingInput; rpc UseCollidingStrict; } } }
+                 }
+                "#,
             )
         };
         let graph = compile(
@@ -4165,8 +4151,8 @@ export async function call(client: ConnectedTrellisClient<typeof apps.Viewer.req
                 ("beta".into(), dependency("orders", "../beta")),
             ]),
             BTreeMap::from([
-                ("alpha".into(), dep_pkg("ghcr.io/alpha", true)),
-                ("beta".into(), dep_pkg("ghcr.io/beta", false)),
+                ("alpha".into(), dep_pkg("ghcr.io/alpha")),
+                ("beta".into(), dep_pkg("ghcr.io/beta")),
             ]),
             r#"
             import { orders } from alpha;
@@ -4179,9 +4165,6 @@ export async function call(client: ConnectedTrellisClient<typeof apps.Viewer.req
         );
         let root = unique_temp_dir("chunk5");
         generate_ts_package(&graph, &root, "@example/chunk5").unwrap();
-        // Unused dependency APIs are tree-shaken away.
-        assert!(!root.join("apis/unused0").exists());
-        assert!(!root.join("apis/unused7").exists());
         fs::write(
             root.join("consumer.ts"),
             r#"

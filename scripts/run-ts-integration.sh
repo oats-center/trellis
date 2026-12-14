@@ -7,7 +7,7 @@
 #   npm run test:integration [-- <node test flags and test paths>]
 #
 # No environment variable has to be preset and the tests never compile Rust while
-# they run. Test files run concurrently, one per core by default;
+# they run. Test files run concurrently, up to six by default;
 # TRELLIS_TEST_CONCURRENCY overrides that.
 # Locally the runner builds every Rust executable the tests launch under
 # `target/debug`; in CI the producer job has already staged them there, so the
@@ -142,8 +142,8 @@ export TRELLIS_TEST_SERVER_BIN="$server_bin"
 export TRELLIS_TEST_CLI_BIN="$cli_bin"
 export TRELLIS_TEST_HEALTH_WATCH_BIN="$health_watch_bin"
 [[ -z "${TRELLIS_TEST_BUILD_ONLY:-}" ]] || exit 0
-if [[ $# -eq 0 ]]; then
-  set -- ts/integration/*_test.ts ts/integration/*.test.ts ts/packages/trellis/native/*.live_test.ts
+if [[ $# -eq 0 || ( $# -eq 1 && $1 == --test-shard=* ) ]]; then
+  set -- "$@" ts/integration/*_test.ts ts/integration/*.test.ts ts/packages/trellis/native/*.live_test.ts
 fi
 
 # Each file runs its own PostgreSQL, NATS, and trellis-server stack; cap default

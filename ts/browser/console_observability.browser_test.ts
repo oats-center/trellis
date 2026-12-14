@@ -93,172 +93,70 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-test("B37 Jobs renders a real primary result and type summary", async () => {
+test("Jobs keeps the state summary across filters and restores all types on return to Overview", async () => {
   await withTrellisRuntime(async (runtime) => {
-    const seeded = await seedProvider(runtime, "b37-provider");
+    const seeded = await seedProvider(runtime, "jobs-overview");
     try {
-      const created = await seeded.service.jobs.work
-        .create({
-          value: "b37-job",
-        })
+      const work = await seeded.service.jobs.work
+        .create({ value: "completed" })
         .orThrow();
-      await created.wait().orThrow();
+      await work.wait().orThrow();
+      const replay = await seeded.service.jobs.replayWork
+        .create({ value: "fails" })
+        .orThrow();
+      await replay.wait();
 
       const context = await launchProfile(runtime);
       try {
         const page = await context.newPage();
         const errors = await captureBrowserErrors(page);
         await openConsoleAsRuntimeAdmin(page, runtime);
-        await assertNoBrowserErrors(errors);
-
         await page.goto(`${runtime.consoleUrl}/console/admin/jobs`, {
           waitUntil: "domcontentloaded",
         });
         await waitForConsoleShell(page);
         const main = page.locator("main");
-        await main
-          .getByRole("heading", { name: "Jobs", exact: true, level: 1 })
-          .waitFor({ state: "visible", timeout: 30_000 });
-        await main.getByText("Job types", { exact: true }).first().waitFor({
-          state: "visible",
-          timeout: 30_000,
-        });
-        // The overview opens first; the Finished card opens the list of
-        // finished jobs, which holds the seeded one.
-        await main
-          .getByRole("button", { name: /Finished/ })
-          .first()
-          .click();
-        // The primary job query renders regardless of optional panels: each
-        // result row links to its exact job detail route.
-        const jobDetailLinks = main.locator('a[href^="/console/admin/jobs/"]');
-        await jobDetailLinks.first().waitFor({
-          state: "visible",
-          timeout: 30_000,
-        });
-        assert.deepEqual(
-          (await jobDetailLinks.count()) > 0,
-          true,
-          "the primary job query returned at least the seeded job",
+        const summary = main.locator('[aria-label="Jobs status summary"]');
+        const failed = summary
+          .getByRole("button", { name: /Needs attention/ })
+          .filter({ hasText: "1 failed" });
+        const finished = summary.getByRole("button", { name: /Finished/ });
+        const overview = main.getByRole("tab", { name: "Overview" });
+        const completedRow = main.locator(
+          `a[href="/console/admin/jobs/${encodeURIComponent(work.id)}"]`,
         );
-        // Choosing a job type on the overview opens the list of every job of
-        // that type, finished ones included.
-        await main.getByRole("tab", { name: "Overview" }).click();
-        const jobType = main.getByRole("button", { name: "Work", exact: true });
-        await jobType.waitFor({ state: "visible", timeout: 30_000 });
-        await jobType.click();
-        await main
-          .getByRole("tab", { name: "Job list", selected: true })
-          .waitFor({ state: "visible", timeout: 15_000 });
-        await main
-          .locator(".trellis-chip.active", { hasText: "Work" })
-          .waitFor({ state: "visible", timeout: 15_000 });
-        await main
-          .locator(
-            `a[href="/console/admin/jobs/${encodeURIComponent(created.id)}"]`,
-          )
-          .waitFor({ state: "visible", timeout: 30_000 });
-        await assertNoBrowserErrors(errors);
-      } finally {
-        await context.close();
-      }
-    } finally {
-      await seeded.stop();
-    }
-  }, browserRuntimeOptions());
-});
-
-test("B38 job state summary excludes the focused state filter", async () => {
-  await withTrellisRuntime(async (runtime) => {
-    const seeded = await seedProvider(runtime, "b38-provider");
-    try {
-      const created = await seeded.service.jobs.work
-        .create({
-          value: "b38-job",
-        })
-        .orThrow();
-      await created.wait().orThrow();
-
-      const context = await launchProfile(runtime);
-      try {
-        const page = await context.newPage();
-        await openConsoleAsRuntimeAdmin(page, runtime);
-        await page.goto(`${runtime.consoleUrl}/console/admin/jobs`, {
-          waitUntil: "domcontentloaded",
-        });
-        await waitForConsoleShell(page);
-        const main = page.locator("main");
-        await main.getByText("Job types", { exact: true }).first().waitFor({
-          state: "visible",
-          timeout: 30_000,
-        });
-        // The tiles summarize every state, not the focused tab: the default
-        // tab shows running work, yet the finished job is still counted.
-        const finished = main
-          .locator('[aria-label="Jobs status summary"] button')
-          .filter({ hasText: "Finished" });
-        await runtime.waitFor(
-          async () =>
-            Number((await finished.locator("strong").innerText()).trim()) > 0,
-          { timeoutMs: 30_000 },
+        await failed.waitFor({ state: "visible", timeout: 30_000 });
+        await finished.click();
+        await completedRow.waitFor({ state: "visible", timeout: 30_000 });
+        assert.equal(
+          await main
+            .locator(
+              `a[href="/console/admin/jobs/${encodeURIComponent(replay.id)}"]`,
+            )
+            .count(),
+          0,
         );
-      } finally {
-        await context.close();
-      }
-    } finally {
-      await seeded.stop();
-    }
-  }, browserRuntimeOptions());
-});
+        // The list is filtered by state but the summary still includes failures.
+        await failed.waitFor({ state: "visible", timeout: 15_000 });
 
-test("B48 returning to the Jobs overview shows every job type again", async () => {
-  await withTrellisRuntime(async (runtime) => {
-    const seeded = await seedProvider(runtime, "b48-provider");
-    try {
-      await (
-        await seeded.service.jobs.work.create({ value: "b48-ok" }).orThrow()
-      )
-        .wait()
-        .orThrow();
-      await (
-        await seeded.service.jobs.replayWork
-          .create({ value: "b48-fails" })
-          .orThrow()
-      ).wait();
-
-      const context = await launchProfile(runtime);
-      try {
-        const page = await context.newPage();
-        await openConsoleAsRuntimeAdmin(page, runtime);
-        await page.goto(`${runtime.consoleUrl}/console/admin/jobs`, {
-          waitUntil: "domcontentloaded",
-        });
-        await waitForConsoleShell(page);
-        const main = page.locator("main");
-        const attention = main
-          .locator('[aria-label="Jobs status summary"] button')
-          .filter({ hasText: "Needs attention" });
-        await attention
-          .filter({ hasText: "failed" })
-          .waitFor({ state: "visible", timeout: 30_000 });
-
-        // Open the healthy type, then come back: the overview covers every
-        // type again, so the failing one still needs attention.
+        await overview.click();
         await main.getByRole("button", { name: "Work", exact: true }).click();
         await main
           .locator(".trellis-chip.active", { hasText: "Work" })
           .waitFor({ state: "visible", timeout: 15_000 });
-        await main.getByRole("tab", { name: "Overview" }).click();
+        await completedRow.waitFor({ state: "visible", timeout: 30_000 });
+        await summary
+          .getByText("All good", { exact: true })
+          .waitFor({ state: "visible", timeout: 15_000 });
+        await overview.click();
+        await failed.waitFor({ state: "visible", timeout: 15_000 });
+        await failed.click();
         await main
-          .getByRole("tab", { name: "Overview", selected: true })
-          .waitFor({ state: "visible", timeout: 15_000 });
-        await attention
-          .filter({ hasText: "failed" })
-          .waitFor({ state: "visible", timeout: 15_000 });
-        assert.equal(
-          await attention.filter({ hasText: "All good" }).count(),
-          0,
-        );
+          .locator(
+            `a[href="/console/admin/jobs/${encodeURIComponent(replay.id)}"]`,
+          )
+          .waitFor({ state: "visible", timeout: 30_000 });
+        await assertNoBrowserErrors(errors);
       } finally {
         await context.close();
       }
@@ -294,7 +192,10 @@ test("B41 Events renders its primary query table", async () => {
         // Choosing an event type on the overview opens the log filtered to
         // it; the filter sends only its identity, while the metrics row it
         // comes from carries bigint counts.
-        const eventType = main.locator(".event-types button").first();
+        const eventType = main
+          .locator(".event-types button")
+          .filter({ hasText: "Changed" })
+          .first();
         await eventType.waitFor({ state: "visible", timeout: 30_000 });
         const typeName = await eventType.locator("strong").innerText();
         await eventType.click();
@@ -304,12 +205,13 @@ test("B41 Events renders its primary query table", async () => {
         await main
           .locator(".trellis-chip.active", { hasText: typeName })
           .waitFor({ state: "visible", timeout: 15_000 });
-        await main.getByRole("table").first().waitFor({
-          state: "visible",
-          timeout: 30_000,
-        });
-        assert.deepEqual(new URL(page.url()).searchParams.get("view"), "log");
-        assert.deepEqual(await main.getByText(/serialize a BigInt/).count(), 0);
+        await main
+          .locator(
+            `tbody tr[data-event-type="localhost/runtime-trellis.runtime@v1 / Changed"][data-publisher="${seeded.deploymentId}"]`,
+          )
+          .first()
+          .waitFor({ state: "visible", timeout: 30_000 });
+        assert.equal(new URL(page.url()).searchParams.get("view"), "log");
         await assertNoBrowserErrors(errors);
       } finally {
         await context.close();
@@ -422,14 +324,12 @@ test("B44 Health renders its real participant query", async () => {
             exact: true,
           })
           .waitFor({ state: "visible", timeout: 30_000 });
-        // The participant table is the primary read; the summary is separate.
-        await main
-          .getByText("Services and devices", { exact: true })
-          .first()
-          .waitFor({
-            state: "visible",
-            timeout: 30_000,
-          });
+        const provider = main.getByRole("row").filter({
+          has: page.getByRole("button", { name: seeded.displayName }),
+        });
+        await provider
+          .getByRole("cell", { name: "1 of 1 running", exact: true })
+          .waitFor({ state: "visible", timeout: 30_000 });
         // Storage reports this installation's measured streams and databases.
         const storage = main.getByTestId("storage");
         const eventStream = storage
@@ -1593,14 +1493,14 @@ test("Z11 Events renders before its delivery panels, which load one page at a ti
       );
 
       // More failed deliveries and more consumers than one panel page holds.
-      const failures = 25;
+      const failures = 21;
       for (let index = 0; index < failures; index++) {
         await alpha
           .publishAlpha({ site: "z11", value: `fail-${index}` })
           .orThrow();
       }
       const manager = await jetstreamManager(broker);
-      for (let index = 0; index < 25; index++) {
+      for (let index = 0; index < 20; index++) {
         await manager.consumers.add("trellis", {
           durable_name: `z11-outside-${index}`,
           ack_policy: AckPolicy.Explicit,

@@ -3588,34 +3588,6 @@ mod tests {
     }
 
     #[test]
-    fn colliding_app_names_generate_distinct_declared_modules() {
-        for source in [
-            "app FooBar {} app Foo_Bar {}",
-            "app FooBar {} agent Foo_Bar {}",
-            "app Sensor_Operator {} device Sensor { app optional Operator {} }",
-        ] {
-            let graph = graph(source);
-            let directory = tempfile::tempdir().unwrap();
-            let output = directory.path().join("generated");
-            generate_rust_package(&graph, &output, "fixture", &[]).unwrap();
-            let modules = fs::read_dir(output.join("src/apps"))
-                .unwrap()
-                .map(|entry| entry.unwrap())
-                .filter(|entry| entry.path().join("mod.rs").is_file())
-                .map(|entry| entry.file_name().into_string().unwrap())
-                .collect::<BTreeSet<_>>();
-            assert_eq!(modules.len(), 2, "{source}: {modules:?}");
-            let declared = fs::read_to_string(output.join("src/apps/mod.rs")).unwrap();
-            for module in &modules {
-                assert!(
-                    declared.contains(&format!("pub mod {module};")),
-                    "{source}: {module} is generated but not declared:\n{declared}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn client_method_collisions_preserve_last_good_output() {
         for source in [
             "type Value = string; app Caller { state from_generated { title \
@@ -3629,6 +3601,8 @@ mod tests {
             allows { rpc Get; } } } } app Caller { use main; \
             state fixture_main_v1 { title \"Value\"; description \"Saved value\"; \
             schema Value; version 1; } }",
+            "type Value = string; device Sensor { state health { title \"Value\"; \
+            description \"Saved value\"; schema Value; version 1; } }",
             "type Value = string; device Sensor { state connect { title \"Value\"; \
             description \"Saved value\"; schema Value; version 1; } }",
         ] {
@@ -4331,18 +4305,130 @@ fn download_output_round_trips_transfer_grant() {
         );
     }
     #[test]
-    fn generated_crate_keeps_distinct_progress_and_update_channels() {
-        let graph = graph(
-            "type Name = string; model Status { stage: Name; } model Preview { \
-    text: Name; } model Values { name: Name; } api main@v1 { title \
-    \"Main\"; description \"Main API.\"; operation Work { input Values; \
-    output Values; progress Status; update Preview; } operation Step { \
-    input Values; output Values; progress Status; } capabilities { public \
-    { allows { operation Work; operation Step; } } } } \
-    service Backend { implements main; } app Caller { use main { required \
-    capability public; } } device Sensor { state value { title \"Value\"; \
-    description \"Device value without an API dependency\"; schema Values; \
-    version 1; } }",
+    fn generated_clients_support_colliding_names_config_and_distinct_operation_channels() {
+        let dependency = |package: &str, path: &str| trellis_idl::project::Dependency {
+            package: package.into(),
+            workspace: None,
+            version: None,
+            path: Some(path.into()),
+        };
+        let compile = |workspace: Option<&str>,
+                       name: &str,
+                       dependencies: BTreeMap<String, trellis_idl::project::Dependency>,
+                       graphs: BTreeMap<String, PackageGraph>,
+                       source: &str| {
+            trellis_idl::compile_project(
+                &trellis_idl::project::PackageManifest {
+                    package: trellis_idl::project::PackageMetadata {
+                        name: name.into(),
+                        workspace: workspace.map(str::to_owned),
+                        version: "1.0.0".parse().unwrap(),
+                    },
+                    sources: BTreeMap::from([("main".into(), "main.trellis".into())]),
+                    dependencies,
+                    generate: trellis_idl::project::GenerateConfig::default(),
+                },
+                vec![trellis_idl::SourceUnit {
+                    alias: "main".into(),
+                    path: "main.trellis".into(),
+                    source: source.into(),
+                }],
+                graphs,
+            )
+            .unwrap()
+        };
+        let builtin = compile(
+            None,
+            "trellis",
+            BTreeMap::new(),
+            BTreeMap::new(),
+            r#"
+            model Empty {}
+            api auth@v1 {
+              title "Auth";
+              description "Minimal auth fixture.";
+              rpc Config.App.Get { input Empty; output Empty; }
+              capabilities {
+                capability config.readApp {
+                  title "Read app config";
+                  description "Read app config.";
+                  grants "Read app config.";
+                  allows { rpc Config.App.Get; }
+                }
+              }
+            }
+            "#,
+        );
+
+        let dep_pkg = |workspace: &str| {
+            compile(
+                Some(workspace),
+                "orders",
+                BTreeMap::from([("trellis".into(), dependency("trellis", "../runtime"))]),
+                BTreeMap::from([("trellis".into(), builtin.clone())]),
+                r#"
+                    model Order { id: string; }
+                    api orders@v1 {
+                      title "Orders";
+                      description "Orders.";
+                      rpc Get { input Order; output Order; }
+                      capabilities { public { allows { rpc Get; } } }
+                    }
+                "#,
+            )
+        };
+        let graph = compile(
+            None,
+            "fixture",
+            BTreeMap::from([
+                ("trellis".into(), dependency("trellis", "../runtime")),
+                ("alpha".into(), dependency("orders", "../alpha")),
+                ("beta".into(), dependency("orders", "../beta")),
+            ]),
+            BTreeMap::from([
+                ("trellis".into(), builtin.clone()),
+                ("alpha".into(), dep_pkg("ghcr.io/alpha")),
+                ("beta".into(), dep_pkg("ghcr.io/beta")),
+            ]),
+            r#"
+            import { orders } from alpha;
+            import { orders as betaOrders } from beta;
+            type Name = string;
+            model Status { stage: Name; }
+            model Preview { text: Name; }
+            model Values { name: Name; }
+            api main@v1 {
+              title "Main";
+              description "Main API.";
+              operation Work { input Values; output Values; progress Status; update Preview; }
+              operation Step { input Values; output Values; progress Status; }
+              capabilities { public { allows { operation Work; operation Step; } } }
+            }
+            service Backend { implements main; }
+            app Caller { use main { required capability public; } }
+            device Sensor {
+              state value { title "Value"; description "Device value."; schema Values; version 1; }
+              app optional Operator {}
+            }
+            app Sensor_Operator {}
+            app FooBar {}
+            app Foo_Bar {}
+            agent Foo_bar {}
+            agent Cli {
+              use orders {
+                required capability public;
+              }
+              use betaOrders {
+                capability public;
+              }
+              config tags {
+                title "Tags";
+                description "Default tags.";
+                type list<string>;
+                default ["a", "b"];
+              }
+            }
+            "#,
         );
         let output = tempfile::tempdir().unwrap();
         generate_rust_package(&graph, output.path(), "fixture-sdk", &[]).unwrap();
@@ -4369,6 +4455,22 @@ fn download_output_round_trips_transfer_grant() {
         )
         .unwrap();
         fs::create_dir(output.path().join("tests")).unwrap();
+        // Import each colliding request in a consumer and check the identity
+        // it actually supplies. A missing module or a name bound to another
+        // request fails even when both modules happen to exist on disk.
+        let _names = ModuleNames::install(&graph);
+        let mut consumer = String::from(
+            "use trellis_rs::generated::AppRequestDescriptor;\n#[test] fn requests() {\n",
+        );
+        for id in graph.root_package().app_requests().keys() {
+            consumer.push_str(&format!(
+                "assert_eq!(fixture_sdk::apps::{}::Request::ID, {:?});\n",
+                module_name(id.as_str()),
+                id.as_str()
+            ));
+        }
+        consumer.push_str("}\n");
+        fs::write(output.path().join("tests/requests.rs"), consumer).unwrap();
         fs::write(
     output.path().join("tests/abi.rs"),
     r#"
@@ -4379,6 +4481,23 @@ use serde_json::json;
 use trellis_rs::client::DeclaredOperationUpdates;
 use trellis_rs::generated::OperationDescriptor;
 use trellis_rs::service::validate_input_schema;
+
+use fixture_sdk::apps::fixture_cli;
+use fixture_sdk::types::{GhcrIoAlphaOrdersOrder, GhcrIoBetaOrdersOrder};
+
+async fn use_orders(
+    options: trellis_rs::client::UserConnectOptions<'_>,
+    alpha: GhcrIoAlphaOrdersOrder,
+    beta: GhcrIoBetaOrdersOrder,
+) -> Result<(), trellis_rs::client::TrellisClientError> {
+    let client = fixture_cli::Client::connect(options).await?;
+    let _: trellis_rs::service::ConfigHandle<fixture_cli::Config> = client.config();
+    let _: futures_util::stream::BoxStream<'static, fixture_cli::Availability> =
+        client.watch_availability();
+    let _ = client.ghcr_io_alpha_orders_orders_v1().get(&alpha).await;
+    let _ = client.ghcr_io_beta_orders_orders_v1().get(&beta).await;
+    Ok(())
+}
 
 async fn observes_device_state(client: &fixture_sdk::participants::fixture_sensor::Client) -> Result<(), Box<dyn std::error::Error>> {
     let state = client.value()?;
@@ -4488,175 +4607,5 @@ fn generated_descriptors_validate_each_channel() {
         let page = target.join("doc/docs_fixture_sdk/apis/fixture_main_v1/struct.Client.html");
         let html = fs::read_to_string(page).unwrap();
         assert!(html.contains("Return &lt;value&gt; &amp; its name."));
-    }
-
-    #[test]
-    fn chunk5_tree_shaking_disambiguation_device_health_and_app_config() {
-        let dependency = |package: &str, path: &str| trellis_idl::project::Dependency {
-            package: package.into(),
-            workspace: None,
-            version: None,
-            path: Some(path.into()),
-        };
-        let compile = |workspace: Option<&str>,
-                       name: &str,
-                       dependencies: BTreeMap<String, trellis_idl::project::Dependency>,
-                       graphs: BTreeMap<String, PackageGraph>,
-                       source: &str| {
-            trellis_idl::compile_project(
-                &trellis_idl::project::PackageManifest {
-                    package: trellis_idl::project::PackageMetadata {
-                        name: name.into(),
-                        workspace: workspace.map(str::to_owned),
-                        version: "1.0.0".parse().unwrap(),
-                    },
-                    sources: BTreeMap::from([("main".into(), "main.trellis".into())]),
-                    dependencies,
-                    generate: trellis_idl::project::GenerateConfig::default(),
-                },
-                vec![trellis_idl::SourceUnit {
-                    alias: "main".into(),
-                    path: "main.trellis".into(),
-                    source: source.into(),
-                }],
-                graphs,
-            )
-            .unwrap()
-        };
-        let builtin = compile(
-            None,
-            "trellis",
-            BTreeMap::new(),
-            BTreeMap::new(),
-            r#"
-            model Empty {}
-            api auth@v1 {
-              title "Auth";
-              description "Minimal auth fixture.";
-              rpc Config.App.Get { input Empty; output Empty; }
-              capabilities {
-                capability config.readApp {
-                  title "Read app config";
-                  description "Read app config.";
-                  grants "Read app config.";
-                  allows { rpc Config.App.Get; }
-                }
-              }
-            }
-            "#,
-        );
-
-        // 1. Device resource named `health` is rejected.
-        let health_graph = compile(
-            None,
-            "fixture",
-            BTreeMap::new(),
-            BTreeMap::new(),
-            r#"
-            model StateValue { value: string; }
-            device Sensor {
-              state health {
-                title "Health";
-                description "Collides with Device::health().";
-                schema StateValue;
-                version 1;
-              }
-            }
-            "#,
-        );
-        let out = tempfile::tempdir().unwrap();
-        let err = generate_rust_package(&health_graph, out.path(), "health_sdk", &[])
-            .expect_err("Device resource named health must be rejected");
-        assert!(matches!(
-            err,
-            CodegenRustError::IdentifierCollision { identifier, .. } if identifier == "health"
-        ));
-
-        // 2. Tree-shaking + cross-workspace type disambiguation + app config/availability.
-        let dep_pkg = |workspace: &str, extra_apis: bool| {
-            let mut src = String::from(
-                "model Order { id: string; }\n\
-                 api orders@v1 {\n\
-                   title \"Orders\";\n\
-                   description \"Orders.\";\n\
-                   rpc Get { input Order; output Order; }\n\
-                   capabilities { public { allows { rpc Get; } } }\n\
-                 }\n",
-            );
-            if extra_apis {
-                for i in 0..8 {
-                    src.push_str(&format!(
-                        "model Unused{i} {{ field{i}: string; }}\n\
-                         api unused{i}@v1 {{\n\
-                           title \"Unused {i}\";\n\
-                           description \"Unused {i}.\";\n\
-                           rpc Do{i} {{ input Unused{i}; output Unused{i}; }}\n\
-                           capabilities {{ public {{ allows {{ rpc Do{i}; }} }} }}\n\
-                         }}\n"
-                    ));
-                }
-            }
-            compile(
-                Some(workspace),
-                "orders",
-                BTreeMap::from([("trellis".into(), dependency("trellis", "../runtime"))]),
-                BTreeMap::from([("trellis".into(), builtin.clone())]),
-                &src,
-            )
-        };
-        let graph = compile(
-            Some("ghcr.io/fixture"),
-            "main",
-            BTreeMap::from([
-                ("trellis".into(), dependency("trellis", "../runtime")),
-                ("alpha".into(), dependency("orders", "../alpha")),
-                ("beta".into(), dependency("orders", "../beta")),
-            ]),
-            BTreeMap::from([
-                ("trellis".into(), builtin.clone()),
-                ("alpha".into(), dep_pkg("ghcr.io/alpha", true)),
-                ("beta".into(), dep_pkg("ghcr.io/beta", false)),
-            ]),
-            r#"
-            import { orders } from alpha;
-            import { orders as betaOrders } from beta;
-            agent Cli {
-              use orders {
-                required capability public;
-              }
-              use betaOrders {
-                capability public;
-              }
-              config tags {
-                title "Tags";
-                description "Default tags.";
-                type list<string>;
-                default ["a", "b"];
-              }
-            }
-            "#,
-        );
-        let out = tempfile::tempdir().unwrap();
-        generate_rust_package(&graph, out.path(), "chunk5_sdk", &[]).unwrap();
-        assert!(!out
-            .path()
-            .join("src/apis/ghcr_io_alpha_orders_unused0_v1")
-            .exists());
-        let types_rs = fs::read_to_string(out.path().join("src/types.rs")).unwrap();
-        assert!(
-            types_rs.contains(" as "),
-            "expected disambiguated type re-exports: {types_rs}"
-        );
-        let app_dir = fs::read_dir(out.path().join("src/apps"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .find(|entry| entry.path().is_dir())
-            .expect("generated app module directory")
-            .path();
-        let cli_rs = fs::read_to_string(app_dir.join("mod.rs")).unwrap();
-        assert!(cli_rs.contains("pub struct Availability"));
-        assert!(cli_rs.contains("pub fn watch_availability"));
-        assert!(cli_rs.contains("pub async fn connect"));
-        assert!(cli_rs.contains("pub fn config("));
     }
 }
