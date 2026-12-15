@@ -24,7 +24,8 @@ pub(super) fn register<P: ParticipantDescriptor>(
     oauth: Arc<super::OAuthEngine>,
 ) {
     macro_rules! route {
-        ($registration:ident, $context:ident, $input:ident, $store:ident, $actor:ident, $body:expr) => {{
+        ($registration:ident, $context:ident, $input:ident,
+         $store:ident, $actor:ident, $body:expr) => {{
             let store = store.clone();
             let oauth = oauth.clone();
             let operational = operational.clone();

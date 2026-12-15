@@ -331,8 +331,11 @@ impl Control {
             id.to_owned()
         };
         let request = json!({"subscriber":owner,"workspace":tid,"subscriptionId":id,"revision":(version+1).to_string(),"input":input,"filters":filters});
-        let mut proposal = json!({"mount":m.id,"api":m.api,"generation":m.generation,"native":mapping.api,"decision":decision,"url":destination.as_str(),
-             "key":key,"approval":approval,"request":request,"revision":self.revision});
+        let mut proposal = json!({
+            "mount": m.id, "api": m.api, "generation": m.generation, "native": mapping.api,
+            "decision": decision, "url": destination.as_str(),
+            "key": key, "approval": approval, "request": request, "revision": self.revision
+        });
         let result = self.workspace.decide(&proposal, false, &request).await?;
         let constraints = &result["constraints"];
         if result["allow"] != true || !validator.is_valid(constraints) {

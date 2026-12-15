@@ -659,7 +659,11 @@ impl Bridge {
             (id.into(), Some(location))
         };
         let snapshot = &mut value["snapshot"];
-        let mut body = json!({"id":id,"revision":snapshot["revision"].as_u64().ok_or(BAD_REPLY)?,"state":snapshot["state"].as_str().ok_or(BAD_REPLY)?});
+        let mut body = json!({
+            "id": id,
+            "revision": snapshot["revision"].as_u64().ok_or(BAD_REPLY)?,
+            "state": snapshot["state"].as_str().ok_or(BAD_REPLY)?
+        });
         if let Some(output) = snapshot.get_mut("output") {
             body["output"] = matched.output(output.take()).map_err(|_| BAD_REPLY)?;
         }

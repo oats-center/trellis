@@ -60,8 +60,12 @@ impl Manager {
                 AND ($4::jsonb ? a.capability_id)
                 AND (c.grants<>$4->a.capability_id->>'grants' OR to_jsonb(c.managed_hooks)<>$4->a.capability_id->'hooks')
              ORDER BY a.record_id FETCH FIRST 51 ROWS WITH TIES")
-            .bind(tid).bind(catalog::api_tenant_id(tid,api)).bind(api).bind(serde_json::Value::Object(meanings))
-            .bind(crate::clock::unix_now()).bind(input.after.map(|id|id.to_string()).unwrap_or_default())
+            .bind(tid)
+            .bind(catalog::api_tenant_id(tid, api))
+            .bind(api)
+            .bind(serde_json::Value::Object(meanings))
+            .bind(crate::clock::unix_now())
+            .bind(input.after.map(|id| id.to_string()).unwrap_or_default())
             .fetch_all(&mut *conn).await?;
         let mut records = Vec::new();
         let mut next = None;

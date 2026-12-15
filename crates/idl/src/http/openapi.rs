@@ -106,7 +106,10 @@ impl HttpApi {
         let authenticated = json!([{"bearer":[]}]);
         for ((verb, path), route) in &self.routes {
             let (input, output, progress) = route.types(graph)?;
-            let mut operation = json!({"security":authenticated,"responses":{"default":error},"x-trellis-api":route.api.as_str(),"x-trellis-action":route.action.name});
+            let mut operation = json!({
+                "security": authenticated, "responses": {"default": error},
+                "x-trellis-api": route.api.as_str(), "x-trellis-action": route.action.name
+            });
             if route.anonymous {
                 operation["security"] = json!([{},{"bearer":[]}]);
             }
@@ -122,9 +125,17 @@ impl HttpApi {
                 if capture || matches!(verb.as_str(), "get" | "delete") {
                     if matches!(field.ty, TypeExpression::CursorQuery) {
                         parameters.push(json!({"in":"query","name":"cursor","schema":{"type":"string","minLength":1}}));
-                        parameters.push(json!({"in":"query","name":"limit","schema":{"type":"integer","minimum":1,"maximum":9007199254740991_i64}}));
+                        parameters.push(json!({
+                            "in": "query", "name": "limit",
+                            "schema": {
+                                "type": "integer", "minimum": 1, "maximum": 9007199254740991_i64
+                            }
+                        }));
                     } else {
-                        parameters.push(json!({"in":if capture{"path"}else{"query"},"name":name,"required":!field.optional,"schema":schemas.url(&field.ty)?}));
+                        parameters.push(json!({
+                            "in": if capture { "path" } else { "query" },
+                            "name": name, "required": !field.optional, "schema": schemas.url(&field.ty)?
+                        }));
                     }
                 } else {
                     properties.insert(name.clone(), schemas.expr(&field.ty)?);
@@ -181,7 +192,16 @@ impl HttpApi {
                 &mut paths["/_trellis/operations/{service}/{operation}/{deploymentId}/{id}"];
             controls["parameters"] = json!(params);
             for method in ["get", "delete"] {
-                controls[method] = json!({"security":authenticated,"responses":{"200":{"description":"Operation snapshot","content":{"application/json":{"schema":{"anyOf":snapshots}}}},"default":error}});
+                controls[method] = json!({
+                    "security": authenticated,
+                    "responses": {
+                        "200": {
+                            "description": "Operation snapshot",
+                            "content": {"application/json": {"schema": {"anyOf": snapshots}}}
+                        },
+                        "default": error
+                    }
+                });
             }
         }
         for (name, hook) in &self.hooks {
@@ -224,7 +244,14 @@ impl HttpApi {
             }
             let filter_schema =
                 json!({"type":"object","properties":filters,"additionalProperties":false});
-            hooks[name] = json!({"post":{"x-trellis-filters":filter_schema,"requestBody":{"required":true,"content":{"application/json":{"schema":schemas.named(payload)?}}},"responses":{"2XX":{"description":"Durably accepted"}}}});
+            hooks[name] = json!({"post": {
+                "x-trellis-filters": filter_schema,
+                "requestBody": {
+                    "required": true,
+                    "content": {"application/json": {"schema": schemas.named(payload)?}}
+                },
+                "responses": {"2XX": {"description": "Durably accepted"}}
+            }});
             if let Some(customer) = customer {
                 let collection = format!("/_trellis/hooks/{name}/subscriptions");
                 for (verb, suffix, status) in [
@@ -241,7 +268,15 @@ impl HttpApi {
                         op["parameters"] = json!([{"name":"id","in":"path","required":true,"schema":{"type":"string","pattern":"^HS[0-7][0-9A-HJKMNP-TV-Z]{25}$"}}]);
                     }
                     if verb == "put" || (verb == "post" && suffix.is_empty()) {
-                        let mut schema = json!({"type":"object","additionalProperties":false,"properties":{"url":{"type":"string","format":"uri"},"input":schemas.named(&customer.input)?,"filters":filter_schema},"required":["url","input"]});
+                        let mut schema = json!({
+                            "type": "object", "additionalProperties": false,
+                            "properties": {
+                                "url": {"type": "string", "format": "uri"},
+                                "input": schemas.named(&customer.input)?,
+                                "filters": filter_schema
+                            },
+                            "required": ["url", "input"]
+                        });
                         if verb == "put" {
                             schema["properties"]["revision"] =
                                 json!({"type":"integer","minimum":1});
@@ -253,9 +288,28 @@ impl HttpApi {
                 }
             }
         }
-        schemas.definitions.insert("TrellisError".into(),json!({"type":"object","required":["code","message","requestId"],"properties":{"code":{"type":"string"},"message":{"type":"string"},"requestId":{"type":"string"}}}));
-        Ok(
-            json!({"openapi":"3.1.0","info":{"title":self.title,"description":self.description,"version":self.major.to_string()},"paths":paths,"webhooks":hooks,"components":{"securitySchemes":{"bearer":{"type":"http","scheme":"bearer"}},"schemas":schemas.definitions}}),
-        )
+        schemas.definitions.insert(
+            "TrellisError".into(),
+            json!({
+                "type": "object", "required": ["code", "message", "requestId"],
+                "properties": {
+                    "code": {"type": "string"},
+                    "message": {"type": "string"},
+                    "requestId": {"type": "string"}
+                }
+            }),
+        );
+        Ok(json!({
+            "openapi": "3.1.0",
+            "info": {
+                "title": self.title, "description": self.description,
+                "version": self.major.to_string()
+            },
+            "paths": paths, "webhooks": hooks,
+            "components": {
+                "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
+                "schemas": schemas.definitions
+            }
+        }))
     }
 }

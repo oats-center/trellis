@@ -32,7 +32,10 @@ pub(super) fn register<P: ParticipantDescriptor>(
                 let (store,nats,oauth)=(store.clone(),nats.clone(),oauth.clone());
                 async move {
                     let actor=caller(&$ctx,Some(MANAGE)).map_err(rpc_error)?;
-                    let $target=resolve_operator_tenant(&store,&oauth,&nats,&actor,$i.tenant_id.as_ref().map(|v|v.as_str()),MANAGE).await.map_err(rpc_error)?;
+                    let $target = resolve_operator_tenant(
+                        &store, &oauth, &nats, &actor,
+                        $i.tenant_id.as_ref().map(|v| v.as_str()), MANAGE
+                    ).await.map_err(rpc_error)?;
                     let result:Result<_,AuthError>=async $code.await;
                     result.map_err(rpc_error)
                 }

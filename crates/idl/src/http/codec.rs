@@ -98,7 +98,8 @@ impl PreparedHttpApi {
         })
     }
 
-    /// Match an uppercase HTTP method and the raw path after the mount, including its leading slash.
+    /// Match an uppercase HTTP method and the raw path after the mount,
+    /// including its leading slash.
     pub fn select(&self, method: &str, raw: &str) -> Result<MatchedRoute<'_>, BindError> {
         let mut path = String::with_capacity(raw.len());
         for part in raw.strip_prefix('/').ok_or(BindError::Invalid)?.split('/') {

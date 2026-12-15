@@ -71,18 +71,25 @@ pub(super) fn register<P: ParticipantDescriptor>(
     store: Arc<Store>,
 ) {
     macro_rules! register {
-        ($rpc:ident, $context:ident, $input:ident, $store:ident, $manager:ident, $machine:expr, $body:block) => {{
+        ($rpc:ident, $context:ident, $input:ident, $store:ident,
+         $manager:ident, $machine:expr, $body:block) => {{
             let store=store.clone();
             provider.$rpc(move |$context,$input|{
                 let $store=store.clone();
                 async move {
                     let machine=$machine;
                     let actor=caller(&$context,machine.then_some(ADMIN)).map_err(rpc_error)?;
-                    let request=$context.request().verified_request().ok_or_else(||rpc_error(AuthError::Denied))?;
-                    if request.caller().login_session_id.is_none() || (!machine && !request.caller().holds(PERSONAL)){
+                    let request = $context.request().verified_request()
+                        .ok_or_else(|| rpc_error(AuthError::Denied))?;
+                    if request.caller().login_session_id.is_none()
+                        || (!machine && !request.caller().holds(PERSONAL)) {
                         return Err(rpc_error(AuthError::Denied));
                     }
-                    let $manager=Manager{actor,machine,tenant:$input.tenant_id.as_ref().map_or(DEFAULT_TENANT_ID,|t|t.as_str()).to_owned()};
+                    let $manager = Manager {
+                        actor, machine,
+                        tenant: $input.tenant_id.as_ref()
+                            .map_or(DEFAULT_TENANT_ID, |t| t.as_str()).to_owned()
+                    };
                     let result:Result<_,AuthError>=async $body.await;
                     result.map_err(rpc_error)
                 }
