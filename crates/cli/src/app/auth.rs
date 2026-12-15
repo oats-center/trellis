@@ -3137,6 +3137,7 @@ async fn issuers_revoke_command(
 pub(super) async fn http(command: HttpCommand) -> miette::Result<()> {
     use HttpCommand::*;
     let update = matches!(command, Update(_));
+    let preview = matches!(command, Preview { .. });
     let (_, connected) = connect_authenticated_cli_client().await?;
     let auth = trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected)
         .trellis_auth_v1();
@@ -3145,15 +3146,37 @@ pub(super) async fn http(command: HttpCommand) -> miette::Result<()> {
         let root = input.root.canonicalize().into_diagnostic()?;
         let manifest = crate::project::read_manifest(&root.join("trellis.toml"))?;
         let graph = crate::package::compile_project(&root, &manifest)?;
-        let api = graph
-            .root_package()
-            .http_apis()
-            .values()
-            .find(|a| a.name == input.api || a.identity.as_str() == input.api)
-            .ok_or_else(|| miette::miette!("unknown HTTP declaration {}", input.api))?;
-        Ok(
-            json!({"apiId":api.identity.as_str(),"packageEvidence":trellis_idl::package_evidence(&graph)?}),
-        )
+        // Consent is activated against the native API, even when the
+        // operator looks it up by the HTTP surface they reviewed.
+        let api = if preview
+            && graph
+                .packages()
+                .values()
+                .any(|p| p.apis().keys().any(|id| id.as_str() == input.api))
+        {
+            input.api.as_str()
+        } else {
+            let declaration = crate::package::http_declaration(&graph, &input.api)?;
+            if preview {
+                let mut targets = declaration
+                    .routes
+                    .values()
+                    .map(|r| r.api.as_str())
+                    .chain(declaration.hooks.values().map(|h| h.api.as_str()));
+                let target = targets
+                    .next()
+                    .ok_or_else(|| miette::miette!("No native API for {}", input.api))?;
+                miette::ensure!(
+                    targets.all(|api| api == target),
+                    "{} targets multiple native APIs. Specify the native API ID to preview.",
+                    input.api
+                );
+                target
+            } else {
+                declaration.identity.as_str()
+            }
+        };
+        Ok(json!({"apiId":api,"packageEvidence":trellis_idl::package_evidence(&graph)?}))
     };
     macro_rules! call {
         ($method:ident,$args:expr) => {{
@@ -3214,14 +3237,12 @@ pub(super) async fn http(command: HttpCommand) -> miette::Result<()> {
         List { after } => call!(http_apis_list, json!({"after":after})),
         Review(input) => call!(http_apis_review, source(input)?),
         Preview {
-            source,
+            source: input,
             after,
             approve,
         } => {
-            let root = source.root.canonicalize().into_diagnostic()?;
-            let manifest = crate::project::read_manifest(&root.join("trellis.toml"))?;
-            let graph = crate::package::compile_project(&root, &manifest)?;
-            let review = json!({"apiId":source.api,"packageEvidence":trellis_idl::package_evidence(&graph)?,"after":after});
+            let mut review = source(input)?;
+            review["after"] = json!(after);
             if approve.is_empty() {
                 call!(http_keys_preview, review)
             } else {

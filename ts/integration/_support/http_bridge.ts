@@ -127,9 +127,9 @@ http Alternate@v1 {
       startsEnabled: true,
       idempotencyKey: idempotency(),
     });
-    return { path, publication };
+    return { path, publication, openapi: review.openapi };
   };
-  const { path, publication } = await install("Partner", "demo");
+  const { path, publication, openapi } = await install("Partner", "demo");
   assert.equal((await exchange(path)).status, 401);
   const issueAccount = async (name: string) => {
     const { accountId: serviceAccountId, revision: accountRevision } =
@@ -173,6 +173,7 @@ http Alternate@v1 {
     issueAccount,
     path,
     publication,
+    openapi,
     ...(await issueAccount("Importer")),
   };
 }

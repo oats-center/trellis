@@ -128,7 +128,10 @@ subscription survives while its own approval and the owner's current
 rights remain valid. Show associated subscriptions during key revocation
 and allow the operator to disable them. Suspending the owner, withdrawing
 the hook grant or losing the approved consent revision stops dispatch.
-Require fresh approval before resuming a suspended export.
+If a delivery observes an expired grant, suspend the destination and cancel
+its pending deliveries in the same transaction. Release their reserved count
+and bytes even when no other destination remains active. Require fresh
+approval before resuming a suspended export.
 
 ## Replacing a subscription
 

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { newId } from "@oatscenter/trellis";
   import { apis } from "$lib/trellis-apis";
   import { getTrellis } from "$lib/trellis";
@@ -22,6 +22,7 @@
   const client = getTrellis();
   const auth = getConsoleAuthority();
   const scope = new RequestScope("HTTP access");
+  const ownerScope = new RequestScope("Key owners");
   const tabs = $derived(
     [
       { name: "Keys", rpc: "httpKeysList" },
@@ -36,8 +37,13 @@
     page: apis.auth.HttpKeysPreviewOutput;
   }>();
   let selections = $state<string[]>([]);
-  let tab = $state("");
+  let chosenTab = $state("");
+  const tab = $derived(chosenTab || tabs[0]?.name || "");
   let accounts = $state.raw<Account[]>([]);
+  let owners = $state.raw<Account[]>([]);
+  let ownerError = $state("");
+  let pickerError = $state("");
+  let picking = $state(false);
   let keys = $state.raw<Key[]>([]);
   let approvals = $state.raw<Approval[]>([]);
   let installations = $state.raw<Installation[]>([]);
@@ -70,7 +76,7 @@
   let history = $state<(string | undefined)[]>([]);
   let next = $state<string>();
   let draft = $state(false);
-  const account = $derived(accounts.find((a) => a.accountId === owner));
+  const account = $derived(owners.find((a) => a.accountId === owner));
   const selected = $derived(installations.find((a) => a.apiId === apiId));
   const idempotency = () => newId("idempotencyKey");
 
@@ -78,7 +84,9 @@
     after
       ? apis.auth.API.actions["rpc:HttpKeys.List"].input.decode({ after }).after
       : undefined;
-  async function load(reset = false) {
+  async function load(reset = false, refreshOwners = false) {
+    picking = false;
+    pickerError = "";
     if (reset) {
       cursor = undefined;
       impact = undefined;
@@ -102,36 +110,33 @@
     next = undefined;
     try {
       if (target === "Keys") {
-        const [list, rights, machines, apis] = await Promise.all([
-          client
-            .httpKeysList({ serviceAccountId, after: cursorId(after) })
-            .orThrow(),
-          allPages(async (after) => {
-            const r = await client
-              .httpKeysScope({ serviceAccountId, after })
-              .orThrow();
-            return { items: r.capabilities, next: r.next };
-          }),
+        if (
+          (refreshOwners || !owners.length) &&
           canPerform(auth.authority, "serviceAccountsList")
-            ? allPages(async (after) => {
-                const r = await client
-                  .serviceAccountsList({ after: cursorId(after) })
-                  .orThrow();
-                return { items: r.accounts, next: r.next };
-              })
-            : [],
-          canPerform(auth.authority, "httpApisList")
-            ? allPages(async (after) => {
-                const r = await client.httpApisList({ after }).orThrow();
-                return { items: r.installations, next: r.next };
-              })
-            : [],
-        ]);
+        ) {
+          const request = ownerScope.begin();
+          ownerError = "";
+          void allPages(async (after) => {
+            const r = await client
+              .serviceAccountsList({ after: cursorId(after) })
+              .orThrow();
+            return { items: r.accounts, next: r.next };
+          }).then(
+            (rows) => {
+              if (ownerScope.isCurrent(request)) owners = rows;
+            },
+            () => {
+              if (ownerScope.isCurrent(request))
+                ownerError =
+                  "Couldn’t load service accounts. Refresh to try again.";
+            },
+          );
+        }
+        const list = await client
+          .httpKeysList({ serviceAccountId, after: cursorId(after) })
+          .orThrow();
         if (!scope.isCurrent(token)) return;
-        accounts = machines;
         keys = list.keys;
-        approvals = rights;
-        installations = apis;
         next = list.next;
       } else if (target === "Published APIs") {
         const r = await client.httpApisList({ after }).orThrow();
@@ -195,6 +200,49 @@
       if (after) seen.push(after);
     } while (after);
     return rows;
+  }
+  async function openKey(item?: Key) {
+    const token = scope.begin();
+    picking = true;
+    pickerError = "";
+    const serviceAccountId = owner || undefined;
+    try {
+      const [rights, apis] = await Promise.all([
+        allPages(async (after) => {
+          const r = await client
+            .httpKeysScope({ serviceAccountId, after })
+            .orThrow();
+          return { items: r.capabilities, next: r.next };
+        }),
+        !item && canPerform(auth.authority, "httpApisList")
+          ? allPages(async (after) => {
+              const r = await client.httpApisList({ after }).orThrow();
+              return { items: r.installations, next: r.next };
+            })
+          : [],
+      ]);
+      if (!scope.isCurrent(token)) return;
+      key = item;
+      approvals = rights;
+      installations = apis;
+      grants = rights.filter((a) =>
+        item?.approvals.some(
+          (old) =>
+            old.capabilityId === a.capabilityId &&
+            old.consentRevision === a.consentRevision &&
+            old.identityGeneration === a.identityGeneration,
+        ),
+      );
+      name = "";
+      apiId = "";
+      draft = true;
+    } catch {
+      if (scope.isCurrent(token))
+        pickerError =
+          "Couldn’t load key permissions or APIs. Try opening the form again.";
+    } finally {
+      if (scope.settle(token)) picking = false;
+    }
   }
   async function change(action: () => Promise<unknown>, question?: string) {
     if (busy || loading || (question && !confirm(question))) return;
@@ -295,10 +343,14 @@
       busy = false;
     }
   }
-  onMount(() => {
-    tab = tabs[0]?.name ?? "";
-    if (tab) void load(true);
-    return () => scope.dispose();
+  $effect(() => {
+    // Fetch when the first permitted tab appears or the selected tab changes.
+    // Pagination and owner changes issue their own requests.
+    if (tab) untrack(() => void load(true, true));
+  });
+  onDestroy(() => {
+    ownerScope.dispose();
+    scope.dispose();
   });
 </script>
 
@@ -332,16 +384,16 @@
           ]}
           aria-pressed={item.name === tab}
           onclick={() => {
-            tab = item.name;
+            if (tab === item.name) return;
+            chosenTab = item.name;
             receiver = undefined;
             owner = "";
-            void load(true);
           }}>{item.name}</button
         >
       {/each}
     </div>
     {#if error}<Notice variant="error">{error}</Notice>{/if}
-    {#if loading}<LoadingState label="Loading HTTP access" />
+    {#if !tab || loading}<LoadingState label="Loading HTTP access" />
     {:else if draft}
       <form
         class="trellis-section max-w-2xl space-y-4 p-5"
@@ -621,16 +673,22 @@
           {/if}
         </details>
       {/if}
+      {#if tab === "Keys"}
+        {#if ownerError}<Notice variant="warning">{ownerError}</Notice>{/if}
+        {#if pickerError}<Notice variant="warning">{pickerError}</Notice>{/if}
+        {#if picking}<LoadingState label="Loading key permissions" />{/if}
+      {/if}
       <div class="flex flex-wrap items-center gap-3">
-        {#if tab === "Keys" && accounts.length}
+        {#if tab === "Keys" && (owners.length || owner)}
           <select
             aria-label="Key owner"
             class="select w-full sm:max-w-xs"
             bind:value={owner}
             onchange={() => void load(true)}
           >
-            <option value="">My account</option
-            >{#each accounts as a (a.accountId)}<option value={a.accountId}
+            <option value="">My account</option>{#if owner && !account}<option
+                value={owner}>Unavailable account</option
+              >{/if}{#each owners as a (a.accountId)}<option value={a.accountId}
                 >{a.name}</option
               >{/each}
           </select>
@@ -647,8 +705,9 @@
         {:else}
           <button
             class="btn btn-primary"
-            disabled={!!owner && !account?.enabled}
+            disabled={picking || (!!owner && !account?.enabled)}
             onclick={() => {
+              if (tab === "Keys") return void openKey();
               apiId = "";
               segment = "";
               name = "";
@@ -665,7 +724,7 @@
                   : "New system webhook"}</button
           >
         {/if}
-        <button class="btn btn-ghost" onclick={() => void load()}
+        <button class="btn btn-ghost" onclick={() => void load(false, true)}
           >Refresh</button
         >
       </div>
@@ -699,18 +758,8 @@
               {#if !item.revoked}<div class="mt-3 flex flex-wrap gap-2">
                   <button
                     class="btn btn-outline btn-sm"
-                    onclick={() => {
-                      key = item;
-                      grants = approvals.filter((a) =>
-                        item.approvals.some(
-                          (old) =>
-                            old.capabilityId === a.capabilityId &&
-                            old.consentRevision === a.consentRevision &&
-                            old.identityGeneration === a.identityGeneration,
-                        ),
-                      );
-                      draft = true;
-                    }}>Review access</button
+                    disabled={picking}
+                    onclick={() => void openKey(item)}>Review access</button
                   >
                   <button
                     class="btn btn-outline btn-sm"

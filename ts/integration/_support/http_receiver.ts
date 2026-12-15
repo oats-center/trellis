@@ -14,6 +14,15 @@ import { types } from "../../packages/trellis-testkit/trellis/index.js";
 import { generateSessionSeed } from "../../packages/trellis-testkit/src/auth/random.ts";
 import { apps } from "../../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { publish, rustProvider, startReplica } from "./http_bridge.ts";
+import {
+  compileSchema,
+  isJsonSchema,
+  type JsonSchema,
+} from "json-schema-library";
+import {
+  execPostgresSql,
+  queryPostgresJson,
+} from "../../packages/trellis-testkit/src/postgres.ts";
 import { z } from "zod";
 
 test("resumed HTTP work stays scoped to its owner and workspace through delivery retries and mount rollback", async () => {
@@ -22,6 +31,7 @@ test("resumed HTTP work stays scoped to its owner and workspace through delivery
   const attempts: number[] = [];
   const messages: Buffer[] = [];
   const system: Buffer[] = [];
+  let unavailable = 0;
   let challenges = 0;
   let previousChallenge: Buffer | undefined;
   const replacement: string[] = [];
@@ -43,6 +53,7 @@ test("resumed HTTP work stays scoped to its owner and workspace through delivery
         previousChallenge = body;
         res.writeHead(200).end(challenges === 1 ? "{}" : reply);
       } else if (req.url === "/unavailable") {
+        unavailable++;
         res.writeHead(503).end();
       } else if (req.url === "/replacement") {
         replacement.push(JSON.parse(body.toString()).value);
@@ -91,6 +102,7 @@ test("resumed HTTP work stays scoped to its owner and workspace through delivery
           issued,
           exchange,
           publication,
+          openapi,
           serviceAccountId,
           accountRevision,
           issueAccount,
@@ -170,7 +182,7 @@ test("resumed HTTP work stays scoped to its owner and workspace through delivery
           }),
         );
         const destination = "https://192.52.193.1";
-        await runtime.callAdminRpc("authHttpHooksCreate", {
+        const systemHook = await runtime.callAdminRpc("authHttpHooksCreate", {
           apiId: publication.apiId,
           generation: publication.generation,
           revision: publication.revision,
@@ -181,6 +193,33 @@ test("resumed HTTP work stays scoped to its owner and workspace through delivery
           idempotencyKey: idempotency(),
         });
         const path = "/api/demo/_trellis/hooks/Mine/subscriptions";
+        assert(isJsonSchema(openapi));
+        const document: JsonSchema = openapi;
+        const validate = (
+          suffix: string,
+          verb: string,
+          response: Awaited<ReturnType<typeof exchange>>,
+        ) => {
+          const route = "/_trellis/hooks/Mine/subscriptions" + suffix;
+          const description =
+            document.paths[route][verb].responses[response.status];
+          if (response.status === 204) {
+            assert.equal(response.body, "");
+            assert.equal(description.content, undefined);
+            return;
+          }
+          const schema = compileSchema(
+            {
+              ...description.content["application/json"].schema,
+              components: document.components,
+            },
+            { throwOnInvalidRef: true },
+          );
+          const value = JSON.parse(response.body);
+          assert.deepEqual(schema.validate(value).errors, []);
+          assert(!schema.validate({}).valid);
+          return value;
+        };
         const proposal = {
           url: destination + "/events",
           input: { value: "match" },
@@ -194,8 +233,10 @@ test("resumed HTTP work stays scoped to its owner and workspace through delivery
         assert.equal(denied.status, 403, denied.body);
         const created = await exchange(path, secret, "POST", proposal);
         assert.equal(created.status, 202, created.body);
-        const { subscriptionId, statusUrl: subscription } = JSON.parse(
-          created.body,
+        const { subscriptionId, statusUrl: subscription } = validate(
+          "",
+          "post",
+          created,
         );
         // Pace customer management calls at the documented ten per second,
         // including status reads while a challenge is pending.
@@ -217,9 +258,21 @@ test("resumed HTTP work stays scoped to its owner and workspace through delivery
         };
         const status = async () => (await record()).status;
         await runtime.waitFor(async () => (await status()) === "failed");
-        assert.equal((await manage("POST", {}, "/verify")).status, 202);
+        const verifying = await manage("POST", {}, "/verify");
+        assert.equal(verifying.status, 202);
+        validate("/{id}/verify", "post", verifying);
         await runtime.waitFor(async () => (await status()) === "verified");
         assert.equal(challenges, 2);
+        const listed = await exchange(path, secret, "GET");
+        assert.equal(listed.status, 200);
+        const detail = await manage("GET");
+        assert.equal(detail.status, 200);
+        assert.deepEqual(validate("", "get", listed).items, [
+          validate("/{id}", "get", detail),
+        ]);
+        const rotation = await manage("POST", {}, "/rotate");
+        assert.equal(rotation.status, 200);
+        validate("/{id}/rotate", "post", rotation);
         await staged.publishChanged({ value: "staging" }).orThrow();
         await service.publishChanged({ value: "other" }).orThrow();
         const before = await native.echo({ value: "before" }).orThrow();
@@ -326,6 +379,7 @@ test("resumed HTTP work stays scoped to its owner and workspace through delivery
             revision: (await record()).revision,
           });
           assert.equal(updated.status, 202, updated.body);
+          validate("/{id}", "put", updated);
         };
         await change("/unavailable", {});
         await runtime.waitFor(async () => (await status()) === "failed");
@@ -375,7 +429,68 @@ test("resumed HTTP work stays scoped to its owner and workspace through delivery
           idempotencyKey: idempotency(),
         });
         assert.equal(await status(), "suspended");
-        assert.equal((await manage("DELETE")).status, 204);
+        const deleted = await manage("DELETE");
+        assert.equal(deleted.status, 204);
+        validate("/{id}", "delete", deleted);
+
+        // Leave exactly one destination. Queue more retries than its two
+        // concurrent claims and expire its grant with just one retry due.
+        await runtime.callAdminRpc("authHttpHooksDisable", {
+          subscriptionId: systemHook.subscriptionId,
+          expectedRevision: systemHook.revision,
+          idempotencyKey: idempotency(),
+        });
+        const last = await exchange(path, secret, "POST", {
+          url: destination + "/unavailable",
+          input: { value: "wider" },
+        });
+        assert.equal(last.status, 202, last.body);
+        const lastId = JSON.parse(last.body).subscriptionId;
+        const hooks = async () =>
+          (await runtime.callAdminRpc("authHttpHooksList", {})).items.find(
+            (h) => h.subscriptionId === lastId,
+          );
+        await runtime.waitFor(async () => (await hooks())?.active);
+        for (const value of ["one", "two", "three", "four"])
+          await service.publishChanged({ value }).orThrow();
+        const backlog = async () =>
+          (
+            await runtime.callAdminRpc("authHttpHooksDeliveries", {
+              subscriptionId: lastId,
+            })
+          ).items;
+        await runtime.waitFor(
+          async () =>
+            (await backlog()).filter(
+              (d) => d.state === "pending" && d.lastStatus === 503,
+            ).length === 4,
+        );
+        const pressure = async () =>
+          (
+            await queryPostgresJson<{ pending: number; bytes: number }>(
+              runtime.postgresUrl,
+              `SELECT pending,bytes FROM trellis_platform.hook_pressure JOIN trellis_platform.hook_destinations USING(tenant_id)
+           WHERE subscription_id='${lastId}'`,
+            )
+          )[0];
+        assert((await pressure()).bytes > 0);
+        const beforeExpiry = unavailable;
+        await execPostgresSql(
+          runtime.postgresUrl,
+          `
+          UPDATE trellis_platform.direct_capabilities SET expires_at=extract(epoch FROM now())::bigint-1
+            WHERE principal_id='${serviceAccountId}' AND capability_id='localhost/http-provider.runtime.v1:changes.follow';
+          UPDATE trellis_platform.hook_deliveries SET available_at=extract(epoch FROM now())::bigint+
+            CASE WHEN delivery_id=(SELECT min(delivery_id) FROM trellis_platform.hook_deliveries WHERE subscription_id='${lastId}') THEN -1 ELSE 3600 END
+            WHERE subscription_id='${lastId}' AND state='pending'`,
+        );
+        await runtime.waitFor(async () => (await hooks())?.suspended);
+        assert.deepEqual(await pressure(), { pending: 0, bytes: 0 });
+        assert.equal(
+          (await backlog()).filter((d) => d.state === "cancelled").length,
+          4,
+        );
+        assert.equal(unavailable, beforeExpiry);
         assert.equal(
           (
             await runtime.callAdminRpc("authHttpMountsDisable", {

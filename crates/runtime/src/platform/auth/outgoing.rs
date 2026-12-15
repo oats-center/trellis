@@ -247,6 +247,29 @@ fn delivery(r: &sqlx::postgres::PgRow) -> Result<AuthHttpDelivery, AuthError> {
     })
 }
 
+/// The caller holds the destination lock, excluding new intake until commit.
+pub(super) async fn cancel_pending(
+    conn: &mut PgConnection,
+    tid: &str,
+    destination: &str,
+) -> Result<(), AuthError> {
+    let (count, bytes): (i32, i64) = sqlx::query_as(
+        "WITH cancelled AS (
+            UPDATE trellis_platform.hook_deliveries SET state='cancelled',lease_until=NULL
+            WHERE tenant_id=$1 AND subscription_id=$2 AND state='pending'
+            RETURNING octet_length(body) AS size
+        ) SELECT count(*)::integer,coalesce(sum(size),0) FROM cancelled",
+    )
+    .bind(tid)
+    .bind(destination)
+    .fetch_one(&mut *conn)
+    .await?;
+    if count > 0 {
+        reserve(conn, tid, -count, -bytes).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn reserve(
     conn: &mut PgConnection,
     tid: &str,
@@ -520,15 +543,7 @@ impl Change {
                     .fetch_optional(&mut *conn)
                     .await?
                     .ok_or_else(stale)?;
-                let (count, bytes): (i32, i64) = sqlx::query_as("WITH discarded AS (UPDATE trellis_platform.hook_deliveries SET state='cancelled'
-                     WHERE tenant_id=$1 AND subscription_id=$2 AND state='pending' RETURNING octet_length(body)
-                       AS size)
-                     SELECT count(*)::integer,COALESCE(sum(size),0) FROM discarded")
-                    .bind(tid)
-                    .bind(id)
-                    .fetch_one(&mut *conn)
-                    .await?;
-                reserve(conn, tid, -count, -bytes).await?;
+                cancel_pending(conn, tid, &id).await?;
                 Ok((i.subscription_id, version as u64))
             }
         }

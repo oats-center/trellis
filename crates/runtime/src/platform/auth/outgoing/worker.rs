@@ -92,14 +92,13 @@ pub(crate) async fn run(
                     }
                 }
             }
-            if !workers.is_empty() {
-                while sends.len() < 16 {
-                    let Some(row) = claim(&store).await? else {
-                        break;
-                    };
-                    let session = workspace.clone();
-                    sends.spawn(async move { send(&session, row).await });
-                }
+            // Recover earlier pending rows even after the last intake stopped.
+            while sends.len() < 16 {
+                let Some(row) = claim(&store).await? else {
+                    break;
+                };
+                let session = workspace.clone();
+                sends.spawn(async move { send(&session, row).await });
             }
             Ok::<(), AuthError>(())
         }
@@ -557,13 +556,27 @@ async fn send(workspace: &Workspace, row: sqlx::postgres::PgRow) -> Result<(), A
         let allowed = row.get::<Option<bool>, _>("allowed") == Some(true);
         let version: i64 = row.get("version");
         if !allowed || row.get::<bool, _>("suspended") {
-            sqlx::query("UPDATE trellis_platform.hook_destinations SET suspended=true
-                         WHERE tenant_id=$1 AND subscription_id=$2 AND version=$3 AND NOT suspended")
-                .bind(tid)
-                .bind(destination)
-                .bind(version)
-                .execute(store.pool())
-                .await?;
+            // Expiry need not produce an explicit grant change. Retire all
+            // retries under the same destination lock used by intake.
+            let mut tx = store.pool().begin().await?;
+            let stopped = sqlx::query(
+                "UPDATE trellis_platform.hook_destinations SET suspended=true,version=version+1,
+                     proposal=NULL,proposed_key=NULL,verifying=NULL,verify_due=NULL
+                 WHERE tenant_id=$1 AND subscription_id=$2 AND version=$3 AND disabled_at IS NULL
+                   AND (suspended OR NOT trellis_platform.hook_allowed(tenant_id,subscriber,customer,$4))",
+            )
+            .bind(tid)
+            .bind(destination)
+            .bind(version)
+            .bind(crate::clock::unix_now())
+            .execute(&mut *tx)
+            .await?;
+            if stopped.rows_affected() == 1 {
+                super::cancel_pending(&mut tx, tid, destination).await?;
+                tx.commit().await?;
+                return Ok(());
+            }
+            tx.commit().await?;
             skip = true;
         } else {
             let mut request = proposal["request"].clone();

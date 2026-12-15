@@ -1592,6 +1592,9 @@ An HTTP declaration such as http Partner@v1 { title "Partner"; description
 "Submit orders."; post "/orders" { rpc orders.Create; status 201; } }
 selects native actions from a locked package. Generate OpenAPI with trellis
 openapi Partner. Use trellis http review, install and mount separately.
+Before accepting native permission changes, run trellis http preview with
+the native API ID or a single-target HTTP declaration name. Repeat with
+--approve for each selected record against the same locked package.
 Upgrade providers before enabling a mount. Personal and service-account
 bearers select HTTP API generations and current approved grants. Never forward
 a bearer. Keep the returned Operation Location across key rotation.

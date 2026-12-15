@@ -204,6 +204,55 @@ impl HttpApi {
                 });
             }
         }
+        let subscription_id = json!({"type":"string","pattern":"^HS[0-7][0-9A-HJKMNP-TV-Z]{25}$"});
+        if self.hooks.values().any(|hook| hook.customer) {
+            let count = json!({"type":"integer","minimum":0});
+            let revision = json!({"type":"integer","minimum":1});
+            let secret = json!({"type":"string"});
+            schemas.definitions.insert("TrellisSubscription".into(), json!({
+                "type":"object",
+                "required":["subscriptionId","revision","url","active","status","pending","failed","cancelled"],
+                "properties":{
+                    "subscriptionId":subscription_id, "revision":revision,
+                    "url":{"type":"string","format":"uri"}, "active":{"type":"boolean"},
+                    "status":{"type":"string","enum":["pending","failed","verified","suspended","disabled"]},
+                    "pending":count,"failed":count,
+                    "cancelled":{"type":"object","additionalProperties":count}
+                }
+            }));
+            schemas.definitions.insert("TrellisSubscriptionPage".into(), json!({
+                "type":"object","required":["items","next"],
+                "properties":{
+                    "items":{"type":"array","items":{"$ref":"#/components/schemas/TrellisSubscription"}},
+                    "next":{"oneOf":[subscription_id,{"type":"null"}]}
+                }
+            }));
+            let mut accepted = json!({
+                "type":"object","required":["subscriptionId","revision","statusUrl"],
+                "properties":{"subscriptionId":subscription_id,"revision":revision,
+                    "statusUrl":{"type":"string","format":"uri-reference"}}
+            });
+            schemas
+                .definitions
+                .insert("TrellisSubscriptionVerification".into(), accepted.clone());
+            // Only a change of destination issues a new signing secret.
+            accepted["properties"]["signingSecret"] = secret.clone();
+            schemas
+                .definitions
+                .insert("TrellisSubscriptionUpdated".into(), accepted.clone());
+            accepted["required"] =
+                json!(["subscriptionId", "revision", "statusUrl", "signingSecret"]);
+            schemas
+                .definitions
+                .insert("TrellisSubscriptionCreated".into(), accepted);
+            schemas.definitions.insert(
+                "TrellisSubscriptionRotation".into(),
+                json!({
+                    "type":"object","required":["revision","signingSecret"],
+                    "properties":{"revision":revision,"signingSecret":secret}
+                }),
+            );
+        }
         for (name, hook) in &self.hooks {
             let api = graph
                 .api(&hook.api)
@@ -254,18 +303,36 @@ impl HttpApi {
             }});
             if let Some(customer) = customer {
                 let collection = format!("/_trellis/hooks/{name}/subscriptions");
-                for (verb, suffix, status) in [
-                    ("get", "", "200"),
-                    ("post", "", "202"),
-                    ("get", "/{id}", "200"),
-                    ("put", "/{id}", "202"),
-                    ("delete", "/{id}", "204"),
-                    ("post", "/{id}/verify", "202"),
-                    ("post", "/{id}/rotate", "200"),
+                for (verb, suffix, status, response) in [
+                    ("get", "", "200", Some("TrellisSubscriptionPage")),
+                    ("post", "", "202", Some("TrellisSubscriptionCreated")),
+                    ("get", "/{id}", "200", Some("TrellisSubscription")),
+                    ("put", "/{id}", "202", Some("TrellisSubscriptionUpdated")),
+                    ("delete", "/{id}", "204", None),
+                    (
+                        "post",
+                        "/{id}/verify",
+                        "202",
+                        Some("TrellisSubscriptionVerification"),
+                    ),
+                    (
+                        "post",
+                        "/{id}/rotate",
+                        "200",
+                        Some("TrellisSubscriptionRotation"),
+                    ),
                 ] {
                     let mut op = json!({"security":authenticated,"responses":{status:{"description":"Subscription control succeeded"},"default":error}});
+                    if let Some(component) = response {
+                        op["responses"][status]["content"] = json!({
+                            "application/json":{"schema":{"$ref":format!("#/components/schemas/{component}")}}
+                        });
+                    }
                     if !suffix.is_empty() {
-                        op["parameters"] = json!([{"name":"id","in":"path","required":true,"schema":{"type":"string","pattern":"^HS[0-7][0-9A-HJKMNP-TV-Z]{25}$"}}]);
+                        op["parameters"] = json!([{"name":"id","in":"path","required":true,"schema":subscription_id}]);
+                    } else if verb == "get" {
+                        op["parameters"] =
+                            json!([{"name":"after","in":"query","schema":subscription_id}]);
                     }
                     if verb == "put" || (verb == "post" && suffix.is_empty()) {
                         let mut schema = json!({

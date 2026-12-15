@@ -78,7 +78,9 @@ A successful call returns 201 and the order ID. The key selects a declaration ge
 
 ### Review a provider upgrade
 
-Before accepting a native API update, run `trellis http preview "$NATIVE_API_ID" --root ../orders` against the new locked package. Review each service account, key or subscription ID and the changed permission. Repeat the command with `--approve "$SELECTION"` for each record you want to keep active. Console offers the same review under **Keys**. Approval applies at installation only if the package, record, capability and administrator rights still match. Each personal key owner must reapprove changed permissions separately.
+Before accepting a native API update, run `trellis http preview "$NATIVE_API_ID" --root ../orders` against the new locked package. If the package declares an HTTP API that targets just one native API, you can use the same declaration name or full HTTP ID as in `trellis http review`. For example, `trellis http preview Partner --root ../orders` reviews the native permissions behind Partner. For multiple targets, preview each native API ID separately.
+
+Review each service account, key or subscription ID and the changed permission. Repeat the command with `--approve "$SELECTION"` for each record you want to keep active. Console offers the same review under **Keys**. Approval applies at installation only if the package, record, capability and administrator rights still match. Each personal key owner must reapprove changed permissions separately.
 
 ## Change a publication
 
@@ -110,6 +112,8 @@ Use a system hook for an operator-approved export of an Event. Use a customer ho
 For a system hook, use **Outgoing webhooks** or `trellis http create-hook receiver.json`. Supply `apiId`, `generation`, `revision`, `hook`, `url`, a `filters` object and an optional `issuerPem` for a private endpoint. Confirm who controls the URL and which Event fields it will receive. A system receiver may see all matching Events.
 
 A customer uses POST on `_trellis/hooks/{name}/subscriptions` relative to the mount, with `url`, typed `input` and optional `filters`. Use public HTTPS on port 443. The receiver must reply to a challenge with HTTP 200 and exactly the one-field JSON object it received. Never follow a redirect. Check status before relying on delivery. The owner can retry verification, replace a revision, rotate its secret or disable the subscription. The provider must approve the scope and make a fresh decision for every delivery attempt.
+
+The generated OpenAPI document describes the subscription responses. List subscriptions with GET and pass a non-null `next` value as `?after=` on the next request. GET on the returned `statusUrl` shows the current revision, verification status and delivery counts. Save the signing secret when creating a subscription, changing its URL or rotating the secret. DELETE returns 204 with an empty body.
 
 For each delivery, decode the signing secret from unpadded base64url. Compute HMAC-SHA256 over the exact bytes of
 `Trellis-Timestamp`, a period, `Trellis-Delivery-Id`, a period, `Trellis-Event-Id`, a period and the raw body. Compare the lowercase hexadecimal MAC in constant time against the comma-separated signatures in `Trellis-Signature`. Check timestamp freshness in both directions. Deduplicate by the delivery ID. Persist the accepted work before returning 2xx. Expect retries and reordering.

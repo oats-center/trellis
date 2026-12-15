@@ -1,7 +1,7 @@
 //! Subscription control derives the owner from the credential. A proposal
 //! cannot replace the live receiver until a worker verifies that exact URL.
 use super::super::{
-    outgoing::{reserve, Mapping},
+    outgoing::{cancel_pending, Mapping},
     remote_http,
 };
 use super::*;
@@ -239,15 +239,7 @@ impl Control {
                     .bind(now)
                     .execute(&mut *tx)
                     .await?;
-                let (count, bytes): (i32, i64) = sqlx::query_as("WITH cancelled AS (UPDATE trellis_platform.hook_deliveries SET state='cancelled'
-                     WHERE tenant_id=$1 AND subscription_id=$2 AND state='pending' RETURNING octet_length(body)
-                       AS size)
-                     SELECT count(*)::int,COALESCE(sum(size),0) FROM cancelled")
-                    .bind(tid)
-                    .bind(id)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                reserve(&mut tx, tid, -count, -bytes).await?;
+                cancel_pending(&mut tx, tid, id).await?;
                 tx.commit().await?;
                 return Ok(Status::NO_CONTENT.into_response());
             }

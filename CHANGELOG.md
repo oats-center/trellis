@@ -8,6 +8,13 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Release queued webhook capacity when the last customer destination loses its grant.
+- Resolve single-target HTTP declarations in CLI consent previews and approvals.
+- Describe customer subscription responses and pagination in OpenAPI.
+- Keep existing HTTP keys manageable when Console picker data is unavailable.
+
 ## [0.106.0-rc.1] - 2026-12-15
 
 ### Added
