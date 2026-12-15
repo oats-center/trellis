@@ -64,6 +64,14 @@ pub enum TopLevelCommand {
     Rm(RmArgs),
     /// Parse, resolve, and validate the local source package.
     Check(ProjectRootArgs),
+    /// Print the OpenAPI document for a locked HTTP declaration.
+    #[command(name = "openapi")]
+    OpenApi {
+        /// Package-local HTTP declaration name or fully qualified identity.
+        api: String,
+        #[command(flatten)]
+        project: ProjectRootArgs,
+    },
     /// Refresh local package dependencies, lock them, and install.
     Update(UpdateArgs),
     /// Recreate the local generated package from the exact lock.
@@ -93,6 +101,9 @@ pub enum TopLevelCommand {
     /// Review and accept API catalog definitions.
     #[command(subcommand)]
     Apis(ApisCommand),
+    /// Manage HTTP publications, service accounts and bearer keys.
+    #[command(subcommand)]
+    Http(HttpCommand),
     /// Brand the login Portal for the installation or one app.
     #[command(subcommand)]
     Theme(ThemeCommand),
@@ -148,6 +159,7 @@ impl TopLevelCommand {
             Self::Add(_) => "add",
             Self::Rm(_) => "rm",
             Self::Check(_) => "check",
+            Self::OpenApi { .. } => "openapi",
             Self::Update(_) => "update",
             Self::Install(_) => "install",
             Self::Generate(_) => "generate",
@@ -161,6 +173,7 @@ impl TopLevelCommand {
             Self::Tenants(_) => "tenants",
             Self::Clients(_) => "clients",
             Self::Apis(_) => "apis",
+            Self::Http(_) => "http",
             Self::Theme(_) => "theme",
             Self::SignIn(_) => "sign-in",
             Self::Svc(_) => "svc",

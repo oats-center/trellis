@@ -40,6 +40,7 @@ fn test_caller() -> crate::client::AuthenticatedCaller {
         inbox_prefix: "inbox.1".to_owned(),
         login_session_id: None,
         oauth_grant_id: None,
+        http: None,
         capabilities: Vec::new(),
         apis: Vec::new(),
         user: None,

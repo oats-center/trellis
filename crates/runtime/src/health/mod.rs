@@ -342,6 +342,7 @@ fn build_router(
             serde_json::from_value(json!({
                 "asOf": format(OffsetDateTime::now_utc()),
                 "jetstream": jetstream,
+                "http": storage::http(&pool,&tenant_id).await,
                 "classes": classes
                     .into_iter()
                     .map(|class| {

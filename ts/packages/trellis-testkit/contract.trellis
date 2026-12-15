@@ -17,6 +17,7 @@ agent cli {
     capability platform.manage;
     required capability identities.read;
     required capability account.read;
+    capability httpKeys.personal;
   }
   use events {
     capability events.inspect;

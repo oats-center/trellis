@@ -12,7 +12,7 @@
 
 mod api;
 mod intake;
-mod limits;
+pub(super) mod limits;
 mod process;
 mod records;
 mod request;

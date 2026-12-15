@@ -245,6 +245,15 @@ export type AuthorizationVerificationError = {
 
 /** Auth-verified client or provisioned deployment binding. */
 export type SessionBinding =
+  | { kind: "http"; tenantId: string; apiId: string; generation: string }
+  | {
+      kind: "anonymous";
+      tenantId: string;
+      apiId: string;
+      generation: string;
+      mountId: string;
+      action: string;
+    }
   | { kind: "browser"; clientId: string; origin: string }
   | { kind: "native"; clientId: string; durableDpopJkt: string }
   | {
@@ -273,7 +282,7 @@ export type AuthorityApi = {
 export type AuthenticatedCaller = {
   authorityDigest: string;
   principalId: string;
-  principalKind: "user" | "service" | "device";
+  principalKind: "user" | "service" | "device" | "serviceAccount" | "anonymous";
   binding: SessionBinding;
   authorizationSessionId: string;
   runtimeId: string;
@@ -281,6 +290,12 @@ export type AuthenticatedCaller = {
   inboxPrefix: string;
   loginSessionId?: string;
   oauthGrantId?: string;
+  /** Request-only HTTP permission. The key ID is separate from the stable owner binding. */
+  http?: {
+    keyId?: string;
+    action: CatalogActionIdentity;
+    deploymentId?: string;
+  };
   capabilities: CapabilityAuthority[];
   apis: AuthorityApi[];
   /** The user's own profile, for user principals. */

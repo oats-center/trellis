@@ -1030,6 +1030,32 @@ async fn changes(
         apis_to_accept(&mut *conn, &current.tenant_id, &candidate.graph, definition).await?;
     let accepted_used_apis =
         used_apis_to_accept(&mut *conn, &current.tenant_id, definition).await?;
+    // Ask before invalidating continuing access, even for an otherwise
+    // automatic service update. Providers see capability IDs only.
+    let mut http_consent_changes = Vec::<String>::new();
+    if !accepted_apis.is_empty() && super::http_keys::consent::available(conn).await? {
+        for api in &accepted_apis {
+            let proposed = resolve_api(&candidate.graph, api)?;
+            let meanings = proposed
+                .definition()
+                .capabilities()
+                .iter()
+                .map(|(id, c)| (id.to_string(), json!({"grants":c.grants,"hooks":c.hooks})))
+                .collect::<serde_json::Map<_, _>>();
+            let impacted:Vec<String>=sqlx::query_scalar(
+            "SELECT c.capability_id FROM trellis_platform.capability_identities c
+             WHERE c.tenant_id=$1 AND c.api_id=$2 AND c.state='active'
+              AND (c.grants<>$3::jsonb->c.capability_id->>'grants' OR to_jsonb(c.managed_hooks)<>$3->c.capability_id->'hooks')
+              AND EXISTS (SELECT FROM trellis_platform.http_consents a
+                 WHERE a.tenant_id=$1 AND a.capability_id=c.capability_id
+                   AND a.identity_generation=c.identity_generation AND a.consent_revision=c.consent_revision
+                   AND (a.expires_at IS NULL OR a.expires_at>$4))
+             ORDER BY c.capability_id")
+            .bind(&current.tenant_id).bind(api).bind(serde_json::Value::Object(meanings))
+            .bind(crate::clock::unix_now()).fetch_all(&mut *conn).await?;
+            http_consent_changes.extend(impacted);
+        }
+    }
     let webhooks: Vec<_> = added_resources
         .iter()
         .chain(&reattached_resources)
@@ -1048,6 +1074,7 @@ async fn changes(
         "sharedApis": shared_apis,
         "webhooks": webhooks,
         "removedApis": current.apis.difference(&apis).collect::<Vec<_>>(),
+        "httpConsentChanges": http_consent_changes,
         "acceptedApis": accepted_apis,
         "acceptedUsedApis": accepted_used_apis,
     }))?)
@@ -1202,7 +1229,8 @@ async fn accept_apis(
 }
 
 fn requests_access(changes: &AuthServiceUpdateChanges) -> bool {
-    !changes.added_capabilities.is_empty()
+    changes.http_consent_changes.as_ref().is_some_and(|v|!v.is_empty())
+        || !changes.added_capabilities.is_empty()
         || !changes.added_resources.is_empty()
         || !changes.reattached_resources.is_empty()
         || !changes.changed_resources.is_empty()

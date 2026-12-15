@@ -56,7 +56,8 @@ const BUILTIN_CLIENTS: [&str; 2] = ["trellis.console", "trellis.cli"];
 /// kind, entry or field this build does not write is damage. From the first
 /// stable release on, a release that changes a kind's records gives it a new
 /// format and converts each earlier stable release's to it.
-const KINDS: [(&str, u32); 12] = [
+mod http;
+const KINDS: [(&str, u32); 17] = [
     ("signInSettings", 1),
     ("tenants", 1),
     ("oidcProviders", 1),
@@ -69,6 +70,11 @@ const KINDS: [(&str, u32); 12] = [
     ("consents", 1),
     ("portalThemes", 1),
     ("state", 1),
+    ("serviceAccounts", 1),
+    ("httpApis", 1),
+    ("httpMounts", 1),
+    ("httpKeys", 1),
+    ("hookSubscriptions", 1),
 ];
 
 /// The fields this build writes and reads in a record of `kind`, as
@@ -131,6 +137,11 @@ fn shape(kind: &str) -> Value {
             state["values"] = json!([fields("principalId,value")]);
             state
         }
+        "serviceAccounts"=>fields("tenant_id,principal_id,state,service_account_name,version,created_at,grants,assignments"),
+        "httpApis"=>fields("tenant_id,api_id,generation,revision,revisions"),
+        "httpMounts"=>fields("tenant_id,mount_id,api_id,generation,revision,segment,starts_enabled,origins,version,anonymous_principals,control_projections"),
+        "httpKeys"=>fields("tenant_id,key_id,owner_id,name,verifier,previous_verifier,overlap_until,expires_at,version,approved_at,last_used_at,apis,approvals"),
+        "hookSubscriptions"=>fields("tenant_id,subscription_id,api_id,generation,revision,hook,filters,url,issuer_pem,secret,previous,overlap_until,subscriber,customer,version,created_at"),
         "meta" => {
             let mut meta =
                 fields("format,trellisVersion,exportedAt,sourceInstallationId,sourceOrigin,kinds");
@@ -853,6 +864,7 @@ pub(super) async fn read_records(
             .collect(),
     );
 
+    http::read(conn, storage, now, &mut records).await?;
     Ok(records)
 }
 
@@ -2879,6 +2891,7 @@ pub(super) async fn apply(
             None => outcome.created.push(item),
         }
     }
+    http::restore(tx, storage, received, now, &administrator, &mut outcome).await?;
     Ok(outcome)
 }
 

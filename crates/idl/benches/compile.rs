@@ -2,7 +2,7 @@
 //!
 //! Run `cargo bench -p trellis-idl --bench compile`. Set
 //! `TRELLIS_IDL_BENCH_PROJECT` to measure one local project instead of the
-//! checked-in platform, Console, and demo packages. File reads and preparation
+//! checked-in platform, runtime fixture, and demo packages. File reads and preparation
 //! are excluded; owned-input cloning and compiled-graph destruction are included.
 //! Evidence samples reuse the warmed exact-evidence compilation cache.
 
@@ -57,7 +57,7 @@ fn main() {
         || {
             [
                 "crates/builtin-contracts",
-                "web",
+                "integration/fixtures/runtime",
                 "demos/ts/service",
                 "demos/rust/service",
             ]

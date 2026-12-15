@@ -15,6 +15,37 @@ order: 15
 - [observability-patterns.md](./observability-patterns.md) - logging,
   correlation and health
 
+## How to choose and verify a change
+
+Start with what a caller can observe. Name the failure, the cost at realistic
+load or the maintenance burden. Fix incorrect authorization, lost work and
+unbounded resource use first. For an unlikely case that needs a second
+implementation, record the concrete consequence and weigh it against the
+cost of keeping two paths correct.
+
+- **Bound work as data grows.** Follow a request through SQL, allocations,
+  serialization and network calls. Look for a full scan behind a small result,
+  a query per row, or a timer walking idle tenants. Verify index use with
+  representative data. Page by a stable indexed key and bound the queue,
+  retained bytes and concurrent work as well as the page size.
+- **Give each fact one owner.** Keep facts with the same identity and lifetime
+  together. Separate independently changing rights, secrets and history.
+  Derive views from the authoritative record. Add a projection or cache only
+  when it earns its cost and its invalidation and recovery are understood.
+- **Generate declarations and share behavior.** Resolve a contract once.
+  Generate the types, descriptors and thin calls a consumer needs. Keep
+  algorithms in a shared implementation. Compile an actual consumer and
+  measure generation, downstream build time and shipped size when relevant.
+- **Measure the whole path.** Compare matched release builds on the same host
+  with the same workload. Identify cold and warm costs, tail latency, peak
+  memory and idle work separately. For CI, measure the slowest dependency
+  chain and reuse producer artifacts. Put large scratch files on disk and
+  check capacity before a run. A system temporary directory may be RAM-backed.
+- **Test a consequence.** Choose the smallest [real boundary](testing-patterns.md)
+  that can reproduce the failure. Assert the outcome after the action.
+  Use a bounded readiness check for asynchronous setup. Investigate timeouts
+  before changing budgets. Keep distinct failure coverage when combining tests.
+
 ## Patterns we enforce
 
 Each pattern below names a rule, the class of bug it prevents with an example

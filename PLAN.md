@@ -70,6 +70,11 @@ npm run bench:runtime -- --lane=lifecycle --output=/tmp/trellis-lifecycle
 
 ## 3. Work Chunk Roadmap & Dependencies
 
+Follow the [HTTP bridge implementation plan](HTTP-BRIDGE-PLAN.md) for REST
+APIs, caller authority and outgoing webhooks on the PostgreSQL runtime. Apply
+the [engineering guidelines](design/core/engineering-patterns.md#how-to-choose-and-verify-a-change)
+at each checkpoint. Keep the work on the integration branch through acceptance.
+
 ```mermaid
 flowchart TD
   subgraph Phase1["Phase 1: Pre-0.100.0 Stable Release Candidates"]

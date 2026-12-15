@@ -267,6 +267,13 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
     }
     // Sign-in, the Console, and webhook intake share the single root Trellis listener.
     let combined = router
+        .merge(auth::http_dispatch::router(
+            store.clone(),
+            context.trellis_nats.clone(),
+            material.clone(),
+            tenant_cells.clone(),
+            context.config.public_origin(),
+        )?)
         .merge(console::router(&context.config)?)
         .merge(webhooks.router(tenant_cells.clone()));
     context.register_http_router(combined)?;
@@ -276,6 +283,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
     // answers its APIs, and State has no bucket on a new broker.
     let (serving, served) = tokio::sync::oneshot::channel();
     let provider_store = store.clone();
+    let outgoing_material = material.clone();
     let provider_operational = context.trellis_nats.clone();
     let provider_roots: Vec<_> = nats.ca_certificate.iter().cloned().collect();
     let provider_server_name = nats.tls_server_name.clone();
@@ -444,6 +452,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                     let retire = now >= next_retirement;
                     if now >= next_expiry {
                         store.prune_expired_artifacts(now).await?;
+                        store.flush_http_usage().await?;
                         let removed = cleaned
                             .cleanup_expired(now)
                             .await
@@ -529,6 +538,7 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
             }
         });
         let provider_stop = task_stop.clone();
+        let outgoing_nats = provider_operational.clone();
         tasks.spawn(async move {
             let event_store = provider_store.clone();
             // Connecting and serving the provider are large state machines; on
@@ -680,7 +690,14 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                     }
                 }
             });
+            let outgoing = auth::outgoing::run(
+                event_store.clone(),
+                outgoing_nats,
+                owner.clone(),
+                outgoing_material.clone(),
+            );
             let result = tokio::select! {
+                () = Box::pin(outgoing) => Ok(()),
                 result = Box::pin(provider.run()) =>
                     result.map_err(|error| RuntimeError::Platform(error.to_string())),
                 result = publications => result,
@@ -1405,8 +1422,7 @@ pub(crate) async fn open_auth_registries(
             .status()
             .await
             .map_err(|error| RuntimeError::Platform(error.to_string()))?;
-        let need_message_ttl =
-            name == auth::REVOCATION_BUCKET && !status.info.config.allow_message_ttl;
+        let need_message_ttl = !status.info.config.allow_message_ttl;
         let need_replicas = status.info.config.num_replicas != replicas;
         if need_message_ttl || need_replicas {
             let mut config = status.info.config.clone();

@@ -101,11 +101,12 @@ impl<'a> Parser<'a> {
         }
         while !self.done() {
             let start = self.current_span().start;
-            let declaration = match self.word_text()?.as_str() {
+            let mut declaration = match self.word_text()?.as_str() {
                 "model" => Declaration::Model(self.model()?),
                 "enum" => Declaration::Enum(self.enum_decl()?),
                 "type" => Declaration::Alias(self.alias()?),
                 "api" => Declaration::Api(self.api()?),
+                "http" => Declaration::Http(self.http()?),
                 kind @ ("service" | "device" | "app" | "agent") => {
                     Declaration::Participant(self.participant(kind.to_owned(), false)?)
                 }
@@ -119,6 +120,56 @@ impl<'a> Parser<'a> {
                 }
             };
             let end = self.previous_span().end;
+            // Lower each hook to two ordinary provider RPCs. Both SDKs then use
+            // their usual codecs, signed request checks and certified replies.
+            // Canonical packages already contain the expanded declarations.
+            if let (Declaration::Api(api), None) = (&mut declaration, &prelude.package) {
+                for (name, (input, event)) in &api.hooks {
+                    let payload = api
+                        .actions
+                        .iter()
+                        .find(|action| action.kind == "event" && action.name == *event)
+                        .and_then(|action| action.members.get("payload"));
+                    let Some(MemberValue::Name(payload)) = payload else {
+                        return Err(self.error_previous(format!("unknown hook Event '{event}'")));
+                    };
+                    let prefix = format!("{}V{}Hook{name}", api.name, api.major);
+                    let common=format!("subscriber: ulid; workspace: string; subscriptionId: ulid; revision: uint64; input: {input}; filters: map<json>;");
+                    let unit=SourceUnit{
+                        alias:self.input.alias.clone(),path:self.input.path.clone(),
+                        source:format!("model {prefix}Subscription {{ {common} }}
+                            model {prefix}Authorization {{ allow: bool; constraints: map<json>; }}
+                            model {prefix}Delivery {{ {common} constraints: map<json>; eventId: ulid; deliveryId: ulid; attempt: uint32; payload: {payload}; }}
+                            model {prefix}Decision {{ deliver: bool; }}"),
+                    };
+                    let models = Parser::new(&unit, self.source_index)?.source()?;
+                    declarations.extend(models.declarations.into_iter().map(|mut model| {
+                        model.span = start..end;
+                        model
+                    }));
+                    for (action, request, response) in [
+                        ("AuthorizeSubscription", "Subscription", "Authorization"),
+                        ("AuthorizeDelivery", "Delivery", "Decision"),
+                    ] {
+                        api.actions.push(Action {
+                            name: format!("{action}{name}"),
+                            kind: "rpc".to_owned(),
+                            docs: format!("Platform-only {request} decision for {name}."),
+                            members: BTreeMap::from([
+                                (
+                                    "input".into(),
+                                    MemberValue::Name(format!("{prefix}{request}")),
+                                ),
+                                (
+                                    "output".into(),
+                                    MemberValue::Name(format!("{prefix}{response}")),
+                                ),
+                            ]),
+                            span: start..end,
+                        });
+                    }
+                }
+            }
             declarations.push(Spanned {
                 value: declaration,
                 source: self.source_index,
@@ -285,7 +336,7 @@ impl<'a> Parser<'a> {
         Ok(values)
     }
 
-    fn api(&mut self) -> miette::Result<Api> {
+    fn versioned_name(&mut self) -> miette::Result<(String, u32)> {
         let name = self.ident()?;
         self.token(TokenKind::At)?;
         let version_name = self.ident()?;
@@ -295,6 +346,137 @@ impl<'a> Parser<'a> {
             .filter(|value| *value > 0)
             .ok_or_else(|| self.error_previous("expected API transport major 'vN'"))?;
         self.token(TokenKind::LBrace)?;
+        Ok((name, major))
+    }
+
+    fn http(&mut self) -> miette::Result<crate::ast::Http> {
+        use crate::{
+            ast::{Http, HttpRoute},
+            ActionKind,
+        };
+        let (name, major) = self.versioned_name()?;
+        let (mut title, mut description) = (None, None);
+        let mut routes = BTreeMap::new();
+        let mut hooks = BTreeMap::new();
+        while !self.eat(TokenKind::RBrace) {
+            let verb = self.ident()?;
+            match verb.as_str() {
+                "title" if title.is_none() => title = Some(self.string_statement()?),
+                "description" if description.is_none() => {
+                    description = Some(self.string_statement()?)
+                }
+                "hook" => {
+                    let name = self.ident()?;
+                    self.token(TokenKind::LBrace)?;
+                    let customer = if self.eat_word("hook") {
+                        true
+                    } else {
+                        self.word("event")?;
+                        false
+                    };
+                    let target = self.name_statement()?;
+                    self.token(TokenKind::RBrace)?;
+                    if hooks.insert(name, (customer, target)).is_some() {
+                        return Err(self.error_previous("duplicate HTTP hook"));
+                    }
+                }
+                "get" | "post" | "put" | "patch" | "delete" => {
+                    let path = self.string()?;
+                    self.token(TokenKind::LBrace)?;
+                    let mut target = None;
+                    let mut status = None;
+                    let mut anonymous = false;
+                    let mut errors = BTreeMap::new();
+                    let mut seen = BTreeSet::new();
+                    while !self.eat(TokenKind::RBrace) {
+                        let field = self.ident()?;
+                        if !seen.insert(field.clone()) {
+                            return Err(self.error_previous("duplicate HTTP route member"));
+                        }
+                        match field.as_str() {
+                            "rpc" | "operation" if target.is_none() => {
+                                let kind = if field == "rpc" {
+                                    ActionKind::Rpc
+                                } else {
+                                    ActionKind::Operation
+                                };
+                                target = Some((kind, self.name_statement()?));
+                            }
+                            "status" => status = Some(self.http_status()?),
+                            "anonymous" => {
+                                self.token(TokenKind::Semi)?;
+                                anonymous = true;
+                            }
+                            "errors" => {
+                                self.token(TokenKind::LBrace)?;
+                                while !self.eat(TokenKind::RBrace) {
+                                    let name = self.path()?;
+                                    let code = self.http_status()?;
+                                    if errors.insert(name, code).is_some() {
+                                        return Err(
+                                            self.error_previous("duplicate HTTP error mapping")
+                                        );
+                                    }
+                                }
+                            }
+                            _ => return Err(self.error_previous("invalid HTTP route member")),
+                        }
+                    }
+                    let (kind, target) = target.ok_or_else(|| {
+                        self.error_previous("HTTP route requires one RPC or Operation")
+                    })?;
+                    let status = status.unwrap_or(if kind == ActionKind::Operation {
+                        202
+                    } else {
+                        200
+                    });
+                    if routes
+                        .insert(
+                            (verb, path),
+                            HttpRoute {
+                                kind,
+                                target,
+                                status,
+                                anonymous,
+                                errors,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(self.error_previous("duplicate HTTP route"));
+                    }
+                }
+                _ => {
+                    return Err(
+                        self.error_previous(format!("invalid or repeated HTTP member '{verb}'"))
+                    )
+                }
+            }
+        }
+        let title = title
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| self.error_previous("HTTP declaration requires a title"))?;
+        let description = description
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| self.error_previous("HTTP declaration requires a description"))?;
+        Ok(Http {
+            name,
+            major,
+            title,
+            description,
+            routes,
+            hooks,
+        })
+    }
+
+    fn http_status(&mut self) -> miette::Result<u16> {
+        self.integer_statement()?
+            .try_into()
+            .map_err(|_| self.error_previous("invalid HTTP status"))
+    }
+
+    fn api(&mut self) -> miette::Result<Api> {
+        let (name, major) = self.versioned_name()?;
         let mut api = Api {
             name,
             major,
@@ -303,6 +485,7 @@ impl<'a> Parser<'a> {
             version: None,
             errors: BTreeMap::new(),
             actions: Vec::new(),
+            hooks: BTreeMap::new(),
             capabilities: Vec::new(),
             capability_groups: Vec::new(),
             capabilities_present: false,
@@ -331,6 +514,24 @@ impl<'a> Parser<'a> {
                     self.token(TokenKind::Semi)?;
                     if api.errors.insert(name.clone(), payload).is_some() {
                         return Err(self.error_previous(format!("duplicate error '{name}'")));
+                    }
+                }
+                "hook" => {
+                    let name = self.ident()?;
+                    self.token(TokenKind::LBrace)?;
+                    let (mut input, mut event) = (None, None);
+                    while !self.eat(TokenKind::RBrace) {
+                        match self.ident()?.as_str() {
+                            "input" if input.is_none() => input = Some(self.name_statement()?),
+                            "event" if event.is_none() => event = Some(self.name_statement()?),
+                            _ => return Err(self.error_previous("invalid or repeated hook member")),
+                        }
+                    }
+                    let (Some(input), Some(event)) = (input, event) else {
+                        return Err(self.error_previous("a hook requires input and event"));
+                    };
+                    if api.hooks.insert(name, (input, event)).is_some() {
+                        return Err(self.error_previous("duplicate hook"));
                     }
                 }
                 kind @ ("rpc" | "operation" | "event" | "live") => {
@@ -935,6 +1136,7 @@ impl<'a> Parser<'a> {
     fn selection(&mut self) -> miette::Result<Selection> {
         let first = self.ident()?;
         let (direction, kind) = match first.as_str() {
+            "hook" => ("manage".to_owned(), "hook".to_owned()),
             "rpc" => ("call".to_owned(), "rpc".to_owned()),
             "operation" => ("invoke".to_owned(), "operation".to_owned()),
             "live" => ("subscribe".to_owned(), "live".to_owned()),

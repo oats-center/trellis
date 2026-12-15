@@ -331,6 +331,14 @@ impl SignedCatalogSnapshot {
         authority: &SignedSessionAuthority,
         action: &CatalogActionIdentity,
     ) -> bool {
+        if authority
+            .unsigned
+            .http
+            .as_ref()
+            .is_some_and(|scope| &scope.action != action)
+        {
+            return false;
+        }
         let Some(api) = authority
             .unsigned
             .apis
@@ -345,6 +353,12 @@ impl SignedCatalogSnapshot {
         let Some(action_entry) = self.actions.iter().find(|entry| &entry.identity == action) else {
             return false;
         };
+        if authority.unsigned.http.is_some()
+            && authority.unsigned.principal_kind == crate::PrincipalKind::Service
+        {
+            // Validation restricts a dispatcher to its signed hook decision.
+            return api.accepted_revision >= action_entry.introduced_revision;
+        }
         api.accepted_revision >= action_entry.introduced_revision
             && self.capabilities.iter().any(|capability| {
                 authority.unsigned.capabilities.iter().any(|grant| {

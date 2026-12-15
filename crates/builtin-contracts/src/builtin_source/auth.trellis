@@ -1,4 +1,39 @@
 import {
+  AuthHttpDeliveries,
+  AuthHttpDeliveriesRequest,
+  AuthHttpDelivery,
+  AuthHttpHookChange,
+  AuthHttpHookChangeRequest,
+  AuthHttpHookCreateRequest,
+  AuthHttpHooks,
+  AuthHttpHooksRequest,
+  AuthHttpReplayRequest,
+  AuthHttpIssueRequest,
+  AuthHttpKeyChangeRequest,
+  AuthHttpKeyRequest,
+  AuthHttpKeyResult,
+  AuthHttpKeys,
+  AuthHttpReapproveRequest,
+  AuthHttpRotateRequest,
+  AuthHttpScope,
+  AuthHttpScopeRequest,
+  AuthHttpPreviewRequest,
+  AuthHttpStageRequest,
+  AuthHttpPreview,
+  AuthServiceAccount,
+  AuthServiceAccountCreateRequest,
+  AuthServiceAccountStateRequest,
+  AuthServiceAccounts,
+  AuthServiceAccountsRequest,
+  AuthHttpAcceptRequest,
+  AuthHttpApplyRequest,
+  AuthHttpDisableRequest,
+  AuthHttpInstallation,
+  AuthHttpListRequest,
+  AuthHttpListResponse,
+  AuthHttpRetireRequest,
+  AuthHttpReview,
+  AuthHttpReviewRequest,
   AuthEmpty,
   AuthTenantGetRequest,
   AuthTenantGetResponse,
@@ -239,6 +274,33 @@ api auth@v1 {
 
   // apis.accept; ForceReplace additionally requires apis.forceReplace.
   /// List the APIs this installation has accepted.
+  rpc HttpApis.Review { input AuthHttpReviewRequest; output AuthHttpReview; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpApis.List { input AuthHttpListRequest; output AuthHttpListResponse; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpApis.Install { input AuthHttpAcceptRequest; output AuthHttpInstallation; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpApis.Update { input AuthHttpAcceptRequest; output AuthHttpInstallation; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpApis.Retire { input AuthHttpRetireRequest; output AuthHttpInstallation; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpMounts.Apply { input AuthHttpApplyRequest; output AuthHttpInstallation; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpMounts.Disable { input AuthHttpDisableRequest; output AuthHttpInstallation; errors [AuthError, UnexpectedError, ValidationError]; }
+  /// Review how a proposed native package changes continuing access.
+  rpc HttpKeys.Preview { input AuthHttpPreviewRequest; output AuthHttpPreview; errors [AuthError, UnexpectedError, ValidationError]; }
+  /// Approve selected service account records for that exact update.
+  rpc HttpKeys.Stage { input AuthHttpStageRequest; output AuthHttpPreview; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpKeys.Scope { input AuthHttpScopeRequest; output AuthHttpScope; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpKeys.List { input AuthHttpKeyRequest; output AuthHttpKeys; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpKeys.Issue { input AuthHttpIssueRequest; output AuthHttpKeyResult; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpKeys.Rotate { input AuthHttpRotateRequest; output AuthHttpKeyResult; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpKeys.Reapprove { input AuthHttpReapproveRequest; output AuthHttpKeyResult; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpKeys.Revoke { input AuthHttpKeyChangeRequest; output AuthHttpKeyResult; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc ServiceAccounts.Create { input AuthServiceAccountCreateRequest; output AuthServiceAccount; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc ServiceAccounts.SetEnabled { input AuthServiceAccountStateRequest; output AuthServiceAccount; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc ServiceAccounts.List { input AuthServiceAccountsRequest; output AuthServiceAccounts; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpHooks.Create { input AuthHttpHookCreateRequest; output AuthHttpHookChange; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpHooks.Disable { input AuthHttpHookChangeRequest; output AuthHttpHookChange; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpHooks.Resume { input AuthHttpHookChangeRequest; output AuthHttpHookChange; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpHooks.Rotate { input AuthHttpHookChangeRequest; output AuthHttpHookChange; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpHooks.List { input AuthHttpHooksRequest; output AuthHttpHooks; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpHooks.Deliveries { input AuthHttpDeliveriesRequest; output AuthHttpDeliveries; errors [AuthError, UnexpectedError, ValidationError]; }
+  rpc HttpHooks.Replay { input AuthHttpReplayRequest; output AuthHttpDelivery; errors [AuthError, UnexpectedError, ValidationError]; }
   rpc Apis.List { input AuthPageRequest; output AuthApisListResponse; errors [AuthError, UnexpectedError, ValidationError]; pagination cursor; }
   /// Get one accepted API: its actions, their schemas and descriptions, its permissions and its IDL.
   rpc Apis.Get { input AuthApiGetRequest; output AuthApiGetResponse; errors [AuthError, UnexpectedError, ValidationError]; }
@@ -565,6 +627,12 @@ api auth@v1 {
       grants "The device can recognize this sign-in. Unlinking signs it out.";
       allows { rpc Devices.Reviews.Get; rpc DeviceCompanions.Attach; rpc DeviceCompanions.Revoke; }
     }
+    capability httpKeys.personal {
+      title "Manage your personal HTTP keys";
+      description "Review, create, rotate and revoke keys under your own authority.";
+      grants "Can create credentials that keep working after sign-out with the permissions you approve.";
+      allows { rpc HttpKeys.Scope; rpc HttpKeys.List; rpc HttpKeys.Issue; rpc HttpKeys.Rotate; rpc HttpKeys.Reapprove; rpc HttpKeys.Revoke;  }
+    }
     capability account.read {
       title "See your profile";
       description "See your name, email, and account, and sign you out.";
@@ -644,14 +712,14 @@ api auth@v1 {
       title "Manage roles and access";
       description "Change roles, who has them, what each person may do, and roles given by OIDC sign-in.";
       grants "Can give any person or app access to anything in this Trellis.";
-      allows { rpc Roles.List; rpc Roles.Get; rpc Roles.Put; rpc Roles.Delete; rpc RoleAssignments.List; rpc RoleAssignments.Assign; rpc RoleAssignments.Revoke; rpc CapabilityGrants.List; rpc CapabilityGrants.Grant; rpc CapabilityGrants.Revoke; rpc Capabilities.List; rpc OIDCRoleMappings.List; rpc OIDCRoleMappings.Put; rpc OIDCRoleMappings.Delete; rpc Principals.EffectiveAccess; rpc Tenants.List; rpc Tenants.Get; }
+      allows { rpc HttpKeys.Scope; rpc HttpKeys.List; rpc HttpKeys.Issue; rpc HttpKeys.Rotate; rpc HttpKeys.Reapprove; rpc HttpKeys.Revoke; rpc HttpKeys.Preview; rpc HttpKeys.Stage; rpc ServiceAccounts.Create; rpc ServiceAccounts.SetEnabled; rpc ServiceAccounts.List; rpc Roles.List; rpc Roles.Get; rpc Roles.Put; rpc Roles.Delete; rpc RoleAssignments.List; rpc RoleAssignments.Assign; rpc RoleAssignments.Revoke; rpc CapabilityGrants.List; rpc CapabilityGrants.Grant; rpc CapabilityGrants.Revoke; rpc Capabilities.List; rpc OIDCRoleMappings.List; rpc OIDCRoleMappings.Put; rpc OIDCRoleMappings.Delete; rpc Principals.EffectiveAccess; rpc Tenants.List; rpc Tenants.Get; }
     }
     capability apis.accept {
       administrative;
       title "Install API updates";
       description "Review and install compatible API updates.";
       grants "Changes what installed APIs offer to every app.";
-      allows { rpc Apis.List; rpc Apis.Get; rpc Apis.Review; rpc Apis.Accept; rpc Tenants.List; rpc Tenants.Get; }
+      allows { rpc HttpApis.Review; rpc HttpApis.List; rpc HttpApis.Install; rpc HttpApis.Update; rpc HttpApis.Retire; rpc HttpMounts.Apply; rpc HttpMounts.Disable; rpc Apis.List; rpc Apis.Get; rpc Apis.Review; rpc Apis.Accept; rpc Tenants.List; rpc Tenants.Get; }
     }
     capability apis.forceReplace {
       administrative;
@@ -697,7 +765,7 @@ api auth@v1 {
       title "Manage this Trellis";
       description "Decide who administers this Trellis, manage tenants, and manage signing keys.";
       grants "Full control of this Trellis installation.";
-      allows { rpc Issuers.Rotate; rpc Issuers.Revoke; rpc SignInSettings.Get; rpc SignInSettings.Update; rpc PortalThemes.List; rpc PortalThemes.Get; rpc PortalThemes.Put; rpc PortalThemes.Delete; rpc Tenants.List; rpc Tenants.Get; rpc Tenants.Create; rpc Tenants.Update; rpc Tenants.Enable; rpc Tenants.Disable; rpc Tenants.Delete; }
+      allows { rpc HttpHooks.Create; rpc HttpHooks.Disable; rpc HttpHooks.Resume; rpc HttpHooks.Rotate; rpc HttpHooks.List; rpc HttpHooks.Deliveries; rpc HttpHooks.Replay; rpc Issuers.Rotate; rpc Issuers.Revoke; rpc SignInSettings.Get; rpc SignInSettings.Update; rpc PortalThemes.List; rpc PortalThemes.Get; rpc PortalThemes.Put; rpc PortalThemes.Delete; rpc Tenants.List; rpc Tenants.Get; rpc Tenants.Create; rpc Tenants.Update; rpc Tenants.Enable; rpc Tenants.Disable; rpc Tenants.Delete; }
     }
     capability resources.inspectData {
       administrative;

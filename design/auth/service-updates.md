@@ -119,6 +119,14 @@ an API: `Deployments.Create` and `Deployments.Apply` take the same
 --acknowledge-shared-apis`; the Console's add-service form shows the warning and
 checkbox). No client can install a shared API without it.
 
+**HTTP bridge.** A compatible provider update also
+waits for review if changed `grants` text would invalidate a current
+service-account approval. Show the affected keys and subscriptions and let
+authorized administrators [renew selected approvals](./http-keys.md#approval-records)
+in the same transaction. Personal approvals remain with their owners.
+Built-in upgrades continue automatically. This waiting reason is not part
+of the current `AuthServiceUpdateChanges` contract.
+
 ## Approval
 
 The review URL is

@@ -133,6 +133,82 @@ pub(crate) async fn streams(
     classes
 }
 
+/// On-demand measurement. A full queue is measured by its transactional
+/// counters. Never walk seven days of settled deliveries to render Health.
+pub(crate) async fn http(pool: &PgPool, tenant: &str) -> Option<serde_json::Value> {
+    use serde_json::json;
+    use sqlx::Row;
+    let timestamp = |at: Option<i64>| {
+        at.and_then(|s| OffsetDateTime::from_unix_timestamp(s).ok())
+            .and_then(|t| {
+                t.format(&time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+    };
+    let mut usage = Vec::new();
+    for (table, time, predicate) in [
+        ("http_revisions", "accepted_at", ""),
+        ("http_mounts", "NULL::bigint", ""),
+        ("principals", "created_at", "AND kind='service_account'"),
+        ("http_keys", "approved_at", ""),
+        ("http_approvals", "NULL::bigint", ""),
+        ("http_staged_approvals", "NULL::bigint", ""),
+        ("http_contexts", "NULL::bigint", ""),
+        ("hook_destinations", "created_at", ""),
+        ("hook_intake", "received_at", ""),
+        ("hook_deliveries", "created_at", ""),
+    ] {
+        // Table, time column and predicate come only from this fixed list.
+        let sql = format!(
+            "SELECT count(*),coalesce(sum(bytes),0),min(at_time) FROM (
+             SELECT pg_column_size(r.*) bytes,{time} at_time FROM trellis_platform.{table} r
+             WHERE tenant_id=$1 {predicate} LIMIT 10001) sample"
+        );
+        let (count, bytes, oldest): (i64, i64, Option<i64>) =
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(tenant)
+                .fetch_one(pool)
+                .await
+                .ok()?;
+        if count > 0 {
+            let name = if table == "principals" {
+                "service_accounts"
+            } else {
+                table
+            };
+            usage.push(json!({
+                "name": name,
+                "records": count.to_string(),
+                "bytes": bytes.to_string(),
+                "oldestAt": timestamp(oldest.filter(|_| count <= 10000)),
+                "truncated": count > 10000,
+            }));
+        }
+    }
+    let row=sqlx::query("SELECT
+         (SELECT pending FROM trellis_platform.hook_pressure WHERE tenant_id=$1) pending,
+         (SELECT bytes FROM trellis_platform.hook_pressure WHERE tenant_id=$1) bytes,
+         (SELECT min(created_at) FROM trellis_platform.hook_deliveries WHERE tenant_id=$1 AND state='pending') oldest,
+         (SELECT min(available_at) FROM trellis_platform.hook_deliveries WHERE tenant_id=$1 AND state='pending') retry,
+         (SELECT extract(epoch FROM min((evidence->>'publishedAt')::timestamptz))::bigint
+          FROM trellis_platform.hook_intake WHERE tenant_id=$1 AND NOT complete) intake,
+         (SELECT max(last_intake) FROM trellis_platform.hook_sources WHERE tenant_id=$1) last,
+         (SELECT min(possible_gap_at) FROM trellis_platform.hook_sources WHERE tenant_id=$1) gap")
+        .bind(tenant).fetch_one(pool).await.ok()?;
+    let headroom = row.get::<Option<i64>, _>("intake").map(|published| {
+        (published + 604800 - crate::clock::unix_now())
+            .max(0)
+            .to_string()
+    });
+    Some(
+        json!({"usage":usage,"pending":row.get::<Option<i32>,_>("pending").unwrap_or_default().to_string(),
+        "pendingBytes":row.get::<Option<i64>,_>("bytes").unwrap_or_default().to_string(),
+        "oldestPending":timestamp(row.get("oldest")),"earliestRetry":timestamp(row.get("retry")),
+        "lastIntake":timestamp(row.get("last")),"possibleGapAt":timestamp(row.get("gap")),
+        "intakeHeadroomSeconds":headroom}),
+    )
+}
+
 async fn tenant_databases(
     config: &RuntimeConfig,
     pool: &PgPool,

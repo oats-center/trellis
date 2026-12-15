@@ -152,6 +152,38 @@ impl PostgresAuthorizationStore {
         kind: &str,
         key: &str,
     ) -> Result<(), AuthError> {
+        if kind == "http" {
+            let record: Option<(Vec<u8>, i64)> = sqlx::query_as(
+                "SELECT signed_bytes,maximum_acceptance_deadline FROM trellis_platform.http_contexts
+                 WHERE tenant_id=$1 AND context_digest=$2")
+                .bind(self.tenant_id()).bind(key).fetch_optional(self.pool()).await?;
+            // A delayed effect can outlive its issuance record.
+            let Some((bytes, deadline)) = record else {
+                return Ok(());
+            };
+            let remaining = deadline - crate::clock::unix_now();
+            if remaining <= 0 {
+                return Ok(());
+            }
+            let subject = format!("context.{key}");
+            if let Err(error) = material
+                .create_with_ttl(
+                    &subject,
+                    bytes.clone().into(),
+                    Duration::from_secs(remaining as u64),
+                )
+                .await
+            {
+                let existing = material
+                    .get(&subject)
+                    .await
+                    .map_err(|e| AuthError::Broker(e.to_string()))?;
+                if existing.as_deref() != Some(bytes.as_slice()) {
+                    return Err(AuthError::Broker(error.to_string()));
+                }
+            }
+            return Ok(());
+        }
         let prefix = match kind {
             "authority" => "context",
             "catalog" => "api",

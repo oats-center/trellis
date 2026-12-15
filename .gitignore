@@ -80,6 +80,7 @@ xtask/Cargo.lock
 !/integration/fixtures/runtime/crates/runtime-trellis/src/
 /integration/fixtures/runtime/crates/runtime-trellis/src/*
 !/integration/fixtures/runtime/crates/runtime-trellis/src/lib.rs
+/integration/fixtures/http-provider/packages/http-provider/
 /integration/fixtures/runtime/packages/runtime-trellis/
 /integration/fixtures/runtime/v2/packages/runtime-trellis/
 /integration/fixtures/runtime-pinned/packages/runtime-trellis/

@@ -1586,6 +1586,23 @@ ownership comes from verified service authority and its current queue binding.
 Recreated queues get fresh allocation-scoped delivery subjects, and saved purge
 cutoffs protect new keyed coordination from delayed old deletions.
 
+### HTTP publication and outgoing delivery
+
+An HTTP declaration such as http Partner@v1 { title "Partner"; description
+"Submit orders."; post "/orders" { rpc orders.Create; status 201; } }
+selects native actions from a locked package. Generate OpenAPI with trellis
+openapi Partner. Use trellis http review, install and mount separately.
+Upgrade providers before enabling a mount. Personal and service-account
+bearers select HTTP API generations and current approved grants. Never forward
+a bearer. Keep the returned Operation Location across key rotation.
+
+Use hook All { event orders.Created; } in an HTTP declaration for a system
+export. For customer delivery declare a native hook with input and event,
+grant hook management separately, and expose it with hook Mine { hook
+orders.CustomerOrders; }. Only the platform dispatcher can invoke the two
+provider decisions. Check domain access on every attempt. Treat delivery IDs
+as deduplication keys. Key revocation alone does not end a continuing export.
+
 ## Resources And Data
 
 Connected services expose declared KV, Store, Consumer, and Job handles. Apps,

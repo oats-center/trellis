@@ -427,6 +427,15 @@ Rust native apps have no settings handle.
 In tests, `TrellisTestRuntime::set_config(&identity, values, secrets)`
 stores values through `Auth.Config.Set`.
 
+### HTTP callers and outgoing hooks
+
+Native hook decisions use the generated provider's register_authorize_subscription_customer_orders
+and register_authorize_delivery_customer_orders methods for a CustomerOrders
+hook. The subscriber is in the typed decision input. For ordinary HTTP requests
+match SessionBinding::Http and SessionBinding::Anonymous, including the new
+ServiceAccount and Anonymous principal kinds. Operation ownership excludes
+the rotating credential ID.
+
 ### Webhooks
 
 The generated provider has one method per webhook endpoint returning

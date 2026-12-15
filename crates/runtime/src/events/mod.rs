@@ -121,6 +121,128 @@ fn events_forbidden(message: impl Into<String>) -> ServerError {
     ))
 }
 
+pub(crate) async fn verify_event(
+    owner: &trellis_rs::__internal::LiveProviderOwner,
+    input: trellis_events_runtime::EventAuthorizationInput,
+) -> Result<VerifiedEventPublisher, trellis_rs::service::EventVerificationFailure> {
+    use trellis_rs::service::EventVerificationFailure;
+    let headers = input
+        .headers
+        .as_ref()
+        .ok_or_else(|| EventVerificationFailure::Rejected(("missing event headers").into()))?;
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .map(|value| value.as_str())
+            .ok_or_else(|| {
+                EventVerificationFailure::Rejected(("missing event proof header").into())
+            })
+    };
+    let event: trellis_protocol::SessionEvent =
+        serde_json::from_str(header("Trellis-Session-Event")?)
+            .map_err(|_| EventVerificationFailure::Rejected(("invalid event transcript").into()))?;
+    let descriptor =
+        trellis_protocol::decode_event_descriptor_identity(header("Trellis-Event-Descriptor")?)
+            .map_err(|_| EventVerificationFailure::Rejected(("invalid event descriptor").into()))?;
+    trellis_protocol::validate_event_descriptor_subject(&descriptor, &input.subject).map_err(
+        |_| EventVerificationFailure::Rejected("event subject differs from descriptor".into()),
+    )?;
+    if event.subject != input.subject
+        || descriptor.api_id() != event.api_id
+        || descriptor.event_name() != event.action
+        || header("authorization-context")? != event.authority_digest
+        || header("Nats-Msg-Id")? != event.event_id
+        || header("Trellis-Event-Time")? != event.event_time
+    {
+        return Err(EventVerificationFailure::Rejected(
+            ("event headers differ from signed transcript").into(),
+        ));
+    }
+    let proof = trellis_protocol::SessionEventProof::parse(header("proof")?)
+        .map_err(|_| EventVerificationFailure::Rejected(("invalid event proof").into()))?;
+    let authority_owner = owner.runtime_authorization_owner();
+    let transport = owner.runtime_nats();
+    let status = authority_owner
+        .historical_status(&transport, &event.authority_digest)
+        .await
+        .map_err(|error| EventVerificationFailure::Retryable(error.to_string()))?;
+    let action = trellis_protocol::CatalogActionIdentity {
+        kind: ApiSurfaceKind::Event,
+        name: event.action.clone(),
+        direction: PermissionAction::Publish,
+    };
+    let verified = authority_owner
+        .verify_historical_event(
+            &transport,
+            trellis_rs::client::HistoricalEventVerificationInput {
+                event: &event,
+                payload: &input.payload,
+                proof: &proof,
+                action: &action,
+                original_publication: &input.original_publication,
+                status: &status,
+            },
+        )
+        .await
+        .map_err(|error| match error {
+            trellis_rs::client::TrellisClientError::AuthorizationUnavailable(_) => {
+                EventVerificationFailure::Retryable(error.to_string())
+            }
+            _ => EventVerificationFailure::Rejected(error.to_string()),
+        })?;
+    let authority = verified.authority().authority();
+    if header("session-key")? != authority.session_public_key {
+        return Err(EventVerificationFailure::Rejected(
+            ("event session key differs from authority").into(),
+        ));
+    }
+    let (kind, participant_id, deployment_id, instance_id) = match &authority.binding {
+        trellis_protocol::SessionBinding::Http { .. }
+        | trellis_protocol::SessionBinding::Anonymous { .. } => {
+            return Err(EventVerificationFailure::Rejected(
+                "HTTP credentials cannot publish events".into(),
+            ))
+        }
+        trellis_protocol::SessionBinding::Service {
+            participant_id,
+            deployment_id,
+            instance_id,
+        } => (
+            "service",
+            participant_id.clone(),
+            Some(deployment_id.clone()),
+            Some(instance_id.clone()),
+        ),
+        trellis_protocol::SessionBinding::Device {
+            participant_id,
+            deployment_id,
+            instance_id,
+            ..
+        } => (
+            "device",
+            participant_id.clone(),
+            Some(deployment_id.clone()),
+            Some(instance_id.clone()),
+        ),
+        trellis_protocol::SessionBinding::Browser { client_id, .. }
+        | trellis_protocol::SessionBinding::Native { client_id, .. } => {
+            ("user", client_id.clone(), None, None)
+        }
+    };
+    Ok(VerifiedEventPublisher {
+        kind: kind.into(),
+        participant_id,
+        deployment_id,
+        instance_id,
+        principal_id: authority.principal_id.clone(),
+        connection_id: authority.authorization_session_id.clone(),
+        login_session_id: authority.login_session_id.clone(),
+        context_digest: event.authority_digest.clone(),
+        owner_contract_id: event.api_id.clone(),
+        owner_event_name: event.action.clone(),
+    })
+}
+
 pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, RuntimeError> {
     let store = EventsStore::new(
         context.pool.clone(),
@@ -195,125 +317,7 @@ async fn start_inner(
                     .ok_or_else(|| {
                         EventVerificationFailure::Retryable(("Events provider stopped").into())
                     })?;
-                let headers = input.headers.as_ref().ok_or_else(|| {
-                    EventVerificationFailure::Rejected(("missing event headers").into())
-                })?;
-                let header = |name: &str| {
-                    headers
-                        .get(name)
-                        .map(|value| value.as_str())
-                        .ok_or_else(|| {
-                            EventVerificationFailure::Rejected(
-                                ("missing event proof header").into(),
-                            )
-                        })
-                };
-                let event: trellis_protocol::SessionEvent =
-                    serde_json::from_str(header("Trellis-Session-Event")?).map_err(|_| {
-                        EventVerificationFailure::Rejected(("invalid event transcript").into())
-                    })?;
-                let descriptor = trellis_protocol::decode_event_descriptor_identity(header(
-                    "Trellis-Event-Descriptor",
-                )?)
-                .map_err(|_| {
-                    EventVerificationFailure::Rejected(("invalid event descriptor").into())
-                })?;
-                trellis_protocol::validate_event_descriptor_subject(&descriptor, &input.subject)
-                    .map_err(|_| {
-                        EventVerificationFailure::Rejected(
-                            "event subject differs from descriptor".into(),
-                        )
-                    })?;
-                if event.subject != input.subject
-                    || descriptor.api_id() != event.api_id
-                    || descriptor.event_name() != event.action
-                    || header("authorization-context")? != event.authority_digest
-                    || header("Nats-Msg-Id")? != event.event_id
-                    || header("Trellis-Event-Time")? != event.event_time
-                {
-                    return Err(EventVerificationFailure::Rejected(
-                        ("event headers differ from signed transcript").into(),
-                    ));
-                }
-                let proof =
-                    trellis_protocol::SessionEventProof::parse(header("proof")?).map_err(|_| {
-                        EventVerificationFailure::Rejected(("invalid event proof").into())
-                    })?;
-                let authority_owner = owner.runtime_authorization_owner();
-                let transport = owner.runtime_nats();
-                let status = authority_owner
-                    .historical_status(&transport, &event.authority_digest)
-                    .await
-                    .map_err(|error| EventVerificationFailure::Retryable(error.to_string()))?;
-                let action = trellis_protocol::CatalogActionIdentity {
-                    kind: ApiSurfaceKind::Event,
-                    name: event.action.clone(),
-                    direction: PermissionAction::Publish,
-                };
-                let verified = authority_owner
-                    .verify_historical_event(
-                        &transport,
-                        trellis_rs::client::HistoricalEventVerificationInput {
-                            event: &event,
-                            payload: &input.payload,
-                            proof: &proof,
-                            action: &action,
-                            original_publication: &input.original_publication,
-                            status: &status,
-                        },
-                    )
-                    .await
-                    .map_err(|error| match error {
-                        trellis_rs::client::TrellisClientError::AuthorizationUnavailable(_) => {
-                            EventVerificationFailure::Retryable(error.to_string())
-                        }
-                        _ => EventVerificationFailure::Rejected(error.to_string()),
-                    })?;
-                let authority = verified.authority().authority();
-                if header("session-key")? != authority.session_public_key {
-                    return Err(EventVerificationFailure::Rejected(
-                        ("event session key differs from authority").into(),
-                    ));
-                }
-                let (kind, participant_id, deployment_id, instance_id) = match &authority.binding {
-                    trellis_protocol::SessionBinding::Service {
-                        participant_id,
-                        deployment_id,
-                        instance_id,
-                    } => (
-                        "service",
-                        participant_id.clone(),
-                        Some(deployment_id.clone()),
-                        Some(instance_id.clone()),
-                    ),
-                    trellis_protocol::SessionBinding::Device {
-                        participant_id,
-                        deployment_id,
-                        instance_id,
-                        ..
-                    } => (
-                        "device",
-                        participant_id.clone(),
-                        Some(deployment_id.clone()),
-                        Some(instance_id.clone()),
-                    ),
-                    trellis_protocol::SessionBinding::Browser { client_id, .. }
-                    | trellis_protocol::SessionBinding::Native { client_id, .. } => {
-                        ("user", client_id.clone(), None, None)
-                    }
-                };
-                Ok(VerifiedEventPublisher {
-                    kind: kind.into(),
-                    participant_id,
-                    deployment_id,
-                    instance_id,
-                    principal_id: authority.principal_id.clone(),
-                    connection_id: authority.authorization_session_id.clone(),
-                    login_session_id: authority.login_session_id.clone(),
-                    context_digest: event.authority_digest.clone(),
-                    owner_contract_id: event.api_id.clone(),
-                    owner_event_name: event.action.clone(),
-                })
+                verify_event(&owner, input).await
             })
                 as std::pin::Pin<
                     Box<

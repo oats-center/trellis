@@ -337,9 +337,11 @@ reference (`ER` and a ULID) when they arrive. A handler that fails the request o
 what it could not do and why, and answers with that ID as the reference; once
 the response is ready, one line is logged at `error` with `error_id` and
 `request_id` both set to the ID, `trace_id` from an inbound `traceparent`,
-`route` (`<method> <path>`, never the query), `service` = `trellis`, `status`,
+`route` (method and matched path template, with `<unmatched>` as the fallback),
+`service` = `trellis`, `status`,
 `error_type` = `UnexpectedError`, `code` (the code the caller got), `error` and
-`cause`. Refusals and invalid requests are not server failures and log no such
+`cause`. The route excludes path parameter values and query strings.
+Refusals and invalid requests are not server failures and log no such
 line. A store that could not answer is a server failure, never a refusal: a
 Portal page whose login, session or account-link lookup failed answers
 `server_error` with a reference, and `access_denied` only when the login or

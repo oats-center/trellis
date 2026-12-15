@@ -46,6 +46,8 @@ pub struct ResealReport {
     pub account_flows: usize,
     /// Re-sealed export spool keys in `trellis_platform.service_export_spools`.
     pub service_export_spools: usize,
+    /// Re-sealed current, overlapping and proposed HTTP receiver keys.
+    pub outgoing_secrets: usize,
 }
 
 impl ResealReport {
@@ -59,6 +61,7 @@ impl ResealReport {
             + self.installation
             + self.authorization_issuers
             + self.account_flows
+            + self.outgoing_secrets
             + self.service_export_spools
     }
 
@@ -73,6 +76,7 @@ impl ResealReport {
         self.authorization_issuers += other.authorization_issuers;
         self.account_flows += other.account_flows;
         self.service_export_spools += other.service_export_spools;
+        self.outgoing_secrets += other.outgoing_secrets;
     }
 }
 
@@ -497,6 +501,13 @@ impl OAuthStorage {
         if let Some((token_hash, bytes)) = spool_key {
             self.unseal_raw("export_spool_key", &token_hash, &bytes)
                 .map_err(unsealed)?;
+        }
+
+        if let Some((id,bytes))=sqlx::query_as::<_,(String,Vec<u8>)>(
+            "SELECT subscription_id,coalesce(sealed_secret,proposed_key) FROM trellis_platform.hook_destinations
+             WHERE disabled_at IS NULL AND coalesce(sealed_secret,proposed_key) IS NOT NULL LIMIT 1")
+            .fetch_optional(&mut *conn).await?{
+            self.unseal_raw("outgoing",&id,&bytes).map_err(unsealed)?;
         }
 
         // 10. idempotency_results (encrypted purposes)
@@ -2111,6 +2122,45 @@ impl OAuthStorage {
             report.idempotency_results += count;
         }
 
+        // Do not overwrite a rotation or a verification that won the race.
+        for column in ["sealed_secret", "sealed_previous", "proposed_key"] {
+            let mut after = (String::new(), String::new());
+            let read=format!("SELECT tenant_id,subscription_id,{column} FROM trellis_platform.hook_destinations
+                WHERE (tenant_id,subscription_id)>($1,$2) AND {column} IS NOT NULL ORDER BY tenant_id,subscription_id LIMIT 64");
+            let write = format!(
+                "UPDATE trellis_platform.hook_destinations SET {column}=$4
+                WHERE tenant_id=$1 AND subscription_id=$2 AND {column}=$3"
+            );
+            loop {
+                let rows: Vec<(String, String, Vec<u8>)> =
+                    sqlx::query_as(sqlx::AssertSqlSafe(read.as_str()))
+                        .bind(&after.0)
+                        .bind(&after.1)
+                        .fetch_all(self.authority.pool())
+                        .await
+                        .map_err(failure)?;
+                if rows.is_empty() {
+                    break;
+                }
+                for (tid, id, sealed) in rows {
+                    if !is_sealed_with(&sealed, &primary_id) {
+                        let clear = self.unseal_raw("outgoing", &id, &sealed)?;
+                        let updated = self.seal_raw("outgoing", &id, &clear)?;
+                        report.outgoing_secrets += sqlx::query(sqlx::AssertSqlSafe(write.as_str()))
+                            .bind(&tid)
+                            .bind(&id)
+                            .bind(sealed)
+                            .bind(updated)
+                            .execute(self.authority.pool())
+                            .await
+                            .map_err(failure)?
+                            .rows_affected()
+                            as usize;
+                    }
+                    after = (tid, id);
+                }
+            }
+        }
         Ok(report)
     }
 
@@ -3151,6 +3201,9 @@ pub async fn rotate_oauth_storage_key(
         "SELECT sealed_private_seed FROM trellis_platform.authorization_issuers WHERE sealed_private_seed IS NOT NULL",
         "SELECT sealed_delivery_token FROM trellis_platform.account_flows WHERE sealed_delivery_token IS NOT NULL",
         "SELECT sealed_key FROM trellis_platform.service_export_spools",
+        "SELECT sealed_secret FROM trellis_platform.hook_destinations WHERE sealed_secret IS NOT NULL",
+        "SELECT sealed_previous FROM trellis_platform.hook_destinations WHERE sealed_previous IS NOT NULL",
+        "SELECT proposed_key FROM trellis_platform.hook_destinations WHERE proposed_key IS NOT NULL",
     ] {
         let mut rows = sqlx::query_scalar::<_, Vec<u8>>(sql).fetch(pool);
         while let Some(bytes) = rows

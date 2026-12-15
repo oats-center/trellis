@@ -176,6 +176,102 @@ export const adminMethods = {
     apis.auth.API.actions["rpc:Apis.Get"],
     (client, input) => client.apisGet(input).orThrow(),
   ),
+  authPackagesResolve: adminMethod(
+    apis.auth.API.actions["rpc:Packages.Resolve"],
+    (client, input) => client.packagesResolve(input).orThrow(),
+  ),
+  authHttpHooksCreate: adminMethod(
+    apis.auth.API.actions["rpc:HttpHooks.Create"],
+    (client, input) => client.httpHooksCreate(input).orThrow(),
+  ),
+  authHttpHooksDisable: adminMethod(
+    apis.auth.API.actions["rpc:HttpHooks.Disable"],
+    (client, input) => client.httpHooksDisable(input).orThrow(),
+  ),
+  authHttpHooksResume: adminMethod(
+    apis.auth.API.actions["rpc:HttpHooks.Resume"],
+    (client, input) => client.httpHooksResume(input).orThrow(),
+  ),
+  authHttpHooksRotate: adminMethod(
+    apis.auth.API.actions["rpc:HttpHooks.Rotate"],
+    (client, input) => client.httpHooksRotate(input).orThrow(),
+  ),
+  authHttpHooksDeliveries: adminMethod(
+    apis.auth.API.actions["rpc:HttpHooks.Deliveries"],
+    (client, input) => client.httpHooksDeliveries(input).orThrow(),
+  ),
+  authHttpHooksList: adminMethod(
+    apis.auth.API.actions["rpc:HttpHooks.List"],
+    (client, input) => client.httpHooksList(input).orThrow(),
+  ),
+  authHttpHooksReplay: adminMethod(
+    apis.auth.API.actions["rpc:HttpHooks.Replay"],
+    (client, input) => client.httpHooksReplay(input).orThrow(),
+  ),
+  authHttpApisReview: adminMethod(
+    apis.auth.API.actions["rpc:HttpApis.Review"],
+    (client, input) => client.httpApisReview(input).orThrow(),
+  ),
+  authHttpApisList: adminMethod(
+    apis.auth.API.actions["rpc:HttpApis.List"],
+    (client, input) => client.httpApisList(input).orThrow(),
+  ),
+  authHttpApisInstall: adminMethod(
+    apis.auth.API.actions["rpc:HttpApis.Install"],
+    (client, input) => client.httpApisInstall(input).orThrow(),
+  ),
+  authHttpApisUpdate: adminMethod(
+    apis.auth.API.actions["rpc:HttpApis.Update"],
+    (client, input) => client.httpApisUpdate(input).orThrow(),
+  ),
+  authHttpApisRetire: adminMethod(
+    apis.auth.API.actions["rpc:HttpApis.Retire"],
+    (client, input) => client.httpApisRetire(input).orThrow(),
+  ),
+  authHttpMountsApply: adminMethod(
+    apis.auth.API.actions["rpc:HttpMounts.Apply"],
+    (client, input) => client.httpMountsApply(input).orThrow(),
+  ),
+  authHttpMountsDisable: adminMethod(
+    apis.auth.API.actions["rpc:HttpMounts.Disable"],
+    (client, input) => client.httpMountsDisable(input).orThrow(),
+  ),
+  authServiceAccountsCreate: adminMethod(
+    apis.auth.API.actions["rpc:ServiceAccounts.Create"],
+    (client, input) => client.serviceAccountsCreate(input).orThrow(),
+  ),
+  authServiceAccountsSetEnabled: adminMethod(
+    apis.auth.API.actions["rpc:ServiceAccounts.SetEnabled"],
+    (client, input) => client.serviceAccountsSetEnabled(input).orThrow(),
+  ),
+  authHttpKeysPreview: adminMethod(
+    apis.auth.API.actions["rpc:HttpKeys.Preview"],
+    (client, input) => client.httpKeysPreview(input).orThrow(),
+  ),
+  authHttpKeysStage: adminMethod(
+    apis.auth.API.actions["rpc:HttpKeys.Stage"],
+    (client, input) => client.httpKeysStage(input).orThrow(),
+  ),
+  authHttpKeysScope: adminMethod(
+    apis.auth.API.actions["rpc:HttpKeys.Scope"],
+    (client, input) => client.httpKeysScope(input).orThrow(),
+  ),
+  authHttpKeysIssue: adminMethod(
+    apis.auth.API.actions["rpc:HttpKeys.Issue"],
+    (client, input) => client.httpKeysIssue(input).orThrow(),
+  ),
+  authHttpKeysList: adminMethod(
+    apis.auth.API.actions["rpc:HttpKeys.List"],
+    (client, input) => client.httpKeysList(input).orThrow(),
+  ),
+  authHttpKeysRotate: adminMethod(
+    apis.auth.API.actions["rpc:HttpKeys.Rotate"],
+    (client, input) => client.httpKeysRotate(input).orThrow(),
+  ),
+  authHttpKeysRevoke: adminMethod(
+    apis.auth.API.actions["rpc:HttpKeys.Revoke"],
+    (client, input) => client.httpKeysRevoke(input).orThrow(),
+  ),
   authApisReview: adminMethod(
     apis.auth.API.actions["rpc:Apis.Review"],
     (client, input) => client.apisReview(input).orThrow(),

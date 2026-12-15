@@ -19,6 +19,7 @@ export type UpdateChanges = {
   addedApis: readonly string[];
   sharedApis: readonly string[];
   removedApis: readonly string[];
+  httpConsentChanges?: readonly string[];
   acceptedApis: readonly string[];
   acceptedUsedApis: readonly string[];
 };
@@ -57,6 +58,10 @@ export function describeUpdateChanges(
 ): { asks: string[]; givesUp: string[]; provides: string[] } {
   return {
     asks: [
+      ...(changes.httpConsentChanges ?? []).map(
+        (id) =>
+          `Review HTTP access for ${capabilityLabel(id, titles)}. Unapproved access will stop.`,
+      ),
       ...changes.addedCapabilities.map((id) => capabilityLabel(id, titles)),
       ...changes.addedResources.map(resourceLabel),
       ...changes.reattachedResources.map(
@@ -127,6 +132,7 @@ export function summarizeUpdateChanges(changes: UpdateChanges): string[] {
     parts.push(`offers ${counted(changes.addedApis.length, "API")}`);
   if (changes.removedApis.length)
     parts.push(`stops offering ${counted(changes.removedApis.length, "API")}`);
+  if (changes.httpConsentChanges?.length) parts.push("HTTP consent changes");
   if (changes.acceptedApis.length)
     parts.push(`${counted(changes.acceptedApis.length, "API")} updated`);
   if (changes.acceptedUsedApis.length)

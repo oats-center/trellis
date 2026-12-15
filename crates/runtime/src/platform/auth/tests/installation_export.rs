@@ -1006,3 +1006,185 @@ async fn a_misshapen_export_is_refused_naming_where() {
         assert!(!has_user(&target, &person).await);
     }
 }
+
+#[tokio::test]
+async fn http_bridge_import_requires_cutover_and_keeps_owner_and_receiver_keys() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde_json::json;
+    use trellis_protocol::model::IdKind;
+    let f = fixture().await;
+    let source = sealed(&f.store, 7).await;
+    let (_dir, target, admin) = destination("Sees contents.").await;
+    let declared = SOURCE.replace(
+        "\n rpc Get",
+        "\n event Saved { payload Document; }\n rpc Get",
+    );
+    accept(&f.store, &f.admin, &declared, false, NOW).await;
+    accept(&target.authority, &admin, &declared, false, NOW).await;
+    let package = evidence(&format!(
+        r#"{declared}
+        http Library@v1 {{
+          title "Library";
+          description "Books";
+          post "/find" {{ rpc documents.Get; }}
+          hook Changes {{ event documents.Saved; }}
+        }}"#
+    ));
+    let graph = trellis_idl::compile_evidence(package.clone()).unwrap();
+    let api = graph
+        .root_package()
+        .http_apis()
+        .keys()
+        .next()
+        .unwrap()
+        .as_str();
+    let owner = IdKind::ServiceAccount.generate();
+    let key = IdKind::HttpKey.generate();
+    let hook = IdKind::HookSubscription.generate();
+    let mount = IdKind::HttpMount.generate();
+    let tid = f.store.tenant_id();
+    let mut config = exported_records(&source, NOW).await;
+    let (generation, consent): (i64, i64) = sqlx::query_as(
+        "SELECT identity_generation,consent_revision FROM trellis_platform.capability_identities
+         WHERE tenant_id=$1 AND capability_id=$2 AND state='active'",
+    )
+    .bind(tid)
+    .bind(&f.read)
+    .fetch_one(f.store.pool())
+    .await
+    .unwrap();
+    let builtin = "trellis.auth.v1:users.read";
+    let (identity, revision, grants): (i64, i64, String) = sqlx::query_as(
+        "SELECT identity_generation,consent_revision,grants FROM trellis_platform.capability_identities
+         WHERE tenant_id='system' AND capability_id=$1 AND state='active'",
+    )
+    .bind(builtin)
+    .fetch_one(f.store.pool())
+    .await
+    .unwrap();
+    config.records.insert(
+        "serviceAccounts".into(),
+        vec![json!({
+            "tenant_id": tid,
+            "principal_id": owner,
+            "state": "active",
+            "service_account_name": "Catalog",
+            "version": 1,
+            "created_at": NOW,
+            "grants": [{"grant_id": IdKind::Grant.generate(),
+            "capability_id": f.read,
+            "generation": generation,
+            "grants": "Sees contents."}, {
+            "grant_id": IdKind::Grant.generate(),
+            "capability_id": builtin,
+            "generation": identity,
+            "grants": grants}]
+        })],
+    );
+    config.records.insert(
+        "httpApis".into(),
+        vec![json!({
+            "tenant_id": tid,
+            "api_id": api,
+            "generation": 1,
+            "revision": 1,
+            "revisions": [{"revision": 1,
+            "evidence": serde_json::to_string(&package).unwrap(),
+            "accepted_at": NOW}]
+        })],
+    );
+    config.records.insert(
+        "httpMounts".into(),
+        vec![json!({
+            "tenant_id": tid,
+            "mount_id": mount,
+            "api_id": api,
+            "generation": 1,
+            "revision": 1,
+            "segment": "library",
+            "starts_enabled": true,
+            "origins": [],
+            "version": 1,
+            "anonymous_principals": {},
+            "control_projections": {}
+        })],
+    );
+    let verifier = super::super::postgres::text_digest(
+        &trellis_protocol::model::TokenKind::HttpBearer
+            .generate()
+            .unwrap(),
+    );
+    config.records.insert(
+        "httpKeys".into(),
+        vec![json!({
+            "tenant_id": tid,
+            "key_id": key,
+            "owner_id": owner,
+            "name": "Reader",
+            "verifier": verifier,
+            "version": 1,
+            "approved_at": NOW,
+            "apis": [{"api_id": api,
+            "generation": 1}],
+            "approvals": [{"capability_id": f.read,
+            "identity_generation": generation,
+            "consent_revision": consent,
+            "grants": "Sees contents."}, {
+            "capability_id": builtin,
+            "identity_generation": identity,
+            "consent_revision": revision,
+            "grants": grants}]
+        })],
+    );
+    config.records.insert(
+        "hookSubscriptions".into(),
+        vec![json!({
+            "tenant_id": tid,
+            "subscription_id": hook,
+            "api_id": api,
+            "generation": 1,
+            "revision": 1,
+            "hook": "Changes",
+            "filters": {},
+            "url": "https://library.invalid",
+            "secret": STANDARD.encode([7;32]),
+            "version": 1,
+            "created_at": NOW
+        })],
+    );
+    let first = imported(&source, &config).await;
+    assert!(
+        !skipped(&first, "hookSubscriptions", &hook),
+        "{:?}",
+        first.skipped
+    );
+    let transferred = exported_records(&source, NOW).await;
+    let report = imported(&target, &transferred).await;
+    assert!(!skipped(&report, "httpKeys", &key), "{:?}", report.skipped);
+    let (who, pending, enabled, suspended, sealed): (String, bool, bool, bool, Vec<u8>) =
+        sqlx::query_as("SELECT owner_id,pending_import,m.enabled,s.suspended,s.sealed_secret
+                        FROM trellis_platform.http_keys k JOIN trellis_platform.http_key_apis a USING(tenant_id,
+                          key_id)
+                        JOIN trellis_platform.http_mounts m USING(tenant_id,api_id,generation)
+                        JOIN trellis_platform.hook_destinations s USING(tenant_id,api_id,generation)
+                        JOIN trellis_platform.http_approvals c ON c.tenant_id=k.tenant_id AND c.key_id=k.key_id
+                        WHERE k.verifier=$1 AND m.mount_id=$2 AND s.subscription_id=$3 AND c.capability_id=$4")
+            .bind(&verifier)
+            .bind(&mount)
+            .bind(&hook)
+            .bind(builtin)
+            .fetch_one(target.authority.pool())
+            .await
+            .unwrap();
+    assert_eq!(who, owner);
+    assert!(pending && !enabled && suspended);
+    assert_eq!(
+        target
+            .authority
+            .unseal_bytes("outgoing", &hook, &sealed)
+            .unwrap(),
+        [7; 32]
+    );
+    let conflicts = imported(&target, &transferred).await;
+    assert!(skipped(&conflicts, "httpKeys", &key));
+}

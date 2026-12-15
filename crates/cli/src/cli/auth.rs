@@ -697,3 +697,148 @@ pub struct UserEditArgs {
     #[arg(long)]
     pub name: Option<String>,
 }
+
+/// HTTP publications and credentials in the active workspace.
+#[derive(Debug, Subcommand)]
+pub enum HttpCommand {
+    /// List active HTTP declarations with their pinned mounts.
+    List {
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// Review a locked package without publishing it.
+    Review(HttpSource),
+    /// Review changed service account access for a proposed native package.
+    Preview {
+        #[command(flatten)]
+        source: HttpSource,
+        #[arg(long)]
+        after: Option<String>,
+        /// Stage these selection digests for activation. Repeat for each approval.
+        #[arg(long)]
+        approve: Vec<String>,
+    },
+    /// Install the exact reviewed package as a new generation.
+    Install(HttpAccept),
+    /// Accept a compatible revision without switching mounts.
+    Update(HttpAccept),
+    /// Retire a generation after disabling its mounts.
+    Retire {
+        api: String,
+        generation: u64,
+        revision: u64,
+    },
+    /// Publish or switch a mount. Supply its ID and version to update it.
+    Mount {
+        api: String,
+        generation: u64,
+        revision: u64,
+        segment: String,
+        #[arg(long)]
+        origin: Vec<String>,
+        #[arg(long, requires = "version")]
+        mount_id: Option<String>,
+        #[arg(long, requires = "mount_id")]
+        version: Option<u64>,
+        #[arg(long)]
+        disable_starts: bool,
+    },
+    /// Stop admitting requests on a mount.
+    Disable { mount_id: String, version: u64 },
+    /// Create a machine account without granting access.
+    CreateAccount { name: String },
+    /// List machine accounts.
+    Accounts {
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// Enable or disable a machine account at its current revision.
+    SetAccount {
+        account: String,
+        revision: u64,
+        #[arg(long,action=clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// Review eligible grants and consent text before issuing a key.
+    Scope {
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// List personal keys or an account's keys, without their secrets.
+    Keys {
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// Issue a key from a JSON selection of name, apis, approvals and optional expiresAt.
+    Issue {
+        file: PathBuf,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Replace an existing key's approved apis and approvals from JSON.
+    Reapprove {
+        key: String,
+        revision: u64,
+        file: PathBuf,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Return a new bearer once. Optional previous-key overlap is in seconds.
+    Rotate {
+        key: String,
+        revision: u64,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        overlap: u32,
+    },
+    /// Disable both current and previous bearers.
+    Revoke {
+        key: String,
+        revision: u64,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// List outgoing destinations and their pending and failed deliveries.
+    Hooks {
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// Approve a system export from JSON and print its receiver secret once.
+    CreateHook { file: std::path::PathBuf },
+    /// Approve delivery of new Events on an imported system subscription.
+    ResumeHook { subscription: String, revision: u64 },
+    /// Replace the receiver secret with a 24-hour overlap.
+    RotateHook { subscription: String, revision: u64 },
+    /// Stop delivery and cancel pending sends.
+    DisableHook { subscription: String, revision: u64 },
+    /// Inspect attempts for a destination.
+    Deliveries {
+        subscription: String,
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// Retry one dead letter for its original receiver.
+    Replay { delivery: String },
+}
+
+/// Local HTTP declaration and exact locked source graph.
+#[derive(Debug, Args)]
+pub struct HttpSource {
+    pub api: String,
+    #[arg(long, default_value = ".")]
+    pub root: PathBuf,
+}
+
+/// An acceptance is bound to the digest shown by review.
+#[derive(Debug, Args)]
+pub struct HttpAccept {
+    #[command(flatten)]
+    pub source: HttpSource,
+    #[arg(long)]
+    pub review_digest: String,
+}

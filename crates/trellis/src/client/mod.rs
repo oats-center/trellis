@@ -51,7 +51,7 @@ pub(crate) use connection::DeviceEnrollmentResponse;
 pub use connection::UserConnectOptions;
 pub(crate) use connection::SERVICE_AVAILABILITY_WAIT;
 pub use connection::{
-    DeviceConnectOptions, EventMessage, EventReplayPolicy, EventSubscribeOptions,
+    CertifiedCall, DeviceConnectOptions, EventMessage, EventReplayPolicy, EventSubscribeOptions,
     EventSubscriptionMode, ServiceConnectWithContractOptions, TrellisClient,
 };
 pub use error::{
@@ -96,7 +96,7 @@ pub use resources::{
     ResourceCodecError, ResourceRevision, StateHandle, StateReadError, StateResourceClient,
     StateValue, StateWriteError, StateWriteMode,
 };
-pub(crate) use subject::resolve_subject;
+pub use subject::resolve_subject;
 pub use subject::SubjectError;
 pub use transfer::{
     download_transfer_grant_from_value, DownloadTransferGrant, FileInfo,

@@ -102,6 +102,9 @@ fn api_reachable_types(
             if !reachable_apis.contains(api.identity()) {
                 continue;
             }
+            for hook in api.hooks().values() {
+                collect_type(graph, &hook.input, &mut result);
+            }
             for reference in api.errors().values().flatten() {
                 collect_type(graph, reference, &mut result);
             }

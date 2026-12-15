@@ -236,7 +236,10 @@ pub fn verify_session_response(
             instance_id,
             ..
         } => deployment_id == &certificate.deployment_id && instance_id == &certificate.instance_id,
-        SessionBinding::Browser { .. } | SessionBinding::Native { .. } => false,
+        SessionBinding::Browser { .. }
+        | SessionBinding::Native { .. }
+        | SessionBinding::Http { .. }
+        | SessionBinding::Anonymous { .. } => false,
     };
     if !deployment_matches
         || certificate.principal_id != provider.principal_id

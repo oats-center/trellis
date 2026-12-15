@@ -44,9 +44,9 @@ pub use authorization::{
     sign_session_authority, sign_session_event, sign_session_request, verify_session_authority,
     verify_session_event, verify_session_request, AuthenticatedCaller, AuthorityApi,
     AuthorityIssuerKey, AuthorityIssuerState, AuthorityProvider, CallerUser, CapabilityAuthority,
-    CredentialKind, OriginalEventPublication, PrincipalKind, SessionAuthorityPurpose,
-    SessionAuthorityVerificationInput, SessionAuthorityVerificationPolicy, SessionBinding,
-    SessionEvent, SessionEventProof, SessionEventVerificationInput, SessionRequest,
+    CredentialKind, HttpRequestScope, OriginalEventPublication, PrincipalKind,
+    SessionAuthorityPurpose, SessionAuthorityVerificationInput, SessionAuthorityVerificationPolicy,
+    SessionBinding, SessionEvent, SessionEventProof, SessionEventVerificationInput, SessionRequest,
     SessionRequestProof, SessionRequestVerificationInput, SignedSessionAuthority,
     UnsignedSessionAuthority, VerifiedSessionAuthority, VerifiedSessionEvent,
     VerifiedSessionRequest, ADMISSION_GET_DOMAIN_V1, ISSUER_METADATA_DOMAIN_V1,
@@ -64,8 +64,8 @@ pub use catalog::{
 };
 pub use error::{AuthorizationErrorCode, ProtocolError, SessionProofErrorCode};
 pub use identifiers::{
-    short_id, split_workspace, validate_api_id, validate_workspace, LOCAL_WORKSPACE,
-    MAX_API_ID_BYTES, MAX_WORKSPACE_BYTES,
+    short_id, split_workspace, validate_api_id, validate_http_api_id, validate_workspace,
+    LOCAL_WORKSPACE, MAX_API_ID_BYTES, MAX_WORKSPACE_BYTES,
 };
 pub use issuer_metadata::{
     sign_issuer_metadata, verify_issuer_metadata, AuthorityMaterial, AuthorizationSessionState,

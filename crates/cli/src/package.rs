@@ -194,6 +194,20 @@ pub async fn remove(format: OutputFormat, args: &RmArgs) -> Result<()> {
     print_result(format, &result, Some(format!("Removed {}", args.api_id)))
 }
 
+/// Print an OpenAPI 3.1 document for a locked HTTP declaration.
+pub fn openapi(args: &ProjectRootArgs, api: &str) -> Result<()> {
+    let root = canonical_root(&args.root)?;
+    let manifest = read_manifest(&root.join("trellis.toml"))?;
+    let graph = compile_project(&root, &manifest)?;
+    let declaration = graph
+        .root_package()
+        .http_apis()
+        .values()
+        .find(|d| d.identity.as_str() == api || d.name == api)
+        .ok_or_else(|| miette!("no HTTP declaration '{api}' in {}", graph.root()))?;
+    output::print_json(&declaration.openapi(&graph)?)
+}
+
 pub async fn check(format: OutputFormat, args: &ProjectRootArgs) -> Result<()> {
     let root = canonical_root(&args.root)?;
     let manifest = read_manifest(&root.join("trellis.toml"))?;

@@ -1,0 +1,9 @@
+[package]
+name = "http-provider"
+version = "1.0.0"
+
+[sources]
+runtime = "contract.trellis"
+
+[generate.typescript]
+output = "packages/http-provider"

@@ -127,6 +127,12 @@ export const ID_PREFIXES = Object.freeze({
   jobWait: "JW",
   projection: "PJ",
   processInstance: "PI",
+  serviceAccount: "SA",
+  httpKey: "AK",
+  httpMount: "HM",
+  anonymous: "AN",
+  hookSubscription: "HS",
+  hookDelivery: "HD",
   accountFlow: "AF",
 } as const);
 

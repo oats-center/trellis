@@ -11,11 +11,11 @@
 
 use std::{
     fmt::Display,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use axum::{
-    extract::Request,
+    extract::{MatchedPath, Request},
     http::{HeaderName, HeaderValue},
     middleware::Next,
     response::Response,
@@ -32,7 +32,9 @@ tokio::task_local! {
 #[derive(Debug)]
 pub(crate) struct HttpRequest {
     id: String,
-    route: String,
+    route: OnceLock<MatchedPath>,
+    pub(crate) bridge_route: OnceLock<String>,
+    pub(crate) request_id: OnceLock<String>,
     trace_id: Option<String>,
     failure: Mutex<Failure>,
 }
@@ -50,6 +52,16 @@ struct Failure {
 /// Middleware: answers `request` inside its own failure scope, then logs the
 /// failure the handler reported, if any, under the request's reference.
 pub(crate) async fn assign(request: Request, next: Next) -> Response {
+    // The supervisor forwards its fallback to the active platform router.
+    // That second match supplies the route for the original request scope.
+    let route = request.extensions().get::<MatchedPath>().cloned();
+    if let Some(current) = current() {
+        if let Some(path) = route {
+            let _ = current.route.set(path);
+        }
+        return next.run(request).await;
+    }
+    let method = request.method().clone();
     let trace_id = request
         .headers()
         .get("traceparent")
@@ -62,10 +74,13 @@ pub(crate) async fn assign(request: Request, next: Next) -> Response {
                 && trace.bytes().any(|byte| byte != b'0'))
             .then(|| trace.to_ascii_lowercase())
         });
-    // The path only: a query can carry codes and tokens.
+    // Tokens and customer data can occur in path parameters as well as queries.
+    // Log only the router's template, including when a handler fails early.
     let current = Arc::new(HttpRequest {
         id: trellis_protocol::model::IdKind::ErrorReference.generate(),
-        route: format!("{} {}", request.method(), request.uri().path()),
+        bridge_route: OnceLock::new(),
+        request_id: OnceLock::new(),
+        route: route.map(OnceLock::from).unwrap_or_default(),
         trace_id,
         failure: Mutex::new(Failure::default()),
     });
@@ -75,11 +90,17 @@ pub(crate) async fn assign(request: Request, next: Next) -> Response {
         return response;
     };
     let cause = (!failure.causes.is_empty()).then(|| failure.causes.join("; "));
+    let route = current
+        .bridge_route
+        .get()
+        .map(String::as_str)
+        .or_else(|| current.route.get().map(MatchedPath::as_str))
+        .unwrap_or("<unmatched>");
     tracing::error!(
         error_id = %current.id,
-        request_id = %current.id,
+        request_id = %current.request_id.get().unwrap_or(&current.id),
         trace_id = current.trace_id.as_deref(),
-        route = %current.route,
+        route = %format_args!("{method} {route}"),
         service = "trellis",
         error_type = "UnexpectedError",
         code = %code,

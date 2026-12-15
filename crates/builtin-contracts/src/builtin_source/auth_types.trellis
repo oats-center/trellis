@@ -1390,6 +1390,8 @@ model AuthWebhookSummary {
   unauthenticated: bool;
 }
 model AuthServiceUpdateChanges {
+  /// Changed consent that affects HTTP keys or customer subscriptions.
+  httpConsentChanges?: list<AuthCapabilityId>;
   addedCapabilities: list<AuthCapabilityId>;
   removedCapabilities: list<AuthCapabilityId>;
   addedResources: list<AuthServiceUpdateResource>;
@@ -2168,3 +2170,247 @@ model AuthAuditQueryRequest {
 
 /// Cursor-paginated security audit entries ordered newest-first.
 type AuthAuditQueryResponse = CursorPage<AuthAuditEntry>;
+
+/// Locked HTTP declarations can be reviewed before any URL exists.
+model AuthHttpReviewRequest {
+  tenantId?: AuthTenantId;
+  apiId: AuthApiId;
+  packageEvidence: AuthPackageEvidence;
+}
+model AuthHttpReview {
+  reviewDigest: AuthDigest;
+  apiId: AuthApiId;
+  generation: AuthRevision;
+  revision: AuthRevision;
+  openapi: json;
+  changes: list<string>;
+  targets: list<string>;
+}
+model AuthHttpAcceptRequest {
+  tenantId?: AuthTenantId;
+  apiId: AuthApiId;
+  packageEvidence: AuthPackageEvidence;
+  reviewDigest: AuthDigest;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthHttpRetireRequest {
+  tenantId?: AuthTenantId;
+  apiId: AuthApiId;
+  generation: AuthRevision;
+  revision: AuthRevision;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthHttpApplyRequest {
+  tenantId?: AuthTenantId;
+  apiId: AuthApiId;
+  generation: AuthRevision;
+  revision: AuthRevision;
+  segment: AuthShortName;
+  origins: list<string>;
+  startsEnabled: bool;
+  mountId?: ulid;
+  expectedVersion?: AuthRevision;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthHttpDisableRequest {
+  tenantId?: AuthTenantId;
+  mountId: ulid;
+  expectedVersion: AuthRevision;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthHttpMount {
+  mountId: ulid;
+  segment: AuthShortName;
+  revision: AuthRevision;
+  version: AuthRevision;
+  enabled: bool;
+  startsEnabled: bool;
+  origins: list<string>;
+}
+model AuthHttpInstallation {
+  apiId: AuthApiId;
+  generation: AuthRevision;
+  revision: AuthRevision;
+  retired: bool;
+  mounts: list<AuthHttpMount>;
+}
+model AuthHttpListRequest {
+  tenantId?: AuthTenantId;
+  after?: AuthApiId;
+}
+model AuthHttpListResponse { installations: list<AuthHttpInstallation>; next?: AuthApiId; }
+
+model AuthServiceAccountCreateRequest {
+  tenantId?: AuthTenantId;
+  name: AuthName;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthServiceAccountStateRequest {
+  tenantId?: AuthTenantId;
+  accountId: ulid;
+  enabled: bool;
+  expectedRevision: AuthRevision;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthServiceAccount {
+  accountId: ulid;
+  name: AuthName;
+  enabled: bool;
+  revision: AuthRevision;
+}
+model AuthServiceAccountsRequest { tenantId?: AuthTenantId; after?: ulid; }
+model AuthServiceAccounts { accounts: list<AuthServiceAccount>; next?: ulid; }
+model AuthHttpPreviewRequest {
+  tenantId?: AuthTenantId;
+  apiId: AuthApiId;
+  packageEvidence: AuthPackageEvidence;
+  after?: ulid;
+}
+model AuthHttpImpact {
+  recordId: ulid;
+  ownerId: ulid;
+  capabilityId: AuthCapabilityId;
+  approved: string;
+  proposed: string;
+  selection: AuthDigest;
+}
+model AuthHttpPreview {
+  records: list<AuthHttpImpact>;
+  next?: ulid;
+}
+model AuthHttpStageRequest {
+  tenantId?: AuthTenantId;
+  review: AuthHttpPreviewRequest;
+  selections: list<AuthDigest>;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthHttpSelection { apiId: AuthApiId; generation: AuthRevision; }
+model AuthHttpApproval {
+  capabilityId: AuthCapabilityId;
+  identityGeneration: AuthRevision;
+  consentRevision: AuthRevision;
+  grants: string;
+}
+model AuthHttpKeyRequest {
+  tenantId?: AuthTenantId;
+  serviceAccountId?: ulid;
+  after?: ulid;
+}
+model AuthHttpScope { capabilities: list<AuthHttpApproval>; next?: AuthCapabilityId; }
+model AuthHttpScopeRequest {
+  tenantId?: AuthTenantId;
+  serviceAccountId?: ulid;
+  after?: AuthCapabilityId;
+}
+model AuthHttpKey {
+  pendingImport: bool;
+  subscriptions: list<ulid>;
+  keyId: ulid;
+  ownerId: ulid;
+  name: AuthName;
+  revision: AuthRevision;
+  expiresAt?: timestamp;
+  lastUsedAt?: timestamp;
+  revoked: bool;
+  apis: list<AuthHttpSelection>;
+  approvals: list<AuthHttpApproval>;
+}
+model AuthHttpKeys { keys: list<AuthHttpKey>; next?: ulid; }
+model AuthHttpIssueRequest {
+  tenantId?: AuthTenantId;
+  serviceAccountId?: ulid;
+  name: AuthName;
+  expiresAt?: timestamp;
+  apis: list<AuthHttpSelection>;
+  approvals: list<AuthHttpApproval>;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthHttpKeyChangeRequest {
+  tenantId?: AuthTenantId;
+  serviceAccountId?: ulid;
+  keyId: ulid;
+  expectedRevision: AuthRevision;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthHttpRotateRequest {
+  tenantId?: AuthTenantId;
+  serviceAccountId?: ulid;
+  keyId: ulid;
+  expectedRevision: AuthRevision;
+  overlapSeconds: uint32(max=86400);
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthHttpReapproveRequest {
+  tenantId?: AuthTenantId;
+  serviceAccountId?: ulid;
+  keyId: ulid;
+  expectedRevision: AuthRevision;
+  apis: list<AuthHttpSelection>;
+  approvals: list<AuthHttpApproval>;
+  idempotencyKey: AuthIdempotencyKey;
+}
+/// A replay can recover the record ID but never the plaintext.
+model AuthHttpKeyResult {
+  keyId: ulid;
+  revision: AuthRevision;
+  secret?: string;
+}
+
+/// Enable intake for this locked Event mapping at this exact HTTPS endpoint.
+model AuthHttpHookCreateRequest {
+  tenantId?: AuthTenantId;
+  apiId: AuthApiId;
+  generation: AuthRevision;
+  revision: AuthRevision;
+  hook: AuthName;
+  url: AuthPath;
+  issuerPem?: string;
+  filters: map<json>;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthHttpHookChangeRequest {
+  tenantId?: AuthTenantId;
+  subscriptionId: ulid;
+  expectedRevision: AuthRevision;
+  idempotencyKey: AuthIdempotencyKey;
+}
+model AuthHttpHookChange {
+  subscriptionId: ulid;
+  revision: AuthRevision;
+  signingSecret?: string;
+}
+model AuthHttpHooksRequest { tenantId?: AuthTenantId; after?: ulid; }
+model AuthHttpHook {
+  customer: bool;
+  disabled: bool;
+  suspended: bool;
+  possibleGap: bool;
+  subscriptionId: ulid;
+  revision: AuthRevision;
+  apiId: AuthApiId;
+  hook: AuthName;
+  url: AuthPath;
+  active: bool;
+  pending: uint64;
+  failed: uint64;
+}
+model AuthHttpHooks { items: list<AuthHttpHook>; next?: ulid; }
+model AuthHttpDeliveriesRequest {
+  tenantId?: AuthTenantId;
+  subscriptionId: ulid;
+  after?: ulid;
+}
+model AuthHttpDelivery {
+  deliveryId: ulid;
+  eventId: ulid;
+  state: string;
+  attempts: uint32;
+  replays: uint32;
+  lastStatus?: uint32;
+}
+model AuthHttpDeliveries { items: list<AuthHttpDelivery>; next?: ulid; }
+model AuthHttpReplayRequest {
+  tenantId?: AuthTenantId;
+  deliveryId: ulid;
+  idempotencyKey: AuthIdempotencyKey;
+}

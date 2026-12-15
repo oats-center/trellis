@@ -1510,6 +1510,30 @@ impl PostgresAuthorizationStore {
         // Bound each root deletion separately so an empty table is visited
         // only once, even when a different table has a backlog.
         for statement in [
+            "UPDATE trellis_platform.http_keys SET verifier=NULL,previous_verifier=NULL,overlap_until=NULL
+             WHERE (tenant_id,key_id) IN (SELECT tenant_id,key_id FROM trellis_platform.http_keys
+             WHERE verifier IS NOT NULL AND expires_at<=$1 ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+            "UPDATE trellis_platform.http_keys SET previous_verifier=NULL,overlap_until=NULL
+             WHERE (tenant_id,key_id) IN (SELECT tenant_id,key_id FROM trellis_platform.http_keys
+             WHERE previous_verifier IS NOT NULL AND overlap_until<=$1 ORDER BY overlap_until LIMIT $2 FOR UPDATE SKIP LOCKED)",
+            "UPDATE trellis_platform.hook_destinations SET sealed_previous=NULL,overlap_until=NULL
+             WHERE (tenant_id,subscription_id) IN (SELECT tenant_id,subscription_id FROM trellis_platform.hook_destinations
+             WHERE sealed_previous IS NOT NULL AND overlap_until<=$1 ORDER BY overlap_until LIMIT $2 FOR UPDATE SKIP LOCKED)",
+            "DELETE FROM trellis_platform.hook_transitions WHERE (tenant_id,subscription_id,version) IN (
+                SELECT tenant_id,subscription_id,version FROM trellis_platform.hook_transitions
+                WHERE changed_at <= $1::bigint - 604800 ORDER BY changed_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+            "DELETE FROM trellis_platform.hook_deliveries WHERE (tenant_id,delivery_id) IN (
+                SELECT tenant_id,delivery_id FROM trellis_platform.hook_deliveries WHERE state!='pending'
+                AND created_at <= $1::bigint - 604800 ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+            "DELETE FROM trellis_platform.hook_intake WHERE (tenant_id,source_id,event_id) IN (
+                SELECT tenant_id,source_id,event_id FROM trellis_platform.hook_intake i
+                WHERE complete AND received_at <= $1::bigint - 604800
+                AND NOT EXISTS (SELECT FROM trellis_platform.hook_deliveries d
+                    WHERE (d.tenant_id,d.source_id,d.event_id)=(i.tenant_id,i.source_id,i.event_id))
+                ORDER BY received_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+            "DELETE FROM trellis_platform.http_contexts WHERE context_digest IN (
+                SELECT context_digest FROM trellis_platform.http_contexts WHERE maximum_acceptance_deadline <= $1
+                ORDER BY maximum_acceptance_deadline LIMIT $2 FOR UPDATE SKIP LOCKED)",
             "DELETE FROM trellis_platform.portal_sessions WHERE portal_session_id IN (
                 SELECT portal_session_id FROM trellis_platform.portal_sessions
                 WHERE expires_at <= $1 ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED)",

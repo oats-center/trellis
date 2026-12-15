@@ -69,7 +69,7 @@ fn to_i64(value: u64) -> Result<i64, AuthError> {
     i64::try_from(value).map_err(|_| AuthError::Invalid("numeric value out of range".into()))
 }
 
-fn api_tenant_id<'a>(store_tenant_id: &'a str, api_id: &str) -> &'a str {
+pub(super) fn api_tenant_id<'a>(store_tenant_id: &'a str, api_id: &str) -> &'a str {
     if api_id.to_ascii_lowercase().starts_with(RESERVED_API_PREFIX) {
         SYSTEM_TENANT_ID
     } else {
@@ -431,14 +431,16 @@ impl PostgresAuthorizationStore {
                 .into_iter()
                 .map(|issue| format!("{}: {}", issue.path, issue.message))
                 .collect();
-            // Consent covers the `grants` wording the user approved; the
+            // Consent covers hook management and the approved `grants` text. The
             // designer changes it when the meaning changes. Other edits,
             // including what a capability allows or a group's members,
             // reach approved apps within the same API version.
             for (capability, definition) in old.definition().capabilities() {
                 match candidate.definition().capabilities().get(capability) {
                     None => review.removed_capabilities.push(capability.to_string()),
-                    Some(next) if next.grants != definition.grants => {
+                    Some(next)
+                        if next.grants != definition.grants || next.hooks != definition.hooks =>
+                    {
                         review.consent_changes.push(capability.to_string());
                     }
                     _ => {}
@@ -768,6 +770,8 @@ impl PostgresAuthorizationStore {
             .await?;
         }
 
+        let renew_consents = !review.consent_changes.is_empty()
+            && super::http_keys::consent::available(tx.conn()).await?;
         let empty_members: Vec<String> = Vec::new();
         for (name, definition) in api.capabilities() {
             // Determine identity_generation first (or compute memberships after upsert).
@@ -838,6 +842,20 @@ impl PostgresAuthorizationStore {
                 now,
             )
             .await?;
+            if !definition.hooks.is_empty()
+                || (renew_consents && review.consent_changes.contains(&name.to_string()))
+            {
+                sqlx::query(
+                    "UPDATE trellis_platform.capability_identities SET managed_hooks=$4
+                    WHERE tenant_id=$1 AND capability_id=$2 AND identity_generation=$3",
+                )
+                .bind(&tenant_id)
+                .bind(name.as_str())
+                .bind(to_i64(identity_generation)?)
+                .bind(definition.hooks.iter().collect::<Vec<_>>())
+                .execute(tx.conn())
+                .await?;
+            }
             snapshot.capabilities.push(CatalogCapability {
                 capability_id: name.to_string(),
                 identity_generation: U64s::new(identity_generation),
@@ -881,6 +899,9 @@ impl PostgresAuthorizationStore {
             super::policy::apply_workspace_policy(tx, identity, edit, now, &tenant_id).await?;
         }
 
+        if renew_consents {
+            super::http_keys::consent::activate(tx.conn(), &tenant_id, &review, now).await?;
+        }
         let signer = self.current_signer(tx.conn()).await?;
         let snapshot = snapshot.sign(&signer)?;
         let snapshot_digest = snapshot.digest()?;

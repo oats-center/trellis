@@ -20,33 +20,9 @@ import {
   apps as removedApps,
   participants as removedParticipants,
 } from "../../integration/fixtures/runtime-removed/packages/runtime-trellis/index.js";
-import { withTrellisRuntime } from "./_support/runtime.ts";
+import { liveConnections, withTrellisRuntime } from "./_support/runtime.ts";
 
 const DEPLOYMENT = "active-apply";
-
-/** Current live presence entries for one deployment. */
-async function liveConnections(
-  runtime: TrellisTestRuntime,
-  deploymentId: string,
-) {
-  const listed = await runtime.callAdminRpc("authConnectionsList", {
-    state: "admitted",
-    page: { limit: 100 },
-  });
-  const sessions = await runtime.callAdminRpc("authAuthorizationSessionsList", {
-    deploymentId: codecs.ulid.decode(deploymentId),
-    page: { limit: 100 },
-  });
-  return listed.items.flatMap((attachment) => {
-    const session = sessions.items.find(
-      (item) =>
-        item.authorizationSessionId === attachment.authorizationSessionId,
-    );
-    return session
-      ? [{ ...attachment, instanceId: session.binding.instanceId }]
-      : [];
-  });
-}
 
 /** Waits until a native instance has a live physical connection. */
 function waitForConnection(

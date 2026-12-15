@@ -294,6 +294,22 @@ ordered `backoff` durations. `attempts 1` requires `backoff []`. Omitting retry
 uses five deliveries with `[5s, 30s, 2m, 10m]`; omitting deadline declares no
 deadline.
 
+## HTTP declarations and customer hooks
+
+A package may declare a separate [HTTP API](../core/http-bridge.md).
+Its locked imports select native RPCs, Operations and Event exports.
+`trellis openapi <name>` renders the HTTP declaration. Installation,
+publication and credential approval are separate changes.
+
+A native `hook Changes { input Filter; event Changed; }` generates
+`AuthorizeSubscriptionChanges` and `AuthorizeDeliveryChanges` as provider
+RPCs. The compiler lowers the two decisions before normal codec and service
+generation. The subscription decision returns `allow` and mandatory
+`constraints`. The delivery decision returns `deliver`. Use
+`allows { hook Changes; }` for management. It grants neither RPC invocation
+nor native subscription. A verified platform dispatcher invokes the handlers.
+See [outgoing webhooks](../core/outgoing-webhooks.md).
+
 ## Types and wire codecs
 
 Top-level declarations are models, enums, named scalar aliases, and API-scoped

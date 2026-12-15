@@ -981,6 +981,9 @@ impl PostgresAuthorizationStore {
             SessionBinding::Native { .. } => "native",
             SessionBinding::Service { .. } => "service",
             SessionBinding::Device { .. } => "device",
+            SessionBinding::Http { .. } | SessionBinding::Anonymous { .. } => {
+                return Err(AuthError::Denied)
+            }
         };
         let session_hard_deadline = if hard_deadline == i64::MAX {
             9_007_199_254_740_991_i64
@@ -1292,6 +1295,7 @@ impl PostgresAuthorizationStore {
                 inbox_prefix: admission.inbox_prefix.clone(),
                 login_session_id: current.login_session_id,
                 oauth_grant_id: grant.map(str::to_owned),
+                http: None,
                 capabilities: current.capabilities,
                 apis: current.apis,
                 provider_bindings: providers,

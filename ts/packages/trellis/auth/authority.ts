@@ -178,6 +178,7 @@ export class VerifiedAuthority {
       inboxPrefix: authority.inboxPrefix,
       loginSessionId: authority.loginSessionId,
       oauthGrantId: authority.oauthGrantId,
+      ...(authority.http && { http: authority.http }),
       capabilities: authority.capabilities,
       apis: authority.apis,
       ...(user && { user }),

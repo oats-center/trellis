@@ -216,6 +216,10 @@ pub enum PrincipalKind {
     Service,
     /// Provisioned device.
     Device,
+    /// A workspace machine integration authenticated with an HTTP key.
+    ServiceAccount,
+    /// Public HTTP route identity. This never denotes an individual.
+    Anonymous,
 }
 
 /// Credential record discriminator, independent of public-client kind.
@@ -226,6 +230,8 @@ pub enum CredentialKind {
     OAuthGrant,
     /// A provisioned public identity key.
     ProvisionedIdentity,
+    /// Personal or service-account HTTP key.
+    HttpKey,
 }
 
 /// Authority binding authenticated by Auth, not asserted by a message header.
@@ -269,6 +275,76 @@ pub enum SessionBinding {
         /// Verified generated participant identity.
         participant_id: String,
     },
+    /// A stable HTTP client identity across key and replica changes.
+    Http {
+        /// Runtime workspace, distinct from the package workspace.
+        tenant_id: String,
+        /// Fully qualified HTTP declaration including its major.
+        api_id: String,
+        /// Installation generation of the declaration.
+        generation: U64s,
+    },
+    /// A public RPC at one approved mount.
+    Anonymous {
+        /// Runtime workspace.
+        tenant_id: String,
+        /// Fully qualified HTTP declaration.
+        api_id: String,
+        /// Installation generation.
+        generation: U64s,
+        /// Approved mount.
+        mount_id: String,
+        /// Native public RPC.
+        action: String,
+    },
+}
+
+/// A signed restriction to one native request action on the authority's
+/// sole API. Only Operation controls carry an owning deployment.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HttpRequestScope {
+    /// Non-secret key record ID. Absent only for anonymous callers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    /// Exact catalog permission, including direction.
+    pub action: crate::CatalogActionIdentity,
+    /// Owning deployment for an Operation status or cancellation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
+}
+
+impl HttpRequestScope {
+    /// Derive the only native subject permitted by this credential.
+    pub fn subject(&self, api: &str) -> Result<String, ProtocolError> {
+        use crate::{ApiSurfaceKind as Kind, PermissionAction as Direction};
+        match (
+            self.action.kind,
+            self.action.direction,
+            self.deployment_id.as_deref(),
+        ) {
+            (Kind::Rpc, Direction::Call, None) => crate::derive_rpc_subject(api, &self.action.name),
+            (Kind::Operation, Direction::Invoke, None) => {
+                crate::derive_operation_subject(api, &self.action.name)
+            }
+            (Kind::Operation, Direction::Observe | Direction::Cancel, Some(owner)) => {
+                validate_id(
+                    owner,
+                    "deploymentId",
+                    &[crate::model::IdKind::ServiceDeployment],
+                )?;
+                Ok(format!(
+                    "{}.control",
+                    crate::derive_bound_operation_subject(api, owner, &self.action.name)?
+                ))
+            }
+            _ => Err(authorization_error(
+                AuthorizationErrorCode::PermissionDenied,
+                ["http"],
+                "unsupported HTTP permission",
+            )),
+        }
+    }
 }
 
 /// Whole capability authority; counters are canonical decimal strings.
@@ -373,6 +449,9 @@ pub struct AuthenticatedCaller {
     /// Durable user OAuth grant association, when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth_grant_id: Option<String>,
+    /// Request-only authority. Excluded from durable creator equality.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http: Option<Box<HttpRequestScope>>,
     /// Approved whole-capability identities and consent counters.
     pub capabilities: Vec<CapabilityAuthority>,
     /// Accepted API stamps captured by this authority.
@@ -423,6 +502,9 @@ pub struct UnsignedSessionAuthority {
     /// User OAuth authorization association only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth_grant_id: Option<String>,
+    /// Request-only authority. Excluded from durable creator equality.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http: Option<Box<HttpRequestScope>>,
     /// Whole approved capabilities, sorted by identity.
     pub capabilities: Vec<CapabilityAuthority>,
     /// Accepted API stamps, sorted by identity.
@@ -627,10 +709,18 @@ fn validate_authority(body: &UnsignedSessionAuthority) -> Result<(), ProtocolErr
     validate_id(
         &body.principal_id,
         "principalId",
-        &[
-            crate::model::IdKind::User,
-            crate::model::IdKind::InstancePrincipal,
-        ],
+        match body.principal_kind {
+            PrincipalKind::Service if body.http.is_some() => {
+                &[crate::model::IdKind::InstancePrincipal]
+            }
+            PrincipalKind::User if body.http.is_some() => &[crate::model::IdKind::User],
+            PrincipalKind::ServiceAccount => &[crate::model::IdKind::ServiceAccount],
+            PrincipalKind::Anonymous => &[crate::model::IdKind::Anonymous],
+            _ => &[
+                crate::model::IdKind::User,
+                crate::model::IdKind::InstancePrincipal,
+            ],
+        },
     )?;
     validate_id(
         &body.authorization_session_id,
@@ -657,123 +747,198 @@ fn validate_authority(body: &UnsignedSessionAuthority) -> Result<(), ProtocolErr
             "time outside JSON safe range",
         ));
     }
-    match (&body.binding, body.principal_kind) {
-        (SessionBinding::Browser { client_id, origin }, PrincipalKind::User) => {
-            validate_text(client_id, &["binding", "clientId"])?;
-            let url = url::Url::parse(origin).map_err(|_| {
-                authorization_error(
-                    AuthorizationErrorCode::InvalidFormat,
-                    ["binding", "origin"],
-                    "invalid origin",
-                )
-            })?;
-            if !matches!(url.scheme(), "http" | "https")
-                || url.origin().ascii_serialization() != *origin
+    if let Some(http) = &body.http {
+        use crate::model::IdKind;
+        let invalid = || {
+            authorization_error(
+                AuthorizationErrorCode::InvalidFormat,
+                ["http"],
+                "invalid HTTP authority binding",
+            )
+        };
+        let (tenant, api, generation) = match (&body.binding, body.principal_kind, &http.key_id) {
+            (
+                SessionBinding::Http {
+                    tenant_id,
+                    api_id,
+                    generation,
+                },
+                PrincipalKind::User | PrincipalKind::ServiceAccount,
+                Some(key),
+            ) => {
+                validate_id(key, "keyId", &[IdKind::HttpKey])?;
+                (tenant_id, api_id, generation)
+            }
+            // A platform hook dispatcher has no bearer or subscriber rights.
+            // Auth signs only one exact decision action for its replica key.
+            (
+                SessionBinding::Http {
+                    tenant_id,
+                    api_id,
+                    generation,
+                },
+                PrincipalKind::Service,
+                None,
+            ) if http.action.kind == crate::ApiSurfaceKind::Rpc
+                && body.capabilities.is_empty()
+                && (http.action.name.starts_with("AuthorizeSubscription")
+                    || http.action.name.starts_with("AuthorizeDelivery")) =>
             {
+                (tenant_id, api_id, generation)
+            }
+            (
+                SessionBinding::Anonymous {
+                    tenant_id,
+                    api_id,
+                    generation,
+                    mount_id,
+                    action,
+                },
+                PrincipalKind::Anonymous,
+                None,
+            ) if http.action.kind == crate::ApiSurfaceKind::Rpc
+                && &http.action.name == action
+                && body.capabilities.len() == 1
+                && body.capabilities[0].capability_id.ends_with(":public")
+                && !body.extensions.contains_key(USER_PROFILE_EXTENSION) =>
+            {
+                validate_id(mount_id, "mountId", &[IdKind::HttpMount])?;
+                (tenant_id, api_id, generation)
+            }
+            _ => return Err(invalid()),
+        };
+        validate_text(tenant, &["binding", "tenantId"])?;
+        crate::validate_http_api_id(api)?;
+        if generation.get() == 0
+            || body.login_session_id.is_some()
+            || body.oauth_grant_id.is_some()
+            || !body.provider_bindings.is_empty()
+            || body.resource_bindings_digest.is_some()
+            || body.apis.len() != 1
+            || (body.capabilities.is_empty() && body.principal_kind != PrincipalKind::Service)
+        {
+            return Err(invalid());
+        }
+        http.subject(&body.apis[0].api_id)?;
+    } else {
+        match (&body.binding, body.principal_kind) {
+            (SessionBinding::Browser { client_id, origin }, PrincipalKind::User) => {
+                validate_text(client_id, &["binding", "clientId"])?;
+                let url = url::Url::parse(origin).map_err(|_| {
+                    authorization_error(
+                        AuthorizationErrorCode::InvalidFormat,
+                        ["binding", "origin"],
+                        "invalid origin",
+                    )
+                })?;
+                if !matches!(url.scheme(), "http" | "https")
+                    || url.origin().ascii_serialization() != *origin
+                {
+                    return Err(authorization_error(
+                        AuthorizationErrorCode::InvalidFormat,
+                        ["binding", "origin"],
+                        "origin must be canonical scheme/host/port",
+                    ));
+                }
+            }
+            (
+                SessionBinding::Native {
+                    client_id,
+                    durable_dpop_jkt,
+                },
+                PrincipalKind::User,
+            ) => {
+                validate_text(client_id, &["binding", "clientId"])?;
+                decode_base64url::<32>(durable_dpop_jkt)?;
+            }
+            // A waiting service claim has nothing installed: its binding names no
+            // participant, and it may only submit the build that connects.
+            (
+                SessionBinding::Service {
+                    deployment_id,
+                    instance_id,
+                    participant_id,
+                },
+                PrincipalKind::Service,
+            ) if participant_id.is_empty() => {
+                // Both name the claim itself until an administrator approves it.
+                validate_id(
+                    deployment_id,
+                    "deploymentId",
+                    &[crate::model::IdKind::ServiceClaim],
+                )?;
+                validate_id(
+                    instance_id,
+                    "instanceId",
+                    &[crate::model::IdKind::ServiceClaim],
+                )?;
+            }
+            (
+                SessionBinding::Service {
+                    deployment_id,
+                    instance_id,
+                    participant_id,
+                },
+                PrincipalKind::Service,
+            )
+            | (
+                SessionBinding::Device {
+                    deployment_id,
+                    instance_id,
+                    participant_id,
+                },
+                PrincipalKind::Device,
+            ) => {
+                validate_id(
+                    deployment_id,
+                    "deploymentId",
+                    &[
+                        crate::model::IdKind::ServiceDeployment,
+                        crate::model::IdKind::DeviceDeployment,
+                    ],
+                )?;
+                validate_id(
+                    instance_id,
+                    "instanceId",
+                    &[
+                        crate::model::IdKind::ServiceInstance,
+                        crate::model::IdKind::DeviceInstance,
+                    ],
+                )?;
+                validate_text(participant_id, &["binding", "participantId"])?;
+            }
+            _ => {
                 return Err(authorization_error(
                     AuthorizationErrorCode::InvalidFormat,
-                    ["binding", "origin"],
-                    "origin must be canonical scheme/host/port",
-                ));
+                    ["binding"],
+                    "binding/principal mismatch",
+                ))
             }
         }
-        (
-            SessionBinding::Native {
-                client_id,
-                durable_dpop_jkt,
-            },
-            PrincipalKind::User,
-        ) => {
-            validate_text(client_id, &["binding", "clientId"])?;
-            decode_base64url::<32>(durable_dpop_jkt)?;
-        }
-        // A waiting service claim has nothing installed: its binding names no
-        // participant, and it may only submit the build that connects.
-        (
-            SessionBinding::Service {
-                deployment_id,
-                instance_id,
-                participant_id,
-            },
-            PrincipalKind::Service,
-        ) if participant_id.is_empty() => {
-            // Both name the claim itself until an administrator approves it.
-            validate_id(
-                deployment_id,
-                "deploymentId",
-                &[crate::model::IdKind::ServiceClaim],
-            )?;
-            validate_id(
-                instance_id,
-                "instanceId",
-                &[crate::model::IdKind::ServiceClaim],
-            )?;
-        }
-        (
-            SessionBinding::Service {
-                deployment_id,
-                instance_id,
-                participant_id,
-            },
-            PrincipalKind::Service,
-        )
-        | (
-            SessionBinding::Device {
-                deployment_id,
-                instance_id,
-                participant_id,
-            },
-            PrincipalKind::Device,
-        ) => {
-            validate_id(
-                deployment_id,
-                "deploymentId",
-                &[
-                    crate::model::IdKind::ServiceDeployment,
-                    crate::model::IdKind::DeviceDeployment,
-                ],
-            )?;
-            validate_id(
-                instance_id,
-                "instanceId",
-                &[
-                    crate::model::IdKind::ServiceInstance,
-                    crate::model::IdKind::DeviceInstance,
-                ],
-            )?;
-            validate_text(participant_id, &["binding", "participantId"])?;
-        }
-        _ => {
-            return Err(authorization_error(
-                AuthorizationErrorCode::InvalidFormat,
-                ["binding"],
-                "binding/principal mismatch",
-            ))
-        }
-    }
-    match (
-        body.principal_kind,
-        &body.login_session_id,
-        &body.oauth_grant_id,
-    ) {
-        (PrincipalKind::User, Some(login), Some(grant)) => {
-            validate_id(login, "loginSessionId", &[crate::model::IdKind::Session])?;
-            validate_id(grant, "oauthGrantId", &[crate::model::IdKind::OauthGrant])?;
-            if body.resource_bindings_digest.is_some() || !body.provider_bindings.is_empty() {
+        match (
+            body.principal_kind,
+            &body.login_session_id,
+            &body.oauth_grant_id,
+        ) {
+            (PrincipalKind::User, Some(login), Some(grant)) => {
+                validate_id(login, "loginSessionId", &[crate::model::IdKind::Session])?;
+                validate_id(grant, "oauthGrantId", &[crate::model::IdKind::OauthGrant])?;
+                if body.resource_bindings_digest.is_some() || !body.provider_bindings.is_empty() {
+                    return Err(authorization_error(
+                        AuthorizationErrorCode::InvalidFormat,
+                        [],
+                        "user binding cannot own deployment resources or provider rights",
+                    ));
+                }
+            }
+            (PrincipalKind::Service | PrincipalKind::Device, None, None) => {}
+            _ => {
                 return Err(authorization_error(
                     AuthorizationErrorCode::InvalidFormat,
                     [],
-                    "user binding cannot own deployment resources or provider rights",
-                ));
+                    "invalid credential association",
+                ))
             }
-        }
-        (PrincipalKind::Service | PrincipalKind::Device, None, None) => {}
-        _ => {
-            return Err(authorization_error(
-                AuthorizationErrorCode::InvalidFormat,
-                [],
-                "invalid credential association",
-            ))
         }
     }
     for capability in &body.capabilities {
@@ -943,6 +1108,15 @@ pub fn verify_session_authority(
     input: SessionAuthorityVerificationInput<'_>,
 ) -> Result<VerifiedSessionAuthority, ProtocolError> {
     validate_authority(&input.authority.unsigned)?;
+    if input.authority.unsigned.http.is_some()
+        && input.purpose == SessionAuthorityPurpose::HistoricalEvent
+    {
+        return Err(authorization_error(
+            AuthorizationErrorCode::PermissionDenied,
+            ["http"],
+            "request-only context cannot authenticate historical Events",
+        ));
+    }
     let policy = input.policy;
     if policy.maximum_authority_bytes == 0
         || policy.maximum_entries == 0
@@ -1189,6 +1363,7 @@ impl<'a> VerifiedSessionRequest<'a> {
             inbox_prefix: authority.inbox_prefix.clone(),
             login_session_id: authority.login_session_id.clone(),
             oauth_grant_id: authority.oauth_grant_id.clone(),
+            http: authority.http.clone(),
             capabilities: authority.capabilities.clone(),
             apis: authority.apis.clone(),
             user: (authority.principal_kind == PrincipalKind::User)
@@ -1224,6 +1399,18 @@ pub fn verify_session_request(
         .assert_current(input.policy, input.known_revoked)?;
     let body = input.authority.authority();
     let request = input.request;
+    if let Some(http) = &body.http {
+        if request.action != http.action.name
+            || request.subject != http.subject(&request.api_id)?
+            || request.reply_subject.is_none()
+        {
+            return Err(authorization_error(
+                AuthorizationErrorCode::PermissionDenied,
+                ["http"],
+                "request outside HTTP scope",
+            ));
+        }
+    }
     if request.authority_digest != input.authority.digest() {
         return Err(authorization_error(
             AuthorizationErrorCode::InvalidRequestProof,
@@ -1487,6 +1674,9 @@ pub fn verify_session_event(
             "event identity or publication evidence rejected",
         )
     };
+    if body.http.is_some() {
+        return Err(reject());
+    }
     if input.authority.purpose == SessionAuthorityPurpose::Live {
         input
             .authority

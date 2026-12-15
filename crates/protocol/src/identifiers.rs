@@ -186,6 +186,24 @@ pub fn validate_api_id(value: &str) -> Result<(), ProtocolError> {
     validate_positive_decimal("api id", major)
 }
 
+/// Validate a package-qualified HTTP declaration. Its local name is a
+/// case-sensitive IDL identifier, unlike a native API lineage.
+pub fn validate_http_api_id(value: &str) -> Result<(), ProtocolError> {
+    let (prefix, major) = value
+        .rsplit_once("@v")
+        .ok_or_else(|| invalid("HTTP API", "missing major"))?;
+    let (package, name) = prefix
+        .rsplit_once('.')
+        .ok_or_else(|| invalid("HTTP API", "missing package"))?;
+    if value.len() > MAX_API_ID_BYTES
+        || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return Err(invalid("HTTP API", "invalid declaration name"));
+    }
+    validate_api_id(&format!("{package}@v{major}"))
+}
+
 pub(crate) fn validate_logical_name(value: &str) -> Result<(), ProtocolError> {
     validate_protocol_identifier("logical name", value)?;
     if value.starts_with('.')

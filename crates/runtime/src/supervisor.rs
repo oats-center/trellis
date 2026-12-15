@@ -733,7 +733,8 @@ impl RuntimeContext {
             .http_router
             .lock()
             .map_err(|_| RuntimeError::Platform("HTTP router lock poisoned".to_owned()))?;
-        Ok(std::mem::take(&mut *registered))
+        Ok(std::mem::take(&mut *registered)
+            .layer(axum::middleware::from_fn(crate::http_failure::assign)))
     }
 
     fn serve_platform_routes(&self, router: Option<axum::Router>) {

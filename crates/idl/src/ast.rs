@@ -44,6 +44,7 @@ pub(crate) enum Declaration {
     Enum(Enum),
     Alias(Alias),
     Api(Api),
+    Http(Http),
     Participant(Participant),
 }
 
@@ -91,6 +92,7 @@ pub(crate) struct Api {
     pub version: Option<String>,
     pub errors: BTreeMap<String, Option<String>>,
     pub actions: Vec<Action>,
+    pub hooks: BTreeMap<String, (String, String)>,
     pub capabilities: Vec<Capability>,
     pub capability_groups: Vec<CapabilityGroup>,
     pub capabilities_present: bool,
@@ -226,4 +228,23 @@ pub(crate) enum ResourceValue {
     KeyConcurrency { path: Vec<String>, policy: String },
     Schedule(Box<JobScheduleAst>),
     Decide { deadline_ms: Option<u64> },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Http {
+    pub name: String,
+    pub major: u32,
+    pub title: String,
+    pub description: String,
+    pub routes: BTreeMap<(String, String), HttpRoute>,
+    pub hooks: BTreeMap<String, (bool, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HttpRoute {
+    pub kind: crate::ActionKind,
+    pub target: String,
+    pub status: u16,
+    pub anonymous: bool,
+    pub errors: BTreeMap<String, u16>,
 }

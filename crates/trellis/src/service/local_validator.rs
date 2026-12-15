@@ -300,6 +300,12 @@ impl LocalAuthVerifier {
                 Some(instance_id.clone()),
                 Some(participant_id.clone()),
             ),
+            trellis_protocol::SessionBinding::Http { .. }
+            | trellis_protocol::SessionBinding::Anonymous { .. } => {
+                return Err(EventVerificationFailure::rejected(
+                    "HTTP callers cannot publish events",
+                ))
+            }
             trellis_protocol::SessionBinding::Browser { .. }
             | trellis_protocol::SessionBinding::Native { .. } => ("user", None, None, None),
         };

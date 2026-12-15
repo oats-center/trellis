@@ -36,7 +36,9 @@ impl PostgresAuthorizationStore {
             SessionBinding::Device { participant_id, .. } => {
                 json!({"kind":"device","participantId":participant_id})
             }
-            SessionBinding::Service { .. } => return Err(AuthError::Denied),
+            SessionBinding::Service { .. }
+            | SessionBinding::Http { .. }
+            | SessionBinding::Anonymous { .. } => return Err(AuthError::Denied),
         };
         let resource_id = digest(&("trellis.state", principal, &namespace, resource_name))?;
         Ok((resource_id, namespace))

@@ -50,6 +50,7 @@ pub(crate) fn compile(
         dependencies,
         types: BTreeMap::new(),
         apis: BTreeMap::new(),
+        http: BTreeMap::new(),
         participants: BTreeMap::new(),
         app_requests: BTreeMap::new(),
         sources: BTreeMap::new(),
@@ -163,6 +164,33 @@ pub(crate) fn compile(
         }
         package.apis.insert(api.identity.clone(), api);
     }
+    for (source, declaration) in declarations.http.values() {
+        let Declaration::Http(raw) = &declaration.value else {
+            unreachable!()
+        };
+        let http = crate::http::HttpApi::resolve(raw, &package_id, |alias| {
+            let (owner, name) = resolve_name(alias, *source, &scope)?;
+            let target = if owner == package_id {
+                &package
+            } else {
+                &packages[&owner]
+            };
+            target
+                .apis
+                .values()
+                .find(|api| api.name == name)
+                .map(|api| api.identity.clone())
+                .ok_or_else(|| miette!("unknown native API '{alias}'"))
+        })
+        .map_err(|e| at(&parsed[*source], declaration, e.to_string()))?;
+        record_span(
+            &mut package,
+            &parsed,
+            format!("http.{}", raw.name),
+            declaration,
+        );
+        package.http.insert(http.identity.clone(), http);
+    }
     validate_cursor_usage(&package, &packages)?;
     validate_error_payloads(&package, &packages)?;
 
@@ -210,6 +238,9 @@ pub(crate) fn compile(
     // schema Auth checks a written value against. Named types can come from
     // any package, so this waits for the whole graph.
     let root = &graph.packages[&graph.root];
+    for api in root.http.values() {
+        api.validate(&graph)?;
+    }
     let configs = root
         .participants
         .values()
@@ -557,7 +588,7 @@ fn validate_imports(
                     Declaration::Enum(value) => Some(value.name.as_str()),
                     Declaration::Alias(value) => Some(value.name.as_str()),
                     Declaration::Api(value) => Some(value.name.as_str()),
-                    Declaration::Participant(_) => None,
+                    Declaration::Participant(_) | Declaration::Http(_) => None,
                 })
                 .collect::<BTreeSet<_>>();
             (source.alias.as_str(), names)
@@ -624,6 +655,7 @@ fn validate_imports(
 struct Declarations<'a> {
     types: BTreeMap<String, (usize, &'a Spanned<Declaration>)>,
     apis: BTreeMap<String, (usize, &'a Spanned<Declaration>)>,
+    http: BTreeMap<String, (usize, &'a Spanned<Declaration>)>,
     participants: BTreeMap<String, (usize, &'a Spanned<Declaration>)>,
 }
 
@@ -631,6 +663,7 @@ fn collect(parsed: &[ParsedSource]) -> miette::Result<Declarations<'_>> {
     let mut result = Declarations {
         types: BTreeMap::new(),
         apis: BTreeMap::new(),
+        http: BTreeMap::new(),
         participants: BTreeMap::new(),
     };
     let mut all = BTreeSet::new();
@@ -650,6 +683,7 @@ fn collect(parsed: &[ParsedSource]) -> miette::Result<Declarations<'_>> {
                 Declaration::Enum(value) => (&value.name, &mut result.types),
                 Declaration::Alias(value) => (&value.name, &mut result.types),
                 Declaration::Api(value) => (&value.name, &mut result.apis),
+                Declaration::Http(value) => (&value.name, &mut result.http),
                 Declaration::Participant(value) => (&value.name, &mut result.participants),
             };
             if !all.insert(name.clone()) {
@@ -770,87 +804,75 @@ fn validate_config_default_value(
             }
             Ok(())
         }
-        TypeExpression::Primitive(primitive, bounds) => match primitive {
-            Primitive::Int64 => {
-                let text = value
-                    .as_str()
-                    .ok_or_else(|| miette!("expected a canonical int64 string"))?;
-                let parsed: i64 = text
-                    .parse()
-                    .map_err(|_| miette!("'{text}' is out of int64 range"))?;
-                if let Some(NumericBound::Integer(min)) = bounds.min {
-                    if i128::from(parsed) < min {
-                        return Err(miette!("int64 value {parsed} is below minimum {min}"));
-                    }
-                }
-                if let Some(NumericBound::Integer(max)) = bounds.max {
-                    if i128::from(parsed) > max {
-                        return Err(miette!("int64 value {parsed} exceeds maximum {max}"));
-                    }
-                }
-                Ok(())
-            }
-            Primitive::Uint64 => {
-                let text = value
-                    .as_str()
-                    .ok_or_else(|| miette!("expected a canonical uint64 string"))?;
-                let parsed: u64 = text
-                    .parse()
-                    .map_err(|_| miette!("'{text}' is out of uint64 range"))?;
-                if let Some(NumericBound::Integer(min)) = bounds.min {
-                    if i128::from(parsed) < min {
-                        return Err(miette!("uint64 value {parsed} is below minimum {min}"));
-                    }
-                }
-                if let Some(NumericBound::Integer(max)) = bounds.max {
-                    if i128::from(parsed) > max {
-                        return Err(miette!("uint64 value {parsed} exceeds maximum {max}"));
-                    }
-                }
-                Ok(())
-            }
-            Primitive::Bytes => {
-                use base64::Engine as _;
-                let text = value
-                    .as_str()
-                    .ok_or_else(|| miette!("expected a base64 string"))?;
-                let decoded = base64::engine::general_purpose::STANDARD
-                    .decode(text)
-                    .map_err(|_| miette!("invalid base64 value"))?;
-                if base64::engine::general_purpose::STANDARD.encode(&decoded) != text {
-                    return Err(miette!("bytes default must be canonical padded base64"));
-                }
-                Ok(())
-            }
-            Primitive::Timestamp => {
-                let text = value
-                    .as_str()
-                    .ok_or_else(|| miette!("expected an RFC3339 timestamp string"))?;
-                trellis_protocol::model::Timestamp::parse(text)
-                    .map_err(|error| miette!("invalid timestamp '{text}': {error}"))?;
-                Ok(())
-            }
-            Primitive::Ulid => {
-                let text = value
-                    .as_str()
-                    .ok_or_else(|| miette!("expected a prefixed ULID string"))?;
-                trellis_protocol::model::Ulid::parse(text)
-                    .map_err(|error| miette!("invalid prefixed ULID '{text}': {error}"))?;
-                Ok(())
-            }
-            Primitive::BareUlid => {
-                let text = value
-                    .as_str()
-                    .ok_or_else(|| miette!("expected a bare ULID string"))?;
-                trellis_protocol::model::BareUlid::parse(text)
-                    .map_err(|error| miette!("invalid bare ULID '{text}': {error}"))?;
-                Ok(())
-            }
-            _ => Ok(()),
-        },
+        TypeExpression::Primitive(primitive, bounds) => validate_scalar(*primitive, bounds, value),
         TypeExpression::CursorQuery | TypeExpression::CursorPage(_) => Err(miette!(
             "default values are not supported for cursor pagination types"
         )),
+    }
+}
+
+// Native wire rules that JSON Schema alone does not enforce.
+pub(crate) fn validate_scalar(
+    primitive: Primitive,
+    bounds: &Bounds,
+    value: &serde_json::Value,
+) -> miette::Result<()> {
+    match primitive {
+        Primitive::Int64 | Primitive::Uint64 => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| miette!("expected a decimal integer string"))?;
+            let parsed = if primitive == Primitive::Int64 {
+                text.parse::<i64>().map(i128::from)
+            } else {
+                text.parse::<u64>().map(i128::from)
+            }
+            .map_err(|_| miette!("integer is out of range for {primitive:?}"))?;
+            if matches!(bounds.min, Some(NumericBound::Integer(min)) if parsed < min)
+                || matches!(bounds.max, Some(NumericBound::Integer(max)) if parsed > max)
+            {
+                return Err(miette!("integer is outside the declared bounds"));
+            }
+            Ok(())
+        }
+        Primitive::Bytes => {
+            use base64::Engine as _;
+            let text = value
+                .as_str()
+                .ok_or_else(|| miette!("expected a base64 string"))?;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map_err(|_| miette!("invalid base64 value"))?;
+            if base64::engine::general_purpose::STANDARD.encode(&decoded) != text {
+                return Err(miette!("bytes must be canonical padded base64"));
+            }
+            Ok(())
+        }
+        Primitive::Timestamp => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| miette!("expected an RFC3339 timestamp string"))?;
+            trellis_protocol::model::Timestamp::parse(text)
+                .map_err(|error| miette!("invalid timestamp '{text}': {error}"))?;
+            Ok(())
+        }
+        Primitive::Ulid => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| miette!("expected a prefixed ULID string"))?;
+            trellis_protocol::model::Ulid::parse(text)
+                .map_err(|error| miette!("invalid prefixed ULID '{text}': {error}"))?;
+            Ok(())
+        }
+        Primitive::BareUlid => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| miette!("expected a bare ULID string"))?;
+            trellis_protocol::model::BareUlid::parse(text)
+                .map_err(|error| miette!("invalid bare ULID '{text}': {error}"))?;
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1084,6 +1106,29 @@ fn resolve_api(
             ));
         }
     }
+    let mut hooks = BTreeMap::new();
+    for (name, (input, event)) in &raw.hooks {
+        if !actions.contains_key(&ActionId {
+            kind: ActionKind::Event,
+            name: event.clone(),
+        }) {
+            return Err(miette!("hook '{name}' targets unknown Event '{event}'"));
+        }
+        let input = resolve_type_ref(input, source, scope)?;
+        if !matches!(
+            terminal_definition(&input, root, scope.dependencies)?,
+            TypeDefinition::Model(_)
+        ) {
+            return Err(miette!("hook input must resolve to a model"));
+        }
+        hooks.insert(
+            name.clone(),
+            crate::CustomerHook {
+                input,
+                event: event.clone(),
+            },
+        );
+    }
     let mut capabilities = BTreeMap::new();
     for capability in &raw.capabilities {
         if !capability.public
@@ -1107,12 +1152,38 @@ fn resolve_api(
             ));
         }
         let id = capability_id(&identity, &capability.name);
+        let managed = capability
+            .allows
+            .iter()
+            .filter(|s| s.kind == "hook")
+            .map(|s| s.name.clone())
+            .collect::<BTreeSet<_>>();
+        if managed
+            .iter()
+            .any(|hook| capability.public || !hooks.contains_key(hook))
+        {
+            return Err(miette!(
+                "hook grants require an explicit capability and a declared hook"
+            ));
+        }
         let allows: BTreeSet<ActionSelection> = capability
             .allows
             .iter()
+            .filter(|s| s.kind != "hook")
             .map(|selection| resolve_selection(selection, &actions))
             .collect::<miette::Result<_>>()?;
-        if allows.len() != capability.allows.len() {
+        if allows.iter().any(|a| {
+            a.action.kind == ActionKind::Rpc
+                && hooks.keys().any(|name| {
+                    a.action.name == format!("AuthorizeSubscription{name}")
+                        || a.action.name == format!("AuthorizeDelivery{name}")
+                })
+        }) {
+            return Err(miette!(
+                "hook decision handlers are reserved for the platform"
+            ));
+        }
+        if allows.len() + managed.len() != capability.allows.len() {
             return Err(miette!(
                 "capability '{}' contains a duplicate allows target",
                 capability.name
@@ -1127,6 +1198,7 @@ fn resolve_api(
                     grants: capability.grants.clone(),
                     administrative: capability.administrative,
                     allows,
+                    hooks: managed,
                     public: capability.public,
                 },
             )
@@ -1192,6 +1264,7 @@ fn resolve_api(
         },
         errors,
         actions,
+        hooks,
         capabilities,
         groups,
         subjects,
@@ -3337,6 +3410,9 @@ fn exported_types(package: &SemanticPackage) -> BTreeSet<TypeId> {
     }
     let mut result = BTreeSet::new();
     for api in package.apis.values() {
+        for hook in api.hooks.values() {
+            add(&hook.input, package, &mut result);
+        }
         for payload in api.errors.values().flatten() {
             add(payload, package, &mut result);
         }

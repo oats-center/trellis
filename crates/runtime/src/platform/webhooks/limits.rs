@@ -39,7 +39,7 @@ struct LruNode<K, V> {
 }
 
 /// Fixed-capacity LRU map with O(1) lookup, promotion, removal, and tail eviction.
-struct BoundedLru<K, V> {
+pub(crate) struct BoundedLru<K, V> {
     capacity: usize,
     index: HashMap<K, usize>,
     entries: Vec<Option<LruNode<K, V>>>,
@@ -52,7 +52,7 @@ impl<K, V> BoundedLru<K, V>
 where
     K: Eq + Hash + Clone,
 {
-    fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         assert!(capacity > 0, "BoundedLru capacity must be non-zero");
         Self {
             capacity,
@@ -106,13 +106,13 @@ where
         self.push_front(slot);
     }
 
-    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         let &slot = self.index.get(key)?;
         self.move_to_front(slot);
         self.entries[slot].as_mut().map(|node| &mut node.value)
     }
 
-    fn remove(&mut self, key: &K) -> Option<V> {
+    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
         let slot = self.index.remove(key)?;
         self.unlink(slot);
         let node = self.entries[slot].take()?;
@@ -120,7 +120,7 @@ where
         Some(node.value)
     }
 
-    fn get_or_insert_with(&mut self, key: K, init: impl FnOnce() -> V) -> &mut V {
+    pub(crate) fn get_or_insert_with(&mut self, key: K, init: impl FnOnce() -> V) -> &mut V {
         if let Some(&slot) = self.index.get(&key) {
             self.move_to_front(slot);
             return &mut self.entries[slot]

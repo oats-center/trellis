@@ -6,12 +6,14 @@ mod compatibility;
 mod compile;
 pub mod distribution;
 mod documentation;
+pub mod http;
 mod lexer;
 mod parser;
 pub mod project;
 mod projection;
 pub mod reachability;
 mod semantic;
+mod value;
 pub mod webhook;
 
 pub use canonical::{
@@ -19,9 +21,9 @@ pub use canonical::{
     CanonicalMode,
 };
 pub use compatibility::{
-    compare_implementation, compare_resource, compare_resource_evolution, compare_selected,
-    CompatibilityIssue, CompatibilityReport, ResourceCompatibilityReport, RetainedResourceActual,
-    SelectedCompatibilityCache,
+    compare_http, compare_implementation, compare_resource, compare_resource_evolution,
+    compare_selected, CompatibilityIssue, CompatibilityReport, ResourceCompatibilityReport,
+    RetainedResourceActual, SelectedCompatibilityCache,
 };
 pub use compile::SuppliedDependencies;
 pub use documentation::{
@@ -31,6 +33,7 @@ pub use projection::{
     described_expression_json_schema, described_json_schema, expression_json_schema, json_schema,
 };
 pub use semantic::*;
+pub use value::ValueProjection;
 
 #[cfg(test)]
 mod tests {
@@ -63,6 +66,58 @@ mod tests {
             }],
             BTreeMap::new(),
         )
+    }
+
+    #[test]
+    fn pinned_response_projects_nested_records_without_dropping_map_keys() {
+        use serde_json::json;
+        let graph = std::sync::Arc::new(
+            compile(
+                r#"
+            model Query { page?: CursorQuery; }
+            model Row { id: uint64; children?: list<Row>; related?: map<Row | null>; }
+            type Results = CursorPage<Row>;
+            api catalog@v1 {
+                title "Catalog"; description "Published rows.";
+                rpc List { input Query; output Results; pagination cursor; }
+                capabilities { public { allows { rpc List; } } }
+            }
+        "#,
+            )
+            .unwrap(),
+        );
+        let ActionDefinition::Rpc { output, .. } = graph
+            .root_package()
+            .apis()
+            .values()
+            .next()
+            .unwrap()
+            .actions()
+            .values()
+            .next()
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let projection = crate::ValueProjection::new(graph.clone(), output.clone()).unwrap();
+        let response = json!({
+            "items":[{"id":"1","secret":true,"children":[{"id":"2","secret":3}],
+                 "related":{"secret":{"id":"3","secret":4},"none":null}}],
+            "page":{"nextCursor":"abc","secret":5},"secret":6
+        });
+        assert_eq!(
+            projection.project(response).unwrap(),
+            json!({
+                "items":[{"id":"1","children":[{"id":"2"}],
+                     "related":{"secret":{"id":"3"},"none":null}}],
+                "page":{"nextCursor":"abc"}
+            })
+        );
+        for bad in [json!({}), json!({"id":"18446744073709551616"})] {
+            assert!(projection
+                .project(json!({"items":[{"id":"1","children":[bad]}],"page":{}}))
+                .is_err());
+        }
     }
 
     #[test]

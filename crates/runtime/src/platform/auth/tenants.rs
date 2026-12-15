@@ -1136,6 +1136,20 @@ pub(crate) async fn delete_tenant(
                     "DELETE FROM trellis_platform.remembered_consent \
                      WHERE tenant_id = $1 OR capability_tenant_id = $1",
                     "DELETE FROM trellis_platform.account_flows WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.hook_deliveries WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.hook_transitions WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.hook_intake WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.hook_destinations WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.hook_sources WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.hook_pressure WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.http_staged_approvals WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.http_contexts WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.http_approvals WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.http_key_apis WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.http_keys WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.http_mounts WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.http_revisions WHERE tenant_id = $1",
+                    "DELETE FROM trellis_platform.http_apis WHERE tenant_id = $1",
                     "DELETE FROM trellis_platform.service_export_spools WHERE tenant_id = $1",
                     "DELETE FROM trellis_platform.role_assignments \
                      WHERE tenant_id = $1 \
@@ -1159,6 +1173,7 @@ pub(crate) async fn delete_tenant(
                     "DELETE FROM trellis_platform.identity_tombstones WHERE tenant_id = $1",
                     "DELETE FROM trellis_platform.deployments \
                      WHERE tenant_id = $1 AND state = 'revoked'",
+                    "DELETE FROM trellis_platform.principals WHERE tenant_id=$1 AND kind='service_account'",
                     "UPDATE trellis_platform.principals SET tenant_id = NULL WHERE tenant_id = $1",
                     "DELETE FROM trellis_platform.resource_binding_evidence \
                      WHERE tenant_id = $1 OR participant_tenant_id = $1",

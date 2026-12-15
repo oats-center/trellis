@@ -3133,3 +3133,194 @@ async fn issuers_revoke_command(
         Ok(())
     })
 }
+
+pub(super) async fn http(command: HttpCommand) -> miette::Result<()> {
+    use HttpCommand::*;
+    let update = matches!(command, Update(_));
+    let (_, connected) = connect_authenticated_cli_client().await?;
+    let auth = trellis_runtime_apis::apps::trellis_cli::Client::from_generated(connected)
+        .trellis_auth_v1();
+    let tenant = crate::app::native_auth::active_tenant_id();
+    let source = |input: HttpSource| -> miette::Result<Value> {
+        let root = input.root.canonicalize().into_diagnostic()?;
+        let manifest = crate::project::read_manifest(&root.join("trellis.toml"))?;
+        let graph = crate::package::compile_project(&root, &manifest)?;
+        let api = graph
+            .root_package()
+            .http_apis()
+            .values()
+            .find(|a| a.name == input.api || a.identity.as_str() == input.api)
+            .ok_or_else(|| miette::miette!("unknown HTTP declaration {}", input.api))?;
+        Ok(
+            json!({"apiId":api.identity.as_str(),"packageEvidence":trellis_idl::package_evidence(&graph)?}),
+        )
+    };
+    macro_rules! call {
+        ($method:ident,$args:expr) => {{
+            let mut args = $args;
+            if let Some(tenant) = &tenant {
+                args["tenantId"] = json!(tenant);
+            }
+            let result = auth.$method(&wire(args)?).await.into_diagnostic()?;
+            output::print_json(&result)
+        }};
+    }
+    macro_rules! change {
+        ($method:ident,$input:expr) => {{
+            let mut input = $input;
+            input["idempotencyKey"] = json!(cli_idempotency_key());
+            call!($method, input)
+        }};
+    }
+    match command {
+        Hooks { after } => call!(http_hooks_list, json!({"after":after})),
+        CreateHook { file } => {
+            let mut input: Value = serde_json::from_slice(&read_input(&file)?).into_diagnostic()?;
+            let Some(fields) = input.as_object_mut() else {
+                miette::bail!("Expected a JSON object");
+            };
+            fields.remove("tenantId");
+            change!(http_hooks_create, input)
+        }
+        ResumeHook {
+            subscription,
+            revision,
+        } => change!(
+            http_hooks_resume,
+            json!({"subscriptionId":subscription,"expectedRevision":revision.to_string()})
+        ),
+        RotateHook {
+            subscription,
+            revision,
+        } => change!(
+            http_hooks_rotate,
+            json!({"subscriptionId":subscription,"expectedRevision":revision.to_string()})
+        ),
+        DisableHook {
+            subscription,
+            revision,
+        } => change!(
+            http_hooks_disable,
+            json!({"subscriptionId":subscription,"expectedRevision":revision.to_string()})
+        ),
+        Deliveries {
+            subscription,
+            after,
+        } => call!(
+            http_hooks_deliveries,
+            json!({"subscriptionId":subscription,"after":after})
+        ),
+        Replay { delivery } => change!(http_hooks_replay, json!({"deliveryId":delivery})),
+        List { after } => call!(http_apis_list, json!({"after":after})),
+        Review(input) => call!(http_apis_review, source(input)?),
+        Preview {
+            source,
+            after,
+            approve,
+        } => {
+            let root = source.root.canonicalize().into_diagnostic()?;
+            let manifest = crate::project::read_manifest(&root.join("trellis.toml"))?;
+            let graph = crate::package::compile_project(&root, &manifest)?;
+            let review = json!({"apiId":source.api,"packageEvidence":trellis_idl::package_evidence(&graph)?,"after":after});
+            if approve.is_empty() {
+                call!(http_keys_preview, review)
+            } else {
+                change!(
+                    http_keys_stage,
+                    json!({"review":review,"selections":approve})
+                )
+            }
+        }
+        Install(input) | Update(input) => {
+            let mut args = source(input.source)?;
+            args["reviewDigest"] = json!(input.review_digest);
+            if update {
+                change!(http_apis_update, args)
+            } else {
+                change!(http_apis_install, args)
+            }
+        }
+        Retire {
+            api,
+            generation,
+            revision,
+        } => change!(
+            http_apis_retire,
+            json!({"apiId":api,"generation":generation.to_string(),"revision":revision.to_string()})
+        ),
+        Mount {
+            api,
+            generation,
+            revision,
+            segment,
+            origin,
+            mount_id,
+            version,
+            disable_starts,
+        } => change!(
+            http_mounts_apply,
+            json!({
+                "apiId":api,"generation":generation.to_string(),"revision":revision.to_string(),"segment":segment,"origins":origin,
+                "mountId":mount_id,"expectedVersion":version.map(|v|v.to_string()),"startsEnabled":!disable_starts
+            })
+        ),
+        Disable { mount_id, version } => change!(
+            http_mounts_disable,
+            json!({"mountId":mount_id,"expectedVersion":version.to_string()})
+        ),
+        Accounts { after } => call!(service_accounts_list, json!({"after":after})),
+        CreateAccount { name } => change!(service_accounts_create, json!({"name":name})),
+        SetAccount {
+            account,
+            revision,
+            enabled,
+        } => change!(
+            service_accounts_set_enabled,
+            json!({"accountId":account,"expectedRevision":revision.to_string(),"enabled":enabled})
+        ),
+        Scope { account, after } => call!(
+            http_keys_scope,
+            json!({"serviceAccountId":account,"after":after})
+        ),
+        Keys { account, after } => call!(
+            http_keys_list,
+            json!({"serviceAccountId":account,"after":after})
+        ),
+        Issue { file, account } => {
+            let input: Value = serde_json::from_slice(&read_input(&file)?).into_diagnostic()?;
+            change!(
+                http_keys_issue,
+                json!({"name":input["name"],"apis":input["apis"],"approvals":input["approvals"],"expiresAt":input["expiresAt"],"serviceAccountId":account})
+            )
+        }
+        Reapprove {
+            key,
+            revision,
+            file,
+            account,
+        } => {
+            let input: Value = serde_json::from_slice(&read_input(&file)?).into_diagnostic()?;
+            change!(
+                http_keys_reapprove,
+                json!({"keyId":key,"expectedRevision":revision.to_string(),"apis":input["apis"],"approvals":input["approvals"],"serviceAccountId":account})
+            )
+        }
+        Rotate {
+            key,
+            revision,
+            account,
+            overlap,
+        } => change!(
+            http_keys_rotate,
+            json!({"keyId":key,"expectedRevision":revision.to_string(),"serviceAccountId":account,"overlapSeconds":overlap})
+        ),
+        Revoke {
+            key,
+            revision,
+            account,
+        } => change!(
+            http_keys_revoke,
+            json!({"keyId":key,"expectedRevision":revision.to_string(),"serviceAccountId":account})
+        ),
+    }
+}

@@ -83,6 +83,47 @@ try {
   handle.free();
 }
 
+for (const sample of fixture.http) {
+  const handle = create_session_authority_handle(
+    JSON.stringify(fixture.verification),
+    new TextEncoder().encode(JSON.stringify(sample.authority)),
+  );
+  try {
+    const digest = createHash("sha256").update(fixture.payload).digest();
+    const options = {
+      policy: fixture.verification.policy,
+      knownRevoked: false,
+    };
+    const verified = JSON.parse(
+      verify_session_request(
+        handle,
+        JSON.stringify({
+          ...options,
+          request: sample.request,
+          proof: sample.proof,
+        }),
+        digest,
+      ),
+    );
+    assert.deepEqual(verified.caller, sample.caller);
+    const published = JSON.parse(
+      verify_session_event(
+        handle,
+        JSON.stringify({
+          ...options,
+          event: sample.event,
+          proof: sample.eventProof,
+          originalPublication: null,
+        }),
+        digest,
+      ),
+    );
+    assert.equal(published.ok, false);
+  } finally {
+    handle.free();
+  }
+}
+
 const historical = create_session_authority_handle(
   JSON.stringify(fixture.eventVerification),
   new TextEncoder().encode(JSON.stringify(fixture.authority)),

@@ -41,10 +41,14 @@ pub fn api_digest(graph: &PackageGraph, api: &ApiId) -> miette::Result<String> {
     let (package, value) = find_api(graph, api)?;
     let mut projection = package.clone();
     projection.apis.retain(|id, _| id == api);
+    projection.http.clear();
     projection.participants.clear();
     projection.app_requests.clear();
     let mut local = BTreeSet::new();
     let mut external = BTreeSet::new();
+    for hook in value.hooks.values() {
+        gather_reachable(&hook.input, package, &mut local, &mut external);
+    }
     for reference in value.errors.values().flatten() {
         gather_reachable(reference, package, &mut local, &mut external);
     }
@@ -292,6 +296,45 @@ fn render(
         output.push_str(&render_api(api, mode, &imports, docs));
         output.push('\n');
     }
+    for http in package.http.values() {
+        writeln!(output, "http {}@v{} {{", http.name, http.major).unwrap();
+        writeln!(output, "  title {};", quote(&http.title)).unwrap();
+        writeln!(output, "  description {};", quote(&http.description)).unwrap();
+        for ((verb, path), route) in &http.routes {
+            writeln!(output, "  {verb} {} {{", quote(path)).unwrap();
+            writeln!(
+                output,
+                "    {} {}.{};",
+                raw_kind(route.action.kind),
+                imports.api(&route.api),
+                route.action.name
+            )
+            .unwrap();
+            writeln!(output, "    status {};", route.status).unwrap();
+            if route.anonymous {
+                output.push_str("    anonymous;\n");
+            }
+            if !route.errors.is_empty() {
+                output.push_str("    errors {\n");
+                for (name, code) in &route.errors {
+                    writeln!(output, "      {name} {code};").unwrap();
+                }
+                output.push_str("    }\n");
+            }
+            output.push_str("  }\n");
+        }
+        for (name, hook) in &http.hooks {
+            writeln!(
+                output,
+                "  hook {name} {{ {} {}.{}; }}",
+                if hook.customer { "hook" } else { "event" },
+                imports.api(&hook.api),
+                hook.name
+            )
+            .unwrap();
+        }
+        output.push_str("}\n\n");
+    }
     let companions = package
         .participants
         .values()
@@ -330,6 +373,9 @@ impl Imports {
             .values()
             .for_each(|value| collect_type_definition(value, &package.identity, &mut refs));
         for api in package.apis.values() {
+            for hook in api.hooks.values() {
+                collect_ref(&hook.input, &package.identity, &mut refs);
+            }
             api.errors
                 .values()
                 .flatten()
@@ -337,6 +383,20 @@ impl Imports {
             api.actions
                 .values()
                 .for_each(|value| collect_action(value, &package.identity, &mut refs));
+        }
+        for http in package.http.values() {
+            for api in http
+                .routes
+                .values()
+                .map(|route| &route.api)
+                .chain(http.hooks.values().map(|hook| &hook.api))
+            {
+                if let Some((owner, name)) = split_api(api.as_str()) {
+                    if owner != package.identity.as_str() {
+                        refs.insert((PackageId::new(owner), name.to_owned()));
+                    }
+                }
+            }
         }
         for participant in package.participants.values() {
             for api in participant.implements.iter().chain(participant.uses.keys()) {
@@ -543,6 +603,15 @@ fn render_api(
         );
         render_action(&mut output, id, action, imports);
     }
+    for (name, hook) in &api.hooks {
+        writeln!(
+            output,
+            "  hook {name} {{ input {}; event {}; }}",
+            imports.ty(&hook.input),
+            hook.event
+        )
+        .unwrap();
+    }
     output.push_str("  capabilities {\n");
     for (id, capability) in &api.capabilities {
         render_capability(&mut output, id, capability, mode);
@@ -637,6 +706,9 @@ fn render_capability(
     allows.sort_by_key(|selection| selection_key(selection));
     for selection in allows {
         render_selection(block, selection, "        ");
+    }
+    for hook in &capability.hooks {
+        writeln!(block, "        hook {hook};").unwrap();
     }
     block.push_str("      }\n    }\n");
 }

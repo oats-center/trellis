@@ -208,6 +208,10 @@
         "to": "/guides/settings-and-secrets"
       },
       {
+        "title": "HTTP APIs and outgoing webhooks",
+        "to": "/guides/http-bridge"
+      },
+      {
         "title": "Receiving webhooks",
         "to": "/guides/receiving-webhooks"
       },

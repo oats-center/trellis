@@ -1,0 +1,13 @@
+format = 1
+root = "localhost/http-provider"
+
+[[packages]]
+id = "localhost/http-provider"
+version = "1.0.0"
+digest = "LbY272GheNjG0si8RicObylCmxSLfPUBfbIu7w-Wy7U"
+distribution-digest = "sha256:03ae5fa3edf509c5f382430d450228a18080784b9f1713862d9643b728dcd571"
+dependencies = []
+
+[packages.source]
+kind = "path"
+path = "."

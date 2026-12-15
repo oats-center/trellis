@@ -8,6 +8,17 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Publish selected native RPCs and Operations over HTTPS with IDL declarations, OpenAPI descriptions and workspace-owned mounts. Manage personal keys, service accounts and access approvals through Auth, the CLI and Console.
+- Deliver Events to system receivers and verified customer subscriptions. Delivery includes signed requests, bounded retries, replay and a fresh authorization decision for each customer attempt.
+
+### Changed
+
+- Rust and TypeScript providers can identify HTTP callers and recover their Operations across key rotation. Upgrade providers before enabling mounts. Rust callers that exhaustively match identity enums or construct authority or management records may need source changes.
+- The server applies forward PostgreSQL migrations for HTTP publication and outgoing delivery. Installation exports can include HTTP configuration. Imports require explicit cutover and renewed approval. Pending deliveries stay on the source installation.
+- HTTP failure logs use route templates to keep customer values and tokens out of logged paths.
+
 ## [0.105.2] - 2026-12-14
 
 ### Changed

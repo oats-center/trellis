@@ -1,3 +1,4 @@
+import { codecs } from "@oatscenter/trellis/generated";
 import { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
 import type {
   TrellisTestClientParticipant,
@@ -104,4 +105,33 @@ function keepWorkdirFromEnv(): boolean {
     .parse(process.env.TRELLIS_TEST_KEEP_WORKDIR)
     ?.toLowerCase();
   return value === "1" || value === "true" || value === "yes";
+}
+
+/** Current live presence entries for one deployment. */
+export async function liveConnections(
+  runtime: TrellisTestRuntime,
+  deploymentId: string,
+) {
+  const listed = await runtime.callAdminRpc("authConnectionsList", {
+    state: "admitted",
+    page: { limit: 100 },
+  });
+  const sessions = await runtime.callAdminRpc("authAuthorizationSessionsList", {
+    deploymentId: codecs.ulid.decode(deploymentId),
+    page: { limit: 100 },
+  });
+  return listed.items.flatMap((attachment) => {
+    const session = sessions.items.find(
+      (item) =>
+        item.authorizationSessionId === attachment.authorizationSessionId,
+    );
+    return session
+      ? [
+          {
+            attachmentId: attachment.attachmentId,
+            instanceId: session.binding.instanceId,
+          },
+        ]
+      : [];
+  });
 }

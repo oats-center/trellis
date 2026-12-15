@@ -134,6 +134,19 @@ pub fn compare_implementation(
         issue(&mut issues, "api", "API identity changed");
         return report(issues);
     }
+    for (name, hook) in &previous_api.hooks {
+        if replacement_api
+            .hooks
+            .get(name)
+            .is_none_or(|next| next.event != hook.event)
+        {
+            issue(
+                &mut issues,
+                format!("hook.{name}"),
+                "customer hook removed or changed Event",
+            );
+        }
+    }
     for (id, action) in &previous_api.actions {
         match replacement_api.actions.get(id) {
             None => issue(
@@ -957,4 +970,115 @@ fn kind(value: ActionKind) -> &'static str {
         ActionKind::Event => "event",
         ActionKind::Live => "live",
     }
+}
+
+/// Compare a published HTTP major with its proposed replacement. A compatible
+/// revision may publish additional routes but must preserve existing callers.
+pub fn compare_http(
+    previous: &PackageGraph,
+    replacement: &PackageGraph,
+    id: &HttpApiId,
+) -> CompatibilityReport {
+    let mut issues = Vec::new();
+    let (Some(old), Some(new)) = (
+        previous.root_package().http_apis().get(id),
+        replacement.root_package().http_apis().get(id),
+    ) else {
+        issue(
+            &mut issues,
+            id.as_str(),
+            "HTTP declaration identity changed",
+        );
+        return report(issues);
+    };
+    let mut selected = BTreeMap::<ApiId, BTreeSet<ActionSelection>>::new();
+    for (key, route) in &old.routes {
+        if new.routes.get(key) != Some(route) {
+            issue(
+                &mut issues,
+                format!("{} {}", key.0, key.1),
+                "HTTP target, authorization, status or error mapping changed",
+            );
+            continue;
+        }
+        selected
+            .entry(route.api.clone())
+            .or_default()
+            .insert(ActionSelection {
+                action: route.action.clone(),
+                direction: if route.action.kind == ActionKind::Operation {
+                    InteractionDirection::Invoke
+                } else {
+                    InteractionDirection::Call
+                },
+            });
+    }
+    for (name, hook) in &old.hooks {
+        if new.hooks.get(name) != Some(hook) {
+            issue(
+                &mut issues,
+                format!("hook.{name}"),
+                "HTTP hook target changed",
+            );
+            continue;
+        }
+        let event = if hook.customer {
+            let Some((a, b)) = previous
+                .api(&hook.api)
+                .and_then(|d| d.definition.hooks.get(&hook.name))
+                .zip(
+                    replacement
+                        .api(&hook.api)
+                        .and_then(|d| d.definition.hooks.get(&hook.name)),
+                )
+            else {
+                issue(&mut issues, format!("hook.{name}"), "missing customer hook");
+                continue;
+            };
+            if a.event != b.event {
+                issue(
+                    &mut issues,
+                    format!("hook.{name}"),
+                    "customer hook changed source Event",
+                );
+            }
+            compare_schema(
+                &a.input,
+                previous,
+                &b.input,
+                replacement,
+                &format!("hook.{name}.input"),
+                &mut issues,
+            );
+            a.event.clone()
+        } else {
+            hook.name.clone()
+        };
+        selected
+            .entry(hook.api.clone())
+            .or_default()
+            .insert(ActionSelection {
+                action: ActionId {
+                    kind: ActionKind::Event,
+                    name: event,
+                },
+                direction: InteractionDirection::Subscribe,
+            });
+    }
+    for (api, actions) in selected {
+        issues.extend(
+            compare_selected(
+                previous,
+                &InteractionSelection {
+                    api,
+                    actions,
+                    required_capabilities: BTreeSet::new(),
+                    optional_capabilities: BTreeSet::new(),
+                },
+                replacement,
+            )
+            .issues,
+        );
+    }
+    report(issues)
 }

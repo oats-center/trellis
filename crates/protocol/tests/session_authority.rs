@@ -48,6 +48,7 @@ fn issued() -> (
             inbox_prefix: "_INBOX.runtime".into(),
             login_session_id: Some("SE01JY0000000000000000000004".into()),
             oauth_grant_id: Some("OG01JY0000000000000000000005".into()),
+            http: None,
             capabilities: vec![CapabilityAuthority {
                 capability_id: "documents::read".into(),
                 identity_generation: U64s::new(1),
@@ -1515,7 +1516,117 @@ fn native_signed_request_verifies_in_packaged_wasm() {
         json!({"event": candidate, "proof": proof, "accepted": accepted})
     })
     .collect::<Vec<_>>();
+    // Re-sign the same native call as each permitted HTTP principal. The
+    // signing key can create valid proofs for other actions but its authority
+    // must refuse them, including Event proofs before and after expiry.
+    let mut http_cases = Vec::new();
+    for (kind, id) in [
+        (PrincipalKind::User, "U"),
+        (PrincipalKind::ServiceAccount, "SA"),
+        (PrincipalKind::Anonymous, "AN"),
+    ] {
+        let mut body = authority.unsigned.clone();
+        body.login_session_id = None;
+        body.oauth_grant_id = None;
+        body.principal_id = format!("{id}01JY0000000000000000000002");
+        body.principal_kind = kind;
+        let anonymous = kind == PrincipalKind::Anonymous;
+        body.binding = if anonymous {
+            body.capabilities[0].capability_id = "documents.v1:public".into();
+            SessionBinding::Anonymous {
+                tenant_id: "default".into(),
+                api_id: "localhost/partner.Partner@v1".into(),
+                generation: U64s::new(1),
+                mount_id: "HM01JY0000000000000000000003".into(),
+                action: request.action.clone(),
+            }
+        } else {
+            SessionBinding::Http {
+                tenant_id: "default".into(),
+                api_id: "localhost/partner.Partner@v1".into(),
+                generation: U64s::new(1),
+            }
+        };
+        body.http = Some(Box::new(trellis_protocol::HttpRequestScope {
+            key_id: (!anonymous).then(|| "AK01JY0000000000000000000004".into()),
+            action: trellis_protocol::CatalogActionIdentity {
+                kind: trellis_protocol::ApiSurfaceKind::Rpc,
+                name: request.action.clone(),
+                direction: trellis_protocol::PermissionAction::Call,
+            },
+            deployment_id: None,
+        }));
+        let http = sign_session_authority(body, &SigningKey::from_bytes(&[2; 32])).unwrap();
+        let verify = |purpose| {
+            verify_session_authority(SessionAuthorityVerificationInput {
+                issuer: &issuer,
+                trellis_instance_id: &http.unsigned.trellis_instance_id,
+                transport_audience: &http.unsigned.transport_audience,
+                authority: &http,
+                policy: &policy,
+                purpose,
+                revocation_cutoff: None,
+            })
+        };
+        let verified = verify(SessionAuthorityPurpose::Live).unwrap();
+        assert!(verify(SessionAuthorityPurpose::HistoricalEvent).is_err());
+        let call = SessionRequest {
+            authority_digest: http.digest().unwrap(),
+            subject: trellis_protocol::derive_rpc_subject(&request.api_id, &request.action)
+                .unwrap(),
+            ..request.clone()
+        };
+        let check = |call: &SessionRequest| {
+            let signed = sign_session_request(call, payload.as_bytes(), &runtime).unwrap();
+            verify_session_request(SessionRequestVerificationInput {
+                authority: &verified,
+                request: call,
+                payload_sha256: sha256(payload.as_bytes()),
+                proof: &signed,
+                policy: &policy,
+                known_revoked: false,
+            })
+            .map(|verified| verified.caller())
+        };
+        let caller = check(&call).unwrap();
+        assert_eq!(caller.principal_kind, kind);
+        assert_eq!(caller.principal_id, http.unsigned.principal_id);
+        assert_eq!(caller.http, http.unsigned.http);
+        let other = SessionRequest {
+            action: "Documents.Delete".into(),
+            subject: trellis_protocol::derive_rpc_subject(&call.api_id, "Documents.Delete")
+                .unwrap(),
+            ..call.clone()
+        };
+        assert!(check(&other).is_err());
+        let unauthorized_event = SessionEvent {
+            authority_digest: http.digest().unwrap(),
+            issued_at: call.issued_at,
+            ..event.clone()
+        };
+        let unauthorized_proof =
+            sign_session_event(&unauthorized_event, payload.as_bytes(), &runtime).unwrap();
+        assert!(verify_session_event(SessionEventVerificationInput {
+            authority: &verified,
+            event: &unauthorized_event,
+            payload_sha256: sha256(payload.as_bytes()),
+            proof: &unauthorized_proof,
+            policy: &policy,
+            original_publication: None,
+            known_revoked: false
+        })
+        .is_err());
+        http_cases.push(json!({
+            "authority": http,
+            "request": call,
+            "proof": sign_session_request(&call, payload.as_bytes(), &runtime).unwrap(),
+            "caller": caller,
+            "event": unauthorized_event,
+            "eventProof": unauthorized_proof,
+        }));
+    }
     let fixture = json!({
+        "http":http_cases,
         "runtimeSeed": URL_SAFE_NO_PAD.encode(runtime.to_bytes()),
         "verification": {
             "issuer": issuer,

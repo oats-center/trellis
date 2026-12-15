@@ -24,7 +24,7 @@ pub(crate) enum MaterialKind {
 /// Immutable bytes decoded and content-address checked, but not issuer-trusted.
 #[derive(Clone, Debug)]
 pub(crate) enum UnverifiedMaterial {
-    Authority(SignedSessionAuthority),
+    Authority(Box<SignedSessionAuthority>),
     Catalog(SignedCatalogSnapshot),
     Provider(SignedProviderCertificate),
 }
@@ -85,9 +85,9 @@ impl AuthorizationRegistryReader {
             )
         })?;
         let material = match kind {
-            MaterialKind::Authority => {
-                UnverifiedMaterial::Authority(parse_session_authority(&bytes, maximum_bytes)?)
-            }
+            MaterialKind::Authority => UnverifiedMaterial::Authority(Box::new(
+                parse_session_authority(&bytes, maximum_bytes)?,
+            )),
             MaterialKind::Catalog => UnverifiedMaterial::Catalog(serde_json::from_slice(&bytes)?),
             MaterialKind::Provider => UnverifiedMaterial::Provider(serde_json::from_slice(&bytes)?),
         };

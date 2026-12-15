@@ -100,7 +100,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         extra: Default::default(),
                     });
                 }
-                assert_eq!(input.value, "from TypeScript");
                 Ok(Value {
                     value: format!("Rust received {}", input.value),
                     extra: Default::default(),
@@ -207,9 +206,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             let mut signals = op.signals().await?;
-            let signal = signals.next().await.transpose()?.ok_or_else(|| {
-                trellis_rs::service::ServerError::Internal("signal stream ended".to_owned())
-            })?;
+            // Cancellation closes the signal stream. Return successfully so
+            // the executor can finish the durable cancellation.
+            let Some(signal) = signals.next().await.transpose()? else {
+                return Ok(());
+            };
             if input.value == "reconnect-live" {
                 op.emit_update(Update {
                     value: "transient".to_owned(),

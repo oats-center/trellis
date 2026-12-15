@@ -62,6 +62,7 @@ export const routeTitles = {
   "/admin/roles/new": "New Role",
   "/admin/clients": "Apps",
   "/admin/apis": "APIs",
+  "/admin/http": "HTTP access",
   "/admin/sign-in": "Sign-in",
   "/admin/sign-in/appearance": "Sign-in",
   "/admin/audit": "Audit",
@@ -227,6 +228,27 @@ const navSections: NavSection[] = [
               name: "Apis.List",
               action: "call",
             },
+          },
+        ],
+      },
+      {
+        href: "/admin/http",
+        label: "HTTP access",
+        icon: "key",
+        keywords: "webhooks subscriptions keys integrations service accounts",
+        requires: [
+          {
+            anyPermission: [
+              "HttpKeys.List",
+              "HttpApis.List",
+              "HttpHooks.List",
+              "ServiceAccounts.List",
+            ].map((name) => ({
+              api: apis.auth.API.identity,
+              surface: "rpc" as const,
+              name,
+              action: "call" as const,
+            })),
           },
         ],
       },

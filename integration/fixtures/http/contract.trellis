@@ -1,0 +1,13 @@
+import { runtime } from fixture;
+import { orders } from sales;
+
+http Partner@v1 {
+  title "Partner";
+  description "Submit orders and observe processing.";
+  post "/orders" { rpc orders.Create; status 201; }
+  get "/ping" { rpc runtime.Ping; anonymous; }
+  post "/echo" { rpc runtime.Echo; }
+  post "/work" { operation runtime.Work; }
+  hook Mine { hook runtime.MyChanges; }
+  hook Changes { event runtime.Changed; }
+}

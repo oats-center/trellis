@@ -224,6 +224,13 @@ fn print_service_update(update: &auth_types::AuthServiceUpdate) {
                     .iter()
                     .map(|api| format!("updates {api}")),
             )
+            .chain(
+                changes
+                    .http_consent_changes
+                    .iter()
+                    .flatten()
+                    .map(|cap| format!("HTTP access to {cap} needs renewed approval")),
+            )
             .collect(),
     );
     details.print();

@@ -132,6 +132,8 @@ const TRELLIS_PROJECTS: &[&str] = &[
     "crates/builtin-contracts",
     "ts/packages/trellis-testkit",
     "integration/fixtures/runtime",
+    "integration/fixtures/http-provider",
+    "integration/fixtures/http",
     "integration/fixtures/runtime/v2",
     "integration/fixtures/runtime-removed",
     "integration/fixtures/client-upgrade",

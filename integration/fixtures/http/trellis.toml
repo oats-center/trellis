@@ -1,0 +1,10 @@
+[package]
+name = "partner-http"
+version = "1.0.0"
+
+[sources]
+routes = "contract.trellis"
+
+[dependencies]
+fixture = { package = "http-provider", path = "../http-provider" }
+sales = { package = "acme-orders", path = "../../../docs/examples/orders" }

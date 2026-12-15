@@ -59,6 +59,7 @@ These headings are intentionally named for fast human and AI lookup.
 | --------------------------------------- | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | `core/trellis-patterns.md`              | You need Trellis-wide architecture rules                                         | Service categories, platform boundaries, communication patterns                     |
 | `auth/trellis-auth.md`                  | You are changing auth architecture                                               | The auth model: entities, lifecycles, issuance and enforcement pipelines, and rules |
+| `auth/http-keys.md`                     | You are reviewing HTTP caller identities and permissions                         | Key ownership, consent, request proofs and authority retention                      |
 | `auth/device-activation.md`             | You are changing device preregistration or device activation                     | Known-device activation flow, connect info, profiles, online activation             |
 | `auth/service-updates.md`               | You are changing how a running service updates its participant                   | Service-submitted IDL, auto-applied and approved updates, review links              |
 | `auth/instance-enrollment.md`           | You are changing self-registered service instances                               | Enrollment secrets, instances that register their own keys, offline retirement      |
@@ -78,6 +79,8 @@ These headings are intentionally named for fast human and AI lookup.
 | `contracts/trellis-rust-contract-libraries.md` | You are changing generated Rust libraries                           | Rust participant facades, alias model, generation rules                   |
 | `tooling/trellis-cli.md`                       | You are changing Trellis CLI behavior or contract tooling workflows | CLI command architecture, install and upgrade flows, contract generation  |
 | `core/webhooks.md`                             | You are changing how services receive webhooks                      | Endpoints, verifiers, decide handler, events, runtime settings            |
+| `core/http-bridge.md`                          | You are designing REST APIs for Trellis                             | HTTP publication, mappings, Operation controls and rollout                |
+| `core/outgoing-webhooks.md`                    | You are designing delivery of Events to HTTPS receivers             | Subscription authorization, filtering, signatures, retries and replay     |
 
 ## Cross-Cutting Pattern Docs
 

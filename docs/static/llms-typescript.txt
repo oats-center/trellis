@@ -462,6 +462,15 @@ waits, since its fields have defaults, and its rejections are not reported. In t
 values, secrets } })` stores initial values through `Auth.Config.Set`, and
 `runtime.registerClient` attaches an app's declaration to its client.
 
+### HTTP callers and outgoing hooks
+
+A native hook CustomerOrders generates service.handleAuthorizeSubscriptionCustomerOrders
+and service.handleAuthorizeDeliveryCustomerOrders. Return ok({ allow, constraints })
+and ok({ deliver }) respectively. The signed input.subscriber identifies the
+customer. The verified caller is the dispatcher. For ordinary HTTP calls inspect
+context.caller after narrowing to a verified caller, including principalKind
+and optional http.keyId. Never use a key ID as the owner.
+
 ### Webhooks
 
 Each declared webhook endpoint is `service.webhooks.NAME`.

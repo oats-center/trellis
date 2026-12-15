@@ -185,6 +185,7 @@ mod tests {
                 inbox_prefix: "_INBOX.runtime".into(),
                 login_session_id: None,
                 oauth_grant_id: None,
+                http: None,
                 capabilities: vec![],
                 apis: vec![AuthorityApi {
                     api_id: catalog.api_id.clone(),
@@ -528,6 +529,7 @@ mod tests {
             inbox_prefix: "_INBOX.runtime".into(),
             login_session_id: Some("SE01JY0000000000000000000004".into()),
             oauth_grant_id: Some("OG01JY0000000000000000000005".into()),
+            http: None,
             capabilities: vec![],
             apis: vec![AuthorityApi {
                 api_id: "documents@v1".into(),
@@ -2435,12 +2437,15 @@ impl AuthorizationOwner {
                     // Authenticate once; each use rechecks only what can change.
                     let material = match material {
                         UnverifiedMaterial::Authority(authority) => {
-                            self.verify_authority(
-                                &authority,
-                                &issuer,
-                                SessionAuthorityPurpose::HistoricalEvent,
-                            )?;
-                            RegistryMaterial::Authority(Box::new(authority))
+                            // A cold reader can authenticate an expired native publisher
+                            // for retained Events. HTTP material is valid only for live requests.
+                            let purpose = if authority.unsigned.http.is_some() {
+                                SessionAuthorityPurpose::Live
+                            } else {
+                                SessionAuthorityPurpose::HistoricalEvent
+                            };
+                            self.verify_authority(&authority, &issuer, purpose)?;
+                            RegistryMaterial::Authority(authority)
                         }
                         UnverifiedMaterial::Catalog(catalog) => {
                             RegistryMaterial::Catalog(Arc::new(AuthenticatedCatalog::authenticate(

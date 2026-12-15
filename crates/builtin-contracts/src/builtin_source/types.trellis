@@ -435,7 +435,28 @@ model HealthStorageRequest {
 
 }
 
+model HealthHttpUsage {
+  name: string;
+  records: uint64;
+  bytes: uint64;
+  oldestAt?: string;
+  /// A lower bound when the reporting budget was reached.
+  truncated: bool;
+}
+model HealthHttpStorage {
+  usage: list<HealthHttpUsage>;
+  pending: uint64;
+  pendingBytes: uint64;
+  earliestRetry?: string;
+  oldestPending?: string;
+  lastIntake?: string;
+  possibleGapAt?: string;
+  intakeHeadroomSeconds?: uint64;
+}
+
 model HealthStorageResponse {
+  /// Workspace-local HTTP configuration and outgoing queue pressure.
+  http?: HealthHttpStorage;
   asOf: string;
   classes: list<HealthStorageClass>;
   /// JetStream usage against its limits, when JetStream answers.

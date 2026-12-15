@@ -27,6 +27,8 @@ use crate::telemetry::KeyValue;
 fn participant_kind_label(kind: &trellis_protocol::PrincipalKind) -> &'static str {
     match kind {
         trellis_protocol::PrincipalKind::User => "user",
+        trellis_protocol::PrincipalKind::ServiceAccount => "serviceAccount",
+        trellis_protocol::PrincipalKind::Anonymous => "anonymous",
         trellis_protocol::PrincipalKind::Service => "service",
         trellis_protocol::PrincipalKind::Device => "device",
     }
@@ -2681,51 +2683,66 @@ impl Drop for TrellisClient {
     }
 }
 
-impl TrellisClient {
-    async fn request_certified_json(
-        &self,
-        api_id: &'static str,
-        action: trellis_protocol::CatalogActionIdentity,
-        expected_deployment_id: Option<String>,
-        subject: String,
-        body: &Value,
-    ) -> Result<Value, TrellisClientError> {
-        let deadline = self.transport_deadline();
+/// An already authorized, single request over a workspace transport. The
+/// caller owns admission and the lifetime of the session signing material.
+pub struct CertifiedCall<'a> {
+    /// Workspace transport used for the request and verification material.
+    pub nats: &'a async_nats::Client,
+    /// Session key named by the signed authority.
+    pub auth: &'a SessionAuth,
+    /// Verification cache pinned to this installation and workspace.
+    pub owner: &'a AuthorizationOwner,
+    /// Digest of the published caller authority.
+    pub authority_digest: &'a str,
+    /// Approved native API stamp.
+    pub api: &'a trellis_protocol::AuthorityApi,
+    /// Requested action and direction.
+    pub action: &'a trellis_protocol::CatalogActionIdentity,
+    /// Owner of an existing Operation.
+    pub expected_deployment_id: Option<&'a str>,
+    /// Exact destination covered by the proof.
+    pub subject: String,
+    /// Correlation ID from the request boundary.
+    pub request_id: String,
+    /// Deadline including retries and reply verification.
+    pub deadline: Instant,
+    /// Upper bound before decoding a response.
+    pub max_reply_bytes: usize,
+}
+
+impl CertifiedCall<'_> {
+    /// Sign, send and verify a single RPC or Operation exchange. Only an
+    /// explicit no-responders reply can cause a resend.
+    pub async fn send(self, body: &Value) -> Result<Value, TrellisClientError> {
+        let Self {
+            nats,
+            auth,
+            owner,
+            authority_digest,
+            api,
+            action,
+            expected_deployment_id,
+            subject,
+            request_id,
+            deadline,
+            max_reply_bytes,
+        } = self;
         timeout(deadline.saturating_duration_since(Instant::now()), async {
-            let lease = self
-                .acquire_transport(
-                    std::slice::from_ref(&subject),
-                    &[format!("{}.>", self.inbox_prefix)],
-                    deadline,
-                )
-                .await?;
-            let (own, _) = self
-                .authorization_owner()
-                .authorize_own_action(lease.nats(), api_id, &action)
-                .await?;
-            let api = own
-                .authority()
-                .apis
-                .iter()
-                .find(|api| api.api_id == api_id)
-                .ok_or_else(|| {
-                    TrellisClientError::AuthorizationUnavailable("operation API unavailable".into())
-                })?;
-            let reply = lease.nats().new_inbox();
+            let reply = nats.new_inbox();
             let request = trellis_protocol::SessionRequest {
-                authority_digest: own.digest().to_owned(),
-                api_id: api_id.to_owned(),
+                authority_digest: authority_digest.to_owned(),
+                api_id: api.api_id.clone(),
                 api_generation: api.generation,
                 accepted_revision: api.accepted_revision,
                 action: action.name.clone(),
                 subject: subject.clone(),
                 reply_subject: Some(reply.clone()),
-                request_id: new_request_id(),
+                request_id,
                 issued_at: now_iat_seconds() as i64,
             };
             // These exact bytes are both signed and sent.
             let payload = serde_json::to_vec(body)?;
-            let (proof, digest) = self.auth.create_request_proof(&request, &payload)?;
+            let (proof, digest) = auth.create_request_proof(&request, &payload)?;
             let mut headers = HeaderMap::new();
             headers.insert(
                 "Trellis-Session-Request",
@@ -2743,7 +2760,7 @@ impl TrellisClient {
                 request.accepted_revision.get().to_string().as_str(),
             );
             headers.insert("proof", proof.as_str());
-            headers.insert("session-key", self.auth.session_key.as_str());
+            headers.insert("session-key", auth.session_key.as_str());
             let mut trace_pairs = Vec::new();
             crate::telemetry::propagation::inject_context(
                 &opentelemetry::Context::current(),
@@ -2771,7 +2788,7 @@ impl TrellisClient {
                 }
                 let sent = timeout(
                     deadline.saturating_duration_since(Instant::now()),
-                    lease.nats().send_request(
+                    nats.send_request(
                         subject.clone(),
                         async_nats::Request::new()
                             // The enclosing timeout owns the caller's configured deadline.
@@ -2817,6 +2834,11 @@ impl TrellisClient {
                     .as_str(),
             )
             .map_err(|error| TrellisClientError::OperationProtocol(error.to_string()))?;
+            if message.payload.len() > max_reply_bytes {
+                return Err(TrellisClientError::OperationProtocol(
+                    "reply exceeds the configured size limit".into(),
+                ));
+            }
             let value: Value = serde_json::from_slice(&message.payload)?;
             // This field is untrusted until the certificate and exact payload proof
             // below establish that the accepting provider owns that deployment.
@@ -2838,7 +2860,6 @@ impl TrellisClient {
                 None
             };
             if expected_deployment_id
-                .as_deref()
                 .zip(accepted_owner)
                 .is_some_and(|(expected, actual)| expected != actual)
             {
@@ -2846,16 +2867,14 @@ impl TrellisClient {
                     "operation owner mismatch".into(),
                 ));
             }
-            self.authorization_owner()
+            owner
                 .verify_response(
-                    lease.nats(),
+                    nats,
                     crate::client::ResponseVerificationInput {
                         pending_request: &request,
                         pending_request_digest: &digest,
-                        action: &action,
-                        expected_deployment_id: expected_deployment_id
-                            .as_deref()
-                            .or(accepted_owner),
+                        action,
+                        expected_deployment_id: expected_deployment_id.or(accepted_owner),
                         received_subject: message.subject.as_str(),
                         response: &response,
                         payload: &message.payload,
@@ -2863,14 +2882,68 @@ impl TrellisClient {
                     },
                 )
                 .await?;
-            self.authorization_owner()
-                .assert_accepted_response_allowed(&own)?;
             if response.kind == trellis_protocol::SessionResponseKind::Error {
                 return Err(TrellisClientError::RpcError(
                     RpcErrorPayload::from_json_slice(&message.payload)?,
                 ));
             }
             Ok(value)
+        })
+        .await
+        .map_err(|_| TrellisClientError::Timeout)?
+    }
+}
+
+impl TrellisClient {
+    async fn request_certified_json(
+        &self,
+        api_id: &'static str,
+        action: trellis_protocol::CatalogActionIdentity,
+        expected_deployment_id: Option<String>,
+        subject: String,
+        body: &Value,
+    ) -> Result<Value, TrellisClientError> {
+        let deadline = self.transport_deadline();
+        timeout(deadline.saturating_duration_since(Instant::now()), async {
+            let lease = self
+                .acquire_transport(
+                    std::slice::from_ref(&subject),
+                    &[format!("{}.>", self.inbox_prefix)],
+                    deadline,
+                )
+                .await?;
+            let (own, _) = self
+                .authorization_owner()
+                .authorize_own_action(lease.nats(), api_id, &action)
+                .await?;
+            let api = own
+                .authority()
+                .apis
+                .iter()
+                .find(|api| api.api_id == api_id)
+                .ok_or_else(|| {
+                    TrellisClientError::AuthorizationUnavailable("operation API unavailable".into())
+                })?;
+            let result = CertifiedCall {
+                nats: lease.nats(),
+                auth: &self.auth,
+                owner: self.authorization_owner(),
+                authority_digest: own.digest(),
+                api,
+                action: &action,
+                expected_deployment_id: expected_deployment_id.as_deref(),
+                subject,
+                request_id: new_request_id(),
+                deadline,
+                max_reply_bytes: usize::MAX,
+            }
+            .send(body)
+            .await;
+            if result.is_ok() || matches!(&result, Err(TrellisClientError::RpcError(_))) {
+                self.authorization_owner()
+                    .assert_accepted_response_allowed(&own)?;
+            }
+            result
         })
         .await
         .map_err(|_| TrellisClientError::Timeout)?

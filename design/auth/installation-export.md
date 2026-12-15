@@ -180,6 +180,35 @@ values as empty. State keeps a value until it is deleted, so neither side
 uses a bucket that expires values: an export from one fails, and an import
 that carries State values refuses one before it changes anything.
 
+## HTTP bridge records
+
+The [HTTP bridge](../core/http-bridge.md) adds optional portable
+configuration to the existing export. Existing exports
+remain readable and supply no bridge records. Standalone HTTP packages are
+an explicit exception to excluding APIs with no carried deployment.
+
+| Record kind         | Export and import behavior                                                                                                                                                                                           |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `serviceAccounts`   | Preserve account IDs, names, disabled state and eligible grants. Require the same workspace and capability identities.                                                                                               |
+| `httpApis`          | Carry installed declarations, identity generations, locked package evidence and referenced revisions. Resolve native targets on the destination.                                                                     |
+| `httpMounts`        | Preserve mount IDs, revision pins, base paths and CORS settings. Recheck conflicts on the destination origin before enabling.                                                                                        |
+| `httpKeys`          | Carry key IDs, verifier hashes, metadata, owner, scope, approvals and expiry for live keys. Never export raw bearer tokens.                                                                                          |
+| `hookSubscriptions` | Carry subscription IDs, owner, hook, approved input, constraints, filters, destination, trust settings and signing keys with their overlap deadlines. Open secrets inside the protected export and reseal on import. |
+
+Preview conflicts and unresolved references in the import report. Do not
+merge by display name, remap a key to another owner or revive a revoked
+grant. Check identity generations and consent text against the destination.
+Leave imported mounts and keys inactive until the operator confirms cutover.
+Recheck customer destination control and service authorization, or obtain
+system destination approval, before resuming sends. Start intake with new
+Events and prevent simultaneous delivery by both installations at cutover.
+
+Exclude temporary authority, verification challenges, consumer positions,
+queued payloads, attempts and dead letters. Settle pending deliveries on
+the source before moving an installation that needs them. Exercise a real
+export, preview and import with a colliding mount, changed consent and
+a verified receiver before shipping these record kinds.
+
 ## Import
 
 Import reads the whole file first, spooling each bundle to an encrypted

@@ -525,6 +525,7 @@ struct SharedState {
     control_nats: OnceLock<async_nats::Client>,
     avatar_signer: OnceLock<Arc<super::avatars::AvatarSigner>>,
     published_rotation: AtomicU64,
+    http_usage: Mutex<std::collections::HashMap<(String, String), i64>>,
 }
 
 /// PostgreSQL-backed authoritative platform & auth store shared across active-active replicas.
@@ -533,6 +534,7 @@ pub(crate) struct PostgresAuthorizationStore {
     pool: PgPool,
     tenant_id: String,
     shared: Arc<SharedState>,
+    pub(super) dispatcher: Arc<super::http_dispatch::Dispatcher>,
     pub(super) keys: StorageKeys,
     pub(crate) settings: AuthSettings,
 }
@@ -682,11 +684,13 @@ impl PostgresAuthorizationStore {
             control_nats: OnceLock::new(),
             avatar_signer: OnceLock::new(),
             published_rotation: AtomicU64::new(0),
+            http_usage: Default::default(),
         });
         Ok(Self {
             pool,
             tenant_id: DEFAULT_TENANT_ID.to_string(),
             shared,
+            dispatcher: Arc::new(super::http_dispatch::Dispatcher::new()?),
             keys,
             settings,
         })
@@ -699,6 +703,7 @@ impl PostgresAuthorizationStore {
             pool: self.pool.clone(),
             tenant_id: tenant_id.into(),
             shared: Arc::clone(&self.shared),
+            dispatcher: self.dispatcher.clone(),
             keys: self.keys.clone(),
             settings: self.settings.clone(),
         }
@@ -1077,6 +1082,12 @@ impl PostgresAuthorizationStore {
         super::revocation::enqueue_scope(tx, DEFAULT_TENANT_ID, scope, now).await
     }
 
+    pub(super) fn wake_outgoing(&self) {
+        self.shared
+            .webhook_signal
+            .send_modify(|n| *n = n.wrapping_add(1));
+    }
+
     pub(crate) fn subscribe_webhook_signal(&self) -> tokio::sync::watch::Receiver<u64> {
         self.shared.webhook_signal.subscribe()
     }
@@ -1087,6 +1098,40 @@ impl PostgresAuthorizationStore {
 
     pub(super) fn avatar_signer(&self) -> &OnceLock<Arc<super::avatars::AvatarSigner>> {
         &self.shared.avatar_signer
+    }
+
+    pub(super) fn note_http_use(&self, tenant: &str, key: &str, now: i64) {
+        if let Ok(mut usage) = self.shared.http_usage.lock() {
+            if usage.len() < 65536 {
+                let latest = usage.entry((tenant.into(), key.into())).or_insert(now);
+                *latest = (*latest).max(now);
+            }
+        }
+    }
+
+    pub(crate) async fn flush_http_usage(&self) -> Result<(), AuthError> {
+        let samples = std::mem::take(
+            &mut *self
+                .shared
+                .http_usage
+                .lock()
+                .map_err(|_| AuthError::Unavailable)?,
+        );
+        let rows = samples
+            .into_iter()
+            .map(|((tenant, key), at)| serde_json::json!({"tenant":tenant,"key":key,"at":at}))
+            .collect::<Vec<_>>();
+        for page in rows.chunks(500) {
+            sqlx::query(
+                "UPDATE trellis_platform.http_keys k SET last_used_at=GREATEST(k.last_used_at,s.at)
+            FROM jsonb_to_recordset($1) AS s(tenant text,key text,at bigint)
+            WHERE k.tenant_id=s.tenant AND k.key_id=s.key",
+            )
+            .bind(sqlx::types::Json(page))
+            .execute(self.pool())
+            .await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn published_rotation(&self) -> &AtomicU64 {

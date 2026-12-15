@@ -60,6 +60,9 @@ pub(crate) fn register_rpc<P: trellis_rs::generated::ParticipantDescriptor>(
         operational.clone(),
     );
     super::service_bundles::register(provider, oauth.clone(), operational.clone());
+    super::outgoing::register(provider, store.clone(), operational.clone(), oauth.clone());
+    super::http_keys::register(provider, store.clone());
+    super::http_bridge::register(provider, store.clone(), operational.clone(), oauth.clone());
     super::rpc_deployments::register_deployment_rpc(provider, store.clone(), operational, oauth);
 
     let users = store.clone();
@@ -238,6 +241,9 @@ pub(super) fn caller(
         .filter(|request| request.authorized_action().is_some())
         .ok_or(AuthError::Denied)?;
     let caller = request.caller();
+    if caller.http.is_some() {
+        return Err(AuthError::Denied);
+    }
     if administration.is_some_and(|administration| !caller.holds(administration.capability_id())) {
         return Err(AuthError::Denied);
     }
@@ -282,6 +288,7 @@ pub(super) const INSTANCE_KINDS: &[trellis_protocol::model::IdKind] = &[
 ];
 /// The kinds a principal ID is: a user, or what an instance acts as.
 pub(super) const PRINCIPAL_KINDS: &[trellis_protocol::model::IdKind] = &[
+    trellis_protocol::model::IdKind::ServiceAccount,
     trellis_protocol::model::IdKind::User,
     trellis_protocol::model::IdKind::InstancePrincipal,
 ];

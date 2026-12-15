@@ -1,0 +1,44 @@
+format = 1
+root = "localhost/partner-http"
+
+[[packages]]
+id = "localhost/acme-orders"
+version = "1.0.0"
+digest = "LP_rx3y9Y4DT8L0eHim5kJUKkFYW-vIoxlSspln4GJA"
+distribution-digest = "sha256:d36928ea6cf2e5b301b65ac33fee4d900d41444e7e5b24e186dfc075449a6cb6"
+dependencies = []
+
+[packages.source]
+kind = "path"
+path = "../../../docs/examples/orders"
+
+[[packages]]
+id = "localhost/http-provider"
+version = "1.0.0"
+digest = "LbY272GheNjG0si8RicObylCmxSLfPUBfbIu7w-Wy7U"
+distribution-digest = "sha256:03ae5fa3edf509c5f382430d450228a18080784b9f1713862d9643b728dcd571"
+dependencies = []
+
+[packages.source]
+kind = "path"
+path = "../http-provider"
+
+[[packages]]
+id = "localhost/partner-http"
+version = "1.0.0"
+digest = "xwR_w_V7urqJi2XS0QlR6tfweIGnJ_y1ZFQzDl38PQg"
+distribution-digest = "sha256:c8abc2787415ab34e0512e98ee9a700414bafe609da2bfdb2dcf8c9bd030373c"
+
+[[packages.dependencies]]
+id = "localhost/acme-orders"
+version = "1.0.0"
+digest = "LP_rx3y9Y4DT8L0eHim5kJUKkFYW-vIoxlSspln4GJA"
+
+[[packages.dependencies]]
+id = "localhost/http-provider"
+version = "1.0.0"
+digest = "LbY272GheNjG0si8RicObylCmxSLfPUBfbIu7w-Wy7U"
+
+[packages.source]
+kind = "path"
+path = "."

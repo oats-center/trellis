@@ -1404,6 +1404,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "matchit"
+version = "0.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f926ade0c4e170215ae43342bf13b9310a437609c81f29f86c5df6657582ef9"
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2643,6 +2649,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "struson"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60403e492d4ad35ffec98a0f4a2e8a3c67220a10ffc3e8503fc0c2206241af22"
+dependencies = [
+ "serde_core",
+ "thiserror",
+]
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3098,11 +3114,14 @@ dependencies = [
  "base64 0.23.1",
  "jsonschema",
  "logos",
+ "matchit",
  "miette",
+ "percent-encoding",
  "semver",
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "struson",
  "tar",
  "toml",
  "trellis-protocol",

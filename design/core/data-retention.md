@@ -216,6 +216,32 @@ and byte estimates come from the tenant's projected rows and payloads.
 | Operation records              | KV `trellis_operations_<deployment>`                  | deleted with the deployment                                           |
 | Operation staging              | object store `trellis_operation_staging_<deployment>` | deleted after settlement, and with the deployment; 512 MiB per upload |
 
+## HTTP bridge storage
+
+These classes cover the [HTTP bridge](./http-bridge.md).
+Report their counts, bytes and oldest retained timestamps in `Health.Storage`
+by workspace. Define what moves between installations in the
+[export policy](../auth/installation-export.md#http-bridge-records).
+
+| Storage class                        | Location                                                    | Retention                                                                                                                                                                                                        |
+| ------------------------------------ | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| HTTP declarations and mounts         | Platform PostgreSQL                                         | Retain published revisions while referenced by mounts, active controls, approvals or pending hook work. Remove retired revisions once unreferenced.                                                              |
+| Service accounts, keys and approvals | Platform PostgreSQL                                         | Keep active identities and approvals. Remove unusable verifiers on expiry or revocation. Retain attribution under the platform audit policy.                                                                     |
+| HTTP request authority               | Workspace `TRELLIS_AUTH_MATERIAL` and Auth issuance records | Expire only [request-only contexts](../auth/http-keys.md#request-only-authority-retention) at their maximum acceptance deadline. Prune SQL records after publication work settles under Auth cleanup.            |
+| Hook subscriptions and destinations  | Platform PostgreSQL                                         | Keep active state and revision transitions needed by pending intake or replay. Expire challenges with the attempt and old signing keys when overlap ends.                                                        |
+| Outgoing intake and deliveries       | Workspace Consumer and platform PostgreSQL                  | Keep intake progress while enabled. Retain source selections through possible redelivery, including empty sets. Retain delivery evidence, attempts and dead letters through the bounded retry and replay window. |
+
+The request-only exception requires per-message TTL on the material stream.
+Never set a bucket-wide age. Existing authority, Event verification evidence,
+provider certificates and shared catalogs stay permanent. Preserve each
+context's absolute deadline across retries and repair.
+
+The [outgoing dispatcher](./outgoing-webhooks.md#durable-intake-cost-and-ordering)
+reports intake lag, possible source gaps, pending bytes and oldest eligible
+retry. Set a finite replay deadline at intake. Never extend it by retrying.
+Purge payloads, matching history and deduplication state only when source
+redelivery and all eligible sends or replays have ended.
+
 ## Reasoning per class
 
 **Recorded events.** The event stream keeps 7 days; the projection keeps its own

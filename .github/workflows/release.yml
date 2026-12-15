@@ -212,6 +212,7 @@ jobs:
             crates/trellis-testkit/generated
             crates/runtime-apis/generated
             ts/packages/trellis-testkit/trellis
+            integration/fixtures/http-provider/packages/http-provider
             integration/fixtures/runtime/packages/runtime-trellis
             integration/fixtures/runtime/v2/packages/runtime-trellis
             integration/fixtures/runtime-pinned/packages/runtime-trellis
@@ -893,7 +894,11 @@ jobs:
           TRELLIS_TEST_SERVER_BIN: ${{ github.workspace }}/target/debug/trellis-server
           TRELLIS_TEST_NATS_BIN: ${{ github.workspace }}/target/debug/nats/nats-server
           TRELLIS_TEST_POSTGRES_DIR: ${{ github.workspace }}/target/debug/postgres
-        run: bash scripts/run-ts-integration.sh --test-shard=${{ matrix.shard }}/${{ strategy.job-total }}
+        run: |
+          bash scripts/run-ts-integration.sh --test-shard=${{ matrix.shard }}/${{ strategy.job-total }}
+          if [[ "${{ matrix.shard }}" == "1" ]]; then
+            bash scripts/check-http-receiver.sh
+          fi
 
   testkit-tests:
     name: Rust testkit tests

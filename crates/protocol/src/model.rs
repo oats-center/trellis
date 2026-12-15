@@ -407,6 +407,18 @@ pub enum IdKind {
     ProcessInstance,
     /// A password reset or sign-in link waiting to be completed (`AF`).
     AccountFlow,
+    /// An outgoing delivery (`HD`).
+    HookDelivery,
+    /// An outgoing subscription (`HS`).
+    HookSubscription,
+    /// A public HTTP principal (`AN`).
+    Anonymous,
+    /// An HTTP mount (`HM`).
+    HttpMount,
+    /// An HTTP key record (`AK`).
+    HttpKey,
+    /// A service account (`SA`).
+    ServiceAccount,
 }
 impl IdKind {
     /// The prefix this kind's IDs start with.
@@ -456,6 +468,12 @@ impl IdKind {
             Self::JobWait => "JW",
             Self::Projection => "PJ",
             Self::ProcessInstance => "PI",
+            Self::ServiceAccount => "SA",
+            Self::HttpKey => "AK",
+            Self::HttpMount => "HM",
+            Self::Anonymous => "AN",
+            Self::HookSubscription => "HS",
+            Self::HookDelivery => "HD",
             Self::AccountFlow => "AF",
         }
     }
@@ -507,6 +525,12 @@ impl IdKind {
             Self::JobWait => "a job wait ID",
             Self::Projection => "a projection ID",
             Self::ProcessInstance => "a process instance ID",
+            Self::ServiceAccount => "a service account ID",
+            Self::HttpKey => "an HTTP key record ID",
+            Self::HttpMount => "an HTTP mount ID",
+            Self::Anonymous => "a public HTTP principal ID",
+            Self::HookSubscription => "an outgoing subscription ID",
+            Self::HookDelivery => "an outgoing delivery ID",
             Self::AccountFlow => "an account flow ID",
         }
     }
@@ -551,6 +575,10 @@ pub enum TokenKind {
     LiveOpen,
     /// A Live challenge (`LC`).
     LiveChallenge,
+    /// A hook challenge (`HC`).
+    HookChallenge,
+    /// An HTTP bearer (`HK`).
+    HttpBearer,
 }
 impl TokenKind {
     /// The prefix this kind's tokens start with.
@@ -560,6 +588,8 @@ impl TokenKind {
             Self::Transfer => "TR",
             Self::LiveSession => "LS",
             Self::LiveOpen => "LO",
+            Self::HttpBearer => "HK",
+            Self::HookChallenge => "HC",
             Self::LiveChallenge => "LC",
         }
     }
@@ -571,6 +601,8 @@ impl TokenKind {
             Self::Transfer => "a transfer ID",
             Self::LiveSession => "a Live session ID",
             Self::LiveOpen => "a Live open ID",
+            Self::HttpBearer => "an HTTP bearer token",
+            Self::HookChallenge => "a hook challenge token",
             Self::LiveChallenge => "a Live challenge ID",
         }
     }

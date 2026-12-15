@@ -156,6 +156,12 @@ async fn signed_projection_preserves_order_and_durable_retention_gaps() {
                 ));
             }
             let (kind, participant_id, deployment_id, instance_id) = match &authority.binding {
+                trellis_protocol::SessionBinding::Http { .. }
+                | trellis_protocol::SessionBinding::Anonymous { .. } => {
+                    return Err(EventVerificationFailure::Rejected(
+                        "request-only Event publisher".into(),
+                    ))
+                }
                 trellis_protocol::SessionBinding::Service {
                     participant_id,
                     deployment_id,

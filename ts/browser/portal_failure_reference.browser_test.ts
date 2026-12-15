@@ -82,10 +82,8 @@ test(
         assert.equal(line.fields.error_id, reference);
         assert.equal(line.fields.request_id, reference);
         assert.equal(line.fields.code, "server_error");
-        assert.match(
-          String(line.fields.route),
-          /^GET \/portal\/oidc\/.+\/begin$/,
-        );
+        // Operators can identify the handler without recording path values.
+        assert.equal(line.fields.route, "GET /portal/oidc/{provider}/begin");
         assert(
           String(line.fields.error).includes(dex.issuer),
           String(line.fields.error),

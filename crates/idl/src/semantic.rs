@@ -64,6 +64,7 @@ impl std::borrow::Borrow<str> for TypeId {
 }
 
 identifier!(ApiId);
+identifier!(HttpApiId);
 identifier!(ParticipantId);
 identifier!(AppRequestId);
 identifier!(CapabilityId);
@@ -273,6 +274,7 @@ pub struct SemanticPackage {
     pub(crate) dependencies: BTreeMap<PackageId, ResolvedDependency>,
     pub(crate) types: BTreeMap<TypeId, TypeDefinition>,
     pub(crate) apis: BTreeMap<ApiId, ApiDefinition>,
+    pub(crate) http: BTreeMap<HttpApiId, crate::http::HttpApi>,
     pub(crate) participants: BTreeMap<ParticipantId, ParticipantDefinition>,
     pub(crate) app_requests: BTreeMap<AppRequestId, AppRequestDefinition>,
     pub(crate) sources: SourceMap,
@@ -300,6 +302,10 @@ impl SemanticPackage {
     /// Return package APIs.
     pub fn apis(&self) -> &BTreeMap<ApiId, ApiDefinition> {
         &self.apis
+    }
+    /// Separately publishable HTTP declarations in this package.
+    pub fn http_apis(&self) -> &BTreeMap<HttpApiId, crate::http::HttpApi> {
+        &self.http
     }
     /// Return package participants.
     pub fn participants(&self) -> &BTreeMap<ParticipantId, ParticipantDefinition> {
@@ -452,6 +458,15 @@ pub struct Documentation {
     pub description: String,
 }
 
+/// A service decision over a subscriber input and a verified native Event.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CustomerHook {
+    /// Typed subscription input.
+    pub input: TypeRef,
+    /// Name of the Event in this same API.
+    pub event: String,
+}
+
 /// One API and its typed actions.
 #[derive(Clone, Debug)]
 pub struct ApiDefinition {
@@ -462,12 +477,18 @@ pub struct ApiDefinition {
     pub(crate) docs: Documentation,
     pub(crate) errors: BTreeMap<String, Option<TypeRef>>,
     pub(crate) actions: BTreeMap<ActionId, ActionDefinition>,
+    pub(crate) hooks: BTreeMap<String, CustomerHook>,
     pub(crate) capabilities: BTreeMap<CapabilityId, CapabilityDefinition>,
     pub(crate) groups: BTreeMap<CapabilityId, CapabilityGroupDefinition>,
     pub(crate) subjects: trellis_protocol::DerivedApiSubjects,
 }
 
 impl ApiDefinition {
+    /// Customer decisions are separate from native callable or subscribable actions.
+    pub fn hooks(&self) -> &BTreeMap<String, CustomerHook> {
+        &self.hooks
+    }
+
     /// Return the qualified API identity.
     pub fn identity(&self) -> &ApiId {
         &self.identity
@@ -661,6 +682,8 @@ pub struct CapabilityDefinition {
     pub administrative: bool,
     /// Exact covered actions.
     pub allows: BTreeSet<ActionSelection>,
+    /// Customer hook management rights. These grant no native Event subscription.
+    pub hooks: BTreeSet<String>,
     /// Whether the capability is public.
     pub public: bool,
 }

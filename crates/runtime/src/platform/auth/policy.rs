@@ -440,6 +440,11 @@ pub(super) async fn entitlements(
     .await?;
     if user {
         sources.push(("trellis.auth.v1:account".into(), None, "account".into()));
+        sources.push((
+            "trellis.auth.v1:httpKeys.personal".into(),
+            None,
+            "account".into(),
+        ));
     }
 
     // Holding a group is holding its current members.
@@ -751,6 +756,7 @@ pub(super) async fn apply_workspace_policy(
     )
     .await?;
     let (scope, revision) = apply_policy(tx, mutation, now, workspace).await?;
+    super::outgoing::suspend_invalid(tx.conn(), workspace, &scope, now).await?;
     PostgresAuthorizationStore::policy_changed(tx, &scope, now).await?;
     tx.mark_work_queued();
     Ok(revision)
@@ -788,6 +794,21 @@ async fn apply_policy(
     now: i64,
     workspace: &str,
 ) -> Result<(EnforcementScope, u64), AuthError> {
+    if let PolicyMutation::RoleAssign { principal_id, .. }
+    | PolicyMutation::CapabilityGrant { principal_id, .. } = mutation
+    {
+        let foreign: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM trellis_platform.principals
+             WHERE principal_id=$1 AND kind='service_account' AND tenant_id!=$2)",
+        )
+        .bind(principal_id)
+        .bind(workspace)
+        .fetch_one(tx.conn())
+        .await?;
+        if foreign {
+            return Err(AuthError::Denied);
+        }
+    }
     match mutation {
         PolicyMutation::RolePut {
             role_id,

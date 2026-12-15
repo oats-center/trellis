@@ -2231,3 +2231,151 @@ service Maintenance {
         );
     }
 }
+
+#[test]
+fn a_standalone_http_package_binds_only_published_actions_from_its_locked_evidence() {
+    use serde_json::json;
+    use trellis_idl::{
+        compare_http,
+        http::{BindError, PreparedHttpApi},
+        package_evidence,
+    };
+    let native = compile_project(
+        &manifest(&[("api", "api.trellis")]),
+        vec![source(
+            "api",
+            "api.trellis",
+            r#"
+        model Query { id: uint32; tags?: list<string>; page?: CursorQuery; }
+        model Row { id: uint32; }
+        type Results = CursorPage<Row>;
+        model Edit { id: uint32; title: string | null; }
+        api orders@v1 {
+            title "Orders"; description "Customer orders.";
+            rpc List { input Query; output Results; pagination cursor; }
+            rpc Put { input Edit; output Row; }
+            operation Import { input Edit; output Row; }
+            event Saved { payload Row; params [id]; }
+            hook Changes { input Row; event Saved; }
+            capabilities {
+                public { allows { rpc List; } }
+                capability orders.follow {
+                    title "Follow"; description "Follow orders."; grants "Approve delivery.";
+                    allows { hook Changes; }
+                }
+            }
+        }"#,
+        )],
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let mut publication = manifest(&[("bridge", "routes.trellis")]);
+    publication.package.name = "partner".into();
+    publication.dependencies.insert(
+        "sales".into(),
+        Dependency {
+            package: "orders".into(),
+            version: None,
+            path: Some("../orders".into()),
+            workspace: None,
+        },
+    );
+    let compile = |routes: &str| {
+        compile_project(
+            &publication,
+            vec![source(
+                "bridge",
+                "routes.trellis",
+                &format!(
+                    r#"
+        import {{ orders as catalog }} from sales;
+        http Partner@v1 {{
+            title "Partners"; description "Partner access.";
+            {routes}
+        }}"#
+                ),
+            )],
+            BTreeMap::from([("sales".into(), native.clone())]),
+        )
+    };
+    let routes = r#"
+        get "/orders/{id}" { rpc catalog.List; anonymous; }
+        put "/orders/{id}" { rpc catalog.Put; }
+        post "/import" { operation catalog.Import; }
+        hook All { event catalog.Saved; }
+        hook Mine { hook catalog.Changes; }
+    "#;
+    let graph = compile_evidence(package_evidence(&compile(routes).unwrap()).unwrap()).unwrap();
+    let api = graph.root_package().http_apis().values().next().unwrap();
+    let published = PreparedHttpApi::new(graph.clone(), &api.identity).unwrap();
+    let mut get = published.select("GET", "/orders/42").unwrap();
+    let input = get
+        .input(Some("tags=one&tags=two%2B&cursor=a%2Fb&limit=5"), b"")
+        .unwrap();
+    assert_eq!(
+        input,
+        json!({"id":42,"tags":["one","two+"],"page":{"cursor":"a/b","limit":5}})
+    );
+    assert_eq!(
+        get.output(json!({"items":[{"id":42,"cost":123}],"page":{}}))
+            .unwrap(),
+        json!({"items":[{"id":42}],"page":{}})
+    );
+    let edit = |body: &[u8]| {
+        published
+            .select("PUT", "/orders/42")
+            .unwrap()
+            .input(None, body)
+    };
+    assert_eq!(
+        edit(br#"{"title":null}"#).unwrap(),
+        json!({"id":42,"title":null})
+    );
+    for bad in [
+        r#"{"title":"a","title":"b"}"#,
+        r#"{"id":42,"title":"a"}"#,
+        r#"{"title":"a","admin":true}"#,
+        r#"{}"#,
+    ] {
+        assert_eq!(edit(bad.as_bytes()), Err(BindError::Invalid));
+    }
+    for path in ["/orders/%2e%2e", "/orders/%2f", "/orders/01", "/orders/%zz"] {
+        assert_eq!(
+            published.select("GET", path).unwrap_err(),
+            BindError::Invalid
+        );
+    }
+    assert_eq!(
+        published.select("POST", "/orders/42").unwrap_err(),
+        BindError::MethodNotAllowed
+    );
+    for query in ["id=43", "limit=0", "limit=2&limit=3", "page=a", "other=x"] {
+        assert_eq!(
+            published
+                .select("GET", "/orders/42")
+                .unwrap()
+                .input(Some(query), b""),
+            Err(BindError::Invalid)
+        );
+    }
+    let new = compile(&routes.replace("rpc catalog.Put;", "rpc catalog.Put; status 201;")).unwrap();
+    assert!(!compare_http(&graph, &new, &api.identity).compatible);
+    assert!(
+        compare_http(
+            &graph,
+            &compile(&format!(r#"{routes} post "/extra" {{ rpc catalog.Put; }}"#)).unwrap(),
+            &api.identity
+        )
+        .compatible
+    );
+    for invalid in [
+        r#"get "/orders/42" { rpc catalog.List; }"#,
+        r#"post "/_trellis/custom" { rpc catalog.Put; }"#,
+        r#"post "/{id}" { rpc catalog.Put; }"#,
+        r#"post "/other" { operation catalog.Import; }"#,
+        r#"post "/public" { rpc catalog.Put; anonymous; }"#,
+        r#"post "/empty" { rpc catalog.Put; status 204; }"#,
+    ] {
+        assert!(compile(&format!("{routes} {invalid}")).is_err());
+    }
+}

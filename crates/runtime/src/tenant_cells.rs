@@ -476,6 +476,7 @@ impl TenantCells {
             leases: self.inner.leases.clone(),
             started_at: self.inner.started_at,
         };
+        let outgoing_material = material.clone();
         let provider_stop = stop.clone();
         handles.push(crate::supervisor::SubsystemHandle {
             name: SubsystemName::Platform,
@@ -501,7 +502,16 @@ impl TenantCells {
                             backoff.succeeded();
                             publisher.send_replace(Some(provider.event_publisher()));
                             let owner = provider.runtime_native_owner();
-                            let result = Box::pin(provider.run()).await;
+                            let outgoing = crate::platform::auth::outgoing::run(
+                                store.clone(),
+                                diagnostics.nats.clone(),
+                                owner.clone(),
+                                outgoing_material.clone(),
+                            );
+                            let result = tokio::select! {
+                                result = Box::pin(provider.run()) => result,
+                                () = Box::pin(outgoing) => Ok(()),
+                            };
                             publisher.send_replace(None);
                             let _ = owner.shutdown_native_runtime().await;
                             match result {
