@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.106.0-rc.2] - 2026-12-15
+
 ### Fixed
 
 - Release queued webhook capacity when the last customer destination loses its grant.
