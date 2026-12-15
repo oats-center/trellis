@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.106.0-rc.1] - 2026-12-15
+
 ### Added
 
 - Publish selected native RPCs and Operations over HTTPS with IDL declarations, OpenAPI descriptions and workspace-owned mounts. Manage personal keys, service accounts and access approvals through Auth, the CLI and Console.
