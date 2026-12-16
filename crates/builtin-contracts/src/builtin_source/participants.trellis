@@ -41,6 +41,7 @@ agent cli {
     capability config.manage;
     capability config.manageSecrets;
     capability platform.manage;
+    capability accounts.read;
     capability accounts.manage;
     capability users.manage;
     capability users.read;

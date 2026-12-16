@@ -1177,7 +1177,7 @@ sign-up is refused there and gets nothing for it, though the account stays.
 ### Administrative capabilities
 
 Administrative Auth RPCs are allowed by the administrative capability that names
-them: `trellis.auth.v1:accounts.manage`, `trellis.auth.v1:users.manage`,
+them: `trellis.auth.v1:accounts.read`, `trellis.auth.v1:accounts.manage`, `trellis.auth.v1:users.manage`,
 `trellis.auth.v1:roles.manage`,
 `trellis.auth.v1:apis.accept`, `trellis.auth.v1:apis.forceReplace`,
 `trellis.auth.v1:clients.manage`, and `trellis.auth.v1:platform.manage`. They
@@ -1278,6 +1278,9 @@ RPCs acts on the caller's own account.
   unchanged; clear flags restore eligible linked-provider values. Manual choices
   survive OIDC login, and matching-sub bounded UserInfo enriches presentation
   only. Email equality never links identities.
+- `accounts.read` is a system-only administrative capability for `Users.Find`
+  alone. It exposes account details and linked OIDC identities, but grants no
+  directory enumeration, changes or password resets.
 - `accounts.manage` permits `Users.Find/Create/Update/Delete` and
   `Users.PasswordReset.Create` on every account but the default
   administrator's, whatever the account holds. `Users.Find` takes exactly one

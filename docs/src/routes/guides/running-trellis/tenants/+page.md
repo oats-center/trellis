@@ -82,7 +82,7 @@ trellis svc import orders.trellis-service
 
 Roles belong to either the `system` tenant (installation-wide administration) or a workspace tenant (such as `krishi-dev`).
 
-- **System-Only capabilities** (`accounts.manage`, `platform.manage`, `config.manage`, `config.manageSecrets`, `accountFlows.deliver`) can only be granted to `system` roles.
+- **System-Only capabilities** (`accounts.read`, `accounts.manage`, `platform.manage`, `config.manage`, `config.manageSecrets`, `accountFlows.deliver`) can only be granted to `system` roles.
 - **Workspace-scopable capabilities** (such as `roles.manage`, `users.manage`, `apis.accept`, `clients.manage`, `audit.read`, and `jobs`/`events`/`health`/`webhooks` admin capabilities) can be granted to a role in a workspace tenant.
 - Console and CLI sessions carry a signed `trellis.adminScope.v1` authority extension computed directly from `role_assignments` and `roles`, scoping Workspace Admins to their administered workspace(s).
 - For a user with access outside the administrator's workspaces, request a password reset with `delivery: "notify"`. Trellis rejects a direct token request in this case. The notification flow emits `AccountFlow.Requested`. The event contains no reset token. A trusted delivery service with the system capability `accountFlows.deliver` uses the flow ID to call `AccountFlows.Claim` once and sends the reset link to the recipient.

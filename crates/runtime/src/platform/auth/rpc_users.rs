@@ -53,17 +53,24 @@ pub(crate) fn register_user_rpc<P: ParticipantDescriptor>(
     provider.register_users_find(move |context, input| {
         let store = Arc::clone(&users);
         async move {
-            let actor =
-                caller(&context, Some(Administration::ManageAccounts)).map_err(rpc_error)?;
             async {
                 let mut conn = store.pool().acquire().await?;
-                PostgresAuthorizationStore::require_administration(
-                    &mut conn,
-                    &actor,
-                    Administration::ManageAccounts,
-                )
-                .await?;
-                find_user(&store, &mut conn, &input).await
+                // The same grant must be both delegated and still held.
+                for grant in [Administration::ReadAccounts, Administration::ManageAccounts] {
+                    let Ok(actor) = caller(&context, Some(grant)) else {
+                        continue;
+                    };
+                    match PostgresAuthorizationStore::require_administration(
+                        &mut conn, &actor, grant,
+                    )
+                    .await
+                    {
+                        Ok(()) => return find_user(&store, &mut conn, &input).await,
+                        Err(AuthError::Denied) => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(AuthError::Denied)
             }
             .await
             .map_err(rpc_error)

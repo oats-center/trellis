@@ -70,6 +70,14 @@ PKCE, and current portal-user continuity are checked before the identity is link
 An identity belonging to another user cannot be reassigned. Creation retries
 return the original response; they do not renew or revive consumed actions.
 
+## Looking up an account without managing it
+
+Grant `trellis.auth.v1:accounts.read` to look up an account by user ID or
+the exact OIDC provider ID and subject. It permits only `Auth.Users.Find`.
+This system-wide administrative permission reveals account details and all
+linked sign-ins, even for disabled accounts. Use `users.read` separately
+for directory listing. A matching email does not establish an identity link.
+
 ## Linking someone else's OIDC sign-in
 
 An administrator with `trellis.auth.v1:accounts.manage` can link an OIDC
