@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { ulid } from "ulid";
-import { chromium, type Frame, type Page } from "playwright";
+import { chromium, type Page } from "playwright";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
 import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
@@ -116,45 +116,46 @@ test("someone already signed in to the Portal sees who, and can sign a CLI in as
       const first = await loginCliAsAdministrator(runtime, page);
       const adminId = (await first.run("whoami")).principal.principalId;
 
-      // A registered app with nothing left to decide confirms the signed-in
-      // account, then signs the person straight in without showing the login
-      // or approval pages.
-      const shown: string[] = [];
-      const record = (frame: Frame) => {
-        if (frame === page.mainFrame()) shown.push(new URL(frame.url()).href);
-      };
-      page.on("framenavigated", record);
+      // With access already settled, confirmation is on by default.
       await page.goto(`${runtime.consoleUrl}/console`);
-      await page.getByRole("heading", { name: /^Continue to / }).waitFor();
       await page.getByRole("link", { name: /^Continue as / }).click();
       await waitForConsoleConnected(page);
-      page.off("framenavigated", record);
-      assert(
-        !shown.some((raw) => {
-          const url = new URL(raw);
-          return (
-            url.origin === runtime.trellisUrl &&
-            (url.pathname === "/login" ||
-              (url.pathname === "/consent" &&
-                url.searchParams.get("account") !== "confirm"))
-          );
-        }),
-        shown.join(" "),
-      );
+      await page.goto(`${runtime.consoleUrl}/console/admin/sign-in`);
+      const settings = page.getByRole("region", { name: "Sign-in settings" });
+      await settings
+        .getByRole("switch", { name: "Skip account confirmation" })
+        .check();
+      await settings.getByRole("button", { name: "Save", exact: true }).click();
+      await page.getByText("Sign-in settings saved.").waitFor();
 
-      // Unless it asks to choose (`prompt=select_account`): then it asks
-      // whether to continue as the signed-in person, and does on request.
+      // Carry the Portal login into two new browsers with no Console session.
       const browser = await chromium.launch({
         headless: true,
         env: browserTrustEnvironment(),
       });
       try {
-        const asking = await browser.newContext();
-        await asking.addCookies(
-          (await context.cookies()).filter((cookie) =>
-            cookie.name.startsWith("__Host-trellis-portal"),
-          ),
+        const cookies = (await context.cookies()).filter((cookie) =>
+          cookie.name.startsWith("__Host-trellis-portal"),
         );
+        const direct = await browser.newContext();
+        await direct.addCookies(cookies);
+        const automatic = await direct.newPage();
+        const shown: string[] = [];
+        automatic.on("framenavigated", (frame) => {
+          if (frame === automatic.mainFrame())
+            shown.push(new URL(frame.url()).pathname);
+        });
+        await automatic.goto(`${runtime.consoleUrl}/console`);
+        await waitForConsoleConnected(automatic);
+        assert(
+          !shown.includes("/login") && !shown.includes("/consent"),
+          shown.join(" "),
+        );
+        await direct.close();
+
+        // Explicit account selection takes precedence over the saved setting.
+        const asking = await browser.newContext();
+        await asking.addCookies(cookies);
         const choosing = await asking.newPage();
         choosing.setDefaultTimeout(30_000);
         await choosing.route(

@@ -16,7 +16,10 @@ import {
 } from "../../integration/fixtures/consent-review/packages/consent-review/index.js";
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
-import { browserRuntimeOptions } from "./browser_test_support.ts";
+import {
+  browserRuntimeOptions,
+  loginCliAsAdministrator,
+} from "./browser_test_support.ts";
 import { newId } from "@oatscenter/trellis";
 
 type Module = {
@@ -98,8 +101,12 @@ test("the consent page offers only what the person can have, names them and each
         const ordinary = optionalCapabilities.filter((id) => id !== manage);
         const withoutPlans = ordinary.filter((id) => id !== plans);
 
-        const register = async (title: string) => {
-          const clientId = ulid();
+        const register = async (
+          title: string,
+          impliedConsent: string[] = [],
+          existing?: string,
+        ) => {
+          const clientId = existing ?? ulid();
           await runtime.callAdminRpc("authOAuthClientsPut", {
             clientId,
             kind: "browser",
@@ -107,8 +114,8 @@ test("the consent page offers only what the person can have, names them and each
             description: "Real browser consent review acceptance",
             redirectUris: [`${origin}/callback`],
             development: true,
-            impliedConsent: [],
-            expectedRevision: 0n,
+            impliedConsent,
+            expectedRevision: existing ? 1n : 0n,
             idempotencyKey: newId("idempotencyKey"),
           });
           return clientId;
@@ -301,6 +308,105 @@ test("the consent page offers only what the person can have, names them and each
           await consent.getByText("Not available to you").count(),
           0,
         );
+        await allow(page);
+
+        // The operator allows one ordinary optional capability, one the
+        // person lacks and one administrative capability. Only additional
+        // choices can be cleared. Check the actual token after both flows.
+        const edit = ordinary.find((id) => id.endsWith(":records.edit"));
+        assert(edit);
+        const trusted = await register("Trusted reviewer", [
+          ...requiredCapabilities,
+          edit,
+          plans,
+          manage,
+        ]);
+        const admin = await browser.newPage();
+        const { run } = await loginCliAsAdministrator(runtime, admin);
+        await run("sign-in", "set", "--skip-account-confirmation");
+        // An unrelated edit from a client that omits this option preserves it.
+        await run("sign-in", "set", "--password-min-length", "10");
+        await admin.close();
+        for (const mixed of [false, true]) {
+          await signIn(
+            trusted,
+            mixed ? optionalCapabilities : [edit, plans, manage],
+          );
+          if (mixed) {
+            await consent
+              .getByRole("checkbox", { name: /^See crop records/ })
+              .waitFor();
+            await consent.getByRole("button", { name: "Clear all" }).click();
+            await consent
+              .getByRole("button", { name: "Allow", exact: true })
+              .click();
+          } else {
+            assert(
+              !shown.some((path) => path.startsWith("/consent")),
+              shown.join(" "),
+            );
+          }
+          await returnedToApp();
+          const granted = await page.evaluate(
+            async ({ issuer, clientId }) => {
+              const module: Module = await import(`${location.origin}/app.js`);
+              const oauth = (
+                await module.BrowserOAuthClient.open({
+                  issuer,
+                  clientId,
+                  credentialHandle: clientId,
+                })
+              ).orThrow();
+              try {
+                return (await oauth.complete()).orThrow().value
+                  .authorizationDetails?.[0];
+              } finally {
+                oauth.store.close();
+              }
+            },
+            { issuer: runtime.trellisUrl, clientId: trusted },
+          );
+          assert.deepEqual(granted?.required, requiredCapabilities);
+          assert.deepEqual(granted?.optional.toSorted(), [edit, manage].sort());
+        }
+
+        // Remembered answers also settle the remaining choices. The same
+        // sign-in setting applies to another registered app in this browser.
+        await signIn(trusted, optionalCapabilities);
+        await returnedToApp();
+        assert(
+          !shown.some((path) => path.startsWith("/consent")),
+          shown.join(" "),
+        );
+        await signIn(returning, ordinary);
+        await returnedToApp();
+        assert(
+          !shown.some((path) => path.startsWith("/consent")),
+          shown.join(" "),
+        );
+
+        await run("sign-in", "set", "--no-skip-account-confirmation");
+        await signIn(returning, ordinary);
+        await returnedToApp();
+        assert(shown.includes("/consent?account=confirm"), shown.join(" "));
+
+        // Removing preapproval while the form is open requires a fresh
+        // decision. The previous form never asked about field edits.
+        await signIn(trusted, optionalCapabilities, true);
+        const fieldEdit = consent.getByRole("checkbox", {
+          name: /^Change field records/,
+        });
+        await consent
+          .getByRole("checkbox", { name: /^See crop records/ })
+          .waitFor();
+        assert.equal(await fieldEdit.count(), 0);
+        await register(
+          "Trusted reviewer",
+          [...requiredCapabilities, manage],
+          trusted,
+        );
+        await page.getByRole("button", { name: "Allow", exact: true }).click();
+        await fieldEdit.waitFor();
         await allow(page);
 
         // Once the person may have crop plans, the returning app asks about it.

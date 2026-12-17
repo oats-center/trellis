@@ -503,9 +503,16 @@ once, and apps cannot replace the portal or change what consent shows.
 A consent page shown to someone already signed in to the portal names them and
 offers "Use a different account", which signs in again for the same request
 (client, capabilities, PKCE, `state`), so the app receives whoever finishes it.
-A web app the operator registered, with consent settled, signs the person
-straight in; it can ask for the choice with `prompt=select_account` ("Continue
-as" or "Use a different account") or for a fresh sign-in with `prompt=login`.
+When consent is settled the Portal still asks "Continue as" by default.
+Administrators with `platform.manage` can enable **Skip account confirmation**
+in Console → Sign-in → Methods or run `trellis sign-in set
+--skip-account-confirmation`. This installation-wide setting uses the current
+Portal account for all registered web apps. Restore the prompt with
+`--no-skip-account-confirmation`. `Auth.SignInSettings.Update` preserves
+`skipAccountConfirmation` when omitted.
+This never skips a workspace or permission decision. Apps can still request
+account selection with `prompt=select_account` or a fresh sign-in with
+`prompt=login`.
 A third-party app always gets that choice while someone is signed in. Device Code sign-ins
 never carry the code in a link: show the plain verification URL and the code,
 which the person types. The portal takes a Device Code sign-in in a fixed
@@ -1115,7 +1122,9 @@ presentation. Signed session authority has a shared 64 KiB issuer,
 verification, and parsing budget.
 
 Configured implied consent applies only to registered browser bindings and their
-bounded capability subset; a listed group allows its current members. The
+bounded capability subset. A listed group allows its current members. Preapproved
+required and optional access stays off the consent form, so clearing other
+choices preserves it. Missing required access still blocks approval. The
 grant keeps listed access the app asks for even before the user holds it;
 evaluation still requires them to hold it, so a role given later reaches the
 app at its next authority renewal without a new sign-in, administration on the
@@ -1144,8 +1153,10 @@ tab of the Console's Sign-in page, `trellis sign-in set`, or
 sign-up on or off and set the minimum password length (`passwordMinLength`,
 `--password-min-length`, 8 to 128 characters, 8 by default) for new and changed
 passwords. The minimum counts Unicode code points, not bytes. OIDC sign-in
-has no switch: it is on while at least one provider is enabled. Auth refuses a change that would leave local users off and no provider
-enabled. Providers are managed on that page or with
+is on while at least one provider is enabled. With local users off and a
+single enabled provider, the Portal starts OIDC automatically and shows a
+retry link if it fails. Auth refuses a change that would leave local users
+off and no provider enabled. Providers are managed on that page or with
 `trellis sign-in providers list|show|add|edit|enable|disable|remove`; `add` prints the
 provider's ID, which `Auth.Users.Find` takes, and the callback URL
 (`<Trellis origin>/portal/oidc/callback`) to register with the provider, and

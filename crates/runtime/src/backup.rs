@@ -876,6 +876,13 @@ async fn restore_postgres_schemas(pool: &sqlx::PgPool, source: &Path) -> Result<
                     "(SELECT d.tenant_id FROM trellis_platform.deployments d \
                   WHERE d.deployment_id = src.deployment_id)"
                         .to_owned()
+                } else if schema == "trellis_platform"
+                    && table == "installation"
+                    && column == "skip_account_confirmation"
+                {
+                    // jsonb_populate_recordset supplies NULL for fields absent
+                    // from older backups, which always required confirmation.
+                    "COALESCE(src.skip_account_confirmation, FALSE)".to_owned()
                 } else {
                     format!("src.\"{column}\"")
                 }
@@ -2379,7 +2386,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restoring_v1_routes_webhooks_to_the_deployment_and_clears_newer_work() {
+    async fn restoring_v1_repairs_webhook_ownership_clears_newer_work_and_requires_confirmation() {
         let old = trellis_local_postgres::test_harness::TestPostgres::new().await;
         sqlx::raw_sql(concat!(
             "CREATE SCHEMA trellis_platform; CREATE SCHEMA trellis_jobs;",
@@ -2407,6 +2414,12 @@ mod tests {
         let target = trellis_local_postgres::test_harness::TestPostgres::new().await;
         let pool = target.pool();
         crate::storage::migrate_all(pool).await.unwrap();
+        sqlx::query("UPDATE trellis_platform.installation SET skip_account_confirmation = TRUE")
+            .execute(pool)
+            .await
+            .unwrap();
+        let current = dir.path().join("current.json");
+        dump_postgres_schemas(pool, &current).await.unwrap();
         sqlx::query(
             "INSERT INTO trellis_jobs.pending_schedule_publishes
             (tenant_id, msg_id, deployment_id, job_type, job_id, fired_slot_ms,
@@ -2433,6 +2446,18 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(pending, 0);
+
+        let skip =
+            "SELECT skip_account_confirmation FROM trellis_platform.installation WHERE id = 1";
+        assert!(!sqlx::query_scalar::<_, bool>(skip)
+            .fetch_one(pool)
+            .await
+            .unwrap());
+        restore_postgres_schemas(pool, &current).await.unwrap();
+        assert!(sqlx::query_scalar::<_, bool>(skip)
+            .fetch_one(pool)
+            .await
+            .unwrap());
     }
 
     #[tokio::test]

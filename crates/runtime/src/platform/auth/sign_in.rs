@@ -14,11 +14,16 @@ use super::{
     Administration,
 };
 
+// The stable generated models preserve optional extensions in their open
+// fields. Older editors omit this setting, leaving the saved choice intact.
+const SKIP_ACCOUNT_CONFIRMATION: &str = "skipAccountConfirmation";
+
 /// The installation's current sign-in settings.
 pub(super) async fn read(conn: &mut PgConnection) -> Result<AuthSignInSettings, AuthError> {
-    let (local_users, local_sign_up, password_min_length, revision): (bool, bool, i32, i64) =
+    let (local_users, local_sign_up, minimum, revision, skip): (bool, bool, i32, i64, bool) =
         sqlx::query_as(
-            "SELECT local_users, local_sign_up, password_min_length, sign_in_revision \
+            "SELECT local_users, local_sign_up, password_min_length, sign_in_revision, \
+                    skip_account_confirmation \
              FROM trellis_platform.installation \
              WHERE id = 1",
         )
@@ -28,14 +33,16 @@ pub(super) async fn read(conn: &mut PgConnection) -> Result<AuthSignInSettings, 
         local_users,
         local_sign_up,
         password_min_length: AuthPasswordMinLength(
-            u32::try_from(password_min_length).map_err(|_| AuthError::Unavailable)?,
+            u32::try_from(minimum).map_err(|_| AuthError::Unavailable)?,
         ),
         revision: AuthRevision(
             u64::try_from(revision)
                 .map_err(|_| AuthError::Unavailable)?
                 .into(),
         ),
-        extra: Default::default(),
+        extra: [(SKIP_ACCOUNT_CONFIRMATION.to_owned(), skip.into())]
+            .into_iter()
+            .collect(),
     })
 }
 
@@ -91,6 +98,15 @@ pub(super) async fn update(
     }
     let password_min_length = i32::try_from(input.password_min_length.0)
         .map_err(|_| AuthError::Invalid("password minimum length out of range".into()))?;
+    let skip = input
+        .extra
+        .get(SKIP_ACCOUNT_CONFIRMATION)
+        .map(|value| {
+            value.as_bool().ok_or_else(|| {
+                AuthError::Invalid("skipAccountConfirmation must be true or false".into())
+            })
+        })
+        .transpose()?;
     let expected_revision = i64::try_from(input.expected_revision.0 .0)
         .map_err(|_| AuthError::Invalid("expected revision out of range".into()))?;
     store
@@ -105,6 +121,7 @@ pub(super) async fn update(
                 let updated = sqlx::query(
                     "UPDATE trellis_platform.installation \
                      SET local_users = $1, local_sign_up = $2, password_min_length = $3, \
+                         skip_account_confirmation = COALESCE($6, skip_account_confirmation), \
                          sign_in_revision = sign_in_revision + 1, sign_in_updated_at = $4 \
                      WHERE id = 1 AND sign_in_revision = $5",
                 )
@@ -113,6 +130,7 @@ pub(super) async fn update(
                 .bind(password_min_length)
                 .bind(now)
                 .bind(expected_revision)
+                .bind(skip)
                 .execute(tx.conn())
                 .await?;
                 if updated.rows_affected() != 1 {

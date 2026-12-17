@@ -20,6 +20,10 @@ OIDC identities and local passwords are sign-in methods for a Trellis user.
 They are not separate authorization containers. Durable Auth sessions represent
 user logins only; services and devices authenticate without a login row.
 
+When password sign-in is off and exactly one OIDC provider is enabled, Trellis
+takes people straight to that provider. If sign-in fails, the Portal shows
+the error and lets them retry.
+
 Signing out of the Portal doesn't sign the person out of their OIDC provider.
 So the next OIDC sign-in from that browser sends the provider a `prompt`, set
 per provider by its "Prompt after sign-out" setting in the Console, or
@@ -231,10 +235,30 @@ Capabilities are approval and explanation groups. Approval is constrained by
 current policy and is converted to exact selected grants; it is not itself a
 runtime permission token.
 
-The consent page lists what the app requires without checkboxes: approving
-grants it. Optional capabilities start checked, administration included,
-except anything the person declined before. Administration then takes a
-separate confirmation step. The page remembers every answer,
+For a registered browser app, **Allowed without asking** covers both required
+and optional access. The app can use only what it requests and the person
+holds. When that list covers all such access, the Portal skips approval.
+Otherwise, the page asks only about the remaining access. Clearing all optional
+choices leaves preapproved access in place. Missing required access still
+blocks sign-in.
+
+When approval is settled, returning users still see **Continue as** by
+default. To use the current Portal account automatically across registered
+web apps, open **Sign-in → Methods** in the Console, turn on **Skip account
+confirmation** under **Returning users**, and choose **Save**. The change
+takes effect immediately. On a shared browser, the next person may sign in
+as the previous user.
+
+You can also run `trellis sign-in set --skip-account-confirmation`. Use
+`trellis sign-in set --no-skip-account-confirmation` to restore the prompt.
+The setting never chooses a workspace or answers a permission question.
+Apps can still ask for account selection with `prompt=select_account` or
+a fresh sign-in with `prompt=login`.
+
+The consent page lists required access without checkboxes. Optional
+capabilities start checked, administration included, except anything the
+person declined before. Administration on the page takes a separate
+confirmation step. The page remembers every answer,
 approvals and declines alike; there is no switch to forget them. A person who
 clears an optional capability isn't asked about it again at sign-in. The app
 asks again when they use it, and the page shows it unchecked. An

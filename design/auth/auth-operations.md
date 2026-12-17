@@ -26,11 +26,13 @@ Listener configuration lives in `[http]` (`public_origin`, `bind_address`,
 successor issuer keys stored in `<database>.issuer-keys/`. Both `config.toml`
 and `secrets.toml` reject unknown fields on load.
 
-Sign-in policy is Auth state, not configuration: which methods are on, self
-sign-up, and the minimum password length (`passwordMinLength`, 8 on a fresh
+Auth stores the installation's sign-in policy. The enabled methods, self
+sign-up, account confirmation, and minimum password length (`passwordMinLength`, 8 on a fresh
 installation, 8 to 128 characters, counted as Unicode code points) are read
 and changed live with `Auth.SignInSettings` from the Console's Sign-in page or
-`trellis sign-in set`. The minimum applies
+`trellis sign-in set`. Use `--skip-account-confirmation` to let registered web
+apps reuse the current Portal account when consent is settled. Use
+`--no-skip-account-confirmation` to restore the default prompt. The minimum applies
 to the first administrator's password, new accounts, password changes, resets
 and sign-up; existing passwords are not checked again. An `[auth.local_identity]`
 section is refused at startup rather than ignored, so a stricter minimum set

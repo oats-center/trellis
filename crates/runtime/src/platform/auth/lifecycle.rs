@@ -861,6 +861,11 @@ impl PostgresAuthorizationStore {
             let implied = implied_capabilities(tx.conn(), &approval.client_id)
                 .await?
                 .unwrap_or_default();
+            if approval.presentation.as_ref().is_some_and(|presentation| {
+                presentation.implied.iter().any(|name| !implied.contains(name))
+            }) {
+                return Err(AuthError::ConsentChanged);
+            }
             let safeguards = self.settings.administration;
             let entitled = entitlements(
                 tx.conn(),
@@ -909,16 +914,15 @@ impl PostgresAuthorizationStore {
                 // Nor is administration an app can't receive shown, so leaving
                 // it out is no answer either.
                 let shown = offered
+                    && !allowed
                     && (required
                         || !administrative
                         || registered
                         || !safeguards.registered_clients_only);
-                let accepted = if offered {
-                    // Implied choices are still explicit members of this
-                    // request; original declines always win.
-                    (choices.contains(name) || allowed) && !declined.contains(name) && covered
+                let accepted = if allowed {
+                    !required || covered
                 } else {
-                    allowed
+                    covered && choices.contains(name)
                 };
                 if !accepted && required {
                     return Err(AuthError::RequiredMissing);

@@ -471,21 +471,22 @@ the switch.
 
 When `/authorize` finds a Portal login it sends the browser to
 `/consent?...&account=confirm`. If something is left to decide there, that is
-the ordinary consent page. If nothing is (see the consent page rules below), it
-depends on the app:
+the ordinary consent page. Otherwise, the Portal asks whether to
+"Continue as _name_" or "Use a different account". Continuing opens the same
+consent URL without `account=confirm` and finishes sign-in.
 
-- The operator's own registered web apps, such as the Console, sign the person
-  straight in, so their reconnects never stop on a page.
-- A third-party browser app (unregistered, or known by its client metadata
-  document) with remembered consent shows "Continue to _app_" with "Continue as
-  _name_" and "Use a different account", so the person sees which account it
-  gets. "Continue as" is the same consent page without `account=confirm`,
-  which then finishes.
-- A registered app gets that page too when it asks with
-  `prompt=select_account`.
+The installation's `skipAccountConfirmation` sign-in setting defaults to
+false. Enabling it skips this choice for all registered web apps. It applies
+both to remembered answers and to access allowed without asking. It never
+chooses a workspace, answers a permission question, or overrides
+`prompt=select_account`. Unregistered and client metadata document apps
+always get the account choice when consent is settled.
 
-`prompt=login` starts the browser on a fresh Portal session and the sign-in
-page, as "Use a different account" does, so the person signs in again.
+`prompt=login` starts a fresh Portal session. When local sign-in is disabled
+and exactly one OIDC provider is active, the Portal starts that provider's
+ordinary sign-in flow automatically. This also applies to Device Code sign-in
+and to device enrollment after code entry. On failure the Portal displays the
+error and leaves retry to the person.
 
 "Use a different account" posts `/portal/switch-account` with the CSRF token and
 the flow: a `transaction`, a device `review`, or a `link` token. It rotates the
@@ -534,11 +535,13 @@ before replacing only owner-marked output. Production builds require real
 embedded assets; placeholder assets and optional Console builds are not
 substitutes for the product.
 
-The consent page lists required access first, without checkboxes, as what
-approving grants. Optional capabilities and groups the user can be granted
-follow with checkboxes, checked unless the user declined them before for this
-client at the current `grants` text, administration included. Select all and Clear all are explicit actions over all optional
-access the user may grant, administration included. Optional access the user
+The consent page leaves out access already allowed by the browser app's
+registration. Missing required access still blocks approval. Of the remaining
+access, the page lists required access first, without checkboxes. Optional
+capabilities and groups the user can be granted follow with checkboxes,
+checked unless the user declined them before for this client at the current
+`grants` text, administration included. Select all and Clear all apply to the
+optional choices on the page, administration included. Optional access the user
 can't be granted (through their roles, grants, or sign-in provider, or
 administration for an unregistered app) is not offered at all; required access
 they lack is listed as not available, with a note to ask an administrator, and
@@ -633,7 +636,9 @@ Code and device consent presentations are retained in their encrypted,
 expiring authorization artifacts. Approval submits the presentation identity and
 explicitly selected optional capabilities. The grant transaction consumes that
 exact presentation and rechecks the displayed capability identity generation,
-consent revision, API generation, and current availability. Changed capability
+consent revision, API generation, and current availability. It also rechecks
+the registration for access omitted as preapproved. Withdrawal of that
+preapproval requires a new presentation. Changed capability
 meaning, a superseded form, or lost required availability requires a fresh
 presentation; unrelated entitlement changes do not invalidate the form.
 

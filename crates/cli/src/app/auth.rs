@@ -1234,6 +1234,13 @@ pub(super) async fn sign_in(format: OutputFormat, command: SignInCommand) -> mie
         SignInCommand::Set(args) => {
             let current = current.settings;
             let choose = |on: bool, off: bool, value: bool| on || (value && !off);
+            let mut extra = crate::app::native_auth::active_tenant_extra();
+            if args.skip_account_confirmation || args.no_skip_account_confirmation {
+                extra.insert(
+                    "skipAccountConfirmation".into(),
+                    json!(args.skip_account_confirmation),
+                );
+            }
             auth.sign_in_settings_update(&auth_types::AuthSignInSettingsUpdateRequest {
                 local_users: choose(args.local_users, args.no_local_users, current.local_users),
                 local_sign_up: choose(
@@ -1247,7 +1254,7 @@ pub(super) async fn sign_in(format: OutputFormat, command: SignInCommand) -> mie
                 ),
                 expected_revision: current.revision,
                 idempotency_key: wire(cli_idempotency_key())?,
-                extra: crate::app::native_auth::active_tenant_extra(),
+                extra,
             })
             .await
             .into_diagnostic()?
@@ -1262,6 +1269,7 @@ pub(super) async fn sign_in(format: OutputFormat, command: SignInCommand) -> mie
         output::Details::new("Sign-in")
             .field("Username and password", on("localUsers"))
             .field("Create own account", on("localSignUp"))
+            .field("Skip account confirmation", on("skipAccountConfirmation"))
             .field(
                 "Minimum password length",
                 output::field(settings, "passwordMinLength"),

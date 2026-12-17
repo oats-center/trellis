@@ -158,7 +158,14 @@ the key is either refused or committed with its success reply.
 
 ### Upstream Identity Providers
 
-`SignInSettings` holds `localUsers`, `localSignUp` and `passwordMinLength`.
+`SignInSettings` holds `localUsers`, `localSignUp`, `passwordMinLength` and
+`skipAccountConfirmation`. The last is a boolean in the generated models'
+open fields on the 0.105 line. `Get` returns it in `settings`. `Update`
+accepts it alongside the other settings and preserves it when omitted.
+It defaults to false and applies to every registered web app when there is
+no outstanding consent or workspace decision. Explicit account selection
+and fresh login still take precedence.
+
 There is no OIDC switch: OIDC sign-in is on exactly while a provider is enabled,
 and `OIDCProviders.Enable` and `OIDCProviders.Disable` turn one provider on and
 off. Auth refuses a settings update, provider disable or provider delete that

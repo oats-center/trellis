@@ -98,7 +98,7 @@
         }
       }
       if (response.status === 401) {
-        enrollmentStep = "login";
+        await startSignIn();
         return;
       }
       if (response.status === 403) {
@@ -124,25 +124,47 @@
     }
   }
 
+  async function startSignIn(): Promise<void> {
+    try {
+      const response = await fetch(
+        `/portal/providers?review=${encodeURIComponent(reviewId)}`,
+        {
+          credentials: "same-origin",
+          cache: "no-store",
+        },
+      );
+      if (response.ok) {
+        const result: SignIn = await response.json();
+        providers = result.providers;
+        localIdentity = result.localIdentity;
+        refusal = result.refusal;
+        // The code is already in this tab's storage. Keep failures here for
+        // an explicit retry instead of starting another provider round trip.
+        if (
+          !localIdentity &&
+          providers.length === 1 &&
+          !query.has("error") &&
+          !refusal
+        ) {
+          location.replace(
+            `/portal/oidc/${encodeURIComponent(providers[0].providerId)}/begin?review=${encodeURIComponent(reviewId)}`,
+          );
+          return;
+        }
+      }
+    } catch {
+      // Keep the sign-in methods that came with the page.
+    }
+    enrollmentStep = "login";
+  }
+
   onMount(() => {
     if (
       query.get("error") === "login_failed" ||
       query.get("error") === "upstream_login_failed"
     )
-      enrollmentStep = "login";
+      void startSignIn();
     else if (enrollmentCode) void inspectEnrollment();
-    void fetch(`/portal/providers?review=${encodeURIComponent(reviewId)}`, {
-      credentials: "same-origin",
-      cache: "no-store",
-    })
-      .then(async (response) => {
-        if (!response.ok) return;
-        const result: SignIn = await response.json();
-        providers = result.providers;
-        localIdentity = result.localIdentity;
-        refusal = result.refusal;
-      })
-      .catch(() => {});
   });
 </script>
 

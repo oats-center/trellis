@@ -175,7 +175,7 @@ async fn a_signed_in_person_is_asked_about_the_account_unless_the_app_asks_to_si
 }
 
 #[tokio::test]
-async fn only_the_operators_own_apps_sign_a_signed_in_person_in_without_showing_the_account() {
+async fn remembered_and_preapproved_access_still_confirm_the_account_by_default() {
     use oauth_as::cimd::{CimdPolicy, ClientIdUrl, ValidatedClientIdDocument};
     let f = fixture().await;
     let now = crate::clock::unix_now();
@@ -391,40 +391,10 @@ async fn only_the_operators_own_apps_sign_a_signed_in_person_in_without_showing_
         .unwrap()
         .starts_with("https://public.example/callback?code="));
 
-    // The operator's registered app also confirms which account is signed in
-    // when an existing Portal session is present, matching the device flow;
-    // continuing signs the person straight in without asking for consent.
+    // A registration that covers all access still asks whom to sign in by default.
     let operator_tx = pending("operator-app", "https://operator.example/callback", None).await;
-    let operator_confirm = consent(operator_tx.clone()).await.unwrap();
-    assert_eq!(operator_confirm.status(), reqwest::StatusCode::OK);
-    assert!(card(&operator_confirm.text().await.unwrap()));
-    let operator_continued = signed
-        .http
-        .get(format!(
-            "{}/consent?transaction={operator_tx}",
-            signed.origin
-        ))
-        .header("Cookie", &signed.cookies)
-        .send()
-        .await
-        .unwrap();
-    assert!(operator_continued.headers()["location"]
-        .to_str()
-        .unwrap()
-        .starts_with("https://operator.example/callback?code="));
-
-    // Requesting `select_account` likewise shows the confirmation card.
-    let choosing = consent(
-        pending(
-            "operator-app",
-            "https://operator.example/callback",
-            Some("select_account"),
-        )
-        .await,
-    )
-    .await
-    .unwrap();
-    assert!(card(&choosing.text().await.unwrap()));
+    let operator = consent(operator_tx).await.unwrap();
+    assert!(card(&operator.text().await.unwrap()));
     let _ = signed.stop.send(());
     signed.host.await.unwrap();
 }
