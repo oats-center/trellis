@@ -3,9 +3,9 @@ root = "localhost/trellis-test-generated"
 
 [[packages]]
 id = "localhost/trellis-test-generated"
-version = "0.105.2"
+version = "0.105.3"
 digest = "ctB4WmqFYW3GBtYTWheNlJK9K4Y8X2E7QsZOt2oziBU"
-distribution-digest = "sha256:9dc356baf8eda7b1f2b533bd1b23d2a4156adc3ce3ef09dc97badbebc8c11bd3"
+distribution-digest = "sha256:9a4c81f7fa8224dca3119a6018a8e03513bf4be6467260541f2a736118e94aff"
 
 [[packages.dependencies]]
 id = "trellis"

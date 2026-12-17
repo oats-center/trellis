@@ -12,8 +12,8 @@
     "start": "node main.ts"
   },
   "dependencies": {
-    "@oatscenter/trellis": "^0.105.2",
-    "@oatscenter/trellis-testkit": "^0.105.2",
+    "@oatscenter/trellis": "^0.105.3",
+    "@oatscenter/trellis-testkit": "^0.105.3",
     "ulid": "^3.0.2"
   },
   "devDependencies": {

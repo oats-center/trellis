@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.105.3] - 2026-12-17
+
 ### Added
 
 - Administrators can turn on **Skip account confirmation** for all registered web apps in **Sign-in → Methods** or with `trellis sign-in set --skip-account-confirmation`. The Portal then uses the signed-in account when consent is settled unless the app requests account selection. The database migration runs automatically and keeps confirmation on by default.
