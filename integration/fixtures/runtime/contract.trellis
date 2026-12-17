@@ -181,6 +181,7 @@ service AdminService {
     required capability roles.manage;
   }
 }
+agent AccountReader { use auth { required capability accounts.read; capability accounts.manage; } }
 service AccountJanitor { use auth { required capability accounts.manage; } }
 service ConfigTuner { use auth { required capability config.manage; } }
 service ConfigKeeper { use auth { required capability config.manageSecrets; } }

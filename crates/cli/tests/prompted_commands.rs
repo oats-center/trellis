@@ -669,7 +669,14 @@ async fn an_account_manager_chooses_the_provider_when_linking_a_sign_in() {
     session.exp_string("Go ahead?").unwrap();
     press(&mut session, "y");
     succeeded(session);
-    let found = cli
+    // Another operator can resolve the exact linked subject without management.
+    let reader = runtime.create_user("Account reader").await.unwrap();
+    runtime
+        .grant_user_capabilities(&reader, &["trellis.auth.v1:accounts.read"])
+        .await
+        .unwrap();
+    let lookup = Cli::login(&mut runtime, Some(&reader)).await;
+    let found = lookup
         .json(&[
             "users",
             "find",

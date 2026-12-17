@@ -60,6 +60,39 @@ test("a service holding accounts.manage finds and deletes a user with access the
         assert.deepEqual(found.identities, []);
         const expectedRevision = found.user.account.principal.revision;
 
+        // The app knows how to delete, but its operator has only lookup access.
+        const operator = await runtime.createUser({ name: "Support" });
+        await runtime.grantUserCapabilities({
+          user: operator,
+          capabilityIds: apps.AccountReader.request.requiredCapabilities,
+        });
+        const reader = await runtime.connectClient({
+          name: "Account lookup",
+          contract: apps.AccountReader.request,
+          user: operator,
+        });
+        assert.deepEqual(
+          (await reader.usersFind({ userId }).orThrow()).found,
+          found,
+        );
+        assert.equal(
+          (
+            await reader
+              .usersFind({ identity: { providerId, subject: "auth0|nobody" } })
+              .orThrow()
+          ).found,
+          undefined,
+        );
+        assert(
+          (
+            await reader.usersDelete({
+              userId,
+              expectedRevision,
+              idempotencyKey: newId("idempotencyKey"),
+            })
+          ).isErr(),
+        );
+
         await service
           .usersDelete({
             userId,

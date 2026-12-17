@@ -1494,6 +1494,7 @@ mod tests {
 
         // 1. Non-system roles must reject System-Only capabilities in put_role.
         for forbidden in [
+            "trellis.auth.v1:accounts.read",
             "trellis.auth.v1:accounts.manage",
             "trellis.auth.v1:platform.manage",
             "trellis.auth.v1:config.manage",

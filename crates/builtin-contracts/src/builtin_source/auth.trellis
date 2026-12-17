@@ -407,8 +407,8 @@ api auth@v1 {
   /// End one of an account's sign-ins.
   rpc Sessions.Revoke { input AuthLoginRevokeRequest; output AuthMutationResult; errors [AuthError, UnexpectedError, ValidationError]; }
 
-  // trellis.auth.v1:accounts.manage, for every account but the default
-  // administrator's. Administrative account access grants no domain data.
+  // Administrative account access grants no domain data. Users.Find also
+  // accepts accounts.read; account mutations still require management.
   /// Find one person's account, enabled or not, by its user ID or by a linked OIDC sign-in.
   rpc Users.Find { input AuthUserFindRequest; output AuthUserFindResponse; errors [AuthError, UnexpectedError, ValidationError]; }
   /// Get one person's account.
@@ -692,6 +692,13 @@ api auth@v1 {
       description "Find users and see their names, emails, and photos.";
       grants "Can see everyone's name, email, and photo.";
       allows { rpc Users.List; rpc Users.Get; }
+    }
+    capability accounts.read {
+      administrative;
+      title "Look up accounts and linked sign-ins";
+      description "Find an account by user ID or linked OIDC sign-in, including disabled accounts.";
+      grants "Can see account details, status and linked OIDC identities across this installation.";
+      allows { rpc Users.Find; }
     }
     capability accounts.manage {
       administrative;

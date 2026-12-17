@@ -3,7 +3,7 @@
 Status: implemented.
 
 Trellis has one permission system: capabilities. Managing the Trellis
-installation itself is done with seven **administrative capabilities**.
+installation itself uses **administrative capabilities**.
 
 ## Names
 
@@ -11,6 +11,7 @@ The administrative capabilities belong to the built-in Auth API:
 
 | Capability                          | Allows                                                    |
 | ----------------------------------- | --------------------------------------------------------- |
+| `trellis.auth.v1:accounts.read`     | exact account and linked sign-in lookup                   |
 | `trellis.auth.v1:accounts.manage`   | people's accounts                                         |
 | `trellis.auth.v1:users.manage`      | services, devices, resources, sign-in providers, sessions |
 | `trellis.auth.v1:roles.manage`      | roles, assignments, direct grants, provider role mappings |
@@ -32,6 +33,11 @@ administrative capability, by any of those paths, requires
 `trellis.auth.v1:platform.manage`.
 
 ## Account management
+
+`accounts.read` is system-only and grants just `Users.Find`. It reveals
+account details and linked OIDC sign-ins, including for disabled accounts.
+It does not grant directory enumeration, password resets or any mutation.
+`users.read` remains the basic directory; `identities.read` is self-only.
 
 `accounts.manage` finds, creates, changes, deletes, and resets the passwords of
 people's accounts: every account except the default administrator's, whatever

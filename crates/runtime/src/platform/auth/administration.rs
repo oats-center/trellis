@@ -24,7 +24,8 @@ pub(crate) struct AdminScope {
 }
 
 /// Capabilities that may ONLY be held via the `'system'` tenant (installation-wide).
-pub(crate) const SYSTEM_ONLY_CAPABILITIES: [&str; 6] = [
+pub(crate) const SYSTEM_ONLY_CAPABILITIES: [&str; 7] = [
+    "trellis.auth.v1:accounts.read",
     "trellis.auth.v1:accounts.manage",
     "trellis.auth.v1:platform.manage",
     "trellis.auth.v1:config.manage",
@@ -96,6 +97,7 @@ pub(crate) fn is_workspace_scopable_admin(capability: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Administration {
+    ReadAccounts,
     ManageAccounts,
     ManagePrincipals,
     ManageRoles,
@@ -110,7 +112,8 @@ pub(crate) enum Administration {
 }
 
 impl Administration {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
+        Self::ReadAccounts,
         Self::ManageAccounts,
         Self::ManagePrincipals,
         Self::ManageRoles,
@@ -126,6 +129,7 @@ impl Administration {
 
     pub(crate) fn capability_id(self) -> &'static str {
         match self {
+            Self::ReadAccounts => "trellis.auth.v1:accounts.read",
             Self::ManageAccounts => "trellis.auth.v1:accounts.manage",
             Self::ManagePrincipals => "trellis.auth.v1:users.manage",
             Self::ManageRoles => "trellis.auth.v1:roles.manage",
@@ -501,6 +505,10 @@ pub(crate) async fn load_admin_scope(
 ) -> Result<AdminScope, AuthError> {
     let mut system = false;
     for admin in Administration::ALL {
+        // Exact account lookup must not widen a workspace operator's tenant scope.
+        if admin == Administration::ReadAccounts {
+            continue;
+        }
         if PostgresAuthorizationStore::holds_system_administration(conn, principal_id, admin)
             .await?
         {

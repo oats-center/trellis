@@ -380,7 +380,9 @@ response's `status` is the worst section's:
 
 Account management needs `trellis.auth.v1:accounts.manage` and reaches every
 account except the default administrator's, whatever the account holds.
-`Auth.Users.Find` takes exactly one of `userId` or `identity { providerId,
+`Auth.Users.Find` also accepts `trellis.auth.v1:accounts.read` for lookup
+alone. The same capability must be delegated and currently held.
+It takes exactly one of `userId` or `identity { providerId,
 subject }`, an exact match on a linked OIDC sign-in (never email or
 username), finds disabled accounts too, and returns `found` with the user and
 its linked identities, or no `found` on a miss. `Auth.Users.Delete` checks `expectedRevision`, revokes the
