@@ -626,6 +626,34 @@ async fn provider(store: &PostgresAuthorizationStore, admin: &str, issuer: &str)
     registration.provider_id
 }
 
+#[tokio::test]
+async fn account_confirmation_follows_the_export_including_older_sign_in_settings() {
+    use super::super::sign_in;
+
+    let (_source_dir, source, admin) = destination("Sees contents.").await;
+    let (_target_dir, target, _) = destination("Sees contents.").await;
+    let original = exported_records(&source, NOW).await;
+    let update = serde_json::from_value(serde_json::json!({
+        "expectedRevision": "1",
+        "localUsers": true,
+        "localSignUp": false,
+        "passwordMinLength": 8,
+        "skipAccountConfirmation": true,
+        "idempotencyKey": trellis_protocol::model::IdKind::IdempotencyKey.generate(),
+    }))
+    .unwrap();
+    sign_in::update(&source.authority, &mutation(&admin, &update), &update, NOW)
+        .await
+        .unwrap();
+    let changed = exported_records(&source, NOW).await;
+    for (records, skip) in [(&changed, true), (&original, false)] {
+        imported(&target, records).await;
+        let mut conn = target.authority.pool().acquire().await.unwrap();
+        let settings = sign_in::read(&mut conn).await.unwrap();
+        assert_eq!(settings.extra["skipAccountConfirmation"], skip);
+    }
+}
+
 /// An OIDC role mapping moves through its provider whatever state the
 /// provider is in: one through a provider disabled on the old installation
 /// arrives with its role, and the provider arrives disabled, as it was. Only

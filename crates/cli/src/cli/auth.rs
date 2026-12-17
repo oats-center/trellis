@@ -161,7 +161,7 @@ pub struct ClientSignUpArgs {
 /// How people sign in to this Trellis. Changes apply at once.
 #[derive(Debug, Subcommand)]
 pub enum SignInCommand {
-    /// Show which sign-in methods are on and the minimum password length.
+    /// Show the sign-in methods, account confirmation and minimum password length.
     Show,
     /// Change how users sign in; options you leave out keep their value.
     /// OIDC sign-in is on while any provider is (`trellis sign-in providers`).
@@ -294,6 +294,12 @@ pub struct SignInSetArgs {
     pub local_sign_up: bool,
     #[arg(long)]
     pub no_local_sign_up: bool,
+    /// Use the signed-in Portal account for registered web apps when consent is settled.
+    #[arg(long, conflicts_with = "no_skip_account_confirmation")]
+    pub skip_account_confirmation: bool,
+    /// Ask returning users whether to continue as the signed-in account.
+    #[arg(long)]
+    pub no_skip_account_confirmation: bool,
     /// Shortest password accepted for new passwords, changes and sign-up,
     /// 8 to 128 characters (Unicode code points, not bytes). Existing
     /// passwords are not checked again.

@@ -5,6 +5,11 @@ import { test } from "node:test";
 import { chromium, type Browser, type Page } from "playwright";
 import { ulid } from "ulid";
 
+import { checkDeviceActivation } from "@oatscenter/trellis/device";
+import {
+  participants,
+  types,
+} from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { apis } from "../packages/trellis-testkit/trellis/index.js";
 import { browserTrustEnvironment } from "../packages/trellis-testkit/src/tls_trust.ts";
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
@@ -346,29 +351,37 @@ test(
           .principalId;
         assert.equal(await owner(subject(emails.third)), third);
 
-        const signInThroughDex = async (email: string) => {
-          const context = await browser.newContext();
-          const person = await context.newPage();
-          person.setDefaultTimeout(30_000);
-          await person.goto(`${runtime.consoleUrl}/console`, {
-            waitUntil: "domcontentloaded",
-          });
-          await person
-            .getByRole("link", { name: "Continue with Company", exact: true })
-            .click();
+        const submitDex = async (person: Page, email: string) => {
           await person.waitForURL(
             (url) => url.origin === new URL(dex.issuer).origin,
           );
           await person.locator('input[name="login"]').fill(email);
           await person.locator('input[name="password"]').fill("password");
           await person.locator('button[type="submit"]').click();
+        };
+        const signInThroughDex = async (
+          email: string,
+          chooseProvider: boolean,
+        ) => {
+          const context = await browser.newContext();
+          const person = await context.newPage();
+          person.setDefaultTimeout(30_000);
+          await person.goto(`${runtime.consoleUrl}/console`, {
+            waitUntil: "domcontentloaded",
+          });
+          if (chooseProvider) {
+            await person
+              .getByRole("link", { name: "Continue with Company", exact: true })
+              .click();
+          }
+          await submitDex(person, email);
           return person;
         };
 
         // The first sign-in lands on the account made for the person, with
         // the provider's claims and the role its email maps to.
         const users = await userCount();
-        page = await signInThroughDex(emails.first);
+        page = await signInThroughDex(emails.first, true);
         await approveConsentIfRequired(page);
         await waitForConsoleConnected(page);
         assert.equal((await activeSessions(first)).length, 1);
@@ -477,14 +490,58 @@ test(
         // its account, and one whose link was removed is refused.
         await run("clients", "sign-up", "trellis.console", "--no-providers");
         await run("sign-in", "set", "--no-local-users");
-        page = await signInThroughDex(emails.third);
-        await approveConsentIfRequired(page);
+        page = await signInThroughDex(emails.third, false);
         await waitForConsoleConnected(page);
         assert.equal((await activeSessions(third)).length, 1);
-        page = await signInThroughDex(emails.second);
+
+        // A device review asks for its code before login. The same linked
+        // identity should return directly from Dex to that device's details.
+        const participant = participants.StateDevice.participant;
+        const deployment = await runtime.contracts.apply({
+          deployment: "oidc-enrollment",
+          contract: participant,
+        });
+        const provisioned = await runtime.devices.provision({
+          deploymentId: types.AuthDeploymentGetRequestCodec.decode({
+            deploymentId: deployment.deploymentId,
+          }).deploymentId,
+          title: "Greenhouse sensor",
+          idempotencyKey: newId("idempotencyKey"),
+        });
+        assert(provisioned.provisioningSecret);
+        const activation = await checkDeviceActivation({
+          trellisUrl: runtime.trellisUrl,
+          participant,
+          rootSecret: crypto.getRandomValues(new Uint8Array(32)),
+          provisioningSecret: provisioned.provisioningSecret,
+          statePath: join(runtime.workdir, "activation.json"),
+        });
+        assert(activation.status === "activation_required");
+        page = await browser.newPage();
+        await page.goto(activation.activationUrl);
+        await page
+          .getByLabel("Code", { exact: true })
+          .fill(activation.confirmationCode);
+        await page
+          .getByRole("button", { name: "Continue", exact: true })
+          .click();
+        await submitDex(page, emails.third);
+        await page.getByText("Greenhouse sensor", { exact: true }).waitFor();
+        assert.equal(
+          await page
+            .getByRole("button", { name: "Approve", exact: true })
+            .count(),
+          0,
+        );
+
+        page = await signInThroughDex(emails.second, false);
         await page.waitForURL(
           (url) => url.searchParams.get("error") === "upstream_login_failed",
         );
+        // A refusal must let the person retry, without looping back to Dex.
+        await page
+          .getByRole("link", { name: "Continue with Company" })
+          .waitFor();
         assert.equal(await userCount(), users);
       } catch (error) {
         if (page)

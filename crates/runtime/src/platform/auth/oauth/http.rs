@@ -826,6 +826,23 @@ async fn login_page(
         super::upstream_http::sign_in(&engine, &headers, Some(transaction.clone()), None),
         super::theme::portal_theme(&engine, Some(transaction.clone())),
     );
+    // Follow the same start route as the provider link. A refusal must land
+    // on the Portal so the person can read it and choose when to retry.
+    let provider = sign_in.as_ref().and_then(|methods| {
+        let [provider] = methods["providers"].as_array()?.as_slice() else {
+            return None;
+        };
+        if methods["localIdentity"] != false || methods.get("refusal").is_some() {
+            return None;
+        }
+        provider["providerId"].as_str()
+    });
+    if let Some(id) = provider.filter(|_| !form.contains_key("error")) {
+        return Redirect::to(&format!(
+            "/portal/oidc/{id}/begin?transaction={transaction}"
+        ))
+        .into_response();
+    }
     super::assets::page(
         &engine,
         callback.as_deref(),
@@ -916,13 +933,20 @@ async fn consent_page(
             }
         }
     }
-    let view = match consent_data(&engine, &headers, transaction).await {
+    let (view, skip_confirmation) = match consent_data(&engine, &headers, transaction).await {
         Ok(view) => view,
         Err(code) => return lapsed(&engine, transaction, code).await,
     };
     let confirm_account = form.get("account").is_some_and(|ask| ask == "confirm");
-    if let Some(response) =
-        approve_without_asking(&engine, &headers, transaction, &view, confirm_account).await
+    if let Some(response) = approve_without_asking(
+        &engine,
+        &headers,
+        transaction,
+        &view,
+        confirm_account,
+        skip_confirmation,
+    )
+    .await
     {
         return response;
     }
@@ -1108,42 +1132,25 @@ async fn approve_without_asking(
     transaction: &str,
     view: &Value,
     confirm_account: bool,
+    skip_confirmation: bool,
 ) -> Option<Response> {
     if view.get("browser") != Some(&Value::Bool(true)) || !view.get("deviceUserCode")?.is_null() {
         return None;
     }
-    // If the user must pick a workspace tenant (multiple workspaces or prompt=select_account),
-    // always show the consent/workspace selector page.
+    // Preapproval never chooses a workspace for the user.
     if view.get("selectWorkspace") == Some(&Value::Bool(true)) {
         return None;
     }
-    let client = view.get("clientId")?.as_str()?;
-    let implied = {
-        let mut conn = engine
-            .server
-            .store()
-            .authority
-            .pool()
-            .acquire()
-            .await
-            .ok()?;
-        super::super::lifecycle::implied_capabilities(&mut conn, client)
-            .await
-            .ok()?
-    };
-    let registered = implied.is_some();
-    let implied = implied.unwrap_or_default();
-    let (mut approved, mut reused, mut declined) = (Vec::new(), Vec::new(), false);
+    let registered = view.get("registered")?.as_bool()?;
+    let mut reused = Vec::new();
+    let mut declined = false;
     for capability in view.get("capabilities")?.as_array()? {
         let id = capability.get("capabilityId")?.as_str()?;
         let flag = |name: &str| capability.get(name).and_then(Value::as_bool) == Some(true);
         if !flag("available") {
             return None;
         }
-        if implied.iter().any(|held| held == id) {
-            approved.push(id.to_owned());
-        } else if flag("remembered") {
-            approved.push(id.to_owned());
+        if flag("remembered") {
             reused.push(id.to_owned());
         } else if flag("declined") {
             declined = true;
@@ -1151,7 +1158,7 @@ async fn approve_without_asking(
             return None;
         }
     }
-    if approved.is_empty() && !registered {
+    if reused.is_empty() && !registered {
         return None;
     }
     let cookie = portal_cookie(headers, "__Host-trellis-portal")?;
@@ -1160,19 +1167,24 @@ async fn approve_without_asking(
     let (login, flow) = login_and_flow(engine, cookie, csrf, transaction, now)
         .await
         .ok()?;
-    if declined {
-        if let super::portal::ConsentRequest::Authorization(pairs) = &flow.request {
-            if pairs.iter().any(|(key, value)| {
-                key == "prompt" && value.split(' ').any(|prompt| prompt == "consent")
-            }) {
-                return None;
-            }
-        }
+    let super::portal::ConsentRequest::Authorization(pairs) = &flow.request else {
+        return None;
+    };
+    let prompted = |name: &str| {
+        pairs
+            .iter()
+            .any(|(key, value)| key == "prompt" && value.split(' ').any(|prompt| prompt == name))
+    };
+    if declined && prompted("consent") {
+        return None;
     }
-    if confirm_account {
+    if confirm_account && (!skip_confirmation || prompted("select_account")) {
         return Some(consent_view_page(engine, transaction, view.clone(), true).await);
     }
     let presentation = flow.presentation.clone()?;
+    if presentation.id != view.get("presentationId")?.as_str()? {
+        return None;
+    }
     let validated = engine.consent_intent(&flow.request).await.ok()?;
     let selected_tenant = flow
         .selected_tenant_id
@@ -1191,7 +1203,7 @@ async fn approve_without_asking(
             flow,
             validated,
             presentation,
-            approved,
+            reused.clone(),
             reused,
             false,
             false,
@@ -1207,7 +1219,7 @@ async fn consent(
     Path(transaction): Path<String>,
 ) -> Response {
     match consent_data(&engine, &headers, &transaction).await {
-        Ok(body) => {
+        Ok((body, _)) => {
             let mut response = Json(body).into_response();
             response
                 .headers_mut()
@@ -1249,7 +1261,7 @@ async fn consent_data(
     engine: &OAuthEngine,
     headers: &HeaderMap,
     transaction: &str,
-) -> Result<Value, ErrorCode> {
+) -> Result<(Value, bool), ErrorCode> {
     let Some(cookie) = portal_cookie(headers, "__Host-trellis-portal") else {
         return Err(ErrorCode::AccessDenied);
     };
@@ -1343,20 +1355,13 @@ async fn consent_data(
                     now,
                 )
                 .await?;
-                let registered: bool = sqlx::query_scalar(
-                    "SELECT EXISTS( \
-                        SELECT 1 FROM trellis_platform.oauth_clients \
-                        WHERE client_id = $1 AND state = 'active' \
-                    )",
-                )
-                .bind(&client_id_str)
-                .fetch_one(tx.conn())
-                .await?;
-                let kind: String = sqlx::query_scalar(
-                    "SELECT kind FROM trellis_platform.oauth_clients \
-                     WHERE client_id = $1 AND state = 'active' \
+                let (kind, registered, skip_confirmation): (String, bool, bool) = sqlx::query_as(
+                    "SELECT c.kind, true, i.skip_account_confirmation \
+                     FROM trellis_platform.oauth_clients c \
+                     CROSS JOIN trellis_platform.installation i \
+                     WHERE c.client_id = $1 AND c.state = 'active' AND i.id = 1 \
                      UNION ALL \
-                     SELECT kind FROM trellis_platform.cimd_clients \
+                     SELECT kind, false, false FROM trellis_platform.cimd_clients \
                      WHERE client_id = $1 \
                        AND NOT EXISTS(SELECT 1 FROM trellis_platform.oauth_clients WHERE client_id = $1) \
                      LIMIT 1",
@@ -1373,6 +1378,13 @@ async fn consent_data(
                         .origin()
                         .ascii_serialization()
                 };
+                let allowed = super::super::lifecycle::implied_capabilities(
+                    tx.conn(),
+                    &client_id_str,
+                )
+                .await?
+                .unwrap_or_default();
+                let mut implied = Vec::new();
                 let mut api_titles = std::collections::BTreeMap::new();
                 let mut capabilities = Vec::new();
                 let mut meanings = std::collections::BTreeMap::new();
@@ -1405,6 +1417,16 @@ async fn consent_data(
                         if let Ok(gen_u64) = u64::try_from(generation) {
                             api_generations.insert(api, gen_u64);
                         }
+                    }
+                    let required = requested.capabilities.required.contains(capability);
+                    let covered =
+                        super::super::policy::covers(tx.conn(), &entitled, capability, required)
+                            .await?;
+                    // Keep the complete selection and its meaning in the sealed
+                    // presentation. Only send choices the person needs to make.
+                    if allowed.contains(capability) && (!required || covered) {
+                        implied.push(capability.clone());
+                        continue;
                     }
                     let metadata: Option<(String, String, String, String)> = sqlx::query_as(
                         "SELECT title, description, grants, api_id \
@@ -1491,13 +1513,10 @@ async fn consent_data(
                     let remembered = answer.as_deref() == Some("approved");
                     let administrative =
                         super::super::administration::administrative(tx.conn(), capability).await?;
-                    let required = requested.capabilities.required.contains(capability);
-                    let available =
-                        super::super::policy::covers(tx.conn(), &entitled, capability, required)
-                            .await?
-                            && (!administrative
-                                || registered
-                                || !administration.registered_clients_only);
+                    let available = covered
+                        && (!administrative
+                            || registered
+                            || !administration.registered_clients_only);
                     if !required && !available {
                         continue;
                     }
@@ -1530,6 +1549,7 @@ async fn consent_data(
                     binding_kind: kind,
                     binding_value: binding,
                     selection: requested.capabilities.clone(),
+                    implied,
                     capabilities: meanings,
                     api_generations,
                     lookup_hash: String::new(),
@@ -1539,7 +1559,7 @@ async fn consent_data(
                     .present_authorization(tx.conn(), &transaction_owned, flow, presentation, now)
                     .await
                     .map_err(|_| AuthError::Unavailable)?;
-                Ok(serde_json::json!({
+                Ok((serde_json::json!({
                     "transaction": transaction_owned,
                     "presentationId": presentation_id,
                     "clientId": client_id_str,
@@ -1559,7 +1579,7 @@ async fn consent_data(
                     "selectedTenantId": selected_tenant_id,
                     "selectWorkspace": select_workspace,
                     "workspaces": workspaces_json
-                }))
+                }), skip_confirmation))
             })
         })
         .await;
@@ -1790,7 +1810,9 @@ async fn complete_approval(
         .capabilities
         .optional
         .iter()
-        .filter(|capability| !approved.contains(capability))
+        .filter(|capability| {
+            !approved.contains(capability) && !presentation.implied.contains(capability)
+        })
         .cloned()
         .collect();
     let approval = super::super::GrantApproval {

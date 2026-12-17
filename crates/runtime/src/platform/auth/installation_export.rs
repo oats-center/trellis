@@ -82,7 +82,9 @@ fn shape(kind: &str) -> Value {
         )
     };
     match kind {
-        "signInSettings" => fields("local_users,local_sign_up,password_min_length"),
+        "signInSettings" => {
+            fields("local_users,local_sign_up,password_min_length,skip_account_confirmation")
+        }
         "tenants" => fields(
             "tenant_id,title,description,state,quotas_json,instance_id,created_at,updated_at",
         ),
@@ -365,8 +367,8 @@ pub(super) async fn read_records(
     let mut records: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
 
     // Sign-in settings (single-row installation table).
-    let sign_in: Option<(bool, bool, i32)> = sqlx::query_as(
-        "SELECT local_users, local_sign_up, password_min_length \
+    let sign_in: Option<(bool, bool, i32, bool)> = sqlx::query_as(
+        "SELECT local_users, local_sign_up, password_min_length, skip_account_confirmation \
          FROM trellis_platform.installation \
          WHERE id = 1",
     )
@@ -375,12 +377,18 @@ pub(super) async fn read_records(
     records.insert(
         "signInSettings",
         sign_in
-            .map(|(local_users, local_sign_up, password_min_length)| {
-                vec![json!({
+            .map(|(local_users, local_sign_up, password_min_length, skip)| {
+                let mut settings = json!({
                     "local_users": local_users,
                     "local_sign_up": local_sign_up,
                     "password_min_length": password_min_length,
-                })]
+                });
+                // Keep the original record when confirmation is on. Earlier
+                // exports have no such field and always asked the user.
+                if skip {
+                    settings["skip_account_confirmation"] = json!(true);
+                }
+                vec![settings]
             })
             .unwrap_or_default(),
     );
@@ -1751,8 +1759,8 @@ pub(super) async fn apply(
 
     // Sign-in settings.
     if let Some(settings) = records(received, "signInSettings").first() {
-        let current: (bool, bool, i32) = sqlx::query_as(
-            "SELECT local_users, local_sign_up, password_min_length \
+        let current: (bool, bool, i32, bool) = sqlx::query_as(
+            "SELECT local_users, local_sign_up, password_min_length, skip_account_confirmation \
              FROM trellis_platform.installation \
              WHERE id = 1",
         )
@@ -1766,6 +1774,9 @@ pub(super) async fn apply(
                 .as_i64()
                 .and_then(|v| i32::try_from(v).ok())
                 .unwrap_or(current.2),
+            settings["skip_account_confirmation"]
+                .as_bool()
+                .unwrap_or(false),
         );
         if wanted != current {
             sqlx::query(
@@ -1773,6 +1784,7 @@ pub(super) async fn apply(
                  SET local_users = $1, \
                      local_sign_up = $2, \
                      password_min_length = $3, \
+                     skip_account_confirmation = $5, \
                      sign_in_revision = sign_in_revision + 1, \
                      sign_in_updated_at = $4 \
                  WHERE id = 1",
@@ -1781,13 +1793,15 @@ pub(super) async fn apply(
             .bind(wanted.1)
             .bind(wanted.2)
             .bind(now)
+            .bind(wanted.3)
             .execute(tx.conn())
             .await?;
-            let shown = |(local_users, local_sign_up, minimum): (bool, bool, i32)| {
+            let shown = |(local_users, local_sign_up, minimum, skip): (bool, bool, i32, bool)| {
                 json!({
                     "localUsers": local_users,
                     "localSignUp": local_sign_up,
                     "passwordMinLength": minimum,
+                    "skipAccountConfirmation": skip,
                 })
             };
             outcome.changed("signInSettings", "", shown(current), shown(wanted));

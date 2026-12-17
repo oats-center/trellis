@@ -27,6 +27,7 @@
   const authority = getConsoleAuthority();
   const scope = new RequestScope("sign-in-methods");
   let settings = $state.raw<Settings | null>(null);
+  let skipAccountConfirmation = $state(false);
   let localUsers = $state(true);
   let localSignUp = $state(false);
   let passwordMinLength = $state<number | null>(8);
@@ -36,7 +37,7 @@
   let saving = $state(false);
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
-  // Another administrator saved local-user settings after this draft began.
+  // Another administrator saved sign-in settings after this draft began.
   let stale = $state(false);
   // The provider being edited; `null` with `editing` adds a new one.
   let editing = $state(false);
@@ -80,7 +81,9 @@
   );
   const changed = $derived(
     settings !== null &&
-      (settings.localUsers !== localUsers ||
+      ((settings.skipAccountConfirmation === true) !==
+        skipAccountConfirmation ||
+        settings.localUsers !== localUsers ||
         settings.localSignUp !== (localUsers && localSignUp) ||
         settings.passwordMinLength !== passwordMinLength),
   );
@@ -96,6 +99,7 @@
 
   function show(next: Settings): void {
     settings = next;
+    skipAccountConfirmation = next.skipAccountConfirmation === true;
     localUsers = next.localUsers;
     localSignUp = next.localSignUp;
     passwordMinLength = next.passwordMinLength;
@@ -129,7 +133,7 @@
           : Promise.resolve({ items: [] }),
       ]);
       if (!scope.isCurrent(token)) return;
-      // Unsaved local-user changes survive a provider change, together with
+      // Unsaved sign-in changes survive a provider change, together with
       // the revision they were made from: saving them after another
       // administrator's change then conflicts instead of undoing it.
       if (current && !changed) show(current.settings);
@@ -169,22 +173,22 @@
       if (!settings || passwordMinLength === null) return null;
       let response;
       try {
-        response = await trellis
-          .signInSettingsUpdate({
-            localUsers,
-            localSignUp: localUsers && localSignUp,
-            passwordMinLength,
-            expectedRevision: settings.revision,
-            idempotencyKey: newId("idempotencyKey"),
-          })
-          .orThrow();
+        const update = {
+          skipAccountConfirmation,
+          localUsers,
+          localSignUp: localUsers && localSignUp,
+          passwordMinLength,
+          expectedRevision: settings.revision,
+          idempotencyKey: newId("idempotencyKey"),
+        };
+        response = await trellis.signInSettingsUpdate(update).orThrow();
       } catch (cause) {
         if (!isConflictError(cause)) throw cause;
         stale = true;
         return null;
       }
       show(response.settings);
-      return "Local users saved.";
+      return "Sign-in settings saved.";
     });
   }
 
@@ -290,9 +294,9 @@
     <LoadingState />
   {:else}
     {#if settings}
-      <section aria-labelledby="section-local">
-        <h2 class="section-title" id="section-local">Local users</h2>
+      <section aria-label="Sign-in settings">
         <form onsubmit={saveSettings}>
+          <h2 class="section-title">Local users</h2>
           <fieldset class="settings" disabled={saving || !editableSettings}>
             <label class="setting">
               <span class="setting-text">
@@ -361,6 +365,30 @@
                   >characters</span
                 >
               </span>
+            </label>
+          </fieldset>
+          <h2 class="section-title mt-8">Returning users</h2>
+          <fieldset class="settings" disabled={saving || !editableSettings}>
+            <label class="setting">
+              <span class="setting-text">
+                <span class="setting-label" id="skip-account"
+                  >Skip account confirmation</span
+                >
+                <span class="setting-help" id="skip-account-help"
+                  >Use the signed-in account for registered web apps without
+                  showing “Continue as”. People still choose a workspace or
+                  approve access when needed. On shared browsers, the next
+                  person may sign in as the previous user.</span
+                >
+              </span>
+              <input
+                class="toggle toggle-primary"
+                type="checkbox"
+                role="switch"
+                aria-labelledby="skip-account"
+                aria-describedby="skip-account-help"
+                bind:checked={skipAccountConfirmation}
+              />
             </label>
           </fieldset>
           {#if stale}

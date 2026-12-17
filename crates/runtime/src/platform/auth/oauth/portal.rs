@@ -54,6 +54,9 @@ pub(crate) struct ConsentPresentation {
     pub(crate) binding_kind: String,
     pub(crate) binding_value: String,
     pub(crate) selection: super::super::policy::CapabilitySelection,
+    /// Requested access omitted from the form because the registration covers it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) implied: Vec<String>,
     pub(crate) capabilities:
         std::collections::BTreeMap<String, Option<trellis_protocol::CapabilityAuthority>>,
     pub(crate) api_generations: std::collections::BTreeMap<String, u64>,

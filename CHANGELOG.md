@@ -8,6 +8,15 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Administrators can turn on **Skip account confirmation** for all registered web apps in **Sign-in → Methods** or with `trellis sign-in set --skip-account-confirmation`. The Portal then uses the signed-in account when consent is settled unless the app requests account selection. The database migration runs automatically and keeps confirmation on by default.
+
+### Fixed
+
+- When password sign-in is off and only one OIDC provider is enabled, Trellis takes users straight to that provider. A failed sign-in still shows the error and a retry link.
+- Registered browser apps keep preapproved optional capabilities when users clear other choices. When preapproval covers all requested access the user holds, the Portal skips the approval screen.
+
 ## [0.105.2] - 2026-12-14
 
 ### Changed

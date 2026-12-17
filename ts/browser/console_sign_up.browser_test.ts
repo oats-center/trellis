@@ -73,10 +73,12 @@ test("an administrator sets sign-in methods, providers, their group roles and th
       await minimum.fill("20");
       await admin.getByText("Unsaved changes", { exact: true }).waitFor();
       await admin
-        .getByRole("region", { name: "Local users" })
+        .getByRole("region", { name: "Sign-in settings" })
         .getByRole("button", { name: "Save", exact: true })
         .click();
-      await admin.getByText("Local users saved.", { exact: true }).waitFor();
+      await admin
+        .getByText("Sign-in settings saved.", { exact: true })
+        .waitFor();
       await admin.reload();
       await minimum.waitFor();
       assert.equal(await selfSignUp.isChecked(), true);
@@ -135,9 +137,9 @@ test("an administrator sets sign-in methods, providers, their group roles and th
 
       // A draft keeps the revision it was made from across a provider change,
       // so saving it cannot undo another administrator's change.
-      const saveLocal = (page: typeof admin) =>
+      const saveSettings = (page: typeof admin) =>
         page
-          .getByRole("region", { name: "Local users" })
+          .getByRole("region", { name: "Sign-in settings" })
           .getByRole("button", { name: "Save", exact: true })
           .click();
       await minimum.fill("8");
@@ -147,13 +149,15 @@ test("an administrator sets sign-in methods, providers, their group roles and th
         name: "Users can create their own account",
       });
       await otherSignUp.uncheck();
-      await saveLocal(other);
-      await other.getByText("Local users saved.", { exact: true }).waitFor();
+      await saveSettings(other);
+      await other
+        .getByText("Sign-in settings saved.", { exact: true })
+        .waitFor();
       await beta.uncheck();
       await admin
         .getByText("Beta login turned off.", { exact: true })
         .waitFor();
-      await saveLocal(admin);
+      await saveSettings(admin);
       await admin
         .getByText(/^Another administrator changed these settings/)
         .waitFor();
@@ -181,8 +185,10 @@ test("an administrator sets sign-in methods, providers, their group roles and th
       );
       await selfSignUp.check();
       await minimum.fill("8");
-      await saveLocal(admin);
-      await admin.getByText("Local users saved.", { exact: true }).waitFor();
+      await saveSettings(admin);
+      await admin
+        .getByText("Sign-in settings saved.", { exact: true })
+        .waitFor();
       await beta.check();
       await status(
         "OIDC sign-in is on: users can sign in through Acme login or Beta login.",
