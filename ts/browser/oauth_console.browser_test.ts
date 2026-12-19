@@ -134,19 +134,13 @@ test("the Console signs in without asking for access and uses the real authentic
         .getByRole("list", { name: "Actions tree" })
         .getByRole("button", { name: /^Create\b/ })
         .click();
-      await page
-        .getByText("Create an account. It gets the roles marked for new users.")
-        .first()
-        .waitFor();
-      await page
-        .getByText("Manage accounts", { exact: false })
-        .first()
-        .waitFor();
+      // Check the selected action's access and input in the API explorer.
+      await page.getByText(/^Call: .*Account support/).waitFor();
       await page.locator("code", { hasText: /^username$/ }).waitFor();
       await page.getByRole("tab", { name: "IDL", exact: true }).click();
       await page
         .locator("pre")
-        .filter({ hasText: "/// Create an account." })
+        .filter({ hasText: "rpc Users.Create" })
         .waitFor();
       await page.goto(new URL("/console/admin/users", origin).href);
       await page.getByLabel("Open user menu", { exact: true }).click();
