@@ -250,3 +250,82 @@ http Partner@v1 {
     }
   }, browserRuntimeOptions());
 });
+
+test("retiring the last API on the final page returns to installed APIs", async () => {
+  await withTrellisRuntime(async (runtime) => {
+    await runtime.ensureAdmin();
+    await runtime.registerService({
+      name: "http-provider",
+      contract: participants.Provider.participant,
+    });
+    const names = Array.from(
+      { length: 51 },
+      (_, i) => "Catalog" + String(i + 1).padStart(2, "0"),
+    );
+    const { packageEvidence } = await runtime.callAdminRpc(
+      "authPackagesResolve",
+      {
+        root: {
+          manifest: `[package]
+name = "catalog"
+version = "1.0.0"
+[sources]
+main = "main.trellis"
+[dependencies]
+fixture = { package = "http-provider", path = "../http-provider" }`,
+          files: [
+            {
+              path: "main.trellis",
+              text: `import { runtime } from fixture;
+${names
+  .map(
+    (name) => `http ${name}@v1 {
+ title "${name}";
+ description "Catalog entry.";
+ post "/echo" { rpc runtime.Echo; }
+}`,
+  )
+  .join("\n")}`,
+            },
+          ],
+        },
+      },
+    );
+    assert(packageEvidence);
+    for (const name of names) {
+      const source = { apiId: `localhost/catalog.${name}@v1`, packageEvidence };
+      const { reviewDigest } = await runtime.callAdminRpc(
+        "authHttpApisReview",
+        source,
+      );
+      await runtime.callAdminRpc("authHttpApisInstall", {
+        ...source,
+        reviewDigest,
+        idempotencyKey: newId("idempotencyKey"),
+      });
+    }
+    const context = await launchProfile(runtime);
+    try {
+      const page = await context.newPage();
+      await openConsoleAsRuntimeAdmin(page, runtime);
+      await page.goto(`${runtime.consoleUrl}/console/admin/http`, {
+        waitUntil: "domcontentloaded",
+      });
+      await waitForConsoleShell(page);
+      const main = page.locator("main");
+      const button = (name: string | RegExp) =>
+        main.getByRole("button", { name });
+      await button("Next page").click();
+      await button(/Catalog51/).click();
+      await button("API actions").click();
+      page.once("dialog", (dialog) => void dialog.accept());
+      await button("Retire API").click();
+      await button(/Catalog01/).waitFor();
+      assert.equal(await button(/Catalog51/).count(), 0);
+      await button(/Catalog01/).click();
+      await main.getByText("/echo", { exact: true }).waitFor();
+    } finally {
+      await context.close();
+    }
+  }, browserRuntimeOptions());
+});

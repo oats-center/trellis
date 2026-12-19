@@ -73,7 +73,12 @@
     review = undefined;
     publishing = false;
     rows = undefined;
-    rows = await client.httpApisList({ after: cursor }).orThrow();
+    let page = await client.httpApisList({ after: cursor }).orThrow();
+    while (!page.installations.length && history.length) {
+      cursor = history.pop();
+      page = await client.httpApisList({ after: cursor }).orThrow();
+    }
+    rows = page;
   }
   $effect(() => {
     if (catalog) untrack(() => void run(load));
