@@ -196,24 +196,25 @@ test(
           },
         );
         const provider = participants.NativeOptionalProvider.participant;
-        const api = provider.implements[0];
         const evidence = adminTypes.AuthPackageEvidenceCodec.decode(
           provider.packageEvidence,
         );
-        const { review } = await admin
-          .apisReview({ apiId: api.identity, packageEvidence: evidence })
-          .orThrow();
-        await admin
-          .apisAccept({
-            reviewId: review.reviewId,
-            canonicalDigest: review.canonicalDigest,
-            expectedGeneration: review.currentGeneration ?? 0n,
-            expectedAcceptedRevision: review.currentAcceptedRevision ?? 0n,
-            mappingEdits: [],
-            roleEdits: [],
-            idempotencyKey: newId("idempotencyKey"),
-          })
-          .orThrow();
+        for (const api of provider.implements) {
+          const { review } = await admin
+            .apisReview({ apiId: api.identity, packageEvidence: evidence })
+            .orThrow();
+          await admin
+            .apisAccept({
+              reviewId: review.reviewId,
+              canonicalDigest: review.canonicalDigest,
+              expectedGeneration: review.currentGeneration ?? 0n,
+              expectedAcceptedRevision: review.currentAcceptedRevision ?? 0n,
+              mappingEdits: [],
+              roleEdits: [],
+              idempotencyKey: newId("idempotencyKey"),
+            })
+            .orThrow();
+        }
         const { deployment } = await admin
           .deploymentsCreate({
             title: `optional-${ulid()}`,
@@ -278,8 +279,9 @@ test(
           })
           .orThrow();
         assert(user.account);
-        const read = `${api.identity.replace("@", ".")}:values.read`;
-        const extend = `${api.identity.replace("@", ".")}:values.extend`;
+        const request = apps.NativeOptionalExtend.request;
+        const [read] = request.requiredCapabilities;
+        const [extend] = request.optionalCapabilities;
         const principalId = user.principalId;
         for (const capabilityId of [read, extend])
           await admin
@@ -290,7 +292,6 @@ test(
               idempotencyKey: newId("idempotencyKey"),
             })
             .orThrow();
-        const request = apps.NativeOptionalExtend.request;
         const credentials = {
           issuer,
           username: user.account.username,
