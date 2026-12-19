@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.106.0-rc.4] - 2026-12-19
+
 ### Changed
 
 - TypeScript RPCs now default to a five-second timeout, up from three seconds. Explicit timeouts still take precedence.
