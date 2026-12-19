@@ -6,6 +6,7 @@ import { closeSync, openSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { type BaseError } from "@oatscenter/result";
 import { Result, TransportError } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
@@ -69,8 +70,9 @@ test("a request whose deadline passes before it is sent is never sent", async ()
           await service.wait();
         };
         const received: string[] = [];
-        await service.handleEcho(({ input }) => {
+        await service.handleEcho(async ({ input }) => {
           received.push(input.value);
+          if (input.value === "delayed") await delay(3_200);
           return Result.ok(input);
         });
         assert.deepEqual(await client.echo({ value: "ready" }).orThrow(), {
@@ -108,6 +110,11 @@ test("a request whose deadline passes before it is sent is never sent", async ()
           { received, sentAfterDeadline: echoesSent() - sentBeforeStall - 2 },
           { received: ["ready", "normal"], sentAfterDeadline: 0 },
         );
+        // A slow downstream call can outlive the explicit three-second
+        // deadline above while fitting within the default session budget.
+        assert.deepEqual(await client.echo({ value: "delayed" }).orThrow(), {
+          value: "delayed",
+        });
       } finally {
         await rm(fifos, { recursive: true, force: true });
         await client.connection.close();
