@@ -1,3 +1,13 @@
+# These tests start multiple brokers or installations, or run a CLI login
+# against a fresh database. Leave room for NATS to complete auth callouts.
+[test-groups.installations]
+max-threads = 3
+
+[[profile.default.overrides]]
+filter = '(package(trellis-cli) & binary(doctor)) | (package(trellis-server) & binary(nats_reach)) | (package(trellis-testkit) & binary(installation_import))'
+priority = -80
+test-group = "installations"
+
 # These CLI cases repeatedly start and checkpoint persistent databases.
 # Run after the parallel startup and consumer-build load has drained.
 [[profile.default.overrides]]

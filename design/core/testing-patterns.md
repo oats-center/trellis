@@ -213,9 +213,12 @@ Verification has three explicit tiers:
   lint/type checks, generated freshness, package tests, and the complete
   unfiltered live suites with no hidden skips. CI partitions the same complete
   TypeScript integration and browser file lists as local runs by Node test
-  shard. Every shard must pass. Nextest schedules the persistent database CLI
-  cases and the cross-language durable replay suite after the parallel Rust
-  tests to avoid simultaneous checkpoints and competing consumer builds.
+  shard. Every shard must pass. Nextest runs at most three CLI doctor, NATS
+  reachability and installation import tests at once, after the initial
+  parallel load. This leaves capacity for login and broker auth callouts.
+  It then schedules the cross-language durable replay suite and persistent
+  database CLI cases separately to avoid simultaneous checkpoints and
+  competing consumer builds.
   Ordinary CI runs use development
   runtime binaries. Release candidates exercise the optimized binaries produced
   by that same run. On a release branch its publish
