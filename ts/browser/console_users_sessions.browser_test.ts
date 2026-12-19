@@ -152,6 +152,18 @@ test("a late reply to an earlier user search does not replace newer results", as
 test("B25 users list renders and exact edit reloads on query change", async () => {
   await withTrellisRuntime(async (runtime) => {
     await runtime.ensureAdmin();
+    await runtime.callAdminRpc(
+      "authRolesPut",
+      authApi.actions["rpc:Roles.Put"].input.decode({
+        expectedRevision: "0",
+        title: "Directory readers",
+        description:
+          "Look up people in the directory without changing their accounts.",
+        capabilityIds: ["trellis.auth.v1:users.read"],
+        assignToNewUsers: false,
+        idempotencyKey: newId("idempotencyKey"),
+      }),
+    );
     const username = `ct-b25-${ulid()}`.toLowerCase();
     const otherUsername = `ct-b25-other-${ulid()}`.toLowerCase();
     const created = await runtime.callAdminRpc("authUsersCreate", {
@@ -250,17 +262,42 @@ test("B25 users list renders and exact edit reloads on query change", async () =
       assert.equal(await profile.isDisabled(), true);
       await page.getByRole("button", { name: "Cancel", exact: true }).click();
       await page
-        .getByLabel("Role to give")
-        .selectOption({ label: "Administrator" });
-      page.once("dialog", (dialog) => dialog.accept());
-      await page
-        .getByRole("button", { name: "Give role", exact: true })
+        .getByRole("button", { name: "Add roles", exact: true })
         .click();
+      const search = page.getByRole("searchbox", { name: "Filter roles" });
+      await search.fill("See users");
+      const reader = page.getByRole("checkbox", {
+        name: "Directory readers",
+        exact: true,
+      });
+      await page.getByLabel("Permissions in Directory readers").click();
       await page
         .getByRole("listitem")
-        .filter({ hasText: "Administrator" })
-        .getByRole("button", { name: "Remove", exact: true })
+        .filter({ hasText: "Auth · See users" })
         .waitFor();
+      await reader.check();
+      await search.fill("Administrator");
+      await reader.waitFor({ state: "hidden" });
+      const administrator = page.getByRole("checkbox", {
+        name: "Administrator",
+        exact: true,
+      });
+      await administrator.check();
+      await page
+        .getByRole("button", { name: "Selected (2)", exact: true })
+        .click();
+      assert.ok(await reader.isChecked());
+      assert.ok(await administrator.isChecked());
+      page.once("dialog", (dialog) => dialog.accept());
+      await page
+        .getByRole("button", { name: "Give 2 roles", exact: true })
+        .click();
+      for (const title of ["Directory readers", "Administrator"])
+        await page
+          .getByRole("listitem")
+          .filter({ hasText: title })
+          .getByRole("button", { name: "Remove", exact: true })
+          .waitFor();
       await page.goto(
         `${runtime.consoleUrl}/console/admin/users/edit?userId=${userId}`,
         {
@@ -510,7 +547,13 @@ test("a permission batch that partly fails finishes after Refresh without regran
       const notice = main.locator(".alert-error, [role=alert]");
       await notice.first().waitFor({ state: "visible", timeout: 30_000 });
 
-      await main.getByRole("button", { name: "Refresh", exact: true }).click();
+      const refresh = main.getByRole("button", {
+        name: "Refresh",
+        exact: true,
+      });
+      await refresh.click();
+      // The form stays mounted while the access list is refreshed.
+      await refresh.and(page.locator(":enabled")).waitFor();
       const give = main.getByRole("button", {
         name: /^Give \d* ?permissions?$/,
       });
@@ -725,6 +768,16 @@ test("B28 user creation rotates the one-time setup receipt", async () => {
           firstUrl,
         false,
       );
+      await main.getByRole("link", { name: "Roles & Access" }).click();
+      await main
+        .getByRole("heading", { name: secondUsername, exact: true })
+        .waitFor();
+      await main
+        .getByRole("button", { name: "Add roles", exact: true })
+        .click();
+      await main
+        .getByRole("checkbox", { name: "Administrator", exact: true })
+        .waitFor();
       await page.goto(`${runtime.consoleUrl}/console/admin/users`, {
         waitUntil: "domcontentloaded",
       });

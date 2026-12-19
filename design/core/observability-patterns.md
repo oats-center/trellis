@@ -225,19 +225,25 @@ Skip JSDoc for private helpers when the code is self-evident and for tests.
 `TrellisService.connect()` initializes OpenTelemetry automatically using the
 service name.
 
-Span naming:
+RPC spans use the names `trellis.rpc.client <api>:<method>` and
+`trellis.rpc.server <api>:<method>`, with the OpenTelemetry client and server
+kinds. The API includes its version. For example, the caller of
+`trellis.jobs@v1:History` and its handler share a trace and request ID, and the
+handler is a child of the client span. A nested call has its own client and
+server spans and a fresh signed request ID in that same trace.
 
-- RPC client: `rpc.client.<MethodName>`
-- RPC server: `rpc.server.<MethodName>`
-- Event publish: `event.publish.<Domain>.<Action>`
-- Event handle: `event.handle.<Domain>.<Action>`
-- Job handle: `job.handle.<service>.<queue>`
+The SDKs record `rpc.system` (`trellis`), `rpc.service`, `rpc.method`,
+`messaging.system` (`nats`), `messaging.destination` (the logical API and
+method), `trellis.route`, `trellis.request.id` and `trellis.outcome`. Names
+and destinations come from registered descriptors. They exclude resolved
+subjects, message contents and credentials. Metrics retain their bounded
+route tokens even when a trace names a method beyond the metric limit.
+Correlation IDs belong on spans and in logs, never in metric labels.
 
-Required attributes:
-
-- `rpc.system`
-- `rpc.method`
-- `messaging.destination`
+For application event spans, use `event.publish.<Domain>.<Action>` when
+publishing and `event.handle.<Domain>.<Action>` when handling an event.
+Runtime delivery spans can have separate names, such as the Rust worker's
+`trellis.event.attempt.start`.
 
 Library support rule:
 
@@ -272,7 +278,8 @@ across languages:
 | ------------------ | ----------------------------------------------------------------------- |
 | `error_id`         | The `id` of the error the caller received                               |
 | `request_id`       | The request's `request-id`, or a job's inherited request ID             |
-| `trace_id`         | Inbound W3C trace ID, else the handling span's when traced              |
+| `trace_id`         | Handling trace ID, with the inbound ID as a fallback                    |
+| `span_id`          | RPC handler or job attempt span ID when traced                          |
 | `route`            | RPC method, Operation, Live, event or job type                          |
 | `service`          | Service name of the failing runtime                                     |
 | `caller_principal` | Authenticated caller's principal ID, when known                         |
@@ -376,14 +383,14 @@ Rules:
 - after auth validation, the server may use the request id as correlation
   context but must still treat logs/traces as observability data, not as a
   source of authorization policy
-- request IDs propagate across downstream RPC and job flows
+- W3C trace context propagates across downstream calls. Each signed RPC has its own request ID
 - logs and traces include `requestId`
 
 Propagation:
 
 | Context                        | `request-id` value                              |
 | ------------------------------ | ----------------------------------------------- |
-| RPC handler                    | generated on receipt                            |
+| RPC handler                    | from the signed client request                  |
 | RPC response                   | echoed from handler                             |
 | Domain event                   | not set; use event `header.id` and trace        |
 | Job created from RPC/event/job | inherited when available; otherwise new `RQ` ID |
@@ -394,8 +401,14 @@ Job correlation:
 
 - job creation records `job.context.requestId`, `job.context.traceId`,
   `job.context.traceparent`, and optional `job.context.tracestate`
-- if no active trace exists when a job is created, the runtime creates a fresh
-  W3C trace context rather than leaving the job untraced
+- a new top-level job captures a `trellis.job.create` producer span, under the
+  submitting span when present. Without tracing, it still gets a W3C carrier.
+  Child jobs inherit their parent job context.
+- a worker's initial History lookup continues the producer context. Each
+  `trellis.job.attempt` is a separate consumer trace with a link to the producer.
+  Its downstream RPCs are children of that attempt. Use `trellis.job.id` to
+  search across attempts and `producer_trace_id` in failure logs to find the
+  originating trace.
 - every job lifecycle publish includes matching `request-id`, `traceparent`, and
   `tracestate` NATS headers when present
 - workers expose immutable job context to handlers and create job handling spans

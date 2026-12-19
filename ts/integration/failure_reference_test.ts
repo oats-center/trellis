@@ -7,10 +7,10 @@
  */
 import assert from "node:assert/strict";
 import { execPath } from "node:process";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { context, trace, propagation } from "@opentelemetry/api";
+import { context, trace, propagation, SpanKind } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { W3CTraceContextPropagator } from "@opentelemetry/core";
 import {
@@ -19,7 +19,8 @@ import {
   SimpleSpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
 import { isOk } from "@oatscenter/result";
-import { parseId } from "@oatscenter/trellis";
+import { parseId, Result } from "@oatscenter/trellis";
+import { RetryJobError, TrellisService } from "@oatscenter/trellis/service";
 import { codecs } from "@oatscenter/trellis/generated";
 import { connectNativeClient } from "@oatscenter/trellis/native";
 import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
@@ -29,6 +30,7 @@ import {
   apps,
   participants,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
+import { TraceCollector } from "./_support/trace_collector.ts";
 import { spawnTracked } from "./_support/process.ts";
 import { rustFixtureArgv, withTrellisRuntime } from "./_support/runtime.ts";
 
@@ -42,6 +44,159 @@ trace.setGlobalTracerProvider(
 );
 propagation.setGlobalPropagator(new W3CTraceContextPropagator());
 context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+
+// OTLP wire kinds include UNSPECIFIED and differ from the JS SDK's SpanKind.
+const otlpKind = { server: 2, client: 3, producer: 4, consumer: 5 };
+const collector = new TraceCollector();
+let telemetry: Record<string, string>;
+before(async () => {
+  telemetry = await collector.start();
+});
+after(async () => {
+  await collector.stop();
+});
+
+function withTracedRuntime(
+  run: (runtime: TrellisTestRuntime) => Promise<void>,
+) {
+  return withTrellisRuntime(run, {
+    trellis: { environment: { set: telemetry } },
+  });
+}
+
+/** Join failures by the IDs actually visible to the caller and operator.
+ * Follow a second call into a durable job and back across the NATS broker. */
+async function verifyTrace(
+  runtime: TrellisTestRuntime,
+  reference: ReturnType<typeof references>,
+  failureSpan: unknown,
+  jobId: string,
+  jobTrace: unknown,
+  jobSpan: unknown,
+) {
+  const exported = collector.spans;
+  const worker = () =>
+    exported.find((s) => s.traceId === jobTrace && s.spanId === jobSpan);
+  const failed = () =>
+    exported.find(
+      (s) => s.traceId === reference.traceId && s.spanId === failureSpan,
+    );
+  const producer = () =>
+    exported.find(
+      (s) =>
+        s.attributes["trellis.job.id"] === jobId &&
+        s.kind === otlpKind.producer,
+    );
+  const history = () =>
+    exported.find(
+      (s) =>
+        s.parentSpanId === producer()?.spanId &&
+        s.attributes["rpc.method"] === "History" &&
+        s.kind === otlpKind.client,
+    );
+  const child = (parent: (typeof exported)[number] | undefined, kind: number) =>
+    parent &&
+    exported.find(
+      (s) =>
+        s.traceId === parent.traceId &&
+        s.parentSpanId === parent.spanId &&
+        s.kind === kind,
+    );
+  const historyServer = () => child(history(), otlpKind.server);
+  const authClient = () => child(historyServer(), otlpKind.client);
+  const authServer = () => child(authClient(), otlpKind.server);
+  assert.equal(typeof failureSpan, "string");
+  assert.equal(typeof jobSpan, "string");
+  // Export batches from the two processes arrive independently.
+  await runtime
+    .waitFor(() => worker() && failed() && authServer(), { timeoutMs: 20_000 })
+    .catch((cause) => {
+      throw new Error(
+        "Incomplete trace for job " +
+          jobId +
+          " and request " +
+          reference.requestId +
+          "\n" +
+          exported
+            .map((s) => [s.traceId, s.parentSpanId, s.spanId, s.name].join(" "))
+            .join("\n"),
+        { cause },
+      );
+    });
+  const error = failed();
+  const attempt = worker();
+  const created = producer();
+  const lookup = history();
+  assert(error && attempt && created && lookup);
+  const caller = spans
+    .getFinishedSpans()
+    .find(
+      (s) =>
+        s.spanContext().traceId === reference.traceId &&
+        s.spanContext().spanId === error.parentSpanId,
+    );
+  assert(caller);
+  assert.equal(caller.attributes["trellis.request.id"], reference.requestId);
+  assert.equal(error.attributes["trellis.request.id"], reference.requestId);
+  assert.equal(error.kind, otlpKind.server);
+  assert.equal(error.status?.code, 2);
+  assert.equal(error.attributes["rpc.method"], "Echo");
+  assert.equal(
+    error.attributes["rpc.service"],
+    caller.attributes["rpc.service"],
+  );
+  const submit = exported.find(
+    (s) => s.traceId === created.traceId && s.spanId === created.parentSpanId,
+  );
+  assert(submit && submit.attributes["rpc.method"] === "Echo");
+  assert(
+    spans
+      .getFinishedSpans()
+      .some(
+        (s) =>
+          s.spanContext().traceId === submit.traceId &&
+          s.spanContext().spanId === submit.parentSpanId,
+      ),
+  );
+  assert.equal(attempt.kind, otlpKind.consumer);
+  assert.equal(attempt.status?.code, 2);
+  assert.equal(attempt.attributes["trellis.job.id"], jobId);
+  assert.equal(
+    attempt.attributes["trellis.request.id"],
+    created.attributes["trellis.request.id"],
+  );
+  assert(
+    attempt.links.some(
+      (link) =>
+        link.spanId === created.spanId && link.traceId === created.traceId,
+    ),
+  );
+  assert.equal(lookup.traceId, created.traceId);
+  const handler = historyServer();
+  const authorization = authClient();
+  const query = authServer();
+  assert(handler && authorization && query);
+  assert.equal(handler.service, "trellis-server");
+  for (const [client, server, method] of [
+    [lookup, handler, "trellis.jobs@v1:History"],
+    [authorization, query, "trellis.auth@v1:ResourceBindings.Query"],
+  ] as const) {
+    assert(client.name.includes(method), client.name);
+    assert(server.name.includes(method), server.name);
+    assert.equal(server.attributes["trellis.route"], method);
+    assert.equal(server.attributes["trellis.outcome"], "ok");
+    assert.equal(server.status?.code, 1);
+    assert(client.attributes["trellis.request.id"]);
+    assert.equal(
+      server.attributes["trellis.request.id"],
+      client.attributes["trellis.request.id"],
+    );
+  }
+  assert.notEqual(
+    handler.attributes["trellis.request.id"],
+    query.attributes["trellis.request.id"],
+  );
+}
 
 const CAUSE = "the fixture's store is unreachable";
 
@@ -163,7 +318,7 @@ const TRACE_ID = /^(?!0{32})[0-9a-f]{32}$/;
 const EVENT_DELIVERIES = 3;
 
 test("TypeScript RPC, Operation, job and event failures are each logged once under their reference", async () => {
-  await withTrellisRuntime(async (runtime) => {
+  await withTracedRuntime(async (runtime) => {
     const identity = await runtime.registerService({
       name: "failing-echo",
       contract: participants.Provider.participant,
@@ -185,7 +340,10 @@ test("TypeScript RPC, Operation, job and event failures are each logged once und
         eventIdentity.seed,
       ],
       {
-        env: { ...process.env, NODE_EXTRA_CA_CERTS: runtime.caCertificatePath },
+        env: {
+          ...process.env,
+          NODE_EXTRA_CA_CERTS: runtime.caCertificatePath,
+        },
       },
     );
     const eventOutput = captured(events);
@@ -203,7 +361,11 @@ test("TypeScript RPC, Operation, job and event failures are each logged once und
         identity.seed,
       ],
       {
-        env: { ...process.env, NODE_EXTRA_CA_CERTS: runtime.caCertificatePath },
+        env: {
+          ...process.env,
+          ...telemetry,
+          NODE_EXTRA_CA_CERTS: runtime.caCertificatePath,
+        },
       },
     );
     child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
@@ -274,15 +436,21 @@ test("TypeScript RPC, Operation, job and event failures are each logged once und
       ]);
       assert(!JSON.stringify(failedWork).includes(CAUSE));
 
-      // A failed job's reference is its job ID. The job runs in a trace of its
-      // own: this service has no tracer, so the creating request's trace is not
-      // carried into it.
+      // The worker has its own trace, linked to the job producer.
       const jobId = (await client.echo({ value: "job" }).orThrow()).value;
       const jobLine = JSON.parse(
         await lineWith(runtime, () => output, `"job_id":"${jobId}"`),
       ) as Record<string, unknown>;
       assert.match(String(jobLine.trace_id), TRACE_ID, JSON.stringify(jobLine));
       assert.equal(typeof jobLine.request_id, "string");
+      await verifyTrace(
+        runtime,
+        reference,
+        line.span_id,
+        jobId,
+        jobLine.trace_id,
+        jobLine.span_id,
+      );
       assert.deepEqual(jobLine.cause, [
         { type: "Error", message: `job failed: ${CAUSE}` },
       ]);
@@ -366,7 +534,7 @@ test("TypeScript RPC, Operation, job and event failures are each logged once und
 });
 
 test("Rust RPC, Operation, job and event failures are each logged once under their reference", async () => {
-  await withTrellisRuntime(async (runtime) => {
+  await withTracedRuntime(async (runtime) => {
     const identity = await runtime.registerService({
       name: "rust",
       contract: participants.OperationProvider.participant,
@@ -396,6 +564,7 @@ test("Rust RPC, Operation, job and event failures are each logged once under the
           ...process.env,
           TRELLIS_URL: runtime.trellisUrl,
           TRELLIS_CA_CERTIFICATE: runtime.caCertificatePath,
+          ...telemetry,
           TRELLIS_IDENTITY_SEED: identity.seed,
           RUST_LOG: "info",
           NO_COLOR: "1",
@@ -489,6 +658,14 @@ test("Rust RPC, Operation, job and event failures are each logged once under the
       assert.match(jobLine, / ERROR /);
       assert.match(rustField(jobLine, "trace_id") ?? "", TRACE_ID, jobLine);
       assert(jobLine.includes("unexpected fail"), jobLine);
+      await verifyTrace(
+        runtime,
+        reference,
+        rustField(line, "span_id"),
+        jobId,
+        rustField(jobLine, "trace_id"),
+        rustField(jobLine, "span_id"),
+      );
 
       // A job whose handler panics fails with the panic's message, and the
       // worker goes on.
@@ -568,8 +745,89 @@ test("Rust RPC, Operation, job and event failures are each logged once under the
   });
 });
 
-test("a refused Auth call is logged once in trellis-server under the reference its caller gets", async () => {
+test("a job submitted without a parent links each retry and its downstream RPCs to a real producer", async () => {
   await withTrellisRuntime(async (runtime) => {
+    const identity = await runtime.registerService({
+      name: "trace-retry",
+      contract: participants.Provider.participant,
+    });
+    const service = await TrellisService.connect({
+      trellisUrl: runtime.trellisUrl,
+      participant: participants.Provider.participant,
+      name: "trace-retry",
+      seed: identity.seed,
+    }).orThrow();
+    let running: Promise<unknown> | undefined;
+    try {
+      await service.handleEcho(async ({ input }) => Result.ok(input));
+      let calls = 0;
+      service.jobs.work.handle(async ({ job }) => {
+        const answer = await service.echo(job.payload).orThrow();
+        if (++calls === 1) return Result.err(new RetryJobError());
+        return Result.ok(answer);
+      });
+      running = service.wait().catch((error: unknown) => error);
+      const job = await service.jobs.work.create({ value: "retry" }).orThrow();
+      const done = await job.wait().orThrow();
+      assert.equal(done.state, "completed");
+      assert.equal(calls, 2);
+      // The terminal event can arrive before the worker closes its span.
+      const attempts = () =>
+        spans
+          .getFinishedSpans()
+          .filter(
+            (s) =>
+              s.attributes["trellis.job.id"] === job.id &&
+              s.kind === SpanKind.CONSUMER,
+          );
+      await runtime.waitFor(() => attempts().length === 2);
+      const all = spans.getFinishedSpans();
+      const created = all.find(
+        (s) =>
+          s.attributes["trellis.job.id"] === job.id &&
+          s.kind === SpanKind.PRODUCER,
+      );
+      assert(created);
+      assert.equal(
+        new Set(attempts().map((s) => s.spanContext().traceId)).size,
+        2,
+      );
+      for (const attempt of attempts()) {
+        assert(
+          attempt.links.some(
+            ({ context }) =>
+              context.traceId === created.spanContext().traceId &&
+              context.spanId === created.spanContext().spanId,
+          ),
+        );
+        const client = all.find(
+          (s) =>
+            s.parentSpanContext?.spanId === attempt.spanContext().spanId &&
+            s.attributes["rpc.method"] === "Echo",
+        );
+        assert(client);
+        const server = all.find(
+          (s) => s.parentSpanContext?.spanId === client.spanContext().spanId,
+        );
+        assert(server);
+        assert.equal(
+          server.spanContext().traceId,
+          attempt.spanContext().traceId,
+        );
+        assert.equal(
+          server.attributes["trellis.request.id"],
+          client.attributes["trellis.request.id"],
+        );
+      }
+    } finally {
+      await service.stop();
+      if (running) assert.equal(await running, undefined);
+    }
+  });
+});
+
+test("a refused Auth call is logged once in trellis-server under the reference its caller gets", async () => {
+  await withTracedRuntime(async (runtime) => {
     const user = await runtime.createUser({ name: "Reference Reader" });
     await runtime.grantUserCapabilities({
       user,
@@ -601,6 +859,29 @@ test("a refused Auth call is logged once in trellis-server under the reference i
       assert.equal(line.fields.error_id, reference.id);
       assert.equal(line.fields.request_id, reference.requestId);
       assert.equal(line.fields.trace_id, reference.traceId);
+      const server = () =>
+        collector.spans.find(
+          (s) =>
+            s.traceId === reference.traceId && s.spanId === line.fields.span_id,
+        );
+      await runtime.waitFor(() => server() !== undefined);
+      const refused = server();
+      assert(refused);
+      assert.equal(
+        refused.attributes["trellis.request.id"],
+        reference.requestId,
+      );
+      assert.equal(refused.attributes["rpc.method"], "Users.Get");
+      assert.equal(refused.status?.code, 2);
+      assert(
+        spans
+          .getFinishedSpans()
+          .some(
+            (s) =>
+              s.spanContext().traceId === reference.traceId &&
+              s.spanContext().spanId === refused.parentSpanId,
+          ),
+      );
       assert(
         String(line.fields.route).endsWith("Users.Get"),
         String(line.fields.route),

@@ -536,11 +536,16 @@ impl crate::client::OutboxDispatcher for ServiceOutboxDispatcher {
         // would reserve a slot that no delivery ever clears.
         let keyed = queue.key_concurrency.is_some();
         let created = keyed
-            && crate::jobs::history::read(self.handle.client(), &queue_type, &job_id)
-                .await
-                .map_err(|error| error.to_string())?
-                .iter()
-                .any(|(_, event)| event.event_type == crate::jobs::types::JobEventType::Created);
+            && crate::jobs::history::read(
+                self.handle.client(),
+                &queue_type,
+                &job_id,
+                Some(&job.context),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+            .iter()
+            .any(|(_, event)| event.event_type == crate::jobs::types::JobEventType::Created);
         let client = self.handle.client();
         let lease = client
             .acquire_transport(&[], &[], client.transport_deadline())

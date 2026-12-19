@@ -29,6 +29,7 @@ const AUTHORITY_LIFETIME_SECONDS = 60;
 type Draft = {
   /** The field the administrator typed into. */
   field: Locator;
+  read?: () => Promise<string>;
   /** Puts this step's text in the field, as a person would type it. */
   enter: (step: string) => Promise<void>;
   /** What the field should still hold. */
@@ -61,9 +62,9 @@ async function lostDrafts(pages: OpenPage[], step: string): Promise<string[]> {
     for (const draft of open.drafts) {
       // A short bound: the field is either still there with the text, or the
       // page lost it.
-      const value = await draft.field
-        .inputValue({ timeout: 2_000 })
-        .catch(() => "(field gone)");
+      const value = await (
+        draft.read ? draft.read() : draft.field.inputValue({ timeout: 2_000 })
+      ).catch(() => "(field gone)");
       if (value !== draft.expected(step))
         lost.push(
           `${open.name}: expected ${JSON.stringify(draft.expected(step))}, found ${JSON.stringify(value)}`,
@@ -205,20 +206,18 @@ test("what an administrator types in the Console survives authority renewal, iss
             await page
               .getByRole("tab", { name: "Roles & Access", exact: true })
               .click();
-            const role = page.getByLabel("Role to give", { exact: true });
-            await role.locator("option").nth(1).waitFor({ state: "attached" });
-            const roleId = await role
-              .locator("option")
-              .nth(1)
-              .getAttribute("value");
-            assert.ok(roleId);
+            await page
+              .getByRole("button", { name: "Add roles", exact: true })
+              .click();
+            const role = page.getByRole("checkbox", { name: /^Draft readers/ });
+            await role.waitFor();
             return [
               {
                 field: role,
-                enter: async () => {
-                  await role.selectOption(roleId);
-                },
-                expected: () => roleId,
+                enter: () => role.check(),
+                read: async () =>
+                  String(await role.isChecked({ timeout: 2000 })),
+                expected: () => "true",
               },
             ];
           },

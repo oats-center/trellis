@@ -27,11 +27,26 @@ test("Console creates, reloads, disables and deletes an OAuth client and creates
         .getByRole("textbox", { name: "Return address 1", exact: true })
         .fill("http://localhost:49371/callback");
       await page.getByLabel(/Local development/).check();
+      // Only the permission explicitly chosen for this app should be saved.
+      await page
+        .getByRole("searchbox", { name: "Filter permissions" })
+        .fill("See your profile");
+      const preapproved = page.getByRole("checkbox", {
+        name: /^See your profile/,
+      });
+      await preapproved.check();
+      await page
+        .getByRole("searchbox", { name: "Filter permissions" })
+        .fill("See users");
       await page.getByRole("button", { name: "Save app", exact: true }).click();
       await page.getByText("App saved.", { exact: true }).waitFor();
       await page.reload();
       const row = page.getByRole("row").filter({ hasText: clientId });
       await row.getByRole("button", { name: "Edit", exact: true }).click();
+      await page
+        .getByRole("button", { name: "Selected (1)", exact: true })
+        .click();
+      assert.ok(await preapproved.isChecked());
       assert.equal(
         await page
           .getByRole("textbox", { name: "Return address 1", exact: true })
@@ -65,6 +80,14 @@ test("Console creates, reloads, disables and deletes an OAuth client and creates
       await profile.check();
       assert.equal(await account.isChecked(), false);
       await auth.getByText(/1 of \d+ already included/).waitFor();
+      await page
+        .getByRole("searchbox", { name: "Filter permissions" })
+        .fill("See users");
+      await profile.waitFor({ state: "hidden" });
+      await page
+        .getByRole("button", { name: "Selected (1)", exact: true })
+        .click();
+      assert.ok(await profile.isChecked());
       await page
         .getByRole("button", { name: "Save role", exact: true })
         .click();

@@ -579,6 +579,15 @@ impl Router {
         self.route(subject).map(|route| route.route_token)
     }
 
+    /// Registered identity for traces, independent of the metric label budget.
+    pub(crate) fn rpc_identity(&self, subject: &str) -> Option<(&str, &str)> {
+        match &self.route(subject)?.permission {
+            RoutePermissionSpec::Handler(api, name)
+            | RoutePermissionSpec::Static(api, ApiSurfaceKind::Rpc, name, _) => Some((api, name)),
+            _ => None,
+        }
+    }
+
     /// Whether one registered subject is a unary request/reply RPC surface.
     pub(crate) fn is_unary_rpc_route(&self, subject: &str) -> bool {
         self.route(subject).is_some_and(|route| route.unary_rpc)

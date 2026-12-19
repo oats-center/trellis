@@ -1100,6 +1100,37 @@ staticPasswords:
         "{sign_in}"
     );
     assert!(sign_in["refusal"]["provider"].is_string(), "{sign_in}");
+    let failures: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT data_json FROM trellis_platform.security_audit
+         WHERE target_id = $1 AND kind = 'login.failed' AND actor_principal_id IS NULL",
+    )
+    .bind(&transaction)
+    .fetch_all(authority.pool())
+    .await
+    .unwrap();
+    assert!(failures
+        .iter()
+        .any(|row| row["reason"] == "id_token_rejected"));
+    let rejection = failures
+        .iter()
+        .find(|row| row["reason"] == "invalid_request")
+        .unwrap();
+    assert_eq!(rejection["providerId"], provider);
+    assert!(!rejection.to_string().contains("not-a-pkce-method"));
+    // A second callback cannot consume the same flow, but the attempt
+    // remains discoverable alongside the refusal on this browser session.
+    assert!(http
+        .get(&dex_refusal)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_client_error());
+    let replay: serde_json::Value = sqlx::query_scalar(
+        "SELECT data_json FROM trellis_platform.security_audit
+         WHERE target_id = $1 AND kind = 'login.failed' AND data_json->>'reason' = 'callback_expired'",
+    ).bind(rejection["sessionId"].as_str().unwrap()).fetch_one(authority.pool()).await.unwrap();
+    assert_eq!(replay["sessionId"], rejection["sessionId"]);
     let stranger: serde_json::Value = reqwest::Client::builder()
         .no_proxy()
         .add_root_certificate(reqwest::Certificate::from_pem(certificate.pem.as_bytes()).unwrap())

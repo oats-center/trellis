@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
+  import RolePicker from "./RolePicker.svelte";
   import PermissionGroups from "./PermissionGroups.svelte";
   import { capabilityArea } from "$lib/console/capability_areas.ts";
   import { onDestroy, untrack } from "svelte";
@@ -36,8 +37,15 @@
   );
   // Everything the person has, however they have it.
   let held = $state.raw<readonly string[]>([]);
-  let capabilityId = $state("");
-  let roleId = $state("");
+  type Role = apis.auth.RolesListOutput["items"][number];
+  let addingRoles = $state(false);
+  let chosenRoles = $state<Role["roleId"][]>([]);
+  const available = $derived(
+    roles.filter(
+      (role) =>
+        !assignments.some((assignment) => assignment.roleId === role.roleId),
+    ),
+  );
   let expiresAt = $state("");
   let loading = $state(true);
   let busy = $state(false);
@@ -117,6 +125,9 @@
       );
       assignments = results[1].items;
       roles = results[3].items;
+      chosenRoles = chosenRoles.filter((id) =>
+        available.some((role) => role.roleId === id),
+      );
     } catch (cause) {
       if (scope.isCurrent(token)) error = projectConsoleError(cause).message;
     } finally {
@@ -150,29 +161,59 @@
   let adding = $state(false);
   let picks = $state<string[]>([]);
 
-  async function giveAll(): Promise<void> {
+  async function giveAll(kind: "roles" | "permissions"): Promise<void> {
+    const givingRoles = kind === "roles";
+    const pending = givingRoles ? [...chosenRoles] : [...picks];
     if (
+      loading ||
       busy ||
       uncertain ||
       error ||
-      !picks.length ||
-      !canPerform(authority.authority, "capabilityGrantsGrant")
+      !pending.length ||
+      !canPerform(
+        authority.authority,
+        givingRoles ? "roleAssignmentsAssign" : "capabilityGrantsGrant",
+      )
     )
       return;
     const id = principalId;
     const route = scope.key;
+    if (
+      givingRoles &&
+      !window.confirm(
+        `Give ${pending.length === 1 ? "this role" : "these roles"}${expiresAt ? " until " + formatDate(new Date(expiresAt).toISOString()) : ""}?\n\n${pending.map(roleTitle).join("\n")}`,
+      )
+    )
+      return;
     busy = true;
     actionError = null;
     try {
       const expiry = expiresAt
         ? { expiresAt: new Date(expiresAt).toISOString() }
         : {};
-      for (const capability of [...picks]) {
+      for (const pick of pending) {
+        if (scope.disposed || scope.key !== route) return;
+        if (givingRoles) {
+          await trellis
+            .roleAssignmentsAssign(
+              apis.auth.API.actions["rpc:RoleAssignments.Assign"].input.decode({
+                principalId: id,
+                roleId: pick,
+                expectedRevision: "0",
+                idempotencyKey: newId("idempotencyKey"),
+                ...expiry,
+              }),
+            )
+            .orThrow();
+          if (scope.disposed || scope.key !== route) return;
+          chosenRoles = chosenRoles.filter((id) => id !== pick);
+          continue;
+        }
         await trellis
           .capabilityGrantsGrant(
             apis.auth.API.actions["rpc:CapabilityGrants.Grant"].input.decode({
               principalId: id,
-              capabilityId: capability,
+              capabilityId: pick,
               expectedRevision: "0",
               idempotencyKey: newId("idempotencyKey"),
               ...expiry,
@@ -180,10 +221,12 @@
           )
           .orThrow();
         // Given: a retry after a later one fails must not give it again.
-        picks = picks.filter((pick) => pick !== capability);
+        if (scope.disposed || scope.key !== route) return;
+        picks = picks.filter((id) => id !== pick);
       }
       if (scope.disposed || scope.key !== route) return;
-      adding = false;
+      if (givingRoles) addingRoles = false;
+      else adding = false;
       await load();
     } catch (cause) {
       if (scope.disposed || scope.key !== route) return;
@@ -199,21 +242,15 @@
     }
   }
 
-  async function change(
-    kind: "role" | "capability",
-    existing:
-      | (typeof assignments)[number]
-      | (typeof grants)[number]
-      | undefined = undefined,
+  async function revoke(
+    existing: (typeof assignments)[number] | (typeof grants)[number],
   ): Promise<void> {
-    const operation =
-      kind === "role"
-        ? existing
-          ? "roleAssignmentsRevoke"
-          : "roleAssignmentsAssign"
-        : existing
-          ? "capabilityGrantsRevoke"
-          : "capabilityGrantsGrant";
+    const assignment = assignments.find((item) => item === existing);
+    const grant = grants.find((item) => item === existing);
+    if (!assignment && !grant) return;
+    const operation = assignment
+      ? "roleAssignmentsRevoke"
+      : "capabilityGrantsRevoke";
     if (
       loading ||
       busy ||
@@ -222,76 +259,30 @@
       !canPerform(authority.authority, operation)
     )
       return;
-    const id = principalId;
+    if (!window.confirm(`Remove ${label(existing)}?`)) return;
     const route = scope.key;
-    const selected = kind === "role" ? roleId : capabilityId;
-    if (!existing && !selected) return;
-    if (
-      !window.confirm(
-        existing
-          ? `Remove ${label(existing)}?`
-          : `Give ${kind === "role" ? `the ${roleTitle(selected)} role` : capabilityTitle(selected)}?`,
-      )
-    )
-      return;
     busy = true;
     actionError = null;
     const key = newId("idempotencyKey");
     try {
-      const expiry =
-        !existing && expiresAt
-          ? { expiresAt: new Date(expiresAt).toISOString() }
-          : {};
-      if (kind === "role") {
-        if (existing && "assignmentId" in existing) {
-          await trellis
-            .roleAssignmentsRevoke(
-              apis.auth.API.actions["rpc:RoleAssignments.Revoke"].input.decode({
-                assignmentId: existing.assignmentId,
-                expectedRevision: String(existing.revision),
-                idempotencyKey: key,
-              }),
-            )
-            .orThrow();
-        } else if (!existing) {
-          await trellis
-            .roleAssignmentsAssign(
-              apis.auth.API.actions["rpc:RoleAssignments.Assign"].input.decode({
-                principalId: id,
-                roleId: selected,
-                expectedRevision: "0",
-                idempotencyKey: key,
-                ...expiry,
-              }),
-            )
-            .orThrow();
-        }
-      } else if (existing && "grantId" in existing) {
+      if (assignment) {
         await trellis
-          .capabilityGrantsRevoke(
-            apis.auth.API.actions["rpc:CapabilityGrants.Revoke"].input.decode({
-              grantId: existing.grantId,
-              expectedRevision: String(existing.revision),
-              idempotencyKey: key,
-            }),
-          )
+          .roleAssignmentsRevoke({
+            assignmentId: assignment.assignmentId,
+            expectedRevision: existing.revision,
+            idempotencyKey: key,
+          })
           .orThrow();
-      } else if (!existing) {
+      } else if (grant) {
         await trellis
-          .capabilityGrantsGrant(
-            apis.auth.API.actions["rpc:CapabilityGrants.Grant"].input.decode({
-              principalId: id,
-              capabilityId: selected,
-              expectedRevision: "0",
-              idempotencyKey: key,
-              ...expiry,
-            }),
-          )
+          .capabilityGrantsRevoke({
+            grantId: grant.grantId,
+            expectedRevision: existing.revision,
+            idempotencyKey: key,
+          })
           .orThrow();
       }
       if (scope.disposed || scope.key !== route) return;
-      capabilityId = "";
-      roleId = "";
       await load();
     } catch (cause) {
       if (scope.disposed || scope.key !== route) return;
@@ -389,8 +380,10 @@
         assignments = [];
         capabilities = [];
         roles = [];
-        capabilityId = "";
-        roleId = "";
+        chosenRoles = [];
+        addingRoles = false;
+        picks = [];
+        adding = false;
         expiresAt = "";
         uncertain = false;
         actionError = null;
@@ -428,115 +421,144 @@
       >{actionError}</Notice
     >{/if}
   {#if error}<Notice variant="error">{error}</Notice>{/if}
-  {#if loading}<LoadingState label="Loading user access" />{:else}
+  {#if loading && !roles.length && !capabilities.length}<LoadingState
+      label="Loading access"
+    />{:else}
     <h3 class="text-sm font-semibold">Roles</h3>
-    <ul
-      class="mt-2 divide-y divide-base-300 rounded-field border border-base-300"
-    >
-      {#each assignments as assignment (assignment.assignmentId)}
-        <li class="flex items-center justify-between gap-3 px-3 py-2 text-sm">
-          <span>
-            <span class="font-medium">{roleTitle(assignment.roleId)}</span>
-            {#if assignment.expiresAt}<span class="text-base-content/60">
-                · {expired(assignment) ? "ended" : "until"}
-                {formatDate(assignment.expiresAt)}</span
+    {#if assignments.length || !addingRoles}
+      <ul
+        class="mt-2 divide-y divide-base-300 rounded-field border border-base-300"
+      >
+        {#each assignments as assignment (assignment.assignmentId)}
+          <li class="flex items-center justify-between gap-3 px-3 py-2 text-sm">
+            <span>
+              <span class="font-medium">{roleTitle(assignment.roleId)}</span>
+              {#if assignment.expiresAt}<span class="text-base-content/60">
+                  · {expired(assignment) ? "ended" : "until"}
+                  {formatDate(assignment.expiresAt)}</span
+                >{/if}
+            </span>
+            {#if expired(assignment)}<button
+                class="btn btn-ghost btn-xs"
+                onclick={() => void renew(assignment)}
+                disabled={loading ||
+                  busy ||
+                  uncertain ||
+                  !!error ||
+                  !canPerform(authority.authority, "roleAssignmentsAssign")}
+                >Renew</button
               >{/if}
-          </span>
-          {#if expired(assignment)}<button
-              class="btn btn-ghost btn-xs"
-              onclick={() => void renew(assignment)}
-              disabled={busy ||
+            <button
+              class="btn btn-ghost btn-xs text-error"
+              onclick={() => revoke(assignment)}
+              disabled={loading ||
+                busy ||
                 uncertain ||
                 !!error ||
-                !canPerform(authority.authority, "roleAssignmentsAssign")}
-              >Renew</button
-            >{/if}
-          <button
-            class="btn btn-ghost btn-xs text-error"
-            onclick={() => change("role", assignment)}
-            disabled={busy ||
-              uncertain ||
-              !!error ||
-              !canPerform(authority.authority, "roleAssignmentsRevoke")}
-            >Remove</button
-          >
-        </li>
-      {:else}
-        <li class="px-3 py-2 text-sm text-base-content/60">No roles yet.</li>
-      {/each}
-    </ul>
-    <div class="mt-2 flex flex-wrap gap-2">
-      <select
-        class="select select-sm flex-1"
-        aria-label="Role to give"
-        bind:value={roleId}
-        disabled={busy || uncertain || !!error}
-      >
-        <option value="">Choose a role…</option>
-        {#each roles.filter((item) => !assignments.some((assignment) => assignment.roleId === item.roleId)) as item (item.roleId)}<option
-            value={item.roleId}>{item.title}</option
-          >{/each}
-      </select>
-      <button
-        class="btn btn-outline btn-sm"
-        onclick={() => change("role")}
-        disabled={!roleId ||
-          busy ||
-          uncertain ||
-          !!error ||
-          !canPerform(authority.authority, "roleAssignmentsAssign")}
-        >Give role</button
-      >
-    </div>
+                !canPerform(authority.authority, "roleAssignmentsRevoke")}
+              >Remove</button
+            >
+          </li>
+        {:else}
+          <li class="px-3 py-2 text-sm text-base-content/60">No roles yet.</li>
+        {/each}
+      </ul>
+    {/if}
+    {#if canPerform(authority.authority, "roleAssignmentsAssign")}
+      {#if addingRoles}
+        <div class="mt-3 space-y-3">
+          <RolePicker
+            roles={available}
+            {capabilities}
+            bind:selected={chosenRoles}
+            disabled={loading || busy || uncertain || !!error}
+          />
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              disabled={loading ||
+                !chosenRoles.length ||
+                busy ||
+                uncertain ||
+                !!error}
+              onclick={() => void giveAll("roles")}
+              >Give {chosenRoles.length || ""}
+              {chosenRoles.length === 1 ? "role" : "roles"}</button
+            >
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              disabled={busy}
+              onclick={() => {
+                addingRoles = false;
+                chosenRoles = [];
+              }}>Cancel</button
+            >
+          </div>
+        </div>
+      {:else if available.length}
+        <button
+          type="button"
+          class="btn btn-outline btn-sm mt-2"
+          disabled={loading || busy || uncertain || !!error}
+          onclick={() => (addingRoles = true)}
+          ><Icon name="plus" size={16} />Add roles</button
+        >
+      {/if}
+    {/if}
 
     <h3 class="mt-6 text-sm font-semibold">Extra permissions</h3>
     <p class="text-xs text-base-content/60">
       One-off permissions outside of roles.
     </p>
-    <ul
-      class="mt-2 divide-y divide-base-300 rounded-field border border-base-300"
-    >
-      {#each grants as grant (grant.grantId)}
-        {@const meaning = capabilities.find(
-          (item) =>
-            item.identity.capabilityId === grant.capability.capabilityId,
-        )}
-        <li class="flex items-center justify-between gap-3 px-3 py-2 text-sm">
-          <span>
-            <span class="font-medium"
-              >{meaning?.title ?? grant.capability.capabilityId}</span
-            >
-            <span class="text-base-content/60"
-              >{meaning
-                ? `· ${capabilityArea(meaning.identity.capabilityId).title}`
-                : ""}{grant.expiresAt
-                ? ` · ${expired(grant) ? "ended" : "until"} ${formatDate(grant.expiresAt)}`
-                : ""}</span
-            >
-          </span>
-          {#if expired(grant)}<button
-              class="btn btn-ghost btn-xs"
-              onclick={() => void renew(grant)}
-              disabled={busy ||
+    {#if grants.length || !adding}<ul
+        class="mt-2 divide-y divide-base-300 rounded-field border border-base-300"
+      >
+        {#each grants as grant (grant.grantId)}
+          {@const meaning = capabilities.find(
+            (item) =>
+              item.identity.capabilityId === grant.capability.capabilityId,
+          )}
+          <li class="flex items-center justify-between gap-3 px-3 py-2 text-sm">
+            <span>
+              <span class="font-medium"
+                >{meaning?.title ?? grant.capability.capabilityId}</span
+              >
+              <span class="text-base-content/60"
+                >{meaning
+                  ? `· ${capabilityArea(meaning.identity.capabilityId).title}`
+                  : ""}{grant.expiresAt
+                  ? ` · ${expired(grant) ? "ended" : "until"} ${formatDate(grant.expiresAt)}`
+                  : ""}</span
+              >
+            </span>
+            {#if expired(grant)}<button
+                class="btn btn-ghost btn-xs"
+                onclick={() => void renew(grant)}
+                disabled={loading ||
+                  busy ||
+                  uncertain ||
+                  !!error ||
+                  !canPerform(authority.authority, "capabilityGrantsGrant")}
+                >Renew</button
+              >{/if}
+            <button
+              class="btn btn-ghost btn-xs text-error"
+              onclick={() => revoke(grant)}
+              disabled={loading ||
+                busy ||
                 uncertain ||
                 !!error ||
-                !canPerform(authority.authority, "capabilityGrantsGrant")}
-              >Renew</button
-            >{/if}
-          <button
-            class="btn btn-ghost btn-xs text-error"
-            onclick={() => change("capability", grant)}
-            disabled={busy ||
-              uncertain ||
-              !!error ||
-              !canPerform(authority.authority, "capabilityGrantsRevoke")}
-            >Remove</button
-          >
-        </li>
-      {:else}
-        <li class="px-3 py-2 text-sm text-base-content/60">None.</li>
-      {/each}
-    </ul>
+                !canPerform(authority.authority, "capabilityGrantsRevoke")}
+              >Remove</button
+            >
+          </li>
+        {:else}
+          <li class="px-3 py-2 text-sm text-base-content/60">None.</li>
+        {/each}
+      </ul>
+    {/if}
     {#if canPerform(authority.authority, "capabilityGrantsGrant")}
       {#if adding}
         <div class="mt-3 space-y-3">
@@ -544,13 +566,17 @@
             {capabilities}
             {held}
             bind:selected={picks}
-            disabled={busy || uncertain || !!error}
+            disabled={loading || busy || uncertain || !!error}
           />
           <div class="flex gap-2">
             <button
               class="btn btn-primary btn-sm"
-              onclick={() => void giveAll()}
-              disabled={!picks.length || busy || uncertain || !!error}
+              onclick={() => void giveAll("permissions")}
+              disabled={loading ||
+                !picks.length ||
+                busy ||
+                uncertain ||
+                !!error}
               >Give {picks.length || ""}
               {picks.length === 1 ? "permission" : "permissions"}</button
             >
@@ -566,8 +592,8 @@
         </div>
       {:else}
         <button
-          class="btn btn-outline btn-sm mt-2"
-          disabled={busy || uncertain || !!error}
+          class="btn btn-outline btn-sm mt-2 w-fit"
+          disabled={loading || busy || uncertain || !!error}
           onclick={() => (adding = true)}
           ><Icon name="plus" size={16} />Add permissions</button
         >
@@ -579,7 +605,7 @@
         class="input input-sm"
         type="datetime-local"
         bind:value={expiresAt}
-        disabled={busy || uncertain || !!error}
+        disabled={loading || busy || uncertain || !!error}
       /><span class="trellis-field-help"
         >New and renewed roles and permissions end at this time.</span
       ></label

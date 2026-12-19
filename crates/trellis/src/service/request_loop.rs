@@ -78,6 +78,7 @@ pub struct LivePreparedResponse {
 pub struct ErrorAnnotationContext {
     request_id: Option<String>,
     trace_id: Option<String>,
+    span_id: Option<String>,
     service: Option<String>,
     contract_id: Option<String>,
     contract_digest: Option<String>,
@@ -102,14 +103,13 @@ impl ErrorAnnotationContext {
             self.caller_principal = Some(caller.principal_id.clone());
             self.caller_session = Some(caller.authorization_session_id.clone());
         }
-        if self.trace_id.is_none() {
-            if let Some(span) = span {
-                let span_context = opentelemetry::trace::TraceContextExt::span(&span.context())
-                    .span_context()
-                    .clone();
-                if span_context.is_valid() {
-                    self.trace_id = Some(span_context.trace_id().to_string());
-                }
+        if let Some(span) = span {
+            let context = span.context();
+            let active = opentelemetry::trace::TraceContextExt::span(&context);
+            let ids = active.span_context();
+            if ids.is_valid() {
+                self.trace_id = Some(ids.trace_id().to_string());
+                self.span_id = Some(ids.span_id().to_string());
             }
         }
     }
@@ -206,6 +206,12 @@ pub trait RequestHandler: Send + Sync {
         None
     }
 
+    /// Declared API identity and method for tracing a registered RPC.
+    /// Implementations must never return a client-supplied subject as a method.
+    fn rpc_identity(&self, _subject: &str) -> Option<(&str, &str)> {
+        None
+    }
+
     /// Whether one inbound subject is a registered unary request/reply RPC.
     ///
     /// Handlers backed by a router answer from the registered surface kind so a
@@ -272,6 +278,10 @@ impl RequestHandler for Router {
     }
     fn route_token(&self, subject: &str) -> Option<&'static str> {
         Router::route_token(self, subject)
+    }
+
+    fn rpc_identity(&self, subject: &str) -> Option<(&str, &str)> {
+        Router::rpc_identity(self, subject)
     }
 
     fn is_unary_rpc_route(&self, subject: &str) -> bool {
@@ -343,6 +353,10 @@ where
         (**self).route_token(subject)
     }
 
+    fn rpc_identity(&self, subject: &str) -> Option<(&str, &str)> {
+        (**self).rpc_identity(subject)
+    }
+
     fn is_unary_rpc_route(&self, subject: &str) -> bool {
         (**self).is_unary_rpc_route(subject)
     }
@@ -393,6 +407,10 @@ where
     }
     fn route_token(&self, subject: &str) -> Option<&'static str> {
         AuthenticatedRouter::route_token(self, subject)
+    }
+
+    fn rpc_identity(&self, subject: &str) -> Option<(&str, &str)> {
+        self.inner().rpc_identity(subject)
     }
 
     fn is_unary_rpc_route(&self, subject: &str) -> bool {
@@ -619,6 +637,7 @@ pub fn encode_error_reply_with_context(
                 error_id = %id,
                 request_id = annotations.request_id.as_deref(),
                 trace_id = annotations.trace_id(),
+                span_id = annotations.span_id.as_deref(),
                 route,
                 service = annotations.service.as_deref(),
                 caller_principal = annotations.caller_principal.as_deref(),
@@ -886,16 +905,29 @@ struct UnaryRequest {
 }
 
 impl UnaryRequest {
-    fn start(context: &RequestContext, route: &'static str) -> Self {
+    fn start(
+        context: &RequestContext,
+        route: &'static str,
+        identity: Option<(&str, &str)>,
+    ) -> Self {
         let observation = Observation::start_counted(
             DurationFamily::RpcServer,
             UpDownFamily::RpcServerInflight,
             vec![KeyValue::new("trellis.route", route)],
             "cancelled",
         );
+        let (api, method) = identity.unwrap_or(("_unknown", route));
         let span = tracing::info_span!(
+            parent: None,
             "trellis.rpc.server",
-            "trellis.route" = route,
+            "otel.name" = %format_args!("trellis.rpc.server {api}:{method}"),
+            "otel.kind" = "server",
+            "rpc.system" = "trellis",
+            "rpc.service" = api,
+            "rpc.method" = method,
+            "messaging.system" = "nats",
+            "messaging.destination" = %format_args!("{api}:{method}"),
+            "trellis.route" = %format_args!("{api}:{method}"),
             "trellis.request.id" = context.request_id.as_deref().filter(|id| id.len() <= 128),
             "trellis.outcome" = tracing::field::Empty,
         );
@@ -915,6 +947,8 @@ impl UnaryRequest {
         } else if matches!(outcome, DispatchOutcome::Failed(_)) {
             self.span
                 .set_status(opentelemetry::trace::Status::error("request failed"));
+        } else {
+            self.span.set_status(opentelemetry::trace::Status::Ok);
         }
         if let Some(observation) = self.observation.take() {
             observation.finish(final_outcome);
@@ -1020,7 +1054,13 @@ where
     let route = registered_route.unwrap_or_else(instruments::unknown_route);
     let live_route = handler.is_live_route(&request.subject);
     let mut unary = (handler.is_unary_rpc_route(&request.subject) && request.reply_to.is_some())
-        .then(|| UnaryRequest::start(&request.context, route));
+        .then(|| {
+            UnaryRequest::start(
+                &request.context,
+                route,
+                handler.rpc_identity(&request.subject),
+            )
+        });
     let reply_to = request.reply_to;
     let mut annotations =
         ErrorAnnotationContext::from_request(&request.subject, &request.context, handler);
@@ -1069,9 +1109,13 @@ where
     let registered_route = handler.route_token(&request.subject);
     let route = registered_route.unwrap_or_else(instruments::unknown_route);
     let live_route = handler.is_live_route(&request.subject);
-    let mut unary = handler
-        .is_unary_rpc_route(&request.subject)
-        .then(|| UnaryRequest::start(&request.context, route));
+    let mut unary = handler.is_unary_rpc_route(&request.subject).then(|| {
+        UnaryRequest::start(
+            &request.context,
+            route,
+            handler.rpc_identity(&request.subject),
+        )
+    });
     let reply_to = request.reply_to;
     let mut annotations =
         ErrorAnnotationContext::from_request(&request.subject, &request.context, handler);
@@ -2195,7 +2239,7 @@ mod tests {
         let baseline = server_outcomes_for(&capture, SUCCESS_ROUTE)
             .into_iter()
             .collect::<std::collections::BTreeMap<_, _>>();
-        let observation = UnaryRequest::start(&RequestContext::default(), SUCCESS_ROUTE);
+        let observation = UnaryRequest::start(&RequestContext::default(), SUCCESS_ROUTE, None);
         drop(observation);
         capture.flush();
         assert_eq!(

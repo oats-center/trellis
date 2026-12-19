@@ -195,7 +195,13 @@ test("an administrator sets sign-in methods, providers, their group roles and th
       );
       await edit("Acme login");
       await admin.getByLabel("Group", { exact: true }).fill("engineering");
+      await admin
+        .getByRole("searchbox", { name: "Filter roles" })
+        .fill("See users");
       await admin.getByRole("checkbox", { name: role, exact: true }).check();
+      await admin
+        .getByRole("button", { name: "Selected (1)", exact: true })
+        .click();
       await admin
         .getByRole("button", { name: "Add group", exact: true })
         .click();

@@ -626,7 +626,7 @@ impl OAuthStorage {
         state: &str,
         session: &str,
         now: i64,
-    ) -> Result<super::oidc::UpstreamFlow, StorageError> {
+    ) -> Result<super::oidc::UpstreamFlow, AuthError> {
         let state_owned = state.to_owned();
         let session_owned = session.to_owned();
         self.authority
@@ -653,7 +653,6 @@ impl OAuthStorage {
                 })
             })
             .await
-            .map_err(|_| StorageError::new("upstream authorization unavailable"))
     }
 
     /// Bind a configured upstream secret to its exact provider identity. The

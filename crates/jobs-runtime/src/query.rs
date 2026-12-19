@@ -362,6 +362,7 @@ impl JobsQuery {
             "jobs rpc query started"
         );
         let filter = JobsWorkbenchFilter {
+            root_job_id: request.root_job_id.clone(),
             service: request.service.as_ref().map(|value| value.0.clone()),
             job_type: request.r#type.as_ref().map(|value| value.0.clone()),
             states: parse_state_filter(request.state.as_ref())?,
@@ -411,6 +412,7 @@ impl JobsQuery {
         request: &JobsSummaryRequest,
     ) -> Result<JobsSummaryResponse, JobsQueryError> {
         let filter = JobsWorkbenchFilter {
+            root_job_id: None,
             service: request.service.as_ref().map(|value| value.0.clone()),
             job_type: request.r#type.as_ref().map(|value| value.0.clone()),
             states: parse_state_filter(request.state.as_ref())?,

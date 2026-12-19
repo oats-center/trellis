@@ -1,5 +1,6 @@
 //! Browser-only upstream redirects, bound to the isolated portal's guest cookie.
 
+use super::super::audit::record_sign_in_failure;
 use super::super::postgres::AuthError;
 use super::{
     http::{cookie_response, error, fields, portal_cookie},
@@ -66,7 +67,35 @@ impl Refusal {
 
 /// Keeps `refusal` for the sign-in page of `key` (the browser's Portal session
 /// and its transaction or device review), and sends the browser back there.
-fn refuse(engine: &OAuthEngine, key: (String, String), refusal: Refusal, page: &str) -> Response {
+async fn refuse(
+    engine: &OAuthEngine,
+    key: (String, String),
+    refusal: Refusal,
+    page: &str,
+) -> Response {
+    // Provider-supplied errors and descriptions can contain arbitrary content.
+    let reason = match refusal.error.as_str() {
+        internal if !refusal.from_provider => internal,
+        "access_denied" => "access_denied",
+        "interaction_required" => "interaction_required",
+        "login_required" => "login_required",
+        "consent_required" => "consent_required",
+        "account_selection_required" => "account_selection_required",
+        "invalid_request" => "invalid_request",
+        "invalid_client" => "invalid_client",
+        "invalid_grant" => "invalid_grant",
+        _ => "provider_refused",
+    };
+    record_sign_in_failure(
+        &engine.server.store().authority,
+        &key.1,
+        "oidc",
+        reason,
+        Some(&key.0),
+        None,
+        Some(&refusal.provider_id),
+    )
+    .await;
     if let Ok(mut refusals) = engine.upstream_refusals.lock() {
         let now = crate::clock::unix_now();
         refusals.retain(|_, refusal| refusal.expires_at > now);
@@ -288,7 +317,19 @@ pub(super) async fn start(
         };
         let authorization = match store.authorization(transaction, &session, now).await {
             Ok(authorization) => authorization,
-            Err(_) => return error(ErrorCode::InvalidRequest),
+            Err(_) => {
+                record_sign_in_failure(
+                    authority,
+                    transaction,
+                    "oidc",
+                    "sign_in_expired",
+                    Some(&session),
+                    None,
+                    Some(&provider),
+                )
+                .await;
+                return error(ErrorCode::InvalidRequest);
+            }
         };
         if authority.portal_login(&cookie, &csrf, now).await.is_ok() {
             return Redirect::to(&format!("/consent?transaction={transaction}")).into_response();
@@ -317,7 +358,7 @@ pub(super) async fn start(
     let (refusal_key, refusal_provider) =
         ((session.clone(), transaction.clone()), provider.clone());
     let linking = account_token.is_some();
-    let failed = |reason: &str, error: String, cause: String| {
+    let failed = async |reason: &str, error: String, cause: String| {
         crate::http_failure::record(error, cause);
         if linking {
             return super::http::error(ErrorCode::ServerError);
@@ -329,7 +370,7 @@ pub(super) async fn start(
             "Trellis could not start the sign-in with this provider.",
             false,
         );
-        refuse(&engine, refusal_key.clone(), refusal, &page)
+        refuse(&engine, refusal_key.clone(), refusal, &page).await
     };
     let configured = match authority.upstream_provider(&provider).await {
         Ok(provider) => provider,
@@ -339,6 +380,7 @@ pub(super) async fn start(
                 format!("could not read OIDC provider {provider}"),
                 cause.to_string(),
             )
+            .await
         }
         Err(cause) => {
             tracing::warn!(
@@ -346,6 +388,18 @@ pub(super) async fn start(
                 error = %cause,
                 "OIDC sign-in started with a provider that is not active",
             );
+            if !linking {
+                record_sign_in_failure(
+                    authority,
+                    &transaction,
+                    "oidc",
+                    "provider_unavailable",
+                    Some(&session),
+                    None,
+                    Some(&provider),
+                )
+                .await;
+            }
             return error(ErrorCode::AccessDenied);
         }
     };
@@ -357,6 +411,7 @@ pub(super) async fn start(
                 format!("could not trust OIDC provider {provider}'s pinned certificate"),
                 cause.to_string(),
             )
+            .await
         }
     };
     let snapshot = match ProviderSnapshot::discover(
@@ -378,6 +433,7 @@ pub(super) async fn start(
                 ),
                 cause.to_string(),
             )
+            .await
         }
     };
     let secret = match store
@@ -390,6 +446,7 @@ pub(super) async fn start(
                 format!("could not read OIDC provider {provider}'s client secret"),
                 cause.to_string(),
             )
+            .await
         }
     };
     let client = match snapshot.client(
@@ -406,6 +463,7 @@ pub(super) async fn start(
                 ),
                 cause.to_string(),
             )
+            .await
         }
     };
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
@@ -470,7 +528,8 @@ pub(super) async fn start(
             "sign_in_unsaved",
             "could not save an OIDC sign-in before sending the user to the provider".into(),
             cause.to_string(),
-        );
+        )
+        .await;
     }
     Redirect::to(url.as_str()).into_response()
 }
@@ -510,30 +569,27 @@ pub(super) async fn callback(
     };
     let flow = match store.take_upstream(state, &session, now).await {
         Ok(flow) => flow,
-        Err(_) => return error(ErrorCode::InvalidRequest),
+        Err(cause) => {
+            // The browser is known, but the callback could not be bound to a
+            // live flow. Never use the state parameter as an audit target.
+            let reason = if matches!(cause, AuthError::Denied) {
+                "callback_expired"
+            } else {
+                "sign_in_unavailable"
+            };
+            record_sign_in_failure(
+                authority,
+                &session,
+                "oidc",
+                reason,
+                Some(&session),
+                None,
+                None,
+            )
+            .await;
+            return error(ErrorCode::InvalidRequest);
+        }
     };
-    // Account links and device approvals have no authorization to resume.
-    if flow.account_token.is_none()
-        && flow.device_review.is_none()
-        && store
-            .authorization(&flow.authorization_transaction, &session, now)
-            .await
-            .is_err()
-    {
-        return error(ErrorCode::InvalidRequest);
-    }
-    if let Some(issuer) = form
-        .get("iss")
-        .filter(|issuer| *issuer != &flow.provider.issuer)
-    {
-        tracing::warn!(
-            provider_id = %flow.provider.provider_id,
-            expected = %flow.provider.issuer,
-            returned = %issuer,
-            "OIDC provider returned a different issuer",
-        );
-        return error(ErrorCode::InvalidRequest);
-    }
     let refusal_key = (
         flow.session_id.clone(),
         flow.device_review
@@ -551,7 +607,7 @@ pub(super) async fn callback(
         flow.provider.provider_id.clone(),
         flow.account_token.is_some(),
     );
-    let refused = |code: ErrorCode, reason: &str, description: &str, from_provider: bool| {
+    let refused = async |code: ErrorCode, reason: &str, description: &str, from_provider: bool| {
         if linking {
             return error(code);
         }
@@ -562,8 +618,45 @@ pub(super) async fn callback(
             description,
             from_provider,
         );
-        refuse(&engine, refusal_key.clone(), refusal, &return_to)
+        refuse(&engine, refusal_key.clone(), refusal, &return_to).await
     };
+    let invalid = async |reason: &str| {
+        if !linking {
+            record_sign_in_failure(
+                authority,
+                &refusal_key.1,
+                "oidc",
+                reason,
+                Some(&session),
+                None,
+                Some(&refusal_provider),
+            )
+            .await;
+        }
+        error(ErrorCode::InvalidRequest)
+    };
+    // Account links and device approvals have no authorization to resume.
+    if flow.account_token.is_none()
+        && flow.device_review.is_none()
+        && store
+            .authorization(&flow.authorization_transaction, &session, now)
+            .await
+            .is_err()
+    {
+        return invalid("sign_in_expired").await;
+    }
+    if let Some(issuer) = form
+        .get("iss")
+        .filter(|issuer| *issuer != &flow.provider.issuer)
+    {
+        tracing::warn!(
+            provider_id = %flow.provider.provider_id,
+            expected = %flow.provider.issuer,
+            returned = %issuer,
+            "OIDC provider returned a different issuer",
+        );
+        return invalid("issuer_mismatch").await;
+    }
     if let Some(reason) = form.get("error") {
         let description = form.get("error_description").map_or("", String::as_str);
         tracing::warn!(
@@ -582,7 +675,7 @@ pub(super) async fn callback(
             ) || (reason == "invalid_request" && description.to_lowercase().contains("prompt"))
         });
         let Some(prompt) = rejected_prompt else {
-            return refused(ErrorCode::AccessDenied, reason, description, true);
+            return refused(ErrorCode::AccessDenied, reason, description, true).await;
         };
         let explained = format!(
             "it would not accept prompt={prompt}, sent on the first sign-in after a sign-out. \
@@ -590,7 +683,8 @@ pub(super) async fn callback(
             this browser won't send it again. {}",
             description.chars().take(90).collect::<String>()
         );
-        let mut response = refused(ErrorCode::AccessDenied, reason, explained.trim_end(), true);
+        let mut response =
+            refused(ErrorCode::AccessDenied, reason, explained.trim_end(), true).await;
         let mut providers = headers
             .get_all(axum::http::header::COOKIE)
             .iter()
@@ -629,7 +723,7 @@ pub(super) async fn callback(
         .get("code")
         .filter(|code| !code.is_empty() && code.len() <= 8192)
     else {
-        return error(ErrorCode::InvalidRequest);
+        return invalid("callback_invalid").await;
     };
     let configured = match authority
         .upstream_provider(&flow.provider.provider_id)
@@ -647,7 +741,8 @@ pub(super) async fn callback(
                 "provider_unavailable",
                 "The provider was turned off during the sign-in.",
                 false,
-            );
+            )
+            .await;
         }
     };
     if configured.revision != flow.provider.revision
@@ -663,7 +758,8 @@ pub(super) async fn callback(
             "provider_changed",
             "The provider's settings changed during the sign-in. Try again.",
             false,
-        );
+        )
+        .await;
     }
     let secret = match store
         .upstream_client_secret(&flow.provider.provider_id, configured.secret.as_deref())
@@ -682,7 +778,8 @@ pub(super) async fn callback(
                 "client_secret_unreadable",
                 "Trellis could not read the provider's client secret.",
                 false,
-            );
+            )
+            .await;
         }
     };
     let http = match engine
@@ -703,7 +800,8 @@ pub(super) async fn callback(
                 "discovery_failed",
                 "Trellis could not trust the provider's pinned certificate.",
                 false,
-            );
+            )
+            .await;
         }
     };
     let snapshot = match ProviderSnapshot::discover(
@@ -730,7 +828,8 @@ pub(super) async fn callback(
                 "Trellis could not read the provider's OpenID configuration. Check that its \
                 issuer matches the provider's discovery document exactly.",
                 false,
-            );
+            )
+            .await;
         }
     };
     let client = match snapshot.client(
@@ -751,7 +850,8 @@ pub(super) async fn callback(
                 "callback_invalid",
                 "This Trellis's sign-in callback URL is not valid.",
                 false,
-            );
+            )
+            .await;
         }
     };
     let exchange = match client.exchange_code(AuthorizationCode::new(code.clone())) {
@@ -769,7 +869,8 @@ pub(super) async fn callback(
                 "token_endpoint_missing",
                 "The provider's OpenID configuration has no usable token endpoint.",
                 false,
-            );
+            )
+            .await;
         }
     };
     let tokens = match exchange
@@ -794,6 +895,7 @@ pub(super) async fn callback(
                             .map_or("The provider would not exchange the sign-in code.", |d| d),
                         true,
                     )
+                    .await
                 }
                 _ => {
                     crate::http_failure::record(
@@ -809,6 +911,7 @@ pub(super) async fn callback(
                         "Trellis could not exchange the sign-in code with the provider.",
                         false,
                     )
+                    .await
                 }
             };
         }
@@ -826,7 +929,8 @@ pub(super) async fn callback(
                 "The provider's ID token did not verify: its signature, audience, nonce or \
                 expiry was wrong.",
                 false,
-            );
+            )
+            .await;
         }
     };
     snapshot.enrich(&mut identity, &tokens, &http).await;
@@ -852,10 +956,14 @@ pub(super) async fn callback(
     }
     let mut replacement = [0; 32];
     if let Err(cause) = getrandom::fill(&mut replacement) {
-        return error(super::http::failed(
-            "could not make a Portal login cookie",
-            cause,
-        ));
+        crate::http_failure::record("could not make a Portal login cookie", cause);
+        return refused(
+            ErrorCode::ServerError,
+            "sign_in_unavailable",
+            "Trellis could not start a session.",
+            false,
+        )
+        .await;
     }
     let replacement = URL_SAFE_NO_PAD.encode(replacement);
     let transaction = flow.authorization_transaction.clone();
@@ -896,7 +1004,8 @@ pub(super) async fn callback(
                 "sign_in_expired",
                 "This sign-in expired or was already finished. Start again.",
                 false,
-            );
+            )
+            .await;
         }
     }
     match authority
@@ -942,26 +1051,48 @@ pub(super) async fn callback(
                 "upstream OIDC linked-account login rejected",
             );
             match cause {
-                AuthError::NotFound(_) => refused(
-                    ErrorCode::AccessDenied,
-                    "no_linked_account",
-                    "No Trellis account is linked to this provider account. Sign in another \
+                AuthError::NotFound(_) => {
+                    refused(
+                        ErrorCode::AccessDenied,
+                        "no_linked_account",
+                        "No Trellis account is linked to this provider account. Sign in another \
                     way, then link the provider from your account page.",
-                    false,
-                ),
-                AuthError::Conflict(_) => refused(
-                    ErrorCode::AccessDenied,
-                    "provider_changed",
-                    "The provider or OIDC sign-in was changed or turned off during the \
+                        false,
+                    )
+                    .await
+                }
+                AuthError::Conflict(_) => {
+                    refused(
+                        ErrorCode::AccessDenied,
+                        "provider_changed",
+                        "The provider or OIDC sign-in was changed or turned off during the \
                     sign-in. Try again.",
-                    false,
-                ),
-                _ => refused(
-                    ErrorCode::AccessDenied,
-                    "sign_in_expired",
-                    "This sign-in expired or was already finished. Start again.",
-                    false,
-                ),
+                        false,
+                    )
+                    .await
+                }
+                AuthError::Unavailable
+                | AuthError::Storage(_)
+                | AuthError::Broker(_)
+                | AuthError::Json(_) => {
+                    crate::http_failure::record("could not sign in with OIDC", cause);
+                    refused(
+                        ErrorCode::ServerError,
+                        "sign_in_unavailable",
+                        "Trellis could not start a session.",
+                        false,
+                    )
+                    .await
+                }
+                _ => {
+                    refused(
+                        ErrorCode::AccessDenied,
+                        "sign_in_expired",
+                        "This sign-in expired or was already finished. Start again.",
+                        false,
+                    )
+                    .await
+                }
             }
         }
     }

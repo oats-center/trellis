@@ -94,9 +94,14 @@ impl NatsJobWaiter {
 
     /// Read the latest lifecycle snapshot for one service-local job.
     pub async fn get(&self, seed: Job) -> Result<Job, JobsError> {
-        let events = super::history::read(&self.client, &self.queue.queue_type, &seed.id)
-            .await
-            .map_err(|error| jobs_message(error.to_string()))?;
+        let events = super::history::read(
+            &self.client,
+            &self.queue.queue_type,
+            &seed.id,
+            Some(&seed.context),
+        )
+        .await
+        .map_err(|error| jobs_message(error.to_string()))?;
         Ok(events.into_iter().fold(seed, |current, (_, event)| {
             apply_lifecycle_event(&current, &event)
         }))
@@ -160,7 +165,7 @@ impl NatsJobWaiter {
             .map_err(|error| {
                 jobs_message(format!("flush job update subscriptions failed: {error}"))
             })?;
-        let latest = super::history::read(&self.client, &self.queue.queue_type, &job_id)
+        let latest = super::history::read(&self.client, &self.queue.queue_type, &job_id, None)
             .await
             .map_err(|error| jobs_message(error.to_string()))?
             .pop()

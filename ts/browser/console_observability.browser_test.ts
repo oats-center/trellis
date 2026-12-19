@@ -13,9 +13,11 @@ import { Result, newId } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
 import type { TrellisTestRuntime } from "@oatscenter/trellis-testkit";
 import { API as eventsApi } from "../packages/trellis/internal_sdk/generated/apis/events/mod.js";
+import { adminParticipant } from "../packages/trellis-testkit/src/admin/methods.ts";
 import { withTrellisRuntime } from "../integration/_support/runtime.ts";
 import {
   browserRuntimeOptions,
+  completeConsoleEntry,
   createOrdinaryUserWithPassword,
   launchProfile,
   openConsole,
@@ -33,7 +35,11 @@ import {
  * Seeds a connected service provider so jobs, events, and health have real
  * records. The returned handle must stop before runtime teardown.
  */
-async function seedProvider(runtime: TrellisTestRuntime, label: string) {
+async function seedProvider(
+  runtime: TrellisTestRuntime,
+  label: string,
+  holdWork?: Promise<void>,
+) {
   const displayName = fixtureName(label);
   const key = await runtime.registerService({
     name: displayName,
@@ -49,9 +55,10 @@ async function seedProvider(runtime: TrellisTestRuntime, label: string) {
     seed: key.seed,
   }).orThrow();
   await service.handleEcho(({ input }) => Result.ok(input));
-  service.jobs.work.handle(({ job }) =>
-    Promise.resolve(Result.ok(job.payload)),
-  );
+  service.jobs.work.handle(async ({ job }) => {
+    if (holdWork && job.payload.value === "running") await holdWork;
+    return Result.ok(job.payload);
+  });
   // A job type whose every job fails, beside the one that succeeds.
   service.jobs.replayWork.handle(() => {
     throw new Error("replay work always fails");
@@ -95,7 +102,8 @@ function sleep(ms: number): Promise<void> {
 
 test("Jobs keeps the state summary across filters and restores all types on return to Overview", async () => {
   await withTrellisRuntime(async (runtime) => {
-    const seeded = await seedProvider(runtime, "jobs-overview");
+    const hold = Promise.withResolvers<void>();
+    const seeded = await seedProvider(runtime, "jobs-overview", hold.promise);
     try {
       const work = await seeded.service.jobs.work
         .create({ value: "completed" })
@@ -105,6 +113,10 @@ test("Jobs keeps the state summary across filters and restores all types on retu
         .create({ value: "fails" })
         .orThrow();
       await replay.wait();
+      await seeded.service.jobs.work.create({ value: "running" }).orThrow();
+      const queued = await seeded.service.jobs.work
+        .create({ value: "queued" })
+        .orThrow();
 
       const context = await launchProfile(runtime);
       try {
@@ -126,6 +138,22 @@ test("Jobs keeps the state summary across filters and restores all types on retu
           `a[href="/console/admin/jobs/${encodeURIComponent(work.id)}"]`,
         );
         await failed.waitFor({ state: "visible", timeout: 30_000 });
+        const waiting = summary.getByRole("button", { name: /Waiting/ });
+        await waiting.click();
+        const queuedRow = main
+          .getByRole("row")
+          .filter({ has: page.locator(`a[href$="/jobs/${queued.id}"]`) });
+        await queuedRow
+          .filter({ hasText: /Last check-in for this queue/ })
+          .waitFor();
+        const serviceLink = queuedRow.getByRole("link", {
+          name: seeded.displayName,
+        });
+        assert.equal(
+          await serviceLink.getAttribute("href"),
+          `/console/admin/services/${seeded.deploymentId}`,
+        );
+        hold.resolve();
         await finished.click();
         await completedRow.waitFor({ state: "visible", timeout: 30_000 });
         assert.equal(
@@ -161,7 +189,209 @@ test("Jobs keeps the state summary across filters and restores all types on retu
         await context.close();
       }
     } finally {
+      hold.resolve();
       await seeded.stop();
+    }
+  }, browserRuntimeOptions());
+});
+
+test("Jobs connects the root, siblings and descendants beyond the inspection sample", async () => {
+  await withTrellisRuntime(async (runtime) => {
+    const name = fixtureName("lineage");
+    const identity = await runtime.registerService({
+      name,
+      contract: participants.Provider.participant,
+      deployment: name,
+    });
+    const service = await TrellisService.connect({
+      trellisUrl: runtime.trellisUrl,
+      name,
+      seed: identity.seed,
+      participant: participants.Provider.participant,
+    }).orThrow();
+    const ids = new Map<string, string>();
+    try {
+      await service.handleEcho(({ input }) => Result.ok(input));
+      service.jobs.replayWork.handle(({ job }) =>
+        Promise.resolve(Result.ok(job.payload)),
+      );
+      service.jobs.work.handle(async ({ job }) => {
+        const key = job.payload.value;
+        ids.set(key, job.ref.id);
+        if (key === "sibling-3") throw new Error("One branch failed");
+        const children =
+          key === "root"
+            ? ["middle", ...Array.from({ length: 9 }, (_, i) => "sibling-" + i)]
+            : key === "middle"
+              ? ["child"]
+              : key === "child"
+                ? ["leaf"]
+                : [];
+        for (const value of children)
+          await service.jobs.work.create({ value }).orThrow();
+        return Result.ok(job.payload);
+      });
+      void service.wait().catch(() => {});
+      const root = await service.jobs.work.create({ value: "root" }).orThrow();
+      const other = await service.jobs.work
+        .create({ value: "independent" })
+        .orThrow();
+      const admin = await runtime.connectClient({
+        name: "family-reader",
+        contract: adminParticipant,
+      });
+      await runtime.waitFor(
+        async () => {
+          const result = await admin
+            .jobsQuery({ rootJobId: root.id })
+            .orThrow();
+          return (
+            result.items.length === 13 &&
+            result.items.every(
+              (item) =>
+                item.state === "completed" ||
+                item.state === "failed" ||
+                item.state === "dead",
+            )
+          );
+        },
+        { timeoutMs: 30000 },
+      );
+      const middle = ids.get("middle")!;
+      const leaf = ids.get("leaf")!;
+      const context = await launchProfile(runtime);
+      try {
+        const page = await context.newPage();
+        const errors = await captureBrowserErrors(page);
+        await openConsoleAsRuntimeAdmin(page, runtime);
+        await page.goto(`${runtime.consoleUrl}/console/admin/jobs/${middle}`, {
+          waitUntil: "domcontentloaded",
+        });
+        await waitForConsoleShell(page);
+        const graph = page.getByRole("navigation", { name: "Job family" });
+        const link = (id: string) => graph.locator(`a[href$="/${id}"]`);
+        await runtime.waitFor(
+          async () => (await graph.getByRole("link").count()) === 13,
+        );
+        await page
+          .getByRole("button", { name: "Fit all", exact: true })
+          .click();
+        await runtime.waitFor(async () =>
+          graph.evaluate(
+            (el) =>
+              el.scrollWidth <= el.clientWidth + 1 &&
+              el.scrollHeight <= el.clientHeight + 1,
+          ),
+        );
+        await page
+          .getByRole("button", { name: "Center job", exact: true })
+          .click();
+        assert.equal(await link(other.id).count(), 0);
+        assert.match(await link(root.id).innerText(), /Parent/);
+        assert.match(await link(leaf).innerText(), /Grandchild/);
+        assert.match(
+          await link(ids.get("sibling-3")!).innerText(),
+          /Sibling[\s\S]*Failed/,
+        );
+        assert.equal(await link(middle).getAttribute("aria-current"), "page");
+        await link(leaf).click();
+        await page
+          .getByLabel("Input as JSON", { exact: true })
+          .filter({ hasText: "leaf" })
+          .waitFor();
+        await graph.getByRole("link", { name: /Grandparent/ }).waitFor();
+        assert.equal(await link(leaf).getAttribute("aria-current"), "page");
+        await assertNoBrowserErrors(errors);
+      } finally {
+        await context.close();
+      }
+    } finally {
+      await service.stop();
+    }
+  }, browserRuntimeOptions());
+});
+
+test("Security audit follows a failed password attempt to the successful retry and actor activity", async () => {
+  await withTrellisRuntime(async (runtime) => {
+    const context = await launchProfile(runtime);
+    try {
+      const page = await context.newPage();
+      const errors = await captureBrowserErrors(page);
+      await runtime.ensureAdmin();
+      await page.goto(`${runtime.consoleUrl}/console`);
+      const rejected = "wrong-" + ulid();
+      await page
+        .getByLabel("Username", { exact: true })
+        .fill(runtime.adminUsername);
+      await page.getByLabel("Password", { exact: true }).fill(rejected);
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await page.waitForURL(
+        (url) => url.searchParams.get("error") === "login_failed",
+      );
+      await completeConsoleEntry(page, {
+        username: runtime.adminUsername,
+        password: runtime.adminPassword,
+      });
+      await page.goto(`${runtime.consoleUrl}/console/admin/audit`, {
+        waitUntil: "domcontentloaded",
+      });
+      await waitForConsoleShell(page);
+      const main = page.getByRole("main");
+      await main
+        .getByRole("button", { name: "Failed sign-ins", exact: true })
+        .click();
+      await main
+        .getByRole("button", {
+          name: /Failed sign-in.*Password.*Incorrect username or password.*Unverified/,
+        })
+        .click();
+      const data = main.getByLabel("Event data as JSON", { exact: true });
+      const references = main.getByText("IDs and event data", { exact: true });
+      const account = main.locator("dl").getByRole("link").first();
+      await account.waitFor();
+      const accountName = await account.innerText();
+      await references.click();
+      const failure = JSON.parse(await data.innerText());
+      assert.ok(!JSON.stringify(failure).includes(rejected));
+      await main.getByRole("button", { name: "Follow session" }).click();
+      const signIn = main
+        .getByRole("button", { name: /Password sign-in/ })
+        .first();
+      await signIn.click();
+      await references.click();
+      const payload = JSON.parse(await data.innerText());
+      assert.equal(failure.sessionId, payload[0]);
+      assert.equal(failure.attemptedPrincipalId, payload[1]);
+      const actor = payload[1];
+      await main.getByRole("button", { name: "Show actor activity" }).click();
+      await main
+        .getByRole("button", { name: /App access approved/ })
+        .first()
+        .click();
+      await main
+        .locator("dl")
+        .getByRole("link", { name: accountName })
+        .waitFor();
+      await main
+        .locator("dl")
+        .getByText("Trellis Console", { exact: true })
+        .waitFor();
+      await main.getByRole("button", { name: "Clear filters" }).click();
+      const search = main.getByRole("searchbox", { name: "Search audit log" });
+      await search.fill(ulid());
+      await search.press("Enter");
+      await main.getByText("No matching events").waitFor();
+      await search.fill(actor);
+      await search.press("Enter");
+      await signIn.click();
+      await account.click();
+      await page.waitForURL((url) => url.searchParams.get("userId") === actor);
+      await main
+        .getByRole("heading", { name: accountName, exact: true, level: 1 })
+        .waitFor();
+      await assertNoBrowserErrors(errors);
+    } finally {
+      await context.close();
     }
   }, browserRuntimeOptions());
 });

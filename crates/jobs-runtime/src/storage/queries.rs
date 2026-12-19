@@ -816,6 +816,13 @@ fn push_workbench_from_where(
     qb.push("FROM trellis_jobs.jobs_projection j WHERE j.tenant_id = ")
         .push_bind(tenant_id);
 
+    if let Some(root) = &filter.root_job_id {
+        qb.push(" AND (j.id = ")
+            .push_bind(root)
+            .push(" OR j.root_job_id = ")
+            .push_bind(root)
+            .push(")");
+    }
     if let Some(service) = &filter.service {
         qb.push(" AND j.service = ").push_bind(service);
     }

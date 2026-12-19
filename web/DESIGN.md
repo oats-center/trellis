@@ -133,6 +133,9 @@ nothing else.
 
 - People choose what an app may do. Ask at the level they understand: groups
   such as "Users" or "Jobs", with detail available on expansion.
+- Role choices show a description and expandable permissions. Keep selections
+  across searches, let people review the full selection before saving, and
+  distinguish roles from individual permissions and access already held.
 - When an app asks across APIs, each API's choices sit under its title. Two
   APIs can share a title, so choices are grouped by API ID, and a shared title
   shows each API's ID beneath it.
@@ -143,8 +146,9 @@ nothing else.
 ## Loading
 
 - From the sign-in callback until the shell can show, the Console draws one
-  loading screen: the logo and a spinner on the page background. Each step
-  draws the same screen, so nothing jumps between them.
+  loading screen with the logo on the page background. Reserve room for
+  a spinner and show it only after three seconds of waiting for a connection
+  or reconnection. Page reads and actions use text without a spinner.
 - The shell appears whole, with its navigation and header filled in. It does
   not appear empty and fill in piece by piece.
 - Pages load their data in parallel and show one loading state, not a

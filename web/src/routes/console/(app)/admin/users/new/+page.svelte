@@ -306,6 +306,14 @@
         >
           Edit user
         </a>
+        <a
+          class="btn btn-outline btn-sm"
+          href={consoleUrl("/admin/users/edit", {
+            query: { userId: createdUser.userId, tab: "access" },
+          })}
+        >
+          Roles &amp; Access
+        </a>
         <a class="btn btn-ghost btn-sm" href={resolve("/admin/users")}
           >Back to users</a
         >
@@ -362,8 +370,8 @@
         </div>
         <p class="trellis-field-help mt-3">
           Creating the account and creating its password setup link are two
-          separate operations. Whole-capability access is managed through roles
-          and direct capability grants.
+          separate operations. After creating the account, open Roles &amp;
+          Access to give the user additional roles or permissions.
         </p>
       </section>
 

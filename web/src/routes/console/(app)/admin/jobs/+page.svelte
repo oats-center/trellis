@@ -98,9 +98,8 @@
   let error = $state<string | null>(null);
   let metricsError = $state<string | null>(null);
   let summaryError = $state<string | null>(null);
-  let servicesError = $state<string | null>(null);
   let unavailableMessage = $state<string | null>(null);
-  let services = $state.raw<ServiceInfo[]>([]);
+  let services = $state.raw<ServiceInfo[]>();
   let jobs = $state.raw<Job[]>([]);
   let groups = $state.raw<apis.jobs.SummaryOutput["groups"]>([]);
   let stats = $state.raw<apis.jobs.SummaryOutput["stats"]>({
@@ -171,7 +170,6 @@
   });
   const servicesScheduler = new RefreshScheduler({
     canRefresh: () => !disposed && document.visibilityState === "visible",
-    delayMs: 30_000,
     onRefresh: loadServices,
   });
   const selectedJobs = new SvelteSet<string>();
@@ -180,9 +178,6 @@
   let bulkUnknown = $state<string[]>([]);
   let confirmationModal: ConfirmationModal | undefined = $state();
 
-  const workerCount = $derived(
-    services.reduce((sum, service) => sum + service.workers.length, 0),
-  );
   const windowLabel = $derived(
     windows.find((option) => option.value === metricsWindow)?.title ??
       metricsWindow,
@@ -632,6 +627,7 @@
   }
 
   async function loadServices() {
+    if (!checkPending) return;
     const sequence = ++servicesSequence;
     try {
       const result = await loadJobsServices({
@@ -639,14 +635,46 @@
           trellis.listServices(input, { timeout: rpcTimeout }),
       });
       if (sequence !== servicesSequence || disposed) return;
-      services = result.available ? result.services : [];
-      servicesError = result.available ? null : result.message;
-    } catch (cause) {
-      if (sequence !== servicesSequence || disposed) return;
-      services = [];
-      servicesError = errorMessage(cause);
+      services = result.available ? result.services : undefined;
+    } catch {
+      if (sequence === servicesSequence && !disposed) services = undefined;
     }
   }
+
+  // A check-in only covers the exact service and job type. A missing or
+  // failed ListServices response says nothing about worker availability.
+  const checkPending = $derived(
+    view === "log" &&
+      focusedJobs.some((job) => job.state === "pending") &&
+      canPerform(authority.authority, "jobsListServices"),
+  );
+  $effect(() => {
+    if (!checkPending) return;
+    untrack(() => void servicesScheduler.refreshNow());
+    const timer = setInterval(() => void servicesScheduler.refreshNow(), 30000);
+    return () => {
+      clearInterval(timer);
+      ++servicesSequence;
+      services = undefined;
+    };
+  });
+  const checkedIn = $derived.by(() => {
+    if (!services) return;
+    const result = new Map<string, Map<string, string>>();
+    for (const service of services) {
+      const latest = new Map<string, string>();
+      result.set(service.name, latest);
+      for (const worker of service.workers) {
+        const previous = latest.get(worker.jobType);
+        if (!previous || Date.parse(worker.timestamp) > Date.parse(previous))
+          latest.set(worker.jobType, worker.timestamp);
+      }
+    }
+    return result;
+  });
+  const checkInTime = new Intl.DateTimeFormat(undefined, {
+    timeStyle: "medium",
+  });
 
   async function loadSummary(query: apis.jobs.QueryInput, sequence: number) {
     try {
@@ -786,6 +814,12 @@
     if (job.state === "failed" || job.state === "dead")
       return errorText(job.lastError) ?? "No reason was given.";
     if (job.state === "completed") return "Done";
+    if (job.state === "pending" && checkedIn) {
+      const at = checkedIn.get(job.service)?.get(job.type);
+      return at
+        ? "Last check-in for this queue at " + checkInTime.format(new Date(at))
+        : "No recent check-in for this queue";
+    }
     if (job.state === "pending") return "Waiting for a service to pick it up";
     return job.progress?.message ?? job.progress?.step ?? "Working";
   }
@@ -839,7 +873,7 @@
       detail:
         overview.slow > 0
           ? `${overview.slow} slower than usual`
-          : `${workerCount} ${workerCount === 1 ? "worker" : "workers"} ready`,
+          : "Jobs in progress",
       tone: "success" as const,
       active:
         view === "log" && (focus === "running" || focus === "running-risk"),
@@ -848,7 +882,7 @@
       id: "backlog",
       label: "Waiting",
       value: overview.backlog,
-      detail: "In line to run",
+      detail: overview.backlog ? "See waiting jobs" : "In line to run",
       tone: overview.backlog > 0 ? ("warning" as const) : ("success" as const),
       active: view === "log" && focus === "backlog",
     },
@@ -929,9 +963,6 @@
       completed: 0n,
       failed: 0n,
       dead: 0n,
-      retried: 0n,
-      cancelled: 0n,
-      dismissed: 0n,
     };
     for (const bucket of metrics?.buckets ?? [])
       for (const group of bucket.groups) {
@@ -940,66 +971,9 @@
         sum.completed += group.completed;
         sum.failed += group.failed;
         sum.dead += group.dead;
-        sum.retried += group.retried;
-        sum.cancelled += group.cancelled;
-        sum.dismissed += group.dismissed;
       }
     return sum;
   });
-  const outcomeRows = $derived.by(() => {
-    const rows: Array<{
-      label: string;
-      detail: string;
-      count: bigint;
-      focus?: Focus;
-      tone: "ok" | "problem" | "neutral";
-    }> = [
-      {
-        label: "Finished",
-        detail: "Done without an error",
-        count: totals.completed,
-        focus: "completed",
-        tone: "ok",
-      },
-      {
-        label: "Failed",
-        detail: "Stopped with an error and won't be tried again",
-        count: totals.failed,
-        focus: "failed",
-        tone: "problem",
-      },
-      {
-        label: "Failed for good",
-        detail: "Ran out of tries; waiting for you to retry or dismiss",
-        count: totals.dead,
-        focus: "dead",
-        tone: "problem",
-      },
-      {
-        label: "Retried",
-        detail: "Tried again after a try failed",
-        count: totals.retried,
-        focus: "action",
-        tone: "neutral",
-      },
-      {
-        label: "Cancelled",
-        detail: "Stopped before finishing",
-        count: totals.cancelled,
-        tone: "neutral",
-      },
-      {
-        label: "Dismissed",
-        detail: "Failed for good, then set aside",
-        count: totals.dismissed,
-        tone: "neutral",
-      },
-    ];
-    return rows.filter((row) => row.count > 0n || row.tone !== "neutral");
-  });
-  const outcomeTotal = $derived(
-    outcomeRows.reduce((sum, row) => sum + boundedNumber(row.count), 0),
-  );
   /** Figures for the period that the summary cards don't already give. */
   const figures = $derived.by(() => {
     if (!metrics) return [];
@@ -1052,34 +1026,8 @@
         value: wait === undefined ? "—" : friendlyDuration(wait),
         detail: "Before a service picks a job up",
       },
-      {
-        label: "Workers",
-        value: workerCount.toLocaleString(),
-        detail: `in ${services.length} ${services.length === 1 ? "service" : "services"}`,
-      },
     ];
   });
-
-  /** One service's workers, grouped by the job type they run. */
-  function workerTypes(
-    service: ServiceInfo,
-  ): Array<{ type: string; count: number; concurrency: number }> {
-    const byType = new Map<
-      string,
-      { type: string; count: number; concurrency: number }
-    >();
-    for (const worker of service.workers) {
-      const entry = byType.get(worker.jobType) ?? {
-        type: worker.jobType,
-        count: 0,
-        concurrency: 0,
-      };
-      entry.count += 1;
-      entry.concurrency += Number(worker.concurrency ?? 1);
-      byType.set(worker.jobType, entry);
-    }
-    return [...byType.values()].sort((a, b) => a.type.localeCompare(b.type));
-  }
 
   function latencyLabel(latency: {
     count: bigint;
@@ -1128,7 +1076,6 @@
       onItem: () => {
         refreshScheduler.notify();
         metricsScheduler.notify();
-        servicesScheduler.notify();
       },
       onStatus: (status) => {
         if (!disposed)
@@ -1228,12 +1175,6 @@
   {:else if unavailableMessage}
     <Notice variant="info" role="status"
       >{unavailableMessage} Jobs keep running while this view is unavailable.</Notice
-    >
-  {/if}
-
-  {#if servicesError}
-    <Notice variant="warning" role="status"
-      >Worker counts can't be shown: {servicesError}</Notice
     >
   {/if}
 
@@ -1417,94 +1358,6 @@
         </DataTable>
       {/if}
     </Panel>
-
-    <div class="jobs-pair">
-      <Panel title="Outcomes">
-        {#if !metrics}
-          <p class="text-sm text-base-content/60">
-            {metricsLoading ? "Loading…" : "Not available."}
-          </p>
-        {:else}
-          <p class="mb-2 text-sm text-base-content/60">
-            How jobs ended in this period.
-          </p>
-          <div class="bar-list">
-            {#each outcomeRows as row (row.label)}
-              {#if row.focus}
-                <button
-                  type="button"
-                  title="Show these jobs"
-                  onclick={() => openFocus(row.focus ?? "all")}
-                >
-                  <span
-                    ><strong>{row.label}</strong><small>{row.detail}</small
-                    ></span
-                  >
-                  <b
-                    >{row.count.toLocaleString()}
-                    <small>{shareLabel(row.count, outcomeTotal)}</small></b
-                  >
-                  <i
-                    class:problem={row.tone === "problem"}
-                    style={`--width: ${share(row.count, outcomeTotal) * 100}%`}
-                  ></i>
-                </button>
-              {:else}
-                <div>
-                  <span
-                    ><strong>{row.label}</strong><small>{row.detail}</small
-                    ></span
-                  >
-                  <b
-                    >{row.count.toLocaleString()}
-                    <small>{shareLabel(row.count, outcomeTotal)}</small></b
-                  >
-                  <i style={`--width: ${share(row.count, outcomeTotal) * 100}%`}
-                  ></i>
-                </div>
-              {/if}
-            {/each}
-          </div>
-        {/if}
-      </Panel>
-      <Panel title="Workers">
-        {#if servicesError}
-          <p class="text-sm text-base-content/60">
-            Workers can't be shown: {servicesError}
-          </p>
-        {:else if services.length === 0}
-          <EmptyState
-            title="No workers"
-            description="Services that run jobs show up here while they're connected."
-          />
-        {:else}
-          <ul class="worker-list">
-            {#each services as service (service.name)}
-              <li>
-                <div class="flex items-center justify-between gap-3">
-                  <span class="truncate font-medium"
-                    >{names.participant(service.name)}</span
-                  >
-                  <StatusBadge
-                    label={service.healthy ? "Healthy" : "Not healthy"}
-                    status={service.healthy ? "healthy" : "unhealthy"}
-                  />
-                </div>
-                <ul class="mt-1 text-sm text-base-content/70">
-                  {#each workerTypes(service) as entry (entry.type)}
-                    <li>
-                      {jobTypeLabel(entry.type)} · {entry.count}
-                      {entry.count === 1 ? "worker" : "workers"}, up to {entry.concurrency}
-                      at once
-                    </li>
-                  {/each}
-                </ul>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </Panel>
-    </div>
   {/if}
 
   {#if view === "log" && !unavailableMessage}
@@ -1652,6 +1505,9 @@
           >
           <tbody>
             {#each focusedJobs as job (job.id)}
+              {@const deployment =
+                canPerform(authority.authority, "deploymentsGet") &&
+                names.deploymentFor(job.service)}
               {@const progress = jobProgress(job)}
               {@const state = plainJobState(job)}
               <tr>
@@ -1673,9 +1529,17 @@
                     href={resolve(jobRoute(job.id))}>{jobTypeLabel(job.type)}</a
                   >
                   <span
-                    class="block max-w-xs truncate text-xs text-base-content/60"
-                    >{names.participant(job.service)}</span
+                    class="block max-w-xs truncate text-xs text-base-content/75"
                   >
+                    {#if deployment}
+                      <a
+                        class="service-link"
+                        href={resolve(
+                          `/admin/services/${encodeURIComponent(deployment)}`,
+                        )}>{names.participant(job.service)}</a
+                      >
+                    {:else}{names.participant(job.service)}{/if}
+                  </span>
                   <span
                     class={[
                       "block text-xs sm:hidden",
@@ -1802,15 +1666,7 @@
     align-items: stretch;
   }
 
-  .jobs-pair {
-    display: grid;
-    gap: 1.25rem;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    align-items: start;
-  }
-
-  .jobs-overview > :global(*),
-  .jobs-pair > :global(*) {
+  .jobs-overview > :global(*) {
     min-width: 0;
   }
 
@@ -1849,90 +1705,10 @@
     background: color-mix(in oklab, var(--color-base-200) 55%, transparent);
   }
 
-  .bar-list {
-    display: grid;
-    gap: 0.35rem;
+  .service-link {
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
   }
-
-  .bar-list > button,
-  .bar-list > div {
-    background: transparent;
-    border: 0;
-    border-radius: 0.5rem;
-    display: grid;
-    gap: 0.2rem 0.5rem;
-    grid-template-columns: minmax(0, 1fr) auto;
-    margin: 0 -0.35rem;
-    padding: 0.4rem 0.35rem;
-    text-align: left;
-    width: calc(100% + 0.7rem);
-  }
-
-  .bar-list > button {
-    cursor: pointer;
-  }
-
-  .bar-list > button:hover {
-    background: color-mix(in oklab, var(--color-base-200) 72%, transparent);
-  }
-
-  .bar-list strong,
-  .bar-list span > small {
-    display: block;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .bar-list strong {
-    font-size: 0.875rem;
-    font-weight: 500;
-  }
-
-  .bar-list span > small,
-  .bar-list b small {
-    color: color-mix(in oklab, var(--color-base-content) 58%, transparent);
-    font-size: 0.75rem;
-    font-weight: 400;
-  }
-
-  .bar-list b {
-    font-size: 0.875rem;
-    font-variant-numeric: tabular-nums;
-    font-weight: 600;
-    text-align: right;
-  }
-
-  .bar-list i {
-    background: color-mix(
-      in oklab,
-      var(--color-primary) 55%,
-      var(--color-base-300)
-    );
-    border-radius: 999px;
-    grid-column: 1 / -1;
-    height: 0.25rem;
-    width: var(--width);
-  }
-
-  .bar-list i.problem {
-    background: color-mix(
-      in oklab,
-      var(--color-error) 65%,
-      var(--color-base-300)
-    );
-  }
-
-  .worker-list > li {
-    border-top: 1px solid var(--color-base-300);
-    padding: 0.7rem 0;
-  }
-
-  .worker-list > li:first-child {
-    border-top: 0;
-    padding-top: 0;
-  }
-
   .chip-row {
     align-items: center;
     display: flex;
@@ -1958,8 +1734,7 @@
   }
 
   @media (max-width: 1100px) {
-    .jobs-overview,
-    .jobs-pair {
+    .jobs-overview {
       grid-template-columns: minmax(0, 1fr);
     }
   }

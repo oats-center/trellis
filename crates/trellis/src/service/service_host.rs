@@ -51,6 +51,10 @@ where
         self.handler.route_token(subject)
     }
 
+    fn rpc_identity(&self, subject: &str) -> Option<(&str, &str)> {
+        self.handler.rpc_identity(subject)
+    }
+
     fn is_unary_rpc_route(&self, subject: &str) -> bool {
         self.handler.is_unary_rpc_route(subject)
     }

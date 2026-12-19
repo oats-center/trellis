@@ -262,7 +262,7 @@ pub(super) async fn stream_work_decision(
     history_client: Option<&crate::client::TrellisClient>,
 ) -> Result<ProjectedWorkDecision, RuntimeWorkerError> {
     let mut transitions = if let Some(client) = history_client {
-        crate::jobs::history::read(client, &work.job_type, &work.id)
+        crate::jobs::history::read(client, &work.job_type, &work.id, Some(&work.context))
             .await
             .map_err(|error| match error {
                 crate::jobs::history::HistoryReadError::Read(details) => {

@@ -8,6 +8,16 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- The Console shows job families as clickable graphs and matches waiting jobs to recent worker check-ins by service and job type. Use the optional `rootJobId` filter on `Jobs.Query` to page through a job family.
+- Console admins can find roles by the permissions they grant, assign several at once and review selections across filters for users, sign-in groups, roles and apps. The Console displays payloads as JSON and waits three seconds before showing a connection spinner.
+
+### Fixed
+
+- RPC spans in both SDKs and the server include the versioned API and method. Update exact-name filters to use `rpc.service` and `rpc.method`. Client and server spans share a signed request ID. Failure logs identify the handling span. Job history reads follow the submission trace and each attempt links to its producer.
+- The Console audit log shows failed password and OIDC sign-ins with a reason and available account, provider and session details. Submitted credentials and provider error text stay out of the audit record.
+
 ## [0.105.3] - 2026-12-17
 
 ### Added

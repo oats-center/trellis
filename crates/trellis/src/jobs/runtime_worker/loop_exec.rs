@@ -3,6 +3,8 @@ use super::host::{
     AbortWorkerTask,
 };
 use super::*;
+use opentelemetry::trace::TraceContextExt as _;
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 pub async fn process_work_payload<P, M, HB, G, C, H, Fut, E>(
     manager: &JobManager<P, M>,
@@ -87,8 +89,13 @@ where
     // instead of pretending the original submission is still open. The span is
     // carried with the future; no thread-local guard is held across an await.
     let attempt_span = tracing::info_span!(
+        parent: None,
         "trellis.job.attempt",
-        "trellis.route" = route,
+        "otel.kind" = "consumer",
+        "trellis.route" = job.job_type.as_str(),
+        "trellis.job.id" = job.id.as_str(),
+        "trellis.request.id" = job.context.request_id.as_str(),
+        "trellis.job.producer.trace_id" = job.context.trace_id.as_str(),
         "trellis.outcome" = tracing::field::Empty,
     );
     crate::telemetry::propagation::link_span_to_carrier(
@@ -130,8 +137,21 @@ where
     };
     attempt_span.record("trellis.outcome", outcome);
     observation.finish(outcome);
+    if !matches!(outcome, "retry" | "failed" | "dead" | "error") {
+        return result;
+    }
+    attempt_span.set_status(opentelemetry::trace::Status::error(outcome));
     // The job ID is the reference an operator sees in Console and the CLI.
-    let (job_id, service, job_type, request_id, trace_id) = failure_context;
+    let (job_id, service, job_type, request_id, producer_trace_id) = failure_context;
+    let context = attempt_span.context();
+    let active = context.span();
+    let ids = active.span_context();
+    let trace_id = if ids.is_valid() {
+        ids.trace_id().to_string()
+    } else {
+        producer_trace_id.clone()
+    };
+    let span_id = ids.is_valid().then(|| ids.span_id().to_string());
     match &result {
         Ok(JobProcessOutcome::Retry { tries, error }) => tracing::warn!(
             job_id,
@@ -139,6 +159,8 @@ where
             job_type,
             request_id,
             trace_id,
+            span_id,
+            producer_trace_id,
             tries,
             error,
             "job attempt failed; it will retry",
@@ -149,6 +171,8 @@ where
             job_type,
             request_id,
             trace_id,
+            span_id,
+            producer_trace_id,
             tries,
             error,
             "job failed",
@@ -159,6 +183,8 @@ where
             job_type,
             request_id,
             trace_id,
+            span_id,
+            producer_trace_id,
             tries,
             "job exhausted attempts and moved to dead-letter queue",
         ),
@@ -168,6 +194,8 @@ where
             job_type,
             request_id,
             trace_id,
+            span_id,
+            producer_trace_id,
             %error,
             "job attempt could not be processed",
         ),
