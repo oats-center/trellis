@@ -389,6 +389,49 @@ async fn optional_operation_approval_decline_reduction_and_authorized_expansion(
             .await
             .unwrap();
     }
+    // A hook-only role adds no callable action. Check fresh sessions on
+    // either side of a real assignment and consent to the same request.
+    use runtime_trellis::apps::runtime_trellis_native_hook_caller as hooks;
+    use trellis_rs::protocol::model::IdKind;
+    let notifications = async || {
+        let options = login(
+            &runtime,
+            &client_id,
+            json!([{
+                "type":"trellis_capabilities",
+                "required":hooks::Request::REQUIRED_CAPABILITIES,
+                "optional":hooks::Request::OPTIONAL_CAPABILITIES
+            }]),
+            &user.account.as_ref().unwrap().username,
+            &password,
+            None,
+        )
+        .await;
+        let client =
+            hooks::Client::from_generated(GeneratedClient::connect_user(options).await.unwrap());
+        client
+            .availability()
+            .runtime_trellis_notifications_v1_subscriber
+    };
+    assert!(!notifications().await);
+    let role = admin
+        .roles_put(&wire(json!({
+            "expectedRevision":"0","idempotencyKey":IdKind::IdempotencyKey.generate(),
+            "title":"Subscribers","description":"Manage notifications.",
+            "capabilityIds":hooks::Request::OPTIONAL_CAPABILITIES,"assignToNewUsers":false
+        })))
+        .await
+        .unwrap()
+        .role;
+    admin
+        .role_assignments_assign(&wire(json!({
+            "principalId":principal,"roleId":role.role_id,
+            "expectedRevision":"0","idempotencyKey":IdKind::IdempotencyKey.generate()
+        })))
+        .await
+        .unwrap();
+    assert!(notifications().await);
+
     let details = json!([
         {
             "type":"trellis_capabilities",

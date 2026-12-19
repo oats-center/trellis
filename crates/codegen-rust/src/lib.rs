@@ -2971,44 +2971,35 @@ fn render_availability_for(
                 }
             }
             for capability in capabilities {
-                let expression = definition
-                    .selection_allows(capability)
-                    .map(|allows| {
-                        selection
-                            .actions
-                            .iter()
-                            .filter(|selected| allows.contains(selected))
-                            .map(|selected| {
-                                format!(
-                                    "snapshot.allows_action({})",
-                                    optional_action(
-                                        api.as_str(),
-                                        selected.action.kind,
-                                        &selected.action.name,
-                                        selected.direction,
-                                    )
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" && ")
-                    })
-                    .map(|expression| {
-                        if expression.is_empty() {
-                            "true".into()
-                        } else {
-                            expression
-                        }
-                    })
-                    .unwrap_or_else(|| "false".into());
-                // An authority carries a group's member capabilities, not the
-                // group, so a group is available when its actions are.
-                let expression = if definition.groups().contains_key(capability) {
-                    expression
+                let mut checks = Vec::new();
+                if let Some(allows) = definition.selection_allows(capability) {
+                    for selected in selection
+                        .actions
+                        .iter()
+                        .filter(|action| allows.contains(action))
+                    {
+                        checks.push(format!(
+                            "snapshot.allows_action({})",
+                            optional_action(
+                                api.as_str(),
+                                selected.action.kind,
+                                &selected.action.name,
+                                selected.direction
+                            )
+                        ));
+                    }
+                }
+                // Authorities carry the individual members of a role or group.
+                // Hook management has no RPC or event action to check.
+                for member in definition.members(capability).unwrap_or_default() {
+                    if member == capability || !definition.capabilities()[member].hooks.is_empty() {
+                        checks.push(format!("snapshot.allows_capability({:?})", member.as_str()));
+                    }
+                }
+                let expression = if checks.is_empty() {
+                    "false".into()
                 } else {
-                    format!(
-                        "snapshot.allows_capability({:?}) && ({expression})",
-                        capability.as_str()
-                    )
+                    checks.join(" && ")
                 };
                 let (title, description) = definition
                     .capabilities()

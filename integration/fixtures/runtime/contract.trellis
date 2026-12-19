@@ -153,7 +153,21 @@ api optional_availability@v2 {
     capability values.extend { title "Extend"; description "Execute the optional operation."; grants "The caller may extend values."; allows { operation Extend; } }
   }
 }
-service NativeOptionalProvider { implements optional_availability; }
+api notifications@v1 {
+  title "Notifications";
+  description "Native clients manage outbound notifications.";
+  event Changed { payload Value; params [value]; }
+  hook MyChanges { input Value; event Changed; }
+  roles {
+    role subscriber { title "Follow changes"; description "Manage notifications."; allows { hook MyChanges; } }
+    role observer { title "Observe changes"; description "Read events."; allows { subscribe event Changed; } }
+  }
+}
+service NativeOptionalProvider { implements optional_availability; implements notifications; }
+agent NativeHookCaller {
+  use optional_availability { required capability values.read; }
+  use notifications { role subscriber; }
+}
 agent NativeOptionalExtend { use optional_availability { required capability values.read; capability values.extend; } }
 service ResourceProvider {
   kv records { title "Records"; description "Console resource lifecycle acceptance values."; schema ResourceValue; version 1; history 4; ttl 0ms; }
