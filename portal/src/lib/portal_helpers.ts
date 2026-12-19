@@ -8,6 +8,15 @@ export interface SignedInAs {
 }
 
 export interface EnrollmentReview {
+  roles?:
+    | {
+        roleId: string;
+        title: string;
+        description: string;
+        required: boolean;
+        available: boolean;
+      }[]
+    | null;
   reviewId: string;
   state: string;
   revision: string;
@@ -89,7 +98,10 @@ export function toChoice(capability: Capability): Choice {
   return {
     id: capability.capabilityId,
     title: capability.title,
-    description: capability.description,
+    description:
+      capability.kind === "group"
+        ? capability.grants || capability.description
+        : capability.description,
     members: capability.members?.map((member) => member.title) ?? [],
     administrative: capability.administrative,
     required: capability.required,

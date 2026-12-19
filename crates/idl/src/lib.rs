@@ -358,6 +358,62 @@ mod tests {
     const WRITE: &str = r#"capability files.write { title "Change files"; description "Write files."; grants "Changes files."; allows { rpc Put; } }"#;
 
     #[test]
+    fn role_inclusion_projects_only_selected_actions_across_package_round_trips() {
+        let source = r#"
+            model Value { value: string; }
+            api files@v1 {
+              title "Files"; description "Files.";
+              rpc Get { input Value; output Value; }
+              rpc Put { input Value; output Value; }
+              rpc Delete { input Value; output Value; }
+              roles {
+                role editor { title "Editor"; description "Read and edit."; includes viewer; allows { rpc Put; } }
+                role viewer { title "Viewer"; description "Read."; allows { rpc Get; } }
+                role admin { title "Manager"; description "Manage files."; includes editor; includes viewer; allows { rpc Delete; } }
+              }
+            }
+            service Desk { use files { required role editor; } }
+        "#;
+        for (role, expected) in [
+            ("viewer", vec!["Get"]),
+            ("editor", vec!["Get", "Put"]),
+            ("admin", vec!["Delete", "Get", "Put"]),
+        ] {
+            let graph =
+                compile(source.replace("required role editor", &format!("required role {role}")))
+                    .unwrap();
+            let package =
+                canonical_package(&graph, graph.root(), CanonicalMode::Presentation).unwrap();
+            let installed = compile(package).unwrap();
+            let desk = installed
+                .root_package()
+                .participants()
+                .values()
+                .next()
+                .unwrap();
+            let selected = desk.uses().values().next().unwrap();
+            assert_eq!(
+                selected
+                    .actions
+                    .iter()
+                    .map(|item| item.action.name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(graph.root_digest(), installed.root_digest());
+        }
+        for invalid in [
+            source.replace("roles {", "capabilities {"),
+            source.replace("includes viewer;", "includes admin;"),
+            source.replace("includes viewer;", "includes missing;"),
+            source.replace("role editor;", "capability .role.viewer;"),
+            source.replace("required role editor;", "role missing;"),
+        ] {
+            assert!(compile(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn groups_bundle_capabilities_and_are_part_of_the_api_meaning() {
         let group = r#"group editor { title "Editor"; description "Read and change files."; grants "Can change files."; capability files.read; capability files.write; }"#;
         let grouped = compile(grouped_contract(&format!("{READ} {WRITE} {group}"))).unwrap();

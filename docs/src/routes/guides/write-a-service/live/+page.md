@@ -14,9 +14,9 @@ model OrdersWatchEvent { orderId: string; status: string; }
 api orders@v1 {
   // ...
   live Watch { input OrdersWatchInput; event OrdersWatchEvent; }
-  capabilities {
+  roles {
     // ...
-    capability orders.watch {
+    role watch {
       title "Watch orders";
       description "Follow a customer's orders as they change.";
       grants "The caller sees order status changes for the customers it asks about.";

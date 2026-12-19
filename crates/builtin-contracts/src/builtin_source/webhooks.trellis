@@ -243,5 +243,20 @@ api webhooks@v1 {
       grants "A request may reach its service after all.";
       allows { rpc Attempts.Reverify; }
     }
+    group investigator {
+      title "Webhook investigator";
+      description "Find webhook attempts and inspect why requests failed.";
+      grants "Can inspect webhook requests, including personal or payment data.";
+      capability attempts.query;
+      capability attempts.inspect;
+    }
+    group operator {
+      title "Webhook operator";
+      description "Investigate failed webhook attempts and run verification again.";
+      grants "Can inspect sensitive request data and retry verification, which may deliver a request.";
+      capability attempts.query;
+      capability attempts.inspect;
+      capability attempts.reverify;
+    }
   }
 }

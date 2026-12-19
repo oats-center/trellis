@@ -108,27 +108,32 @@ namespace; they are not installable principals. `app X { ... }` declares a
 browser app (redirect sign-in); `agent X { ... }` declares a native app, such
 as a desktop, mobile, or command-line tool, that signs in with Device Code
 (`native app X` is not a declaration). Only the kind differs: `use`
-blocks, capabilities, consent, State, and `config` are the same. The generated
+blocks, role requests, consent, State, and `config` are the same. The generated
 request carries `kind: "browser"` or `kind: "native"`, the kind is part of the
 package digest, and each sign-in entry point refuses the other kind with an
 error naming both. Register the app's OAuth client with the same kind.
 
-A use body selects whole capabilities, named `area.action`, where the action
-may itself be dotted (`activation.confirmations.read`):
-`required capability orders.read;` is required and `capability orders.export;`
-is optional. Required wins when a capability is repeated; `use Api;` selects
-nothing. `required group support;` selects an API's developer-defined group,
-which stands for its current members. Generated callers expose the selected
-actions; check capability availability before using an optional capability,
-because selecting it does not mean it was approved. Availability has a key for
-each optional capability and group, plus each member of an optional group that
-allows a selected action: a member is available when the caller holds it and
-its selected actions are allowed, and a group only when all of its selected
-actions are, so gate each feature on the member it needs. Users approve a capability's or
-group's `grants` text; changing that text makes them approve again, while
-editing `title`, `description`, `allows`, or group members does not. Keep
-`grants` honest, and put changes that break what users agreed to in a new API
-major version. Authors declare no revision counters.
+Declare API access with `roles { role viewer { title "Viewer"; description
+"Read orders."; allows { rpc Get; } } }`. Use `includes viewer;` inside
+another role in the same API to inherit the viewer's actions. Cycles are
+invalid. A role needs actions or included roles. Its `grants` text defaults
+to the description. Update consent wording when the promise changes.
+Use `use orders { required role viewer; role editor; }` for required read
+access and optional editing. Required wins for repeated requests. `use Api;`
+selects nothing. Generated callers expose the selected actions. Check
+availability before using optional access. An editor can satisfy a viewer
+request without granting write access to that caller. A user must hold the
+whole role for an optional role to be available.
+When migrating an existing API from permissions to roles, update its IDL
+and callers. The operator must force-replace the API and grant the new
+roles explicitly, even when the RPCs are unchanged. Administrators can
+compose API roles across APIs into custom roles without changing app IDL.
+Built-in APIs also offer task-based roles. For example, import jobs from
+trellis and use `use jobs { required role viewer; role responder; }` for
+job inspection with optional cancellation, retry and replay. Schedule changes
+and dead-letter dismissal need operator access. New service and device
+instances receive both required and optional roles at provisioning.
+
 A `///` comment directly above a model, field, enum, type alias, or action
 describes it. Descriptions show in the presentation IDL, `Apis.Get`, the
 Console's API pages, and as Rustdoc and JSDoc on generated code, together with
@@ -1277,8 +1282,11 @@ RPCs acts on the caller's own account.
   require normal selection and consent. None of this grants directory access.
   `accountRead` also permits `Runtime.Version`, the server's version; a caller
   with an administrative capability also gets any newer release as `update`.
-- `usersRead`, selected and consented, permits `Users.List/Get`: an active-user
-  directory with immutable `principalId`, names, available email, and photos.
+- For a sharing picker, import `auth` from `trellis` and declare
+  `use auth { role directoryReader; }`. Directory reader allows `Users.List`
+  with a case-insensitive name or email substring and `Users.Get` by ID.
+  Use the returned immutable `principalId` for the selection. Directory
+  results include active users' names, available email and photos.
   Ordinary results omit `account`. Delegated and currently held
   `trellis.auth.v1:accounts.manage` additionally exposes username, password status,
   and lifecycle/revision, and permits inactive-user lookup and username search.

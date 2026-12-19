@@ -863,5 +863,69 @@ api auth@v1 {
       capability config.manageSecrets;
       capability resources.inspectData;
     }
+    group directoryReader {
+      title "Directory reader";
+      description "Search active users by name or email and look up profiles to choose people for sharing.";
+      grants "Can read active users’ names, email addresses, profile photos and IDs.";
+      capability users.read;
+    }
+    group accountSupport {
+      title "Account support";
+      description "Find people, manage accounts, link sign-ins and send password resets.";
+      grants "Can change, sign out or delete users other than the default administrator.";
+      capability users.read;
+      capability accounts.manage;
+    }
+    group accessManager {
+      title "Access manager";
+      description "Manage roles, assignments, service accounts and sign-in group mappings.";
+      grants "Can change who has access. Changing administrative grants also requires platform administration.";
+      capability users.read;
+      capability roles.manage;
+    }
+    group securityAuditor {
+      title "Security auditor";
+      description "Investigate sign-ins, look up users and follow live security activity.";
+      grants "Can read the audit log, user directory and live security events.";
+      capability users.read;
+      capability audit.read;
+      capability security.observe;
+    }
+    group serviceOperator {
+      title "Service operator";
+      description "Manage services, devices, storage, sign-in providers and sessions. Read configuration and diagnostics.";
+      grants "Can change deployments and sign-in providers, inspect settings and sign anyone out.";
+      capability users.manage;
+      capability diagnostics.read;
+      capability config.read;
+    }
+    group releaseManager {
+      title "Release manager";
+      description "Register apps, configure their sign-in and install compatible API updates.";
+      grants "Can change app registrations and install compatible API updates for all clients.";
+      capability apis.accept;
+      capability clients.manage;
+    }
+    group settingsEditor {
+      title "Settings editor";
+      description "Review configuration and edit non-secret settings for installed software.";
+      grants "Can read configuration and change non-secret settings.";
+      capability config.read;
+      capability config.manage;
+    }
+    group secretCustodian {
+      title "Secret custodian";
+      description "Review configuration and reveal or rotate service passwords and keys.";
+      grants "Can read configuration and reveal or replace service secrets.";
+      capability config.read;
+      capability config.manageSecrets;
+    }
+    group dataInspector {
+      title "Data inspector";
+      description "Investigate storage issues using runtime diagnostics and stored data.";
+      grants "Can inspect resource contents, including potentially sensitive data, and server diagnostics.";
+      capability diagnostics.read;
+      capability resources.inspectData;
+    }
   }
 }

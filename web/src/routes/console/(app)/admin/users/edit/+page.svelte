@@ -49,7 +49,9 @@
     apis.auth.UsersUpdateOutput
   >();
   const requestedUserId = $derived(page.url.searchParams.get("userId") ?? "");
-  let activeTab = $state<UserTab>("profile");
+  let activeTab = $derived<UserTab>(
+    page.url.searchParams.get("tab") === "access" ? "access" : "profile",
+  );
   const canSeeIdentities = $derived(
     canPerform(authority.authority, "usersFind"),
   );

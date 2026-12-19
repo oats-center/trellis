@@ -137,8 +137,9 @@ http Alternate@v1 {
         name,
         idempotencyKey: idempotency(),
       });
-    const grants = ["echo.call", "operations.work"];
-    if (hooks) grants.push("changes.follow");
+    const grants = hooks
+      ? ["echo", "worker", "subscriber"]
+      : ["echo.call", "operations.work"];
     for (const grant of grants) {
       await runtime.callAdminRpc("authCapabilityGrantsGrant", {
         principalId: serviceAccountId,

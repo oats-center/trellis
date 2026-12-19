@@ -7,6 +7,7 @@
   import { isUncertainError } from "$lib/console/mutation.ts";
   import { projectConsoleError } from "$lib/console/display_value.ts";
   import { traverseAll } from "$lib/console/paging.ts";
+  import RolePicker from "$lib/components/RolePicker.svelte";
   import Notice from "$lib/components/Notice.svelte";
   import { newId } from "@oatscenter/trellis";
 
@@ -27,9 +28,14 @@
   const authority = getConsoleAuthority();
   let mappings = $state.raw<Mapping[]>([]);
   let roles = $state.raw<Role[]>([]);
+  let capabilities = $state.raw<
+    readonly apis.auth.CapabilitiesListOutput["items"][number][]
+  >([]);
   let group = $state("");
-  let chosen = $state<Role["roleId"][]>([]);
+  let chosen = $state<string[]>([]);
   let busy = $state(false);
+  let loaded = $state(false);
+  let saved = $state(0);
   let error = $state<string | null>(null);
 
   const editable = $derived(
@@ -40,7 +46,7 @@
   );
 
   async function load(): Promise<void> {
-    const [listed, available] = await Promise.all([
+    const [listed, available, catalog] = await Promise.all([
       traverseAll(async (page) => {
         const response = await trellis
           .oidcRoleMappingsList({ providerId, page })
@@ -51,9 +57,23 @@
         const response = await trellis.rolesList({ page }).orThrow();
         return { items: response.items, cursor: response.page.nextCursor };
       }),
+      canPerform(authority.authority, "capabilitiesList") && editable
+        ? traverseAll(async (page) => {
+            const response = await trellis.capabilitiesList({ page }).orThrow();
+            return { items: response.items, cursor: response.page.nextCursor };
+          })
+        : null,
     ]);
+    if (!listed.complete) throw listed.error;
     mappings = [...listed.items];
+    capabilities = catalog?.items ?? [];
     roles = [...available.items];
+    loaded = available.complete;
+    if (available.complete) {
+      chosen = chosen.filter((id) => roles.some((role) => role.roleId === id));
+    } else if (editable) {
+      error = projectConsoleError(available.error).message;
+    }
   }
 
   async function run(work: () => Promise<void>): Promise<void> {
@@ -82,13 +102,16 @@
         .oidcRoleMappingsPut({
           providerId,
           externalRole: group.trim(),
-          roleIds: chosen,
+          roleIds: roles
+            .filter((role) => chosen.includes(role.roleId))
+            .map((role) => role.roleId),
           expectedRevision: 0n,
           idempotencyKey: newId("idempotencyKey"),
         })
         .orThrow();
       group = "";
       chosen = [];
+      saved++;
     });
   }
 
@@ -125,7 +148,11 @@
           <span
             ><span class="font-mono">{mapping.externalRole}</span> →
             {mapping.roleIds
-              .map((roleId) => titles.get(roleId) ?? "Removed role")
+              .map(
+                (roleId) =>
+                  titles.get(roleId) ??
+                  (loaded ? "Removed role" : "Role unavailable"),
+              )
               .join(", ")}</span
           >
           {#if canPerform(authority.authority, "oidcRoleMappingsDelete")}<button
@@ -141,27 +168,25 @@
   {/if}
   {#if !claim}
     <p class="text-sm">Set a groups claim under More settings to give roles.</p>
-  {:else if editable}
+  {:else if editable && loaded}
     <div class="space-y-2 rounded border border-base-300 p-3">
       <label class="trellis-field"
         ><span class="trellis-field-label">Group</span><input
           class="input input-sm w-full font-mono"
+          disabled={busy}
           bind:value={group}
           placeholder="engineering"
         /></label
       >
       <fieldset class="space-y-1">
-        <legend class="trellis-field-label">Roles</legend>
-        {#each roles as role (role.roleId)}
-          <label class="flex items-center gap-2 text-sm"
-            ><input
-              class="checkbox checkbox-sm"
-              type="checkbox"
-              value={role.roleId}
-              bind:group={chosen}
-            />{role.title}</label
-          >
-        {/each}
+        <legend class="trellis-field-label">Custom roles</legend>
+        {#key saved}<RolePicker
+            apiRoles={false}
+            {roles}
+            {capabilities}
+            bind:selected={chosen}
+            disabled={busy}
+          />{/key}
       </fieldset>
       <button
         type="button"

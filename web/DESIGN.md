@@ -131,6 +131,9 @@ nothing else.
 
 ## Access and permissions
 
+- Users and service accounts share a single role picker. Show custom roles
+  and API roles by name, with descriptions and included roles. Keep selections
+  across searches. Author custom roles and app preapproval from API roles.
 - People choose what an app may do. Ask at the level they understand: groups
   such as "Users" or "Jobs", with detail available on expansion.
 - When an app asks across APIs, each API's choices sit under its title. Two

@@ -111,9 +111,9 @@ pub struct ClientSettingsArgs {
     /// HTTP on localhost for a development or native app. Replaces the list.
     #[arg(long = "redirect-uri", value_name = "URI")]
     pub redirect_uris: Vec<String>,
-    /// A capability the app gets without asking users, such as
-    /// `acme.orders.v1:orders.read`; repeat for each. Replaces the list.
-    #[arg(long = "allow-without-asking", value_name = "CAPABILITY_ID")]
+    /// An API role the app gets without asking users, such as
+    /// `acme.orders.v1:viewer`. Repeat for each role. Replaces the list.
+    #[arg(long = "allow-without-asking", value_name = "API_ROLE_ID")]
     pub implied_consent: Vec<String>,
     /// Let users create a username-and-password account while signing in.
     /// The installation must also allow it (`trellis sign-in set --local-sign-up`).
@@ -508,7 +508,7 @@ pub enum UsersSubcommand {
 }
 
 #[derive(Debug, Args)]
-/// Manage roles: named sets of capabilities given to users.
+/// Manage custom roles that bundle API roles for users.
 pub struct RolesCommand {
     #[command(subcommand)]
     pub command: RolesSubcommand,
@@ -580,9 +580,9 @@ pub struct RoleCreateArgs {
     #[arg(long)]
     pub description: Option<String>,
 
-    /// Capability the role gives, such as `trellis.auth.v1:users.manage`.
-    /// Repeat for each capability.
-    #[arg(long = "capability", value_name = "CAPABILITY_ID")]
+    /// API role to include, such as `trellis.jobs.v1:operator`.
+    /// Repeat for each role.
+    #[arg(long = "api-role", alias = "capability", value_name = "API_ROLE_ID")]
     pub capabilities: Vec<String>,
 
     /// Give this role to every user created from now on.
@@ -612,8 +612,8 @@ pub struct RoleEditArgs {
     #[arg(long)]
     pub description: Option<String>,
 
-    /// Replace the role's capabilities. Repeat for each capability.
-    #[arg(long = "capability", value_name = "CAPABILITY_ID")]
+    /// Replace the included API roles. Repeat for each role.
+    #[arg(long = "api-role", alias = "capability", value_name = "API_ROLE_ID")]
     pub capabilities: Option<Vec<String>>,
 
     /// Give this role to every user created from now on.

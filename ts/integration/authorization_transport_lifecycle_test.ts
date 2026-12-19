@@ -46,7 +46,7 @@ test("a non-renewing native attachment cannot outlive its required capability gr
         new Date(Date.now() + 25_000).toISOString(),
       );
       // Every user holds their own account's capabilities with no grant, so
-      // the request needs one only a grant gives: users.read.
+      // the request also needs a Directory reader grant.
       const request = boundedApps.DirectoryCaller.request;
       for (const capabilityId of request.requiredCapabilities)
         await runtime.callAdminRpc("authCapabilityGrantsGrant", {

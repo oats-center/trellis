@@ -42,7 +42,7 @@
   let detail = $state.raw<Detail | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
-  let tab = $state<"actions" | "permissions" | "idl">("actions");
+  let tab = $state<"actions" | "roles" | "idl">("actions");
   let kind = $state<Kind | "all">("all");
   let search = $state("");
   let selectedKey = $state<string | null>(null);
@@ -63,21 +63,15 @@
   const selected = $derived(
     shown.find((action) => keyOf(action) === selectedKey) ?? shown[0] ?? null,
   );
-  const capabilities = $derived(
-    (detail?.api.capabilities ?? []).filter(
-      (item) => item.kind === "capability",
-    ),
-  );
-  const groups = $derived(
+  const roles = $derived(
     (detail?.api.capabilities ?? []).filter((item) => item.kind === "group"),
   );
 
-  /** The permissions that let someone use an action, by what they let them do. */
   function allowedBy(
     action: Action,
   ): { direction: string; titles: string[] }[] {
     const byDirection = new Map<string, string[]>();
-    for (const capability of capabilities)
+    for (const capability of roles)
       for (const allow of capability.allows)
         if (allow.name === action.name && allow.kind === action.kind)
           byDirection.set(allow.direction, [
@@ -202,9 +196,9 @@
         </p>
       </div>
       <div class="trellis-section p-4">
-        <p class="trellis-eyebrow">Permissions</p>
+        <p class="trellis-eyebrow">API roles</p>
         <p class="mt-1 text-2xl font-semibold tabular-nums">
-          {capabilities.length}
+          {roles.length}
         </p>
         <p class="mt-1 text-xs text-base-content/60">
           Installed {formatDate(api.acceptedAt)}
@@ -279,7 +273,7 @@
     {/if}
 
     <div class="trellis-segment" role="tablist" aria-label="Show">
-      {#each [["actions", "Actions"], ["permissions", "Permissions"], ["idl", "IDL"]] as const as [value, label] (value)}
+      {#each [["actions", "Actions"], ["roles", "API roles"], ["idl", "IDL"]] as const as [value, label] (value)}
         <button
           type="button"
           role="tab"
@@ -362,9 +356,7 @@
                   {entry.titles.join(", ")}
                 </p>
               {:else}
-                <p class="text-sm text-base-content/60">
-                  No permission lists it.
-                </p>
+                <p class="text-sm text-base-content/60">No role lists it.</p>
               {/each}
             </section>
 
@@ -419,31 +411,30 @@
           {/if}
         </div>
       </div>
-    {:else if tab === "permissions"}
+    {:else if tab === "roles"}
       <div class="trellis-section divide-y divide-base-300">
-        {#each [...groups, ...capabilities] as capability (capability.identity.capabilityId)}
+        {#each roles as capability (capability.identity.capabilityId)}
           <article class="space-y-1 p-5">
             <h2 class="flex flex-wrap items-center gap-2 font-semibold">
               {capability.title}
-              {#if capability.kind === "group"}<span class="badge badge-sm"
-                  >Group of {capability.members.length}</span
-                >{/if}
             </h2>
             <p class="text-sm text-base-content/70">{capability.description}</p>
-            <p class="text-xs text-base-content/55">
+            <details class="text-xs text-base-content/65">
+              <summary class="cursor-pointer">Role ID</summary>
               <code>{capability.identity.capabilityId}</code>
-            </p>
-            {#if capability.kind === "group"}
+            </details>
+            {#if roles.some( (member) => capability.members.includes(member.identity.capabilityId) )}
               <p class="pt-1 text-sm">
                 <span class="text-base-content/60">Includes</span>
-                {capabilities
+                {roles
                   .filter((member) =>
                     capability.members.includes(member.identity.capabilityId),
                   )
                   .map((member) => member.title)
                   .join(", ")}
               </p>
-            {:else if capability.allows.length}
+            {/if}
+            {#if capability.allows.length}
               <p class="pt-1 text-sm">
                 <span class="text-base-content/60">Allows</span>
                 {#each capability.allows as allow, index (`${allow.kind}:${allow.name}:${allow.direction}`)}{index
@@ -458,7 +449,7 @@
             {/if}
           </article>
         {:else}
-          <EmptyState class="m-4" title="This API offers no permissions" />
+          <EmptyState class="m-4" title="This API offers no roles" />
         {/each}
       </div>
     {:else}

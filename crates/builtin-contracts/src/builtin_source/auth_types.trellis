@@ -1070,7 +1070,17 @@ model AuthOIDCRoleMappingDeleteRequest {
 enum AuthDeploymentKind { service; device; }
 enum AuthDeploymentState { enabled; disabled; removed; }
 enum AuthResourceKind { kv; store; state; job; eventConsumer; webhook; }
+/// A declared API role, before installation or in the deployment's current binding.
+model AuthParticipantRole {
+  roleId: AuthCapabilityId;
+  title: string;
+  description: string;
+  required: bool;
+  /// Unset for previews. False if the installed API no longer supplies this role.
+  available?: bool;
+}
 model AuthDeployment {
+  roles?: list<AuthParticipantRole>;
   deploymentId: ulid;
   title: string;
   kind: AuthDeploymentKind;
@@ -1137,6 +1147,7 @@ model AuthMissingPackage {
   availableVersions: list<AuthShortName>;
 }
 model AuthResolvedParticipant {
+  roles?: list<AuthParticipantRole>;
   participantId: string;
   kind: AuthDeploymentKind;
   /// The settings it declares.
@@ -2234,11 +2245,44 @@ model AuthHttpInstallation {
   retired: bool;
   mounts: list<AuthHttpMount>;
 }
+/// Inspect one locked declaration, including an older revision still published.
+model AuthHttpRevision {
+  apiId: AuthApiId;
+  generation: AuthRevision;
+  revision: AuthRevision;
+}
+model AuthHttpRouteInfo {
+  method: string;
+  path: string;
+  apiId: AuthApiId;
+  action: string;
+  anonymous: bool;
+  permissions: list<AuthCapabilityId>;
+}
+model AuthHttpHookInfo {
+  name: string;
+  apiId: AuthApiId;
+  target: string;
+  customer: bool;
+  permissions: list<AuthCapabilityId>;
+}
+model AuthHttpDeclaration {
+  title: string;
+  description: string;
+  routes: list<AuthHttpRouteInfo>;
+  hooks: list<AuthHttpHookInfo>;
+}
 model AuthHttpListRequest {
   tenantId?: AuthTenantId;
   after?: AuthApiId;
+  /// Read this revision instead of paging through installations.
+  describe?: AuthHttpRevision;
 }
-model AuthHttpListResponse { installations: list<AuthHttpInstallation>; next?: AuthApiId; }
+model AuthHttpListResponse {
+  installations: list<AuthHttpInstallation>;
+  next?: AuthApiId;
+  declaration?: AuthHttpDeclaration;
+}
 
 model AuthServiceAccountCreateRequest {
   tenantId?: AuthTenantId;
@@ -2286,6 +2330,9 @@ model AuthHttpStageRequest {
 }
 model AuthHttpSelection { apiId: AuthApiId; generation: AuthRevision; }
 model AuthHttpApproval {
+  /// Presentation only. The server resolves the approved identity and revision.
+  title?: string;
+  description?: string;
   capabilityId: AuthCapabilityId;
   identityGeneration: AuthRevision;
   consentRevision: AuthRevision;

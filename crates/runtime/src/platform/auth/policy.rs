@@ -149,6 +149,17 @@ pub(super) async fn capability_with_tenant(
     workspace: Option<&str>,
     capability_id: &str,
 ) -> Result<(String, CapabilityAuthority), AuthError> {
+    if trellis_idl::role_member_name(capability_id).is_some() {
+        return Err(AuthError::Invalid("select a whole API role".into()));
+    }
+    resolve_capability(conn, workspace, capability_id).await
+}
+
+async fn resolve_capability(
+    conn: &mut PgConnection,
+    workspace: Option<&str>,
+    capability_id: &str,
+) -> Result<(String, CapabilityAuthority), AuthError> {
     let row: Option<(String, i64, i64)> = sqlx::query_as(
         "SELECT tenant_id, identity_generation, consent_revision \
          FROM trellis_platform.capability_identities \
@@ -260,13 +271,33 @@ pub(super) async fn with_members(
 ) -> Result<Vec<String>, AuthError> {
     let mut all = listed.clone();
     for id in &listed {
-        all.extend(current_members(conn, id).await?.unwrap_or_default());
+        for member in current_members(conn, id).await?.unwrap_or_default() {
+            all.push(trellis_idl::role_selection_id(&member));
+        }
     }
     Ok(all)
 }
 
+// New built-in roles share the published dispatch identities. The five
+// original groups retain their partial, optional-grant semantics.
+pub(super) fn whole_role(id: &str, members: &[String]) -> bool {
+    members
+        .iter()
+        .any(|member| trellis_idl::role_member_name(member).is_some())
+        || (id.starts_with("trellis.")
+            && !id.contains('/')
+            && !matches!(
+                id,
+                "trellis.auth.v1:account"
+                    | "trellis.auth.v1:administration"
+                    | "trellis.jobs.v1:operator"
+                    | "trellis.events.v1:operator"
+                    | "trellis.health.v1:monitor"
+            ))
+}
+
 /// Whether entitlements cover a selected capability or group: for a group,
-/// any current member, or every one when `whole`.
+/// any current member, or every one for API roles and required groups.
 pub(super) async fn covers(
     conn: &mut PgConnection,
     entitled: &BTreeMap<String, Entitlement>,
@@ -274,7 +305,7 @@ pub(super) async fn covers(
     whole: bool,
 ) -> Result<bool, AuthError> {
     Ok(match current_members(conn, id).await? {
-        Some(members) if whole => {
+        Some(members) if whole || whole_role(id, &members) => {
             !members.is_empty() && members.iter().all(|member| entitled.contains_key(member))
         }
         Some(members) => members.iter().any(|member| entitled.contains_key(member)),
@@ -538,10 +569,21 @@ pub(super) async fn evaluate(
             } else {
                 Vec::new()
             };
+            // A role is indivisible even if it is optional. In particular, a
+            // viewer cannot activate an editor selection through the read
+            // actions they share. Recheck after revocation on every issuance.
+            if whole_role(&selected, &consented)
+                && consented.iter().any(|id| !entitled.contains_key(id))
+            {
+                if is_required {
+                    result.required_missing.push(selected);
+                }
+                continue;
+            }
             let mut granted = 0;
             for member in &consented {
                 if let Some(entitlement) = entitled.get(member) {
-                    let (_, member_cap) = capability_with_tenant(conn, workspace, member).await?;
+                    let (_, member_cap) = resolve_capability(conn, workspace, member).await?;
                     grant(
                         conn,
                         &mut result,

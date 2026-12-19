@@ -1853,7 +1853,10 @@ fn render_app_request(
                     })
                     .flat_map(|capability| {
                         let mut ids = api.members(capability).unwrap_or_default();
-                        ids.retain(|member| api.capabilities()[*member].allows.contains(selected));
+                        ids.retain(|member| {
+                            trellis_idl::role_member_name(member.as_str()).is_none()
+                                && api.capabilities()[*member].allows.contains(selected)
+                        });
                         ids.push(capability);
                         ids
                     })

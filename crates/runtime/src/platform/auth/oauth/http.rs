@@ -1466,6 +1466,13 @@ async fn consent_data(
                     let members = match super::super::policy::current_members(tx.conn(), capability)
                         .await?
                     {
+                        // Role consent is expressed in the API author's own
+                        // words. Dispatch members are not separate choices.
+                        Some(members)
+                            if super::super::policy::whole_role(capability, &members) =>
+                        {
+                            Some(Vec::new())
+                        }
                         Some(members) => {
                             let mut list = Vec::with_capacity(members.len());
                             for member in &members {

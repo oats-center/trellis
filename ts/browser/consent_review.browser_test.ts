@@ -292,6 +292,27 @@ test("the consent page offers only what the person can have, names them and each
         await returnedToApp();
         assert(!shown.includes("/consent"), shown.join(" "));
 
+        // A viewer can consent to inspection, but overlapping actions
+        // cannot make the responder role available.
+        const viewer = "trellis.jobs.v1:viewer";
+        const responder = "trellis.jobs.v1:responder";
+        await grant(viewer);
+        const jobs = await register("Job dashboard");
+        await signIn(jobs, [viewer, responder]);
+        const inspect = consent.getByRole("checkbox", {
+          name: "Job viewer",
+          exact: true,
+        });
+        await inspect.waitFor();
+        assert.equal(
+          await consent.getByText("Job responder", { exact: true }).count(),
+          0,
+        );
+        await allow(page);
+        await signIn(jobs, [viewer, responder]);
+        await returnedToApp();
+        assert(!shown.includes("/consent"), shown.join(" "));
+
         // Another app asking for the same never offers what the person
         // can't have, not even as a disabled choice.
         await signIn(fresh, ordinary);

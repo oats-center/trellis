@@ -13,9 +13,9 @@ model OrderShippedEvent { orderId: string; }
 api orders@v1 {
   // ...
   event Shipped { payload OrderShippedEvent; }
-  capabilities {
+  roles {
     // ...
-    capability orders.watchShipments {
+    role watchShipments {
       title "Watch shipments";
       description "Be told when orders ship.";
       grants "The subscriber learns which orders shipped.";
@@ -27,7 +27,7 @@ api orders@v1 {
 
 The generated service facade exposes the typed publisher. Subject derivation and permission requirements remain protocol-owned.
 
-Subscribers require a capability that allows `subscribe event Shipped`. After
+Subscribers require a role that allows `subscribe event Shipped`. After
 regeneration, publish with `service.publishShipped({ orderId })` and
 handle its `Result`. This sends an event now; it does not promise that a remote
 handler has completed. Trellis adds signed event metadata at publish time, so

@@ -152,6 +152,18 @@ test("a late reply to an earlier user search does not replace newer results", as
 test("B25 users list renders and exact edit reloads on query change", async () => {
   await withTrellisRuntime(async (runtime) => {
     await runtime.ensureAdmin();
+    await runtime.callAdminRpc(
+      "authRolesPut",
+      authApi.actions["rpc:Roles.Put"].input.decode({
+        expectedRevision: "0",
+        title: "Directory readers",
+        description:
+          "Look up people in the directory without changing their accounts.",
+        capabilityIds: ["trellis.auth.v1:directoryReader"],
+        assignToNewUsers: false,
+        idempotencyKey: newId("idempotencyKey"),
+      }),
+    );
     const username = `ct-b25-${ulid()}`.toLowerCase();
     const otherUsername = `ct-b25-other-${ulid()}`.toLowerCase();
     const created = await runtime.callAdminRpc("authUsersCreate", {
@@ -233,34 +245,53 @@ test("B25 users list renders and exact edit reloads on query change", async () =
         .getByRole("tab", { name: "Roles & Access", exact: true })
         .click();
       // Every user has their own account without being given it, so its
-      // group shows as held, along with everything it includes.
+      // role shows as held.
       const auth = page.getByRole("group", { name: "Auth", exact: true });
       const account = auth.getByRole("checkbox", { name: /^Your account/ });
       await page
-        .getByRole("button", { name: "Add permissions", exact: true })
+        .getByRole("button", { name: "Add roles", exact: true })
         .click();
-      await auth.getByText("Already has this", { exact: true }).waitFor();
-      assert.equal(await account.isChecked(), true);
-      assert.equal(await account.isDisabled(), true);
-      await auth
-        .getByRole("button", { name: /^Show individual permissions/ })
-        .click();
-      const profile = auth.getByRole("checkbox", { name: /See your profile/ });
-      assert.equal(await profile.isChecked(), true);
-      assert.equal(await profile.isDisabled(), true);
+      await account.waitFor();
+      assert.ok(await account.isChecked());
+      assert.ok(await account.isDisabled());
       await page.getByRole("button", { name: "Cancel", exact: true }).click();
       await page
-        .getByLabel("Role to give")
-        .selectOption({ label: "Administrator" });
-      page.once("dialog", (dialog) => dialog.accept());
-      await page
-        .getByRole("button", { name: "Give role", exact: true })
+        .getByRole("button", { name: "Add roles", exact: true })
         .click();
+      const search = page.getByRole("searchbox", { name: "Filter roles" });
+      await search.fill("Directory reader");
+      const reader = page.getByRole("checkbox", {
+        name: "Directory readers",
+        exact: true,
+      });
+      await page.getByLabel("Roles in Directory readers").click();
       await page
         .getByRole("listitem")
-        .filter({ hasText: "Administrator" })
-        .getByRole("button", { name: "Remove", exact: true })
+        .filter({ hasText: "Auth · Directory reader" })
         .waitFor();
+      await reader.check();
+      await search.fill("Administrator");
+      await reader.waitFor({ state: "hidden" });
+      const administrator = page.getByRole("checkbox", {
+        name: "Administrator",
+        exact: true,
+      });
+      await administrator.check();
+      await page
+        .getByRole("button", { name: "Selected (2)", exact: true })
+        .click();
+      assert.ok(await reader.isChecked());
+      assert.ok(await administrator.isChecked());
+      page.once("dialog", (dialog) => dialog.accept());
+      await page
+        .getByRole("button", { name: "Give 2 roles", exact: true })
+        .click();
+      for (const title of ["Directory readers", "Administrator"])
+        await page
+          .getByRole("listitem")
+          .filter({ hasText: title })
+          .getByRole("button", { name: "Remove", exact: true })
+          .waitFor();
       await page.goto(
         `${runtime.consoleUrl}/console/admin/users/edit?userId=${userId}`,
         {
@@ -393,7 +424,7 @@ test("an expired role shows when it ended, and Renew gives its access back", asy
       username,
     });
     const userId = created.user.principalId;
-    const capability = "trellis.auth.v1:users.read";
+    const capability = "trellis.auth.v1:directoryReader";
     const { role } = await runtime.callAdminRpc(
       "authRolesPut",
       authApi.actions["rpc:Roles.Put"].input.decode({
@@ -462,7 +493,7 @@ test("an expired role shows when it ended, and Renew gives its access back", asy
   }, browserRuntimeOptions());
 });
 
-test("a permission batch that partly fails finishes after Refresh without regranting", async () => {
+test("a role batch that partly fails finishes after Refresh without regranting", async () => {
   await withTrellisRuntime(async (runtime) => {
     await runtime.ensureAdmin();
     const username = `ct-batch-${ulid()}`.toLowerCase();
@@ -492,7 +523,7 @@ test("a permission batch that partly fails finishes after Refresh without regran
         .getByRole("tab", { name: "Roles & Access", exact: true })
         .click();
       await main
-        .getByRole("button", { name: "Add permissions", exact: true })
+        .getByRole("button", { name: "Add roles", exact: true })
         .click();
       await main.getByRole("checkbox", { name: /^Monitor health/ }).check();
       await main.getByRole("checkbox", { name: /^Operate jobs/ }).check();
@@ -504,18 +535,28 @@ test("a permission batch that partly fails finishes after Refresh without regran
         expectedRevision: 0n,
         idempotencyKey: newId("idempotencyKey"),
       });
+      page.once("dialog", (dialog) => dialog.accept());
       await main
-        .getByRole("button", { name: "Give 2 permissions", exact: true })
+        .getByRole("button", { name: "Give 2 roles", exact: true })
         .click();
       const notice = main.locator(".alert-error, [role=alert]");
       await notice.first().waitFor({ state: "visible", timeout: 30_000 });
 
-      await main.getByRole("button", { name: "Refresh", exact: true }).click();
+      const refresh = main.getByRole("button", {
+        name: "Refresh",
+        exact: true,
+      });
+      await refresh.click();
+      // The form stays mounted while the access list is refreshed.
+      await refresh.and(page.locator(":enabled")).waitFor();
       const give = main.getByRole("button", {
-        name: /^Give \d* ?permissions?$/,
+        name: /^Give \d* ?roles?$/,
       });
       await give.waitFor({ state: "visible", timeout: 30_000 });
-      if (await give.isEnabled()) await give.click();
+      if (await give.isEnabled()) {
+        page.once("dialog", (dialog) => dialog.accept());
+        await give.click();
+      }
       const granted = async () =>
         (
           await runtime.callAdminRpc("authCapabilityGrantsList", {
@@ -544,7 +585,7 @@ test("a permission batch that partly fails finishes after Refresh without regran
   }, browserRuntimeOptions());
 });
 
-test("a permission whose earlier version the user held is still given after Refresh", async () => {
+test("an API role whose earlier version the user held is still given after Refresh", async () => {
   await withTrellisRuntime(async (runtime) => {
     await runtime.ensureAdmin();
     const username = `ct-again-${ulid()}`.toLowerCase();
@@ -556,9 +597,9 @@ test("a permission whose earlier version the user held is still given after Refr
       username,
     });
     const userId = created.user.principalId;
-    // The user holds Subscribe Alpha, which the API then drops and brings
+    // The user holds Sample observer, which the API then drops and brings
     // back: the grant they kept is for a version that no longer exists.
-    const alpha = "localhost/runtime-trellis.events.v1:alpha.subscribe";
+    const alpha = "localhost/runtime-trellis.events.v1:sampleObserver";
     await runtime.contracts.install({
       contract: participants.EventService.participant,
     });
@@ -595,7 +636,7 @@ test("a permission whose earlier version the user held is still given after Refr
         apiId: "localhost/runtime-trellis.events@v1",
       })
     ).items.find((item) => item.identity.capabilityId === alpha)?.identity;
-    assert(current, "the API brought Subscribe Alpha back");
+    assert(current, "the API brought Sample observer back");
 
     const context = await launchProfile(runtime);
     try {
@@ -614,20 +655,21 @@ test("a permission whose earlier version the user held is still given after Refr
         .getByRole("tab", { name: "Roles & Access", exact: true })
         .click();
       await main
-        .getByRole("button", { name: "Add permissions", exact: true })
+        .getByRole("button", { name: "Add roles", exact: true })
         .click();
       await main.getByRole("checkbox", { name: /^Monitor health/ }).check();
-      await main.getByRole("checkbox", { name: /^Subscribe Alpha/ }).check();
+      await main.getByRole("checkbox", { name: /^Sample observer/ }).check();
       // Another administrator gives the first one meanwhile, so the batch
-      // stops before Subscribe Alpha.
+      // stops before Sample observer.
       await runtime.callAdminRpc("authCapabilityGrantsGrant", {
         principalId: userId,
         capabilityId: "trellis.health.v1:monitor",
         expectedRevision: 0n,
         idempotencyKey: newId("idempotencyKey"),
       });
+      page.once("dialog", (dialog) => dialog.accept());
       await main
-        .getByRole("button", { name: "Give 2 permissions", exact: true })
+        .getByRole("button", { name: "Give 2 roles", exact: true })
         .click();
       await main
         .locator(".alert-error, [role=alert]")
@@ -635,8 +677,9 @@ test("a permission whose earlier version the user held is still given after Refr
         .waitFor({ state: "visible", timeout: 30_000 });
 
       await main.getByRole("button", { name: "Refresh", exact: true }).click();
+      page.once("dialog", (dialog) => dialog.accept());
       await main
-        .getByRole("button", { name: "Give 1 permission", exact: true })
+        .getByRole("button", { name: "Give 1 role", exact: true })
         .click();
       await runtime.waitFor(async () =>
         (
@@ -725,6 +768,16 @@ test("B28 user creation rotates the one-time setup receipt", async () => {
           firstUrl,
         false,
       );
+      await main.getByRole("link", { name: "Roles & Access" }).click();
+      await main
+        .getByRole("heading", { name: secondUsername, exact: true })
+        .waitFor();
+      await main
+        .getByRole("button", { name: "Add roles", exact: true })
+        .click();
+      await main
+        .getByRole("checkbox", { name: "Administrator", exact: true })
+        .waitFor();
       await page.goto(`${runtime.consoleUrl}/console/admin/users`, {
         waitUntil: "domcontentloaded",
       });

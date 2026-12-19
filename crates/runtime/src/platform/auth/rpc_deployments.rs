@@ -1338,6 +1338,7 @@ pub(super) async fn review_api(
                     .removed_capabilities
                     .iter()
                     .chain(&review.consent_changes)
+                    .filter(|id| trellis_idl::role_member_name(id).is_none())
                 {
                     let previous: Option<(i64, i64)> = sqlx::query_as(
                         "SELECT identity_generation, consent_revision \
@@ -1717,6 +1718,9 @@ pub(super) async fn accepted_api(
     .await?;
     let mut capabilities = Vec::with_capacity(cap_ids.len());
     for id in cap_ids {
+        if trellis_idl::role_member_name(&id).is_some() {
+            continue;
+        }
         capabilities.push(
             super::rpc_policy::read_capability(&mut *conn, &id, Some(&owner_tenant_id)).await?,
         );
@@ -1968,7 +1972,39 @@ pub(super) async fn read_deployment(
         .map(serde_json::from_value)
         .transpose()?
         .unwrap_or_default();
+    let ids: Vec<_> = binding
+        .required_capabilities
+        .iter()
+        .chain(&binding.optional_capabilities)
+        .collect();
+    let mut roles = Vec::with_capacity(ids.len());
+    if !ids.is_empty() {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT DISTINCT ON (capability_id) capability_id, title, description
+             FROM trellis_platform.capability_identities
+             WHERE tenant_id IN ('system', $1) AND capability_id = ANY($2) AND state = 'active'
+             ORDER BY capability_id, (tenant_id = 'system') DESC",
+        )
+        .bind(&tenant_id)
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        for id in ids {
+            let info = rows.iter().find(|(key, _, _)| key == id);
+            roles.push(AuthParticipantRole {
+                role_id: id.clone().into(),
+                title: info
+                    .map(|row| row.1.clone())
+                    .unwrap_or_else(|| "Withdrawn role".into()),
+                description: info.map(|row| row.2.clone()).unwrap_or_default(),
+                required: binding.required_capabilities.contains(id),
+                available: Some(info.is_some()),
+                extra: Default::default(),
+            });
+        }
+    }
     Ok(AuthDeployment {
+        roles: Some(roles),
         deployment_id: deployment_id.parse().map_err(|_| AuthError::Unavailable)?,
         title,
         participant_id: participant,

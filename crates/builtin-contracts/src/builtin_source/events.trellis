@@ -564,5 +564,17 @@ api events@v1 {
       capability metrics.read;
       capability diagnostics.read;
     }
+    group viewer {
+      title "Event investigator";
+      description "Trace deliveries, inspect consumers and investigate dead letters without replaying events.";
+      grants "Can read events, delivery failures, consumer details, metrics and diagnostics.";
+      capability events.query;
+      capability events.inspect;
+      capability events.observe;
+      capability consumers.inspect;
+      capability deadLetters.inspect;
+      capability metrics.read;
+      capability diagnostics.read;
+    }
   }
 }

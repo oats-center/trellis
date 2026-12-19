@@ -134,6 +134,17 @@ pub fn compare_implementation(
         issue(&mut issues, "api", "API identity changed");
         return report(issues);
     }
+    // Replacing grants is an operator decision, even when every RPC and
+    // payload is unchanged. Public-only APIs have no grants to replace.
+    if previous_api.uses_roles() != replacement_api.uses_roles()
+        && previous_api.capabilities.values().any(|item| !item.public)
+    {
+        issue(
+            &mut issues,
+            "roles",
+            "switching between individual permissions and API roles requires force replacement",
+        );
+    }
     for (name, hook) in &previous_api.hooks {
         if replacement_api
             .hooks

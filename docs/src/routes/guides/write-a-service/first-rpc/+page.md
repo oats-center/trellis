@@ -1,6 +1,6 @@
 ---
 title: "Writing our first RPC"
-description: "Add an Orders Get RPC: its models, API declaration, capability, and handler."
+description: "Add an Orders Get RPC: its models, API declaration, role, and handler."
 ---
 
 # Add an RPC
@@ -12,10 +12,10 @@ model GetOrderRequest { orderId: string; }
 model GetOrderResponse { orderId: string; status: string; }
 
 api orders@v1 {
-  // ...the existing Create RPC and capability
+  // ...the existing Create RPC and creator role
   rpc Get { input GetOrderRequest; output GetOrderResponse; }
-  capabilities {
-    capability orders.read {
+  roles {
+    role viewer {
       title "Read orders";
       description "Read an order.";
       grants "The caller may read customer orders.";
@@ -33,8 +33,8 @@ generated service participant, then register `service.handleGet(...)` before
 containing the declared output. Keep database access in an application-owned
 closure instead of adding fields to the Trellis handler context.
 
-A caller requires the capability that allows the RPC,
-`agent OrdersCaller { use orders { required capability orders.read; } }`, and
+A caller requires the role that allows the RPC,
+`agent OrdersCaller { use orders { required role viewer; } }`, and
 regenerates. It can then call `client.get({ orderId })` without knowing
 the NATS subject or wire envelope. A selected surface still requires granted
 authority; generated methods are not an authorization bypass.

@@ -25,13 +25,9 @@ test("an administrator sets sign-in methods, providers, their group roles and th
       const role = `Newcomers ${ulid()}`;
       await admin.goto(`${runtime.consoleUrl}/console/admin/roles/new`);
       await admin.getByLabel("Title", { exact: true }).fill(role);
-      await admin
-        .getByRole("group", { name: "Auth", exact: true })
-        .getByRole("button", { name: /^Show individual permissions/ })
-        .click();
       // The role marked for new users gives nothing for their own account:
       // every user has that without one.
-      await admin.getByRole("checkbox", { name: /See users/ }).check();
+      await admin.getByRole("checkbox", { name: /Security auditor/ }).check();
       await admin.getByRole("checkbox", { name: /Give to new users/ }).check();
       await admin
         .getByRole("button", { name: "Save role", exact: true })
@@ -195,7 +191,13 @@ test("an administrator sets sign-in methods, providers, their group roles and th
       );
       await edit("Acme login");
       await admin.getByLabel("Group", { exact: true }).fill("engineering");
+      await admin
+        .getByRole("searchbox", { name: "Filter roles" })
+        .fill("Security auditor");
       await admin.getByRole("checkbox", { name: role, exact: true }).check();
+      await admin
+        .getByRole("button", { name: "Selected (1)", exact: true })
+        .click();
       await admin
         .getByRole("button", { name: "Add group", exact: true })
         .click();

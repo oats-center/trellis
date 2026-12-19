@@ -44,7 +44,7 @@
 <section class="space-y-5">
   <PageToolbar
     title="Roles"
-    description="Sets of permissions you give to users."
+    description="Combine API roles for users and service accounts."
   >
     {#snippet actions()}{#if canPerform(authority.authority, "rolesPut")}<a
           class="btn btn-primary"
@@ -58,14 +58,14 @@
       <EmptyState
         class="m-4"
         title="No roles yet"
-        description="Create a role to give users a set of permissions at once."
+        description="Create a role to give users several API roles at once."
       />
     {:else}
       <DataTable>
         <thead>
           <tr>
             <th class="trellis-primary">Role</th>
-            <th class="hidden sm:table-cell">Permissions</th>
+            <th class="hidden sm:table-cell">Grants</th>
             <th><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
@@ -86,9 +86,7 @@
                   </div>{/if}
                 <div class="text-xs text-base-content/60 sm:hidden">
                   {role.capabilities.length}
-                  {role.capabilities.length === 1
-                    ? "permission"
-                    : "permissions"}
+                  {role.capabilities.length === 1 ? "grant" : "grants"}
                 </div>
               </td>
               <td class="hidden text-base-content/75 sm:table-cell"

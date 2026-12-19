@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DeploymentRoles from "$lib/components/DeploymentRoles.svelte";
   import { type apis } from "$lib/trellis-apis";
   import {
     base64urlDecode,
@@ -122,11 +123,12 @@
         : "",
   );
   const evidence = $derived(resolution?.packageEvidence);
-  const declaredSettings = $derived(
+  const resolvedParticipant = $derived(
     resolution?.participants.find(
       (participant) => participant.participantId === participantId,
-    )?.config ?? [],
+    ),
   );
+  const declaredSettings = $derived(resolvedParticipant?.config ?? []);
   const idlProblem = $derived.by((): string | null => {
     if (from === "published")
       return published && participants.length === 0
@@ -954,6 +956,9 @@
           </div>
         {/if}
       {/if}
+      {#if withIdl && resolvedParticipant}<DeploymentRoles
+          roles={resolvedParticipant.roles}
+        />{/if}
       {#if withIdl && declaredSettings.length > 0}
         <fieldset class="trellis-field" disabled={busy || uncertain}>
           <legend class="trellis-field-label mb-1.5">Settings</legend>

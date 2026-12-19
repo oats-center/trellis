@@ -1,6 +1,6 @@
 ---
 title: "Authentication and authorization"
-description: "Principals, session keys, browser login, portals, approvals, and capabilities."
+description: "Principals, session keys, browser login, portals, approvals, and roles."
 ---
 
 Trellis separates authentication, participant-scoped grants, signed
@@ -256,11 +256,11 @@ Apps can still ask for account selection with `prompt=select_account` or
 a fresh sign-in with `prompt=login`.
 
 The consent page lists required access without checkboxes. Optional
-capabilities start checked, administration included, except anything the
+roles start checked, administration included, except anything the
 person declined before. Administration on the page takes a separate
 confirmation step. The page remembers every answer,
 approvals and declines alike; there is no switch to forget them. A person who
-clears an optional capability isn't asked about it again at sign-in. The app
+clears an optional role isn't asked about it again at sign-in. The app
 asks again when they use it, and the page shows it unchecked. An
 app registered with access it may have without asking (`impliedConsent`) keeps
 that access in its grant even before the person holds it, so a role an
@@ -271,13 +271,36 @@ person approves it.
 
 ## Effective authority
 
-Auth computes a user's capabilities from roles, direct capability grants, and
-fresh OIDC role mappings. An application acts only within that set, intersected
-with the capabilities it requested and those the user approved in its OAuth
-grant. Services and devices are bounded by their deployment. Platform privileges
-such as `principals.manage` are a separate finite set and never imply
-application capabilities. Auth evaluates this policy whenever it issues signed
-session authority; see [Participant grants](/guides/concepts/deployment-authority).
+An API author defines roles such as Viewer and Editor. Each role names the
+actions it allows and can include other roles from the same API. An
+administrator can bundle API roles across services into a custom role such as
+Support. OIDC group mappings assign custom roles.
+
+An app can use a role only when the app requests it, the user holds it, and
+consent covers it. A user who holds Editor can approve Viewer alone when
+Editor includes Viewer. The app receives only read access in that case.
+Auth checks these conditions each time it issues signed session authority.
+Services and devices are limited by their
+[deployment grants](/guides/concepts/deployment-authority).
+
+### Upgrading to API roles
+
+On the first startup with the new built-in APIs, Trellis keeps custom roles
+and their assignments, including OIDC mappings. It replaces individual
+permissions inside each custom role with roles whose entire access it
+already covered. For example, directory lookups become Directory reader.
+Reading audit history alone cannot become Security auditor because that
+would add live security events.
+
+Review `role.migrate` in the audit log for unmapped access. Trellis retires
+standalone built-in permissions on users and service accounts and removes
+individual preapprovals from external apps. Check `grant.retire` and
+`client.migrate` and assign the appropriate roles explicitly.
+
+For a service moving from permissions to roles, update its IDL and callers,
+have an operator force-replace the API, then grant the new roles and
+review affected deployments. Even a role named like an old group needs
+a fresh grant.
 
 ## Managing users and access in Console
 
@@ -295,11 +318,12 @@ password; completing the flow does, and revokes their existing login sessions.
 Identity-link flows also target the selected user. Removing a sign-in method
 cannot remove the last method or bypass protected-administrator safeguards.
 
-The access section assigns direct capability grants and roles. A role grants
-its capabilities for as long as the user holds it, so changing a role changes
-every member's access. Platform privileges are separate and never imply
-application capabilities. Service and device access belongs to their
-deployment; changing it can affect other instances in that deployment.
+Under **Roles & Access**, choose **Add roles**. Search by role or API, expand
+a custom role to review what it includes, and use **Selected** to check the
+list before saving. Changing a custom role updates access for every member.
+Removing one assignment leaves access supplied by another role intact.
+Service and device access belongs to the deployment and can affect all its
+instances.
 
 End a session to revoke that login. Disconnect a connection to terminate a
 physical connection; these are distinct actions.
@@ -356,7 +380,9 @@ It never derives authority from subject strings or the redundant session key.
 
 ### User directory
 
-Request `trellis.auth.v1:users.read` to search active profiles through the generated
+For a sharing picker, request **Directory reader** with
+`use auth { role directoryReader; }` and assign that role to the people who
+can share. This gives read-only access to all active profiles through the generated
 `Users.List` and `Users.Get` actions. Consent covers names, email and photos.
 Responses identify users by immutable `principalId`; display names and emails
 are not unique and never grant access to application-owned objects.

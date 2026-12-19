@@ -103,27 +103,16 @@ test("system messages are put plainly", () => {
   );
 });
 
-test("capabilities group by API area", async () => {
-  const { capabilityArea, groupByArea } = await import("./capability_areas.ts");
+test("an API role and a legacy grant have readable names", async () => {
+  const { capabilityArea } = await import("./capability_areas.ts");
   assert.deepEqual(capabilityArea("trellis.auth.v1:users.edit"), {
     id: "trellis.auth.v1:users",
     title: "Users",
     api: "Auth",
   });
   assert.deepEqual(capabilityArea("trellis.auth.v1:account").title, "Account");
-  const groups = groupByArea(
-    [
-      "trellis.auth.v1:users.edit",
-      "trellis.auth.v1:users.read",
-      "trellis.events.v1:deadLetters.read",
-    ],
-    (id) => id,
-  );
-  assert.deepEqual(
-    groups.map((group) => [group.title, group.items.length]),
-    [
-      ["Dead letters", 1],
-      ["Users", 2],
-    ],
+  assert.equal(
+    capabilityArea("trellis.auth.v1:securityAuditor").title,
+    "Security auditor",
   );
 });

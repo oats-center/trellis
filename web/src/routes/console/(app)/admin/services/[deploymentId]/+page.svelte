@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DeploymentRoles from "$lib/components/DeploymentRoles.svelte";
   import { isErr } from "@oatscenter/result";
   import { watchLive } from "@oatscenter/trellis";
   import { formatDate, humanizeName } from "$lib/format";
@@ -47,6 +48,7 @@
   type Running = Health["instances"][number];
   type ServiceTab =
     | "overview"
+    | "roles"
     | "instances"
     | "settings"
     | "enrollment"
@@ -74,6 +76,7 @@
     const raw =
       page.url.searchParams.get("tab") ||
       page.url.hash.replace(/^#/, "").toLowerCase();
+    if (raw === "roles") return "roles";
     if (raw === "overview") return "overview";
     if (raw === "instances") return "instances";
     if (raw === "settings" && canSeeSettings) return "settings";
@@ -816,6 +819,13 @@
           >{current.length}</span
         >
       </button>
+      <button
+        type="button"
+        role="tab"
+        class={["tab gap-2", activeTab === "roles" && "tab-active"]}
+        aria-selected={activeTab === "roles"}
+        onclick={() => selectTab("roles")}>Roles &amp; access</button
+      >
       {#if canSeeSettings}
         <button
           type="button"
@@ -974,6 +984,10 @@
         />{/if}
     {/if}
 
+    {#if activeTab === "roles"}<DeploymentRoles
+        roles={deployment.roles}
+        state={deployment.state}
+      />{/if}
     {#if activeTab === "instances"}
       <section class="trellis-section" aria-labelledby="instances-title">
         <div

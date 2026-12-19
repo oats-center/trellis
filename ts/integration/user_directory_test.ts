@@ -170,7 +170,7 @@ test(
 
       const grants = await runtime.callAdminRpc("authCapabilityGrantsList", {
         principalId: aliceId,
-        capabilityId: "trellis.auth.v1:users.read",
+        capabilityId: "trellis.auth.v1:directoryReader",
       });
       assert.equal(grants.items.length, 1);
       await runtime.callAdminRpc("authCapabilityGrantsRevoke", {

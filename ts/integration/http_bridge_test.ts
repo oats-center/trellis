@@ -14,7 +14,10 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { queryPostgresJson } from "../packages/trellis-testkit/src/postgres.ts";
 import { liveConnections, withTrellisRuntime } from "./_support/runtime.ts";
-import { participants as bridge } from "../../integration/fixtures/http-provider/packages/http-provider/index.js";
+import {
+  apps as tools,
+  participants as bridge,
+} from "../../integration/fixtures/http-provider/packages/http-provider/index.js";
 
 const idempotency = () => newId("idempotencyKey");
 
@@ -372,6 +375,58 @@ test("a published HTTP client reaches a native provider and keeps Operation owne
         idempotencyKey: idempotency(),
       });
       assert(machine.secret);
+      // A key can use an included role independently, or the complete role
+      // with one approval. Exercise both through the actual HTTPS listener.
+      const { accountId: operator } = await runtime.callAdminRpc(
+        "authServiceAccountsCreate",
+        {
+          name: "Operator",
+          idempotencyKey: idempotency(),
+        },
+      );
+      const operatorRole = "localhost/http-provider.runtime.v1:operator";
+      const worker = "localhost/http-provider.runtime.v1:worker";
+      await runtime.callAdminRpc("authCapabilityGrantsGrant", {
+        principalId: operator,
+        capabilityId: operatorRole,
+        expectedRevision: 0n,
+        idempotencyKey: idempotency(),
+      });
+      const scope = await runtime.callAdminRpc("authHttpKeysScope", {
+        serviceAccountId: operator,
+      });
+      for (const id of [operatorRole, worker]) {
+        const approval = scope.capabilities.find((c) => c.capabilityId === id);
+        assert(approval);
+        const key = await runtime.callAdminRpc("authHttpKeysIssue", {
+          ...issuance,
+          name: id === operatorRole ? "Full" : "Work only",
+          serviceAccountId: operator,
+          approvals: [approval],
+          idempotencyKey: idempotency(),
+        });
+        assert(key.secret);
+        assert.equal(
+          (await exchange(path, key.secret)).status,
+          id === operatorRole ? 200 : 403,
+        );
+      }
+      // The same principal is entitled to both roles. A native caller
+      // gets Echo only when it also asked for and received Operator.
+      for (const approved of [false, true]) {
+        const client = await runtime.connectClient({
+          name: approved ? "partner-operator" : "partner-worker",
+          contract: tools.PartnerTool.request,
+          approvedCapabilities: approved ? [worker, operatorRole] : [worker],
+        });
+        assert.equal(
+          client.availability().capabilities[operatorRole],
+          approved,
+        );
+        const result = await client.echo({ value: "answer" });
+        if (approved) assert.equal(result.orThrow().value, "answer");
+        else assert(result.isErr());
+      }
       const fixture = new URL(
         "../../integration/fixtures/http-provider/",
         import.meta.url,
@@ -414,6 +469,11 @@ test("a published HTTP client reaches a native provider and keeps Operation owne
         "authApisReview",
         candidate,
       );
+      // The operator reviews the same role as the key holder, once.
+      assert.deepEqual(
+        change.capabilityChanges.map((item) => item.capabilityId),
+        ["localhost/http-provider.runtime.v1:echo"],
+      );
       const attachment = async () =>
         (await liveConnections(runtime, deploymentId)).find(
           (entry) => entry.instanceId === instanceId,
@@ -430,7 +490,7 @@ test("a published HTTP client reaches a native provider and keeps Operation owne
         idempotencyKey: idempotency(),
       });
       assert.equal((await exchange(path, personal.secret)).status, 403);
-      // This provider also consumes echo.call. Changed consent retires
+      // This provider also consumes the Echo role. Changed consent retires
       // its connection. Wait until it can answer before sending the POST.
       await runtime.waitFor(async () => {
         const current = await attachment();

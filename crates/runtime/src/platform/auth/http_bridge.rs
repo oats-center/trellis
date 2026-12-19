@@ -82,6 +82,7 @@ pub(super) fn register<P: ParticipantDescriptor>(
         store
             .transaction("http.list", |tx| {
                 let (tid, actor, after) = (tid.clone(), actor.clone(), input.after.clone());
+                let describe = input.describe.clone();
                 Box::pin(async move {
                     Store::require_tenant_capability(
                         tx.conn(),
@@ -90,6 +91,82 @@ pub(super) fn register<P: ParticipantDescriptor>(
                         ADMIN.capability_id(),
                     )
                     .await?;
+                    if let Some(target) = describe {
+                        if after.is_some() {
+                            return Err(AuthError::Invalid(
+                                "choose a revision or a page cursor".into(),
+                            ));
+                        }
+                        let id = target.api_id.as_str();
+                        let candidate = installed_graph(
+                            tx.conn(),
+                            &tid,
+                            id,
+                            target.generation.0 .0 as i64,
+                            target.revision.0 .0 as i64,
+                        )
+                        .await?
+                        .ok_or_else(|| AuthError::NotFound(id.into()))?;
+                        let api = candidate
+                            .root_package()
+                            .http_apis()
+                            .values()
+                            .find(|api| api.identity.as_str() == id)
+                            .ok_or(AuthError::Unavailable)?;
+                        let mut routes = Vec::new();
+                        for ((method, path), route) in &api.routes {
+                            let source = candidate.api(&route.api).ok_or(AuthError::Unavailable)?;
+                            let permissions = source
+                                .definition()
+                                .capabilities()
+                                .iter()
+                                .filter(|(_, c)| {
+                                    !c.public && c.allows.iter().any(|s| s.action == route.action)
+                                })
+                                .map(|(id, _)| trellis_idl::role_selection_id(id.as_str()).into())
+                                .collect();
+                            routes.push(AuthHttpRouteInfo {
+                                method: method.to_ascii_uppercase(),
+                                path: path.clone(),
+                                api_id: route.api.to_string().into(),
+                                action: route.action.name.clone(),
+                                anonymous: route.anonymous,
+                                permissions,
+                                extra: Default::default(),
+                            });
+                        }
+                        let mut hooks = Vec::new();
+                        for (name, hook) in &api.hooks {
+                            let source = candidate.api(&hook.api).ok_or(AuthError::Unavailable)?;
+                            let permissions = source
+                                .definition()
+                                .capabilities()
+                                .iter()
+                                .filter(|(_, c)| hook.customer && c.hooks.contains(&hook.name))
+                                .map(|(id, _)| trellis_idl::role_selection_id(id.as_str()).into())
+                                .collect();
+                            hooks.push(AuthHttpHookInfo {
+                                name: name.clone(),
+                                api_id: hook.api.to_string().into(),
+                                target: hook.name.clone(),
+                                customer: hook.customer,
+                                permissions,
+                                extra: Default::default(),
+                            });
+                        }
+                        return Ok(AuthHttpListResponse {
+                            installations: Vec::new(),
+                            next: None,
+                            declaration: Some(AuthHttpDeclaration {
+                                title: api.title.clone(),
+                                description: api.description.clone(),
+                                routes,
+                                hooks,
+                                extra: Default::default(),
+                            }),
+                            extra: Default::default(),
+                        });
+                    }
                     let mut installations = installations(
                         tx.conn(),
                         &tid,
@@ -106,6 +183,7 @@ pub(super) fn register<P: ParticipantDescriptor>(
                     Ok(AuthHttpListResponse {
                         installations,
                         next,
+                        declaration: None,
                         extra: Default::default(),
                     })
                 })
@@ -178,6 +256,29 @@ async fn installations(
 
 fn graph(evidence: &PackageEvidence) -> Result<Arc<PackageGraph>, AuthError> {
     compile_evidence(evidence.clone()).map_err(|e| AuthError::Invalid(e.to_string()))
+}
+
+// Inspect and publish the same immutable declaration. Never resolve a newer
+// revision implicitly if the caller is looking at a pinned path.
+async fn installed_graph(
+    conn: &mut PgConnection,
+    tid: &str,
+    id: &str,
+    generation: i64,
+    revision: i64,
+) -> Result<Option<Arc<PackageGraph>>, AuthError> {
+    let evidence: Option<String> = sqlx::query_scalar(
+        "SELECT evidence FROM trellis_platform.http_revisions r
+         JOIN trellis_platform.http_apis USING(tenant_id,api_id,generation)
+         WHERE tenant_id=$1 AND api_id=$2 AND generation=$3 AND r.revision=$4 AND NOT retired",
+    )
+    .bind(tid)
+    .bind(id)
+    .bind(generation)
+    .bind(revision)
+    .fetch_optional(conn)
+    .await?;
+    evidence.map(|value| graph(&decode(&value)?)).transpose()
 }
 
 async fn review(
@@ -395,18 +496,9 @@ impl Change {
                         "expected a lowercase mount segment and exact HTTP origins".into(),
                     ));
                 }
-                let evidence: String = sqlx::query_scalar("SELECT evidence FROM trellis_platform.http_revisions JOIN trellis_platform.http_apis USING(tenant_id,api_id,
-                       generation)
-                     WHERE tenant_id=$1 AND api_id=$2 AND generation=$3 AND http_revisions.revision=$4
-                       AND NOT retired")
-                    .bind(tid)
-                    .bind(&id)
-                    .bind(g)
-                    .bind(revision)
-                    .fetch_optional(&mut *conn)
+                let candidate = installed_graph(conn, tid, &id, g, revision)
                     .await?
                     .ok_or_else(conflict)?;
-                let candidate = graph(&decode(&evidence)?)?;
                 let (anonymous, projections) =
                     verify_publication(conn, tid, &id, &candidate).await?;
                 let (mount, version, query) = match (i.mount_id, i.expected_version) {

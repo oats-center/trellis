@@ -62,7 +62,9 @@ export const routeTitles = {
   "/admin/roles/new": "New Role",
   "/admin/clients": "Apps",
   "/admin/apis": "APIs",
-  "/admin/http": "HTTP access",
+  "/admin/http": "HTTP APIs",
+  "/admin/service-accounts": "Service accounts",
+  "/profile/keys": "Personal API keys",
   "/admin/sign-in": "Sign-in",
   "/admin/sign-in/appearance": "Sign-in",
   "/admin/audit": "Audit",
@@ -211,6 +213,22 @@ const navSections: NavSection[] = [
         requires: ADMIN_ONLY,
       },
       {
+        href: "/admin/service-accounts",
+        label: "Service accounts",
+        icon: "key",
+        keywords: "machine automation API keys grants integrations",
+        requires: [
+          {
+            permission: {
+              api: apis.auth.API.identity,
+              surface: "rpc",
+              name: "ServiceAccounts.List",
+              action: "call",
+            },
+          },
+        ],
+      },
+      {
         href: "/admin/devices",
         label: "Devices",
         icon: "laptop",
@@ -233,17 +251,12 @@ const navSections: NavSection[] = [
       },
       {
         href: "/admin/http",
-        label: "HTTP access",
-        icon: "key",
-        keywords: "webhooks subscriptions keys integrations service accounts",
+        label: "HTTP APIs",
+        icon: "globe",
+        keywords: "webhooks subscriptions routes paths publish endpoints IDL",
         requires: [
           {
-            anyPermission: [
-              "HttpKeys.List",
-              "HttpApis.List",
-              "HttpHooks.List",
-              "ServiceAccounts.List",
-            ].map((name) => ({
+            anyPermission: ["HttpApis.List", "HttpHooks.List"].map((name) => ({
               api: apis.auth.API.identity,
               surface: "rpc" as const,
               name,
@@ -338,6 +351,22 @@ const navSections: NavSection[] = [
     items: [
       { href: "/profile", label: "Account", icon: "settings" },
       {
+        href: "/profile/keys",
+        label: "Personal API keys",
+        icon: "key",
+        keywords: "HTTP credentials tokens",
+        requires: [
+          {
+            permission: {
+              api: apis.auth.API.identity,
+              surface: "rpc",
+              name: "HttpKeys.List",
+              action: "call",
+            },
+          },
+        ],
+      },
+      {
         href: "/profile/apps",
         label: "Your apps",
         icon: "plug",
@@ -379,9 +408,13 @@ const ADMINISTRATIVE_CAPABILITIES: ReadonlySet<string> = new Set([
   "trellis.auth.v1:apis.forceReplace",
   "trellis.auth.v1:clients.manage",
   "trellis.auth.v1:platform.manage",
+  "trellis.auth.v1:config.read",
+  "trellis.auth.v1:config.manage",
+  "trellis.auth.v1:config.manageSecrets",
+  "trellis.auth.v1:resources.inspectData",
 ]);
 
-/** Whether a capability is one of the seven administrative capabilities. */
+/** Whether a capability is an administrative action. */
 export function isAdministrativeCapability(capabilityId: string): boolean {
   return ADMINISTRATIVE_CAPABILITIES.has(capabilityId);
 }

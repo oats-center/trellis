@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DeploymentRoles from "$lib/components/DeploymentRoles.svelte";
   import { humanizeName } from "$lib/format";
   import { page } from "$app/state";
   import { apis } from "$lib/trellis-apis";
@@ -67,9 +68,10 @@
       >{/snippet}</PageToolbar
   >
   {#if error}<Notice variant="error">{error}</Notice>{/if}
-  {#if loading}<LoadingState
-      label="Loading device type"
-    />{:else if deployment && canPerform(authority.authority, "configGet")}
-    <ParticipantSettings deploymentId={deployment.deploymentId} />
+  {#if loading}<LoadingState label="Loading device type" />{:else if deployment}
+    <DeploymentRoles roles={deployment.roles} state={deployment.state} />
+    {#if canPerform(authority.authority, "configGet")}<ParticipantSettings
+        deploymentId={deployment.deploymentId}
+      />{/if}
   {/if}
 </section>

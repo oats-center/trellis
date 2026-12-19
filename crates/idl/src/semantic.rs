@@ -522,6 +522,13 @@ impl ApiDefinition {
         &self.capabilities
     }
 
+    /// Whether this API uses role declarations with private dispatch members.
+    pub fn uses_roles(&self) -> bool {
+        self.capabilities
+            .keys()
+            .any(|id| role_member_name(id.as_str()).is_some())
+    }
+
     /// Return the developer-defined capability groups.
     pub fn groups(&self) -> &BTreeMap<CapabilityId, CapabilityGroupDefinition> {
         &self.groups
@@ -711,6 +718,20 @@ pub fn split_capability_id(id: &str) -> Option<(String, &str)> {
 /// The contract-local name of a capability ID.
 pub fn capability_name(id: &str) -> &str {
     split_capability_id(id).map_or(id, |(_, name)| name)
+}
+
+/// Return the declaring API role of a compiler-owned action member.
+/// Members participate in dispatch and signed authority, never in selections.
+pub fn role_member_name(id: &str) -> Option<&str> {
+    let (_, name) = id.rsplit_once(':')?;
+    // The leading dot cannot occur in an authored v1 capability name.
+    name.strip_prefix(".role.")
+}
+
+/// Project a dispatch member back to the public selection ID of its API role.
+/// Legacy capability IDs and public role names are already selection IDs.
+pub fn role_selection_id(id: &str) -> String {
+    id.replacen(":.role.", ":", 1)
 }
 
 /// A selected action and direction.

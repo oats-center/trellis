@@ -4,8 +4,8 @@ root = "localhost/partner-http"
 [[packages]]
 id = "localhost/acme-orders"
 version = "1.0.0"
-digest = "LP_rx3y9Y4DT8L0eHim5kJUKkFYW-vIoxlSspln4GJA"
-distribution-digest = "sha256:d36928ea6cf2e5b301b65ac33fee4d900d41444e7e5b24e186dfc075449a6cb6"
+digest = "i0EoKULU2XttdpIsrOjrAgzb-oKFGIKo204QyheNBSY"
+distribution-digest = "sha256:865a7d396ed4351cb9513d746d461eb04f08d8e090d8e2e532631bc738a44836"
 dependencies = []
 
 [packages.source]
@@ -15,8 +15,8 @@ path = "../../../docs/examples/orders"
 [[packages]]
 id = "localhost/http-provider"
 version = "1.0.0"
-digest = "LbY272GheNjG0si8RicObylCmxSLfPUBfbIu7w-Wy7U"
-distribution-digest = "sha256:03ae5fa3edf509c5f382430d450228a18080784b9f1713862d9643b728dcd571"
+digest = "w0YfW99Yh7VIa1hzEvDLBFmMcFAlopBAyUS8rJuGRe0"
+distribution-digest = "sha256:46d59bf11af0459cf18648b3f57b9eae056fc8e786034bfdb6aab90ef2b7710f"
 dependencies = []
 
 [packages.source]
@@ -26,18 +26,18 @@ path = "../http-provider"
 [[packages]]
 id = "localhost/partner-http"
 version = "1.0.0"
-digest = "xwR_w_V7urqJi2XS0QlR6tfweIGnJ_y1ZFQzDl38PQg"
-distribution-digest = "sha256:c8abc2787415ab34e0512e98ee9a700414bafe609da2bfdb2dcf8c9bd030373c"
+digest = "g24g8DIBXDX9E_C7Glmwv_tngHKnpCFG-7b8yNkyQYA"
+distribution-digest = "sha256:509e13093562825337df113b9ee7c0389286df16e766ef7c1e740bb7c35a8d3f"
 
 [[packages.dependencies]]
 id = "localhost/acme-orders"
 version = "1.0.0"
-digest = "LP_rx3y9Y4DT8L0eHim5kJUKkFYW-vIoxlSspln4GJA"
+digest = "i0EoKULU2XttdpIsrOjrAgzb-oKFGIKo204QyheNBSY"
 
 [[packages.dependencies]]
 id = "localhost/http-provider"
 version = "1.0.0"
-digest = "LbY272GheNjG0si8RicObylCmxSLfPUBfbIu7w-Wy7U"
+digest = "w0YfW99Yh7VIa1hzEvDLBFmMcFAlopBAyUS8rJuGRe0"
 
 [packages.source]
 kind = "path"

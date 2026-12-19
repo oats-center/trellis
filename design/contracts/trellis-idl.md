@@ -91,8 +91,8 @@ api orders@v1 {
   title "Orders";
   description "Order creation.";
   rpc Create { input CreateOrderRequest; output CreateOrderResponse; }
-  capabilities {
-    capability create {
+  roles {
+    role creator {
       title "Create orders";
       description "Create an order for a customer.";
       grants "New orders enter the customer's workflow.";
@@ -102,7 +102,7 @@ api orders@v1 {
 }
 
 service OrdersService { implements orders; }
-app OrdersCaller { use orders { required capability create; } }
+app OrdersCaller { use orders { required role creator; } }
 ```
 
 The authored API lineage token (`orders`) is lowercase alphanumeric and is used
@@ -111,7 +111,7 @@ may use PascalCase names such as `Orders`.
 
 API bodies contain title, description, optional human version, named RPC,
 Operation, Event, and Live declarations, API-scoped named errors, and one
-capabilities block. Action names are exact unquoted identifiers or dot paths.
+roles block. Action names are exact unquoted identifiers or dot paths.
 Inputs, outputs, progress, events, and error payloads reference top-level types.
 Error payloads must resolve to a model and cannot declare the reserved Trellis
 error envelope fields (`id`, `type`, `message`, `context`, `traceId`).
@@ -176,8 +176,8 @@ it signs in with OAuth Device Code through `NativeOAuthClient` and connects with
 capabilities, consent, State and `config` behave the same.
 
 ```trellis
-app OrdersWeb { use orders { required capability orders.read; } }
-agent OrdersTool { use orders { required capability orders.create; } }
+app OrdersWeb { use orders { required role viewer; } }
+agent OrdersTool { use orders { required role creator; } }
 ```
 
 The kind is part of the request's canonical source (`app` or `agent`), so it
@@ -191,7 +191,47 @@ declaration. `native app X` is not a declaration; the parser points at `agent`.
 A device may contain one named `app` or `agent` companion request. Only
 service/device participants implement APIs.
 
-`use Api;` selects nothing. A use body selects whole capabilities:
+### API roles
+
+An API declares one `roles` block. Each `role` has a unique identifier, title,
+description and a nonempty set of actions or included roles. An optional
+`grants` statement supplies the consent wording. It defaults to the description.
+The reserved `public` declaration is distinct from assignable roles.
+
+```trellis
+roles {
+  role viewer { title "Viewer"; description "See orders."; allows { rpc Get; } }
+  role editor {
+    title "Editor";
+    description "See and change orders.";
+    includes viewer;
+    allows { rpc Update; }
+  }
+}
+```
+
+In a `use` block, `required role viewer;` gates readiness and `role editor;`
+is optional. Services, devices, apps and agents select roles by name. A
+role can include others from the same API. Includes are resolved in dependency
+order, deduplicating shared descendants and rejecting cycles. An editor can
+fulfil a viewer request. A viewer request selects only viewer actions.
+
+The compiler lowers the role to a v1 group with the role's public name.
+A private member named `.role.<name>` carries the complete set of actions so an
+HTTP key can approve the role as a unit. The group also holds each inherited
+member so that a caller can delegate a narrower role. Participant selections, administrative grants,
+custom roles and OAuth approval target the public role. Signed authority
+uses the existing action and capability machinery. Canonical API source preserves the role declarations.
+Installation-defined custom roles bundle selections across APIs.
+
+### Previously published contracts
+
+The existing `capabilities` block and its selections remain supported for
+published packages. An API cannot mix the two declaration blocks.
+Switching a protected API to roles requires force replacement even if its
+actions stay identical. Old group names receive fresh identities and app
+preapprovals for retired names are cleared.
+`use Api;` selects nothing. A legacy use body selects whole capabilities:
 `required capability read;` is required; `capability export;` is optional.
 Duplicate requests normalize deterministically, and required wins over optional.
 Unknown authored capability references are compile errors. Generated callable

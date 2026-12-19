@@ -306,7 +306,11 @@
           <ul class="groups">
             {#each section.groups as group (group.key)}
               {@const state = groupState(group)}
-              {@const open = expanded.includes(group.key)}
+              {@const singleRole =
+                group.choices.length === 1 &&
+                group.choices[0]?.id === group.key &&
+                !group.choices[0].members.length}
+              {@const open = !singleRole && expanded.includes(group.key)}
               {@const choosable = group.choices.some(
                 (choice) => !choice.required && choice.available,
               )}
@@ -321,7 +325,10 @@
                 <div class="group-head">
                   <input
                     type="checkbox"
-                    aria-label={`Allow all: ${group.label}`}
+                    id={`access-${group.key}`}
+                    aria-label={singleRole
+                      ? group.label
+                      : `Allow all: ${group.label}`}
                     checked={granted > 0 && state === "all"}
                     use:indeterminate={state === "some" ||
                       (!choosable &&
@@ -331,25 +338,35 @@
                     onchange={(event) =>
                       setGroup(group, event.currentTarget.checked)}
                   />
-                  <button
-                    type="button"
-                    class="group-toggle"
-                    aria-expanded={open}
-                    onclick={() =>
-                      (expanded = open
-                        ? expanded.filter((key) => key !== group.key)
-                        : [...expanded, group.key])}
-                  >
-                    <span class="group-name"
-                      >{group.label}{#if group.description}<span
-                          class="group-desc">{group.description}</span
-                        >{/if}</span
+                  {#if singleRole}
+                    <label class="group-toggle" for={`access-${group.key}`}>
+                      <span class="group-name"
+                        >{group.label}<span class="group-desc"
+                          >{group.choices[0]?.description}</span
+                        ></span
+                      >
+                    </label>
+                  {:else}
+                    <button
+                      type="button"
+                      class="group-toggle"
+                      aria-expanded={open}
+                      onclick={() =>
+                        (expanded = open
+                          ? expanded.filter((key) => key !== group.key)
+                          : [...expanded, group.key])}
                     >
-                    <span class="count"
-                      >{granted} of {group.choices.length}</span
-                    >
-                    <span class="chevron" aria-hidden="true"></span>
-                  </button>
+                      <span class="group-name"
+                        >{group.label}{#if group.description}<span
+                            class="group-desc">{group.description}</span
+                          >{/if}</span
+                      >
+                      <span class="count"
+                        >{granted} of {group.choices.length}</span
+                      >
+                      <span class="chevron" aria-hidden="true"></span>
+                    </button>
+                  {/if}
                 </div>
                 {#if open}
                   <ul class="choices">

@@ -276,9 +276,8 @@
                   >
                 </span>
                 <span class="hidden text-xs text-base-content/55 sm:block"
-                  >{api.capabilities.filter(
-                    (item) => item.kind === "capability",
-                  ).length} permissions · installed {formatDate(
+                  >{api.capabilities.filter((item) => item.kind === "group")
+                    .length} API roles · installed {formatDate(
                     api.acceptedAt,
                   )}</span
                 >
@@ -359,7 +358,7 @@
             {/if}
             {#if review.capabilityChanges.length > 0}
               <div>
-                <h3 class="font-medium">Permission changes</h3>
+                <h3 class="font-medium">Role changes</h3>
                 <ul class="mt-1 space-y-0.5">
                   {#each review.capabilityChanges as change (change.capabilityId)}
                     <li>
@@ -367,7 +366,7 @@
                       <span class="text-base-content/65"
                         >· {change.description === "Removed"
                           ? "removed"
-                          : "meaning changed; users will be asked again"}</span
+                          : "meaning changed, users will be asked again"}</span
                       >
                     </li>
                   {/each}

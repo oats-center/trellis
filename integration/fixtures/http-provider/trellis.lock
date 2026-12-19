@@ -4,8 +4,8 @@ root = "localhost/http-provider"
 [[packages]]
 id = "localhost/http-provider"
 version = "1.0.0"
-digest = "LbY272GheNjG0si8RicObylCmxSLfPUBfbIu7w-Wy7U"
-distribution-digest = "sha256:03ae5fa3edf509c5f382430d450228a18080784b9f1713862d9643b728dcd571"
+digest = "w0YfW99Yh7VIa1hzEvDLBFmMcFAlopBAyUS8rJuGRe0"
+distribution-digest = "sha256:46d59bf11af0459cf18648b3f57b9eae056fc8e786034bfdb6aab90ef2b7710f"
 dependencies = []
 
 [packages.source]

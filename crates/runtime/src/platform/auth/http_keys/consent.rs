@@ -104,7 +104,7 @@ impl Manager {
                     .bind(generation).bind(consent).bind(&self.actor).execute(&mut *conn).await?;
             }
             records.push(serde_json::from_value(json!({
-                "ownerId":owner,"recordId":id,"capabilityId":cap,"selection":selection,
+                "ownerId":owner,"recordId":id,"capabilityId":trellis_idl::role_selection_id(cap),"selection":selection,
                 "approved":r.try_get::<String,_>("grants")?,"proposed":r.try_get::<String,_>("proposed")?
             }))?);
             id.clone_into(&mut previous);

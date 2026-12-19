@@ -43,6 +43,7 @@ export function capabilityLabel(
   const area = capabilityArea(capabilityId);
   // Everything after the area is the action, which may itself be dotted.
   const local = capabilityId.slice(capabilityId.indexOf(":") + 1);
+  if (!local.includes(".")) return `${area.title} (${area.api})`;
   const action = local.slice(local.indexOf(".") + 1);
   return `${area.title}: ${sentenceName(action).toLowerCase()} (${area.api})`;
 }
@@ -106,7 +107,7 @@ function byKind(resources: readonly Resource[]): Map<string, number> {
 }
 
 /**
- * One line for a table cell, such as "+2 permissions, +1 key-value store,
+ * One line for a table cell, such as "+2 roles, +1 key-value store,
  * offers 1 API". Empty when the update changed no access, storage, or API.
  */
 export function summarizeUpdateChanges(changes: UpdateChanges): string[] {
@@ -116,7 +117,7 @@ export function summarizeUpdateChanges(changes: UpdateChanges): string[] {
     return counted(count, noun.toLowerCase());
   };
   if (changes.addedCapabilities.length)
-    parts.push(`+${counted(changes.addedCapabilities.length, "permission")}`);
+    parts.push(`+${counted(changes.addedCapabilities.length, "role")}`);
   for (const [kind, count] of byKind([
     ...changes.addedResources,
     ...changes.reattachedResources,
@@ -125,7 +126,7 @@ export function summarizeUpdateChanges(changes: UpdateChanges): string[] {
   if (changes.changedResources.length)
     parts.push(`${counted(changes.changedResources.length, "store")} enlarged`);
   if (changes.removedCapabilities.length)
-    parts.push(`−${counted(changes.removedCapabilities.length, "permission")}`);
+    parts.push(`−${counted(changes.removedCapabilities.length, "role")}`);
   for (const [kind, count] of byKind(changes.removedResources))
     parts.push(`−${resource(kind, count)}`);
   if (changes.addedApis.length)

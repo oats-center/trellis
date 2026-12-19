@@ -653,5 +653,38 @@ api jobs@v1 {
       capability schedules.read;
       capability schedules.manage;
     }
+    group viewer {
+      title "Job viewer";
+      description "Track jobs, schedules and worker activity. Inspect job history and failed runs.";
+      grants "Can read job details, history, schedules, metrics and dead letters.";
+      capability jobs.query;
+      capability jobs.inspect;
+      capability jobs.findByKey;
+      capability services.list;
+      capability summary.read;
+      capability metrics.read;
+      capability jobs.observe;
+      capability history.read;
+      capability deadLetters.read;
+      capability schedules.read;
+    }
+    group responder {
+      title "Job responder";
+      description "Investigate failed runs, cancel stuck jobs, retry jobs and replay dead letters.";
+      grants "Can inspect jobs and schedules, cancel jobs and rerun work that may repeat its effects.";
+      capability jobs.query;
+      capability jobs.inspect;
+      capability jobs.findByKey;
+      capability services.list;
+      capability summary.read;
+      capability metrics.read;
+      capability jobs.observe;
+      capability history.read;
+      capability deadLetters.read;
+      capability schedules.read;
+      capability jobs.cancel;
+      capability jobs.retry;
+      capability deadLetters.replay;
+    }
   }
 }

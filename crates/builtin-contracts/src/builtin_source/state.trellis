@@ -78,5 +78,26 @@ api state@v1 {
       grants "Can remove saved data.";
       allows { rpc Delete; }
     }
+    group viewer {
+      title "State viewer";
+      description "Read saved state and follow changes as they happen.";
+      grants "Can read and watch saved values.";
+      capability values.read;
+    }
+    group editor {
+      title "State editor";
+      description "Read and update saved state without deleting entries.";
+      grants "Can watch, read and write saved values.";
+      capability values.read;
+      capability values.write;
+    }
+    group custodian {
+      title "State custodian";
+      description "Maintain saved state, including removing obsolete entries.";
+      grants "Can watch, read, write and delete saved values.";
+      capability values.read;
+      capability values.write;
+      capability values.delete;
+    }
   }
 }

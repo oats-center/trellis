@@ -506,5 +506,13 @@ api health@v1 {
       capability summary.read;
       capability metrics.read;
     }
+    group overview {
+      title "Status viewer";
+      description "Follow overall service health and metrics on a status dashboard.";
+      grants "Can see health summaries, metrics and status changes.";
+      capability summary.read;
+      capability metrics.read;
+      capability status.observe;
+    }
   }
 }

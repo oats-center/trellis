@@ -39,8 +39,8 @@ test(
             "create",
             "--title",
             "Readers",
-            "--capability",
-            "trellis.auth.v1:users.read",
+            "--api-role",
+            "trellis.auth.v1:directoryReader",
             "--new-users",
           );
           const createUser = async () =>
@@ -59,7 +59,7 @@ test(
             renamed.role.capabilities.map(
               (capability: { capabilityId: string }) => capability.capabilityId,
             ),
-            ["trellis.auth.v1:users.read"],
+            ["trellis.auth.v1:directoryReader"],
           );
           const after = await createUser();
           const readers = await run("roles", "show", role.roleId);
@@ -94,7 +94,7 @@ test(
           await put({
             roleId: role.roleId,
             title: "Directory readers",
-            capabilityIds: ["trellis.auth.v1:users.read"],
+            capabilityIds: ["trellis.auth.v1:directoryReader"],
           });
           await runtime.callAdminRpc(
             "authRoleAssignmentsAssign",

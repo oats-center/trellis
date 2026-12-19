@@ -2960,9 +2960,11 @@ fn render_availability_for(
                 capabilities.insert(capability);
                 if definition.groups().contains_key(capability) {
                     for member in definition.members(capability).unwrap_or_default() {
-                        if selection.actions.iter().any(|selected| {
-                            definition.capabilities()[member].allows.contains(selected)
-                        }) {
+                        if trellis_idl::role_member_name(member.as_str()).is_none()
+                            && selection.actions.iter().any(|selected| {
+                                definition.capabilities()[member].allows.contains(selected)
+                            })
+                        {
                             capabilities.insert(member);
                         }
                     }

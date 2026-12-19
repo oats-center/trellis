@@ -54,8 +54,8 @@ api orders@v1 {
   description "Orders for customers.";
   rpc Create { input CreateOrderRequest; output CreateOrderResponse; }
   rpc Get { input GetOrderRequest; output CreateOrderResponse; }
-  capabilities {
-    capability orders.create {
+  roles {
+    role creator {
       title "Create orders";
       description "Create and read orders.";
       grants "The caller may create and read customer orders.";
@@ -65,8 +65,8 @@ api orders@v1 {
 }
 
 service OrdersService { implements orders; }
-agent OrdersCaller { use orders { required capability orders.create; } }
-device InspectionDevice { use orders { required capability orders.create; } }
+agent OrdersCaller { use orders { required role creator; } }
+device InspectionDevice { use orders { required role creator; } }
 ```
 
 ```rust

@@ -1177,7 +1177,18 @@ pub(super) async fn portal_inspect(
                 )
                 .await
                 .is_ok();
+                let roles = if can_decide {
+                    super::super::rpc_deployments::read_deployment(
+                        tx.conn(),
+                        &current.deployment_id.to_string(),
+                    )
+                    .await?
+                    .roles
+                } else {
+                    None
+                };
                 Ok(json!({
+                    "roles": roles,
                     "reviewId": review_id,
                     "state": current.state,
                     "revision": current.revision.to_string(),

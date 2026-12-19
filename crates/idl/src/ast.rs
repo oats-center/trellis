@@ -137,7 +137,7 @@ pub(crate) struct Capability {
     pub span: Range<usize>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Selection {
     pub direction: String,
     pub kind: String,

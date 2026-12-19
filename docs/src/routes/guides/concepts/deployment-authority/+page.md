@@ -10,31 +10,33 @@ session authority. No stored per-participant record grants access by itself.
 
 Creating or applying a deployment installs an immutable participant revision
 from verified source-package evidence and the participant's exact lexical path.
-An installed revision defines what may be selected; it does not grant anything.
+A revision declares the roles a participant can request. The Console shows
+them under **Roles & access** before installation and on the service or device
+type. Provisioning grants each new instance both required and optional roles
+from that deployment. The view describes the deployment, so an individual
+instance may have less access after a revocation.
 
 ## Accepted APIs
 
 One accepted definition exists per API major. `Auth.Apis.Review` authenticates
-package evidence and computes compatibility and capability changes;
+package evidence and reports compatibility and role changes.
 `Auth.Apis.Accept` commits the reviewed definition with any accompanying policy
 edits. Request verification uses the exact accepted catalog the caller's
 authority references.
 
 ## Effective authority
 
-For users and the applications they sign in to:
+For a signed-in app, Trellis checks each requested API role against the
+user's current access and the consent applicable to that app. Access can
+come from direct assignments, custom roles and current OIDC group mappings.
+An app approved for a narrower role receives only the actions of that role.
+An administrator can preapprove roles for an app. Preapproval does not give
+users access they lack. Installation settings can also restrict administrative
+access to registered clients and require a separate confirmation.
 
-```text
-role, direct, and fresh OIDC entitlements
-  intersect the application's requested capabilities
-  intersect the OAuth grant's approved capabilities and consent revisions
-```
-
-For services and devices, authority is bounded by the deployed participant's
-selected capabilities and usable resource commitments. Platform privileges
-(`principals.manage`, `roles.manage`, `apis.accept`, `apis.forceReplace`,
-`clients.manage`, `privileges.manage`) are a separate finite set, delegated to
-registered clients only through explicit consent.
+For services and devices, Trellis checks the deployment's approved roles,
+the instance's current grants and the resources it can use. Review the
+additional access requested by a service update before approving it.
 
 NATS subjects, API packages, resource names, and client-provided artifacts never
 add authority.
@@ -42,9 +44,9 @@ add authority.
 ## Deployments and resources
 
 `Auth.Deployments.Create` and `Auth.Deployments.Apply` install the participant
-revision and create or adopt declared resource bindings. Required missing
-evidence prevents authority issuance; unavailable optional evidence removes only
-the affected optional capabilities.
+revision and create or adopt declared resource bindings. A missing required
+role prevents the instance from connecting. If an optional role becomes
+unavailable, the instance can still connect with its remaining access.
 
 Services receive typed resource handles from `TrellisService.connect(...)`.
 They do not fetch raw bindings or derive physical names.

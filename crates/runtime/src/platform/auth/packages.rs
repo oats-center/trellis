@@ -24,8 +24,8 @@ use trellis_idl::project::{
 use trellis_idl::{PackageEvidence, PackageGraph, ParticipantKind, SourceUnit};
 use trellis_runtime_apis::__types::trellis::{
     AuthDeploymentKind, AuthMissingPackage, AuthName, AuthPackageOrigin, AuthPackageResolveRequest,
-    AuthPackageResolveResponse, AuthPackageSources, AuthRejectedPackage, AuthResolvedPackage,
-    AuthResolvedParticipant, AuthShortName,
+    AuthPackageResolveResponse, AuthPackageSources, AuthParticipantRole, AuthRejectedPackage,
+    AuthResolvedPackage, AuthResolvedParticipant, AuthShortName,
 };
 
 use super::postgres::{decode, AuthError};
@@ -465,7 +465,35 @@ pub(super) fn resolve(
         .participants()
         .values()
         .map(|participant| {
+            let mut roles = Vec::new();
+            for (api_id, selection) in participant.uses() {
+                let api = graph.api(api_id).ok_or(AuthError::Unavailable)?;
+                let definition = api.definition();
+                for (required, ids) in [
+                    (true, &selection.required_capabilities),
+                    (false, &selection.optional_capabilities),
+                ] {
+                    for id in ids {
+                        let (title, description) = if let Some(role) = definition.groups().get(id) {
+                            (&role.title, &role.description)
+                        } else if let Some(legacy) = definition.capabilities().get(id) {
+                            (&legacy.title, &legacy.description)
+                        } else {
+                            return Err(AuthError::Unavailable);
+                        };
+                        roles.push(AuthParticipantRole {
+                            role_id: id.to_string().into(),
+                            title: title.clone(),
+                            description: description.clone(),
+                            required,
+                            available: None,
+                            extra: Default::default(),
+                        });
+                    }
+                }
+            }
             Ok(AuthResolvedParticipant {
+                roles: Some(roles),
                 participant_id: participant.identity().as_str().to_owned(),
                 kind: match participant.kind() {
                     ParticipantKind::Service => AuthDeploymentKind::Service,

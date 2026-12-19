@@ -13,7 +13,7 @@ versions and semantic/distribution digests.
 ## APIs and participants
 
 APIs define RPCs, durable Operations, Events, Live observations, API-scoped errors, and
-capabilities. Participants are services, devices, apps, or agents. A device may
+[API roles](/guides/authoring-contracts). Participants are services, devices, apps, or agents. A device may
 contain one named app or agent companion as its lexical child. The child is
 activated only through its parent device and has a separate user-owned grant,
 login session, authorization context, resources, and connection; parent and
@@ -21,13 +21,12 @@ child authority never merge.
 
 Companion consent is computed from the installed child revision and current
 user authority. Approval repeats the decision digest, installed revision, and
-expected grant revision and may select only the eligible capabilities and
+expected grant revision and may select only the eligible roles and
 resources in that consent. Stale or mismatched approval is rejected.
 
 ## Identity and evidence
 
-Capabilities explain groups of actions for approval but do not directly grant
-authority. Trellis derives exact selected runtime grants from approved scopes,
+An API role names the actions a participant can request. Trellis derives exact selected runtime grants from approved scopes,
 public membership, current ceilings, and usable resource bindings. Concrete
 resource commitments are approvals; desired capacities are only hints.
 

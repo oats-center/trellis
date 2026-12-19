@@ -167,7 +167,7 @@ fn print_service_update(update: &auth_types::AuthServiceUpdate) {
         changes
             .added_capabilities
             .iter()
-            .map(|capability| format!("capability {capability}"))
+            .map(|capability| format!("API role {capability}"))
             .chain(changes.added_resources.iter().map(resource))
             .chain(
                 changes
@@ -202,7 +202,7 @@ fn print_service_update(update: &auth_types::AuthServiceUpdate) {
         changes
             .removed_capabilities
             .iter()
-            .map(|capability| format!("capability {capability}"))
+            .map(|capability| format!("API role {capability}"))
             .chain(
                 changes
                     .removed_resources
@@ -1519,18 +1519,27 @@ fn print_deployment(kind: DeploymentKind, deployment: &Value) {
         .field("Participant", output::field(deployment, "participantId"))
         .field("Revision", output::field(deployment, "revision"))
         .field("Digest", output::field(deployment, "implementationDigest"))
-        .section("Required capabilities")
-        .items(
-            output::list(&deployment["selection"], "requiredCapabilities")
-                .iter()
-                .map(|id| output::field(id, "")),
-        )
-        .section("Optional capabilities")
-        .items(
-            output::list(&deployment["selection"], "optionalCapabilities")
-                .iter()
-                .map(|id| output::field(id, "")),
-        )
+        .section("Roles and access")
+        .items(output::list(deployment, "roles").iter().map(|role| {
+            let requirement = if role["required"] == true {
+                "required"
+            } else {
+                "optional"
+            };
+            let status = if role["available"] == false {
+                "unavailable"
+            } else if deployment["state"] == "enabled" {
+                "granted"
+            } else {
+                "inactive"
+            };
+            format!(
+                "{} ({requirement}, {status})  {}  [{}]",
+                output::field(role, "title"),
+                output::field(role, "description"),
+                output::field(role, "roleId")
+            )
+        }))
         .print();
 }
 

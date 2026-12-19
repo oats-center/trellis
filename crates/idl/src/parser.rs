@@ -537,8 +537,17 @@ impl<'a> Parser<'a> {
                 kind @ ("rpc" | "operation" | "event" | "live") => {
                     api.actions.push(self.action(kind.to_owned())?)
                 }
-                "capabilities" => {
-                    (api.capabilities, api.capability_groups) = self.capabilities()?;
+                "roles" | "capabilities" => {
+                    if api.capabilities_present {
+                        return Err(
+                            self.error_previous("an API has exactly one access declaration")
+                        );
+                    }
+                    (api.capabilities, api.capability_groups) = if member == "roles" {
+                        self.roles()?
+                    } else {
+                        self.capabilities()?
+                    };
                     api.capabilities_present = true;
                 }
                 other => {
@@ -605,6 +614,102 @@ impl<'a> Parser<'a> {
         })
     }
 
+    // Each role has one public selection identity and one private dispatch
+    // member with its complete action set. HTTP keys can therefore approve
+    // one role atomically. Keep the included members too, so that holders
+    // can delegate narrower roles without granting the reverse edge.
+    fn roles(&mut self) -> miette::Result<(Vec<Capability>, Vec<CapabilityGroup>)> {
+        self.token(TokenKind::LBrace)?;
+        let mut actions = Vec::new();
+        let mut roles = BTreeMap::new();
+        let mut dependencies = BTreeMap::new();
+        let mut dependents = BTreeMap::<String, Vec<String>>::new();
+        while !self.at(TokenKind::RBrace) {
+            let start = self.current_span().start;
+            let head = self.word_text()?;
+            if head == "public" {
+                actions.push(self.capability(start, &head, &mut BTreeSet::new())?);
+                continue;
+            }
+            if head != "role" {
+                return Err(self.error_previous("expected 'role' or 'public' in roles"));
+            }
+            let mut includes = BTreeSet::new();
+            let mut role = self.capability(start, &head, &mut includes)?;
+            let name = role.name.clone();
+            if name == "public" || roles.contains_key(&name) {
+                return Err(self.error_previous(format!("reserved or duplicate role '{name}'")));
+            }
+            if role.title.trim().is_empty()
+                || role.description.trim().is_empty()
+                || (role.allows.is_empty() && includes.is_empty())
+            {
+                return Err(self.error_previous(format!(
+                    "role '{name}' requires title, description and actions or included roles"
+                )));
+            }
+            if role.grants.is_empty() {
+                role.grants.clone_from(&role.description);
+            }
+            let mut group = CapabilityGroup {
+                name: name.clone(),
+                title: role.title.clone(),
+                description: role.description.clone(),
+                grants: role.grants.clone(),
+                members: Vec::new(),
+                span: role.span.clone(),
+            };
+            role.name = format!(".role.{name}");
+            group.members.push(role.name.clone());
+            dependencies.insert(name.clone(), includes.len());
+            for parent in includes {
+                dependents.entry(parent).or_default().push(name.clone());
+            }
+            roles.insert(name, (group, role));
+        }
+        self.token(TokenKind::RBrace)?;
+        for parent in dependents.keys() {
+            if !roles.contains_key(parent) {
+                return Err(self.error_previous(format!("unknown included role '{parent}'")));
+            }
+        }
+        let mut ready: Vec<_> = dependencies
+            .iter()
+            .filter(|(_, n)| **n == 0)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut groups = Vec::with_capacity(roles.len());
+        while let Some(name) = ready.pop() {
+            let (mut group, role) = roles.remove(&name).expect("ready role was declared");
+            group.members.sort();
+            group.members.dedup();
+            for child in dependents.remove(&name).unwrap_or_default() {
+                let (derived, dispatch) = roles.get_mut(&child).expect("dependent role is pending");
+                derived.members.extend(group.members.iter().cloned());
+                for inherited in &role.allows {
+                    if !dispatch.allows.contains(inherited) {
+                        dispatch.allows.push(inherited.clone());
+                    }
+                }
+                let pending = dependencies
+                    .get_mut(&child)
+                    .expect("dependent role was declared");
+                *pending -= 1;
+                if *pending == 0 {
+                    ready.push(child);
+                }
+            }
+            actions.push(role);
+            groups.push(group);
+        }
+        if let Some(name) = roles.keys().next() {
+            return Err(
+                self.error_previous(format!("role '{name}' depends on a cycle of includes"))
+            );
+        }
+        Ok((actions, groups))
+    }
+
     fn capabilities(&mut self) -> miette::Result<(Vec<Capability>, Vec<CapabilityGroup>)> {
         self.token(TokenKind::LBrace)?;
         let mut values = Vec::new();
@@ -612,8 +717,11 @@ impl<'a> Parser<'a> {
         while !self.at(TokenKind::RBrace) {
             let start = self.current_span().start;
             let head = self.word_text()?;
+            if head == "role" {
+                return Err(self.error_previous("declare API roles in a roles block"));
+            }
             if head != "group" {
-                values.push(self.capability(start, &head)?);
+                values.push(self.capability(start, &head, &mut BTreeSet::new())?);
                 continue;
             }
             let name = self.ident()?;
@@ -652,10 +760,16 @@ impl<'a> Parser<'a> {
         Ok((values, groups))
     }
 
-    fn capability(&mut self, start: usize, head: &str) -> miette::Result<Capability> {
+    fn capability(
+        &mut self,
+        start: usize,
+        head: &str,
+        includes: &mut BTreeSet<String>,
+    ) -> miette::Result<Capability> {
         let (public, name) = match head {
             "public" => (true, "public".to_owned()),
             "capability" => (false, self.capability_name()?),
+            "role" => (false, self.ident()?),
             _ => return Err(self.error_previous("expected 'public', 'capability', or 'group'")),
         };
         self.token(TokenKind::LBrace)?;
@@ -672,6 +786,14 @@ impl<'a> Parser<'a> {
         let mut members = BTreeSet::new();
         while !self.at(TokenKind::RBrace) {
             let member = self.word_text()?;
+            if head == "role" && member == "includes" {
+                let parent = self.ident()?;
+                self.token(TokenKind::Semi)?;
+                if !includes.insert(parent.clone()) {
+                    return Err(self.error_previous(format!("role includes '{parent}' twice")));
+                }
+                continue;
+            }
             if !members.insert(member.clone()) {
                 return Err(self.error_previous(format!("duplicate capability member '{member}'")));
             }
@@ -729,16 +851,13 @@ impl<'a> Parser<'a> {
                             let name = self.name_statement()?;
                             match kind.as_str() {
                                 "capability" if name.contains('.') || name == "public" => {}
+                                "role" if !name.contains('.') && name != "public" => {}
                                 "group" if !name.contains('.') => {}
-                                "capability" | "group" => {
+                                "capability" | "group" | "role" => {
                                     return Err(self
                                         .error_previous(format!("'{name}' is not a {kind} name")))
                                 }
-                                _ => {
-                                    return Err(
-                                        self.error_previous("expected 'capability' or 'group'")
-                                    )
-                                }
+                                _ => return Err(self.error_previous("expected a role selection")),
                             }
                             if required {
                                 required_capabilities.push(name);

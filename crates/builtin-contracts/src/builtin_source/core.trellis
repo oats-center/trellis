@@ -65,5 +65,20 @@ api core@v1 {
       grants "Permanently deletes data.";
       allows { rpc Resources.Destroy; }
     }
+    group resourceViewer {
+      title "Resource viewer";
+      description "Check runtime readiness and inspect provisioned storage.";
+      grants "Can see runtime status and storage settings and history.";
+      capability authority.read;
+      capability resources.read;
+    }
+    group resourceManager {
+      title "Resource manager";
+      description "Review provisioned resources and remove resources that are no longer needed.";
+      grants "Can inspect and permanently destroy resources.";
+      capability authority.read;
+      capability resources.read;
+      capability resources.destroy;
+    }
   }
 }

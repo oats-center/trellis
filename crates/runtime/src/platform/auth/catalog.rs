@@ -447,9 +447,23 @@ impl PostgresAuthorizationStore {
                 }
             }
             for (group, definition) in old.definition().groups() {
+                // A new role may reuse a legacy group's spelling. Start a
+                // distinct identity so the old grant cannot activate it.
+                if old.definition().uses_roles() != candidate.definition().uses_roles() {
+                    review.removed_capabilities.push(group.to_string());
+                    continue;
+                }
                 match candidate.definition().groups().get(group) {
                     None => review.removed_capabilities.push(group.to_string()),
-                    Some(next) if next.grants != definition.grants => {
+                    // HTTP approval uses the dispatch member. Keep the public
+                    // role's OAuth approval in step on managed hook changes too.
+                    Some(next)
+                        if next.grants != definition.grants
+                            || review.consent_changes.iter().any(|id| {
+                                trellis_idl::role_member_name(id).is_some()
+                                    && trellis_idl::role_selection_id(id) == group.as_str()
+                            }) =>
+                    {
                         review.consent_changes.push(group.to_string());
                     }
                     _ => {}
@@ -864,6 +878,28 @@ impl PostgresAuthorizationStore {
             });
         }
 
+        // The first installation of whole built-in roles is the cutover. Include
+        // tombstones so a later removal or reintroduction cannot replay it.
+        let migrate_roles = if current.is_some()
+            && tenant_id == SYSTEM_TENANT_ID
+            && builtin_api_digests().contains_key(&review.api_id)
+            && api
+                .groups()
+                .keys()
+                .any(|id| super::policy::whole_role(id.as_str(), &[]))
+        {
+            let prior: Vec<String> = sqlx::query_scalar(
+                "SELECT capability_id FROM trellis_platform.capability_identities
+                 WHERE tenant_id=$1 AND api_id=$2 AND kind='group'",
+            )
+            .bind(&tenant_id)
+            .bind(&review.api_id)
+            .fetch_all(tx.conn())
+            .await?;
+            !prior.iter().any(|id| super::policy::whole_role(id, &[]))
+        } else {
+            false
+        };
         let empty_actions = serde_json::json!([]);
         for (id, group) in api.groups() {
             let member_ids: Vec<String> = group.members.iter().map(|m| m.to_string()).collect();
@@ -886,6 +922,18 @@ impl PostgresAuthorizationStore {
             .await?;
         }
 
+        if migrate_roles {
+            super::role_upgrade::migrate(tx.conn(), &review.api_id, now).await?;
+        } else if acceptance.force && !review.removed_capabilities.is_empty() {
+            super::role_upgrade::retire_preapprovals(
+                tx.conn(),
+                &tenant_id,
+                &review.api_id,
+                &review.removed_capabilities,
+                now,
+            )
+            .await?;
+        }
         for edit in &acceptance.policy_edits {
             if !matches!(
                 edit,
@@ -933,7 +981,12 @@ impl PostgresAuthorizationStore {
         .execute(tx.conn())
         .await?;
 
-        Self::policy_changed(tx, &EnforcementScope::Api(review.api_id.clone()), now).await?;
+        let scope = if migrate_roles {
+            EnforcementScope::All
+        } else {
+            EnforcementScope::Api(review.api_id.clone())
+        };
+        Self::policy_changed(tx, &scope, now).await?;
         super::revocation::enqueue_effect(
             tx,
             &tenant_id,

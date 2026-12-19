@@ -120,7 +120,10 @@
       return { items: response.items, cursor: response.page.nextCursor };
     });
     titles = new Map(
-      listed.items.map((item) => [String(item.capabilityId), item.title]),
+      listed.items.map((item) => [
+        String(item.identity.capabilityId),
+        item.title,
+      ]),
     );
   }
 

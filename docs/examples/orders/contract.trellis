@@ -5,8 +5,8 @@ api orders@v1 {
   title "Orders";
   description "Minimal service walkthrough.";
   rpc Create { input CreateOrderRequest; output CreateOrderResponse; }
-  capabilities {
-    capability orders.create {
+  roles {
+    role creator {
       title "Create orders";
       description "Create an order for a customer.";
       grants "The caller may create customer orders.";
@@ -16,4 +16,4 @@ api orders@v1 {
 }
 
 service OrdersService { implements orders; }
-agent OrdersCaller { use orders { required capability orders.create; } }
+agent OrdersCaller { use orders { required role creator; } }

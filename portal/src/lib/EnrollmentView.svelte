@@ -222,6 +222,17 @@
         link.
       </p>
     {:else}
+      {#if enrollmentReview.roles?.length}
+        <h2>Access for this device</h2>
+        {#each enrollmentReview.roles as role (role.roleId)}
+          <p>
+            <strong>{role.title}</strong> · {role.required
+              ? "Required"
+              : "Optional"}{role.available ? "" : " · Unavailable"}<br
+            />{role.description}
+          </p>
+        {/each}
+      {/if}
       <form method="post" action={`/portal/device-review/decide`}>
         <input type="hidden" name="csrf" value={csrf} />
         <input type="hidden" name="review_id" value={reviewId} />

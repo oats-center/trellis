@@ -443,9 +443,7 @@ async fn omission_retains_data_and_manual_removal_only_deletes_selected_detached
     .unwrap();
     let inspect = super::super::PolicyMutation::CapabilityGrant {
         principal_id: f.principal.clone(),
-        capability_id: Administration::InspectResourceData
-            .capability_id()
-            .to_owned(),
+        capability_id: "trellis.auth.v1:dataInspector".into(),
         expected_revision: 0,
         expires_at: None,
     };

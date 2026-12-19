@@ -12,7 +12,7 @@ import {
 } from "./browser_test_support.ts";
 import { newId } from "@oatscenter/trellis";
 
-test("Console creates, reloads, disables and deletes an OAuth client and creates a capability role", async () => {
+test("Console creates, reloads, disables and deletes an OAuth client and composes a custom role", async () => {
   await withTrellisRuntime(async (runtime) => {
     const context = await launchProfile(runtime);
     try {
@@ -27,11 +27,26 @@ test("Console creates, reloads, disables and deletes an OAuth client and creates
         .getByRole("textbox", { name: "Return address 1", exact: true })
         .fill("http://localhost:49371/callback");
       await page.getByLabel(/Local development/).check();
+      // Only the API role explicitly chosen for this app should be saved.
+      await page
+        .getByRole("searchbox", { name: "Filter roles" })
+        .fill("Security auditor");
+      const preapproved = page.getByRole("checkbox", {
+        name: /^Security auditor/,
+      });
+      await preapproved.check();
+      await page
+        .getByRole("searchbox", { name: "Filter roles" })
+        .fill("Account support");
       await page.getByRole("button", { name: "Save app", exact: true }).click();
       await page.getByText("App saved.", { exact: true }).waitFor();
       await page.reload();
       const row = page.getByRole("row").filter({ hasText: clientId });
       await row.getByRole("button", { name: "Edit", exact: true }).click();
+      await page
+        .getByRole("button", { name: "Selected (1)", exact: true })
+        .click();
+      assert.ok(await preapproved.isChecked());
       assert.equal(
         await page
           .getByRole("textbox", { name: "Return address 1", exact: true })
@@ -54,17 +69,21 @@ test("Console creates, reloads, disables and deletes an OAuth client and creates
       await page.getByLabel("Title", { exact: true }).fill(title);
       const auth = page.getByRole("group", { name: "Auth", exact: true });
       const account = auth.getByRole("checkbox", { name: /^Your account/ });
-      const profile = auth.getByRole("checkbox", { name: /See your profile/ });
+      const auditor = auth.getByRole("checkbox", { name: /Security auditor/ });
       await account.check();
-      await auth
-        .getByRole("button", { name: /^Show individual permissions/ })
-        .click();
-      assert.equal(await profile.isChecked(), true);
-      assert.equal(await profile.isDisabled(), true);
+
+      await auditor.check();
       await account.uncheck();
-      await profile.check();
       assert.equal(await account.isChecked(), false);
-      await auth.getByText(/1 of \d+ already included/).waitFor();
+
+      await page
+        .getByRole("searchbox", { name: "Filter roles" })
+        .fill("Account support");
+      await auditor.waitFor({ state: "hidden" });
+      await page
+        .getByRole("button", { name: "Selected (1)", exact: true })
+        .click();
+      assert.ok(await auditor.isChecked());
       await page
         .getByRole("button", { name: "Save role", exact: true })
         .click();
@@ -138,7 +157,7 @@ test("a refused role delete keeps unsaved edits and shows a title changed meanwh
   await withTrellisRuntime(async (runtime) => {
     await runtime.ensureAdmin();
     const original = `Readers ${ulid()}`;
-    const capabilityIds = ["trellis.auth.v1:users.read"];
+    const capabilityIds = ["trellis.auth.v1:directoryReader"];
     let { role } = await runtime.callAdminRpc(
       "authRolesPut",
       authApi.actions["rpc:Roles.Put"].input.decode({

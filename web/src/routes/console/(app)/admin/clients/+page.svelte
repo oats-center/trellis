@@ -16,7 +16,7 @@
   import Icon from "$lib/components/Icon.svelte";
   import Pager from "$lib/components/Pager.svelte";
   import StatusBadge from "$lib/components/StatusBadge.svelte";
-  import PermissionGroups from "$lib/components/PermissionGroups.svelte";
+  import RolePicker from "$lib/components/RolePicker.svelte";
   import { traverseAll } from "$lib/console/paging.ts";
   import Notice from "$lib/components/Notice.svelte";
   import PageToolbar from "$lib/components/PageToolbar.svelte";
@@ -532,10 +532,7 @@
                     covers everything the app asks for, signing in asks nothing.
                   </p>
                 </div>
-                <PermissionGroups
-                  capabilities={catalog}
-                  bind:selected={implied}
-                />
+                <RolePicker capabilities={catalog} bind:selected={implied} />
               </div>
             {/if}
 

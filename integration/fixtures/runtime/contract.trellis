@@ -59,6 +59,14 @@ api events@v1 {
     capability alpha.subscribe { title "Subscribe Alpha"; description "Observe Alpha samples."; grants "The caller may subscribe to Alpha."; allows { subscribe event Alpha; } }
     capability beta.subscribe { title "Subscribe Beta"; description "Observe Beta samples."; grants "The caller may subscribe to Beta."; allows { subscribe event Beta; } }
     capability events.inspect { title "Inspect delivery"; description "Read observed samples and delivery statistics."; grants "The caller may inspect delivery results."; allows { rpc Observed; rpc DeliveryStats; } }
+    group sampleObserver {
+      title "Sample observer";
+      description "Monitor both sample streams and inspect their delivery.";
+      grants "Read Alpha and Beta samples and delivery results.";
+      capability alpha.subscribe;
+      capability beta.subscribe;
+      capability events.inspect;
+    }
     capability alpha.drop { title "Drop Alpha"; description "Close the Alpha fixture subscription."; grants "The caller may stop Alpha observation."; allows { rpc DropAlpha; } }
   }
 }
@@ -124,14 +132,14 @@ service OrdinaryJobs {
 agent JobEvidenceReader { use auth { required capability bindings.readJobs; } }
 agent DirectoryCaller {
   use auth {
-    required capability users.read;
+    required role directoryReader;
     required capability account.read;
     required capability account.edit;
     capability accounts.manage;
   }
 }
 agent DirectoryOptional {
-  use auth { required capability account.read; capability users.read; }
+  use auth { required capability account.read; role directoryReader; }
 }
 agent AccountCaller { use auth { required capability account.read; } }
 agent EventEvidenceReader { use auth { required capability bindings.readEvents; } }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DeploymentRoles from "$lib/components/DeploymentRoles.svelte";
   import type { apis } from "$lib/trellis-apis";
   import { onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
@@ -365,6 +366,9 @@
         </div>
 
         {#if selectedReview}
+          {@const binding = deployments.find(
+            (item) => item.deploymentId === selectedReview?.deploymentId,
+          )}
           <div class="trellis-section p-5">
             <div class="flex items-center gap-4">
               <span
@@ -397,6 +401,10 @@
                 <dd>Required</dd>
               {/if}
             </dl>
+            {#if binding}<DeploymentRoles
+                roles={binding.roles}
+                state={binding.state}
+              />{/if}
 
             <form
               class="mt-6 border-t border-base-300 pt-5"

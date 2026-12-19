@@ -115,19 +115,36 @@ pub fn action_documentation(
             InteractionDirection::Subscribe => "Subscribe",
         };
         for (capability_id, capability) in api.capabilities() {
-            if capability
-                .allows
-                .iter()
-                .any(|selection| &selection.action == id && selection.direction == *direction)
+            if !api
+                .groups()
+                .values()
+                .any(|role| role.members.contains(capability_id))
+                && capability
+                    .allows
+                    .iter()
+                    .any(|selection| &selection.action == id && selection.direction == *direction)
             {
                 paragraphs.push(if capability.public {
-                    format!("{verb}: public, no capability needed.")
+                    format!("{verb}: public, no role needed.")
                 } else {
                     format!(
                         "{verb} is allowed by capability {capability_id} ({}): {}",
                         capability.title, capability.description
                     )
                 });
+            }
+        }
+        for (role_id, role) in api.groups() {
+            if role.members.iter().any(|member| {
+                api.capabilities()[member]
+                    .allows
+                    .iter()
+                    .any(|s| &s.action == id && s.direction == *direction)
+            }) {
+                paragraphs.push(format!(
+                    "{verb} is allowed by role {role_id} ({}): {}",
+                    role.title, role.description
+                ));
             }
         }
     }

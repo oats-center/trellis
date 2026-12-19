@@ -41,7 +41,7 @@ Trellis integration behavior:
   browser client auth mode `"browser"` are the intended browser-app wiring.
 - Browser sign-in is OAuth Authorization Code with PKCE and DPoP against the
   installation's Trellis origin, which no application shares. Local-password or OIDC sign-in and
-  explicit capability consent happen on Trellis's own portal at that origin.
+  explicit role consent happen on Trellis's own portal at that origin.
   Application code never renders Trellis login or consent, handles upstream
   provider callbacks, or constructs grant sets or capability lists.
 - Let `TrellisProvider` and `BrowserOAuthClient` from
@@ -100,8 +100,8 @@ transport drops so transient disconnects never surface as fatal page errors.
 ## Cross-participant clients
 
 For calls to another API, declare the narrow required or optional `use`
-capability selection in `contract.trellis`. Generated participant types expose
-only the actions those capabilities allow.
+role selection in `contract.trellis`. Generated participant types expose
+only the actions those roles allow.
 
 For labels of other Trellis users, select and obtain consent to `usersRead`,
 then use `Auth.Users.List/Get` for active directory profiles. For owner edits,
@@ -116,7 +116,7 @@ does not grant access to application-owned records; key those rules by immutable
 
 ```trellis
 app Dashboard {
-  use orders { required capability orders.read; }
+  use orders { required role viewer; }
 }
 ```
 

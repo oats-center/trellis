@@ -583,8 +583,8 @@ async fn save_client(
         |uri| check_redirect(uri, kind, development),
     )?;
     form.explain(
-        "Capabilities the app gets without asking users, such as \
-        acme.orders.v1:orders.read. Leave it empty to ask users for everything.",
+        "API roles the app can use without asking users, such as \
+        acme.orders.v1:viewer. Leave it empty to ask users for everything.",
     );
     let implied_consent = form.list(
         "Allowed without asking (optional)",
@@ -831,24 +831,20 @@ pub(super) async fn apis(format: OutputFormat, command: ApisCommand) -> miette::
                             output::field(action, "name")
                         )
                     }))
-                    .section("Capabilities")
-                    .items({
-                        let capabilities = output::list(api, "capabilities");
-                        let width = capabilities
+                    .section("API roles")
+                    .items(
+                        output::list(api, "capabilities")
                             .iter()
-                            .map(|capability| {
-                                output::field(capability, "identity.capabilityId").len()
-                            })
-                            .max()
-                            .unwrap_or(0);
-                        capabilities.iter().map(move |capability| {
-                            format!(
-                                "{:<width$}  {}",
-                                output::field(capability, "identity.capabilityId"),
-                                output::field(capability, "title")
-                            )
-                        })
-                    })
+                            .filter(|item| item["kind"] == "group")
+                            .map(|role| {
+                                format!(
+                                    "{}  {}  [{}]",
+                                    output::field(role, "title"),
+                                    output::field(role, "description"),
+                                    output::field(role, "identity.capabilityId")
+                                )
+                            }),
+                    )
                     .print();
                 output::hint(format!(
                     "Its canonical IDL is in {}.",
@@ -1169,7 +1165,7 @@ fn print_review(review: &Value) {
                 output::field(action, "direction")
             )
         }))
-        .section("Capabilities")
+        .section("API roles")
         .items(
             output::list(review, "capabilityChanges")
                 .iter()
@@ -2356,7 +2352,7 @@ fn print_role(role: &Value, members: Option<&[Value]>) {
             },
         )
         .field("Revision", output::field(role, "revision"))
-        .section("Capabilities")
+        .section("API roles")
         .items(
             output::list(role, "capabilities")
                 .iter()
@@ -2555,7 +2551,7 @@ async fn roles_list_command(format: OutputFormat) -> miette::Result<()> {
             &[
                 output::muted("ID", "roleId"),
                 output::col("Name", "title"),
-                output::col("Capabilities", "capabilities"),
+                output::col("API roles", "capabilities"),
                 output::col("New users", "newUsers"),
             ],
             "No roles yet.",
@@ -2675,7 +2671,7 @@ async fn full_capability_ids(
                 // Trellis refuses what it doesn't know, by the name typed.
                 [] => Ok(id.clone()),
                 several => Err(miette::miette!(
-                    "capability {id} could mean {}; give its full ID",
+                    "API role {id} could mean {}; give its full ID",
                     several
                         .iter()
                         .map(|full| full.as_str())
@@ -2703,12 +2699,12 @@ async fn roles_create_command(format: OutputFormat, args: &RoleCreateArgs) -> mi
         |_| Ok(()),
     )?;
     form.explain(
-        "Capabilities the role gives, such as trellis.auth.v1:users.read. \
-        Separate several with spaces; `trellis apis get <API>` lists an API's.",
+        "API roles to include, such as trellis.jobs.v1:operator. \
+        Separate IDs with spaces. Use `trellis apis get <API>` to find them.",
     );
     let capabilities = form.list(
-        "Capabilities (optional)",
-        "--capability",
+        "API roles (optional)",
+        "--api-role",
         args.capabilities.clone(),
         Vec::new(),
         false,
@@ -2724,7 +2720,7 @@ async fn roles_create_command(format: OutputFormat, args: &RoleCreateArgs) -> mi
         &format!("Create role {title}"),
         &[
             ("Description", description.clone()),
-            ("Capabilities", capabilities.join(" ")),
+            ("API roles", capabilities.join(" ")),
             ("New users", if new_users { "yes" } else { "no" }.to_owned()),
         ],
     )?;

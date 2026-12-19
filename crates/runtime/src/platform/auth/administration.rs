@@ -24,13 +24,16 @@ pub(crate) struct AdminScope {
 }
 
 /// Capabilities that may ONLY be held via the `'system'` tenant (installation-wide).
-pub(crate) const SYSTEM_ONLY_CAPABILITIES: [&str; 6] = [
+pub(crate) const SYSTEM_ONLY_CAPABILITIES: [&str; 9] = [
     "trellis.auth.v1:accounts.manage",
     "trellis.auth.v1:platform.manage",
     "trellis.auth.v1:config.manage",
     "trellis.auth.v1:config.manageSecrets",
     "trellis.auth.v1:accountFlows.deliver",
     "trellis.auth.v1:administration",
+    "trellis.auth.v1:accountSupport",
+    "trellis.auth.v1:settingsEditor",
+    "trellis.auth.v1:secretCustodian",
 ];
 
 /// Verifies that a verified RPC/Live caller's `trellis.adminScope.v1` session
@@ -414,36 +417,43 @@ async fn holds_in_tenant(
         if is_bootstrap {
             return Ok(true);
         }
-        let direct: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM trellis_platform.direct_capabilities \
-             WHERE tenant_id = 'system' AND principal_id = $1 AND capability_id = $2 \
-               AND (expires_at IS NULL OR expires_at > $3))",
-        )
-        .bind(actor)
-        .bind(capability)
-        .bind(now)
-        .fetch_one(&mut *conn)
-        .await?;
-        if direct {
-            return Ok(true);
-        }
-        let caps: Vec<String> = sqlx::query_scalar(
-            "SELECT UNNEST(r.capability_ids) \
-             FROM trellis_platform.role_assignments ra \
-             JOIN trellis_platform.roles r \
-               ON r.role_id = ra.role_id AND r.identity_generation = ra.role_generation \
-             WHERE ra.principal_id = $1 \
-               AND (ra.expires_at IS NULL OR ra.expires_at > $2) \
-               AND r.state = 'active' AND ra.tenant_id = 'system'",
-        )
-        .bind(actor)
-        .bind(now)
-        .fetch_all(&mut *conn)
-        .await?;
-        let expanded = super::policy::with_members(conn, caps).await?;
-        if expanded.iter().any(|c| c == capability) {
-            return Ok(true);
-        }
+    }
+    // Match both direct API roles and roles in a custom role, at the
+    // requested scope and only while the granted identities are live.
+    let granted: bool = sqlx::query_scalar(
+        r#"WITH grants AS (
+            SELECT d.capability_tenant_id, d.capability_id, d.capability_generation
+            FROM trellis_platform.direct_capabilities d
+            WHERE d.tenant_id = $1 AND d.principal_id = $2
+              AND (d.expires_at IS NULL OR d.expires_at > $3)
+            UNION ALL
+            SELECT rc."tenantId", rc."capabilityId", rc."capabilityGeneration"
+            FROM trellis_platform.role_assignments a
+            JOIN trellis_platform.roles r ON r.role_id = a.role_id
+              AND r.identity_generation = a.role_generation AND r.state = 'active'
+            CROSS JOIN LATERAL jsonb_to_recordset(r.capabilities_json)
+              AS rc("tenantId" TEXT, "capabilityId" TEXT, "capabilityGeneration" BIGINT)
+            WHERE a.tenant_id = $1 AND a.principal_id = $2
+              AND (a.expires_at IS NULL OR a.expires_at > $3)
+         )
+         SELECT EXISTS (
+           SELECT FROM grants g JOIN trellis_platform.capability_identities c
+             ON c.tenant_id = g.capability_tenant_id AND c.capability_id = g.capability_id
+             AND c.identity_generation = g.capability_generation
+           WHERE c.state = 'active' AND c.tenant_id IN ('system', $1)
+             AND (c.capability_id = $4 OR $4 = ANY(c.member_capability_ids))
+         )"#,
+    )
+    .bind(tenant_id)
+    .bind(actor)
+    .bind(now)
+    .bind(capability)
+    .fetch_one(&mut *conn)
+    .await?;
+    if granted {
+        return Ok(true);
+    }
+    if tenant_id == SYSTEM_TENANT_ID {
         // Fall back to OIDC-mapped roles in 'system' when actor has no non-system role.
         let has_workspace_role: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM trellis_platform.role_assignments ra \
@@ -459,37 +469,7 @@ async fn holds_in_tenant(
         .await?;
         return Ok(!has_workspace_role && held(conn, actor).await?.contains(capability));
     }
-    // Non-system workspace tenant: check direct grants and workspace role assignments.
-    let direct: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM trellis_platform.direct_capabilities \
-         WHERE tenant_id = $1 AND principal_id = $2 AND capability_id = $3 \
-           AND (expires_at IS NULL OR expires_at > $4))",
-    )
-    .bind(tenant_id)
-    .bind(actor)
-    .bind(capability)
-    .bind(now)
-    .fetch_one(&mut *conn)
-    .await?;
-    if direct {
-        return Ok(true);
-    }
-    let caps: Vec<String> = sqlx::query_scalar(
-        "SELECT UNNEST(r.capability_ids) \
-         FROM trellis_platform.role_assignments ra \
-         JOIN trellis_platform.roles r \
-           ON r.role_id = ra.role_id AND r.identity_generation = ra.role_generation \
-         WHERE ra.principal_id = $1 \
-           AND (ra.expires_at IS NULL OR ra.expires_at > $2) \
-           AND r.state = 'active' AND ra.tenant_id = $3",
-    )
-    .bind(actor)
-    .bind(now)
-    .bind(tenant_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    let expanded = super::policy::with_members(conn, caps).await?;
-    Ok(expanded.iter().any(|c| c == capability))
+    Ok(false)
 }
 
 /// Computes the signed `trellis.adminScope.v1` summary for `principal_id`

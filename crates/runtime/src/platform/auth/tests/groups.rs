@@ -28,7 +28,7 @@ async fn holds(f: &Fixture, principal: &str, capability: &str) -> bool {
         .contains_key(capability)
 }
 
-async fn approve_editor(f: &Fixture, principal: &str, now: i64) -> String {
+async fn approve_selection(f: &Fixture, principal: &str, selected: String, now: i64) -> String {
     let tenant_id = f.store.tenant_id().to_owned();
     let principal_owned = principal.to_owned();
     let login = f
@@ -57,8 +57,8 @@ async fn approve_editor(f: &Fixture, principal: &str, now: i64) -> String {
         .unwrap();
     let mut approval = grant_request(principal, &login, &f.read, &f.write, now);
     approval.selection.required.clear();
-    approval.selection.optional = vec![editor(f)];
-    approval.approved = vec![editor(f)];
+    approval.selection.optional = vec![selected.clone()];
+    approval.approved = vec![selected];
     approval.remember = false;
     f.store
         .approve_grant(&mutation(principal, &approval), &approval, now)
@@ -131,7 +131,7 @@ async fn approved_editor(f: &Fixture) -> (String, String) {
         NOW,
     )
     .await;
-    let grant = approve_editor(f, &user, NOW).await;
+    let grant = approve_selection(f, &user, editor(f), NOW).await;
     (user, grant)
 }
 
@@ -167,7 +167,7 @@ async fn changing_a_group_s_grants_needs_the_user_to_approve_again() {
     // The user still holds the group; the app's approval no longer covers it.
     assert!(holds(&f, &user, &f.read).await);
     assert!(app_holds(&f, grant, NOW + 1).await.is_empty());
-    let renewed = approve_editor(&f, &user, NOW + 2).await;
+    let renewed = approve_selection(&f, &user, editor(&f), NOW + 2).await;
     assert_eq!(
         app_holds(&f, renewed, NOW + 2).await,
         std::slice::from_ref(&f.read)
@@ -332,4 +332,286 @@ async fn deploying_a_service_that_uses_an_unaccepted_api_accepts_it_once() {
     // again would advance its revision under every session that pins it.
     create("Second reader", NOW + 1).await;
     assert_eq!(accepted().await, Some(first));
+}
+
+#[tokio::test]
+async fn an_api_role_satisfies_a_narrower_request_but_losing_it_does_not_leave_a_partial_role() {
+    let f = fixture().await;
+    let source = r#"
+        model Entry { id: string; }
+        api archive@v1 {
+          title "Archive"; description "Project documents.";
+          rpc Get { input Entry; output Entry; }
+          rpc Put { input Entry; output Entry; }
+          roles {
+            role viewer { title "Archive viewer"; description "Read documents."; allows { rpc Get; } }
+            role editor { title "Archive editor"; description "Read and edit documents."; includes viewer; allows { rpc Put; } }
+          }
+        }
+        service Desk { use archive { required role viewer; role editor; } }
+    "#;
+    accept(&f.store, &f.admin, source, false, NOW).await;
+    let user = create_user(&f.store, &f.admin, NOW).await;
+    let api = f
+        .read
+        .split_once(':')
+        .unwrap()
+        .0
+        .replace(".documents.", ".archive.");
+    let viewer = format!("{api}:viewer");
+    let editor = format!("{api}:editor");
+    policy(
+        &f.store,
+        &f.admin,
+        PolicyMutation::CapabilityGrant {
+            principal_id: user.clone(),
+            capability_id: editor.clone(),
+            expected_revision: 0,
+            expires_at: Some(NOW + 30),
+        },
+        NOW,
+    )
+    .await;
+    {
+        let mut conn = f.store.pool().acquire().await.unwrap();
+        let trusted = super::super::policy::with_members(&mut conn, vec![editor.clone()])
+            .await
+            .unwrap();
+        assert!(trusted.contains(&viewer));
+        let restricted = super::super::policy::with_members(&mut conn, vec![viewer.clone()])
+            .await
+            .unwrap();
+        assert!(!restricted.contains(&editor));
+    }
+    let narrow = approve_selection(&f, &user, viewer.clone(), NOW).await;
+    let wide = approve_selection(&f, &user, editor.clone(), NOW).await;
+    let narrow_access = app_holds(&f, narrow.clone(), NOW).await;
+    let wide_access = app_holds(&f, wide.clone(), NOW).await;
+    assert_eq!(narrow_access.len(), 1);
+    assert_eq!(wide_access.len(), 2);
+    assert!(wide_access.contains(&narrow_access[0]));
+    policy(
+        &f.store,
+        &f.admin,
+        PolicyMutation::CapabilityGrant {
+            principal_id: user.clone(),
+            capability_id: viewer.clone(),
+            expected_revision: 0,
+            expires_at: None,
+        },
+        NOW,
+    )
+    .await;
+    assert!(app_holds(&f, wide, NOW + 31).await.is_empty());
+    assert_eq!(app_holds(&f, narrow, NOW + 31).await, narrow_access);
+    let direct = PolicyMutation::CapabilityGrant {
+        principal_id: user,
+        capability_id: narrow_access[0].clone(),
+        expected_revision: 0,
+        expires_at: None,
+    };
+    assert!(matches!(
+        apply_policy(&f.store, &mutation(&f.admin, &direct), &direct, NOW + 31).await,
+        Err(AuthError::Invalid(_))
+    ));
+}
+
+#[tokio::test]
+async fn job_response_access_expires_without_leaving_a_partial_app_grant() {
+    let f = fixture().await;
+    let user = create_user(&f.store, &f.admin, NOW).await;
+    for (role, expires_at) in [("viewer", None), ("responder", Some(NOW + 30))] {
+        policy(
+            &f.store,
+            &f.admin,
+            PolicyMutation::CapabilityGrant {
+                principal_id: user.clone(),
+                capability_id: format!("trellis.jobs.v1:{role}"),
+                expected_revision: 0,
+                expires_at,
+            },
+            NOW,
+        )
+        .await;
+    }
+    let grant = approve_selection(&f, &user, "trellis.jobs.v1:responder".into(), NOW).await;
+    let access = app_holds(&f, grant.clone(), NOW).await;
+    assert!(access.iter().any(|id| id == "trellis.jobs.v1:jobs.retry"));
+    assert!(access.iter().any(|id| id == "trellis.jobs.v1:jobs.inspect"));
+    assert!(!access
+        .iter()
+        .any(|id| id == "trellis.jobs.v1:schedules.manage"));
+    assert!(app_holds(&f, grant, NOW + 31).await.is_empty());
+    let read = approve_selection(&f, &user, "trellis.jobs.v1:viewer".into(), NOW + 32).await;
+    let access = app_holds(&f, read, NOW + 32).await;
+    assert!(access.iter().any(|id| id == "trellis.jobs.v1:jobs.inspect"));
+    assert!(!access.iter().any(|id| id == "trellis.jobs.v1:jobs.retry"));
+}
+
+#[tokio::test]
+async fn replacing_permissions_with_roles_requires_force_and_fresh_grants() {
+    let f = fixture().await;
+    accept(&f.store, &f.admin, &grouped(&["read"]), false, NOW).await;
+    let (user, grant) = approved_editor(&f).await;
+    let id = editor(&f);
+    assert!(holds(&f, &user, &id).await);
+    let client = ClientRegistration {
+        client_id: "document-browser".into(),
+        kind: "browser".into(),
+        display_name: "Document browser".into(),
+        redirect_uris: vec!["https://docs.example/callback".into()],
+        development: false,
+        implied_capabilities: vec![id.clone(), "trellis.auth.v1:directoryReader".into()],
+        metadata: serde_json::json!({}),
+        expected_revision: 0,
+    };
+    let identity = mutation(&f.admin, &client);
+    f.store
+        .transaction("register_client", |tx| {
+            let store = &f.store;
+            let client = &client;
+            let identity = &identity;
+            Box::pin(async move {
+                store
+                    .register_client_in_transaction(tx, identity, client, NOW)
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+    let source = r#"
+        model Document { id: string; }
+        api documents@v1 {
+          title "Documents"; description "Document management.";
+          rpc Get { input Document; output Document; }
+          rpc Put { input Document; output Document; }
+          rpc Export { input Document; output Document; }
+          roles {
+            role editor { title "Editor"; description "Edit documents."; allows { rpc Get; rpc Put; } }
+          }
+        }
+        service Reader { use documents { required role editor; } }
+    "#;
+    let review = f
+        .store
+        .review_api(&f.admin, evidence(source), &f.api, NOW + 1)
+        .await
+        .unwrap();
+    let approval = ApiAcceptance {
+        review_id: review.review_id,
+        reviewed_digest: review.definition_digest,
+        force: false,
+        acknowledge_breakage: false,
+        confirm_consent_meanings: false,
+        materially_changed: vec![],
+        policy_edits: vec![],
+    };
+    assert!(matches!(
+        f.store
+            .accept_api(&mutation(&f.admin, &approval), &approval, NOW + 1)
+            .await,
+        Err(AuthError::Denied)
+    ));
+    assert_eq!(
+        app_holds(&f, grant, NOW + 1).await,
+        std::slice::from_ref(&f.read)
+    );
+    {
+        let mut conn = f.store.pool().acquire().await.unwrap();
+        let allowed = super::super::lifecycle::implied_capabilities(&mut conn, &client.client_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(allowed.contains(&f.read));
+    }
+    accept(&f.store, &f.admin, source, true, NOW + 2).await;
+    assert!(!holds(&f, &user, &id).await);
+    {
+        let mut conn = f.store.pool().acquire().await.unwrap();
+        let allowed = super::super::lifecycle::implied_capabilities(&mut conn, &client.client_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!allowed.contains(&id));
+        assert!(allowed
+            .iter()
+            .any(|name| name == "trellis.auth.v1:users.read"));
+    }
+    policy(
+        &f.store,
+        &f.admin,
+        PolicyMutation::CapabilityGrant {
+            principal_id: user.clone(),
+            capability_id: id.clone(),
+            expected_revision: 0,
+            expires_at: None,
+        },
+        NOW + 3,
+    )
+    .await;
+    assert!(holds(&f, &user, &id).await);
+}
+
+#[tokio::test]
+async fn builtin_role_cutover_preserves_assignments_without_promoting_partial_access() {
+    let f = fixture().await;
+    let user = create_user(&f.store, &f.admin, NOW).await;
+    let role = trellis_protocol::model::IdKind::Role.generate();
+    let read = "trellis.auth.v1:users.read";
+    let audit = "trellis.auth.v1:audit.read";
+    let diagnostics = "trellis.auth.v1:diagnostics.read";
+    let directory = "trellis.auth.v1:directoryReader";
+    for change in [
+        PolicyMutation::RolePut {
+            role_id: role.clone(),
+            expected_revision: 0,
+            title: "Document reviewers".into(),
+            description: String::new(),
+            capabilities: vec![read.into(), audit.into(), f.read.clone()],
+        },
+        PolicyMutation::RoleAssign {
+            role_id: role.clone(),
+            principal_id: user.clone(),
+            expected_revision: 0,
+            expires_at: None,
+        },
+        PolicyMutation::CapabilityGrant {
+            principal_id: user.clone(),
+            capability_id: diagnostics.into(),
+            expected_revision: 0,
+            expires_at: None,
+        },
+    ] {
+        policy(&f.store, &f.admin, change, NOW).await;
+    }
+    assert!(holds(&f, &user, audit).await);
+    assert!(holds(&f, &user, diagnostics).await);
+
+    f.store
+        .transaction("upgrade_roles", |tx| {
+            Box::pin(async move {
+                super::super::role_upgrade::migrate(tx.conn(), "trellis.auth@v1", NOW + 1).await
+            })
+        })
+        .await
+        .unwrap();
+    assert!(holds(&f, &user, directory).await);
+    assert!(holds(&f, &user, read).await);
+    assert!(holds(&f, &user, &f.read).await);
+    assert!(!holds(&f, &user, audit).await);
+    assert!(!holds(&f, &user, "trellis.auth.v1:security.observe").await);
+    assert!(!holds(&f, &user, diagnostics).await);
+    policy(
+        &f.store,
+        &f.admin,
+        PolicyMutation::RoleRevoke {
+            principal_id: user.clone(),
+            role_id: role,
+            expected_revision: 1,
+        },
+        NOW + 2,
+    )
+    .await;
+    assert!(!holds(&f, &user, read).await);
+    assert!(!holds(&f, &user, &f.read).await);
 }

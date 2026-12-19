@@ -1077,6 +1077,7 @@ pub(super) async fn read_capabilities(
         "SELECT DISTINCT capability_id \
          FROM trellis_platform.capability_identities \
          WHERE state = 'active' \
+           AND strpos(capability_id, ':.role.') = 0 \
            AND tenant_id IN ($1, $5) \
            AND capability_id > $2 \
            AND ($3::TEXT IS NULL OR api_id = $3) \
@@ -1192,7 +1193,13 @@ pub(super) async fn read_capability(
         description,
         grants,
         kind: kind.into(),
-        members,
+        members: members
+            .into_iter()
+            .filter_map(|member| {
+                let included = trellis_idl::role_selection_id(&member);
+                (included != capability_id).then_some(included)
+            })
+            .collect(),
         allows,
         extra: Default::default(),
     })
@@ -1240,6 +1247,9 @@ pub(super) async fn read_effective_access(
         },
     ) in entitlements
     {
+        if trellis_idl::role_member_name(&id).is_some() {
+            continue;
+        }
         let definition = read_capability(&mut *conn, &id, None).await?;
         let mut sources = Vec::with_capacity(origins.len());
         for origin in origins {

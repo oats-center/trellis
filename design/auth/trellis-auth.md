@@ -14,7 +14,7 @@ grouped by the code that enforces them. Related documents:
 
 ## The model
 
-Auth owns every authorization decision in one SQLite database. A connection
+Auth owns authorization decisions in the platform PostgreSQL database. A connection
 never carries policy: it proves who it is, Auth compiles that principal's
 current authority, signs it as a short-lived **session authority**, and admits
 the connection with a transport policy derived from it. Providers and callers
@@ -228,9 +228,43 @@ administration are not, because each is confirmed. Remembered consent is per
 user, client binding, capability or group, identity generation, and consent
 revision.
 
-A group grants its members. Its holders see membership changes immediately;
-growth requires a higher consent revision, so an app keeps the members its user
-approved until asked again, while removed members disappear everywhere.
+An API role grants the actions of the role and all its included roles.
+A narrower request carries only those actions. Even an optional role requires
+the full set at issuance and renewal. Losing editor access while retaining
+viewer access makes a previously approved editor selection unavailable.
+A separately approved viewer selection can continue to work.
+
+The v1 representation uses a group. A group's current members reach its
+holders and approved apps while its consent wording remains the same. Auth
+advances the consent revision when the group's `grants` wording changes.
+A legacy group can supply a subset of members for an optional selection.
+An API role cannot. The Console assigns API roles and custom roles together
+while keeping the existing assignment identities, expiration and revocation
+paths. OIDC groups map to installation-defined roles.
+
+Built-in roles bundle the published action identities of each API. For
+example, the Jobs viewer can inspect queues and failed runs. The responder
+can also cancel, retry and replay work. The operator can additionally
+dismiss failures and manage schedules. First installation of each built-in role catalog
+converts custom roles and records the changes in the same transaction.
+Only current-generation permissions within a single role can contribute.
+A replacement must be fully covered. Retire unmatched access, standalone
+user and service account permissions and external client preapprovals.
+Service API authors choose their own roles. Switching authoring models
+requires force replacement and retires old group generations. The original account, administration, jobs
+operator, events operator and health monitor groups retain their existing
+optional selection behavior. New built-in roles require the whole bundle.
+A directly assigned role and the same role in a custom role are evaluated
+against the same live catalog identities, generation and tenant scope.
+
+A deployment's access summary describes the binding used to provision new
+instances. Both required and optional roles are granted on provisioning.
+The summary identifies unavailable roles and inactive deployments. An
+individual connection can still lose access through revocation or expiry.
+Only device reviewers who can decide see that binding in the Portal.
+Companion consent describes the signed-in user's delegation separately.
+HTTP keys use the owner's eligible roles, narrowed to the chosen HTTP API,
+with the original grant and consent revisions checked when saving.
 
 Administrative capabilities, and groups that contain one, carry two
 safeguards configured under `[auth.administration]`: a separate confirmation
@@ -1518,7 +1552,8 @@ Image responses use one hour of private caching, `nosniff` and cross-origin
 image embedding without credentialed CORS. Consumers use
 `referrerpolicy="no-referrer"` and local initials on image error.
 
-`trellis.auth.v1:users.read` authorizes `Users.List` and `Users.Get`. Its
+The read-only Directory reader role (`trellis.auth.v1:directoryReader`)
+authorizes `Users.List` and `Users.Get`. Its
 consent explicitly covers names, email and photos. Ordinary callers see active
 user profiles only: `principalId`, `displayName`, optional given/family names and
 email, `emailVerified`, and an optional Trellis-owned avatar URL. The immutable

@@ -23,7 +23,7 @@
   import Notice from "$lib/components/Notice.svelte";
   import LoadingState from "$lib/components/LoadingState.svelte";
   import PageToolbar from "$lib/components/PageToolbar.svelte";
-  import PermissionGroups from "$lib/components/PermissionGroups.svelte";
+  import RolePicker from "$lib/components/RolePicker.svelte";
   import { newId } from "@oatscenter/trellis";
 
   type Role = apis.auth.RolesGetOutput["role"];
@@ -45,7 +45,7 @@
     title: "Title",
     description: "Description",
     forNewUsers: "Give to new users",
-    selected: "Permissions",
+    selected: "API roles",
   };
 
   let { roleId = null }: { roleId?: string | null } = $props();
@@ -338,18 +338,18 @@
     </div>
     <div class="trellis-section space-y-3 p-5">
       <div>
-        <h2 class="text-base font-semibold">Permissions</h2>
+        <h2 class="text-base font-semibold">API roles</h2>
         <p class="text-sm text-base-content/65">
           What users with this role can do.
         </p>
       </div>
       {#if catalogError}<Notice variant="warning"
-          >Some permissions couldn't be loaded: {catalogError}</Notice
+          >Some API roles couldn't be loaded: {catalogError}</Notice
         >{/if}
-      <PermissionGroups {capabilities} bind:selected disabled={saving} />
+      <RolePicker {capabilities} bind:selected disabled={saving} />
       {#if unknown.length}
         <div class="rounded-field bg-base-200/60 p-3 text-sm">
-          <p class="font-medium">Permissions that are no longer installed</p>
+          <p class="font-medium">API roles that are no longer installed</p>
           <ul class="mt-1 space-y-1">
             {#each unknown as id (id)}<li class="flex items-center gap-2">
                 <input

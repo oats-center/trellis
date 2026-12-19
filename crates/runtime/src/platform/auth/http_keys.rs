@@ -6,7 +6,7 @@ use super::{
     rpc::{caller, mutation, requested_id, rpc_error},
     Administration, AuthError, PostgresAuthorizationStore as Store,
 };
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Row};
 use std::sync::Arc;
 use trellis_protocol::model::{IdKind, TokenKind, Ulid};
 use trellis_rs::generated::ParticipantDescriptor;
@@ -334,26 +334,39 @@ async fn eligible(
     now: i64,
     after: &str,
 ) -> Result<Vec<AuthHttpApproval>, AuthError> {
-    let rows: Vec<(String, i64, i64, String)> = sqlx::query_as("SELECT DISTINCT capability_id,identity_generation,consent_revision,grants
-         FROM trellis_platform.http_eligible WHERE tenant_id=$1 AND principal_id=$2 AND (expires_at IS NULL
-           OR expires_at>$3)
-         AND capability_id>$4 ORDER BY capability_id LIMIT 51")
-        .bind(tid)
-        .bind(owner)
-        .bind(now)
-        .bind(after)
-        .fetch_all(conn)
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, g, c, grants)| AuthHttpApproval {
-            capability_id: id.into(),
-            identity_generation: AuthRevision((g as u64).into()),
-            consent_revision: AuthRevision((c as u64).into()),
-            grants,
-            extra: Default::default(),
+    let rows = sqlx::query(
+        "SELECT DISTINCT replace(e.capability_id,':.role.',':') AS selection_id,
+         e.identity_generation, e.consent_revision, e.grants, c.title, c.description
+         FROM trellis_platform.http_eligible e
+         JOIN trellis_platform.capability_identities c
+           ON c.tenant_id=e.capability_tenant_id AND c.capability_id=e.capability_id
+           AND c.identity_generation=e.identity_generation
+         WHERE e.tenant_id=$1 AND e.principal_id=$2 AND (e.expires_at IS NULL OR e.expires_at>$3)
+         AND replace(e.capability_id,':.role.',':')>$4 ORDER BY selection_id LIMIT 51",
+    )
+    .bind(tid)
+    .bind(owner)
+    .bind(now)
+    .bind(after)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(AuthHttpApproval {
+                capability_id: row.try_get::<String, _>("selection_id")?.into(),
+                identity_generation: AuthRevision(
+                    (row.try_get::<i64, _>("identity_generation")? as u64).into(),
+                ),
+                consent_revision: AuthRevision(
+                    (row.try_get::<i64, _>("consent_revision")? as u64).into(),
+                ),
+                title: Some(row.try_get("title")?),
+                description: Some(row.try_get("description")?),
+                grants: row.try_get("grants")?,
+                extra: Default::default(),
+            })
         })
-        .collect())
+        .collect()
 }
 
 async fn list(
@@ -371,7 +384,7 @@ async fn list(
                             FROM trellis_platform.http_key_apis a WHERE a.tenant_id=k.tenant_id
                               AND a.key_id=k.key_id) AS apis,
                             (SELECT jsonb_agg(jsonb_build_object('capabilityId',
-                              c.capability_id,'identityGeneration',c.identity_generation::text,
+                              replace(c.capability_id,':.role.',':'),'identityGeneration',c.identity_generation::text,
                             'consentRevision',c.consent_revision::text,'grants',c.grants) ORDER BY capability_id)
                             FROM trellis_platform.http_approvals c WHERE c.tenant_id=k.tenant_id
                               AND c.key_id=k.key_id) AS approvals
@@ -382,7 +395,6 @@ async fn list(
         .bind(after.map(|id| id.to_string()).unwrap_or_default())
         .fetch_all(conn)
         .await?;
-    use sqlx::Row;
     let mut keys = Vec::new();
     for row in rows {
         keys.push(AuthHttpKey {
@@ -571,7 +583,7 @@ impl Key {
                FROM jsonb_to_recordset($3) a("capabilityId" text,"identityGeneration" bigint,
                                               "consentRevision" bigint,grants text)
                JOIN trellis_platform.http_eligible c ON c.tenant_id=$1 AND c.principal_id=$4
-                 AND c.capability_id=a."capabilityId" AND c.identity_generation=a."identityGeneration"
+                 AND replace(c.capability_id,':.role.',':')=a."capabilityId" AND c.identity_generation=a."identityGeneration"
                  AND c.consent_revision=a."consentRevision" AND c.grants=a.grants
                WHERE c.expires_at IS NULL OR c.expires_at>$5"#,
         )

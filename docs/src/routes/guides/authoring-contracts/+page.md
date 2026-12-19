@@ -46,8 +46,8 @@ api orders@v1 {
   title "Orders";
   description "Create an order.";
   rpc Create { input CreateOrderRequest; output CreateOrderResponse; }
-  capabilities {
-    capability orders.create {
+  roles {
+    role creator {
       title "Create orders";
       description "Create an order for a customer.";
       grants "The caller may create customer orders.";
@@ -57,24 +57,114 @@ api orders@v1 {
 }
 
 service OrdersService { implements orders; }
-agent OrdersCaller { use orders { required capability orders.create; } }
+agent OrdersCaller { use orders { required role creator; } }
 ```
 
 The service provides `orders`; the agent, a native app such as a script or
-test, requires the `orders.create` capability, which allows `Create`. Merely
+test, requires the `creator` role, which allows `Create`. Merely
 importing an API does not grant permission to call it. See the
 [service walkthrough](/guides/write-a-service) for handlers and a working
 [Orders example](https://github.com/OATS-Center/trellis/tree/main/docs/examples/orders).
 A participant's settings and secrets are `config` members; see
 [Settings and secrets](/guides/settings-and-secrets).
 
+## Choose API roles
+
+Name roles for the work people do. For example, a support dashboard can
+need read access every time it opens and offer editing only to editors.
+In an API that declares `Get` and `Update`, write the following block.
+
+```trellis
+roles {
+  role viewer {
+    title "Order viewer";
+    description "Read customer orders.";
+    allows { rpc Get; }
+  }
+  role editor {
+    title "Order editor";
+    description "Read and update customer orders.";
+    includes viewer;
+    allows { rpc Update; }
+  }
+}
+```
+
+A dashboard can request `use orders { required role viewer; role editor; }`.
+Someone with editor access can sign in to a viewer-only app without giving
+it write access. A viewer cannot use the editor features. The API author
+can include several roles from the same API. Cycles and unknown roles are
+compile errors.
+
+Use `grants` to supply separate consent wording. Otherwise Trellis uses
+the description. Update that wording when changing what the user agrees to.
+An administrator can combine API roles across APIs into a custom role in
+**Roles**. Apps request the API roles defined in their contracts.
+
+When moving an existing API from individual permissions to roles, update
+the API and its callers together. The operator must force-replace the API,
+assign the new roles and review which apps can use them without asking.
+Reusing an old group name does not carry its grants or preapprovals forward.
+
+### Choose a built-in role
+
+Choose the smallest role that covers the task. For example, an incident
+dashboard can show failed jobs to viewers and offer retries to responders.
+
+```trellis
+import { jobs } from trellis;
+
+app IncidentDesk {
+  use jobs { required role viewer; role responder; }
+}
+```
+
+Check availability before offering a retry. A viewer can inspect failed jobs.
+A responder can also cancel, retry and replay work. Only the full operator
+can change schedules or dismiss dead letters.
+
+| API      | Roles to consider                                                                                                                             |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| Auth     | `securityAuditor` for sign-in investigations, `accountSupport` for resets and account changes, `accessManager` for role assignments           |
+| Auth     | `serviceOperator` for deployments and sessions, `releaseManager` for app registrations and compatible API updates                             |
+| Auth     | `settingsEditor` for non-secret settings, `secretCustodian` to reveal and replace secrets, `dataInspector` to inspect stored application data |
+| Jobs     | `viewer`, `responder`, `operator`                                                                                                             |
+| Events   | `viewer` for delivery investigations, `operator` for replay and dismissal                                                                     |
+| Health   | `overview` for status dashboards, `monitor` for detail                                                                                        |
+| Core     | `resourceViewer` for storage inspection, `resourceManager` for permanent removal                                                              |
+| State    | `viewer` to read and watch, `editor` to write, `custodian` to delete                                                                          |
+| Webhooks | `investigator` to inspect attempts, `operator` to repeat verification, which may deliver a request                                            |
+
+In the Console, **APIs → API roles** shows the actions each role allows.
+Review **Roles & access** before adding a service or device. Trellis grants
+both required and optional roles to new instances. For a user-facing app,
+preapproval skips asking for a role only when the user has the access.
+
+### Autocomplete people for sharing
+
+```trellis
+import { auth } from trellis;
+
+app Tasks {
+  use auth { role directoryReader; }
+}
+```
+
+Give users **Directory reader** and check whether the app has that optional
+role before showing the picker. Call `Users.List` with a name or email
+substring in `search` and a small `page.limit`. Use the selected
+`principalId` for sharing and `Users.Get` to look up the profile later.
+Names and email addresses may be shared by multiple people. This role
+allows browsing all active profiles, including available email addresses
+and photos. It does not allow account changes or expose login usernames.
+
 ## Browser apps and native apps
 
 An app that people sign in to is declared one of two ways:
 
 ```trellis
-app OrdersWeb { use orders { required capability orders.read; } }
-agent OrdersTool { use orders { required capability orders.create; } }
+app OrdersWeb { use orders { required role viewer; } }
+agent OrdersTool { use orders { required role creator; } }
 ```
 
 - `app` declares a browser app. It signs in by sending the user to the Trellis
@@ -86,7 +176,7 @@ agent OrdersTool { use orders { required capability orders.create; } }
   `NativeOAuthClient`, then the generated app `Client`). Writing
   `native app OrdersTool` is an error that points here.
 
-Nothing else differs: `use` blocks, required and optional capabilities,
+Nothing else differs: `use` blocks, required and optional roles,
 consent, State, and `config` work the same for both. The generated request
 carries the kind, `kind: "browser"` or `kind: "native"`, and the sign-in
 entry points refuse the other kind with an `AppKindMismatch` error that names
@@ -113,7 +203,7 @@ api orders@v1 {
   title "Orders";
   description "Reindex orders.";
   operation Reindex { input ReindexInput; output ReindexSummary; progress Status; update Preview; }
-  capabilities { public { allows { operation Reindex; } } }
+  roles { public { allows { operation Reindex; } } }
 }
 ```
 

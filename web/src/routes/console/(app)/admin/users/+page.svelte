@@ -78,17 +78,8 @@
 
   const consoleAuthority = getConsoleAuthority();
 
-  /** Administration is one of the six capabilities or a group that holds one. */
-  const ADMINISTRATION_GROUP = "trellis.auth.v1:administration";
-  function administers(capabilityId: string): boolean {
-    return (
-      isAdministrativeCapability(capabilityId) ||
-      capabilityId === ADMINISTRATION_GROUP
-    );
-  }
-
   async function loadRoles(): Promise<void> {
-    const [roles, assignments, grants] = await Promise.all([
+    const [roles, assignments, grants, catalog] = await Promise.all([
       traverseAll(async (page) => {
         const response = await trellis.rolesList({ page }).orThrow();
         return { items: response.items, cursor: response.page.nextCursor };
@@ -101,7 +92,18 @@
         const response = await trellis.capabilityGrantsList({ page }).orThrow();
         return { items: response.items, cursor: response.page.nextCursor };
       }),
+      traverseAll(async (page) => {
+        const response = await trellis.capabilitiesList({ page }).orThrow();
+        return { items: response.items, cursor: response.page.nextCursor };
+      }),
     ]);
+    const administrative = new Set<string>(
+      catalog.items
+        .filter((item) => item.members.some(isAdministrativeCapability))
+        .map((item) => item.identity.capabilityId),
+    );
+    const administers = (id: string) =>
+      administrative.has(id) || isAdministrativeCapability(id);
     const titles = new Map(
       roles.items.map((role) => [role.roleId, role.title]),
     );

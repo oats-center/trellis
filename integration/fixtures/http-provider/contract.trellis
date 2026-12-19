@@ -9,15 +9,19 @@ api runtime@v1 {
   operation Work { input Value; output Value; }
   event Changed { payload Value; params [value]; }
   hook MyChanges { input Value; event Changed; }
-  capabilities {
+  roles {
     public { allows { rpc Ping; } }
-    capability changes.follow { title "Follow changes"; description "Receive authorized changes."; grants "Send permitted changes to a verified destination."; allows { hook MyChanges; } }
-    capability echo.call { title "Echo"; description "Invoke the echo RPC."; grants "The caller may echo values."; allows { rpc Echo; } }
-    capability operations.work { title "Work"; description "Execute the work operation."; grants "The caller may execute and control work."; allows { operation Work; } }
-    capability changes.read { title "Changes"; description "Observe changes."; grants "Receive changes."; allows { subscribe event Changed; } }
+    role subscriber { title "Follow changes"; description "Receive authorized changes."; grants "Send permitted changes to a verified destination."; allows { hook MyChanges; } }
+    role echo { title "Echo"; description "Invoke the echo RPC."; grants "The caller may echo values."; allows { rpc Echo; } }
+    role worker { title "Work"; description "Execute the work operation."; grants "The caller may execute and control work."; allows { operation Work; } }
+    role operator { title "Operator"; description "Run work and echo values."; includes echo; includes worker; }
+    role observer { title "Changes"; description "Observe changes."; grants "Receive changes."; allows { subscribe event Changed; } }
   }
 }
 service Provider {
   implements runtime;
-  use runtime { required capability echo.call; }
+  use runtime { required role echo; }
+}
+agent PartnerTool {
+  use runtime { required role worker; role operator; }
 }

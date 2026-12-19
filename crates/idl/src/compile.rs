@@ -1064,7 +1064,7 @@ fn resolve_api(
     }
     if !raw.capabilities_present {
         return Err(miette!(
-            "API '{}' requires exactly one capabilities block",
+            "API '{}' requires exactly one roles or capabilities block",
             raw.name
         ));
     }
@@ -3185,15 +3185,22 @@ fn derive_participant_needs(
                 api.selection_allows(id)
                     .is_some_and(|allows| allows.contains(selected))
             });
-            // An authority carries a group's members, so a selected group
-            // offers the members that allow this action.
-            let optional_alternatives = selection
-                .optional_capabilities
-                .iter()
-                .flat_map(|id| api.members(id).unwrap_or_default())
-                .filter(|id| api.capabilities[*id].allows.contains(selected))
-                .cloned()
-                .collect::<BTreeSet<_>>();
+            // Public availability refers to the requested role, never to
+            // compiler-owned dispatch members. Legacy groups can be partial.
+            let mut optional_alternatives = BTreeSet::new();
+            for id in &selection.optional_capabilities {
+                for member in api.members(id).unwrap_or_default() {
+                    if api.capabilities[member].allows.contains(selected) {
+                        optional_alternatives.insert(
+                            if crate::role_member_name(member.as_str()).is_some() {
+                                id.clone()
+                            } else {
+                                member.clone()
+                            },
+                        );
+                    }
+                }
+            }
             if !required_action && !optional_alternatives.is_empty() {
                 optional_action_capabilities
                     .insert((api_id.clone(), selected.clone()), optional_alternatives);

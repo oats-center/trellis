@@ -13,8 +13,8 @@ api orders@v1 {
   title "Orders";
   description "Minimal service walkthrough.";
   rpc Create { input CreateOrderRequest; output CreateOrderResponse; }
-  capabilities {
-    capability orders.create {
+  roles {
+    role creator {
       title "Create orders";
       description "Create an order for a customer.";
       grants "The caller may create customer orders.";
@@ -24,13 +24,13 @@ api orders@v1 {
 }
 
 service OrdersService { implements orders; }
-agent OrdersCaller { use orders { required capability orders.create; } }
+agent OrdersCaller { use orders { required role creator; } }
 ```
 
 The service implements the API. `OrdersCaller` is an `agent`: a native caller,
 such as a script, a command-line tool or the live test later in this tutorial,
 that signs a user in and calls the service. (An `app` is a browser app, which
-the test can't sign in as.) It requires only `orders.create`, which allows
+the test can't sign in as.) It requires only the `creator` role, which allows
 `Create`; importing types alone grants nothing. Run `trellis install` and
 `trellis generate`, then use the configured package's generated `apis` and
 `participants`. Exact generated names are authoritative: the authored API token

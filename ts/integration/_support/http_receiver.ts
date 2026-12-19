@@ -479,7 +479,7 @@ test("resumed HTTP work stays scoped to its owner and workspace through delivery
           runtime.postgresUrl,
           `
           UPDATE trellis_platform.direct_capabilities SET expires_at=extract(epoch FROM now())::bigint-1
-            WHERE principal_id='${serviceAccountId}' AND capability_id='localhost/http-provider.runtime.v1:changes.follow';
+            WHERE principal_id='${serviceAccountId}' AND capability_id='localhost/http-provider.runtime.v1:subscriber';
           UPDATE trellis_platform.hook_deliveries SET available_at=extract(epoch FROM now())::bigint+
             CASE WHEN delivery_id=(SELECT min(delivery_id) FROM trellis_platform.hook_deliveries WHERE subscription_id='${lastId}') THEN -1 ELSE 3600 END
             WHERE subscription_id='${lastId}' AND state='pending'`,

@@ -4,8 +4,8 @@ root = "localhost/acme-orders"
 [[packages]]
 id = "localhost/acme-orders"
 version = "1.0.0"
-digest = "LP_rx3y9Y4DT8L0eHim5kJUKkFYW-vIoxlSspln4GJA"
-distribution-digest = "sha256:d36928ea6cf2e5b301b65ac33fee4d900d41444e7e5b24e186dfc075449a6cb6"
+digest = "i0EoKULU2XttdpIsrOjrAgzb-oKFGIKo204QyheNBSY"
+distribution-digest = "sha256:865a7d396ed4351cb9513d746d461eb04f08d8e090d8e2e532631bc738a44836"
 dependencies = []
 
 [packages.source]

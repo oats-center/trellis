@@ -45,6 +45,7 @@ pub(super) mod http_dispatch;
 mod http_keys;
 pub(crate) mod outgoing;
 mod revocation;
+mod role_upgrade;
 mod rpc;
 mod rpc_credentials;
 mod rpc_deployments;

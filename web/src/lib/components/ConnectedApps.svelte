@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { groupByArea } from "$lib/console/capability_areas.ts";
+  import { capabilityArea } from "$lib/console/capability_areas.ts";
   import type { apis } from "$lib/trellis-apis";
   import { onMount } from "svelte";
   import { isErr } from "@oatscenter/result";
@@ -125,13 +125,23 @@
     ];
   }
 
-  // Group the allowed permissions by API area, as people chose them.
   function groupedAccess(entry: Connection) {
-    return groupByArea(allowed(entry), (id) => id).map((group) => ({
-      id: group.id,
-      title: group.title,
-      items: group.items.map((id) => capabilities.get(id)?.title ?? id),
-    }));
+    const byApi = new Map<
+      string,
+      { id: string; title: string; items: string[] }
+    >();
+    for (const id of allowed(entry)) {
+      const role = capabilities.get(id);
+      const api = role?.apiId ?? id.split(":")[0]!;
+      const group = byApi.get(api) ?? {
+        id: api,
+        title: capabilityArea(id).api,
+        items: [] as string[],
+      };
+      group.items.push(role?.title ?? capabilityArea(id).title);
+      byApi.set(api, group);
+    }
+    return [...byApi.values()];
   }
 
   async function load(): Promise<void> {
@@ -231,7 +241,8 @@
         .map((group) => group.title)
         .join(", ")}{groups.length > 3 ? ` and ${groups.length - 3} more` : ""}
       <span class="text-base-content/55"
-        >· {allowed(entry).length} permissions</span
+        >· {allowed(entry).length}
+        {allowed(entry).length === 1 ? "role" : "roles"}</span
       >
     </button>
     {#if open === entry.key}

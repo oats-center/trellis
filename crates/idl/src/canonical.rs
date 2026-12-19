@@ -257,10 +257,10 @@ fn sha256_base64url(value: &str) -> String {
 
 fn render(
     package: &SemanticPackage,
-    _packages: &BTreeMap<PackageId, SemanticPackage>,
+    packages: &BTreeMap<PackageId, SemanticPackage>,
     mode: CanonicalMode,
 ) -> miette::Result<String> {
-    let imports = Imports::new(package);
+    let imports = Imports::new(package, packages);
     let mut output = format!("package {};\n", quote(package.identity.as_str()));
     for (index, (id, dependency)) in package.dependencies.iter().enumerate() {
         writeln!(
@@ -363,10 +363,11 @@ fn render(
 #[derive(Default)]
 struct Imports {
     names: BTreeMap<(PackageId, String), String>,
+    role_apis: BTreeSet<ApiId>,
 }
 
 impl Imports {
-    fn new(package: &SemanticPackage) -> Self {
+    fn new(package: &SemanticPackage, packages: &BTreeMap<PackageId, SemanticPackage>) -> Self {
         let mut refs = BTreeSet::new();
         package
             .types
@@ -440,7 +441,22 @@ impl Imports {
                 (value, alias)
             })
             .collect();
-        Self { names }
+        let role_apis = std::iter::once(package)
+            .chain(
+                package
+                    .dependencies
+                    .keys()
+                    .filter_map(|id| packages.get(id)),
+            )
+            .flat_map(|owner| owner.apis.values())
+            .filter(|api| {
+                api.capabilities
+                    .keys()
+                    .any(|id| crate::role_member_name(id.as_str()).is_some())
+            })
+            .map(|api| api.identity.clone())
+            .collect();
+        Self { names, role_apis }
     }
     fn ty(&self, reference: &TypeRef) -> String {
         self.names
@@ -612,13 +628,21 @@ fn render_api(
         )
         .unwrap();
     }
-    output.push_str("  capabilities {\n");
+    // Round-trip API roles without exposing compiler-owned action members in
+    // packages, documentation or the source returned by Apis.Get.
+    let roles = api.uses_roles();
+    output.push_str(if roles {
+        "  roles {\n"
+    } else {
+        "  capabilities {\n"
+    });
     for (id, capability) in &api.capabilities {
-        render_capability(&mut output, id, capability, mode);
+        if !roles || capability.public {
+            render_capability(&mut output, id, capability, mode);
+        }
     }
-    // Groups grant their members, so both forms carry them.
     for (id, group) in &api.groups {
-        render_group(&mut output, id, group, mode);
+        render_group(&mut output, id, group, mode, roles.then_some(api));
     }
     output.push_str("  }\n}\n");
     output
@@ -629,13 +653,11 @@ fn render_group(
     id: &CapabilityId,
     group: &CapabilityGroupDefinition,
     mode: CanonicalMode,
+    roles: Option<&ApiDefinition>,
 ) {
-    writeln!(
-        block,
-        "    group {} {{",
-        crate::semantic::capability_name(id.as_str())
-    )
-    .unwrap();
+    let name = crate::semantic::capability_name(id.as_str());
+    let kind = if roles.is_some() { "role" } else { "group" };
+    writeln!(block, "    {kind} {name} {{").unwrap();
     let title = if mode == CanonicalMode::Presentation {
         group.title.as_str()
     } else {
@@ -645,6 +667,28 @@ fn render_group(
     writeln!(block, "      description {};", quote(&group.description)).unwrap();
     writeln!(block, "      grants {};", quote(&group.grants)).unwrap();
     for member in &group.members {
+        if let Some(api) = roles {
+            let parent =
+                crate::role_member_name(member.as_str()).expect("roles contain action members");
+            if parent == name {
+                let mut own = api.capabilities[member].clone();
+                if own.administrative {
+                    block.push_str("      administrative;\n");
+                }
+                for included in group.members.iter().filter(|other| *other != member) {
+                    let inherited = &api.capabilities[included];
+                    own.allows
+                        .retain(|action| !inherited.allows.contains(action));
+                    own.hooks.retain(|hook| !inherited.hooks.contains(hook));
+                }
+                if !own.allows.is_empty() || !own.hooks.is_empty() {
+                    render_allows(block, &own);
+                }
+            } else {
+                writeln!(block, "      includes {parent};").unwrap();
+            }
+            continue;
+        }
         writeln!(
             block,
             "      capability {};",
@@ -701,6 +745,11 @@ fn render_capability(
         .unwrap();
         writeln!(block, "      grants {};", quote(&capability.grants)).unwrap();
     }
+    render_allows(block, capability);
+    block.push_str("    }\n");
+}
+
+fn render_allows(block: &mut String, capability: &CapabilityDefinition) {
     block.push_str("      allows {\n");
     let mut allows = capability.allows.iter().collect::<Vec<_>>();
     allows.sort_by_key(|selection| selection_key(selection));
@@ -710,7 +759,7 @@ fn render_capability(
     for hook in &capability.hooks {
         writeln!(block, "        hook {hook};").unwrap();
     }
-    block.push_str("      }\n    }\n");
+    block.push_str("      }\n");
 }
 
 fn render_action(output: &mut String, id: &ActionId, value: &ActionDefinition, imports: &Imports) {
@@ -925,6 +974,8 @@ fn render_uses(
                 let name = crate::semantic::capability_name(capability.as_str());
                 let kind = if name.contains('.') || name == "public" {
                     "capability"
+                } else if imports.role_apis.contains(api) {
+                    "role"
                 } else {
                     "group"
                 };

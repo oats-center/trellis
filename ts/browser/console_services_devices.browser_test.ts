@@ -145,18 +145,21 @@ version = "1.0.0"
 gauges = "gauges.trellis"
 
 [dependencies]
+trellis = { package = "trellis", path = "../../../crates/builtin-contracts" }
 units = { package = "units", workspace = "ghcr.io/example", version = "^2.1.0" }
 `;
 const GAUGES = `import { Measure } from units;
+import { jobs } from trellis;
 api gauges@v1 {
   title "Gauges";
   description "Gauge readings.";
   rpc Read { input Measure; output Measure; }
-  capabilities {
-    capability gauges.read { title "Read gauges"; description "Read gauge values."; grants "Sees gauge values."; allows { rpc Read; } }
+  roles {
+    role technician { title "Gauge technician"; description "Read gauge values."; allows { rpc Read; } }
   }
 }
-service Gauge { implements gauges; }
+service Gauge { implements gauges; use jobs { required role viewer; role responder; } }
+device Panel { use gauges { required role technician; } }
 `;
 const UNITS_MANIFEST = `[package]
 name = "units"
@@ -564,6 +567,9 @@ test("B01c a dependency Trellis doesn't have is listed, and adding its files let
       ]);
       // The service's own IDL was never chosen again.
       await page.getByText("Adds gauges.Gauge.").waitFor();
+      const access = page.getByRole("region", { name: "Roles and access" });
+      await access.getByText("Job viewer", { exact: true }).waitFor();
+      await access.getByText("Job responder", { exact: true }).waitFor();
       await missing.getByLabel("Files used for units").waitFor();
       assert.equal(
         await missing
@@ -584,8 +590,39 @@ test("B01c a dependency Trellis doesn't have is listed, and adding its files let
       const stored = await runtime.callAdminRpc("authDeploymentsGet", {
         deploymentId,
       });
+      await page.goto(
+        `${runtime.consoleUrl}/console/admin/services/${deploymentId}`,
+      );
+      await page.getByRole("tab", { name: "Roles & access" }).click();
+      await access.getByText("Job responder", { exact: true }).waitFor();
+      assert.equal(
+        await access.getByText("Granted", { exact: true }).count(),
+        2,
+      );
       assert.equal(stored.deployment.participantId, "localhost/gauges.Gauge");
       assert.equal(stored.deployment.title, displayName);
+
+      // A device in the same package asks for a different API role.
+      await page.goto(
+        `${runtime.consoleUrl}/console/admin/devices/profiles/new`,
+      );
+      await page.getByLabel("Name", { exact: true }).fill("Field panel");
+      await page
+        .getByLabel("Device IDL")
+        .setInputFiles([
+          file("trellis.toml", GAUGES_MANIFEST),
+          file("gauges.trellis", GAUGES),
+        ]);
+      await access.getByText("Gauge technician", { exact: true }).waitFor();
+      await page
+        .getByRole("button", { name: "Add device type", exact: true })
+        .click();
+      const panel = codecs.ulid.decode(
+        await page.getByTestId("created-id").textContent(),
+      );
+      await page.goto(`${runtime.consoleUrl}/console/admin/devices/${panel}`);
+      await access.getByText("Gauge technician", { exact: true }).waitFor();
+      await access.getByText("Granted", { exact: true }).waitFor();
       await assertNoBrowserErrors(errors);
     } finally {
       await context.close();
