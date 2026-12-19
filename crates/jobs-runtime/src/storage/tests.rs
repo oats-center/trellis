@@ -536,7 +536,6 @@ async fn workbench_keyset_uses_equal_sort_tie_breakers_across_mutation() {
             .unwrap();
     }
     let mut filter = JobsWorkbenchFilter {
-        root_job_id: None,
         service: None,
         job_type: None,
         states: None,
@@ -632,7 +631,6 @@ async fn query_jobs_sanitizes_fts_search() {
 
     let page = store
         .query_jobs(&JobsWorkbenchFilter {
-            root_job_id: None,
             search: Some("weird\"".to_string()),
             sort: JobsWorkbenchSort::default(),
             after: None,
@@ -653,7 +651,6 @@ async fn query_jobs_sanitizes_fts_search() {
     assert_eq!(page.entries[0].job.id, "job-1");
     store
         .query_jobs(&JobsWorkbenchFilter {
-            root_job_id: None,
             search: Some("\"".to_string()),
             sort: JobsWorkbenchSort::default(),
             after: None,
@@ -672,7 +669,6 @@ async fn query_jobs_sanitizes_fts_search() {
     assert!(matches!(
         store
             .query_jobs(&JobsWorkbenchFilter {
-                root_job_id: None,
                 search: Some("x".repeat(MAX_FTS_SEARCH_CHARS + 1)),
                 sort: JobsWorkbenchSort::default(),
                 after: None,
@@ -788,7 +784,6 @@ async fn query_jobs_groups_and_sorts() {
     }
 
     let filter = JobsWorkbenchFilter {
-        root_job_id: None,
         sort: JobsWorkbenchSort {
             field: JobsWorkbenchSortField::Runtime,
             descending: true,
@@ -1489,7 +1484,6 @@ async fn fresh_worker_listing_excludes_stale_records() {
 async fn search(store: &JobsStore, text: &str) -> Vec<String> {
     store
         .query_jobs(&JobsWorkbenchFilter {
-            root_job_id: None,
             search: Some(text.to_string()),
             sort: JobsWorkbenchSort::default(),
             after: None,

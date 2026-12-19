@@ -112,9 +112,10 @@ again nor hands the message back. Both runtimes do this. Keyed lease
 renewal is a separate fence; failure cancels local work and prevents stale
 completion. Job execution and side effects are at least once.
 
-The Console reads a job family with the optional `Jobs.Query` filter
-`rootJobId`. It pages through the root and its retained descendants within
-the selected tenant, across services. Only `parentJobId` establishes an edge.
+The Console searches `Jobs.Query` by the root job ID. An exact root ID also
+matches its retained descendants within the selected tenant, across services.
+The graph checks lineage to discard unrelated text matches on every page.
+Only `parentJobId` establishes an edge.
 A missing parent stays unavailable. The bounded `Jobs.Inspect` related list
 also includes matches by trace, wait, operation and concurrency key, which
 can connect otherwise independent jobs.

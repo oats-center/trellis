@@ -242,9 +242,7 @@ test("Jobs connects the root, siblings and descendants beyond the inspection sam
       });
       await runtime.waitFor(
         async () => {
-          const result = await admin
-            .jobsQuery({ rootJobId: root.id })
-            .orThrow();
+          const result = await admin.jobsQuery({ search: root.id }).orThrow();
           return (
             result.items.length === 13 &&
             result.items.every(

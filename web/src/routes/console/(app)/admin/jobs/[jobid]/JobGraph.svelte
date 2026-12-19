@@ -67,11 +67,16 @@
     }
     void traverseAll<Member>(async (page) => {
       if (disposed) return { items: [] };
-      const response = await trellis.jobsQuery({ rootJobId, page }).orThrow();
+      const response = await trellis
+        .jobsQuery({ search: rootJobId, page })
+        .orThrow();
       return { items: response.items, cursor: response.page.nextCursor };
     }).then((result) => {
       if (disposed || inspection !== current) return;
-      family = result.items;
+      // A text match is not evidence of a relationship.
+      family = result.items.filter(
+        (job) => job.id === rootJobId || job.lineage?.rootJobId === rootJobId,
+      );
       incomplete = !result.complete;
       loading = false;
     });

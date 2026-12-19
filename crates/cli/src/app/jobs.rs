@@ -73,7 +73,6 @@ pub(super) async fn run(format: OutputFormat, command: JobsCommand) -> miette::R
                 )
             };
             let input = JobsQueryRequest {
-                root_job_id: None,
                 tenant_id: crate::app::native_auth::active_tenant(),
                 group_by: None,
                 page: page(&args.page),

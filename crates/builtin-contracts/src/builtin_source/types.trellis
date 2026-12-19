@@ -1512,8 +1512,6 @@ model JobsMetricsSummaryGroup {
 }
 
 model JobsQueryRequest {
-  /// The root job itself and every job descended from it, across services.
-  rootJobId?: string;
   tenantId?: string;
   groupBy?: JobsQueryRequestGroupBy;
   page?: CursorQuery;

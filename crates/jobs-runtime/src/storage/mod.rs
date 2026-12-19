@@ -95,8 +95,6 @@ pub struct JobsPage {
 /// Filter used by the Jobs workbench query surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobsWorkbenchFilter {
-    /// Include only this root and its descendants in the selected tenant.
-    pub root_job_id: Option<String>,
     /// Optional service filter.
     pub service: Option<String>,
     /// Optional job type filter.
