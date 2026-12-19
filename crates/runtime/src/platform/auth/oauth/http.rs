@@ -813,8 +813,9 @@ async fn login_page(
         }
     };
     let flow = match store.authorization(transaction, &session, now).await {
-        Ok(flow) => flow,
-        Err(_) => return lapsed(&engine, transaction, ErrorCode::InvalidRequest).await,
+        Ok(Some(flow)) => flow,
+        Ok(None) => return lapsed(&engine, transaction, ErrorCode::InvalidRequest).await,
+        Err(cause) => return error(failed("could not read the sign-in authorization", cause)),
     };
     let callback = match flow.request {
         super::portal::ConsentRequest::Authorization(pairs) => pairs
@@ -1253,7 +1254,8 @@ pub(super) async fn login_and_flow(
     let flow = store
         .authorization(transaction, &login.session_id, now)
         .await
-        .map_err(|_| ErrorCode::InvalidRequest)?;
+        .map_err(|cause| failed("could not read the sign-in authorization", cause))?
+        .ok_or(ErrorCode::InvalidRequest)?;
     Ok((login, flow))
 }
 

@@ -229,6 +229,37 @@ pub(super) async fn sign_in(
     Some(sign_in)
 }
 
+// Both the initial redirect and callback require the same browser-bound
+// authorization. Only a successful lookup can establish that it has lapsed.
+async fn sign_in_authorization(
+    engine: &OAuthEngine,
+    transaction: &str,
+    session: &str,
+    provider: &str,
+    now: i64,
+) -> Result<super::portal::PortalAuthorization, ErrorCode> {
+    let store = engine.server.store();
+    let (reason, code) = match store.authorization(transaction, session, now).await {
+        Ok(Some(flow)) => return Ok(flow),
+        Ok(None) => ("sign_in_expired", ErrorCode::InvalidRequest),
+        Err(cause) => (
+            "sign_in_unavailable",
+            super::http::failed("could not read the sign-in authorization", cause),
+        ),
+    };
+    record_sign_in_failure(
+        &store.authority,
+        transaction,
+        "oidc",
+        reason,
+        Some(session),
+        None,
+        Some(provider),
+    )
+    .await;
+    Err(code)
+}
+
 pub(super) async fn start(
     State(engine): State<Arc<OAuthEngine>>,
     Path(provider): Path<String>,
@@ -315,22 +346,11 @@ pub(super) async fn start(
         }) else {
             return error(ErrorCode::InvalidRequest);
         };
-        let authorization = match store.authorization(transaction, &session, now).await {
-            Ok(authorization) => authorization,
-            Err(_) => {
-                record_sign_in_failure(
-                    authority,
-                    transaction,
-                    "oidc",
-                    "sign_in_expired",
-                    Some(&session),
-                    None,
-                    Some(&provider),
-                )
-                .await;
-                return error(ErrorCode::InvalidRequest);
-            }
-        };
+        let authorization =
+            match sign_in_authorization(&engine, transaction, &session, &provider, now).await {
+                Ok(flow) => flow,
+                Err(code) => return error(code),
+            };
         if authority.portal_login(&cookie, &csrf, now).await.is_ok() {
             return Redirect::to(&format!("/consent?transaction={transaction}")).into_response();
         }
@@ -636,14 +656,18 @@ pub(super) async fn callback(
         error(ErrorCode::InvalidRequest)
     };
     // Account links and device approvals have no authorization to resume.
-    if flow.account_token.is_none()
-        && flow.device_review.is_none()
-        && store
-            .authorization(&flow.authorization_transaction, &session, now)
-            .await
-            .is_err()
-    {
-        return invalid("sign_in_expired").await;
+    if flow.account_token.is_none() && flow.device_review.is_none() {
+        if let Err(code) = sign_in_authorization(
+            &engine,
+            &flow.authorization_transaction,
+            &session,
+            &refusal_provider,
+            now,
+        )
+        .await
+        {
+            return error(code);
+        }
     }
     if let Some(issuer) = form
         .get("iss")

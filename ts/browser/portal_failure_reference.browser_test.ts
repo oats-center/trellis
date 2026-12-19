@@ -56,7 +56,13 @@ test(
         await page.goto(`${runtime.consoleUrl}/console`, {
           waitUntil: "domcontentloaded",
         });
-        await page.getByRole("link", { name: "Continue with Company" }).click();
+        const provider = page.getByRole("link", {
+          name: "Continue with Company",
+        });
+        const href = await provider.getAttribute("href");
+        assert(href);
+        const begin = new URL(href, page.url());
+        await provider.click();
         const alert = page.getByRole("alert").filter({ hasText: "Reference:" });
         await alert.waitFor();
         const text = (await alert.textContent()) ?? "";
@@ -92,6 +98,44 @@ test(
         // never shows it.
         assert.equal(typeof line.fields.cause, "string");
         assert(!text.includes(String(line.fields.cause)), text);
+
+        // Replay this browser's sign-in first with unreadable authorization
+        // data and then with no record. Only the second request has expired.
+        const transaction = begin.searchParams.get("transaction");
+        assert(transaction);
+        const lookup = createHash("sha256")
+          .update(transaction)
+          .digest("base64url");
+        const where = `WHERE kind='authorization' AND lookup_hash='${lookup}'`;
+        await execPostgresSql(
+          runtime.postgresUrl,
+          `UPDATE trellis_platform.oauth_artifacts SET sealed_record=set_byte(sealed_record, 0, get_byte(sealed_record, 0) # 1) ${where}`,
+        );
+        const broken = await page.request.get(begin.href);
+        assert.equal(broken.status(), 500);
+        const failure = /Reference: (ER[0-7][0-9A-HJKMNP-TV-Z]{25})/.exec(
+          await broken.text(),
+        )?.[1];
+        assert(failure);
+        await runtime.waitFor(() =>
+          runtime.controlPlaneOutput().includes(failure),
+        );
+        const reasons = await queryPostgresJson<{ reason: string }>(
+          runtime.postgresUrl,
+          `SELECT data_json->>'reason' AS reason FROM trellis_platform.security_audit WHERE kind='login.failed' AND data_json->>'requestId'='${failure}'`,
+        );
+        assert.deepEqual(reasons, [{ reason: "sign_in_unavailable" }]);
+        await execPostgresSql(
+          runtime.postgresUrl,
+          `DELETE FROM trellis_platform.oauth_artifacts ${where}`,
+        );
+        const missing = await page.request.get(begin.href);
+        assert.equal(missing.status(), 400);
+        const expired = await queryPostgresJson<{ target: string }>(
+          runtime.postgresUrl,
+          "SELECT target_id AS target FROM trellis_platform.security_audit WHERE kind='login.failed' AND data_json->>'reason'='sign_in_expired'",
+        );
+        assert.deepEqual(expired, [{ target: transaction }]);
       } finally {
         await browser.close();
         if (!dexStopped) await dex.stop();

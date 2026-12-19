@@ -1025,7 +1025,7 @@ impl OAuthStorage {
         id: &str,
         session: &str,
         now: i64,
-    ) -> Result<super::portal::PortalAuthorization, StorageError> {
+    ) -> Result<Option<super::portal::PortalAuthorization>, StorageError> {
         let mut conn = self.authority.pool().acquire().await.map_err(failure)?;
         let lookup = hash(id);
         let sealed: Option<Vec<u8>> = sqlx::query_scalar(
@@ -1036,17 +1036,19 @@ impl OAuthStorage {
         .fetch_optional(&mut *conn)
         .await
         .map_err(failure)?;
-        let sealed = sealed.ok_or_else(|| StorageError::new("authorization unavailable"))?;
+        let Some(sealed) = sealed else {
+            return Ok(None);
+        };
         let mut flow: super::portal::PortalAuthorization =
             self.decode("authorization", &lookup, &sealed)?;
         if flow.session_id != session || flow.expires_at <= now {
-            return Err(StorageError::new("authorization unavailable"));
+            return Ok(None);
         }
         if let Some(presentation) = &mut flow.presentation {
             presentation.lookup_hash = lookup;
             presentation.sealed_digest = URL_SAFE_NO_PAD.encode(Sha256::digest(&sealed));
         }
-        Ok(flow)
+        Ok(Some(flow))
     }
 
     /// The request of an authorization this browser can no longer continue,
@@ -1180,7 +1182,7 @@ impl OAuthStorage {
         sign_up: super::portal::DeviceSignUp,
         now: i64,
     ) -> Result<(), StorageError> {
-        let Ok(flow) = self.authorization(id, session, now).await else {
+        let Some(flow) = self.authorization(id, session, now).await? else {
             return Ok(());
         };
         let super::portal::ConsentRequest::Device {
@@ -3425,7 +3427,8 @@ mod tests {
                 .store()
                 .authorization(transaction, &guest.session_id, now + 301)
                 .await
-                .is_ok());
+                .unwrap()
+                .is_some());
             assert!(engine
                 .server
                 .store()
@@ -3466,7 +3469,8 @@ mod tests {
                 .store()
                 .authorization(transaction, &guest.session_id, now + 601)
                 .await
-                .is_err());
+                .unwrap()
+                .is_none());
             assert!(engine
                 .server
                 .store()

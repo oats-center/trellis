@@ -262,8 +262,16 @@ async fn step(
         }
     };
     let flow = match store.authorization(transaction, &session, now).await {
-        Ok(flow) => flow,
-        Err(_) => return super::http::lapsed(engine, transaction, ErrorCode::InvalidRequest).await,
+        Ok(Some(flow)) => flow,
+        Ok(None) => {
+            return super::http::lapsed(engine, transaction, ErrorCode::InvalidRequest).await
+        }
+        Err(cause) => {
+            return super::http::error(super::http::failed(
+                "could not read the sign-in authorization",
+                cause,
+            ))
+        }
     };
     let person = match store.authority.portal_login(&cookie, &csrf, now).await {
         Ok(login) => match signed_in(store, &login.principal_id).await {
