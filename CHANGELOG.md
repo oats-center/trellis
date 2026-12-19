@@ -8,6 +8,17 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- TypeScript RPCs now default to a five-second timeout, up from three seconds. Explicit timeouts still take precedence.
+
+### Fixed
+
+- The IDL compiler rejects role and legacy group selections that do not match the API declaration, including across package imports.
+- Generated Rust clients report optional hook management as available only when the session holds the grant.
+- OIDC sign-in now distinguishes an expired authorization from a failed lookup. Operators can correlate an unavailable sign-in with its server error reference.
+- Retiring the last HTTP API on a later Console page returns to the previous populated page.
+
 ## [0.106.0-rc.3] - 2026-12-19
 
 ### Added

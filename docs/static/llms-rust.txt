@@ -429,6 +429,10 @@ stores values through `Auth.Config.Set`.
 
 ### HTTP callers and outgoing hooks
 
+Check the generated client's `availability()` before offering optional hook
+management. The session must hold the grant even when the role only manages
+a hook and gives no event subscription.
+
 Native hook decisions use the generated provider's register_authorize_subscription_customer_orders
 and register_authorize_delivery_customer_orders methods for a CustomerOrders
 hook. The subscriber is in the typed decision input. For ordinary HTTP requests

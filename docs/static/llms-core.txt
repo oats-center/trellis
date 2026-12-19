@@ -116,7 +116,7 @@ error naming both. Register the app's OAuth client with the same kind.
 Declare API access with `roles { role viewer { title "Viewer"; description
 "Read orders."; allows { rpc Get; } } }`. Use `includes viewer;` inside
 another role in the same API to inherit the viewer's actions. Cycles are
-invalid. A role needs actions or included roles. Its `grants` text defaults
+invalid. A role needs actions, hook management rights or included roles. Its `grants` text defaults
 to the description. Update consent wording when the promise changes.
 Use `use orders { required role viewer; role editor; }` for required read
 access and optional editing. Required wins for repeated requests. `use Api;`
@@ -124,6 +124,8 @@ selects nothing. Generated callers expose the selected actions. Check
 availability before using optional access. An editor can satisfy a viewer
 request without granting write access to that caller. A user must hold the
 whole role for an optional role to be available.
+Use `role` for API roles and `group` for legacy capability groups, including
+in imported APIs. The built-in Trellis roles also accept `group`.
 When migrating an existing API from permissions to roles, update its IDL
 and callers. The operator must force-replace the API and grant the new
 roles explicitly, even when the RPCs are unchanged. Administrators can

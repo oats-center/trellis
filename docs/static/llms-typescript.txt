@@ -83,7 +83,7 @@ Services import `TrellisService` from `@oatscenter/trellis/service`. Connect
 with the generated participant, provisioned identity seed, and Trellis URL;
 `name` is optional. Set `telemetry: false` to disable automatic telemetry.
 Optional `runtime` controls service logging (including `false` to disable it),
-default request timeout, event stream selection, no-responder retry, and health
+default request timeout (5000 ms), event stream selection, no-responder retry, and health
 heartbeat interval. Deployment/instance assignment, installed
 package/participant evidence, capabilities, resources, signed session authority,
 and transport permissions are resolved server-side; no authorization-context
