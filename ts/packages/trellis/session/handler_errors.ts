@@ -146,6 +146,8 @@ export function reconstructDeclaredRpcError(
  * runtime does not know is left out of the line.
  */
 export type FailureLogFields = {
+  /** W3C span ID of the handling RPC or job attempt. */
+  spanId?: string;
   /** RPC method, Operation, event, job type or webhook the failure belongs to. */
   route?: string;
   /** The caller's `request-id`, or the job's inherited request ID. */
@@ -221,6 +223,7 @@ export function logFailure(
     error_id: error.id,
     ...(requestId === undefined ? {} : { request_id: requestId }),
     ...(traceId === undefined ? {} : { trace_id: traceId }),
+    ...(fields.spanId === undefined ? {} : { span_id: fields.spanId }),
     ...(fields.route === undefined ? {} : { route: fields.route }),
     ...(fields.service === undefined ? {} : { service: fields.service }),
     ...(fields.caller?.principal === undefined

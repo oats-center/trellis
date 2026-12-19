@@ -1,6 +1,12 @@
 import { headers as natsHeaders, type MsgHdrs } from "@nats-io/nats-core";
 import { newId } from "../../../values.ts";
-import { context, ROOT_CONTEXT, SpanKind, trace } from "@opentelemetry/api";
+import {
+  context,
+  ROOT_CONTEXT,
+  SpanKind,
+  SpanStatusCode,
+  trace,
+} from "@opentelemetry/api";
 
 import {
   getActiveJobSnapshot,
@@ -332,7 +338,6 @@ export class JobManager<TPayload = unknown, TResult = unknown> {
     const now = meta.nowIso();
     const id = meta.nextJobId();
     const parent = getActiveJobSnapshot();
-    const context = createJobContext();
     const serviceName = this.#context.jobs!.serviceName;
 
     const submission = prepareJobSubmission({
@@ -343,7 +348,6 @@ export class JobManager<TPayload = unknown, TResult = unknown> {
       jobId: id,
       payload,
       createdAt: now,
-      context,
       parent,
     });
 
@@ -638,25 +642,22 @@ export class JobManager<TPayload = unknown, TResult = unknown> {
   ): Promise<JobProcessOutcome<TResult>> {
     const startedAt = performance.now();
     const route = routeToken("job", job.type);
-    const carrier = createMapCarrier();
-    carrier.set("traceparent", job.context.traceparent);
-    if (job.context.tracestate) {
-      carrier.set("tracestate", job.context.tracestate);
-    }
-    const producer = trace.getSpanContext(extractTraceContext(carrier));
+    const producer = trace.getSpanContext(jobProducerContext(job.context));
     const span = getTrellisTracer().startSpan(
-      "trellis.job.attempt.start",
+      "trellis.job.attempt",
       {
         kind: SpanKind.CONSUMER,
-        attributes: { "trellis.route": route },
+        attributes: {
+          "trellis.route": job.type,
+          "trellis.job.id": job.id,
+          "trellis.request.id": job.context.requestId,
+          "trellis.job.producer.trace_id": job.context.traceId,
+        },
         links: producer ? [{ context: producer }] : [],
       },
       ROOT_CONTEXT,
     );
-    const attemptContext = trace.setSpanContext(
-      ROOT_CONTEXT,
-      span.spanContext(),
-    );
+    const attemptContext = trace.setSpan(ROOT_CONTEXT, span);
     let outcome = "error";
     try {
       const pending = context.with(attemptContext, () =>
@@ -669,7 +670,6 @@ export class JobManager<TPayload = unknown, TResult = unknown> {
           validation,
         ),
       );
-      span.end();
       const result = await pending;
       outcome =
         result.outcome === "stale_completion_ignored"
@@ -679,23 +679,10 @@ export class JobManager<TPayload = unknown, TResult = unknown> {
             : result.outcome;
       return result;
     } finally {
+      span.setAttribute("trellis.outcome", outcome);
+      if (["error", "failed", "dead", "retry"].includes(outcome))
+        span.setStatus({ code: SpanStatusCode.ERROR });
       span.end();
-      context.with(attemptContext, () => {
-        getTrellisTracer()
-          .startSpan(
-            "trellis.job.attempt.finish",
-            {
-              kind: SpanKind.CONSUMER,
-              attributes: {
-                "trellis.route": route,
-                "trellis.outcome": outcome,
-              },
-              links: producer ? [{ context: producer }] : [],
-            },
-            attemptContext,
-          )
-          .end();
-      });
       recordCatalogDuration(
         "trellis.job.attempt.duration",
         performance.now() - startedAt,
@@ -1411,7 +1398,7 @@ export function prepareJobSubmission<TPayload>(args: {
     jobId: args.jobId,
     payload: args.payload,
     createdAt: args.createdAt,
-    context: args.context ?? createJobContext(),
+    context: args.context ?? createJobContext(args.queue, args.jobId),
     trigger: parent ? parentJobTrigger(parent) : { kind: "serviceCode" },
     ...(parent ? { lineage: childJobLineage(parent) } : {}),
   };
@@ -1481,14 +1468,35 @@ function computeDeadline(now: string, deadlineMs?: number): string | undefined {
   return timestamp.toISOString();
 }
 
-export function createJobContext(): JobContext {
+/** Restore the validated producer context for worker reads and attempt links. */
+export function jobProducerContext(job: JobContext) {
+  const carrier = createMapCarrier();
+  carrier.set("traceparent", job.traceparent);
+  if (job.tracestate) carrier.set("tracestate", job.tracestate);
+  return extractTraceContext(carrier);
+}
+
+function createJobContext(queue: string, jobId: string): JobContext {
   const parent = getActiveJobSnapshot();
   if (parent) {
     return parent.context;
   }
 
+  const requestId = newId("request");
+  const producer = getTrellisTracer().startSpan("trellis.job.create", {
+    kind: SpanKind.PRODUCER,
+    attributes: {
+      "trellis.route": queue,
+      "trellis.job.id": jobId,
+      "trellis.request.id": requestId,
+    },
+  });
   const carrier = createMapCarrier();
-  injectTraceContext(carrier);
+  try {
+    injectTraceContext(carrier, producer);
+  } finally {
+    producer.end();
+  }
   const inheritedTraceparent = carrier.get("traceparent");
   const traceparent = isValidTraceparent(inheritedTraceparent)
     ? inheritedTraceparent
@@ -1496,7 +1504,7 @@ export function createJobContext(): JobContext {
   const tracestate = carrier.get("tracestate");
 
   return {
-    requestId: newId("request"),
+    requestId,
     traceId: traceparent.slice(3, 35),
     traceparent,
     ...(tracestate ? { tracestate } : {}),

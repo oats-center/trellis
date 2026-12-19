@@ -2010,6 +2010,14 @@ principal/login state, and the online issuer, not constructing a raw subject or
 granting access in application code. Run the consumer repository's own checks
 after generation; Trellis-repository xtask commands are not consumer commands.
 
+For traced RPCs, follow the W3C trace ID across calls. Each client and server
+span pair shares one signed `trellis.request.id`. Filter on `rpc.service` and
+`rpc.method` or on `trellis.route` (for example `trellis.jobs@v1:History`).
+A worker reads history under the creation trace. Each job attempt links back to
+the producer and has its own trace for downstream calls. Search by
+`trellis.job.id` across retries. RPC and job failure logs include `span_id`
+when traced and job failures also include `producer_trace_id`.
+
 A failed request, Operation, job attempt or event delivery is logged once by
 the process that failed, in one structured line. Its `error_id` is the `id` of
 the error the caller received, which Console and the CLI show as

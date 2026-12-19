@@ -153,7 +153,7 @@ export function requestBuiltRpc<
         return subject;
       }
       const route = trellisRoute("rpc", method);
-      const span = startClientSpan(route);
+      const span = startClientSpan(route, rpcCtx.permission);
       const attempt = async (): Promise<Result<TOutput, BaseError>> => {
         const msgResult = await requestMessage(ctx, {
           method,
@@ -290,6 +290,7 @@ export function requestBuiltRpc<
         // decode. The attempt counter remains the transport-attempt boundary.
         const logicalStartedAt = performance.now();
         const recordLogicalOutcome = (outcome: string): void => {
+          span.setAttribute("trellis.outcome", outcome);
           recordCatalogDuration(
             "trellis.rpc.client.duration",
             performance.now() - logicalStartedAt,
@@ -562,6 +563,7 @@ export async function requestMessage<TA extends RuntimeApi, TRequests>(
       headers.set("proof", authHeaders.proof);
       headers.set("iat", String(authHeaders.iat));
       headers.set("request-id", authHeaders.requestId);
+      args.span?.setAttribute("trellis.request.id", authHeaders.requestId);
       headers.set(
         "Trellis-Session-Request",
         JSON.stringify(authHeaders.request),
@@ -811,7 +813,8 @@ export function requestJson<TA extends RuntimeApi, TRequests>(
 ): AsyncResult<JsonValue, TransportError | UnexpectedError> {
   return AsyncResult.from(
     (async () => {
-      const span = startClientSpan(route);
+      const span = startClientSpan(route, permission);
+      let outcome = "error";
       return await withSpanAsync(span, async () => {
         try {
           const payload = JSON.stringify(body);
@@ -863,6 +866,7 @@ export function requestJson<TA extends RuntimeApi, TRequests>(
           }
 
           if (response.headers?.get("status") === "error") {
+            span.setStatus({ code: SpanStatusCode.ERROR });
             const errorData = parse(TrellisErrorDataSchema, json).take();
             if (isErr(errorData)) {
               return err(
@@ -890,6 +894,7 @@ export function requestJson<TA extends RuntimeApi, TRequests>(
             );
           }
 
+          outcome = "ok";
           span.setStatus({ code: SpanStatusCode.OK });
           return ok(json);
         } catch (cause) {
@@ -906,6 +911,7 @@ export function requestJson<TA extends RuntimeApi, TRequests>(
           });
           return err(error);
         } finally {
+          span.setAttribute("trellis.outcome", outcome);
           span.end();
         }
       });

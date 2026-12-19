@@ -16,6 +16,8 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tracing::Instrument as _;
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 #[cfg(feature = "device")]
 use trellis_protocol::{DeviceEnrollmentSessionProofInput, SessionProofInput};
 
@@ -2710,10 +2712,59 @@ pub struct CertifiedCall<'a> {
     pub max_reply_bytes: usize,
 }
 
+/// Both native clients and the HTTP bridge issue certified calls. Start the
+/// span at the outermost boundary so retries share the signed request ID.
+struct ClientRpcSpan(tracing::Span);
+
+impl ClientRpcSpan {
+    fn start(api_id: &str, method: &str, request_id: &str) -> Self {
+        let span = tracing::info_span!(
+            "trellis.rpc.client",
+            "otel.name" = %format_args!("trellis.rpc.client {api_id}:{method}"),
+            "otel.kind" = "client",
+            "rpc.system" = "trellis",
+            "rpc.service" = api_id,
+            "rpc.method" = method,
+            "messaging.system" = "nats",
+            "messaging.destination" = %format_args!("{api_id}:{method}"),
+            "trellis.route" = %format_args!("{api_id}:{method}"),
+            "trellis.request.id" = request_id,
+            "trellis.outcome" = tracing::field::Empty,
+        );
+        Self(span)
+    }
+
+    async fn run(
+        self,
+        call: impl std::future::Future<Output = Result<Value, TrellisClientError>>,
+    ) -> Result<Value, TrellisClientError> {
+        let span = self.0;
+        let result = call.instrument(span.clone()).await;
+        match &result {
+            Ok(_) => {
+                span.record("trellis.outcome", "ok");
+                span.set_status(opentelemetry::trace::Status::Ok);
+            }
+            Err(error) => {
+                let outcome = TrellisClient::client_outcome(error);
+                span.record("trellis.outcome", outcome);
+                span.set_status(opentelemetry::trace::Status::error(outcome));
+            }
+        }
+        result
+    }
+}
+
 impl CertifiedCall<'_> {
     /// Sign, send and verify a single RPC or Operation exchange. Only an
     /// explicit no-responders reply can cause a resend.
     pub async fn send(self, body: &Value) -> Result<Value, TrellisClientError> {
+        ClientRpcSpan::start(&self.api.api_id, &self.action.name, &self.request_id)
+            .run(self.send_inner(body))
+            .await
+    }
+
+    async fn send_inner(self, body: &Value) -> Result<Value, TrellisClientError> {
         let Self {
             nats,
             auth,
@@ -2904,49 +2955,56 @@ impl TrellisClient {
         body: &Value,
     ) -> Result<Value, TrellisClientError> {
         let deadline = self.transport_deadline();
-        timeout(deadline.saturating_duration_since(Instant::now()), async {
-            let lease = self
-                .acquire_transport(
-                    std::slice::from_ref(&subject),
-                    &[format!("{}.>", self.inbox_prefix)],
+        let request_id = new_request_id();
+        let span = ClientRpcSpan::start(api_id, &action.name, &request_id);
+        span.run(async {
+            timeout(deadline.saturating_duration_since(Instant::now()), async {
+                let lease = self
+                    .acquire_transport(
+                        std::slice::from_ref(&subject),
+                        &[format!("{}.>", self.inbox_prefix)],
+                        deadline,
+                    )
+                    .await?;
+                let (own, _) = self
+                    .authorization_owner()
+                    .authorize_own_action(lease.nats(), api_id, &action)
+                    .await?;
+                let api = own
+                    .authority()
+                    .apis
+                    .iter()
+                    .find(|api| api.api_id == api_id)
+                    .ok_or_else(|| {
+                        TrellisClientError::AuthorizationUnavailable(
+                            "operation API unavailable".into(),
+                        )
+                    })?;
+                let result = CertifiedCall {
+                    nats: lease.nats(),
+                    auth: &self.auth,
+                    owner: self.authorization_owner(),
+                    authority_digest: own.digest(),
+                    api,
+                    action: &action,
+                    expected_deployment_id: expected_deployment_id.as_deref(),
+                    subject,
+                    request_id,
                     deadline,
-                )
-                .await?;
-            let (own, _) = self
-                .authorization_owner()
-                .authorize_own_action(lease.nats(), api_id, &action)
-                .await?;
-            let api = own
-                .authority()
-                .apis
-                .iter()
-                .find(|api| api.api_id == api_id)
-                .ok_or_else(|| {
-                    TrellisClientError::AuthorizationUnavailable("operation API unavailable".into())
-                })?;
-            let result = CertifiedCall {
-                nats: lease.nats(),
-                auth: &self.auth,
-                owner: self.authorization_owner(),
-                authority_digest: own.digest(),
-                api,
-                action: &action,
-                expected_deployment_id: expected_deployment_id.as_deref(),
-                subject,
-                request_id: new_request_id(),
-                deadline,
-                max_reply_bytes: usize::MAX,
-            }
-            .send(body)
-            .await;
-            if result.is_ok() || matches!(&result, Err(TrellisClientError::RpcError(_))) {
-                self.authorization_owner()
-                    .assert_accepted_response_allowed(&own)?;
-            }
-            result
+                    max_reply_bytes: usize::MAX,
+                }
+                .send_inner(body)
+                .await;
+                if result.is_ok() || matches!(&result, Err(TrellisClientError::RpcError(_))) {
+                    self.authorization_owner()
+                        .assert_accepted_response_allowed(&own)?;
+                }
+                result
+            })
+            .await
+            .unwrap_or(Err(TrellisClientError::Timeout))
         })
         .await
-        .map_err(|_| TrellisClientError::Timeout)?
     }
 }
 

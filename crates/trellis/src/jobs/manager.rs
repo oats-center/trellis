@@ -92,7 +92,7 @@ pub struct PreparedJobSubmission {
     job_id: String,
     payload: Value,
     created_at: String,
-    context: JobContext,
+    pub(crate) context: JobContext,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trigger: Option<JobTrigger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1676,6 +1676,16 @@ fn not_enqueued(
 }
 
 fn new_job_context(request_id: String, job_id: &str, timestamp: &str) -> JobContext {
+    if let Some(carrier) = crate::telemetry::propagation::TraceCarrier::capture() {
+        if let Some(trace_id) = trace_id_from_traceparent(&carrier.traceparent) {
+            return JobContext {
+                request_id,
+                trace_id: trace_id.to_owned(),
+                traceparent: carrier.traceparent,
+                tracestate: carrier.tracestate,
+            };
+        }
+    }
     let trace_id = synthesize_trace_id(&request_id, job_id, timestamp);
     let span_id = synthesize_span_id(&trace_id, &request_id);
     let traceparent = format!("00-{trace_id}-{span_id}-01");
@@ -1770,7 +1780,18 @@ where
     let id = meta.next_job_id();
     let parent = ACTIVE_PARENT_JOB.try_with(Clone::clone).ok();
     let context = parent.as_ref().map_or_else(
-        || new_job_context(meta.next_job_id(), &id, &now),
+        || {
+            // Capture a real producer even when submission is the first traced work.
+            let request_id = meta.next_job_id();
+            tracing::info_span!(
+                "trellis.job.create",
+                "otel.kind" = "producer",
+                "trellis.route" = queue_type,
+                "trellis.job.id" = id.as_str(),
+                "trellis.request.id" = request_id.as_str(),
+            )
+            .in_scope(|| new_job_context(request_id, &id, &now))
+        },
         |parent| parent.context.clone(),
     );
     let trigger = parent.as_ref().map_or_else(

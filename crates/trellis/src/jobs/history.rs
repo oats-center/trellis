@@ -1,3 +1,5 @@
+use crate::telemetry::propagation::TraceCarrier;
+use opentelemetry::{context::FutureExt as _, trace::TraceContextExt as _, Context};
 use std::fmt;
 
 use crate::client::TrellisClient;
@@ -29,7 +31,18 @@ pub(crate) async fn read(
     client: &TrellisClient,
     queue: &str,
     job_id: &str,
+    producer: Option<&crate::jobs::types::JobContext>,
 ) -> Result<Vec<(u64, JobEvent)>, HistoryReadError> {
+    // Workers read history before an attempt exists. A wait in caller code
+    // keeps its active span, falling back to the job's creation context.
+    let current = Context::current();
+    let parent = if current.span().span_context().is_valid() {
+        current
+    } else {
+        producer
+            .and_then(|job| TraceCarrier::new(job.traceparent.clone(), job.tracestate.clone()))
+            .map_or(current, |carrier| carrier.context())
+    };
     let mut next = 1_u64;
     let mut through = None;
     let mut events = Vec::new();
@@ -54,6 +67,7 @@ pub(crate) async fn read(
                 &serde_json::to_value(input)
                     .map_err(|error| HistoryReadError::Read(error.to_string()))?,
             )
+            .with_context(parent.clone())
             .await
             .map_err(|error| HistoryReadError::Read(error.to_string()))?;
         let page: crate::__types::trellis::JobsHistoryResponse = serde_json::from_value(value)

@@ -9,6 +9,7 @@ import type { RegisteredJobHandler } from "./service.ts";
 // Every service serves requests: select the provider protocol build before
 // anything uses the protocol.
 import "../../auth/protocol_wasm_provider.ts";
+import { context, trace, isSpanContextValid } from "@opentelemetry/api";
 import { jetstream } from "@nats-io/jetstream";
 import {
   headers as natsHeaders,
@@ -49,6 +50,7 @@ import { parseSchema } from "../../codec.ts";
 import type { Codec } from "../../generated.ts";
 import { isJsonValue } from "../../participant_runtime/json.ts";
 import {
+  jobProducerContext,
   JobManager as InternalJobManager,
   JobProcessError as InternalJobProcessError,
 } from "./internal_jobs/job-manager.ts";
@@ -531,7 +533,12 @@ export function createJobRef<TPayload, TResult, TUpdate = unknown>(args: {
               "JOBS",
               args.queueBinding.publishPrefix,
               args.seed,
-              () => args.readHistory(args.queueType, args.seed.id),
+              () =>
+                trace.getActiveSpan()
+                  ? args.readHistory(args.queueType, args.seed.id)
+                  : context.with(jobProducerContext(args.seed.context), () =>
+                      args.readHistory(args.queueType, args.seed.id),
+                    ),
             );
             if (event) {
               current = snapshotFromLifecycleEvent(
@@ -1062,7 +1069,10 @@ export function createJobsFacade<
                   "JOBS",
                   queueBinding.publishPrefix,
                   job,
-                  () => args.readHistory(queueType, job.id),
+                  () =>
+                    context.with(jobProducerContext(job.context), () =>
+                      args.readHistory(queueType, job.id),
+                    ),
                 ),
               nats: args.nc,
               instanceId: newId("owner"),
@@ -1205,13 +1215,16 @@ export function createJobsFacade<
                   },
                 );
 
+                const active = trace.getActiveSpan()?.spanContext();
+                const attempt =
+                  active && isSpanContextValid(active) ? active : undefined;
                 const jobErrorContext = {
                   jobType: queueType,
                   requestId: job.context().requestId,
                   service: args.serviceName,
                   contractId: args.contractId,
                   contractDigest: args.contractDigest,
-                  traceId: job.context().traceId,
+                  traceId: attempt?.traceId ?? job.context().traceId,
                 };
                 // The job ID is the reference Console and the CLI show.
                 const logJobFailure = (error: BaseError) =>
@@ -1219,9 +1232,11 @@ export function createJobsFacade<
                     route: queueType,
                     requestId: jobErrorContext.requestId,
                     traceId: jobErrorContext.traceId,
+                    ...(attempt ? { spanId: attempt.spanId } : {}),
                     service: args.serviceName,
                     extra: {
                       job_id: job.job().id,
+                      producer_trace_id: job.context().traceId,
                       tries: job.job().tries,
                       retry: error instanceof RetryJobError,
                     },

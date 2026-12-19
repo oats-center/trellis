@@ -676,13 +676,14 @@ async function processRpcMessage<TA extends RuntimeApi, TRequests>(
   );
 
   // Start a server span for this RPC handler
-  const span = startServerSpan(trellisRoute("rpc", method), parentContext);
+  const serverRoute = trellisRoute("rpc", method);
+  const span = startServerSpan(serverRoute, parentContext, rpcCtx.permission);
   const incomingTraceId = traceIdFromTraceparent(
     msg.headers?.get("traceparent"),
   );
   observed.traceId = activeTraceId(span) ?? incomingTraceId;
 
-  const serverRoute = trellisRoute("rpc", method);
+  if (span.isRecording()) observed.spanId = span.spanContext().spanId;
   const serverStartedAt = performance.now();
   recordCatalogUpDown("trellis.rpc.server.inflight", 1, {
     "trellis.route": serverRoute,
@@ -699,6 +700,7 @@ async function processRpcMessage<TA extends RuntimeApi, TRequests>(
       | "cancelled"
       | "error",
   ): void => {
+    span.setAttribute("trellis.outcome", outcome);
     recordCatalogUpDown("trellis.rpc.server.inflight", -1, {
       "trellis.route": serverRoute,
     });
@@ -718,6 +720,11 @@ async function processRpcMessage<TA extends RuntimeApi, TRequests>(
       let caller: SessionCaller;
       let callerInboxPrefix = "_INBOX";
       const handlerRequestIdFromHeader = msg.headers?.get("request-id") ?? "";
+      if (
+        handlerRequestIdFromHeader &&
+        handlerRequestIdFromHeader.length <= 128
+      )
+        span.setAttribute("trellis.request.id", handlerRequestIdFromHeader);
       const handlerTraceIdFromHeader = traceIdFromTraceparent(
         msg.headers?.get("traceparent"),
       );
@@ -912,15 +919,23 @@ async function processRpcMessage<TA extends RuntimeApi, TRequests>(
       return ok({ payload: encoded, afterReply });
     };
 
-    const result = await execute();
-    if (isErr(result)) {
-      result.error.withTraceId(activeTraceId(span) ?? incomingTraceId);
-      finishServerObservation(outcomeForFailure(result.error));
-    } else {
-      finishServerObservation("ok");
+    let outcome: ReturnType<typeof outcomeForFailure> | "ok" = "error";
+    try {
+      const result = await execute();
+      if (isErr(result)) {
+        result.error.withTraceId(activeTraceId(span) ?? incomingTraceId);
+        outcome = outcomeForFailure(result.error);
+      } else {
+        outcome = "ok";
+      }
+      return result;
+    } catch (error) {
+      span.setStatus({ code: SpanStatusCode.ERROR });
+      throw error;
+    } finally {
+      finishServerObservation(outcome);
+      span.end();
     }
-    span.end();
-    return result;
   });
 }
 
@@ -954,6 +969,7 @@ export async function respondWithError<TA extends RuntimeApi, TRequests>(
     ...(traceId === undefined ? {} : { traceId }),
     service: ctx.name,
     ...(context.caller === undefined ? {} : { caller: context.caller }),
+    ...(context.spanId === undefined ? {} : { spanId: context.spanId }),
     ...(context.responseBytes === undefined
       ? {}
       : { extra: { response_bytes: context.responseBytes } }),

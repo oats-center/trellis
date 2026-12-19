@@ -35,6 +35,7 @@ import type {
 
 /** What an RPC learned before it failed, for the failure's log line. */
 export type RpcObservation = {
+  spanId?: string;
   caller?: { principal: string; session: string };
   traceId?: string;
 };

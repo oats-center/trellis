@@ -8,6 +8,10 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- Trellis server and both SDKs now include the versioned API and method in RPC span names. Update exact-name filters to use `rpc.service` and `rpc.method`. Client and server spans share a signed request ID, and failure logs identify the handling span. Job history reads follow the submission trace. Each attempt links to the producer and carries its own trace through downstream calls.
+
 ### Added
 
 - Administrators can turn on **Skip account confirmation** for all registered web apps in **Sign-in → Methods** or with `trellis sign-in set --skip-account-confirmation`. The Portal then uses the signed-in account when consent is settled unless the app requests account selection. The database migration runs automatically and keeps confirmation on by default.
