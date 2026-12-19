@@ -12,8 +12,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@oatscenter/result": "0.106.0-rc.2",
-    "@oatscenter/trellis": "0.106.0-rc.2",
-    "@oatscenter/trellis-svelte": "0.106.0-rc.2"
+    "@oatscenter/result": "0.106.0-rc.3",
+    "@oatscenter/trellis": "0.106.0-rc.3",
+    "@oatscenter/trellis-svelte": "0.106.0-rc.3"
   }
 }

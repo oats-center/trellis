@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.106.0-rc.3] - 2026-12-19
+
 ### Added
 
 - Apps can request Directory reader for read-only sharing suggestions from active user profiles.
