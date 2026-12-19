@@ -2,8 +2,8 @@ use crate::{
     ast::{
         Action, Alias, Api, ApiUse, Capability, CapabilityGroup, ConfigField, Declaration, Enum,
         Field, Import, JobScheduleAst, MemberValue, Model, ParsedSource, Participant, Prelude,
-        PreludeDependency, Resource, ResourceValue, Selection, Spanned, TypeExpr, Verifier,
-        VerifierValue,
+        PreludeDependency, Resource, ResourceValue, Selection, SelectionKind, Spanned, TypeExpr,
+        Verifier, VerifierValue,
     },
     lexer::{lex, Token, TokenKind},
     semantic::SourceUnit,
@@ -849,20 +849,24 @@ impl<'a> Parser<'a> {
                             // Capabilities are `area.action`; groups are one name.
                             let kind = self.word_text()?;
                             let name = self.name_statement()?;
-                            match kind.as_str() {
-                                "capability" if name.contains('.') || name == "public" => {}
-                                "role" if !name.contains('.') && name != "public" => {}
-                                "group" if !name.contains('.') => {}
+                            let kind = match kind.as_str() {
+                                "capability" if name.contains('.') || name == "public" => {
+                                    SelectionKind::Capability
+                                }
+                                "role" if !name.contains('.') && name != "public" => {
+                                    SelectionKind::Role
+                                }
+                                "group" if !name.contains('.') => SelectionKind::Group,
                                 "capability" | "group" | "role" => {
                                     return Err(self
                                         .error_previous(format!("'{name}' is not a {kind} name")))
                                 }
                                 _ => return Err(self.error_previous("expected a role selection")),
-                            }
+                            };
                             if required {
-                                required_capabilities.push(name);
+                                required_capabilities.push((kind, name));
                             } else {
-                                optional_capabilities.push(name);
+                                optional_capabilities.push((kind, name));
                             }
                         }
                         self.token(TokenKind::RBrace)?;

@@ -169,11 +169,18 @@ pub(crate) struct ConfigField {
     pub span: Range<usize>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SelectionKind {
+    Capability,
+    Group,
+    Role,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ApiUse {
     pub api: String,
-    pub required_capabilities: Vec<String>,
-    pub optional_capabilities: Vec<String>,
+    pub required_capabilities: Vec<(SelectionKind, String)>,
+    pub optional_capabilities: Vec<(SelectionKind, String)>,
 }
 
 #[derive(Clone, Debug)]

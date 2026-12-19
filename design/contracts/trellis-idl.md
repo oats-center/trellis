@@ -216,6 +216,11 @@ role can include others from the same API. Includes are resolved in dependency
 order, deduplicating shared descendants and rejecting cycles. An editor can
 fulfil a viewer request. A viewer request selects only viewer actions.
 
+The compiler checks the selection keyword against the API declaration, including
+for imported APIs. Use `role` for roles and `group` for legacy capability groups.
+The built-in `trellis` package publishes platform roles as groups and accepts
+both spellings for those groups.
+
 The compiler lowers the role to a v1 group with the role's public name.
 A private member named `.role.<name>` carries the complete set of actions so an
 HTTP key can approve the role as a unit. The group also holds each inherited

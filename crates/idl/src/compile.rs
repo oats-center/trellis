@@ -1040,13 +1040,35 @@ fn capability_id(api: &ApiId, name: &str) -> CapabilityId {
 }
 
 /// Resolve a capability a participant names on a used API.
-fn named_capability(api: &ApiDefinition, name: &str) -> miette::Result<CapabilityId> {
+fn named_capability(
+    api: &ApiDefinition,
+    kind: ast::SelectionKind,
+    name: &str,
+) -> miette::Result<CapabilityId> {
+    use ast::SelectionKind;
     let id = capability_id(&api.identity, name);
-    if api.capabilities.contains_key(&id) || api.groups.contains_key(&id) {
-        Ok(id)
-    } else {
-        Err(miette!("unknown capability '{id}'"))
+    if matches!(kind, SelectionKind::Capability) {
+        if !api.capabilities.contains_key(&id) {
+            return Err(miette!("unknown capability '{id}'"));
+        }
+        return Ok(id);
     }
+    let role = matches!(kind, SelectionKind::Role);
+    let expected = if role { "role" } else { "group" };
+    if !api.groups.contains_key(&id) {
+        return Err(miette!("unknown {expected} '{id}'"));
+    }
+    // Built-in Trellis roles are published as groups of platform capabilities.
+    let builtin = api
+        .identity
+        .as_str()
+        .rsplit_once('.')
+        .is_some_and(|(package, _)| package == BUILTIN_PACKAGE);
+    if role != api.uses_roles() && !(role && builtin) {
+        let actual = if role { "group" } else { "role" };
+        return Err(miette!("expected {expected} '{id}', found {actual}"));
+    }
+    Ok(id)
 }
 
 fn resolve_api(
@@ -1649,15 +1671,15 @@ fn resolve_authoring(
                 required_capabilities: BTreeSet::new(),
                 optional_capabilities: BTreeSet::new(),
             });
-        for name in &use_.required_capabilities {
+        for (kind, name) in &use_.required_capabilities {
             selected
                 .required_capabilities
-                .insert(named_capability(&api, name)?);
+                .insert(named_capability(&api, *kind, name)?);
         }
-        for name in &use_.optional_capabilities {
+        for (kind, name) in &use_.optional_capabilities {
             selected
                 .optional_capabilities
-                .insert(named_capability(&api, name)?);
+                .insert(named_capability(&api, *kind, name)?);
         }
     }
     let mut config = BTreeMap::new();
@@ -1698,7 +1720,11 @@ fn resolve_authoring(
                 optional_capabilities: BTreeSet::new(),
             })
             .required_capabilities
-            .insert(named_capability(auth, "config.readApp")?);
+            .insert(named_capability(
+                auth,
+                ast::SelectionKind::Capability,
+                "config.readApp",
+            )?);
     }
     for (api_id, selected) in &mut uses {
         let api = &used_apis[api_id];

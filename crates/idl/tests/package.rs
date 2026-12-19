@@ -38,6 +38,63 @@ fn source(alias: &str, path: &str, source: &str) -> SourceUnit {
 }
 
 #[test]
+fn participant_selections_distinguish_imported_roles_from_groups() {
+    let mut provider = manifest(&[("api", "api.trellis")]);
+    provider.package.name = "common".into();
+    provider.package.workspace = None;
+    let mut consumer = manifest(&[("app", "app.trellis")]);
+    consumer.dependencies.insert(
+        "common".into(),
+        Dependency {
+            package: "common".into(),
+            version: None,
+            path: Some("common".into()),
+            workspace: None,
+        },
+    );
+    for (declaration, valid, invalid) in [
+        (
+            r#"capabilities {
+          capability data.read { title "Read"; description "Read data."; grants "Read."; allows { rpc Get; } }
+          group viewer { title "Viewer"; description "View data."; grants "View."; capability data.read; }
+        }"#,
+            "required group",
+            "required role",
+        ),
+        (
+            r#"roles { role viewer { title "Viewer"; description "View data."; allows { rpc Get; } } }"#,
+            "role",
+            "group",
+        ),
+    ] {
+        let api = format!(
+            r#"model Value {{ text: string; }}
+          api data@v1 {{ title "Data"; description "Data.";
+            rpc Get {{ input Value; output Value; }} {declaration} }}"#
+        );
+        let dependency = compile_project(
+            &provider,
+            vec![source("api", "api.trellis", &api)],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let compile = |selection: &str| {
+            let app = format!(
+                "import {{ data }} from common; service Reader {{ use data {{ {selection} viewer; }} }}"
+            );
+            compile_project(
+                &consumer,
+                vec![source("app", "app.trellis", &app)],
+                BTreeMap::from([("common".into(), dependency.clone())]),
+            )
+        };
+        compile(valid).unwrap();
+        let error = compile(invalid).unwrap_err();
+        assert!(error.to_string().contains("viewer"), "{error}");
+    }
+}
+
+#[test]
 fn rejects_api_names_that_produce_invalid_api_ids() {
     let error = compile_project(
         &manifest(&[("api", "api.trellis")]),
