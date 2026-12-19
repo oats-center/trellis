@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.105.4] - 2026-12-19
+
 ### Changed
 
 - The Console shows job families as clickable graphs and matches waiting jobs to recent worker check-ins by service and job type. Use the optional `rootJobId` filter on `Jobs.Query` to page through a job family.

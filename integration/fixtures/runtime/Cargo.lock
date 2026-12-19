@@ -3070,7 +3070,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-builtin-contracts"
-version = "0.105.3"
+version = "0.105.4"
 dependencies = [
  "miette",
  "trellis-idl",
@@ -3078,7 +3078,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-codegen-rust"
-version = "0.105.3"
+version = "0.105.4"
 dependencies = [
  "prettyplease",
  "semver",
@@ -3093,7 +3093,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-idl"
-version = "0.105.3"
+version = "0.105.4"
 dependencies = [
  "base64 0.23.1",
  "jsonschema",
@@ -3111,7 +3111,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-models"
-version = "0.105.0"
+version = "0.105.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -3139,7 +3139,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-rs"
-version = "0.105.3"
+version = "0.105.4"
 dependencies = [
  "async-nats",
  "base64 0.23.1",
@@ -3199,7 +3199,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-runtime-apis"
-version = "0.105.3"
+version = "0.105.4"
 dependencies = [
  "futures-util",
  "serde",
@@ -3211,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-runtime-support"
-version = "0.105.3"
+version = "0.105.4"
 dependencies = [
  "jiff",
  "tokio",

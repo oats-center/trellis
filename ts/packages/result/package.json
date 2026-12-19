@@ -1,6 +1,6 @@
 {
   "name": "@oatscenter/result",
-  "version": "0.105.3",
+  "version": "0.105.4",
   "license": "Apache-2.0",
   "type": "module",
   "exports": "./mod.ts",
