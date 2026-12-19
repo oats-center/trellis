@@ -980,7 +980,12 @@ fn only_a_dev_start_creates_and_runs_a_development_installation() {
             .output()
             .expect("run trellis-server");
         assert!(!output.status.success(), "start without NATS succeeded");
-        String::from_utf8_lossy(&output.stderr).into_owned()
+        // The diagnostic wraps at the terminal width, including long config paths.
+        String::from_utf8_lossy(&output.stderr)
+            .split_whitespace()
+            .filter(|part| *part != "│")
+            .collect::<Vec<_>>()
+            .join(" ")
     };
     let installation = workdir.0.join("config/trellis");
 
