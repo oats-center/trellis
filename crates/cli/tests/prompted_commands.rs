@@ -403,8 +403,10 @@ async fn commands_ask_for_missing_input_on_a_terminal_and_fail_fast_without_one(
     session.send_line("Prompted readers").unwrap();
     session.exp_string("Description").unwrap();
     session.send_line("").unwrap();
-    session.exp_string("Capabilities").unwrap();
-    session.send_line("trellis.auth.v1:users.read").unwrap();
+    session.exp_string("API roles (optional)").unwrap();
+    session
+        .send_line("trellis.auth.v1:directoryReader")
+        .unwrap();
     session
         .exp_string("every user created from now on?")
         .unwrap();
@@ -421,7 +423,7 @@ async fn commands_ask_for_missing_input_on_a_terminal_and_fail_fast_without_one(
         .expect("the prompted role exists");
     assert_eq!(
         role["capabilities"][0]["capabilityId"],
-        "trellis.auth.v1:users.read"
+        "trellis.auth.v1:directoryReader"
     );
     assert_eq!(role["assignToNewUsers"], false);
 
