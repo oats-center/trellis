@@ -12,7 +12,7 @@ and this project adheres to
 
 ### Changed
 
-- The Console shows job families as clickable graphs and matches waiting jobs to recent worker check-ins by service and job type. Use the optional `rootJobId` filter on `Jobs.Query` to page through a job family.
+- The Console shows job families as clickable graphs and matches waiting jobs to recent worker check-ins by service and job type. Searching for a root job ID also finds its descendants.
 - Console admins can find roles by the permissions they grant, assign several at once and review selections across filters for users, sign-in groups, roles and apps. The Console displays payloads as JSON and waits three seconds before showing a connection spinner.
 
 ### Fixed

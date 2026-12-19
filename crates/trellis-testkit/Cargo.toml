@@ -26,7 +26,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 trellis-rs = { path = "../trellis", version = "0.105.4" }
 trellis-protocol = { path = "../protocol", version = "0.102.2" }
-trellis-models = { path = "../models", version = "0.105.4" }
+trellis-models = { path = "../models", version = "0.105.0" }
 flate2 = "1.1.9"
 tar = "0.4.46"
 libc = "0.2.186"

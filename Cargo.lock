@@ -6623,7 +6623,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-models"
-version = "0.105.4"
+version = "0.105.0"
 dependencies = [
  "serde",
  "serde_json",

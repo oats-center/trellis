@@ -151,4 +151,4 @@ tokio-util = { version = "0.7.18", features = ["rt"] }
 trellis-runtime-support = { path = "crates/runtime-support" }
 ulid = "3.0.0"
 trellis-protocol = { path = "crates/protocol", version = "0.102.2" }
-trellis-models = { path = "crates/models", version = "0.105.4" }
+trellis-models = { path = "crates/models", version = "0.105.0" }
