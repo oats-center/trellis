@@ -8,21 +8,22 @@ and this project adheres to
 
 ## [Unreleased]
 
-### Changed
-
-- On first startup, Trellis converts custom roles to fully covered built-in roles and audits any lost access. Standalone user and service account permissions and individual app preapprovals are retired. Switching a service API to roles requires operator force replacement and fresh grants.
-- Apps can request Directory reader for read-only sharing suggestions from active user profiles.
-
-- APIs can declare roles with inherited access. Apps, services and devices can request required and optional roles. All seven built-in APIs offer roles for common responsibilities such as investigating sign-ins and responding to failed jobs. The Console shows access before deployment and uses one role picker for users, service accounts, apps, API keys and custom roles.
-
-- Trellis server and both SDKs now include the versioned API and method in RPC span names. Update exact-name filters to use `rpc.service` and `rpc.method`. Client and server spans share a signed request ID, and failure logs identify the handling span. Job history reads follow the submission trace. Each attempt links to the producer and carries its own trace through downstream calls.
-
 ### Added
 
+- Apps can request Directory reader for read-only sharing suggestions from active user profiles.
 - Administrators can turn on **Skip account confirmation** for all registered web apps in **Sign-in → Methods** or with `trellis sign-in set --skip-account-confirmation`. The Portal then uses the signed-in account when consent is settled unless the app requests account selection. The database migration runs automatically and keeps confirmation on by default.
+
+### Changed
+
+- The Console shows clickable job families and matches waiting jobs to recent worker check-ins by service and job type. Searching for a root job ID also finds its descendants.
+- The Console displays payloads as JSON and waits three seconds before showing a connection spinner. Administrators can select several roles across searches and review them together.
+- On first startup, Trellis converts custom roles to fully covered built-in roles and audits any lost access. Standalone user and service account permissions and individual app preapprovals are retired. Switching a service API to roles requires operator force replacement and fresh grants.
+- APIs can declare roles with inherited access. Apps, services and devices can request required and optional roles. All seven built-in APIs offer roles for common responsibilities such as investigating sign-ins and responding to failed jobs. The Console shows access before deployment and uses one role picker for users, service accounts, apps, API keys and custom roles.
+- Trellis server and both SDKs now include the versioned API and method in RPC span names. Update exact-name filters to use `rpc.service` and `rpc.method`. Client and server spans share a signed request ID, and failure logs identify the handling span. Job history reads follow the submission trace. Each attempt links to the producer and carries its own trace through downstream calls.
 
 ### Fixed
 
+- Failed sign-ins now appear in the Console audit log. Administrators can filter events by outcome and correlate requests with account, provider and session details without exposing credentials or provider error text.
 - When password sign-in is off and only one OIDC provider is enabled, Trellis takes users straight to that provider. A failed sign-in still shows the error and a retry link.
 - Registered browser apps keep preapproved optional capabilities when users clear other choices. When preapproval covers all requested access the user holds, the Portal skips the approval screen.
 

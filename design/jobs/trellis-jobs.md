@@ -112,6 +112,20 @@ again nor hands the message back. Both runtimes do this. Keyed lease
 renewal is a separate fence; failure cancels local work and prevents stale
 completion. Job execution and side effects are at least once.
 
+The Console searches `Jobs.Query` by the root job ID. An exact root ID also
+matches its retained descendants within the selected tenant, across services.
+The graph checks lineage to discard unrelated text matches on every page.
+Only `parentJobId` establishes an edge.
+A missing parent stays unavailable. The bounded `Jobs.Inspect` related list
+also includes matches by trace, wait, operation and concurrency key, which
+can connect otherwise independent jobs.
+
+For a pending job the Console matches recent worker check-ins by both service
+and job type. An instance reporting the same job type for another service
+cannot pick it up. A check-in confirms recent contact only. The worker may
+already be busy. When the presence query is unavailable, the Console keeps
+the ordinary waiting status.
+
 Ordinary service workers and job references reconstruct lifecycle history through
 the native `Jobs.History` RPC. The runtime derives the deployment from verified
 service authority, validates the current declared queue binding, and reads only

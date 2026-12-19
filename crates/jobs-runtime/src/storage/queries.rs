@@ -835,9 +835,15 @@ fn push_workbench_from_where(
             .push_bind(timestamp_nanos(since));
     }
     if let Some(search) = search {
-        qb.push(" AND j.search_tsv @@ websearch_to_tsquery('simple', ")
+        // An exact root ID matches the entire retained family, even if a
+        // descendant's searchable text never mentions that ID.
+        qb.push(" AND (j.id = ")
             .push_bind(search)
-            .push(")");
+            .push(" OR j.root_job_id = ")
+            .push_bind(search)
+            .push(" OR j.search_tsv @@ websearch_to_tsquery('simple', ")
+            .push_bind(search)
+            .push("))");
     }
     if let Some(queue_key) = &filter.queue_key {
         qb.push(" AND COALESCE(j.concurrency_key, 'unkeyed') = ")

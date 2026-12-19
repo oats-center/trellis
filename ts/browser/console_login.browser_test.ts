@@ -89,8 +89,28 @@ test("signing in opens the Console in one page load and one token exchange", asy
       assert.equal(new URL(page.url()).pathname, "/console/profile");
 
       traffic = { documents: 0, discovery: 0, tokens: [] };
-      await page.reload({ waitUntil: "domcontentloaded" });
+      // Hold the real token exchange during a slow connection. A spinner
+      // appearing on the first paint would flash on every ordinary reload.
+      const pending = Promise.withResolvers<void>();
+      const spinner = page.getByRole("progressbar", {
+        name: "Connecting to Trellis",
+      });
+      await page.route(
+        (url) => url.pathname === "/token",
+        async (route) => {
+          await pending.promise;
+          await route.continue();
+        },
+      );
+      try {
+        await page.reload({ waitUntil: "domcontentloaded" });
+        await spinner.waitFor({ state: "visible", timeout: 10000 });
+        assert((await page.evaluate(() => performance.now())) >= 3000);
+      } finally {
+        pending.resolve();
+      }
       await settled();
+      await spinner.waitFor({ state: "hidden" });
       assert.deepEqual(traffic, { documents: 1, discovery: 1, tokens: [200] });
     } finally {
       await context.close();

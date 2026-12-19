@@ -1,4 +1,5 @@
 <script lang="ts">
+  import JobGraph from "./JobGraph.svelte";
   import { resolve } from "$lib/console_paths";
   import { afterNavigate } from "$app/navigation";
   import { page } from "$app/state";
@@ -84,7 +85,6 @@
   );
   const attempts = $derived(inspection?.attempts ?? []);
   const errors = $derived(inspection?.errors ?? []);
-  const related = $derived(inspection?.related ?? []);
   const timeline = $derived(inspection?.timeline ?? []);
   const activeWaits = $derived(
     job?.state === "active" ? (job.waitingOn ?? []) : [],
@@ -121,14 +121,6 @@
     job ? names.deploymentFor(job.service) : undefined,
   );
 
-  const relatedReasonLabels = {
-    trace: "Same trace",
-    parent: "Same parent",
-    root: "Same root",
-    operation: "Same operation",
-    concurrency: "Same concurrency key",
-    wait: "Wait edge",
-  } as const;
   const triggerLabels: Record<string, string> = {
     schedule: "Schedule",
     operation: "Operation",
@@ -138,16 +130,6 @@
     serviceCode: "Service code",
     parentJob: "Parent job",
   };
-
-  function relatedReasonLabel(reason: string): string | null {
-    if (reason === "trace") return relatedReasonLabels.trace;
-    if (reason === "parent") return relatedReasonLabels.parent;
-    if (reason === "root") return relatedReasonLabels.root;
-    if (reason === "operation") return relatedReasonLabels.operation;
-    if (reason === "concurrency") return relatedReasonLabels.concurrency;
-    if (reason === "wait") return relatedReasonLabels.wait;
-    return null;
-  }
 
   function waitTargetLabel(edge: WaitEdge): string {
     return (
@@ -167,22 +149,6 @@
     if (Number.isNaN(startedMs)) return UNSET;
     return friendlyDuration(Date.now() - startedMs);
   }
-
-  const relatedWithReason = $derived.by(() => {
-    return related
-      .map((candidate) => {
-        const matchedBy =
-          "matchedBy" in candidate ? candidate.matchedBy : undefined;
-        const label =
-          typeof matchedBy === "string" && matchedBy.length > 0
-            ? relatedReasonLabel(matchedBy)
-            : null;
-        return { job: candidate, match: { label: label ?? "" } };
-      })
-      .filter((entry) => entry.match.label.length > 0);
-  });
-
-  const meaningfulRelated = $derived(relatedWithReason);
 
   const jobRuntime = $derived.by(() => {
     if (!job) return UNSET;
@@ -662,6 +628,13 @@
       description="It may have finished and been cleaned up."
     />
   {:else}
+    {#if inspection}
+      {#key inspection.job.id}<JobGraph
+          {inspection}
+          serviceName={names.participant}
+        />{/key}
+    {/if}
+
     <div class="job-body">
       <div class="job-main">
         <div class="trellis-section p-5">
@@ -810,51 +783,6 @@
             </div>
           {/if}
         </div>
-
-        {#if job.lineage?.parentJobId || job.lineage?.rootJobId || meaningfulRelated.length > 0}
-          <Panel title="Related jobs">
-            <ul class="plain-list">
-              {#if job.lineage?.parentJobId}
-                <li>
-                  <a
-                    class="link link-hover"
-                    href={resolve(
-                      `/admin/jobs/${encodeURIComponent(job.lineage.parentJobId)}`,
-                    )}>The job that started this one</a
-                  >
-                </li>
-              {/if}
-              {#if job.lineage?.rootJobId && job.lineage.rootJobId !== job.lineage.parentJobId}
-                <li>
-                  <a
-                    class="link link-hover"
-                    href={resolve(
-                      `/admin/jobs/${encodeURIComponent(job.lineage.rootJobId)}`,
-                    )}>The first job in this chain</a
-                  >
-                </li>
-              {/if}
-              {#each meaningfulRelated as entry (entry.job.id)}
-                {@const relatedState = jobStateLabel(entry.job)}
-                <li class="flex flex-wrap items-center gap-2">
-                  <a
-                    class="link link-hover"
-                    href={resolve(
-                      `/admin/jobs/${encodeURIComponent(entry.job.id)}`,
-                    )}>{sentenceName(entry.job.type)}</a
-                  >
-                  <StatusBadge
-                    label={relatedState.label}
-                    status={relatedState.tone}
-                  />
-                  <span class="text-xs text-base-content/60"
-                    >{entry.match?.label ?? ""}</span
-                  >
-                </li>
-              {/each}
-            </ul>
-          </Panel>
-        {/if}
 
         <details class="trellis-section more-details">
           <summary>More details</summary>

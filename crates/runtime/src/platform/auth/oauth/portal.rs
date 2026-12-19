@@ -467,149 +467,181 @@ impl PostgresAuthorizationStore {
         request_id: &str,
         now: i64,
     ) -> Result<PortalLogin, AuthError> {
-        let (username, password) = credentials;
-        {
-            let mut conn = self.pool().acquire().await?;
-            if !super::super::sign_in::read(&mut conn).await?.local_users {
+        let mut portal_id = None;
+        let mut attempted = None;
+        let mut reason = "password_disabled";
+        let result = async {
+            let (username, password) = credentials;
+            {
+                let mut conn = self.pool().acquire().await?;
+                if !super::super::sign_in::read(&mut conn).await?.local_users {
+                    return Err(AuthError::Denied);
+                }
+            }
+            reason = "invalid_credentials";
+            if username.len() > 256 || password.len() > 4096 || replacement_cookie.len() != 43 {
                 return Err(AuthError::Denied);
             }
-        }
-        if username.len() > 256 || password.len() > 4096 || replacement_cookie.len() != 43 {
-            return Err(AuthError::Denied);
-        }
-        let cookie_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes()));
-        let csrf_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(csrf.as_bytes()));
-        let replacement_hash =
-            URL_SAFE_NO_PAD.encode(Sha256::digest(replacement_cookie.as_bytes()));
-        let (session_id, principal, hash, version): (String, String, String, i64) = {
-            let mut conn = self.pool().acquire().await?;
-            let session: Option<String> = sqlx::query_scalar(
-                "SELECT portal_session_id \
+            let cookie_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes()));
+            let csrf_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(csrf.as_bytes()));
+            let replacement_hash =
+                URL_SAFE_NO_PAD.encode(Sha256::digest(replacement_cookie.as_bytes()));
+            reason = "session_expired";
+            let (session_id, principal, hash, version): (String, String, String, i64) = {
+                let mut conn = self.pool().acquire().await?;
+                let session: Option<String> = sqlx::query_scalar(
+                    "SELECT portal_session_id \
                  FROM trellis_platform.portal_sessions \
                  WHERE cookie_hash = $1 AND csrf_hash = $2 AND expires_at > $3 \
                    AND login_session_id IS NULL",
-            )
-            .bind(&cookie_hash)
-            .bind(&csrf_hash)
-            .bind(now)
-            .fetch_optional(&mut *conn)
-            .await?;
-            let session = session.ok_or(AuthError::Denied)?;
-            let credentials: Option<(String, String, i64)> = sqlx::query_as(
-                "SELECT c.principal_id, c.password_hash, c.version \
+                )
+                .bind(&cookie_hash)
+                .bind(&csrf_hash)
+                .bind(now)
+                .fetch_optional(&mut *conn)
+                .await?;
+                let session = session.ok_or(AuthError::Denied)?;
+                portal_id = Some(session.clone());
+                reason = "invalid_credentials";
+                let credentials: Option<(String, Option<String>, i64, bool)> = sqlx::query_as(
+                    "SELECT c.principal_id, c.password_hash, c.version, p.state = 'active' \
                  FROM trellis_platform.local_credentials c \
                  JOIN trellis_platform.principals p ON p.principal_id = c.principal_id \
-                 WHERE c.normalized_username = $1 \
-                   AND c.password_hash IS NOT NULL \
-                   AND p.state = 'active'",
-            )
-            .bind(username.to_lowercase())
-            .fetch_optional(&mut *conn)
-            .await?;
-            let Some((principal, hash, version)) = credentials else {
-                drop(conn);
-                // Perform the normal hash work for absent/disabled users too.
-                // This zero-result hash is not a credential or a fallback login.
-                let password_bytes = password.as_bytes().to_vec();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(dummy) = PasswordHash::new(
-                        "$argon2id$v=19$m=19456,t=2,\
-                        p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-                    ) {
-                        let _ = Argon2::default().verify_password(&password_bytes, &dummy);
+                 WHERE c.normalized_username = $1",
+                )
+                .bind(username.to_lowercase())
+                .fetch_optional(&mut *conn)
+                .await?;
+                if let Some((id, _, _, active)) = &credentials {
+                    attempted = Some(id.clone());
+                    if !active {
+                        reason = "account_disabled";
                     }
-                })
-                .await;
-                return Err(AuthError::Denied);
+                }
+                let Some((principal, Some(hash), version, true)) = credentials else {
+                    drop(conn);
+                    // Perform the normal hash work for absent/disabled users too.
+                    // This zero-result hash is not a credential or a fallback login.
+                    let password_bytes = password.as_bytes().to_vec();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(dummy) = PasswordHash::new(
+                            "$argon2id$v=19$m=19456,t=2,\
+                        p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                        ) {
+                            let _ = Argon2::default().verify_password(&password_bytes, &dummy);
+                        }
+                    })
+                    .await;
+                    return Err(AuthError::Denied);
+                };
+                (session, principal, hash, version)
             };
-            (session, principal, hash, version)
-        };
-        let verify_hash = hash.clone();
-        let verify_password = password.as_bytes().to_vec();
-        tokio::task::spawn_blocking(move || {
-            let password_hash =
-                PasswordHash::new(&verify_hash).map_err(|_| AuthError::Unavailable)?;
-            Argon2::default()
-                .verify_password(&verify_password, &password_hash)
-                .map_err(|_| AuthError::Denied)
-        })
-        .await
-        .map_err(|_| AuthError::Unavailable)??;
+            let verify_hash = hash.clone();
+            let verify_password = password.as_bytes().to_vec();
+            tokio::task::spawn_blocking(move || {
+                let password_hash =
+                    PasswordHash::new(&verify_hash).map_err(|_| AuthError::Unavailable)?;
+                Argon2::default()
+                    .verify_password(&verify_password, &password_hash)
+                    .map_err(|_| AuthError::Denied)
+            })
+            .await
+            .map_err(|_| AuthError::Unavailable)??;
 
-        let input = (&session_id, &principal, version);
-        let mutation = Mutation {
-            actor: principal.clone(),
-            request_id: request_id.into(),
-            request_digest: digest(&input)?,
-            session: None,
-        };
-        let login_lifetime = i64::from(self.settings.login_lifetime_seconds);
-        self.mutate("login.local", &mutation, &input, now, |tx| {
-            let principal = principal.clone();
-            let hash = hash.clone();
-            let session_id = session_id.clone();
-            let replacement_hash = replacement_hash.clone();
-            let cookie_hash = cookie_hash.clone();
-            let csrf_hash = csrf_hash.clone();
-            Box::pin(async move {
-                let valid: bool = sqlx::query_scalar(
-                    "SELECT EXISTS( \
+            reason = "sign_in_expired";
+            let input = (&session_id, &principal, version);
+            let mutation = Mutation {
+                actor: principal.clone(),
+                request_id: request_id.into(),
+                request_digest: digest(&input)?,
+                session: None,
+            };
+            let login_lifetime = i64::from(self.settings.login_lifetime_seconds);
+            self.mutate("login.local", &mutation, &input, now, |tx| {
+                let principal = principal.clone();
+                let hash = hash.clone();
+                let session_id = session_id.clone();
+                let replacement_hash = replacement_hash.clone();
+                let cookie_hash = cookie_hash.clone();
+                let csrf_hash = csrf_hash.clone();
+                Box::pin(async move {
+                    let valid: bool = sqlx::query_scalar(
+                        "SELECT EXISTS( \
                         SELECT 1 FROM trellis_platform.local_credentials c \
                         JOIN trellis_platform.principals p ON p.principal_id = c.principal_id \
                         WHERE c.principal_id = $1 AND c.version = $2 \
                           AND c.password_hash = $3 AND p.state = 'active' \
                     )",
-                )
-                .bind(&principal)
-                .bind(version)
-                .bind(&hash)
-                .fetch_one(tx.conn())
-                .await?;
-                if !valid {
-                    return Err(AuthError::Denied);
-                }
-                let login_session_id = IdKind::Session.generate();
-                let expires_at = now + login_lifetime;
-                sqlx::query(
-                    "INSERT INTO trellis_platform.login_sessions \
+                    )
+                    .bind(&principal)
+                    .bind(version)
+                    .bind(&hash)
+                    .fetch_one(tx.conn())
+                    .await?;
+                    if !valid {
+                        return Err(AuthError::Denied);
+                    }
+                    let login_session_id = IdKind::Session.generate();
+                    let expires_at = now + login_lifetime;
+                    sqlx::query(
+                        "INSERT INTO trellis_platform.login_sessions \
                      (login_session_id, principal_id, method, verified_roles_json, \
                       observed_at, observation_order, expires_at, created_at, revision) \
                      VALUES ($1, $2, 'local', '[]'::jsonb, $3, 1, $4, $3, 1)",
-                )
-                .bind(&login_session_id)
-                .bind(&principal)
-                .bind(now)
-                .bind(expires_at)
-                .execute(tx.conn())
-                .await?;
-                let updated = sqlx::query(
-                    "UPDATE trellis_platform.portal_sessions \
+                    )
+                    .bind(&login_session_id)
+                    .bind(&principal)
+                    .bind(now)
+                    .bind(expires_at)
+                    .execute(tx.conn())
+                    .await?;
+                    let updated = sqlx::query(
+                        "UPDATE trellis_platform.portal_sessions \
                      SET cookie_hash = $1, login_session_id = $2, expires_at = $3 \
                      WHERE portal_session_id = $4 AND cookie_hash = $5 AND csrf_hash = $6 \
                        AND expires_at > $7 AND login_session_id IS NULL",
-                )
-                .bind(&replacement_hash)
-                .bind(&login_session_id)
-                .bind(expires_at)
-                .bind(&session_id)
-                .bind(&cookie_hash)
-                .bind(&csrf_hash)
-                .bind(now)
-                .execute(tx.conn())
-                .await?
-                .rows_affected();
-                if updated != 1 {
-                    return Err(AuthError::Denied);
-                }
-                Ok(PortalLogin {
-                    session_id,
-                    principal_id: principal,
-                    login_session_id,
-                    expires_at,
+                    )
+                    .bind(&replacement_hash)
+                    .bind(&login_session_id)
+                    .bind(expires_at)
+                    .bind(&session_id)
+                    .bind(&cookie_hash)
+                    .bind(&csrf_hash)
+                    .bind(now)
+                    .execute(tx.conn())
+                    .await?
+                    .rows_affected();
+                    if updated != 1 {
+                        return Err(AuthError::Denied);
+                    }
+                    Ok(PortalLogin {
+                        session_id,
+                        principal_id: principal,
+                        login_session_id,
+                        expires_at,
+                    })
                 })
             })
-        })
-        .await
+            .await
+        }
+        .await;
+        if let Err(cause) = &result {
+            super::super::audit::record_sign_in_failure(
+                self,
+                request_id,
+                "password",
+                if matches!(cause, AuthError::Denied) {
+                    reason
+                } else {
+                    "sign_in_unavailable"
+                },
+                portal_id.as_deref(),
+                attempted.as_deref(),
+                None,
+            )
+            .await;
+        }
+        result
     }
 
     /// Creates the local account someone chose on the Portal, as `principal`,

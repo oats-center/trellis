@@ -31,7 +31,7 @@ tokio::task_local! {
 /// The request being answered, as its failure line describes it.
 #[derive(Debug)]
 pub(crate) struct HttpRequest {
-    id: String,
+    pub(crate) id: String,
     route: OnceLock<MatchedPath>,
     pub(crate) bridge_route: OnceLock<String>,
     pub(crate) request_id: OnceLock<String>,

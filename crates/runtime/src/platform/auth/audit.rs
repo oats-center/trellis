@@ -32,6 +32,62 @@ use super::rpc::{
     PRINCIPAL_KINDS,
 };
 
+/// A denial has no authenticated actor and must survive the rollback of the
+/// login transaction. Only include server-issued IDs and bounded reason codes.
+pub(crate) async fn record_sign_in_failure(
+    store: &PostgresAuthorizationStore,
+    target: &str,
+    method: &str,
+    reason: &str,
+    session: Option<&str>,
+    attempted_principal: Option<&str>,
+    provider: Option<&str>,
+) {
+    let now = crate::clock::unix_now();
+    let request = crate::http_failure::current();
+    let data = json!({
+        "method": method,
+        "reason": reason,
+        "sessionId": session,
+        "attemptedPrincipalId": attempted_principal,
+        "providerId": provider,
+        "requestId": request.as_ref().map(|request| &request.id),
+    });
+    let kind = "login.failed";
+    let result = store
+        .transaction(kind, |tx| {
+            let data = data.clone();
+            let tenant = store.tenant_id().to_owned();
+            let target_id = target.to_owned();
+            Box::pin(async move {
+                let audit_id = IdKind::Audit.generate();
+                super::queries::audit::insert_audit_entry(
+                    tx.conn(),
+                    &audit_id,
+                    Some(&tenant),
+                    None,
+                    kind,
+                    &target_id,
+                    &data,
+                    now,
+                )
+                .await?;
+                tx.pending_audit.push(super::postgres::PendingAuditEvent {
+                    audit_id,
+                    actor_principal_id: None,
+                    kind: kind.to_owned(),
+                    target_id,
+                    created_at: now,
+                });
+                Ok(())
+            })
+        })
+        .await;
+    if let Err(cause) = result {
+        tracing::error!(error = %cause, method, reason, "could not audit a failed sign-in");
+    }
+}
+
 /// Minimum retention floor for `security_audit` compaction (7 days) so
 /// 24-hour enrollment refusal alerts and secret-reveal rate limits are never
 /// cleared prematurely.

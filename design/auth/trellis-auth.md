@@ -522,6 +522,14 @@ ordinary sign-in flow automatically. This also applies to Device Code sign-in
 and to device enrollment after code entry. On failure the Portal displays the
 error and leaves retry to the person.
 
+Rejected password attempts and OIDC sign-ins produce a `login.failed`
+security audit entry independently of any rolled-back login transaction.
+The entry has no authenticated actor. It records the method, a controlled
+reason code, and available identifiers for the Portal session, attempted
+account, provider and HTTP request. A retry can succeed in that same Portal
+session. Submitted usernames, passwords, OIDC state, tokens and provider
+error descriptions stay out of the failure record.
+
 "Use a different account" posts `/portal/switch-account` with the CSRF token and
 the flow: a `transaction`, a device `review`, or a `link` token. It rotates the
 portal session's cookie and CSRF secrets, detaches the session from its login

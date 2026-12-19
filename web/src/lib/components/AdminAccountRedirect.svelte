@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ConnectionSpinner from "./ConnectionSpinner.svelte";
   import { onMount } from "svelte";
 
   let { token }: { token: string } = $props();
@@ -11,5 +12,5 @@
 </script>
 
 <div class="flex min-h-screen items-center justify-center bg-base-200">
-  <span class="loading loading-spinner loading-md"></span>
+  <ConnectionSpinner />
 </div>

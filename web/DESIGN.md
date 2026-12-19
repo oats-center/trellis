@@ -146,8 +146,9 @@ nothing else.
 ## Loading
 
 - From the sign-in callback until the shell can show, the Console draws one
-  loading screen: the logo and a spinner on the page background. Each step
-  draws the same screen, so nothing jumps between them.
+  loading screen with the logo on the page background. Reserve room for
+  a spinner and show it only after three seconds of waiting for a connection
+  or reconnection. Page reads and actions use text without a spinner.
 - The shell appears whole, with its navigation and header filled in. It does
   not appear empty and fill in piece by piece.
 - Pages load their data in parallel and show one loading state, not a

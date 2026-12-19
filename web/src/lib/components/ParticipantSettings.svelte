@@ -732,9 +732,10 @@
 
 {#snippet eye(name: string, title: string, isSet: boolean)}
   {#if revealing === name}<span
-      class="loading loading-spinner loading-xs"
-      aria-label={`Getting ${title}`}
-    ></span>{:else}<button
+      role="status"
+      class="text-xs text-base-content/70"
+      aria-label={`Getting ${title}`}>Loading…</span
+    >{:else}<button
       type="button"
       class="btn btn-ghost btn-xs btn-square"
       aria-label={`${shown[name] ? "Hide" : "Show"} ${title}`}
@@ -769,9 +770,10 @@
                 value={instance.instanceId}>{nameOf(instance)}</option
               >{/each}</select
           >{#if !ready && !loadError}<span
-              class="loading loading-spinner loading-xs"
-              aria-label="Loading settings"
-            ></span>{/if}</label
+              role="status"
+              class="text-xs text-base-content/70"
+              aria-label="Loading settings">Loading…</span
+            >{/if}</label
         >
       {/if}
     </div>

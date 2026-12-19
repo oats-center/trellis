@@ -7,6 +7,7 @@
 </script>
 
 <script lang="ts">
+  import ConnectionSpinner from "./ConnectionSpinner.svelte";
   import type { AuthorityProfile } from "../console/authority.ts";
   import type { TenantSummary } from "../console/tenant.svelte.ts";
   import { afterNavigate } from "$app/navigation";
@@ -368,8 +369,7 @@
     aria-live="assertive"
   >
     <div class="max-w-sm text-center">
-      <span class="loading loading-spinner loading-lg text-base-content/60"
-      ></span>
+      <ConnectionSpinner />
       <p class="mt-4 text-lg font-semibold">
         {connectionStatus === "reconnecting"
           ? "Reconnecting to Trellis…"

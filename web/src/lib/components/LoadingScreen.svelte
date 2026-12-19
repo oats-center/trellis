@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ConnectionSpinner from "./ConnectionSpinner.svelte";
   import TrellisLogo from "./TrellisLogo.svelte";
 
   // The one loading presentation from the sign-in callback until the shell
@@ -11,9 +12,6 @@
   aria-live="polite"
 >
   <TrellisLogo />
-  <span
-    class="loading loading-spinner loading-md text-base-content/60"
-    aria-hidden="true"
-  ></span>
+  <ConnectionSpinner />
   <span class="sr-only">Loading Trellis</span>
 </div>

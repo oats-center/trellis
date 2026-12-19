@@ -107,9 +107,10 @@
               value={secretText}
               oninput={(event) => onchange(event.currentTarget.value)}
             />{#if onreveal}{#if revealing}<span
-                  class="loading loading-spinner loading-xs"
-                  aria-label={`Getting ${field.title}`}
-                ></span>{:else}<button
+                  role="status"
+                  class="text-xs text-base-content/70"
+                  aria-label={`Getting ${field.title}`}>Loading…</span
+                >{:else}<button
                   type="button"
                   class="btn btn-ghost btn-xs btn-square -mr-2"
                   aria-label={`${secretShown ? "Hide" : "Show"} ${field.title}`}
