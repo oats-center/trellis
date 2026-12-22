@@ -378,6 +378,17 @@ previous release is a release candidate these two moves don't run, and each
 prints a line that says so in the job's output. An export never moves to an
 earlier release, so no test runs one backwards.
 
+The 0.105.4 server assigns random connection IDs. The 0.106 SDK requires
+the ID derived from the broker challenge and cannot sign in to that server.
+The fixture build compiles the cross-release scenarios from this checkout
+against the pinned 0.105.4 client, which can verify both servers. The
+same-release restart and import use the candidate SDK. Both sets run against
+the real binaries. When the stable baseline moves to 0.106, retire the
+separate client build and use the candidate SDK for both sets again.
+
+Local upgrade checks need the `v0.105.4` commit. In a shallow checkout, run
+`git fetch origin tag v0.105.4` first.
+
 To run the tests locally, run `bash scripts/check.sh upgrade`. It builds
 `trellis-server`, `trellis` and the test binaries, then runs the tests as the
 Pipeline does; `npm test -- --all` includes them.

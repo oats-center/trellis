@@ -242,6 +242,37 @@ job_testkit_tests() {
   bash scripts/run-testkit-tests.sh "$@"
 }
 
+# 0.105.4 assigns a random connection ID. Its SDK verifies that ID on both
+# servers, while a 0.106 client requires the signed challenge-derived ID.
+# Compile today's migration scenarios with the last random-ID client. The
+# servers and CLIs still come from the releases selected by the testkit.
+job_build_upgrade_clients() (
+  local dest="${1:-$root/target/debug/testkit-tests}" work name executable
+  local revision=bff4d6aa40b12e262dc023e39f074256fe70b050 # v0.105.4
+  mkdir -p "$temp" "$dest/previous"
+  work="$(mktemp -d "$temp/upgrade-client.XXXXXXXX")"
+  trap 'rm -rf "$work"' EXIT
+  git archive "$revision" | tar -xf - -C "$work"
+  cp integration/fixtures/testkit/tests/{upgrade,installation_move,service_move}.rs "$work/integration/fixtures/testkit/tests/"
+  cp integration/fixtures/testkit/tests/support/previous_release.rs "$work/integration/fixtures/testkit/tests/support/"
+  (
+    cd "$work"
+    export CARGO_TARGET_DIR="$root/target"
+    cargo run --locked --manifest-path xtask/Cargo.toml -- install --skip-protocol-wasm
+    cargo test --no-run --locked --manifest-path integration/fixtures/testkit/Cargo.toml \
+      --config .cargo/publication.toml --test upgrade --test installation_move --test service_move \
+      --message-format=json-render-diagnostics > "$work/clients.json"
+  )
+  # The archived generator shares the build cache. Leave this checkout's
+  # xtask executable in place for subsequent release commands.
+  CARGO_TARGET_DIR="$root/target" cargo build --locked -p xtask
+  jq -r 'select(.executable != null and .target.kind[0] == "test") |
+    [.target.name, .executable] | @tsv' "$work/clients.json" > "$work/tests"
+  while IFS=$'\t' read -r name executable; do
+    cp "$executable" "$dest/previous/$name"
+  done < "$work/tests"
+)
+
 # Starts the candidate server on an installation the previous published release
 # made, and moves an installation to fresh installations of the candidate with
 # `trellis-server export` and `import`. When the previous release is a stable
@@ -257,6 +288,7 @@ job_upgrade() {
   if [[ -z "${CI:-}${TRELLIS_TEST_STAGED:-}" ]]; then
     cargo build -p trellis-cli --bin trellis -p trellis-server --bin trellis-server
     job_build_fixtures
+    job_build_upgrade_clients "$tests"
   fi
   local nats_version nats_bin
   nats_version="$(jq -r '.["nats-server"].version' crates/local-nats/nats-binaries.json)"
@@ -268,8 +300,13 @@ job_upgrade() {
   export TRELLIS_TEST_CLI_BIN="${TRELLIS_TEST_CLI_BIN:-$root/target/debug/trellis}"
   export TRELLIS_TEST_CACHE_DIR="${TRELLIS_TEST_CACHE_DIR:-$temp/trellis-testkit-cache}"
   mkdir -p -m 700 "$TRELLIS_TEST_CACHE_DIR"
+  # Keep the restart and same-version import on the candidate SDK.
+  printf '%s\n' upgrade installation_move |
+    xargs -P 2 -I '{}' env "$tests/{}" --test-threads=2 \
+      the_build_restarts_on_its_own_installation_with_everything_working \
+      an_installation_moves_to_the_same_release_without_setup "$@"
   printf '%s\n' upgrade installation_move service_move |
-    xargs -P 2 -I '{}' env "$tests/{}" --test-threads=2 "$@"
+    xargs -P 2 -I '{}' env "$tests/previous/{}" --test-threads=2 previous_release "$@"
 }
 
 job_demos() {
@@ -441,6 +478,7 @@ job_prepare_tests() {
   local staged="${1:-$root/target/check-bin}"
   cargo build -p trellis-cli --bin trellis -p trellis-server --bin trellis-server
   job_build_fixtures "$staged"
+  if [[ "${2:-}" == --all ]]; then job_build_upgrade_clients "$staged/testkit-tests"; fi
   TRELLIS_TEST_EVENTS_BIN="$staged/fixtures/events" TRELLIS_TEST_STAGED=1 TRELLIS_TEST_BUILD_ONLY=1 bash scripts/run-rust-tests.sh
 }
 
@@ -477,7 +515,7 @@ echo "building executables and test binaries"
 staged="$root/target/check-bin"
 rm -rf "$staged"
 mkdir -p "$staged/examples"
-bash "$root/scripts/check.sh" prepare-tests "$staged" > "$logs/build.log" 2>&1 \
+bash "$root/scripts/check.sh" prepare-tests "$staged" "$all" > "$logs/build.log" 2>&1 \
   || { echo "build failed; see $logs/build.log" >&2; exit 1; }
 # The jobs run copies, as CI jobs run the producer's executables: the rust job
 # still builds into target/debug and re-links what it finds stale there.
