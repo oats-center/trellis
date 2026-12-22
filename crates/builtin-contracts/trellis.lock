@@ -3,9 +3,9 @@ root = "trellis"
 
 [[packages]]
 id = "trellis"
-version = "0.106.0-rc.3"
+version = "0.106.0"
 digest = "qujzOuaz8Specx5SzffRM9SBaTJxHXiTa5t5Gg9q2nE"
-distribution-digest = "sha256:3d7fd5b2ae37a32fc181cc91bef6453e1a4da0dc5ac1fb5b1db84719eb71b4e4"
+distribution-digest = "sha256:163493b872aac46215f39ad3a6e218bb91121a25cc9e80d8f62e65fb8329e1d2"
 dependencies = []
 
 [packages.source]

@@ -4,12 +4,12 @@ root = "localhost/history-study"
 [[packages]]
 id = "localhost/history-study"
 version = "0.100.0"
-digest = "qp3brLX6bVT11ju9-2J7NwVb4_oOCUD4kxt1qJTLhKs"
-distribution-digest = "sha256:0e8fcd368e78c5085372b5a7e01de3ba4ed18721aa7b9d06b777d9926c63641c"
+digest = "wwsPwAOpEjQjQZmwLyu3RDgYiaEqd_RBB0stHRUlSik"
+distribution-digest = "sha256:2ed22aed2445bfc31da36dd6682f527625b1af980bc86dee9c59bfe09d69f1d6"
 
 [[packages.dependencies]]
 id = "trellis"
-version = "0.106.0-rc.3"
+version = "0.106.0"
 digest = "qujzOuaz8Specx5SzffRM9SBaTJxHXiTa5t5Gg9q2nE"
 
 [packages.source]
@@ -18,9 +18,9 @@ path = "."
 
 [[packages]]
 id = "trellis"
-version = "0.106.0-rc.3"
+version = "0.106.0"
 digest = "qujzOuaz8Specx5SzffRM9SBaTJxHXiTa5t5Gg9q2nE"
-distribution-digest = "sha256:3d7fd5b2ae37a32fc181cc91bef6453e1a4da0dc5ac1fb5b1db84719eb71b4e4"
+distribution-digest = "sha256:163493b872aac46215f39ad3a6e218bb91121a25cc9e80d8f62e65fb8329e1d2"
 dependencies = []
 
 [packages.source]
