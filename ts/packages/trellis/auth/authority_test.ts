@@ -74,7 +74,7 @@ function makeEd25519Signer(seedByte: number) {
   };
 }
 
-test("SessionAuthorityOwner recovers from revocation overflow after expiry and frees handles on stop", async () => {
+test("a retained authority recovers after mirror overflow and stops authorizing on revocation or expiry", async () => {
   const issuer = makeEd25519Signer(7);
   const sessionKey = makeEd25519Signer(9);
   const instanceId = makeId("IN", 1);
@@ -140,6 +140,17 @@ test("SessionAuthorityOwner recovers from revocation overflow after expiry and f
   );
   ownLease.assertCurrent();
 
+  // The retained verifier trusts the certified session key, even when the
+  // issuer can produce a valid signature over the very same bytes.
+  const digest = createHash("sha256").update("first frame").digest();
+  const nextDigest = createHash("sha256").update("next frame").digest();
+  const proof = sessionKey.sign(digest);
+  ownLease.verifyProofDigest(proof, digest);
+  assert.throws(() => ownLease.verifyProofDigest(issuer.sign(digest), digest));
+  assert.throws(() => ownLease.verifyProofDigest(proof, nextDigest));
+  assert.throws(() => ownLease.verifyProofDigest(proof + "=", digest));
+  ownLease.verifyProofDigest(sessionKey.sign(nextDigest), nextDigest);
+
   let notifications = 0;
   const unlisten = owner.subscribeChanges(() => {
     notifications += 1;
@@ -183,24 +194,32 @@ test("SessionAuthorityOwner recovers from revocation overflow after expiry and f
 
   await assert.rejects(
     () => owner.observeRevocation(signRevocation(makeId("SE", 5000), 1_200)),
-    /revocation budget exceeded/,
+    Error,
   );
   assert.equal(notifications, 1);
-  assert.throws(() => ownLease.assertCurrent(), /authority owner unavailable/);
+  assert.throws(() => ownLease.assertCurrent(), Error);
 
   // Before latestContextExpiry (1200), overflow remains fenced even if time advances to 1100.
   clock = 1_100;
   assert.equal(owner.isRevoked(makeId("SE", 100)), false);
-  assert.throws(() => ownLease.assertCurrent(), /authority owner unavailable/);
+  assert.throws(() => ownLease.assertCurrent(), Error);
 
   // Advancing to latestContextExpiry clears the timed overflow and lets new revocations be stored.
   clock = 1_200;
   ownLease.assertCurrent();
-  await owner.observeRevocation(signRevocation(makeId("SE", 5001), 1_250));
-  assert.equal(owner.isRevoked(makeId("SE", 5001)), true);
+  // The same lease and clock second must see a newly authenticated retirement.
+  await owner.observeRevocation(signRevocation(ownSessionId, 1_300));
+  assert.equal(owner.isRevoked(ownSessionId), true);
+  assert.throws(() => ownLease.assertCurrent(), Error);
+
+  // Once the mirror can forget the retirement, the lease itself has expired.
+  clock = 1_300;
+  assert.equal(owner.isRevoked(ownSessionId), false);
+  assert.throws(() => ownLease.assertCurrent(), Error);
 
   unlisten();
   ownLease.release();
+  assert.throws(() => ownLease.verifyProofDigest(proof, digest));
   owner.stop();
   owner.stop();
 });

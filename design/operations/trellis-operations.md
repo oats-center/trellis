@@ -182,11 +182,13 @@ admit at most 512 MiB in staging storage, whereas direct stream uploads
 (`stream;`, which do not stage objects in JetStream) grant 60 minutes and omit
 the staging byte cap.
 Grant expiry ends an unfinished upload, so the lifetime bounds the whole
-transfer, not only activation. Network credit follows
-complete-frame consumption by staging storage, never durable Operation progress
-persistence. One owned latest-value worker coalesces durable progress at 1 MiB
-of newer consumption or 250 ms of pending progress; it does not enqueue one
-repository mutation per frame. `transferredBytes` is monotonic, while
+transfer, not only activation. Network credit follows complete-frame
+consumption by the handler or staging storage. It proceeds independently
+of durable Operation progress. The progress worker writes the first
+checkpoint after 1 MiB or 250 ms of pending progress. Later checkpoints
+coalesce up to 16 MiB for direct streams and 1 MiB for staged uploads,
+with the same 250 ms deadline from the first pending update. The final
+owner-fenced commit records exact progress even below those thresholds. `transferredBytes` is monotonic, while
 `chunkIndex` and `chunkBytes` describe the latest credited frame represented.
 Watch consumers must not assume one durable event per frame.
 

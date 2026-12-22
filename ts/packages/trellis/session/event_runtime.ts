@@ -2,7 +2,7 @@ import { jetstream } from "@nats-io/jetstream";
 import {
   headers as natsHeaders,
   type Msg,
-  type Subscription,
+  type NatsConnection,
 } from "@nats-io/nats-core";
 import {
   AsyncResult,
@@ -72,6 +72,7 @@ import {
 } from "./local_authorization.ts";
 import type { EventOpts } from "./types.ts";
 import {
+  base64urlDecode,
   base64urlEncode,
   encodeRuntimeSchema,
   mapTransportAcquireFailure,
@@ -79,11 +80,34 @@ import {
   requestFailedTransportError,
 } from "./wire.ts";
 
+// A serial enqueue chain per connection and descriptor keeps concurrent
+// signers in publication order. Sessions do not share sequence state.
+type BroadcastPublisher = {
+  sequence: bigint;
+  pending: Promise<void>;
+  sentThisTurn: number;
+  nextTurn: Promise<void> | undefined;
+};
+const broadcasts = new WeakMap<object, Map<string, BroadcastPublisher>>();
+const signatureOffset = 84;
+const sequenceOffset = 148;
+const bodyOffset = 156;
+const publicationEncoder = new TextEncoder();
+
 /** Builds a stable event subject, encoded payload, and publish headers. */
 export function prepareEvent<TA extends RuntimeApi, TRequests>(
   ctx: SessionContext<TA, TRequests>,
   event: string,
   data: Record<string, unknown>,
+): Result<PreparedTrellisEvent, ValidationError | UnexpectedError> {
+  return encodePublication(ctx, event, data, false);
+}
+
+function encodePublication<TA extends RuntimeApi, TRequests>(
+  ctx: SessionContext<TA, TRequests>,
+  event: string,
+  data: Record<string, unknown>,
+  immediate: boolean,
 ): Result<PreparedTrellisEvent, ValidationError | UnexpectedError> {
   try {
     const eventName = event as EventsOf<TA>;
@@ -117,6 +141,19 @@ export function prepareEvent<TA extends RuntimeApi, TRequests>(
       return subject;
     }
 
+    const broadcast = subject.startsWith("broadcast.v1.");
+    if (!immediate && broadcast) {
+      return err(
+        new ValidationError({
+          errors: [
+            {
+              path: "event",
+              message: "Broadcasts cannot be prepared for an outbox",
+            },
+          ],
+        }),
+      );
+    }
     const header = {
       id: newId("event"),
       time: new Date().toISOString(),
@@ -144,14 +181,16 @@ export function prepareEvent<TA extends RuntimeApi, TRequests>(
       return err(error);
     }
 
-    const headers = natsHeaders();
-    injectTraceContext(createNatsHeaderCarrier(headers));
-
+    // Broadcast carries its proof in the frame and sends no NATS headers.
     const headerRecord: Record<string, string> = {};
-    for (const [key, value] of headers) {
-      headerRecord[key] = value.join(",");
+    if (!broadcast) {
+      const headers = natsHeaders();
+      injectTraceContext(createNatsHeaderCarrier(headers));
+      for (const [key, value] of headers) {
+        headerRecord[key] = value.join(",");
+      }
+      headerRecord["Trellis-Event-Descriptor"] = eventCtx.descriptorIdentity;
     }
-    headerRecord["Trellis-Event-Descriptor"] = eventCtx.descriptorIdentity;
 
     return ok(
       Object.freeze({
@@ -187,6 +226,28 @@ export function publishPreparedEvent<TA extends RuntimeApi, TRequests>(
   void,
   TransportError | ResourceExhaustedError | UnexpectedError
 > {
+  if (event.subject.startsWith("broadcast.v1.")) {
+    return AsyncResult.from(
+      Promise.resolve(
+        err(
+          new UnexpectedError({
+            cause: new Error("Broadcast cannot be published from an outbox"),
+          }),
+        ),
+      ),
+    );
+  }
+  return dispatch(ctx, event);
+}
+
+function dispatch<TA extends RuntimeApi, TRequests>(
+  ctx: SessionContext<TA, TRequests>,
+  event: PreparedTrellisEvent,
+  broadcast?: { sequence: bigint; deadline: number },
+): AsyncResult<
+  void,
+  TransportError | ResourceExhaustedError | UnexpectedError
+> {
   return AsyncResult.from(
     (async () => {
       const startedAt = performance.now();
@@ -197,18 +258,33 @@ export function publishPreparedEvent<TA extends RuntimeApi, TRequests>(
           performance.now() - startedAt,
           {
             "trellis.route": route,
-            "trellis.delivery": "durable",
+            "trellis.delivery": broadcast ? "broadcast" : "durable",
             "trellis.outcome": outcome,
           },
         );
       };
       // Generation acquisition and the publish+ack share one deadline.
-      const deadlineMs = Date.now() + ctx.timeout;
+      const deadlineMs = broadcast?.deadline ?? Date.now() + ctx.timeout;
+      let target = event.subject;
+      if (broadcast) {
+        try {
+          const own = ctx.auth.authorityOwner?.own();
+          if (!own) throw new Error("publisher authority unavailable");
+          try {
+            target += "." + own.authority.runtimeId;
+          } finally {
+            own.release();
+          }
+        } catch (cause) {
+          finish("error");
+          return err(new UnexpectedError({ cause }));
+        }
+      }
       let lease: TransportLease | undefined;
       if (ctx.adaptiveTransport) {
         try {
           lease = await ctx.transport.acquireFor(
-            { publish: [event.subject] },
+            { publish: [target] },
             { deadlineMs },
           );
         } catch (cause) {
@@ -227,19 +303,27 @@ export function publishPreparedEvent<TA extends RuntimeApi, TRequests>(
         }
       }
       try {
-        const headers = natsHeaders();
-        for (const [key, value] of Object.entries(event.headers)) {
-          headers.set(key, value);
-        }
-        headers.set("Nats-Msg-Id", event.header.id);
-        headers.set("Trellis-Event-Time", event.header.time);
-        headers.set("Trellis-Event-Descriptor", event.descriptorIdentity);
         // Signing may read cold authorization material over the network.
         // An event signed after the deadline is never sent: the caller is
         // told it timed out, so it must not be published. Nothing between
         // this check and the publish yields.
+        const bytes = publicationEncoder.encode(event.encodedPayload);
+        let frame: Uint8Array | undefined;
+        if (broadcast) {
+          frame = new Uint8Array(bodyOffset + bytes.length);
+          new DataView(frame.buffer).setBigUint64(
+            sequenceOffset,
+            broadcast.sequence,
+          );
+          frame.set(bytes, bodyOffset);
+        }
         const proof = await signedBefore(
-          createEventProof(ctx, event),
+          createEventProof(
+            ctx,
+            event,
+            target,
+            frame?.subarray(sequenceOffset) ?? bytes,
+          ),
           deadlineMs,
         );
         if (!proof || Date.now() >= deadlineMs) {
@@ -260,7 +344,29 @@ export function publishPreparedEvent<TA extends RuntimeApi, TRequests>(
           });
           return err(error);
         }
-        headers.set("proof", proof.proof);
+        if (frame) {
+          const view = new DataView(frame.buffer);
+          frame.set(base64urlDecode(proof.contextDigest));
+          view.setBigUint64(32, BigInt(proof.apiGeneration));
+          view.setBigUint64(40, BigInt(proof.acceptedRevision));
+          view.setBigInt64(48, BigInt(proof.event.issuedAt));
+          publicationEncoder.encodeInto(
+            proof.event.eventId,
+            frame.subarray(56, signatureOffset),
+          );
+          frame.set(proof.signature, signatureOffset);
+          (lease?.nc ?? ctx.nats()).publish(target, frame);
+          finish("ok");
+          return ok(undefined);
+        }
+        const headers = natsHeaders();
+        for (const [key, value] of Object.entries(event.headers)) {
+          headers.set(key, value);
+        }
+        headers.set("Nats-Msg-Id", event.header.id);
+        headers.set("Trellis-Event-Time", event.header.time);
+        headers.set("Trellis-Event-Descriptor", event.descriptorIdentity);
+        headers.set("proof", base64urlEncode(proof.signature));
         headers.set("authorization-context", proof.contextDigest);
         headers.set("Trellis-Api-Generation", proof.apiGeneration);
         headers.set("Trellis-Accepted-Revision", proof.acceptedRevision);
@@ -309,7 +415,7 @@ export function publishEvent<TA extends RuntimeApi, TRequests>(
   void,
   ValidationError | TransportError | ResourceExhaustedError | UnexpectedError
 > {
-  const prepared = prepareEvent(ctx, event, data).take();
+  const prepared = encodePublication(ctx, event, data, true).take();
   if (isErr(prepared)) {
     return AsyncResult.from<
       never,
@@ -319,7 +425,50 @@ export function publishEvent<TA extends RuntimeApi, TRequests>(
       | UnexpectedError
     >(Promise.resolve(prepared));
   }
-  return publishPreparedEvent(ctx, prepared);
+  if (!prepared.subject.startsWith("broadcast.v1."))
+    return publishPreparedEvent(ctx, prepared);
+  const channels = broadcasts.get(ctx) ?? new Map<string, BroadcastPublisher>();
+  broadcasts.set(ctx, channels);
+  const state: BroadcastPublisher = channels.get(event) ?? {
+    sequence: 0n,
+    pending: Promise.resolve(),
+    sentThisTurn: 0,
+    nextTurn: undefined,
+  };
+  channels.set(event, state);
+  const deadline = Date.now() + ctx.timeout;
+  const result = state.pending.then(async () => {
+    // Let Node flush socket writes during a run of immediately ready sends.
+    // Wait inside the serial chain, before taking a lease. Sparse sends and
+    // the last send in a burst never wait for another publication.
+    if (typeof setImmediate === "function") {
+      if (state.sentThisTurn >= 8) await state.nextTurn;
+      if (state.sentThisTurn++ === 0) {
+        state.nextTurn = new Promise<void>((resolve) => {
+          setImmediate(() => {
+            state.sentThisTurn = 0;
+            state.nextTurn = undefined;
+            resolve();
+          });
+        });
+      }
+    }
+    if (state.sequence >= 0xffffffffffffffffn)
+      return err(
+        new UnexpectedError({
+          cause: new Error("broadcast sequence exhausted"),
+        }),
+      );
+    return await dispatch(ctx, prepared, {
+      sequence: ++state.sequence,
+      deadline,
+    });
+  });
+  state.pending = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return AsyncResult.from(result);
 }
 
 /** Registers a durable or ephemeral event listener. */
@@ -358,7 +507,19 @@ export function listenEvent<
           .take();
         if (isErr(subject)) return subject;
 
-        if (opts?.mode === "ephemeral") {
+        const broadcast = subject.startsWith("broadcast.v1.");
+        if (
+          broadcast &&
+          (opts?.mode === "durable" || opts?.group !== undefined)
+        )
+          return err(
+            new ValidationError({
+              errors: [
+                { path: "mode", message: "Broadcast has no durable consumer" },
+              ],
+            }),
+          );
+        if (broadcast || opts?.mode === "ephemeral") {
           // A declared durable consumer grants Consume authority only. Raw
           // ephemeral observation needs its own Event Subscribe need; fail
           // fast rather than sitting on a subscription the broker will not
@@ -386,7 +547,7 @@ export function listenEvent<
             eventCtx,
             subject,
             fn,
-            opts.signal,
+            opts?.signal,
           );
         }
 
@@ -426,7 +587,8 @@ export function serveWebhookDecide<TA extends RuntimeApi, TRequests>(
     const opened = await openManagedSubscription({
       ctx,
       subject,
-      queue: "trellis.webhooks.decide",
+      subscribe: (nc) =>
+        nc.subscribe(subject, { queue: "trellis.webhooks.decide" }),
       signal,
       label: `webhook-decide:${subject}`,
       taskPrefix: "webhook-decide",
@@ -470,24 +632,171 @@ async function startEphemeralEvent<TA extends RuntimeApi, TRequests>(
 ): Promise<
   Result<void, AuthError | ValidationError | TransportError | UnexpectedError>
 > {
+  const broadcast = subject.startsWith("broadcast.v1.");
+  const history = new Map<string, { sequence: bigint; until: number }>();
+  const drops = new LogLimit();
+  const route = broadcast ? subject + ".*" : subject;
+  type Frame = { subject: string; data: Uint8Array };
   return await openManagedSubscription({
     ctx,
-    subject,
+    subject: route,
+    subscribe: (nc): Inbox<Frame | Msg> => {
+      if (!broadcast) return nc.subscribe(route);
+
+      // Iterator subscriptions queue in nats.js before the first await. Use
+      // a callback so admission precedes verification and handler execution.
+      const pending: Frame[] = [];
+      let bytes = 0;
+      let wake: (() => void) | undefined;
+      let closed = false;
+      let failure: Error | undefined;
+      const finish = (cause?: Error | void) => {
+        if (closed) return;
+        closed = true;
+        if (cause) failure = cause;
+        pending.length = 0;
+        wake?.();
+      };
+      const sub = nc.subscribe(route, {
+        callback(error, msg) {
+          if (error) return finish(error);
+          if (closed || msg.headers || msg.data.byteLength <= bodyOffset)
+            return;
+          const size = msg.data.byteLength;
+          if (pending.length >= 64 || bytes + size > 8 * 1024 * 1024) {
+            const held = drops.admit();
+            if (held !== undefined)
+              ctx.log.warn(
+                { subject: route, size, held },
+                "Broadcast inbox full, dropped incoming message",
+              );
+            return;
+          }
+          // Do not retain a view into a shared transport buffer.
+          pending.push({
+            subject: msg.subject,
+            data: new Uint8Array(msg.data),
+          });
+          bytes += size;
+          wake?.();
+          wake = undefined;
+        },
+      });
+      void sub.closed.then(finish);
+      return {
+        unsubscribe() {
+          finish();
+          sub.unsubscribe();
+        },
+        async *[Symbol.asyncIterator]() {
+          try {
+            while (!closed) {
+              const next = pending.shift();
+              if (next) {
+                bytes -= next.data.byteLength;
+                yield next;
+              } else {
+                await new Promise<void>((resolve) => {
+                  wake = resolve;
+                });
+              }
+            }
+            if (failure) throw failure;
+          } finally {
+            finish();
+            sub.unsubscribe();
+          }
+        },
+      };
+    },
     signal,
     label: `event:${String(event)}`,
     taskPrefix: `event:${String(event)}`,
     onMessage: async (msg) => {
-      const proofResult = await validateEventProof(ctx, event, eventCtx, msg);
-      const proofValue = proofResult.take();
-      if (isErr(proofValue)) {
-        ctx.log.warn(
-          { error: proofValue.error, event, subject: msg.subject },
-          "Event auth validation failed",
+      let message: Pick<Msg, "subject" | "headers" | "json">;
+      if (!("json" in msg)) {
+        const owner = ctx.auth.authorityOwner;
+        const permission = eventCtx.publishPermission;
+        const frame = msg.data;
+        if (!owner || !permission) return;
+        const view = new DataView(
+          frame.buffer,
+          frame.byteOffset,
+          frame.byteLength,
         );
-        return;
+        const issuedAt = Number(view.getBigInt64(48));
+        const sequence = view.getBigUint64(sequenceOffset);
+        if (issuedAt < 0 || issuedAt > 8640000000000 || !sequence) return;
+        const eventTime = new Date(issuedAt * 1000).toISOString();
+        const eventId = new TextDecoder().decode(
+          frame.subarray(56, signatureOffset),
+        );
+        const action = toCatalogAction(permission);
+        let runtime: string;
+        try {
+          const caller = await owner.verifyEvent(
+            {
+              authorityDigest: base64urlEncode(frame.subarray(0, 32)),
+              apiId: `${permission.apiId}@${permission.apiVersion}`,
+              apiGeneration: String(view.getBigUint64(32)),
+              acceptedRevision: String(view.getBigUint64(40)),
+              action: action.name,
+              subject: msg.subject,
+              eventId,
+              eventTime,
+              issuedAt,
+            },
+            frame.subarray(sequenceOffset),
+            base64urlEncode(frame.subarray(signatureOffset, sequenceOffset)),
+            action,
+          );
+          runtime = caller.runtimeId;
+        } catch {
+          return;
+        }
+        if (msg.subject !== subject + "." + runtime) return;
+        const policy = owner.policy();
+        if (history.size >= policy.maximumEntries) {
+          for (const [key, record] of history)
+            if (record.until < policy.nowUnixSeconds) history.delete(key);
+          if (history.size >= policy.maximumEntries && !history.has(runtime))
+            return;
+        }
+        const previous = history.get(runtime);
+        if (previous && sequence <= previous.sequence) return;
+        history.set(runtime, {
+          sequence,
+          until: Math.max(
+            previous?.until ?? 0,
+            issuedAt + policy.allowedClockSkewSeconds,
+          ),
+        });
+        const headers = natsHeaders();
+        headers.set("Nats-Msg-Id", eventId);
+        headers.set("Trellis-Event-Time", eventTime);
+        message = {
+          subject: msg.subject,
+          headers,
+          json: () =>
+            JSON.parse(
+              new TextDecoder("utf-8", { fatal: true }).decode(
+                frame.subarray(bodyOffset),
+              ),
+            ),
+        };
+      } else {
+        message = msg;
+        const proofResult = await validateEventProof(ctx, event, eventCtx, msg);
+        const proofValue = proofResult.take();
+        if (isErr(proofValue)) {
+          ctx.log.warn(
+            { error: proofValue.error, event, subject: msg.subject },
+            "Event auth validation failed",
+          );
+          return;
+        }
       }
-
-      const parsedEvent = parseEventMessage(ctx, event, eventCtx, msg);
+      const parsedEvent = parseEventMessage(ctx, event, eventCtx, message);
       const m = parsedEvent.take();
       if (isErr(m)) {
         ctx.log.error({ error: m.error }, "Event validation failed");
@@ -504,7 +813,7 @@ async function startEphemeralEvent<TA extends RuntimeApi, TRequests>(
         event,
         payload: m,
         mode: "ephemeral",
-        message: msg,
+        message,
         fn,
       });
       const handlerValue = handlerResult.take();
@@ -518,9 +827,9 @@ async function startEphemeralEvent<TA extends RuntimeApi, TRequests>(
         logFailure(ctx.log, handlerValue.error, {
           route: String(event),
           service: ctx.name,
-          traceId: traceIdFromTraceparent(msg.headers?.get("traceparent")),
+          traceId: traceIdFromTraceparent(message.headers?.get("traceparent")),
           extra: {
-            event_id: eventHeaderId(msg.headers),
+            event_id: eventHeaderId(message.headers),
             subject: msg.subject,
           },
         });
@@ -566,21 +875,27 @@ function waitForDifferentPublication(
   });
 }
 
-async function openManagedSubscription<TA extends RuntimeApi, TRequests>(args: {
+type Inbox<T> = AsyncIterable<T> & { unsubscribe(): void };
+
+async function openManagedSubscription<
+  TA extends RuntimeApi,
+  TRequests,
+  T,
+>(args: {
   ctx: SessionContext<TA, TRequests>;
   subject: string;
-  queue?: string;
+  subscribe: (nc: NatsConnection) => Inbox<T>;
   signal?: AbortSignal;
   label: string;
   taskPrefix: string;
-  onMessage: (msg: Msg) => Promise<void>;
+  onMessage: (msg: T) => Promise<void>;
 }): Promise<
   Result<void, AuthError | ValidationError | TransportError | UnexpectedError>
 > {
-  const { ctx, subject, queue, signal, label, taskPrefix, onMessage } = args;
+  const { ctx, subject, subscribe, signal, label, taskPrefix, onMessage } =
+    args;
   if (signal?.aborted) return ok(undefined);
 
-  const subOpts = queue ? { queue } : undefined;
   const manager =
     ctx.adaptiveTransport && ctx.transport instanceof TransportGenerationManager
       ? ctx.transport
@@ -602,9 +917,9 @@ async function openManagedSubscription<TA extends RuntimeApi, TRequests>(args: {
       }
     }
     const nc = lease?.nc ?? ctx.nats();
-    let sub: Subscription | undefined;
+    let sub: Inbox<T> | undefined;
     try {
-      sub = nc.subscribe(subject, subOpts);
+      sub = subscribe(nc);
       if (signal) {
         if (signal.aborted) {
           sub.unsubscribe();
@@ -678,10 +993,10 @@ async function openManagedSubscription<TA extends RuntimeApi, TRequests>(args: {
     );
   }
 
-  let initialSub: Subscription | undefined;
+  let initialSub: Inbox<T> | undefined;
   const abortInitialFlush = () => initialSub?.unsubscribe();
   try {
-    initialSub = initialLease.nc.subscribe(subject, subOpts);
+    initialSub = subscribe(initialLease.nc);
     if (signal?.aborted) {
       initialSub.unsubscribe();
       initialLease.release();
@@ -729,7 +1044,7 @@ async function openManagedSubscription<TA extends RuntimeApi, TRequests>(args: {
     let active:
       | {
           lease: TransportLease;
-          sub: Subscription;
+          sub: Inbox<T>;
           generationId: number | undefined;
         }
       | undefined = {
@@ -787,7 +1102,7 @@ async function openManagedSubscription<TA extends RuntimeApi, TRequests>(args: {
               );
               continue;
             }
-            const sub = lease.nc.subscribe(subject, subOpts);
+            const sub = subscribe(lease.nc);
             const abortFlush = () => sub.unsubscribe();
             stopSignal.addEventListener("abort", abortFlush, { once: true });
             try {
@@ -993,8 +1308,10 @@ export async function validateEventProof<TA extends RuntimeApi, TRequests>(
 async function createEventProof<TA extends RuntimeApi, TRequests>(
   ctx: SessionContext<TA, TRequests>,
   event: PreparedTrellisEvent,
+  target: string,
+  payload: Uint8Array,
 ): Promise<{
-  proof: string;
+  signature: Uint8Array;
   contextDigest: string;
   apiGeneration: string;
   acceptedRevision: string;
@@ -1016,21 +1333,26 @@ async function createEventProof<TA extends RuntimeApi, TRequests>(
       apiGeneration: api.generation,
       acceptedRevision: api.acceptedRevision,
       action: permission.surfaceName,
-      subject: event.subject,
+      subject: target,
       eventId: event.header.id,
       eventTime: event.header.time,
       // Signed now, under the authority current now, however long ago the
       // event was prepared.
       issuedAt: ctx.currentIat(),
     };
+    if (target !== event.subject)
+      signedEvent.eventTime = new Date(
+        signedEvent.issuedAt * 1000,
+      ).toISOString();
     const digest = await sessionEventSigningDigest(
       signedEvent,
-      new TextEncoder().encode(event.encodedPayload),
+      payload,
+      target !== event.subject ? permission : undefined,
     );
-    const proof = base64urlEncode(await ctx.auth.sign(digest));
+    const signature = await ctx.auth.sign(digest);
     own.assertCurrent();
     return {
-      proof,
+      signature,
       contextDigest: own.digest,
       event: signedEvent,
       apiGeneration: api.generation,

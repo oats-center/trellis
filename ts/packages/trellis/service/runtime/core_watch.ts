@@ -1,4 +1,4 @@
-import type { Msg, NatsConnection } from "@nats-io/nats-core";
+import type { NatsConnection } from "@nats-io/nats-core";
 import { isErr } from "@oatscenter/result";
 import type { VerifiedAuthority } from "../../auth/authority.ts";
 import { LiveAuthorityGuard } from "../../live/authority.ts";
@@ -36,9 +36,6 @@ export async function createOperationLiveProvider(
     lease?: () => TransportLease;
     retainAuthority?: () => VerifiedAuthority;
   },
-  authenticateObserveControl: (
-    controlMsg: Msg,
-  ) => Promise<VerifiedCaller | undefined>,
 ): Promise<OperationLiveObservation | undefined> {
   const cache = rt.host.auth.authorityOwner;
   // Candidate installs borrow their verified private authority through the
@@ -83,6 +80,7 @@ export async function createOperationLiveProvider(
         instanceId: own.binding.instanceId,
       },
       sign: async (bytes) => await rt.host.auth.sign(bytes),
+      signLiveData: rt.host.auth.signLiveData,
       ownGuard,
       refreshOwnAuthority: async () => {
         const current =
@@ -125,8 +123,17 @@ export async function createOperationLiveProvider(
   const observeDone = (async () => {
     for await (const msg of observeSub) {
       await provider.handleControl(msg, async (controlMsg) => {
-        const caller = await authenticateObserveControl(controlMsg);
-        if (!caller) return undefined;
+        // Live authenticates the reconstructed control transcript and signs its own
+        // receipt. No operation RPC response or invocation input is involved.
+        const verified = await verifyLocalAuthorization({
+          kind: "request",
+          cache,
+          message: controlMsg,
+          permission: observe,
+          requiredCapabilities: ctx.observeCapabilities ?? [],
+        });
+        const caller = verified.take();
+        if (isErr(caller) || caller.type !== "verified") return undefined;
         return {
           connectionId: caller.runtimeId,
           sessionKey: caller.sessionPublicKey,

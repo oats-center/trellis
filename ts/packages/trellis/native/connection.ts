@@ -265,6 +265,7 @@ export function connectNativeClient<const T extends AppRequestDescriptor>(
           {
             sessionKey: connected.auth.sessionKey,
             sign: connected.auth.sign,
+            signLiveData: connected.auth.signLiveData,
             currentIat: connected.auth.currentIat,
             contextDigest: () => connected.owner.ownDigest ?? "",
             authorityOwner: connected.owner,

@@ -12,6 +12,7 @@
 
 pub(crate) mod authority;
 pub(crate) mod client_open;
+mod compact;
 pub(crate) mod deadlines;
 pub(crate) mod manager;
 
@@ -28,3 +29,29 @@ pub use types::{
     LiveEndReason, LiveErrorCode, LiveStreamError,
 };
 pub use watch::{watch_live, LiveWatchConfig, LiveWatchEvent, LiveWatchOutcome};
+
+// Local caps within the negotiated frame and byte window. Both endpoints
+// derive the same credit cadence from the selected action.
+fn sample_window(delivery: trellis_protocol::live::LiveDelivery) -> Option<u64> {
+    use trellis_protocol::live::LiveDelivery;
+    match delivery {
+        LiveDelivery::Ordered => None,
+        LiveDelivery::Latest => Some(16),
+        LiveDelivery::BestEffort => Some(6),
+    }
+}
+
+// Both DATA forms sign the tag, first sequence and entire payload. Credit
+// charges each publication once, at its exact body length.
+const MAX_GROUP: usize = 16;
+/// Largest grouped DATA body; a larger reading always travels alone.
+const MAX_GROUP_BYTES: u64 = 65_536;
+const DATA_PREFIX_BYTES: usize = 1 + 8;
+const DATA_TRAILER_BYTES: usize = 32 + 64;
+
+// Only JSON control messages carry NATS proof headers.
+const CONTEXT_HEADER: async_nats::HeaderName =
+    async_nats::HeaderName::from_static("authorization-context");
+const SESSION_HEADER: async_nats::HeaderName = async_nats::HeaderName::from_static("session-key");
+const PROOF_HEADER: async_nats::HeaderName =
+    async_nats::HeaderName::from_static("trellis-live-proof");

@@ -520,6 +520,18 @@ pub fn decode_nats_request(message: &async_nats::Message) -> InboundRequest {
         payload: message.payload.clone(),
         reply_to: reply_to.clone(),
         context: RequestContext {
+            live_authority: message.headers.as_ref().and_then(|headers| {
+                use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+                if !subject.starts_with("live.v1.route.") {
+                    return None;
+                }
+                let mut values = headers.get_all("trellis-live-authority");
+                let value = values.next()?.as_str();
+                if values.next().is_some() || value.len() > 32 * 1024 {
+                    return None;
+                }
+                URL_SAFE_NO_PAD.decode(value).ok().map(Bytes::from)
+            }),
             session_request,
             verified_opening: Default::default(),
             resuming: false,

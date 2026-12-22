@@ -11,6 +11,7 @@ use jsonptr::PointerBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
+use std::sync::{Arc, OnceLock};
 
 use crate::{canonicalize_json, AuthorizationErrorCode, ProtocolError, U64s};
 
@@ -76,27 +77,19 @@ pub(crate) fn decode_base64url<const N: usize>(value: &str) -> Result<[u8; N], P
             "invalid encoded length",
         ));
     }
-    let bytes = URL_SAFE_NO_PAD.decode(value).map_err(|_| {
-        authorization_error(
-            AuthorizationErrorCode::InvalidEncoding,
-            [],
-            "invalid base64url",
-        )
-    })?;
-    if URL_SAFE_NO_PAD.encode(&bytes) != value {
-        return Err(authorization_error(
-            AuthorizationErrorCode::InvalidEncoding,
-            [],
-            "noncanonical base64url",
-        ));
-    }
-    bytes.try_into().map_err(|_| {
-        authorization_error(
-            AuthorizationErrorCode::InvalidEncoding,
-            [],
-            "invalid decoded length",
-        )
-    })
+    // NO_PAD rejects padding and nonzero trailing bits. With the exact
+    // encoded length above it decodes canonically into the fixed-size slot.
+    let mut bytes = [0; N];
+    URL_SAFE_NO_PAD
+        .decode_slice(value, &mut bytes)
+        .map_err(|_| {
+            authorization_error(
+                AuthorizationErrorCode::InvalidEncoding,
+                [],
+                "invalid base64url",
+            )
+        })?;
+    Ok(bytes)
 }
 
 fn verifying_key(value: &str) -> Result<VerifyingKey, ProtocolError> {
@@ -147,17 +140,20 @@ pub(crate) fn validate_subject(value: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-pub(crate) fn push_component(bytes: &mut Vec<u8>, value: &[u8]) -> Result<(), ProtocolError> {
-    let length = u32::try_from(value.len()).map_err(|_| {
-        authorization_error(
-            AuthorizationErrorCode::InvalidFormat,
-            [],
-            "proof component too large",
-        )
-    })?;
-    bytes.extend_from_slice(&length.to_be_bytes());
-    bytes.extend_from_slice(value);
-    Ok(())
+pub(crate) fn digest_components(components: &[&[u8]]) -> Result<[u8; 32], ProtocolError> {
+    let mut digest = Sha256::new();
+    for value in components {
+        let length = u32::try_from(value.len()).map_err(|_| {
+            authorization_error(
+                AuthorizationErrorCode::InvalidFormat,
+                [],
+                "proof component too large",
+            )
+        })?;
+        digest.update(length.to_be_bytes());
+        digest.update(value);
+    }
+    Ok(digest.finalize().into())
 }
 
 pub(crate) fn signed_json_digest(
@@ -165,10 +161,7 @@ pub(crate) fn signed_json_digest(
     value: &impl Serialize,
 ) -> Result<[u8; 32], ProtocolError> {
     let canonical = canonicalize_json(&serde_json::to_value(value)?)?;
-    let mut bytes = Vec::with_capacity(domain.len() + canonical.len() + 8);
-    push_component(&mut bytes, domain.as_bytes())?;
-    push_component(&mut bytes, canonical.as_bytes())?;
-    Ok(Sha256::digest(bytes).into())
+    digest_components(&[domain.as_bytes(), canonical.as_bytes()])
 }
 
 fn validate_extension_numbers(value: &Value) -> Result<(), ProtocolError> {
@@ -639,12 +632,54 @@ pub struct VerifiedSessionAuthority {
     session_key: VerifyingKey,
     purpose: SessionAuthorityPurpose,
     revocation_cutoff: Option<i64>,
+    grants: Arc<[OnceLock<Box<CatalogGrant>>; 32]>,
+}
+
+#[derive(Debug)]
+struct CatalogGrant {
+    catalog_digest: String,
+    action: crate::CatalogActionIdentity,
 }
 
 impl VerifiedSessionAuthority {
+    /// Resolve only immutable catalog membership for this verified authority.
+    /// The caller must still check issuer trust, scope, time, revocation and
+    /// the particular message proof. Provider certificates are separate.
+    pub fn has_catalog_grant(
+        &self,
+        catalog: &crate::AuthenticatedCatalog,
+        action: &crate::CatalogActionIdentity,
+    ) -> bool {
+        // Clones share this authority's results. A renewal starts empty, even
+        // when the logical session and its transport survive the change.
+        for slot in self.grants.iter() {
+            let Some(grant) = slot.get() else {
+                if !catalog.authorizes(self.signed(), action) {
+                    return false;
+                }
+                // A concurrent check may fill this slot first. Our decision
+                // still holds and a later call can populate the next slot.
+                let _ = slot.set(Box::new(CatalogGrant {
+                    catalog_digest: catalog.digest().to_owned(),
+                    action: action.clone(),
+                }));
+                return true;
+            };
+            if grant.catalog_digest == catalog.digest() && grant.action == *action {
+                return true;
+            }
+        }
+        catalog.authorizes(self.signed(), action)
+    }
+
     /// Authenticated fields, never reconstructed from message headers.
     pub fn authority(&self) -> &UnsignedSessionAuthority {
         &self.signed.unsigned
+    }
+    /// Parsed session key authenticated by the issuer. Verifying a message
+    /// still requires checking the authority's lifetime and action coverage.
+    pub fn session_verifying_key(&self) -> &VerifyingKey {
+        &self.session_key
     }
     /// Exact content address bound by every message proof.
     pub fn digest(&self) -> &str {
@@ -1204,6 +1239,7 @@ pub fn verify_session_authority(
         session_key: verifying_key(&body.session_public_key)?,
         purpose: input.purpose,
         revocation_cutoff: input.revocation_cutoff,
+        grants: Arc::default(),
     };
     if input.purpose == SessionAuthorityPurpose::Live {
         verified.assert_current(policy, false)?;
@@ -1292,8 +1328,7 @@ pub(crate) fn request_signing_digest_sha256(
     let generation = request.api_generation.get().to_be_bytes();
     let revision = request.accepted_revision.get().to_be_bytes();
     let time = request.issued_at.to_be_bytes();
-    let mut bytes = Vec::new();
-    for component in [
+    digest_components(&[
         MESSAGE_REQUEST_DOMAIN_V1.as_bytes(),
         authority_digest.as_slice(),
         request.api_id.as_bytes(),
@@ -1305,10 +1340,7 @@ pub(crate) fn request_signing_digest_sha256(
         request.request_id.as_bytes(),
         time.as_slice(),
         payload_hash.as_slice(),
-    ] {
-        push_component(&mut bytes, component)?;
-    }
-    Ok(Sha256::digest(bytes).into())
+    ])
 }
 
 /// Sign exact target-format request bytes with the ephemeral runtime key.
@@ -1387,13 +1419,12 @@ impl<'a> VerifiedSessionRequest<'a> {
     }
 }
 
-/// Authenticate the actual request and captured API stamp without a replay cache.
-///
-/// A dispatcher must additionally apply its verified catalog capability and
-/// action/membership introduction checks before producing a verified caller.
-pub fn verify_session_request(
-    input: SessionRequestVerificationInput<'_>,
-) -> Result<VerifiedSessionRequest<'_>, ProtocolError> {
+/// Validate the authority, route, API stamp and clock, then construct the exact
+/// digest for a detached signature verifier. This does not authenticate the
+/// request. The verifier must check the proof against the authority's session key.
+pub fn session_request_verification_digest(
+    input: &SessionRequestVerificationInput<'_>,
+) -> Result<[u8; 32], ProtocolError> {
     input
         .authority
         .assert_current(input.policy, input.known_revoked)?;
@@ -1464,7 +1495,17 @@ pub fn verify_session_request(
             ));
         }
     }
-    let digest = request_signing_digest_sha256(request, &input.payload_sha256)?;
+    request_signing_digest_sha256(request, &input.payload_sha256)
+}
+
+/// Authenticate the actual request and captured API stamp without a replay cache.
+///
+/// A dispatcher must additionally apply its verified catalog capability and
+/// action/membership introduction checks before producing a verified caller.
+pub fn verify_session_request(
+    input: SessionRequestVerificationInput<'_>,
+) -> Result<VerifiedSessionRequest<'_>, ProtocolError> {
+    let digest = session_request_verification_digest(&input)?;
     let signature = Signature::from_bytes(&decode_base64url(input.proof.as_str())?);
     input
         .authority
@@ -1479,7 +1520,7 @@ pub fn verify_session_request(
         })?;
     Ok(VerifiedSessionRequest {
         authority: input.authority,
-        request,
+        request: input.request,
         digest,
     })
 }
@@ -1579,8 +1620,7 @@ pub(crate) fn event_signing_digest_sha256(
     let generation = event.api_generation.get().to_be_bytes();
     let revision = event.accepted_revision.get().to_be_bytes();
     let issued_at = event.issued_at.to_be_bytes();
-    let mut bytes = Vec::new();
-    for component in [
+    digest_components(&[
         MESSAGE_EVENT_DOMAIN_V1.as_bytes(),
         authority_digest.as_slice(),
         event.api_id.as_bytes(),
@@ -1592,10 +1632,7 @@ pub(crate) fn event_signing_digest_sha256(
         event.event_time.as_bytes(),
         issued_at.as_slice(),
         payload_hash.as_slice(),
-    ] {
-        push_component(&mut bytes, component)?;
-    }
-    Ok(Sha256::digest(bytes).into())
+    ])
 }
 
 /// Sign an event with its originating ephemeral runtime key.

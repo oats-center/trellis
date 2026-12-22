@@ -29,6 +29,8 @@ export const WorkerOptions = z.object({
   workload: z
     .enum(["all", "transfer", "lifecycle", "waiting-operations"])
     .default("all"),
+  compareDigest: z.boolean().default(false),
+  directStreams: z.boolean().default(false),
   warmups: z.number().int().nonnegative().default(0),
   /** One declared HTTP body chunk policy shared by both languages' clients and servers. */
   httpChunkBytes: z

@@ -27,6 +27,12 @@ pub enum IssuerMetadataQuery {
         #[serde(rename = "keyId")]
         key_id: String,
     },
+    /// Fetch one signed catalog already named in a session authority.
+    CatalogResolve {
+        /// Content digest of the exact signed snapshot.
+        #[serde(rename = "catalogDigest")]
+        catalog_digest: String,
+    },
     /// Resolve immutable context bytes and their public verification material.
     AuthorityResolve {
         /// Content digest of the requested immutable context.
@@ -188,6 +194,9 @@ pub struct HistoricalIssuerKey {
 pub enum IssuerMetadataValue {
     /// A historical, non-active issuer key.
     IssuerKey(HistoricalIssuerKey),
+    /// A catalog with the requested digest. Its own issuer signature and scope
+    /// must still be authenticated before using any grants.
+    Catalog(Box<crate::SignedCatalogSnapshot>),
     /// Immutable authority material.
     Authority(AuthorityMaterial),
     /// Logical session status.
@@ -236,6 +245,9 @@ impl IssuerMetadata {
         match &self.request.query {
             IssuerMetadataQuery::IssuerKey { key_id } => {
                 decode_base64url::<32>(key_id)?;
+            }
+            IssuerMetadataQuery::CatalogResolve { catalog_digest } => {
+                decode_base64url::<32>(catalog_digest)?;
             }
             IssuerMetadataQuery::AuthorityResolve { context_digest } => {
                 decode_base64url::<32>(context_digest)?;
@@ -424,6 +436,14 @@ fn decode_value(
                 return Err(mismatch("invalid historical issuer statement"));
             }
             IssuerMetadataValue::IssuerKey(historical)
+        }
+        IssuerMetadataQuery::CatalogResolve { catalog_digest } => {
+            let catalog: crate::SignedCatalogSnapshot =
+                serde_json::from_str(payload).map_err(malformed)?;
+            if catalog.digest()? != *catalog_digest {
+                return Err(mismatch("catalog digest mismatch"));
+            }
+            IssuerMetadataValue::Catalog(Box::new(catalog))
         }
         IssuerMetadataQuery::AuthorityResolve { .. } => {
             IssuerMetadataValue::Authority(serde_json::from_str(payload).map_err(malformed)?)

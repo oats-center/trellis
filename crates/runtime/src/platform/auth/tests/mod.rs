@@ -91,7 +91,13 @@ pub(super) async fn admit_credential(
     now: i64,
 ) -> Result<super::authorization_sessions::IssuedAuthority, AuthError> {
     let (attachment, _) = store
-        .admit_connection(credential, nkey, nkey, "broker", 1, now)
+        .admit_connection(
+            credential,
+            nkey,
+            nkey,
+            ("broker", 1, &ulid::Ulid::generate().to_string()),
+            now,
+        )
         .await?;
     Ok(super::authorization_sessions::IssuedAuthority {
         authority: resolve_authority(store, &attachment.context_digest).await?,

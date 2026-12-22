@@ -334,6 +334,24 @@ mod tests {
             assert_eq!(verified, expected);
         }
 
+        // Metadata is still available if a chunk is lost. Only a verified
+        // body read can establish that the object is intact.
+        let info = native.info("left").await.unwrap();
+        object_stream
+            .purge()
+            .filter(format!("$O.{bucket}.C.{}", info.nuid))
+            .await
+            .unwrap();
+        let metadata = bound.metadata("left").await.unwrap().unwrap();
+        assert_eq!(metadata.digest, info.digest);
+        assert_eq!(metadata.size, info.size as u64);
+        assert!(bound
+            .read_into("left", &mut tokio::io::sink())
+            .await
+            .is_err());
+        native.delete("left").await.unwrap();
+        assert!(bound.metadata("left").await.unwrap().is_none());
+
         let committed_messages = object_stream.info().await.unwrap().state.messages;
         let reads = [
             Ok(Bytes::from_static(b"uncommitted replacement")),

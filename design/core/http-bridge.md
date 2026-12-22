@@ -103,6 +103,18 @@ The major is independent of the URL and package release.
 Trellis IDL defines the Auth catalog RPCs.
 Console and CLI use them under the administrator's workspace authority.
 
+Console treats the service package as the usual source of HTTP declarations.
+Operators inspect and publish them under **HTTP APIs**. The advanced package
+review accepts locked IDL evidence. **Service accounts** owns machine access
+and keys. **Personal API keys** acts only as the current user.
+
+`Auth.HttpApis.List` pages through installation summaries. Its optional
+`describe` selector takes an exact API ID, generation and revision instead of a
+cursor. This returns the declaration for that active installation, including
+routes, anonymous access, hook kinds and permission IDs from its locked graph.
+This is a guide to the declared surface. Current owner grants and consent
+still determine what can be approved and used.
+
 1. `Auth.HttpApis.Review` resolves the submitted package or registry digest
    and its locked dependencies using normal package evidence. Show the
    resolved actions, public routes, hooks, generated controls and changes

@@ -26,7 +26,32 @@ import {
 import { trellisCrypto } from "./crypto.ts";
 import { base64urlDecode, base64urlEncode } from "./utils.ts";
 
-const TRANSFER_FRAME_DOMAIN_V1 = "trellis.transfer-frame.v1";
+const TRANSFER_PREFIX_DOMAIN_V1 = "trellis.transfer-prefix.v1";
+/** DATA commitment header, a single canonical base64url value. */
+export const TRANSFER_PREFIX_HEADER = "trellis-transfer-prefix";
+
+/** Pack the frame boundaries and SHA-256 of all bytes through this DATA frame. */
+export function transferDataPrefix(
+  offset: number,
+  length: number,
+  digest: Uint8Array,
+): Uint8Array {
+  if (
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    !Number.isSafeInteger(length) ||
+    length <= 0 ||
+    !Number.isSafeInteger(offset + length) ||
+    digest.length !== 32
+  )
+    throw new Error("invalid transfer prefix");
+  const prefix = new Uint8Array(48);
+  const view = new DataView(prefix.buffer);
+  view.setBigUint64(0, BigInt(offset));
+  view.setBigUint64(8, BigInt(length));
+  prefix.set(digest, 16);
+  return prefix;
+}
 const TRANSFER_SERVER_PROOF_DOMAIN_V1 = "trellis.transfer-server-proof.v1";
 const LIVE_SERVER_PROOF_DOMAIN_V1 = "trellis.live-server-proof.v1";
 const MESSAGE_REQUEST_DOMAIN_V1 = "trellis.message.request.v1";
@@ -41,46 +66,34 @@ const nodeCrypto =
     : process.getBuiltinModule?.("node:crypto");
 const encoder = new TextEncoder();
 
-async function sha256(parts: readonly Uint8Array[]): Promise<Uint8Array> {
+async function sha256(data: Uint8Array): Promise<Uint8Array> {
+  if (nodeCrypto?.hash) return nodeCrypto.hash("sha256", data, "buffer");
   if (nodeCrypto) {
-    const hash = nodeCrypto.createHash("sha256");
-    for (const part of parts) hash.update(part);
-    return new Uint8Array(hash.digest());
+    return nodeCrypto.createHash("sha256").update(data).digest();
   }
-  const joined =
-    parts.length === 1 ? parts[0] : concat(parts, totalLength(parts));
-  return await (await trellisCrypto()).sha256(joined);
+  return (await trellisCrypto()).sha256(data);
 }
 
-function totalLength(parts: readonly Uint8Array[]): number {
-  let length = 0;
-  for (const part of parts) length += part.length;
-  return length;
-}
-
-function concat(parts: readonly Uint8Array[], length: number): Uint8Array {
-  const out = new Uint8Array(length);
+/** Frame the short transcript in one buffer. Bulk payloads enter only as hashes. */
+function lengthPrefixed(components: readonly Uint8Array[]): Uint8Array {
+  let size = 4 * components.length;
+  for (const component of components) size += component.length;
+  const out = new Uint8Array(size);
+  const view = new DataView(out.buffer);
   let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.length;
-  }
-  return out;
-}
-
-/** Each component as a 4-byte big-endian length followed by its bytes. */
-function lengthPrefixed(components: readonly Uint8Array[]): Uint8Array[] {
-  const out: Uint8Array[] = [];
   for (const component of components) {
-    const length = new Uint8Array(4);
-    new DataView(length.buffer).setUint32(0, component.length);
-    out.push(length, component);
+    view.setUint32(offset, component.length);
+    out.set(component, offset + 4);
+    offset += 4 + component.length;
   }
   return out;
 }
 
 function fixed(value: string, length: number, field: string): Uint8Array {
-  const bytes = base64urlDecode(value);
+  const bytes =
+    "fromBase64" in Uint8Array && typeof Uint8Array.fromBase64 === "function"
+      ? Uint8Array.fromBase64(value, { alphabet: "base64url" })
+      : base64urlDecode(value);
   if (bytes.length !== length || base64urlEncode(bytes) !== value) {
     throw new Error(
       `${field} must be a canonical ${length}-byte base64url value`,
@@ -121,8 +134,7 @@ function validateDataDescriptor(
     descriptor.terminal !== undefined ||
     (descriptor.direction !== "send" && descriptor.direction !== "receive") ||
     descriptor.sequence === "0" ||
-    payload.length === 0 ||
-    payload.length > transferConstants().maxFrameBytes
+    payload.length !== 48
   ) {
     throw new Error("invalid DATA sequence, size or terminal metadata");
   }
@@ -133,21 +145,36 @@ async function dataFrameDigest(
   payload: Uint8Array,
 ): Promise<Uint8Array> {
   validateDataDescriptor(descriptor, payload);
+  const view = new DataView(
+    payload.buffer,
+    payload.byteOffset,
+    payload.byteLength,
+  );
+  const offset = view.getBigUint64(0);
+  const length = view.getBigUint64(8);
+  if (
+    length === 0n ||
+    length > BigInt(transferConstants().maxFrameBytes) ||
+    offset + length > 0xffffffffffffffffn ||
+    (descriptor.sequence === "1") !== (offset === 0n)
+  ) {
+    throw new Error("invalid DATA boundaries");
+  }
   u64(descriptor.sequence, "sequence");
   // The canonical JSON of a DATA descriptor: four string members in key order.
   const canonical = `{"direction":"${descriptor.direction}","kind":"data","sequence":"${descriptor.sequence}","transferId":"${descriptor.transferId}"}`;
   return await sha256(
     lengthPrefixed([
-      encoder.encode(TRANSFER_FRAME_DOMAIN_V1),
+      encoder.encode(TRANSFER_PREFIX_DOMAIN_V1),
       encoder.encode(canonical),
-      await sha256([payload]),
+      payload,
     ]),
   );
 }
 
 /**
- * Compact digest a Transfer request proof signs: DATA natively, the few
- * control, completion, EOF and signal frames through the shared protocol.
+ * Digest the packed prefix for DATA and the raw payload for all other kinds.
+ * Receivers must match the signed prefix to their own bytes before handoff.
  */
 export async function transferFrameDigest(
   descriptor: TransferFrameDescriptor,
@@ -159,7 +186,7 @@ export async function transferFrameDigest(
   return await dataFrameDigest(descriptor, payload);
 }
 
-/** Digest a provider signs for a download DATA frame or a signal. */
+/** Digest the packed DATA prefix or raw EOF or signal bytes for a provider signature. */
 export async function transferServerProofDigest(
   contextDigest: string,
   subject: string,
@@ -210,20 +237,66 @@ export async function transferServerProofDigest(
   );
 }
 
+// One template per active sender or receiver. A refreshed context replaces
+// the previous template. No frame bytes or signatures are retained.
+const liveProofTemplates = new WeakMap<
+  object,
+  { contextDigest: string; subject: string; bytes: Uint8Array }
+>();
+
+/**
+ * Digest a caller signs for one Live credit. The subject binds the session and
+ * the body carries cumulative cursors, so no nonce or timestamp is needed.
+ */
+export async function liveCreditProofDigest(
+  subject: string,
+  signed: Uint8Array,
+): Promise<Uint8Array> {
+  return await sha256(
+    lengthPrefixed([
+      encoder.encode("trellis.live-credit-proof.v1"),
+      encoder.encode(subject),
+      signed,
+    ]),
+  );
+}
+
 /** Digest a provider signs for one Live server message. */
 export async function liveServerProofDigest(
   contextDigest: string,
   subject: string,
   rawBody: Uint8Array,
+  session?: object,
 ): Promise<Uint8Array> {
-  return await sha256(
-    lengthPrefixed([
+  const cached = session && liveProofTemplates.get(session);
+  let transcript: Uint8Array;
+  if (cached?.contextDigest === contextDigest && cached.subject === subject) {
+    transcript = cached.bytes;
+  } else {
+    transcript = lengthPrefixed([
       encoder.encode(LIVE_SERVER_PROOF_DOMAIN_V1),
       fixed(contextDigest, 32, "contextDigest"),
       encoder.encode(subject),
-      await sha256([rawBody]),
-    ]),
-  );
+      new Uint8Array(32),
+    ]);
+    if (session)
+      liveProofTemplates.set(session, {
+        contextDigest,
+        subject,
+        bytes: transcript,
+      });
+  }
+  // Native hashes finish before another proof can reuse this slot. The
+  // asynchronous fallback needs its own copy across the WebCrypto awaits.
+  if (nodeCrypto?.hash) {
+    const bodyHash = nodeCrypto.hash("sha256", rawBody, "buffer");
+    transcript.set(bodyHash, transcript.length - bodyHash.length);
+    return nodeCrypto.hash("sha256", transcript, "buffer");
+  }
+  if (session) transcript = transcript.slice();
+  const bodyHash = await sha256(rawBody);
+  transcript.set(bodyHash, transcript.length - bodyHash.length);
+  return sha256(transcript);
 }
 
 /** Verify a provider's Live server-message proof over exact bytes. */
@@ -233,15 +306,16 @@ export async function liveVerifyServerProof(
   subject: string,
   rawBody: Uint8Array,
   providerKey: string,
+  session?: object,
 ): Promise<void> {
   verifyProofDigest(
     proof,
-    await liveServerProofDigest(contextDigest, subject, rawBody),
+    await liveServerProofDigest(contextDigest, subject, rawBody, session),
     providerKey,
   );
 }
 
-/** Verify a provider's proof over one download DATA, EOF or signal frame. */
+/** Verify a provider signature. DATA also requires matching the locally computed prefix. */
 export async function transferVerifyServerProof(
   proof: string,
   contextDigest: string,
@@ -275,7 +349,7 @@ export async function transferVerifyServerProof(
 
 /** SHA-256 of exact payload bytes, for the shared verifiers. */
 export async function payloadSha256(payload: Uint8Array): Promise<Uint8Array> {
-  return await sha256([payload]);
+  return await sha256(payload);
 }
 
 /** Digest a caller signs for one request publication. */
@@ -283,47 +357,70 @@ export async function sessionRequestSigningDigest(
   request: SessionRequest,
   payload: Uint8Array,
 ): Promise<Uint8Array> {
-  return await sha256([
-    concatAll(
-      lengthPrefixed([
-        encoder.encode(MESSAGE_REQUEST_DOMAIN_V1),
-        fixed(request.authorityDigest, 32, "authorityDigest"),
-        encoder.encode(request.apiId),
-        u64(request.apiGeneration, "apiGeneration"),
-        u64(request.acceptedRevision, "acceptedRevision"),
-        encoder.encode(request.action),
-        encoder.encode(request.subject),
-        encoder.encode(request.replySubject ?? ""),
-        encoder.encode(request.requestId),
-        i64(request.issuedAt, "issuedAt"),
-        await sha256([payload]),
-      ]),
-    ),
-  ]);
+  return await sha256(
+    lengthPrefixed([
+      encoder.encode(MESSAGE_REQUEST_DOMAIN_V1),
+      fixed(request.authorityDigest, 32, "authorityDigest"),
+      encoder.encode(request.apiId),
+      u64(request.apiGeneration, "apiGeneration"),
+      u64(request.acceptedRevision, "acceptedRevision"),
+      encoder.encode(request.action),
+      encoder.encode(request.subject),
+      encoder.encode(request.replySubject ?? ""),
+      encoder.encode(request.requestId),
+      i64(request.issuedAt, "issuedAt"),
+      await sha256(payload),
+    ]),
+  );
 }
+
+// Keep only the last encoded route for a publishing descriptor. These bytes
+// carry no permission decision. The caller authorizes every publication.
+const eventRoutes = new WeakMap<
+  object,
+  { event: SessionEvent; components: Uint8Array[] }
+>();
 
 /** Digest a publisher signs for one event publication. */
 export async function sessionEventSigningDigest(
   event: SessionEvent,
   payload: Uint8Array,
+  descriptor?: object,
 ): Promise<Uint8Array> {
-  return await sha256([
-    concatAll(
-      lengthPrefixed([
-        encoder.encode(MESSAGE_EVENT_DOMAIN_V1),
-        fixed(event.authorityDigest, 32, "authorityDigest"),
-        encoder.encode(event.apiId),
-        u64(event.apiGeneration, "apiGeneration"),
-        u64(event.acceptedRevision, "acceptedRevision"),
-        encoder.encode(event.action),
-        encoder.encode(event.subject),
-        encoder.encode(event.eventId),
-        encoder.encode(event.eventTime),
-        i64(event.issuedAt, "issuedAt"),
-        await sha256([payload]),
-      ]),
-    ),
-  ]);
+  const previous = descriptor && eventRoutes.get(descriptor);
+  let route: Uint8Array[];
+  if (
+    previous &&
+    previous.event.authorityDigest === event.authorityDigest &&
+    previous.event.apiId === event.apiId &&
+    previous.event.apiGeneration === event.apiGeneration &&
+    previous.event.acceptedRevision === event.acceptedRevision &&
+    previous.event.action === event.action &&
+    previous.event.subject === event.subject
+  ) {
+    route = previous.components;
+  } else {
+    route = [
+      encoder.encode(MESSAGE_EVENT_DOMAIN_V1),
+      fixed(event.authorityDigest, 32, "authorityDigest"),
+      encoder.encode(event.apiId),
+      u64(event.apiGeneration, "apiGeneration"),
+      u64(event.acceptedRevision, "acceptedRevision"),
+      encoder.encode(event.action),
+      encoder.encode(event.subject),
+    ];
+    if (descriptor)
+      eventRoutes.set(descriptor, { event: { ...event }, components: route });
+  }
+  return await sha256(
+    lengthPrefixed([
+      ...route,
+      encoder.encode(event.eventId),
+      encoder.encode(event.eventTime),
+      i64(event.issuedAt, "issuedAt"),
+      await sha256(payload),
+    ]),
+  );
 }
 
 /** Digest a provider signs for one response to an opening request. */
@@ -331,33 +428,27 @@ export async function sessionResponseSigningDigest(
   response: SessionResponse,
   payload: Uint8Array,
 ): Promise<Uint8Array> {
-  return await sha256([
-    concatAll(
-      lengthPrefixed([
-        encoder.encode(MESSAGE_RESPONSE_DOMAIN_V1),
-        encoder.encode(response.trellisInstanceId),
-        encoder.encode(response.transportAudience),
-        fixed(response.providerAuthorityDigest, 32, "providerAuthorityDigest"),
-        fixed(
-          response.providerCertificateDigest,
-          32,
-          "providerCertificateDigest",
-        ),
-        encoder.encode(response.apiId),
-        u64(response.apiGeneration, "apiGeneration"),
-        encoder.encode(response.action),
-        fixed(response.requestAuthorityDigest, 32, "requestAuthorityDigest"),
-        encoder.encode(response.requestId),
-        fixed(response.requestProofDigest, 32, "requestProofDigest"),
-        encoder.encode(response.subject),
-        encoder.encode(response.kind),
-        await sha256([payload]),
-        i64(response.issuedAt, "issuedAt"),
-      ]),
-    ),
-  ]);
-}
-
-function concatAll(parts: readonly Uint8Array[]): Uint8Array {
-  return concat(parts, totalLength(parts));
+  return await sha256(
+    lengthPrefixed([
+      encoder.encode(MESSAGE_RESPONSE_DOMAIN_V1),
+      encoder.encode(response.trellisInstanceId),
+      encoder.encode(response.transportAudience),
+      fixed(response.providerAuthorityDigest, 32, "providerAuthorityDigest"),
+      fixed(
+        response.providerCertificateDigest,
+        32,
+        "providerCertificateDigest",
+      ),
+      encoder.encode(response.apiId),
+      u64(response.apiGeneration, "apiGeneration"),
+      encoder.encode(response.action),
+      fixed(response.requestAuthorityDigest, 32, "requestAuthorityDigest"),
+      encoder.encode(response.requestId),
+      fixed(response.requestProofDigest, 32, "requestProofDigest"),
+      encoder.encode(response.subject),
+      encoder.encode(response.kind),
+      await sha256(payload),
+      i64(response.issuedAt, "issuedAt"),
+    ]),
+  );
 }

@@ -91,8 +91,7 @@ api a{index:06}@v1 {{
             &serde_json::to_vec(&credential).unwrap(),
             &ephemeral.public_key(),
             &ephemeral.public_key(),
-            "broker",
-            1,
+            ("broker", 1, "challenge-1"),
             NOW,
         )
         .await;
@@ -122,31 +121,15 @@ async fn overlapping_callout_attachments_resolve_only_the_signed_exact_socket() 
     let nkey = nkeys::KeyPair::new_from_raw(nkeys::KeyPairType::User, [9; 32])
         .unwrap()
         .public_key();
-    let admission = f
-        .store
-        .transaction("test_sign_oauth_admission", |tx| {
-            let store = Arc::clone(&f.store);
-            let admission = &f.admission;
-            let nkey = &nkey;
-            Box::pin(async move {
-                let eval =
-                    super::super::policy::evaluate(tx.conn(), &admission.credential, NOW).await?;
-                store
-                    .sign_oauth_admission_in(tx.conn(), admission, nkey, &eval, NOW)
-                    .await
-            })
-        })
-        .await
-        .unwrap();
-    let bytes = serde_json::to_vec(&admission).unwrap();
+    let bytes = fixture_admission(&f, &nkey, NOW).await;
     let (older, _) = f
         .store
-        .admit_connection(&bytes, &nkey, &nkey, "broker", 1, NOW)
+        .admit_connection(&bytes, &nkey, &nkey, ("broker", 1, "challenge-1"), NOW)
         .await
         .unwrap();
     let (newer, _) = f
         .store
-        .admit_connection(&bytes, &nkey, &nkey, "broker", 2, NOW + 1)
+        .admit_connection(&bytes, &nkey, &nkey, ("broker", 2, "challenge-2"), NOW + 1)
         .await
         .unwrap();
     assert_eq!(
@@ -273,6 +256,45 @@ async fn overlapping_callout_attachments_resolve_only_the_signed_exact_socket() 
         )
         .await
         .is_err());
+    // A second user reuses the runtime and key. Even a valid signature
+    // naming the original attachment must fail until the ambiguity clears.
+    let other = create_user(&f.store, &f.admin, NOW).await;
+    for capability in [&f.read, &f.write] {
+        policy(
+            &f.store,
+            &f.admin,
+            PolicyMutation::CapabilityGrant {
+                principal_id: other.clone(),
+                capability_id: capability.clone(),
+                expected_revision: 0,
+                expires_at: None,
+            },
+            NOW,
+        )
+        .await;
+    }
+    let grant = approve(&f.store, &other, &f.read, &f.write, NOW).await;
+    f.admission.refresh_family_id = Some(oauth_family(&f.store, &grant, NOW, NOW + 86400).await);
+    f.admission.credential = Credential::OAuthGrant(grant);
+    let bytes = fixture_admission(&f, &nkey, NOW + 2).await;
+    f.store
+        .admit_connection(&bytes, &nkey, &nkey, ("broker", 3, "challenge-3"), NOW + 2)
+        .await
+        .unwrap();
+    let signed = sign_admission_get(request.clone(), &subject, &reply, &key).unwrap();
+    let body = serde_json::to_vec(&signed).unwrap();
+    assert!(matches!(
+        f.store.own_context(&body, &subject, &reply, NOW + 2).await,
+        Err(AuthError::Denied)
+    ));
+    f.store
+        .disconnect_attachment("broker", 3, &nkey, NOW + 3)
+        .await
+        .unwrap();
+    f.store
+        .own_context(&body, &subject, &reply, NOW + 3)
+        .await
+        .unwrap();
     f.store
         .disconnect_attachment("broker", 1, &nkey, NOW + 3)
         .await
@@ -331,8 +353,7 @@ async fn context_get_retires_expired_or_revoked_credentials_before_the_enforceme
                 &serde_json::to_vec(&admission).unwrap(),
                 &key,
                 &key,
-                "broker",
-                8,
+                ("broker", 8, "challenge-8"),
                 NOW,
             )
             .await
@@ -491,8 +512,7 @@ async fn own_context_requires_an_admitted_runtime_and_binds_the_exact_reply_befo
                 &fixture_admission(&f, &nkey, NOW).await,
                 &nkey,
                 &nkey,
-                "broker",
-                1,
+                ("broker", 1, "challenge-1"),
                 NOW,
             )
             .await
@@ -583,6 +603,8 @@ async fn own_context_requires_an_admitted_runtime_and_binds_the_exact_reply_befo
         NOW
     )
     .is_err());
+    // A CONNECT snapshot cannot cover a revocation committed within
+    // the same timestamp second, even with the same key and attachment.
     policy(
         &f.store,
         &f.admin,
@@ -591,11 +613,19 @@ async fn own_context_requires_an_admitted_runtime_and_binds_the_exact_reply_befo
             capability_id: f.write.clone(),
             expected_revision: 1,
         },
-        NOW + 1,
+        NOW,
     )
     .await;
+    let renewed = sign_admission_get(
+        other_nonce,
+        &subject,
+        &reply,
+        &ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+    )
+    .unwrap();
+    let bytes = serde_json::to_vec(&renewed).unwrap();
     assert!(matches!(
-        f.store.own_context(&bytes, &subject, &reply, NOW + 1).await,
+        f.store.own_context(&bytes, &subject, &reply, NOW).await,
         Err(AuthError::Retired)
     ));
     assert!(f

@@ -1,4 +1,5 @@
 /** Shared portable application API for native and browser entrypoints. */
+export { latestBy } from "./latest_by.ts";
 export {
   classifyBrowserAuthError,
   createAuth,

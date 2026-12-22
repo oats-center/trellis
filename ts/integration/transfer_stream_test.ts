@@ -155,21 +155,29 @@ for (const language of ["rust", "node"] as const) {
           await runtime.waitFor(async () => (await generate("0")).isOk());
 
           // Direct delivery: the handler reads while the caller is paused.
-          // Larger than one 4 MiB / 16-frame window, so credit must flow.
-          const bytes = pattern(9 * 1024 * 1024 + 11);
+          // Cross a full receive window and pause after the first checkpoint.
+          const bytes = pattern(19 * 1024 * 1024 + 11);
+          const pausedAt = 2 * 1024 * 1024 + 13;
+          const progress: number[] = [];
           let release = () => {};
           const paused = new Promise<void>((resolve) => (release = resolve));
           const body = (async function* () {
-            yield bytes.subarray(0, 64 * 1024);
+            yield bytes.subarray(0, pausedAt);
             await paused;
-            yield bytes.subarray(64 * 1024);
+            yield bytes.subarray(pausedAt);
           })();
           const starting = client
             .ingest({ value: "complete" })
             .transfer(body)
+            .onTransfer(({ transfer }) => {
+              progress.push(transfer.transferredBytes);
+            })
             .start()
             .orThrow();
-          await runtime.waitFor(() => events.some((event) => event.partial));
+          // A pending partial checkpoint must become observable while
+          // production is paused, even with no next frame to wake the worker.
+          await runtime.waitFor(() => progress.includes(pausedAt));
+          assert(events.some((event) => event.partial));
           assert(!events.some((event) => event.streamed));
           release();
           const operation = await starting;
@@ -177,9 +185,41 @@ for (const language of ["rust", "node"] as const) {
           assert.equal(result.terminal.state, "completed");
           assert.equal(result.transferred.size, bytes.length);
           assert.equal(
+            result.terminal.transfer?.transferredBytes,
+            bytes.length,
+          );
+          assert.equal(
             result.terminal.output?.value,
             `${language}:${bytes.length}:${sha256(bytes)}`,
           );
+          // Run a separate multi-window upload under a service identity.
+          if (language === "rust") {
+            const senderIdentity = await runtime.registerService({
+              name: "stream-sender",
+              deployment: "stream-sender",
+              contract: participants.StreamSender.participant,
+            });
+            const sender = await TrellisService.connect({
+              trellisUrl: runtime.trellisUrl,
+              participant: participants.StreamSender.participant,
+              seed: senderIdentity.seed,
+            }).orThrow();
+            try {
+              const sent = await sender
+                .ingest({ value: "complete" })
+                .transfer(bytes)
+                .start()
+                .orThrow();
+              const delivered = await sent.wait().orThrow();
+              assert.equal(
+                delivered.terminal.output?.value,
+                `rust:${bytes.length}:${sha256(bytes)}`,
+              );
+            } finally {
+              await sender.stop();
+              await sender.wait();
+            }
+          }
           // Nothing was staged for the stream.
           const nc = await runtime.connectNats();
           const staging = await new Objm(nc)
@@ -229,7 +269,7 @@ for (const language of ["rust", "node"] as const) {
             .ingest({ value: "await-error" })
             .transfer(
               (async function* () {
-                yield bytes.subarray(0, 64 * 1024);
+                yield bytes.subarray(0, pausedAt);
                 await runtime.waitFor(
                   () => events.filter((event) => event.partial).length > before,
                 );

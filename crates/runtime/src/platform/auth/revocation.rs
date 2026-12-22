@@ -465,11 +465,14 @@ impl PostgresAuthorizationStore {
         credential: &[u8],
         ephemeral_nkey: &str,
         broker_user_nkey: &str,
-        server_id: &str,
-        broker_client_id: u64,
+        (server_id, broker_client_id, nonce): (&str, u64, &str),
         now: i64,
     ) -> Result<(Attachment, trellis_protocol::TransportAuthorizationV1), AuthError> {
-        if credential.is_empty() || credential.len() > 64 * 1024 || broker_client_id == 0 {
+        if nonce.is_empty()
+            || credential.is_empty()
+            || credential.len() > 64 * 1024
+            || broker_client_id == 0
+        {
             return Err(AuthError::Denied);
         }
         let (kind, key) = nkeys::from_public_key(ephemeral_nkey).map_err(|_| AuthError::Denied)?;
@@ -513,7 +516,7 @@ impl PostgresAuthorizationStore {
                     _ => return Err(AuthError::Denied),
                 };
                 let (issued, plan) = match self
-                    .issue_admission_in_transaction(tx, &identity, None, now)
+                    .issue_admission_in_transaction(tx, &identity, None, None, now)
                     .await?
                 {
                     Ok(issued) => issued,
@@ -523,7 +526,10 @@ impl PostgresAuthorizationStore {
                     .compile_transport(tx.conn(), &plan, &issued.authority.unsigned)
                     .await?;
                 let attachment = Attachment {
-                    attachment_id: trellis_protocol::model::IdKind::Attachment.generate(),
+                    attachment_id: trellis_protocol::admission_attachment_id(
+                        ephemeral_nkey,
+                        nonce.as_bytes(),
+                    ),
                     server_id: server_id.into(),
                     broker_client_id,
                     authorization_session_id: issued
@@ -894,8 +900,13 @@ impl PostgresAuthorizationStore {
         }
         self.transaction("claim_effects", |tx| {
             Box::pin(async move {
+                // Lease the locked rows in one statement. A claim is fenced by
+                // (action_id, claim_token), so a batch can share one fresh token.
+                // UPDATE RETURNING does not preserve the queue's priority order.
+                let claim_token = trellis_protocol::model::IdKind::Owner.generate();
                 let rows: Vec<(String, String, String, Value, i64)> = sqlx::query_as(
-                    "SELECT action_id, tenant_id, kind, payload_json, attempts \
+                    "WITH ready AS ( \
+                 SELECT action_id \
                  FROM trellis_platform.post_commit_actions a \
                  WHERE next_attempt_at <= $1 \
                    AND failed_at IS NULL \
@@ -909,32 +920,31 @@ impl PostgresAuthorizationStore {
                         )) \
                  ORDER BY created_at, action_id \
                  LIMIT $2 \
-                 FOR UPDATE SKIP LOCKED",
+                 FOR UPDATE SKIP LOCKED \
+                 ), leased AS ( \
+                   UPDATE trellis_platform.post_commit_actions AS a \
+                   SET claimed_until = $4, claim_token = $5 \
+                   FROM ready WHERE a.action_id = ready.action_id \
+                   RETURNING a.action_id, a.tenant_id, a.kind, a.payload_json, a.attempts, a.created_at \
+                 ) \
+                 SELECT action_id, tenant_id, kind, payload_json, attempts FROM leased \
+                 ORDER BY created_at, action_id",
                 )
                 .bind(now)
                 .bind(i64::try_from(limit).unwrap_or(256))
                 .bind(events)
+                .bind(now.saturating_add(i64::from(lease_seconds)))
+                .bind(&claim_token)
                 .fetch_all(tx.conn())
                 .await?;
                 let mut effects = Vec::with_capacity(rows.len());
                 for (action_id, tenant_id, kind, payload, attempts) in rows {
-                    let claim_token = trellis_protocol::model::IdKind::Owner.generate();
-                    sqlx::query(
-                        "UPDATE trellis_platform.post_commit_actions \
-                     SET claimed_until = $1, claim_token = $2 \
-                     WHERE action_id = $3",
-                    )
-                    .bind(now.saturating_add(i64::from(lease_seconds)))
-                    .bind(&claim_token)
-                    .bind(&action_id)
-                    .execute(tx.conn())
-                    .await?;
                     effects.push(PendingEffect {
                         tenant_id,
                         action_id,
                         kind,
                         payload,
-                        claim_token,
+                        claim_token: claim_token.clone(),
                         attempts: u64::try_from(attempts).unwrap_or(0),
                     });
                 }

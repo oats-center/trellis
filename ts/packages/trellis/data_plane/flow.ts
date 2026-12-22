@@ -50,6 +50,11 @@ export class SenderWindow {
   readonly #maxFrameBytes: number;
   #handle: WasmSenderWindow | undefined;
   #waiter: (() => void) | undefined;
+  // The ledger owns validation. Mirror its cursors after each accepted
+  // mutation, so reading one does not cross into WASM.
+  #sent = 0n;
+  #received = 0n;
+  #consumed = 0n;
 
   /** Create an empty window with protocol-owned limits. */
   constructor(limits: FlowLimits) {
@@ -73,23 +78,22 @@ export class SenderWindow {
 
   /** Last successfully handed-off sequence. */
   get highestSent(): bigint {
-    return this.#requireHandle().highest_sent();
+    return this.#sent;
   }
 
   /** Last authenticated received cursor. */
   get highestReceived(): bigint {
-    return this.#requireHandle().highest_received();
+    return this.#received;
   }
 
   /** Last authenticated consumed cursor. */
   get highestConsumed(): bigint {
-    return this.#requireHandle().highest_consumed();
+    return this.#consumed;
   }
 
   /** Next sequence without advancing the watermark; undefined on u64 exhaustion. */
   nextFrameSeq(): bigint | undefined {
-    const sent = this.#requireHandle().highest_sent();
-    return sent < MAX_SEQUENCE ? sent + 1n : undefined;
+    return this.#sent < MAX_SEQUENCE ? this.#sent + 1n : undefined;
   }
 
   /** Validate capacity without consuming it. Hold the output lane through commit. */
@@ -107,7 +111,29 @@ export class SenderWindow {
   commitFrame(seq: bigint, bytes: number): FlowError | undefined {
     if (!Number.isSafeInteger(bytes) || bytes < 0) return "payload_too_large";
     if (seq < 0n || seq > MAX_SEQUENCE) return "invalid_cursor";
-    return decodeFlowError(this.#requireHandle().commit_frame(seq, bytes));
+    const error = decodeFlowError(
+      this.#requireHandle().commit_frame(seq, bytes),
+    );
+    if (!error) this.#sent = seq;
+    return error;
+  }
+
+  /** Record one publication of `count` consecutive sequences under one charge. */
+  commitGroup(
+    first: bigint,
+    count: number,
+    bytes: number,
+  ): FlowError | undefined {
+    const error = decodeFlowError(
+      this.#requireHandle().commit_group(first, count, bytes),
+    );
+    if (!error) this.#sent = first + BigInt(count - 1);
+    return error;
+  }
+
+  /** Unconsumed publication bytes currently charged to the window. */
+  get outstandingBytes(): number {
+    return Number(this.#requireHandle().outstanding_bytes());
   }
 
   /**
@@ -170,6 +196,8 @@ export class SenderWindow {
     if (code >= 2) {
       return decodeFlowError(code - 1);
     }
+    this.#received = received;
+    this.#consumed = consumed;
     this.wakeCredit();
     return undefined;
   }

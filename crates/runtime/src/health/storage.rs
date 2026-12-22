@@ -9,7 +9,6 @@ use trellis_runtime_support::postgres::{
     SCHEMA_EVENTS, SCHEMA_HEALTH, SCHEMA_JOBS, SCHEMA_PLATFORM,
 };
 
-use crate::config::EVENT_STREAM_RETENTION_DAYS;
 use crate::resources::{
     days, EVENT_STREAM, JOBS_ADVISORIES_STREAM, JOBS_STREAM, JOBS_STREAM_GRACE, JOBS_WORK_STREAM,
 };
@@ -67,19 +66,16 @@ pub(crate) async fn streams(
     nats: &async_nats::Client,
 ) -> Vec<StorageClass> {
     let jetstream = async_nats::jetstream::new(nats.clone());
+    let events_days = config.events_history_retention_days();
     let jobs_days = config.jobs_history_retention_days();
     let dead_letter_days = config.dead_letter_retention_days();
     let health_hours = config
         .health
         .as_ref()
         .and_then(|health| health.transport_retention_hours)
-        .map_or(DEFAULT_TRANSPORT_RETENTION_HOURS, u64::from);
+        .unwrap_or(DEFAULT_TRANSPORT_RETENTION_HOURS);
     let streams = [
-        (
-            EVENT_STREAM,
-            "eventStream",
-            format!("{EVENT_STREAM_RETENTION_DAYS} days"),
-        ),
+        (EVENT_STREAM, "eventStream", format!("{events_days} days")),
         (
             HEALTH_STREAM,
             "healthStream",
@@ -101,7 +97,7 @@ pub(crate) async fn streams(
         (
             JOBS_ADVISORIES_STREAM,
             "jobAdvisories",
-            format!("{EVENT_STREAM_RETENTION_DAYS} days"),
+            format!("{events_days} days"),
         ),
         (
             DLQ_STREAM,
@@ -280,16 +276,10 @@ async fn tenant_databases(
             "SELECT \
                  COUNT(*), \
                  MIN(projected_at_ns), \
-                 COALESCE( \
-                     SUM( \
-                         payload_size_bytes \
-                         + octet_length(headers_json::text) \
-                         + COALESCE(octet_length(payload_json::text), 0) \
-                         + COALESCE(octet_length(payload_text), 0) \
-                     ), \
-                     0 \
-                 )::BIGINT \
-             FROM trellis_events.events \
+                 (COALESCE(SUM(pg_column_size(e)),0) + \
+                  (SELECT COALESCE(SUM(pg_column_size(s)),0) FROM trellis_events.event_sources s \
+                   WHERE tenant_id = $1))::BIGINT \
+             FROM trellis_events.events e \
              WHERE tenant_id = $1",
         )
         .bind(tenant_id)
@@ -437,21 +427,16 @@ pub(crate) async fn databases(
             SELECT
                 COUNT(*),
                 MIN(projected_at_ns) AS oldest,
-                COALESCE(
-                    SUM(
-                        payload_size_bytes
-                        + octet_length(headers_json::text)
-                        + COALESCE(octet_length(payload_json::text), 0)
-                        + COALESCE(octet_length(payload_text), 0)
-                    ),
-                    0
-                )::BIGINT
-            FROM trellis_events.events
+                (COALESCE(SUM(pg_column_size(e)),0) +
+                 (SELECT COALESCE(SUM(pg_column_size(s)),0)
+                  FROM trellis_events.event_sources s))::BIGINT
+            FROM trellis_events.events e
             "#
             }
             Measurement::Estimate => {
                 "SELECT n_live_tup, \
-                (SELECT MIN(projected_at_ns) FROM trellis_events.events), pg_table_size(relid) \
+                (SELECT MIN(projected_at_ns) FROM trellis_events.events), pg_table_size(relid) + \
+                pg_table_size('trellis_events.event_sources') \
                 FROM pg_stat_user_tables WHERE relid = 'trellis_events.events'::regclass"
             }
         };
@@ -594,7 +579,7 @@ mod tests {
             .find(|c| c.name == "recordedEvents")
             .expect("workspace-a recordedEvents");
         assert_eq!(a_events.records, Some(1));
-        assert!(a_events.bytes >= 1_200 && a_events.bytes < 5_000);
+        assert!(a_events.bytes > 0 && a_events.bytes < 1_200);
 
         let b_events = b_classes
             .iter()
@@ -608,7 +593,7 @@ mod tests {
         let exact = databases(&cfg, pg.pool(), Measurement::Exact).await;
         let recorded = exact.iter().find(|c| c.name == "recordedEvents").unwrap();
         assert_eq!(recorded.records, Some(2));
-        assert!(recorded.bytes >= 6_200);
+        assert!(recorded.bytes > a_events.bytes && recorded.bytes < 6_200);
         assert!(recorded.oldest.is_some());
         let gauges = databases(&cfg, pg.pool(), Measurement::Estimate).await;
         let sampled = gauges.iter().find(|c| c.name == "recordedEvents").unwrap();

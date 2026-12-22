@@ -118,7 +118,7 @@ impl EventsQuery {
             });
         }
         self.store
-            .inspect_event(event_id, stream_sequence)
+            .inspect_event(&self.runtime, event_id, stream_sequence)
             .await?
             .ok_or_else(|| EventsQueryError::EventNotFound {
                 event_id: event_id.map(str::to_owned),

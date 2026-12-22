@@ -129,9 +129,13 @@ async fn a_small_broker_holds_every_stream_and_webhook_intake_recovers() {
         .set_config(&identity, values.clone(), secrets.clone())
         .await
         .unwrap();
-    let mut service = Participant::connect(identity.connect_options())
-        .await
-        .unwrap();
+    let mut service = Participant::connect(
+        identity
+            .connect_options()
+            .with_health_heartbeat_interval_ms(1_000),
+    )
+    .await
+    .unwrap();
     let provider = Provider::new(&mut service);
     let mut deliveries = provider.token().unwrap().subscribe().await.unwrap();
     let urls = runtime.webhook_urls(&identity).await.unwrap();
@@ -142,6 +146,21 @@ async fn a_small_broker_holds_every_stream_and_webhook_intake_recovers() {
             .body(body.to_owned())
             .send()
     };
+
+    // The directory can list a URL while the listener is still provisioning
+    // intake. Wait for the service to report this endpoint ready before the
+    // first delivery, just as we wait for the crowded endpoint below.
+    let caller = runtime
+        .register_client::<runtime_trellis::apps::runtime_trellis_observer::Request>(
+            "capacity health reader",
+        )
+        .await
+        .unwrap();
+    let client = trellis_rs::generated::Client::connect_user(caller.connect_options())
+        .await
+        .unwrap();
+    let health = trellis_health_v1::Client::from_generated(client.clone());
+    token_check(&health, &identity, |check| check["status"] == "ok").await;
 
     // An `async` endpoint stores the request in the deployment's intake
     // stream before it answers, so a 200 and the delivery mean the stream
@@ -193,16 +212,6 @@ async fn a_small_broker_holds_every_stream_and_webhook_intake_recovers() {
     assert_eq!(delivery.body.0, b"second");
 
     // Health.Storage shows the broker's budget, and nothing is near it.
-    let caller = runtime
-        .register_client::<runtime_trellis::apps::runtime_trellis_observer::Request>(
-            "capacity health reader",
-        )
-        .await
-        .unwrap();
-    let client = trellis_rs::generated::Client::connect_user(caller.connect_options())
-        .await
-        .unwrap();
-    let health = trellis_health_v1::Client::from_generated(client.clone());
     let room = jetstream_storage(&health).await;
     assert_eq!(room["status"], "ok", "{room}");
     assert_eq!(room["serverStorage"]["limit"], GIB.to_string(), "{room}");

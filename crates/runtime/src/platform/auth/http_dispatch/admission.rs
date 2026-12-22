@@ -6,6 +6,7 @@ use super::super::{
 };
 use super::{Mount, Workspace};
 use serde_json::json;
+use sqlx::Row;
 use std::sync::Arc;
 use trellis_protocol::{
     model::IdKind, sign_session_authority, AuthorityApi, CapabilityAuthority,
@@ -92,48 +93,64 @@ impl Admission {
                 },
             )
         } else if let Some(verifier) = self.verifier.as_ref() {
-            let row: Option<(String, String, String, Option<i64>, bool)> = sqlx::query_as("SELECT k.key_id,k.owner_id,p.kind,LEAST(k.expires_at,CASE WHEN k.previous_verifier=$2 THEN k.overlap_until END),
-                 EXISTS(SELECT FROM trellis_platform.http_key_apis a WHERE a.tenant_id=k.tenant_id
-                   AND a.key_id=k.key_id AND a.api_id=$4 AND a.generation=$5)
+            // Read the key and its currently eligible grants together. A key
+            // with no approved grants can still use a public capability.
+            let rows = sqlx::query(
+                "SELECT k.key_id,k.owner_id,p.kind,
+                    LEAST(k.expires_at,CASE WHEN k.previous_verifier=$2 THEN k.overlap_until END) AS key_until,
+                    EXISTS(SELECT FROM trellis_platform.http_key_apis a WHERE a.tenant_id=k.tenant_id
+                        AND a.key_id=k.key_id AND a.api_id=$4 AND a.generation=$5) AS selected,
+                    g.capability_id,g.identity_generation,g.consent_revision,g.grant_until
                  FROM trellis_platform.http_keys k JOIN trellis_platform.principals p ON p.principal_id=k.owner_id
+                 LEFT JOIN LATERAL (
+                    SELECT c.capability_id,c.identity_generation,c.consent_revision,
+                        CASE WHEN bool_or(e.expires_at IS NULL) THEN NULL ELSE max(e.expires_at) END AS grant_until
+                    FROM trellis_platform.http_approvals c JOIN trellis_platform.http_eligible e
+                    USING(tenant_id,capability_tenant_id,capability_id,identity_generation,consent_revision)
+                    WHERE c.tenant_id=k.tenant_id AND c.key_id=k.key_id AND e.principal_id=k.owner_id AND e.api_id=$6
+                      AND (e.expires_at IS NULL OR e.expires_at>$3)
+                    GROUP BY c.capability_id,c.identity_generation,c.consent_revision
+                 ) g ON true
                  WHERE k.tenant_id=$1 AND (k.verifier=$2 OR (k.previous_verifier=$2 AND k.overlap_until>$3))
-                 AND NOT k.pending_import AND (k.expires_at IS NULL OR k.expires_at>$3) AND p.state='active'
-                 AND (p.kind='user' OR (p.kind='service_account' AND p.tenant_id=k.tenant_id))")
-                .bind(tid)
-                .bind(verifier)
-                .bind(now)
-                .bind(&m.api)
-                .bind(m.generation)
-                .fetch_optional(tx.conn())
-                .await?;
-            let (key, owner, kind, until, selected) = row.ok_or(AuthError::Retired)?;
-            if !selected {
-                return Err(AuthError::Denied);
-            }
-            expires = until.unwrap_or(i64::MAX);
-            let grants: Vec<(String, i64, i64, Option<i64>)> = sqlx::query_as(
-                "SELECT c.capability_id,c.identity_generation,c.consent_revision,
-                 CASE WHEN bool_or(e.expires_at IS NULL) THEN NULL ELSE max(e.expires_at) END
-                 FROM trellis_platform.http_approvals c JOIN trellis_platform.http_eligible e
-                 USING(tenant_id,capability_tenant_id,capability_id,identity_generation,consent_revision)
-                 WHERE c.tenant_id=$1 AND c.key_id=$2 AND e.principal_id=$3 AND e.api_id=$4
-                   AND (e.expires_at IS NULL OR e.expires_at>$5)
-                 GROUP BY c.capability_id,c.identity_generation,c.consent_revision
-                   ORDER BY c.capability_id COLLATE \"C\"",
+                   AND NOT k.pending_import AND (k.expires_at IS NULL OR k.expires_at>$3) AND p.state='active'
+                   AND (p.kind='user' OR (p.kind='service_account' AND p.tenant_id=k.tenant_id))
+                 ORDER BY g.capability_id COLLATE \"C\"",
             )
             .bind(tid)
-            .bind(&key)
-            .bind(&owner)
-            .bind(&self.api)
+            .bind(verifier)
             .bind(now)
+            .bind(&m.api)
+            .bind(m.generation)
+            .bind(&self.api)
             .fetch_all(tx.conn())
             .await?;
-            for (capability_id, g, c, until) in grants {
-                expires = expires.min(until.unwrap_or(i64::MAX));
+            let first = rows.first().ok_or(AuthError::Retired)?;
+            if !first.try_get::<bool, _>("selected")? {
+                return Err(AuthError::Denied);
+            }
+            let key: String = first.try_get("key_id")?;
+            let owner: String = first.try_get("owner_id")?;
+            let kind: String = first.try_get("kind")?;
+            expires = first
+                .try_get::<Option<i64>, _>("key_until")?
+                .unwrap_or(i64::MAX);
+            for row in rows {
+                if row.try_get::<&str, _>("key_id")? != key {
+                    return Err(AuthError::Denied);
+                }
+                let Some(capability_id) = row.try_get::<Option<String>, _>("capability_id")? else {
+                    continue;
+                };
+                expires = expires.min(
+                    row.try_get::<Option<i64>, _>("grant_until")?
+                        .unwrap_or(i64::MAX),
+                );
                 caps.push(CapabilityAuthority {
                     capability_id,
-                    identity_generation: U64s::new(g as u64),
-                    consent_revision: U64s::new(c as u64),
+                    identity_generation: U64s::new(
+                        row.try_get::<i64, _>("identity_generation")? as u64
+                    ),
+                    consent_revision: U64s::new(row.try_get::<i64, _>("consent_revision")? as u64),
                 });
             }
             (

@@ -108,8 +108,7 @@ async fn signed_live_renewal_keeps_exact_family_key_and_session_and_callout_acce
             &serde_json::to_vec(&signed).unwrap(),
             &nkey,
             &nkey,
-            "broker",
-            1,
+            ("broker", 1, "challenge-1"),
             NOW,
         )
         .await
@@ -153,8 +152,7 @@ async fn signed_live_renewal_keeps_exact_family_key_and_session_and_callout_acce
             renewed.admission_credential.as_bytes(),
             &nkey,
             &nkey,
-            "broker",
-            2,
+            ("broker", 2, "challenge-2"),
             NOW + 1,
         )
         .await
@@ -220,8 +218,7 @@ async fn signed_live_renewal_keeps_exact_family_key_and_session_and_callout_acce
                 &serde_json::to_vec(&replacement).unwrap(),
                 &nkey,
                 &nkey,
-                "broker",
-                3,
+                ("broker", 3, "challenge-3"),
                 NOW + 2
             )
             .await,
@@ -267,8 +264,7 @@ async fn exact_family_expiry_or_revocation_retires_without_using_another_live_fa
                 &serde_json::to_vec(&signed).unwrap(),
                 &nkey,
                 &nkey,
-                "broker",
-                1,
+                ("broker", 1, "challenge-1"),
                 NOW,
             )
             .await
@@ -356,8 +352,7 @@ async fn exact_family_expiry_or_revocation_retires_without_using_another_live_fa
                 &serde_json::to_vec(&signed).unwrap(),
                 &nkey,
                 &nkey,
-                "broker",
-                2,
+                ("broker", 2, "challenge-2"),
                 now
             )
             .await

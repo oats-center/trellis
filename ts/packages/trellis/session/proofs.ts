@@ -18,7 +18,7 @@ import type {
 } from "../participant_runtime/api.ts";
 import { newId } from "../values.ts";
 import type { RequestProofResult, SessionContext } from "./context.ts";
-import { causeLogData, causeMessage, payloadByteLength } from "./helpers.ts";
+import { causeLogData, causeMessage, payloadSizeEncoder } from "./helpers.ts";
 import { toCatalogAction, type VerifiedCaller } from "./local_authorization.ts";
 import { base64urlEncode } from "./wire.ts";
 
@@ -130,7 +130,7 @@ export async function respondWithPayload<TA extends RuntimeApi, TRequests>(
     responseKind: "success" | "error";
   },
 ): Promise<Result<void, UnexpectedError>> {
-  const responseBytes = payloadByteLength(payload);
+  const bytes = payloadSizeEncoder.encode(payload);
   try {
     const opening = replyRequests.get(msg);
     if (opening) {
@@ -162,10 +162,7 @@ export async function respondWithPayload<TA extends RuntimeApi, TRequests>(
         };
         const proof = base64urlEncode(
           await ctx.auth.sign(
-            await sessionResponseSigningDigest(
-              response,
-              new TextEncoder().encode(payload),
-            ),
+            await sessionResponseSigningDigest(response, bytes),
           ),
         );
         own.assertCurrent();
@@ -180,7 +177,7 @@ export async function respondWithPayload<TA extends RuntimeApi, TRequests>(
         own.release();
       }
     }
-    msg.respond(payload, options);
+    msg.respond(bytes, options);
     return ok(undefined);
   } catch (cause) {
     const error = new UnexpectedError({
@@ -190,7 +187,7 @@ export async function respondWithPayload<TA extends RuntimeApi, TRequests>(
         responseKind: context.responseKind,
         subject: msg.subject,
         reply: msg.reply,
-        responseBytes,
+        responseBytes: bytes.byteLength,
         causeMessage: causeMessage(cause),
       },
     });
@@ -200,7 +197,7 @@ export async function respondWithPayload<TA extends RuntimeApi, TRequests>(
         responseKind: context.responseKind,
         subject: msg.subject,
         reply: msg.reply,
-        responseBytes,
+        responseBytes: bytes.byteLength,
         cause: causeLogData(cause),
       },
       "Failed to send RPC response",
@@ -223,7 +220,7 @@ export async function createRequestProof<TA extends RuntimeApi, TRequests>(
   const own = owner.own();
   try {
     const contextDigest = own.digest;
-    const payloadBytes = new TextEncoder().encode(payload);
+    const payloadBytes = payloadSizeEncoder.encode(payload);
     const iat = ctx.currentIat();
     const requestId = newId("request");
     const apiId = `${permission.apiId}@${permission.apiVersion}`;
@@ -251,6 +248,7 @@ export async function createRequestProof<TA extends RuntimeApi, TRequests>(
     const sigBytes = await ctx.auth.sign(digest);
     own.assertCurrent();
     return {
+      payloadBytes,
       proof: base64urlEncode(sigBytes),
       iat,
       requestId,

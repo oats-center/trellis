@@ -37,6 +37,8 @@ export type GeneratedActionDescriptor = Readonly<{
   output?: GeneratedCodec;
   payload?: GeneratedCodec;
   event?: GeneratedCodec;
+  /** Delivery policy of a standalone Live action. */
+  delivery?: LiveDesc["delivery"];
   progress?: GeneratedCodec;
   /** Operation's transient-update codec, distinct from durable progress. */
   update?: GeneratedCodec;
@@ -391,6 +393,7 @@ function runtimeDescriptor(
     case "live":
       return {
         subject: transportSubject,
+        delivery: descriptor.delivery ?? "ordered",
         input: descriptor.input as Codec<unknown>,
         event: descriptor.event as Codec<unknown>,
         permission: permission(api.identity, descriptor, "subscribe"),

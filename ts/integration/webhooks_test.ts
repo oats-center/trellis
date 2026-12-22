@@ -281,7 +281,7 @@ test("a workspace webhook reaches only the service in its owning account", async
             verification_status: string;
           }>(
             runtime.postgresUrl,
-            "SELECT tenant_id, verification_status FROM trellis_events.events WHERE owner_contract_id='trellis.webhooks@v1' AND owner_event_name='Received'",
+            "SELECT tenant_id, verification_status FROM trellis_events.event_details WHERE owner_contract_id='trellis.webhooks@v1' AND owner_event_name='Received'",
           );
           return rows.length ? rows : undefined;
         });

@@ -20,8 +20,8 @@ pub struct UploadTransferSession {
     sender: Option<mpsc::Sender<Ingress>>,
     pub(super) upload_future:
         Option<futures_util::future::BoxFuture<'static, Result<StoreObjectInfo, ServerError>>>,
-    transferred_bytes: u64,
-    hasher: Sha256,
+    pub(super) transferred_bytes: u64,
+    pub(super) hasher: Sha256,
     complete: bool,
     updated_at: String,
     /// Bytes go to a handler-owned reader instead of a store write.
@@ -39,6 +39,22 @@ pub struct OperationUploadStream {
     inner: FrameReader,
     /// Frames buffered for this reader remain admitted until it is dropped.
     _reservation: std::sync::Arc<crate::data_plane::budget::ReceiveReservation>,
+}
+
+impl OperationUploadStream {
+    /// Take ownership of the next verified chunk without copying its bytes.
+    ///
+    /// After a partial read this returns the unread remainder of the frame.
+    /// Taking a chunk releases credit for that frame. Process it before
+    /// requesting more to keep application buffering bounded.
+    /// Returns `None` only after validated completion.
+    ///
+    /// # Errors
+    /// An aborted upload returns an I/O error, including cancellation or
+    /// loss of ownership before completion.
+    pub async fn next_chunk(&mut self) -> std::io::Result<Option<Bytes>> {
+        self.inner.next_chunk().await
+    }
 }
 
 impl tokio::io::AsyncRead for OperationUploadStream {
@@ -155,7 +171,12 @@ impl UploadTransferSession {
         }
     }
 
-    pub(super) fn admit(&mut self, seq: u64, bytes: Bytes) -> Result<(), ServerError> {
+    pub(super) fn admit(
+        &mut self,
+        seq: u64,
+        bytes: Bytes,
+        candidate: Option<Sha256>,
+    ) -> Result<(), ServerError> {
         if bytes.is_empty() || self.complete {
             return Err(ServerError::Internal("invalid upload DATA state".into()));
         }
@@ -188,7 +209,7 @@ impl UploadTransferSession {
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| ServerError::Internal("upload size overflow".into()))?;
         super::enforce_upload_max_bytes(&self.plan, total)?;
-        self.hasher.update(&bytes);
+        let next = candidate.ok_or_else(|| super::wire::error("missing upload DATA prefix"))?;
         let len = bytes.len() as u64;
         self.sender
             .as_ref()
@@ -205,6 +226,7 @@ impl UploadTransferSession {
         self.received
             .commit_frame(seq, len)
             .map_err(|e| ServerError::Internal(format!("upload sequence: {e:?}")))?;
+        self.hasher = next;
         self.transferred_bytes = total;
         Ok(())
     }
@@ -440,7 +462,11 @@ mod tests {
         let mut endpoint = session(1024);
         let mut stream = endpoint.open_stream(std::sync::Arc::clone(&reservation));
         endpoint
-            .admit(1, Bytes::from_static(&[7; 1024]))
+            .admit(
+                1,
+                Bytes::from_static(&[7; 1024]),
+                Some(Sha256::new_with_prefix([7; 1024])),
+            )
             .expect("frame admitted");
         // The endpoint ends (completion, abort, or expiry) while the frame is
         // still buffered for the handler.

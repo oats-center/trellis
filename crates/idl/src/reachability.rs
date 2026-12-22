@@ -230,6 +230,7 @@ fn action_references(action: &ActionDefinition) -> Vec<&TypeRef> {
         | ActionDefinition::Live {
             input,
             event: output,
+            ..
         } => vec![input, output],
         ActionDefinition::Operation {
             input,
@@ -244,6 +245,8 @@ fn action_references(action: &ActionDefinition) -> Vec<&TypeRef> {
             .chain(update)
             .chain(signals.values())
             .collect(),
-        ActionDefinition::Event { payload, .. } => vec![payload],
+        ActionDefinition::Event { payload, .. } | ActionDefinition::Broadcast { payload } => {
+            vec![payload]
+        }
     }
 }

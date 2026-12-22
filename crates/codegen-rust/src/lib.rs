@@ -1270,8 +1270,12 @@ fn render_api(graph: &PackageGraph, api: &ApiDefinition) -> Result<String, Codeg
         ActionKind::Rpc,
         ActionKind::Operation,
         ActionKind::Event,
+        ActionKind::Broadcast,
         ActionKind::Live,
     ] {
+        if kind == ActionKind::Broadcast && !api.actions().keys().any(|id| id.kind == kind) {
+            continue;
+        }
         out.push_str(&format!("\npub mod {} {{\n", action_module(kind)));
         for (id, action) in api.actions().iter().filter(|(id, _)| id.kind == kind) {
             out.push_str(&render_action(graph, api, &id.name, action)?);
@@ -1334,7 +1338,7 @@ fn render_api_client(
             ActionKind::Rpc => selected(InteractionDirection::Call),
             ActionKind::Operation => selected(InteractionDirection::Invoke),
             ActionKind::Live => selected(InteractionDirection::Subscribe),
-            ActionKind::Event => {
+            ActionKind::Event | ActionKind::Broadcast => {
                 selected(InteractionDirection::Publish) || selected(InteractionDirection::Subscribe)
             }
         };
@@ -1396,6 +1400,14 @@ fn render_api_client(
                         futures_util::stream::BoxStream<'static, Result<{item}, \
                         crate::PaginationError<{error}>>> {{ {items} }}\n"
                     ));
+                }
+            }
+            ActionDefinition::Broadcast { .. } => {
+                if selected(InteractionDirection::Publish) {
+                    out.push_str(&format!("{docs}/// Publish once to current listeners without retaining the reading.\npub async fn publish_{method}(&self, reading: &broadcasts::{name}Event) -> Result<(), trellis_rs::client::TrellisClientError> {{ self.inner.publish::<broadcasts::{name}>(reading).await }}\n"));
+                }
+                if selected(InteractionDirection::Subscribe) {
+                    out.push_str(&format!("{docs}/// Observe future readings. Gaps are possible and there is no replay.\npub async fn subscribe_{method}(&self) -> Result<futures_util::stream::BoxStream<'static, Result<broadcasts::{name}Event, trellis_rs::client::TrellisClientError>>, trellis_rs::client::TrellisClientError> {{ self.inner.subscribe::<broadcasts::{name}>(trellis_rs::client::EventSubscribeOptions::ephemeral()).await }}\n"));
                 }
             }
             ActionDefinition::Event { .. } => {
@@ -1587,7 +1599,7 @@ fn render_action(
         ActionDefinition::Event {
             payload,
             parameters: _,
-        } => {
+        } | ActionDefinition::Broadcast {payload} => {
             let subjects = &api.subjects().events[name];
             let template = &subjects.template;
             let wildcard = &subjects.wildcard;
@@ -1616,13 +1628,14 @@ fn render_action(
                 string_slice(capabilities(InteractionDirection::Subscribe)),
             ))
         }
-        ActionDefinition::Live { input, event } => Ok(format!(
+        ActionDefinition::Live { input, event, delivery } => Ok(format!(
             "pub type {rust_name}Input = {};\npub type {rust_name}Event = {};\n{docs}pub \
             struct {rust_name};\nimpl {rust_name} {{ pub const API_ID: &'static \
             str = super::API_ID; pub const DESCRIPTOR_NAME: &'static str = {:?}; \
             pub const KEY: &'static str = {key:?}; pub const SUBJECT: &'static str \
             = {:?}; pub const SUBSCRIBE_CAPABILITIES: &'static [&'static str] = \
             &{}; }}\nimpl trellis_rs::generated::LiveDescriptor for {rust_name} {{ \
+            const DELIVERY: trellis_rs::generated::LiveDelivery = trellis_rs::generated::LiveDelivery::{delivery:?}; \
             type Input = {rust_name}Input; type Event = {rust_name}Event; const \
             API_ID: &'static str = super::API_ID; const DESCRIPTOR_NAME: &'static \
             str = Self::DESCRIPTOR_NAME; const SUBJECT: &'static str = \
@@ -1848,8 +1861,10 @@ fn render_participant(
     let mut subscribe_needs: BTreeSet<String> = BTreeSet::new();
     for selection in participant.uses().values() {
         for selected in &selection.actions {
-            if selected.action.kind == ActionKind::Event
-                && selected.direction == InteractionDirection::Subscribe
+            if matches!(
+                selected.action.kind,
+                ActionKind::Event | ActionKind::Broadcast
+            ) && selected.direction == InteractionDirection::Subscribe
             {
                 subscribe_needs.insert(format!("event:{}", selected.action.name));
             }
@@ -3114,8 +3129,12 @@ fn optional_action(
     let constructor = match (kind, direction) {
         (ActionKind::Rpc, InteractionDirection::Call) => "rpc",
         (ActionKind::Operation, InteractionDirection::Invoke) => "operation",
-        (ActionKind::Event, InteractionDirection::Publish) => "publish_event",
-        (ActionKind::Event, InteractionDirection::Subscribe) => "subscribe_event",
+        (ActionKind::Event | ActionKind::Broadcast, InteractionDirection::Publish) => {
+            "publish_event"
+        }
+        (ActionKind::Event | ActionKind::Broadcast, InteractionDirection::Subscribe) => {
+            "subscribe_event"
+        }
         (ActionKind::Live, InteractionDirection::Subscribe) => "live",
         _ => unreachable!("validated participant action direction"),
     };
@@ -3255,6 +3274,7 @@ fn action_kind(action: &ActionDefinition) -> ActionKind {
         ActionDefinition::Rpc { .. } => ActionKind::Rpc,
         ActionDefinition::Operation { .. } => ActionKind::Operation,
         ActionDefinition::Event { .. } => ActionKind::Event,
+        ActionDefinition::Broadcast { .. } => ActionKind::Broadcast,
         ActionDefinition::Live { .. } => ActionKind::Live,
     }
 }
@@ -3358,6 +3378,7 @@ fn action_module(kind: ActionKind) -> &'static str {
         ActionKind::Rpc => "rpc",
         ActionKind::Operation => "operations",
         ActionKind::Event => "events",
+        ActionKind::Broadcast => "broadcasts",
         ActionKind::Live => "lives",
     }
 }

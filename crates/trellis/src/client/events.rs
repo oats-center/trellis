@@ -191,6 +191,11 @@ pub fn prepare_event<D>(event: &D::Event) -> Result<PreparedTrellisEvent, Subjec
 where
     D: EventDescriptor,
 {
+    if D::SUBJECT.starts_with("broadcast.v1.") {
+        return Err(SubjectError::InvalidPayload(
+            "broadcasts cannot be prepared for an outbox".into(),
+        ));
+    }
     let value = crate::generated::Codec::encode(event)
         .map_err(|error| SubjectError::InvalidPayload(error.to_string()))?;
     let subject = D::publish_subject(event)?;

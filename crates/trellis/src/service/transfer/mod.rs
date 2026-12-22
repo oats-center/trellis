@@ -34,11 +34,35 @@ use trellis_protocol::transfer::*;
 pub use upload::{OperationUploadStream, UploadTransferSession};
 use wire::{error, publish_signal, TransferPeer};
 
-pub(crate) fn credit_scheduler() -> CreditScheduler {
+// Allow half a MiB beyond the one MiB credit step on a connection shared with Live.
+// Transfer-only connections retain the full negotiated capacity.
+pub(crate) fn transfer_limits(client: &TrellisClient, frame: u64, bytes: u64) -> (u64, u64) {
+    if client
+        .live_manager()
+        .is_some_and(|live| live.has_active_sessions())
+    {
+        (frame.min(256 * 1024), bytes.min(1536 * 1024))
+    } else {
+        (frame, bytes)
+    }
+}
+
+pub(crate) fn credit_scheduler(frames: u64, bytes: u64) -> CreditScheduler {
+    // A bulk sender can keep pipelining during a cumulative update. Small
+    // receive windows and shared Live connections need the earlier threshold.
+    let bulk = frames >= 16 && bytes >= 8 * TRANSFER_CREDIT_BYTE_STEP;
     CreditScheduler::new(CreditPolicy {
         frame_step: TRANSFER_CREDIT_FRAME_STEP,
-        byte_step: Some(TRANSFER_CREDIT_BYTE_STEP),
-        max_delay: Duration::from_millis(TRANSFER_CREDIT_MAX_DELAY_MS),
+        byte_step: Some(if bulk {
+            4 * TRANSFER_CREDIT_BYTE_STEP
+        } else {
+            TRANSFER_CREDIT_BYTE_STEP
+        }),
+        max_delay: Duration::from_millis(if bulk {
+            6
+        } else {
+            TRANSFER_CREDIT_MAX_DELAY_MS
+        }),
     })
 }
 
@@ -52,7 +76,9 @@ pub(crate) async fn read_ready_frame<R: AsyncRead + Unpin + ?Sized>(
     let mut bytes = BytesMut::with_capacity(limit.min(64 * 1024));
     while bytes.len() < limit {
         if bytes.len() == bytes.capacity() {
-            bytes.reserve(bytes.len().min(limit - bytes.len()));
+            // Growing a ready bulk frame in one step avoids repeatedly
+            // relocating the prefix before handing it to NATS.
+            bytes.reserve(limit - bytes.len());
         }
         let first = bytes.is_empty();
         let mut bounded = (&mut *reader).take((limit - bytes.len()) as u64);
@@ -121,6 +147,7 @@ mod framing_tests {
 
 pub(crate) async fn credit_due(scheduler: &CreditScheduler) {
     match scheduler.next_due() {
+        Some(due) if due <= tokio::time::Instant::now() => (),
         Some(due) => tokio::time::sleep_until(due).await,
         None => std::future::pending().await,
     }
@@ -354,7 +381,8 @@ where
     let mut activated = false;
     let mut activate_body: Option<Bytes> = None;
     let mut sender = Some(sender);
-    let mut scheduler = credit_scheduler();
+    let mut scheduler =
+        credit_scheduler(grant_transport.window_frames, grant_transport.window_bytes);
     let mut reported_seq = 0;
     let mut reported_bytes = 0;
     let mut progress_seq = 0;
@@ -579,6 +607,14 @@ where
                         Ok(value) => value,
                         Err(_) => continue,
                     };
+                    let candidate = match wire::candidate_prefix(
+                        &message, &descriptor,
+                        session.received.next_frame_seq().map_err(|e| error(format!("upload sequence: {e:?}")))?,
+                        session.transferred_bytes, &session.hasher,
+                    ) {
+                        Ok(value) => value,
+                        Err(_) => continue,
+                    };
                     if peer
                         .verify_caller(
                             &message,
@@ -596,7 +632,14 @@ where
                     }
                     match descriptor.kind {
                         TransferFrameKind::Data => {
-                            session.admit(descriptor.sequence.get(), message.payload)?
+                            let bulk_stream = stream && message.payload.len() >= 256 * 1024;
+                            session.admit(descriptor.sequence.get(), message.payload, candidate)?;
+                            // A ready backlog can keep hashing on the same Tokio
+                            // worker. Give the handler and transport a turn before
+                            // checking another large frame. Credit still follows reads.
+                            if bulk_stream {
+                                tokio::task::yield_now().await;
+                            }
                         }
                         TransferFrameKind::Complete => {
                             let complete =

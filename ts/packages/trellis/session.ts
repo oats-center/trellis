@@ -2,7 +2,6 @@ import { jetstream, type JetStreamClient } from "@nats-io/jetstream";
 import type { Msg, MsgHdrs, NatsConnection } from "@nats-io/nats-core";
 import { AsyncResult, BaseError, Result } from "@oatscenter/result";
 import type { VerifiedAuthority } from "./auth/authority.ts";
-import type { SessionRequest } from "./auth/protocol_wasm.ts";
 import { TrellisConnection } from "./connection.ts";
 import {
   AuthError,
@@ -31,6 +30,7 @@ import type { ConfigOutcome } from "./service/config.ts";
 import type {
   LiveRegistrationEntry,
   RpcRegistration,
+  RequestProofResult,
   SessionContext,
 } from "./session/context.ts";
 import type {
@@ -818,6 +818,7 @@ export class Trellis<
       this.#auth,
       this.timeout,
       grant,
+      this.connection.live,
     );
   }
 
@@ -1178,14 +1179,7 @@ export class Trellis<
     reply: string,
     permission: DescriptorPermissionAtom,
     role: "consumer" | "provider" = "consumer",
-  ): Promise<{
-    proof: string;
-    iat: number;
-    requestId: string;
-    contextDigest: string;
-    request: SessionRequest;
-    requestProofDigest: string;
-  }> {
+  ): Promise<RequestProofResult> {
     return await createRequestProof(
       this.#ctx,
       subject,

@@ -14,6 +14,7 @@
  */
 
 import {
+  prepareCatalogAttributes,
   recordCatalogCounter,
   recordCatalogDuration,
   recordCatalogUpDown,
@@ -44,8 +45,11 @@ type LiveTelemetryPhase =
 
 /** Local state owner for one endpoint's live telemetry. */
 export class LiveTelemetryOwner {
-  readonly #kind: "live" | "operation_watch";
-  readonly #side: LiveTelemetrySide;
+  readonly #base: Readonly<Record<string, string>>;
+  readonly #data: Record<
+    LiveTelemetryDirection,
+    Readonly<Record<string, string>>
+  >;
   #phase: LiveTelemetryPhase | undefined;
   #handshakeStarted: number | undefined;
   #handshakeRecorded = false;
@@ -55,25 +59,35 @@ export class LiveTelemetryOwner {
 
   constructor(kind: LiveTelemetryKind, side: LiveTelemetrySide) {
     // Metric dimensions use the shared catalog values, matching Rust.
-    this.#kind = kind === "standalone" ? "live" : "operation_watch";
-    this.#side = side;
-  }
-
-  #base(): Record<string, string> {
-    return { "trellis.kind": this.#kind, "trellis.side": this.#side };
+    this.#base = prepareCatalogAttributes({
+      "trellis.kind": kind === "standalone" ? "live" : "operation_watch",
+      "trellis.side": side,
+    });
+    this.#data = {
+      send: prepareCatalogAttributes({
+        ...this.#base,
+        "trellis.class": "data",
+        "trellis.direction": "send",
+      }),
+      receive: prepareCatalogAttributes({
+        ...this.#base,
+        "trellis.class": "data",
+        "trellis.direction": "receive",
+      }),
+    };
   }
 
   #transition(next: LiveTelemetryPhase): void {
     if (this.#phase === next) return;
     if (this.#phase !== undefined) {
       recordCatalogUpDown("trellis.live.sessions", -1, {
-        ...this.#base(),
+        ...this.#base,
         "trellis.phase": this.#phase,
       });
     }
     this.#phase = next;
     recordCatalogUpDown("trellis.live.sessions", 1, {
-      ...this.#base(),
+      ...this.#base,
       "trellis.phase": next,
     });
   }
@@ -84,7 +98,7 @@ export class LiveTelemetryOwner {
     recordCatalogDuration(
       "trellis.live.handshake.duration",
       performance.now() - this.#handshakeStarted,
-      this.#base(),
+      this.#base,
     );
   }
 
@@ -129,7 +143,7 @@ export class LiveTelemetryOwner {
     this.#recordHandshake();
     if (this.#phase !== "closing") this.#transition("closing");
     recordCatalogCounter("trellis.live.ends", 1, {
-      ...this.#base(),
+      ...this.#base,
       "trellis.reason": end.reason,
     });
   }
@@ -138,20 +152,20 @@ export class LiveTelemetryOwner {
   cleanupExceededGrace(): void {
     if (this.#cleanupPending || this.#removed) return;
     this.#cleanupPending = true;
-    recordCatalogUpDown("trellis.live.cleanup.pending", 1, this.#base());
+    recordCatalogUpDown("trellis.live.cleanup.pending", 1, this.#base);
   }
 
   /** Actual owned cleanup settled. */
   cleanupFinished(): void {
     if (this.#cleanupPending) {
       this.#cleanupPending = false;
-      recordCatalogUpDown("trellis.live.cleanup.pending", -1, this.#base());
+      recordCatalogUpDown("trellis.live.cleanup.pending", -1, this.#base);
     }
     if (this.#removed) return;
     this.#removed = true;
     if (this.#phase !== undefined) {
       recordCatalogUpDown("trellis.live.sessions", -1, {
-        ...this.#base(),
+        ...this.#base,
         "trellis.phase": this.#phase,
       });
       this.#phase = undefined;
@@ -163,17 +177,23 @@ export class LiveTelemetryOwner {
     class_: LiveTelemetryFrameClass,
     direction: LiveTelemetryDirection,
   ): void {
-    recordCatalogCounter("trellis.live.frames", 1, {
-      ...this.#base(),
-      "trellis.class": class_,
-      "trellis.direction": direction,
-    });
+    recordCatalogCounter(
+      "trellis.live.frames",
+      1,
+      class_ === "data"
+        ? this.#data[direction]
+        : {
+            ...this.#base,
+            "trellis.class": class_,
+            "trellis.direction": direction,
+          },
+    );
   }
 
   /** Count one rejected message by fixed category. */
   rejection(reason: LiveTelemetryRejection): void {
     recordCatalogCounter("trellis.live.rejections", 1, {
-      ...this.#base(),
+      ...this.#base,
       "trellis.reason": reason,
     });
   }
@@ -181,6 +201,6 @@ export class LiveTelemetryOwner {
   /** Transfer retained serialized payload accounting. */
   buffered(delta: number): void {
     if (delta === 0) return;
-    recordCatalogUpDown("trellis.live.buffered.bytes", delta, this.#base());
+    recordCatalogUpDown("trellis.live.buffered.bytes", delta, this.#base);
   }
 }

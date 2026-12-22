@@ -44,6 +44,12 @@ heartbeat interval. Use the connected service's generated handlers and `kv`,
 `store`, and `jobs` handles. The browser-safe root does not expose native
 filesystem helpers.
 
+For a monitored device, pass `health: { publishIntervalMs: 120_000 }` to
+`TrellisDevice.connect(...)` to report every two minutes. The silence deadline
+is twice the reporting interval, so operators may wait four minutes to detect an
+outage. Services use `runtime.health.publishIntervalMs`. Both default to 30
+seconds. Ordinary browser clients send no automatic Health reports.
+
 `service.wait()` serves and supervises the service. While it runs, SIGTERM and
 Ctrl-C stop it gracefully, as `service.stop()` does: it takes no new work, ends
 its Live streams, waits up to `runtime.stopTimeoutMs` (25 s by default) for
@@ -105,6 +111,59 @@ Generated service participants expose declared jobs through `service.jobs`.
 Keyed capacity waits happen before handler execution and do not consume retry
 attempts; retryable handler errors do. See
 [Jobs: TypeScript](/guides/using-jobs-ts).
+
+## Optional native proof verification in Node
+
+Node and browsers use WebAssembly by default. For a Node process that spends
+significant CPU time verifying inbound session requests, Live provider
+messages or Transfer DATA, install the
+matching version of the optional verifier alongside the SDK. For a fresh
+installation on the same release channel, run
+
+```sh
+npm install @oatscenter/trellis @oatscenter/trellis-verifier
+TRELLIS_VERIFIER=native node service.js
+```
+
+The verifier's install script builds a Node-API module from locked Rust
+sources. The build machine needs stable Rust with Cargo, a platform linker and
+access to the Rust dependencies. If your package manager blocks install
+scripts, permit this package to build and run
+`npm rebuild @oatscenter/trellis-verifier`. Build for the operating system
+and architecture where the service will run. Keep the native package external
+when bundling a Node application.
+
+Set the variable before starting the process. Installing the package alone
+leaves WASM selected. With `native` selected, a missing or incompatible module
+fails SDK initialization. Unset the variable or select `wasm` to use the
+default. Browsers always use WASM.
+
+Both builds run the same strict signature check, including in Live workers.
+For an incoming request, WASM checks the
+request context and supplies the signed digest and the session key from the
+verified authority. A rejected signature ends that check. The SDK still uses WASM for authority
+and permission checks. No peer configuration or wire change is needed.
+
+## Optional native Live DATA signing in Node
+
+Node crypto signs Live DATA by default. A provider serving sustained bursts
+can use the Rust signer in the same optional package. For signing alone, run
+
+```sh
+TRELLIS_LIVE_SIGNER=native node service.js
+```
+
+For both signing and verification, run
+
+```sh
+TRELLIS_LIVE_SIGNER=native TRELLIS_VERIFIER=native node service.js
+```
+
+Enabling signing lets the add-on import the **ephemeral session seed** the
+first time the provider signs Live DATA. Only enable this option where you
+trust the installed native package with that key. Verification alone keeps
+private keys out of the add-on. Leave the signing variable unset or set it to
+`default` to keep Node crypto. Browsers and control messages are unaffected.
 
 ## Native OAuth credentials
 

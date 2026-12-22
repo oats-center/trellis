@@ -1,3 +1,7 @@
+import type { LiveDesc } from "../participant_runtime/api.ts";
+import { base64urlDecode, base64urlEncode } from "../auth/utils.ts";
+import { checkAhead } from "./proof_pool.ts";
+import type { RequestProofResult } from "../session/context.ts";
 import {
   headers as natsHeaders,
   type Msg,
@@ -8,9 +12,15 @@ import { TransportError } from "../errors/TransportError.ts";
 import { SERVICE_AVAILABILITY_WAIT_MS } from "../session/wire.ts";
 import { encodeEventSubjectParameterToken } from "../helpers.ts";
 import {
+  DATA_PREFIX_BYTES,
+  MAX_GROUP,
+  MAX_GROUP_BYTES,
+  DATA_TRAILER_BYTES,
   liveConstants,
+  type LiveFrameWire,
   type LiveControlResponse,
   liveDataSubject,
+  liveDataSubscription,
   liveGenerateNonce,
   liveNegotiateMaxDataBodyBytes,
   liveObserveSubject,
@@ -19,11 +29,10 @@ import {
   liveParseFrame,
   liveParseOffer,
   liveVerifyServerProof,
+  CREDIT_BYTES,
+  liveCreditProofDigest,
 } from "./protocol.ts";
-import type {
-  CatalogActionIdentity,
-  SessionRequest,
-} from "../auth/protocol_wasm.ts";
+import type { CatalogActionIdentity } from "../auth/protocol_wasm.ts";
 import type { SessionAuthorityOwner } from "../auth/authority.ts";
 import type { LiveTelemetryOwner } from "./telemetry.ts";
 import {
@@ -55,16 +64,6 @@ const C = liveConstants();
 /** Live session kind advertised on a signed offer. */
 export type LiveSessionKind = "standalone" | "operation";
 
-/** Fresh request proof material for one live control or open. */
-export type LiveProof = {
-  proof: string;
-  iat: number;
-  requestId: string;
-  contextDigest: string;
-  request: SessionRequest;
-  requestProofDigest: string;
-};
-
 /** Independently resolved binding and identity for one live open. */
 export type LiveOpenAuthority = {
   cache: SessionAuthorityOwner;
@@ -88,7 +87,9 @@ export type LiveOpenHost<T> = {
     subject: string,
     payload: string,
     reply: string,
-  ) => Promise<LiveProof>;
+  ) => Promise<RequestProofResult>;
+  /** Sign one 32-byte digest with this caller's session key. */
+  sign: (digest: Uint8Array) => Uint8Array | Promise<Uint8Array>;
   /** Mandatory selected binding and retained-authority inputs. */
   authority: LiveOpenAuthority;
   decodeEvent: (value: unknown) => T | undefined;
@@ -96,29 +97,48 @@ export type LiveOpenHost<T> = {
   clock?: LiveClock;
 };
 
-/** Extract exactly one non-empty security header; duplicates are rejected. */
-function singletonHeader(
-  headers: Msg["headers"],
-  name: string,
-): string | undefined {
-  const values = headers?.values(name) ?? [];
-  return values.length === 1 && values[0].length > 0 ? values[0] : undefined;
+/** Read the three exact, singleton proof fields in one pass over NATS headers. */
+function serverProofHeaders(headers: Msg["headers"]) {
+  if (!headers) return;
+  let contextDigest, sessionKey, proof;
+  for (const [name, values] of headers) {
+    switch (name) {
+      case "authorization-context":
+        if (values.length !== 1 || contextDigest !== undefined) return;
+        contextDigest = values[0];
+        break;
+      case "session-key":
+        if (values.length !== 1 || sessionKey !== undefined) return;
+        sessionKey = values[0];
+        break;
+      case "trellis-live-proof":
+        if (values.length !== 1 || proof !== undefined) return;
+        proof = values[0];
+        break;
+    }
+  }
+  if (contextDigest && sessionKey && proof)
+    return { contextDigest, sessionKey, proof };
 }
 
 function inbox(prefix: string): string {
   return `${prefix}.${liveGenerateNonce("open")}`;
 }
 
-function proofHeaders(proof: LiveProof, sessionKey: string) {
+/** Restore the ordinary request headers for verification. */
+export function proofHeaders(
+  proof: Omit<RequestProofResult, "payloadBytes" | "requestProofDigest">,
+  sessionKey: string,
+) {
   const headers = natsHeaders();
-  headers.set("proof", proof.proof);
-  headers.set("iat", String(proof.iat));
-  headers.set("request-id", proof.requestId);
-  headers.set("Trellis-Session-Request", JSON.stringify(proof.request));
-  headers.set("authorization-context", proof.contextDigest);
-  headers.set("session-key", sessionKey);
-  headers.set("Trellis-Api-Generation", proof.request.apiGeneration);
-  headers.set("Trellis-Accepted-Revision", proof.request.acceptedRevision);
+  headers.append("proof", proof.proof);
+  headers.append("iat", String(proof.iat));
+  headers.append("request-id", proof.requestId);
+  headers.append("Trellis-Session-Request", JSON.stringify(proof.request));
+  headers.append("authorization-context", proof.contextDigest);
+  headers.append("session-key", sessionKey);
+  headers.append("Trellis-Api-Generation", proof.request.apiGeneration);
+  headers.append("Trellis-Accepted-Revision", proof.request.acceptedRevision);
   return headers;
 }
 
@@ -157,6 +177,18 @@ async function request(
 ): Promise<{ msg: Msg; requestId: string }> {
   const reply = inbox(host.inboxPrefix);
   const proof = await host.createRequestProof(subject, payload, reply);
+  const headers = proofHeaders(proof, host.sessionKey);
+  // The request proof pins the exact public authority digest. Large
+  // openings and authorities keep using the registry.
+  if (subject.startsWith("live.v1.route.")) {
+    const hint = host.authority.cache.openingAuthority(proof.contextDigest);
+    if (
+      hint &&
+      proof.payloadBytes.length + hint.length + 4096 <=
+        (host.nats.info?.max_payload ?? 0)
+    )
+      headers.append("trellis-live-authority", hint);
+  }
   const clock = host.clock ?? productionLiveClock;
   const sub = host.nats.subscribe(reply);
   const replies = sub[Symbol.asyncIterator]();
@@ -166,7 +198,12 @@ async function request(
     clock.nowMs() + SERVICE_AVAILABILITY_WAIT_MS,
     deadlineMs,
   );
-  const pause = new Backoff(100, 1_000);
+  // Cover a provider still restoring subscriptions. Only a broker
+  // no-responders reply permits another attempt with the same opening.
+  // Check more frequently while intake is returning. Space the later
+  // retries out to keep eight pauses and 320 ms of total sleep.
+  const shortRetries = [20, 20, 20, 20, 60, 60, 60, 60];
+  const pause = new Backoff(80, 1_000);
   try {
     let received: Msg | undefined;
     for (;;) {
@@ -179,8 +216,8 @@ async function request(
           "live opening reservation elapsed",
         );
       }
-      host.nats.publish(subject, payload, {
-        headers: proofHeaders(proof, host.sessionKey),
+      host.nats.publish(subject, proof.payloadBytes, {
+        headers,
         reply,
       });
       received = await withTimeout(
@@ -188,17 +225,10 @@ async function request(
         Math.min(host.timeoutMs, Math.max(1, deadlineMs - clock.nowMs())),
         replies.next().then((next) => (next.done ? undefined : next.value)),
       );
-      if (
-        received?.headers?.code !== 503 ||
-        clock.nowMs() + pause.nextDelayMs >= waitUntil
-      )
-        break;
-      await new Promise<void>((resolve) => {
-        const clear = clock.scheduleAt(clock.nowMs() + pause.failed(), () => {
-          clear();
-          resolve();
-        });
-      });
+      if (received?.headers?.code !== 503) break;
+      const retryAt = clock.nowMs() + (shortRetries.shift() ?? pause.failed());
+      if (retryAt >= waitUntil) break;
+      await sleepUntil(clock, retryAt);
     }
     if (!received) {
       throw new LiveStreamError("setup_timeout", "live request timed out");
@@ -222,6 +252,7 @@ export async function openLive<T>(
   host: LiveOpenHost<T>,
   subject: string,
   inputJson: string,
+  delivery?: LiveDesc["delivery"],
 ): Promise<LiveSubscription<T>> {
   const openId = liveGenerateNonce("open");
   const maxPayload = Number(host.nats.info?.max_payload ?? C.windowBytes);
@@ -239,6 +270,7 @@ export async function openLive<T>(
     "standalone",
     body,
     openId,
+    delivery,
   );
 }
 
@@ -272,6 +304,11 @@ export async function openLiveOperationWatch<T>(
   );
 }
 
+type ConsumerSession = {
+  seq: bigint;
+  endReceipt?: Promise<LiveCloseReceipt>;
+};
+
 async function openLiveSession<T>(
   host: LiveOpenHost<T>,
   requestSubject: string,
@@ -279,6 +316,7 @@ async function openLiveSession<T>(
   expectedKind: LiveSessionKind,
   body: string,
   openId: string,
+  delivery?: LiveDesc["delivery"],
 ): Promise<LiveSubscription<T>> {
   if (!host.live.isAvailable()) {
     throw new LiveStreamError("disconnected", "live manager is unavailable");
@@ -291,6 +329,7 @@ async function openLiveSession<T>(
   const permit = host.live.admitConsumer();
   let localGuard: LiveAuthorityGuard | undefined;
   let providerGuard: LiveAuthorityGuard | undefined;
+  let deliverySub: Subscription | undefined;
   try {
     const retainedLocal = await LiveAuthorityGuard.retain(
       host.authority.cache,
@@ -302,6 +341,18 @@ async function openLiveSession<T>(
       },
     );
     localGuard = retainedLocal;
+    // SUB and OPEN share one connection. Until the signed offer pins the
+    // exact sender and session, hold only bounded control candidates.
+    const ingress = new MsgIngress();
+    deliverySub = host.nats.subscribe(
+      liveDataSubscription(retainedLocal.identity.runtimeId, openId),
+      {
+        callback: (error, msg) => {
+          if (error) ingress.close(error);
+          else ingress.push(msg);
+        },
+      },
+    );
     // The opening exchange is a request, so the caller's timeout bounds it as
     // it bounds any other request; activation keeps the full reservation.
     const response = await request(
@@ -323,10 +374,14 @@ async function openLiveSession<T>(
     const retainedProvider = verified.providerGuard;
     providerGuard = retainedProvider;
     const offer = verified.offer;
-    const core = new ConsumerCore<T>(offer.sessionId, expectedKind);
+    const core = new ConsumerCore<T>(offer.sessionId, expectedKind, delivery);
+    ingress.subject = offer.dataSubject;
     const cancellation = new LiveCancellation();
-    const session = { seq: 0n };
+    const session: ConsumerSession = { seq: 0n };
     const closeFn = async (): Promise<LiveCloseReceipt> => {
+      if (core.committedEnd()?.isComplete() && session.endReceipt) {
+        return session.endReceipt;
+      }
       try {
         return await closeExchange(
           host,
@@ -341,7 +396,7 @@ async function openLiveSession<T>(
         retainedProvider.release();
       }
     };
-    const fence = async (): Promise<LiveEnd | undefined> => {
+    const reconcileFence = async (): Promise<LiveEnd | undefined> => {
       const localLost = await retainedLocal.reconcile();
       if (localLost) return authorityLostEnd(localLost);
       const peerLost = await retainedProvider.reconcile();
@@ -352,8 +407,17 @@ async function openLiveSession<T>(
       core,
       cancellation,
       closeFn,
-      permit,
-      fence,
+      {
+        [Symbol.dispose]() {
+          // On normal completion the pump still owns the receipt exchange.
+          if (!core.committedEnd()?.isComplete()) permit[Symbol.dispose]();
+        },
+      },
+      () =>
+        core.committedEnd() ||
+        (retainedLocal.isCurrent() && retainedProvider.isCurrent())
+          ? undefined
+          : reconcileFence(),
     );
     permit.attach(() => {
       subscription.fence();
@@ -365,6 +429,7 @@ async function openLiveSession<T>(
         });
     });
     void runPump(
+      ingress,
       host,
       core,
       cancellation,
@@ -386,10 +451,17 @@ async function openLiveSession<T>(
         );
       })
       .finally(() => {
+        deliverySub?.unsubscribe();
+        if (!cancellation.aborted || core.committedEnd()?.isComplete()) {
+          retainedLocal.release();
+          retainedProvider.release();
+          permit[Symbol.dispose]();
+        }
         core.cleanupFinished();
       });
     return subscription;
   } catch (cause) {
+    deliverySub?.unsubscribe();
     localGuard?.release();
     providerGuard?.release();
     permit[Symbol.dispose]();
@@ -483,18 +555,14 @@ async function verifyOffer(
       "offer answers a different opening request",
     );
   }
-  const contextDigest = singletonHeader(
-    response.headers,
-    "authorization-context",
-  );
-  const sessionKey = singletonHeader(response.headers, "session-key");
-  const proof = singletonHeader(response.headers, "trellis-live-proof");
-  if (!contextDigest || !sessionKey || !proof) {
+  const signed = serverProofHeaders(response.headers);
+  if (!signed) {
     throw new LiveStreamError(
       "protocol_error",
       "offer omitted or duplicated proof headers",
     );
   }
+  const { contextDigest, sessionKey, proof } = signed;
   await liveVerifyServerProof(
     proof,
     contextDigest,
@@ -514,7 +582,26 @@ async function verifyOffer(
   // Bind every advertised provider field to the verified signed context and
   // retain that evidence for the whole session.
   let providerGuard: LiveAuthorityGuard;
-  const provider = await authority.cache.peer(contextDigest);
+  // Hints replace only the two immutable registry reads. Verify against the
+  // signed context digest, then its certified provider binding, as usual.
+  const hint = (name: string) => {
+    const values = response.headers?.values(name);
+    if (!values?.length) return undefined;
+    if (
+      values.length !== 1 ||
+      values[0].length > 32 * 1024 ||
+      !/^[A-Za-z0-9_-]+$/.test(values[0])
+    )
+      throw new LiveStreamError(
+        "protocol_error",
+        "invalid offer evidence header",
+      );
+    return base64urlDecode(values[0]);
+  };
+  const provider = await authority.cache.peer(
+    contextDigest,
+    hint("trellis-live-authority"),
+  );
   try {
     const binding = provider.authority.binding;
     if (
@@ -547,6 +634,8 @@ async function verifyOffer(
           binding,
         },
       },
+      undefined,
+      { certificate: hint("trellis-live-certificate") },
     );
   } catch (error) {
     throw guardSetupError(authorityLostFrom(error) ?? "unavailable");
@@ -572,6 +661,7 @@ async function verifyOffer(
       liveDataSubject(
         offer.provider.connectionId,
         offer.consumer.connectionId,
+        openId,
         offer.sessionId,
       ) !== offer.dataSubject
     ) {
@@ -658,47 +748,72 @@ function safeCode(raw: Uint8Array): string | undefined {
   }
 }
 
+// NATS creates a new payload view on each access. Use one for accounting,
+// parsing and signature verification, and defer header decoding to the pump.
+type IncomingFrame = {
+  msg: Msg;
+  data: Uint8Array;
+  checked?: Promise<boolean | undefined>;
+};
+
 /** Bounded callback ingress preserving delivery order. */
 class MsgIngress {
-  #queue: Msg[] = [];
+  #queue: IncomingFrame[] = [];
+  subject?: string;
+  start?: (frame: IncomingFrame) => void;
+  overflow?: () => void;
+  readonly ended = Promise.withResolvers<void>();
   #bytes = 0;
-  #messageWaiter: ((state: "message" | "closed") => void) | undefined;
   #closed = false;
   #failure: unknown;
+  onReady?: () => void;
 
-  push(msg: Msg): boolean {
-    if (this.#queue.length + 1 > C.windowFrames + 8) return false;
-    if (
-      this.#bytes + msg.data.length >
-      C.windowBytes + 8 * C.maxControlBodyBytes
-    ) {
-      return false;
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  push(msg: Msg): void {
+    if (this.#closed || (this.subject && msg.subject !== this.subject)) return;
+    const data = msg.data;
+    if (!this.start) {
+      if (
+        this.#queue.length >= 8 ||
+        data[0] !== 0x7b ||
+        data.length > C.maxControlBodyBytes
+      )
+        return;
+      // Bound the metadata held along with an unverified candidate.
+      let remaining =
+        C.maxControlBodyBytes - msg.subject.length - (msg.reply?.length ?? 0);
+      for (const [name, values] of msg.headers ?? []) {
+        for (const value of values) remaining -= name.length + value.length + 4;
+        if (remaining < 0) return;
+      }
+      if (remaining < 0) return;
     }
-    this.#queue.push(msg);
-    this.#bytes += msg.data.length;
-    const waiter = this.#messageWaiter;
-    this.#messageWaiter = undefined;
-    waiter?.("message");
-    return true;
+    if (
+      this.#queue.length >= C.windowFrames + 8 ||
+      this.#bytes + data.length > C.windowBytes + 8 * C.maxControlBodyBytes
+    ) {
+      this.overflow?.();
+      return;
+    }
+    const frame = { msg, data };
+    this.#queue.push(frame);
+    if (this.#queue.length <= 4) this.start?.(frame);
+    this.#bytes += data.length;
+    this.onReady?.();
   }
 
   /** Shift the oldest retained message; never waits and never discards. */
-  tryNext(): Msg | undefined {
+  tryNext(activationPending: boolean): IncomingFrame | undefined {
+    // A signed END may arrive while the first pulse reply is still in flight.
+    // Preserve order and leave DATA queued until activation is verified.
+    if (activationPending && this.#queue[0]?.data[0] !== 0x7b) return undefined;
     const msg = this.#queue.shift();
     if (msg) this.#bytes -= msg.data.length;
+    if (this.#queue.length >= 4) this.start?.(this.#queue[3]);
     return msg;
-  }
-
-  /**
-   * Resolve with `"message"` once a message is retained, or with `"closed"`
-   * once the ingress is closed and every retained message has been read.
-   */
-  waitMessage(): Promise<"message" | "closed"> {
-    if (this.#queue.length > 0) return Promise.resolve("message");
-    if (this.#closed) return Promise.resolve("closed");
-    return new Promise((resolve) => {
-      this.#messageWaiter = resolve;
-    });
   }
 
   /** Why the subscription feeding this ingress failed, if it did. */
@@ -710,35 +825,116 @@ class MsgIngress {
     if (this.#closed) return;
     this.#closed = true;
     this.#failure = failure;
-    const waiter = this.#messageWaiter;
-    this.#messageWaiter = undefined;
-    waiter?.(this.#queue.length > 0 ? "message" : "closed");
+    this.ended.resolve();
+    this.onReady?.();
   }
 }
 
 async function runPump<T>(
+  ingress: MsgIngress,
   host: LiveOpenHost<T>,
   core: ConsumerCore<T>,
   cancellation: LiveCancellation,
   offer: LiveOfferWire,
-  session: { seq: bigint },
+  session: ConsumerSession,
   clock: LiveClock,
   deadlineMs: number,
   localGuard: LiveAuthorityGuard,
   providerGuard: LiveAuthorityGuard,
 ): Promise<void> {
-  await Promise.race([core.waitStart(), cancellation.cancelled()]);
-  if (cancellation.aborted) return;
-  let changeResolvers = Promise.withResolvers<void>();
+  await withTimeout(
+    clock,
+    Math.max(0, deadlineMs - clock.nowMs()),
+    Promise.race([
+      core.waitStart(),
+      cancellation.cancelled(),
+      ingress.ended.promise,
+    ]),
+  );
+  if (cancellation.aborted || core.committedEnd()) return;
+  if (clock.nowMs() >= deadlineMs) {
+    core.commitEnd(
+      new LiveEnd(
+        "setup_timeout",
+        new LiveStreamError(
+          "setup_timeout",
+          "live reservation expired before first read",
+        ),
+      ),
+    );
+    return;
+  }
+  // The pump has one pending wait. Racing a fresh promise against a
+  // session-long cancellation or authority signal on every idle turn keeps
+  // all the losing reactions alive until the session ends.
+  let resume: (() => void) | undefined;
+  const wake = () => {
+    const waiter = resume;
+    resume = undefined;
+    waiter?.();
+  };
+  let armed: number | undefined;
+  let clearTimer: (() => void) | undefined;
+  // Expiry sends no notification, so a quiet pump must wake for it.
+  let expiry = Infinity;
+  let expiryOf: string | undefined;
+  const waitForWork = (due = Infinity) =>
+    new Promise<void>((resolve) => {
+      resume = resolve;
+      // A local drain no longer depends on the provider's authority.
+      const draining = core.phase === "draining";
+      const authority = `${draining}${localGuard.contextDigest}${providerGuard.contextDigest}`;
+      if (authority !== expiryOf) {
+        expiryOf = authority;
+        expiry =
+          clock.nowMs() +
+          Math.min(
+            localGuard.remainingMs,
+            draining ? Infinity : providerGuard.remainingMs,
+          );
+      }
+      due = Math.min(due, expiry);
+      if (due === armed) return;
+      clearTimer?.();
+      armed = due;
+      clearTimer = clock.scheduleAt(due, () => {
+        armed = undefined;
+        clearTimer = undefined;
+        expiryOf = undefined;
+        wake();
+      });
+    });
   let controlContextDigest = localGuard.contextDigest;
-  const unsubscribeLocal = localGuard.subscribeChanges(() =>
-    changeResolvers.resolve(),
-  );
-  const unsubscribePeer = providerGuard.subscribeChanges(() =>
-    changeResolvers.resolve(),
-  );
-  const ingress = new MsgIngress();
-  let subscription: Subscription | undefined;
+  const unsubscribeLocal = localGuard.subscribeChanges(wake);
+  const unsubscribePeer = providerGuard.subscribeChanges(wake);
+  cancellation.signal.addEventListener("abort", wake);
+  core.onEnd(wake);
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  ingress.overflow = () =>
+    core.commitEnd(
+      new LiveEnd(
+        "consumer_slow",
+        new LiveStreamError("consumer_slow", "bounded live ingress exceeded"),
+      ),
+    );
+  ingress.start = (frame) => {
+    const { msg, data } = frame;
+    if (
+      (data[0] === 0x44 || data[0] === 0x47) &&
+      data.length > DATA_PREFIX_BYTES + DATA_TRAILER_BYTES &&
+      data.length <= Math.min(4096, offer.limits.maxDataBodyBytes) &&
+      msg.subject === offer.dataSubject &&
+      !msg.headers
+    ) {
+      frame.checked = checkAhead(
+        msg.subject,
+        data,
+        providerGuard.identity.sessionPublicKey,
+      );
+    }
+  };
+  // Credit waits for a socket turn at the next yield boundary.
+  let creditQueued = false;
   const localFence = async (): Promise<boolean> => {
     const localLost = await localGuard.reconcile();
     if (localLost) {
@@ -771,110 +967,31 @@ async function runPump<T>(
       ),
     );
   };
+  type Activation = {
+    sub: Subscription;
+    settled: boolean;
+    timedOut: boolean;
+    reply?: LiveControlResponse | undefined;
+  };
+  let activation: Activation | undefined;
   try {
-    subscription = host.nats.subscribe(offer.dataSubject, {
-      callback: (error, msg) => {
-        if (error) {
-          ingress.close(error);
-          return;
-        }
-        if (!ingress.push(msg)) {
-          core.commitEnd(
-            new LiveEnd(
-              "consumer_slow",
-              new LiveStreamError(
-                "consumer_slow",
-                "bounded live ingress exceeded",
-              ),
-            ),
-          );
-        }
-      },
-    });
-    if (!(await flush(host.nats))) {
-      core.commitEnd(
-        new LiveEnd(
-          "disconnected",
-          new LiveStreamError(
-            "disconnected",
-            "live data subscription could not be flushed",
-          ),
-        ),
-      );
+    if (ingress.closed) {
+      subscriptionFailed();
       return;
     }
     if (await authorityFence()) return;
     core.setPhase("activating");
     const deadlines = LiveDeadlines.preparedUntil(deadlineMs);
 
-    // Activation: bounded fresh-proof retries within the absolute reservation.
-    const activateSeq = nextSeq(session).toString();
-    let activated = false;
-    while (!activated) {
-      const response = await Promise.race([
-        controlAttempt(
-          host,
-          core,
-          offer,
-          {
-            action: "activate",
-            controlSeq: activateSeq,
-            receivedSeq: "0",
-            consumedSeq: "0",
-          },
-          deadlineMs,
-          providerGuard,
-        ),
-        ingress
-          .waitMessage()
-          .then((state) => (state === "message" ? "frame" : "closed")),
-      ]);
-      // A provider frame before the reply, such as the END of a session its
-      // stopping provider ended, is read by the loop below.
-      if (response === "frame") break;
-      if (response === "closed") {
-        subscriptionFailed();
-        return;
-      }
-      if (
-        response &&
-        response.kind === "ack" &&
-        response.body.state !== "closed"
-      ) {
-        activated = true;
-        break;
-      }
-      if (response && response.kind === "error") {
-        core.commitEnd(
-          new LiveEnd(
-            "setup_timeout",
-            new LiveStreamError(response.body.code, "live activation rejected"),
-          ),
-        );
-        return;
-      }
-      if (clock.nowMs() >= deadlineMs) {
-        core.commitEnd(
-          new LiveEnd(
-            "setup_timeout",
-            new LiveStreamError(
-              "setup_timeout",
-              "live activation did not complete within the reservation",
-            ),
-          ),
-        );
-        return;
-      }
-    }
-
+    ingress.onReady = wake;
+    core.onConsumption = wake;
+    const sampleStep = (core.sampleWindow + 1n) / 2n;
     let lastCreditSent = 0n;
+    let lastCreditBytes = 0;
+    let lastLargeFrame = 0n;
+    let lastProgress = 0n;
     let nextExpected = 1n;
-    // One logical credit control outstanding at a time: retries reuse its
-    // identical body and sequence, and newer consumption is coalesced. Its
-    // sequence is taken when it is first sent, so a credit cancelled before
-    // it went out leaves no gap ahead of the close.
-    let pendingCredit:
-      { seq?: string; received: string; consumed: string } | undefined;
+    let waitingChallenge: string | undefined;
     // The provider re-sends an unanswered challenge unchanged, so one can
     // arrive again after this pump answered it. Every control sequence must
     // reach the provider in order, and it consumes a sequence only for a
@@ -887,9 +1004,22 @@ async function runPump<T>(
     while (true) {
       core.commitDrainIfComplete();
       if (core.committedEnd()) return;
+      if (cancellation.aborted) {
+        core.discardQueue();
+        core.commitEnd(new LiveEnd("cancelled"));
+        return;
+      }
       const draining = core.phase === "draining";
-      if (await (draining ? localFence() : authorityFence())) return;
+      if (
+        !localGuard.isCurrent() ||
+        (!draining && !providerGuard.isCurrent())
+      ) {
+        if (await (draining ? localFence() : authorityFence())) return;
+        // The asynchronous refresh may have overlapped a cancellation or end.
+        continue;
+      }
       if (draining) {
+        core.wakeAt = 0;
         // Data ingress and peer pulse work are stopped; only the bounded local
         // drain, its stall deadline and the local guard remain. Real handoff
         // progress re-arms the stall clock.
@@ -897,105 +1027,169 @@ async function runPump<T>(
           core.commitDrainIfComplete();
           return;
         }
-        const stall = createDeadlineWaiter(clock, deadlines.nextDue());
-        try {
-          const winner = await Promise.race([
-            cancellation.cancelled().then(() => "cancel" as const),
-            new Promise<"end">((resolve) => core.onEnd(() => resolve("end"))),
-            stall.promise.then(() => "timer" as const),
-            changeResolvers.promise.then(() => "change" as const),
-          ]);
-          if (winner === "cancel") {
-            core.discardQueue();
-            core.commitEnd(new LiveEnd("cancelled"));
-            return;
-          }
-          if (winner === "change") {
-            changeResolvers = Promise.withResolvers();
-            continue;
-          }
-          if (winner === "end") {
-            changeResolvers = Promise.withResolvers();
-            continue;
-          }
-          if (deadlines.evaluate(clock.nowMs()) === "consumer_stalled") {
-            core.discardQueue();
+        const now = clock.nowMs();
+        if (core.consumedSeq() > lastProgress) {
+          lastProgress = core.consumedSeq();
+          deadlines.noteStallReset(now);
+        }
+        const due = deadlines.nextDue();
+        if (due === undefined || due > now) {
+          await waitForWork(due);
+        } else if (deadlines.evaluate(now) === "consumer_stalled") {
+          core.discardQueue();
+          core.commitEnd(
+            new LiveEnd(
+              "consumer_slow",
+              new LiveStreamError(
+                "consumer_slow",
+                "live draining queue was not consumed",
+              ),
+            ),
+          );
+          return;
+        }
+        continue;
+      }
+
+      if (activation?.settled) {
+        const { reply, timedOut } = activation;
+        activation = undefined;
+        if (timedOut && answered && clock.nowMs() < deadlineMs) {
+          // Retry with a fresh proof, preserving the logical sequence and nonce.
+          waitingChallenge = answered.challengeId;
+          continue;
+        }
+        if (
+          reply?.kind === "ack" &&
+          reply.body.state === "active" &&
+          clock.nowMs() < deadlineMs &&
+          answered
+        ) {
+          answered.acked = true;
+          deadlines.commitActive(clock.nowMs(), false);
+          core.setPhase("active");
+        } else {
+          core.commitEnd(
+            new LiveEnd(
+              "setup_timeout",
+              new LiveStreamError(
+                "setup_timeout",
+                "live activation was not confirmed",
+              ),
+            ),
+          );
+          return;
+        }
+      }
+      if (waitingChallenge !== undefined && !activation) {
+        const challengeId = waitingChallenge;
+        waitingChallenge = undefined;
+        if (answered?.challengeId !== challengeId) {
+          answered = {
+            challengeId,
+            acked: false,
+            control: {
+              action: "pulse",
+              controlSeq: nextSeq(session).toString(),
+              challengeId,
+              receivedSeq: core.receivedSeq().toString(),
+              consumedSeq: core.consumedSeq().toString(),
+            },
+          };
+        } else if (answered.acked) {
+          continue;
+        }
+        const pulse = answered;
+        if (core.phase === "activating") {
+          const attemptDeadline = Math.min(
+            deadlineMs,
+            clock.nowMs() + C.controlTimeoutMs,
+          );
+          let timedOut = false;
+          const attempt = await publishControl(
+            host,
+            core,
+            offer,
+            pulse.control,
+            attemptDeadline,
+            providerGuard,
+            (reason) => {
+              timedOut = reason === "reply_timeout_or_subscription_ended";
+            },
+          );
+          if (!attempt) {
             core.commitEnd(
               new LiveEnd(
-                "consumer_slow",
+                "setup_timeout",
                 new LiveStreamError(
-                  "consumer_slow",
-                  "live draining queue was not consumed",
+                  "setup_timeout",
+                  "live pulse could not be sent",
                 ),
               ),
             );
             return;
           }
-        } finally {
-          stall.dispose();
-        }
-        continue;
-      }
-
-      // Recover any consumption that advanced while the pump was busy.
-      const consumedNow = core.consumedSeq();
-      if (consumedNow > lastCreditSent) {
-        deadlines.noteConsumption(
-          clock.nowMs(),
-          Number(consumedNow - lastCreditSent),
-        );
-      }
-
-      let winner: "cancel" | "credit" | "timer" | "msg" | "change" | "closed";
-      let message = ingress.tryNext();
-      if (message) {
-        winner = "msg";
-      } else {
-        const waiter = createDeadlineWaiter(clock, deadlines.nextDue());
-        try {
-          winner = await Promise.race([
-            cancellation.cancelled().then(() => "cancel" as const),
-            core.waitCredit().then(() => "credit" as const),
-            waiter.promise.then(() => "timer" as const),
-            ingress
-              .waitMessage()
-              .then((state) => (state === "message" ? "msg" : "closed")),
-            changeResolvers.promise.then(() => "change" as const),
-          ]);
-        } finally {
-          waiter.dispose();
-        }
-        if (winner === "msg") message = ingress.tryNext();
-      }
-      if (winner === "closed") {
-        subscriptionFailed();
-        return;
-      }
-      if (winner === "cancel") {
-        core.discardQueue();
-        core.commitEnd(new LiveEnd("cancelled"));
-        return;
-      }
-      if (winner === "credit") continue;
-      if (winner === "change") {
-        changeResolvers = Promise.withResolvers();
-        if (await authorityFence()) return;
-        if (localGuard.contextDigest !== controlContextDigest) {
-          controlContextDigest = localGuard.contextDigest;
-          // Credit is sent only once active; while activating, the
-          // activation pulse is already signed under the new context.
-          if (!pendingCredit && core.phase === "active") {
-            pendingCredit = {
-              received: core.receivedSeq().toString(),
-              consumed: core.consumedSeq().toString(),
-            };
+          const pending: Activation = {
+            sub: attempt.sub,
+            settled: false,
+            timedOut: false,
+          };
+          activation = pending;
+          void attempt.response.then((reply) => {
+            pending.timedOut = timedOut;
+            pending.reply = reply;
+            pending.settled = true;
+            wake();
+          });
+        } else {
+          const response = await controlAttempt(
+            host,
+            core,
+            offer,
+            pulse.control,
+            undefined,
+            providerGuard,
+          );
+          if (response?.kind === "ack" && response.body.state === "active") {
+            pulse.acked = true;
+            deadlines.freshRoundTrip(clock.nowMs(), false);
           }
-          deadlines.promptCredit(clock.nowMs());
         }
         continue;
       }
-      if (winner === "timer") {
-        const action = deadlines.evaluate(clock.nowMs());
+
+      // Account for every handoff that occurred during a request. A context
+      // renewal also needs a fresh proof when the cursors haven't advanced.
+      const now = clock.nowMs();
+      if (core.phase === "active") {
+        const consumed = core.consumedSeq();
+        const unreported = Number(consumed - lastCreditSent);
+        if (consumed > lastProgress) {
+          lastProgress = consumed;
+          deadlines.noteConsumption(now, unreported);
+        }
+        // Both ends know the whole window, so half of it in readings or bytes
+        // is enough. Only return the prefix already handed off.
+        if (
+          localGuard.contextDigest !== controlContextDigest ||
+          core.releasedBytes() - lastCreditBytes >= C.ackByteThreshold ||
+          // A waiting latest snapshot needs prompt credit. Keep best effort
+          // batched even when full to avoid refilling on every slow read.
+          (core.sampleWindow > 0n &&
+            consumed > lastCreditSent &&
+            (consumed - lastCreditSent >= sampleStep ||
+              (core.coalesce &&
+                core.receivedSeq() - lastCreditSent >= core.sampleWindow))) ||
+          (lastLargeFrame > lastCreditSent && consumed > lastCreditSent)
+        ) {
+          deadlines.promptCredit(now);
+        }
+      }
+      // Check already-due actions before shifting a queued message. A timer
+      // scheduled for "now" cannot fire during a burst of microtasks.
+      const due = deadlines.nextDue();
+      if (due !== undefined && due <= now) {
+        const action = deadlines.evaluate(now);
         switch (action) {
           case "reservation_expired":
             core.commitEnd(
@@ -1021,38 +1215,30 @@ async function runPump<T>(
             return;
           case "credit_due": {
             deadlines.creditSent();
-            if (!pendingCredit) {
-              const consumed = core.consumedSeq();
-              if (consumed > lastCreditSent) {
-                pendingCredit = {
-                  received: core.receivedSeq().toString(),
-                  consumed: consumed.toString(),
-                };
-              }
-            }
-            if (pendingCredit) {
-              pendingCredit.seq ??= nextSeq(session).toString();
-              const response = await controlAttempt(
-                host,
-                core,
-                offer,
-                {
-                  action: "ack",
-                  controlSeq: pendingCredit.seq,
-                  receivedSeq: pendingCredit.received,
-                  consumedSeq: pendingCredit.consumed,
-                },
-                undefined,
-                providerGuard,
-              );
-              if (response && response.kind === "ack") {
-                lastCreditSent = BigInt(pendingCredit.consumed);
-                pendingCredit = undefined;
-              } else {
-                // Retain the logical control and re-arm one bounded retry.
-                deadlines.noteConsumption(clock.nowMs(), 0);
-              }
-            }
+            // Credit is cumulative and never acknowledged. A later update
+            // supersedes it, and each acknowledged pulse repeats the cursors.
+            const consumed = core.consumedSeq();
+            lastCreditBytes = core.releasedBytes();
+            const data = new Uint8Array(CREDIT_BYTES);
+            const view = new DataView(data.buffer);
+            data[0] = 0x43;
+            view.setBigUint64(1, core.receivedSeq());
+            view.setBigUint64(9, consumed);
+            controlContextDigest = localGuard.contextDigest;
+            data.set(base64urlDecode(controlContextDigest), 17);
+            data.set(
+              await host.sign(
+                await liveCreditProofDigest(
+                  offer.controlSubject,
+                  data.subarray(0, 49),
+                ),
+              ),
+              49,
+            );
+            host.nats.publish(offer.controlSubject, data);
+            core.telemetry.frame("control", "send");
+            lastCreditSent = consumed;
+            creditQueued = true;
             break;
           }
           default:
@@ -1060,27 +1246,115 @@ async function runPump<T>(
         }
         continue;
       }
-      const msg = message;
-      if (!msg) continue;
-      if (await authorityFence()) return;
-      let frame;
+      const msg = ingress.tryNext(activation !== undefined);
+      if (!msg) {
+        if (ingress.closed) {
+          subscriptionFailed();
+          return;
+        }
+        // The first unreported handoff starts the credit delay. After that
+        // only a full step can make credit due before the timer fires.
+        const consumed = core.consumedSeq();
+        core.wakeAt =
+          core.sampleWindow !== 0n || lastLargeFrame > lastCreditSent
+            ? 0
+            : Number(lastCreditSent) +
+              (consumed === lastCreditSent ? 1 : C.ackFrameThreshold);
+        core.wakeAtBytes = lastCreditBytes + C.ackByteThreshold;
+        // No async boundary between checking the queues and installing
+        // the waiter. Recheck all current state after every wake.
+        await waitForWork(due);
+        continue;
+      }
+      if (msg.msg.subject !== offer.dataSubject) continue;
+      let frame:
+        | Exclude<LiveFrameWire, { type: "data" }>
+        | {
+            type: "data";
+            sessionId: string;
+            seq: bigint;
+            count: number;
+          };
+      const grouped = msg.data[0] === 0x47;
+      const compact = grouped || msg.data[0] === 0x44;
       try {
-        frame = liveParseFrame(msg.data, offer.limits.maxDataBodyBytes);
+        if (compact) {
+          const { data } = msg;
+          if (
+            data.length <= DATA_PREFIX_BYTES + DATA_TRAILER_BYTES ||
+            data.length > offer.limits.maxDataBodyBytes ||
+            msg.msg.headers
+          ) {
+            core.telemetry.rejection("invalid_protocol");
+            continue;
+          }
+          const view = new DataView(data.buffer, data.byteOffset, data.length);
+          const seq = view.getBigUint64(1);
+          const count = grouped ? view.getUint8(DATA_PREFIX_BYTES) : 1;
+          if (
+            seq === 0n ||
+            (grouped &&
+              (offer.kind !== "standalone" ||
+                core.sampleWindow !== 0n ||
+                seq === 1n ||
+                count < 2 ||
+                count > MAX_GROUP ||
+                data.length > MAX_GROUP_BYTES ||
+                seq + BigInt(count) > 1n << 64n))
+          ) {
+            core.telemetry.rejection("invalid_protocol");
+            continue;
+          }
+          if (seq < nextExpected) continue;
+          frame = { type: "data", sessionId: offer.sessionId, seq, count };
+        } else {
+          const control = liveParseFrame(msg.data, 0);
+          if (control.type === "data") {
+            core.telemetry.rejection("invalid_protocol");
+            continue;
+          }
+          frame = control;
+        }
       } catch {
         core.telemetry.rejection("invalid_protocol");
         continue;
       }
       if (
-        !(await verifyProviderFrame(offer, msg, frame.sessionId, providerGuard))
+        !(await verifyProviderFrame(
+          offer,
+          msg,
+          frame.sessionId,
+          providerGuard,
+          compact,
+        ))
       ) {
         core.telemetry.rejection("invalid_signature");
         continue;
       }
-      core.telemetry.frame("control", "receive");
       if (frame.type === "data") {
+        const seq = frame.seq;
+        let values: unknown[];
+        try {
+          const json: unknown = JSON.parse(
+            decoder.decode(
+              msg.data.subarray(
+                DATA_PREFIX_BYTES + (grouped ? 1 : 0),
+                -DATA_TRAILER_BYTES,
+              ),
+            ),
+          );
+          if (grouped) {
+            if (!Array.isArray(json) || json.length !== frame.count)
+              throw new RangeError("invalid DATA group");
+            values = json;
+          } else {
+            values = [json];
+          }
+        } catch {
+          core.telemetry.rejection("invalid_protocol");
+          continue;
+        }
         core.telemetry.frame("data", "receive");
-
-        const seq = BigInt(frame.seq);
         if (seq > nextExpected) {
           core.commitEnd(
             new LiveEnd(
@@ -1090,26 +1364,16 @@ async function runPump<T>(
           );
           return;
         }
-        if (seq < nextExpected) continue;
-        nextExpected = seq + 1n;
+        if (!localGuard.isCurrent() && (await localFence())) return;
+        if (cancellation.signal.aborted) continue;
         try {
-          const value = host.decodeEvent(frame.value);
-          if (value === undefined) {
-            if (!core.releaseFiltered()) {
-              core.commitEnd(
-                new LiveEnd(
-                  "consumer_slow",
-                  new LiveStreamError(
-                    "consumer_slow",
-                    "bounded live ingress exceeded",
-                  ),
-                ),
-              );
-              return;
-            }
-            continue;
-          }
-          if (!core.admit({ value, encodedLen: msg.data.length })) {
+          // Validate the entire authenticated group before making any member visible.
+          const decoded = values.map((value) => host.decodeEvent(value));
+          nextExpected += BigInt(frame.count);
+          // A large publication leaves little room for the next one.
+          if (msg.data.length * 16 > C.windowBytes)
+            lastLargeFrame = nextExpected - 1n;
+          if (!core.admitGroup(decoded, msg.data.length)) {
             core.commitEnd(
               new LiveEnd(
                 "consumer_slow",
@@ -1120,6 +1384,16 @@ async function runPump<T>(
               ),
             );
             return;
+          }
+          // Give socket reads and outbound credit an event-loop
+          // turn during long bursts of already-buffered DATA verification.
+          if (
+            creditQueued &&
+            (seq - 1n) / 8n !== (nextExpected - 1n) / 8n &&
+            typeof setImmediate === "function"
+          ) {
+            creditQueued = false;
+            await new Promise<void>((resolve) => setImmediate(resolve));
           }
         } catch (error) {
           core.commitEnd(
@@ -1132,7 +1406,10 @@ async function runPump<T>(
           );
           return;
         }
-      } else if (frame.type === "challenge") {
+        continue;
+      }
+      core.telemetry.frame("control", "receive");
+      if (frame.type === "challenge") {
         if (BigInt(frame.lastSentSeq) > core.receivedSeq()) {
           core.commitEnd(
             new LiveEnd(
@@ -1145,43 +1422,8 @@ async function runPump<T>(
           );
           return;
         }
-        if (answered?.challengeId !== frame.challengeId) {
-          answered = {
-            challengeId: frame.challengeId,
-            acked: false,
-            control: {
-              action: "pulse",
-              controlSeq: nextSeq(session).toString(),
-              challengeId: frame.challengeId,
-              receivedSeq: core.receivedSeq().toString(),
-              consumedSeq: core.consumedSeq().toString(),
-            },
-          };
-        } else if (answered.acked) {
-          continue;
-        }
-        const pulse = answered;
-        const response = await controlAttempt(
-          host,
-          core,
-          offer,
-          pulse.control,
-          undefined,
-          providerGuard,
-        );
-        if (
-          response &&
-          response.kind === "ack" &&
-          response.body.state === "active"
-        ) {
-          pulse.acked = true;
-          if (core.phase === "activating") {
-            deadlines.commitActive(clock.nowMs(), false);
-            core.setPhase("active");
-          } else {
-            deadlines.freshRoundTrip(clock.nowMs(), false);
-          }
-        }
+        // A provider retries this same challenge until it gets a pulse.
+        waitingChallenge = frame.challengeId;
       } else if (frame.type === "end") {
         if (BigInt(frame.finalSeq) !== core.receivedSeq()) {
           core.commitEnd(
@@ -1195,7 +1437,9 @@ async function runPump<T>(
           );
           return;
         }
-        const endAck = controlAttempt(
+        // Queue the signed acknowledgement before the next open can compete
+        // for the connection. The reply only confirms remote cleanup.
+        const endAck = await publishControl(
           host,
           core,
           offer,
@@ -1206,9 +1450,9 @@ async function runPump<T>(
             receivedSeq: core.receivedSeq().toString(),
             consumedSeq: core.consumedSeq().toString(),
           },
-          undefined,
+          clock.nowMs() + C.closeExchangeMs,
           providerGuard,
-        );
+        ).catch(() => undefined);
         const end = frame.terminal.error
           ? new LiveEnd(
               frame.terminal.reason,
@@ -1219,17 +1463,30 @@ async function runPump<T>(
             )
           : new LiveEnd(frame.terminal.reason);
         if (end.isComplete()) {
-          await endAck;
+          session.endReceipt = (async (): Promise<LiveCloseReceipt> => {
+            const result = await endAck?.response;
+            if (result?.kind === "ack" && result.body.state === "closed") {
+              return {
+                end,
+                remote: "confirmed",
+                cleanup: result.body.cleanup ?? "unknown",
+              };
+            }
+            return { end, remote: "unconfirmed", cleanup: "unknown" };
+          })();
           core.setPendingEnd(end);
           core.setPhase("draining");
+          lastProgress = core.consumedSeq();
           deadlines.beginDraining();
           deadlines.dataAdmitted(clock.nowMs());
+          core.commitDrainIfComplete();
+          await session.endReceipt;
         } else {
           // The caller learns of an abnormal end at once; the provider's
           // acknowledgement of the end-ack only settles its cleanup, and a
           // provider that has shut down may never send it.
           core.commitEnd(end);
-          void endAck.catch(() => undefined);
+          await endAck?.response;
           return;
         }
       }
@@ -1242,36 +1499,15 @@ async function runPump<T>(
       ),
     );
   } finally {
+    clearTimer?.();
+    cancellation.signal.removeEventListener("abort", wake);
     unsubscribeLocal();
     unsubscribePeer();
+    core.onConsumption = undefined;
+    activation?.sub.unsubscribe();
+    ingress.onReady = undefined;
     ingress.close();
-    subscription?.unsubscribe();
   }
-}
-
-type DeadlineWaiter = { promise: Promise<void>; dispose: () => void };
-
-function createDeadlineWaiter(
-  clock: LiveClock,
-  deadlineMs: number | undefined,
-): DeadlineWaiter {
-  if (deadlineMs === undefined) {
-    return { promise: new Promise<void>(() => {}), dispose: () => {} };
-  }
-  let disposed = false;
-  let clear: (() => void) | undefined;
-  const promise = new Promise<void>((resolve) => {
-    clear = clock.scheduleAt(deadlineMs, () => {
-      if (!disposed) resolve();
-    });
-  });
-  return {
-    promise,
-    dispose: () => {
-      disposed = true;
-      clear?.();
-    },
-  };
 }
 
 function nextSeq(session: { seq: bigint }): bigint {
@@ -1281,24 +1517,44 @@ function nextSeq(session: { seq: bigint }): bigint {
 
 async function verifyProviderFrame(
   offer: LiveOfferWire,
-  msg: Msg,
+  { msg, data, checked }: IncomingFrame,
   sessionId: string,
   providerGuard: LiveAuthorityGuard,
+  compact: boolean,
 ): Promise<boolean> {
-  const contextDigest = singletonHeader(msg.headers, "authorization-context");
-  const sessionKey = singletonHeader(msg.headers, "session-key");
-  const proof = singletonHeader(msg.headers, "trellis-live-proof");
-  if (!proof || !contextDigest || !sessionKey) return false;
-  if (sessionKey !== providerGuard.identity.sessionPublicKey) return false;
-  if (sessionId !== offer.sessionId) return false;
+  if (sessionId !== offer.sessionId || msg.subject !== offer.dataSubject)
+    return false;
+  let contextDigest: string;
   try {
-    await liveVerifyServerProof(
-      proof,
-      contextDigest,
-      msg.subject,
-      msg.data,
-      sessionKey,
-    );
+    if (compact) {
+      const verified = await checked;
+      if (verified === false) return false;
+      contextDigest = base64urlEncode(data.subarray(-DATA_TRAILER_BYTES, -64));
+      if (verified === undefined) {
+        await providerGuard.verifyServerProof(
+          base64urlEncode(data.subarray(-64)),
+          contextDigest,
+          msg.subject,
+          data.subarray(0, -DATA_TRAILER_BYTES),
+          offer,
+        );
+      }
+    } else {
+      const signed = serverProofHeaders(msg.headers);
+      if (
+        !signed ||
+        signed.sessionKey !== providerGuard.identity.sessionPublicKey
+      )
+        return false;
+      contextDigest = signed.contextDigest;
+      await providerGuard.verifyServerProof(
+        signed.proof,
+        contextDigest,
+        msg.subject,
+        data,
+        offer,
+      );
+    }
   } catch {
     return false;
   }
@@ -1313,10 +1569,18 @@ async function verifyProviderFrame(
     }
     if (providerGuard.commitReplacement(candidate)) return false;
   }
-  return (await providerGuard.reconcile()) === undefined;
+  return (
+    providerGuard.isCurrent() || (await providerGuard.reconcile()) === undefined
+  );
 }
 
 async function controlAttempt(
+  ...args: Parameters<typeof publishControl>
+): Promise<LiveControlResponse | undefined> {
+  return (await publishControl(...args))?.response;
+}
+
+async function publishControl(
   host: LiveOpenHost<unknown>,
   core: { telemetry: LiveTelemetryOwner },
   offer: LiveOfferWire,
@@ -1324,7 +1588,10 @@ async function controlAttempt(
   deadlineMs: number | undefined,
   providerGuard: LiveAuthorityGuard,
   onFailure?: (reason: string) => void,
-): Promise<LiveControlResponse | undefined> {
+): Promise<
+  | { sub: Subscription; response: Promise<LiveControlResponse | undefined> }
+  | undefined
+> {
   const failed = (reason: string): undefined => {
     onFailure?.(reason);
     return undefined;
@@ -1343,7 +1610,7 @@ async function controlAttempt(
   );
   const clock = host.clock ?? productionLiveClock;
   // An explicit deadline bounds the opening/close budget. Post-activation
-  // controls (credit, pulse, end-ack) pass no absolute deadline: the opening
+  // controls (pulse, end-ack) pass no absolute deadline: the opening
   // reservation must not expire a session that is already active.
   const remaining =
     deadlineMs === undefined
@@ -1352,94 +1619,100 @@ async function controlAttempt(
   if (remaining <= 0) return failed("close_budget_elapsed");
   const sub = host.nats.subscribe(reply);
   try {
-    host.nats.publish(offer.controlSubject, payload, {
+    host.nats.publish(offer.controlSubject, proof.payloadBytes, {
       headers: proofHeaders(proof, host.sessionKey),
       reply,
     });
     core.telemetry.frame("control", "send");
-    const received = await withTimeout(
-      clock,
-      Math.min(host.timeoutMs, remaining),
-      sub[Symbol.asyncIterator]()
-        .next()
-        .then((next) => (next.done ? undefined : next.value)),
-    );
-    if (!received) return failed("reply_timeout_or_subscription_ended");
-    const contextDigest = singletonHeader(
-      received.headers,
-      "authorization-context",
-    );
-    const sessionKey = singletonHeader(received.headers, "session-key");
-    const proofHeader = singletonHeader(received.headers, "trellis-live-proof");
-    if (!contextDigest || !sessionKey || !proofHeader) {
-      return failed("reply_missing_proof_headers");
-    }
-    if (sessionKey !== providerGuard.identity.sessionPublicKey) {
-      return failed("reply_provider_identity_mismatch");
-    }
-    try {
-      await liveVerifyServerProof(
-        proofHeader,
-        contextDigest,
-        received.subject,
-        received.data,
-        sessionKey,
-      );
-    } catch {
-      return failed("reply_proof_rejected");
-    }
-    // Retain an identity-preserving provider refresh before trusting it.
-    if (contextDigest !== providerGuard.contextDigest) {
-      let candidate: LiveAuthorityGuard;
-      try {
-        candidate = await providerGuard.prepareReplacement(contextDigest);
-      } catch (error) {
-        return failed(
-          `reply_provider_replacement_preparation_${
-            authorityLostFrom(error) ?? "rejected"
-          }`,
-        );
-      }
-      const replacementLost = providerGuard.commitReplacement(candidate);
-      if (replacementLost) {
-        return failed(`reply_provider_replacement_${replacementLost}`);
-      }
-    }
-    const authorityLost = await providerGuard.reconcile();
-    if (authorityLost) {
-      return failed(`reply_provider_reconciliation_${authorityLost}`);
-    }
-    let response: LiveControlResponse;
-    try {
-      response = liveParseControlResponse(received.data);
-    } catch {
-      return failed("reply_parse_rejected");
-    }
-    if (response.body.sessionId !== offer.sessionId) {
-      return failed("reply_session_mismatch");
-    }
-    if (response.body.controlSeq !== control.controlSeq) {
-      return failed("reply_control_sequence_mismatch");
-    }
-    if (response.body.requestId !== proof.requestId) {
-      return failed("reply_request_mismatch");
-    }
-    if (response.kind === "ack" && response.body.action !== control.action) {
-      return failed("reply_action_mismatch");
-    }
-    return response;
   } catch {
-    return failed("control_exchange_exception");
-  } finally {
     sub.unsubscribe();
+    return failed("control_exchange_exception");
   }
+  const response = (async (): Promise<LiveControlResponse | undefined> => {
+    try {
+      const received = await withTimeout(
+        clock,
+        control.action === "pulse" && deadlineMs !== undefined
+          ? remaining
+          : Math.min(host.timeoutMs, remaining),
+        sub[Symbol.asyncIterator]()
+          .next()
+          .then((next) => (next.done ? undefined : next.value)),
+      );
+      if (!received) return failed("reply_timeout_or_subscription_ended");
+      const signed = serverProofHeaders(received.headers);
+      const responseBytes = received.data;
+      if (!signed) {
+        return failed("reply_missing_proof_headers");
+      }
+      const { contextDigest, sessionKey, proof: proofHeader } = signed;
+      if (sessionKey !== providerGuard.identity.sessionPublicKey) {
+        return failed("reply_provider_identity_mismatch");
+      }
+      try {
+        await providerGuard.verifyServerProof(
+          proofHeader,
+          contextDigest,
+          received.subject,
+          responseBytes,
+        );
+      } catch {
+        return failed("reply_proof_rejected");
+      }
+      let response: LiveControlResponse;
+      try {
+        response = liveParseControlResponse(responseBytes);
+      } catch {
+        return failed("reply_parse_rejected");
+      }
+      if (response.body.sessionId !== offer.sessionId) {
+        return failed("reply_session_mismatch");
+      }
+      if (response.body.controlSeq !== control.controlSeq) {
+        return failed("reply_control_sequence_mismatch");
+      }
+      if (response.body.requestId !== proof.requestId) {
+        return failed("reply_request_mismatch");
+      }
+      if (response.kind === "ack" && response.body.action !== control.action) {
+        return failed("reply_action_mismatch");
+      }
+      // Only a verified reply to this attempt may replace the provider context.
+      if (contextDigest !== providerGuard.contextDigest) {
+        let candidate: LiveAuthorityGuard;
+        try {
+          candidate = await providerGuard.prepareReplacement(contextDigest);
+        } catch (error) {
+          return failed(
+            `reply_provider_replacement_preparation_${
+              authorityLostFrom(error) ?? "rejected"
+            }`,
+          );
+        }
+        const replacementLost = providerGuard.commitReplacement(candidate);
+        if (replacementLost) {
+          return failed(`reply_provider_replacement_${replacementLost}`);
+        }
+      }
+      const authorityLost = await providerGuard.reconcile();
+      if (authorityLost) {
+        return failed(`reply_provider_reconciliation_${authorityLost}`);
+      }
+      return response;
+    } catch {
+      return failed("control_exchange_exception");
+    } finally {
+      sub.unsubscribe();
+    }
+  })();
+  return { sub, response };
 }
 
 async function closeExchange<T>(
   host: LiveOpenHost<T>,
   offer: LiveOfferWire,
   core: ConsumerCore<T>,
-  session: { seq: bigint },
+  session: ConsumerSession,
   clock: LiveClock,
   providerGuard: LiveAuthorityGuard,
 ): Promise<LiveCloseReceipt> {
@@ -1516,13 +1789,4 @@ async function closeExchange<T>(
     });
   }
   return { end, remote, cleanup };
-}
-
-async function flush(nats: NatsConnection): Promise<boolean> {
-  try {
-    await nats.flush();
-    return true;
-  } catch {
-    return false;
-  }
 }

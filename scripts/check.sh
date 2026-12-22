@@ -87,7 +87,9 @@ job_lint() {
     -not -path '*/node_modules/*' -printf ' --ignore-path %p')"
   each \
     "cargo fmt --manifest-path Cargo.toml --all --check" \
+    "cargo fmt --manifest-path crates/protocol-wasm/node/Cargo.toml --check" \
     "cargo deny check" \
+    "cargo deny --manifest-path crates/protocol-wasm/node/Cargo.toml --config deny.toml check" \
     "npm exec -- prettier $ignores --check ts/packages ts/tools" \
     "node docs/scripts/build_llms_full.ts --check"
 }
@@ -96,6 +98,7 @@ job_clippy() {
   # Locally, other jobs build concurrently; a separate target directory keeps
   # this lint from holding their Cargo lock.
   [[ -z "${TRELLIS_TEST_STAGED:-}" ]] || export CARGO_TARGET_DIR="$root/target/clippy"
+  cargo clippy --locked --manifest-path crates/protocol-wasm/node/Cargo.toml -- -D warnings
   # The native benchmark depends on the SDK restored by this job.
   cargo metadata --locked --manifest-path benchmarks/runtime/native/Cargo.toml --format-version 1 > /dev/null
   cargo clippy --manifest-path Cargo.toml --workspace --all-targets \
@@ -273,6 +276,12 @@ job_demos() {
   build_packages
   node ts/tools/package_build/demo_consumers.ts
   bash scripts/release-ts-dry-run.sh
+  # Exercise the optional Node binding with independent Ed25519 signatures
+  # and a retained authority lease. The regular SDK job uses WASM.
+  node ts/packages/trellis-verifier/npm/compile.js
+  TRELLIS_VERIFIER=native TRELLIS_LIVE_SIGNER=native node --test \
+    ts/packages/trellis/auth/{message_digests,authority}_test.ts \
+    ts/packages/trellis-verifier/signing_test.ts
   local demo
   for demo in service device; do
     (

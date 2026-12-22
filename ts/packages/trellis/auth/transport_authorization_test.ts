@@ -4,6 +4,7 @@ import { test } from "node:test";
 import vectors from "../../../../integration/fixtures/protocol/transport-authorization/vectors.json" with { type: "json" };
 import {
   classifyTransportAuthorizationWasm,
+  prepareTransportPolicy,
   transportAuthorizationDigestWasm,
   type TransportAuthorizationV1,
   type TransportPolicyClass,
@@ -61,4 +62,34 @@ test("shared transport digests match the cross-language fixture", async () => {
       entry.name,
     );
   }
+});
+
+test("repeated coverage checks observe expiry and a narrowed caller policy", async () => {
+  const admitted = prepareTransportPolicy({
+    format: vectors.format,
+    account: "AACCOUNT",
+    publishAllow: ["orders.*"],
+    subscribeAllow: [],
+    response: null,
+    hardExpiresAt: 1200,
+  });
+  const allowed = structuredClone(admitted);
+  assert.equal(
+    await classifyTransportAuthorizationWasm(admitted, allowed, 1198),
+    "current",
+  );
+  allowed.publishAllow[0] = "orders.one";
+  assert.equal(
+    await classifyTransportAuthorizationWasm(admitted, allowed, 1199),
+    "reduction_required",
+  );
+  allowed.publishAllow[0] = "orders.*";
+  assert.equal(
+    await classifyTransportAuthorizationWasm(admitted, allowed, 1199),
+    "current",
+  );
+  assert.equal(
+    await classifyTransportAuthorizationWasm(admitted, allowed, 1200),
+    "reduction_required",
+  );
 });

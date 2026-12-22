@@ -1005,7 +1005,13 @@ export class TypedStore {
             this.#options.maxObjectBytes,
           );
           await acquired.store.put(
-            { name: key, ...(metadata ? { metadata } : {}) },
+            {
+              name: key,
+              ...(metadata ? { metadata } : {}),
+              // The Object Store client clamps this to the broker payload
+              // limit. Larger chunks reduce round trips on streaming writes.
+              options: { max_chunk_size: 512 * 1024 },
+            },
             limitedStream,
             previousRevision === undefined ? undefined : { previousRevision },
           );

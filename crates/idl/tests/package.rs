@@ -630,6 +630,22 @@ fn resource_and_companion_evidence_recompiles_without_changing_meaning() {
     )
     .unwrap();
 
+    // Keep the same payload and grants but change retention. A replayable
+    // consumer must reject this source even with trellis.events installed.
+    let ephemeral = API
+        .replace("event Changed", "broadcast Changed")
+        .replace("params [order.value];", "");
+    compile_project(
+        &manifest,
+        vec![
+            source("types", "types.trellis", TYPES),
+            source("api", "api.trellis", &ephemeral),
+            source("resources", "resources.trellis", RESOURCES),
+        ],
+        BTreeMap::from([("platform".into(), trellis.clone())]),
+    )
+    .unwrap_err();
+
     let presentation =
         canonical_package(&graph, graph.root(), CanonicalMode::Presentation).unwrap();
     let round_trip = compile_project(
@@ -646,6 +662,39 @@ fn resource_and_companion_evidence_recompiles_without_changing_meaning() {
     )
     .unwrap();
     assert_eq!(round_trip.root_digest(), graph.root_digest());
+}
+
+#[test]
+fn a_platform_notice_cannot_back_an_application_consumer() {
+    let mut package = manifest(&[("api", "api.trellis")]);
+    package.package.name = "trellis".into();
+    package.package.workspace = None;
+    let error = compile_project(
+        &package,
+        vec![source(
+            "api",
+            "api.trellis",
+            r#"
+model Value {}
+api health@v1 {
+  title "Health"; description "Health";
+  event StatusChanged { payload Value; }
+  capabilities { public { allows { subscribe event StatusChanged; } } }
+}
+service Worker {
+  consumer changes {
+    title "Changes"; description "Processes changes";
+    events [health.StatusChanged]; concurrency 1; replay new;
+  }
+}"#,
+        )],
+        BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("platform notification"),
+        "{error}"
+    );
 }
 
 #[test]

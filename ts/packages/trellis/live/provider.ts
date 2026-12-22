@@ -1,3 +1,4 @@
+import type { LocalAuthorizationRequestMessage } from "../session/local_authorization.ts";
 import {
   headers as natsHeaders,
   type Msg,
@@ -5,11 +6,16 @@ import {
   type Subscription,
 } from "@nats-io/nats-core";
 import { encodeEventSubjectParameterToken } from "../helpers.ts";
-import { base64urlEncode } from "../auth/utils.ts";
+import { base64urlDecode, base64urlEncode } from "../auth/utils.ts";
 import type { TransportLease } from "../transport/generations.ts";
 import { SenderWindow } from "../data_plane/flow.ts";
-import type { CatalogActionIdentity } from "../auth/protocol_wasm.ts";
+import { type CatalogActionIdentity } from "../auth/protocol_wasm.ts";
 import {
+  DATA_PREFIX_BYTES,
+  MAX_GROUP,
+  MAX_GROUP_BYTES,
+  DATA_TRAILER_BYTES,
+  sampleWindows,
   liveConstants,
   type LiveControlResponse,
   type LiveControlWire,
@@ -22,6 +28,8 @@ import {
   type LiveOfferWire,
   liveParseControl,
   liveServerProofDigest,
+  CREDIT_BYTES,
+  liveCreditProofDigest,
 } from "./protocol.ts";
 import { LIVE_VERSION, type LiveSessionKind } from "./client_open.ts";
 import {
@@ -36,13 +44,14 @@ import {
   type LiveAuthorityLost,
   type LiveAuthorityGuard,
 } from "./authority.ts";
+import type { LiveDesc } from "../participant_runtime/api.ts";
 import { LiveTelemetryOwner } from "./telemetry.ts";
 import type { ClosedReceipt, LiveSessionManager } from "./manager.ts";
 
 const C = liveConstants();
 
 type ProviderPhase =
-  "offered" | "activating" | "active" | "draining" | "closing" | "closed";
+  "activating" | "active" | "draining" | "closing" | "closed";
 
 /** Provider host identity used to sign and address live messages. */
 export type LiveProviderIdentity = {
@@ -75,6 +84,8 @@ export type ProviderAuthorityPort = LiveAuthorityGuard;
 export type LiveProviderHost = {
   nats: NatsConnection;
   identity: LiveProviderIdentity;
+  /** Optional session-key signer for Live DATA digests only. */
+  signLiveData?: (digest: Uint8Array) => Uint8Array;
   sign: (digest: Uint8Array) => Promise<Uint8Array>;
   /** Retained own-provider authority; its digest is the current context. */
   ownGuard: ProviderAuthorityPort;
@@ -114,7 +125,6 @@ type ControlOutcome = {
   state: "activating" | "active" | "closed";
   terminal: LiveEnd | undefined;
   cleanup: "complete" | "incomplete" | null;
-  challenge: Challenge | undefined;
   startSource: boolean;
   deferCleanup: boolean;
 };
@@ -132,6 +142,11 @@ type PendingClose = {
 };
 
 class ProviderSessionRecord {
+  frameHeaders?: {
+    digest: string;
+    sessionKey: string;
+    headers: ReturnType<typeof natsHeaders>;
+  };
   readonly sessionId: string;
   readonly openId: string;
   readonly kind: LiveSessionKind;
@@ -141,7 +156,7 @@ class ProviderSessionRecord {
   consumer: LiveProviderCaller;
   readonly callerGuard: ProviderAuthorityPort;
   maxDataBodyBytes: number;
-  phase: ProviderPhase = "offered";
+  phase: ProviderPhase = "activating";
   readonly deadlines: LiveDeadlines;
   readonly timer: LiveTimer;
   challenge: Challenge | undefined;
@@ -156,6 +171,10 @@ class ProviderSessionRecord {
   terminal: LiveEnd | undefined;
   readonly abort = new AbortController();
   emitInFlight = false;
+  pendingLatest: Uint8Array | undefined;
+  latestDrain: Promise<void> | undefined;
+  readonly publishLimit: bigint;
+  skippedSinceYield = 0;
   closed = false;
   counted = false;
   lastControl: CachedOutcome | undefined;
@@ -173,6 +192,7 @@ class ProviderSessionRecord {
     sessionId: string,
     openId: string,
     kind: LiveSessionKind,
+    delivery: NonNullable<LiveDesc["delivery"]>,
     baseSubject: string,
     providerConnectionId: string,
     consumer: LiveProviderCaller,
@@ -183,12 +203,14 @@ class ProviderSessionRecord {
     this.sessionId = sessionId;
     this.openId = openId;
     this.kind = kind;
+    this.publishLimit = sampleWindows[delivery];
     this.baseSubject = baseSubject;
     this.consumer = consumer;
     this.callerGuard = callerGuard;
     this.dataSubject = liveDataSubject(
       providerConnectionId,
       consumer.connectionId,
+      openId,
       sessionId,
     );
     this.controlSubject = liveObserveSubject(
@@ -201,6 +223,9 @@ class ProviderSessionRecord {
     this.timer = new LiveTimer(clock, onDue);
     this.telemetry = new LiveTelemetryOwner(kind, "provider");
     this.telemetry.prepared();
+    this.telemetry.activating();
+    this.challenge = { id: liveGenerateNonce("challenge"), lastSentSeq: "0" };
+    this.deadlines.beginActivating(clock.nowMs(), this.challenge.id);
   }
 
   outstandingEmpty(): boolean {
@@ -222,8 +247,45 @@ class ProviderSessionRecord {
   }
 }
 
+const encoder = new TextEncoder();
+const nodeBuffer =
+  typeof process === "undefined"
+    ? undefined
+    : process.getBuiltinModule?.("node:buffer")?.Buffer;
+
+/**
+ * Encode one reading, or append ready readings to the single `first` so they
+ * share one JSON array and one proof. The sequence and trailer stay unset.
+ */
+function encodeData(parts: string[], first?: Uint8Array, total?: number) {
+  const json = first ? `,${parts.join(",")}]` : parts[0];
+  const encoded = nodeBuffer ? undefined : encoder.encode(json);
+  const body = new Uint8Array(
+    total ??
+      DATA_PREFIX_BYTES +
+        (encoded?.length ?? nodeBuffer!.byteLength(json)) +
+        DATA_TRAILER_BYTES,
+  );
+  let offset = DATA_PREFIX_BYTES;
+  body[0] = 0x44;
+  if (first) {
+    body[0] = 0x47;
+    body[offset++] = parts.length + 1;
+    body[offset++] = 0x5b;
+    body.set(first.subarray(DATA_PREFIX_BYTES, -DATA_TRAILER_BYTES), offset);
+    offset += first.length - DATA_PREFIX_BYTES - DATA_TRAILER_BYTES;
+  }
+  // Write UTF-8 directly into the publication's own buffer on Node.
+  if (encoded) body.set(encoded, offset);
+  else encoder.encodeInto(json, body.subarray(offset, -DATA_TRAILER_BYTES));
+  return body;
+}
+
 function jsonBytes(value: unknown): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify(value));
+  const json = JSON.stringify(value);
+  // Small Node buffers use the runtime pool. Each publication still owns
+  // distinct bytes while NATS drains the socket.
+  return nodeBuffer ? nodeBuffer.from(json) : encoder.encode(json);
 }
 
 /** Extract exactly one non-empty security header; duplicates are rejected. */
@@ -250,6 +312,7 @@ export class LiveProvider {
   readonly #sessions = new Map<string, ProviderSessionRecord>();
   readonly #routeTelemetry: LiveTelemetryOwner;
   #lane: Promise<void> = Promise.resolve();
+  #nextTurn?: Promise<void>;
   /** Per-route manager registrations, released when this provider is disposed. */
   readonly #providerRegistrations = new Map<string, () => void>();
 
@@ -383,6 +446,7 @@ export class LiveProvider {
     caller: LiveProviderCaller,
     startSource: (session: {
       emit: (value: unknown) => Promise<void>;
+      emitEncoded: (values: Iterable<string>) => Promise<void>;
       signal: AbortSignal;
       /**
        * The session's live caller-authority port, replaced in place on an
@@ -392,6 +456,7 @@ export class LiveProvider {
       callerAuthority: () => ProviderAuthorityPort;
     }) => Promise<void>,
     kind: LiveSessionKind = "standalone",
+    delivery: LiveDesc["delivery"] = "ordered",
   ): Promise<void> {
     // An opening without a reply destination cannot hand off an offer.
     if (!msg.reply) return;
@@ -432,6 +497,7 @@ export class LiveProvider {
         sessionId,
         open.openId,
         kind,
+        delivery,
         baseSubject,
         this.#host.identity.connectionId,
         caller,
@@ -448,11 +514,15 @@ export class LiveProvider {
     record.lastChallengeContextDigest = this.#ownDigest();
     record.maxDataBodyBytes = maxDataBodyBytes;
     record.startSource = () => {
-      if (record.sourceStarted || record.phase === "closed") return;
+      // A stop can fence the record while the authority check is pending.
+      if (
+        record.sourceStarted ||
+        record.phase !== "active" ||
+        record.abort.signal.aborted
+      )
+        return;
       record.sourceStarted = true;
-      record.phase = "active";
-      record.telemetry.active();
-      void this.#runSource(record, startSource);
+      void this.#runSource(record, startSource, delivery);
     };
     this.#sessions.set(sessionId, record);
     this.#ensureProviderRegistered(baseSubject);
@@ -538,8 +608,15 @@ export class LiveProvider {
     };
     try {
       await this.#withSessionLane(record, () =>
-        this.#publishSigned(msg.reply!.toString(), jsonBytes(offer)),
+        this.#publishSigned(
+          msg.reply!.toString(),
+          jsonBytes(offer),
+          open.receiveMaxPayloadBytes,
+        ),
       );
+      // The caller already subscribed for this opening. Only a signed pulse
+      // answering this challenge can release the source.
+      await this.#publishChallenge(record);
     } catch (cause) {
       // A failed handoff must enter owned teardown, never leave an untimed
       // record holding admission.
@@ -558,8 +635,10 @@ export class LiveProvider {
    * destination. No error is reflected before the safe-reply boundary.
    */
   async handleControl(
-    msg: Msg,
-    authenticate: (msg: Msg) => Promise<LiveProviderCaller | undefined>,
+    msg: LocalAuthorizationRequestMessage,
+    authenticate: (
+      msg: LocalAuthorizationRequestMessage,
+    ) => Promise<LiveProviderCaller | undefined>,
   ): Promise<void> {
     let deliveryLease: TransportLease | undefined;
     try {
@@ -569,6 +648,11 @@ export class LiveProvider {
       return;
     }
     try {
+      const wire = msg.data;
+      if (wire[0] === 0x43) {
+        await this.#handleCredit(msg);
+        return;
+      }
       if (!msg.reply || !msg.headers) return;
       const sessionKey = singletonHeader(msg.headers, "session-key");
       const contextDigest = singletonHeader(
@@ -596,7 +680,7 @@ export class LiveProvider {
         return;
       }
       const record = this.#sessions.get(control.sessionId);
-      if (!record) {
+      if (!record || record.closed) {
         // A wildcard control reaches every live provider on this connection. The
         // shared manager names the single authoritative provider for a session id
         // across its active and retained terminal receipt windows, so exactly one
@@ -614,45 +698,54 @@ export class LiveProvider {
           );
           return;
         }
-        // This provider owned the now-terminal session: acknowledge the bounded
-        // close from the retained receipt, and only for its original owner.
         const receipt = this.#host.manager.receipt(control.sessionId);
         if (
-          receipt &&
-          control.action === "close" &&
-          receipt.ownerConnectionId === caller.connectionId &&
-          receipt.ownerSessionKey === caller.sessionKey
+          !receipt ||
+          (control.action !== "close" && control.action !== "end-ack") ||
+          receipt.ownerConnectionId !== caller.connectionId ||
+          receipt.ownerSessionKey !== caller.sessionKey ||
+          msg.subject !==
+            liveObserveSubject(
+              receipt.baseSubject,
+              this.#host.identity.connectionId,
+              control.sessionId,
+            )
         ) {
-          await this.#publishReceiptAck(msg, control, receipt);
+          await this.#publishControlError(
+            msg,
+            control,
+            "session_not_found",
+            caller,
+          );
           return;
         }
-        await this.#publishControlError(
-          msg,
-          control,
-          "session_not_found",
-          caller,
-        );
-        return;
-      }
-      if (record.closed) {
-        const receipt = this.#host.manager.receipt(control.sessionId);
-        if (
-          receipt &&
-          control.action === "close" &&
-          receipt.ownerConnectionId === caller.connectionId &&
-          receipt.ownerSessionKey === caller.sessionKey
-        ) {
-          await this.#publishReceiptAck(msg, control, receipt);
-          return;
+        if (control.action === "end-ack") {
+          if (!receipt.endPublished) {
+            await this.#publishControlError(
+              msg,
+              control,
+              "invalid_request",
+              caller,
+            );
+            return;
+          }
+          if (
+            control.finalSeq !== receipt.finalSeq ||
+            control.receivedSeq !== receipt.finalSeq
+          ) {
+            await this.#publishControlError(
+              msg,
+              control,
+              "invalid_cursor",
+              caller,
+            );
+            return;
+          }
         }
-        await this.#publishControlError(
-          msg,
-          control,
-          "session_not_found",
-          caller,
-        );
+        await this.#publishReceiptAck(msg, control, receipt);
         return;
       }
+      if (msg.subject !== record.controlSubject) return;
       if (sessionKey !== record.consumer.sessionKey) {
         this.#routeTelemetry.rejection("foreign_identity");
         return;
@@ -687,10 +780,9 @@ export class LiveProvider {
         record.consumer = caller;
       }
       record.telemetry.frame("control", "receive");
-      const now = this.#clock.nowMs();
       const requestId = singletonHeader(msg.headers, "request-id") ?? "";
       const result = await this.#withSessionLane(record, async () =>
-        this.#applyControl(record, control, msg.data, now),
+        this.#applyControl(record, control, msg.data, this.#clock.nowMs()),
       );
       if (result.kind === "error") {
         const error = this.#controlErrorBody(
@@ -737,9 +829,6 @@ export class LiveProvider {
           ),
         );
         return;
-      }
-      if (outcome.challenge) {
-        await this.#publishChallenge(record);
       }
       if (outcome.startSource) {
         if (record.phase !== "active" || record.closed) return;
@@ -808,30 +897,12 @@ export class LiveProvider {
     nowMs: number,
   ): ControlOutcome | { code: string } {
     switch (control.action) {
-      case "activate": {
-        if (record.phase !== "offered") {
-          return { code: "stale_control" };
-        }
-        const challenge: Challenge = {
-          id: liveGenerateNonce("challenge"),
-          lastSentSeq: record.highestSent.toString(),
-        };
-        record.phase = "activating";
-        record.telemetry.activating();
-        record.challenge = challenge;
-        record.deadlines.beginActivating(nowMs, challenge.id);
-        this.#armTimer(record);
-        return {
-          state: "activating",
-          terminal: undefined,
-          cleanup: null,
-          challenge,
-          startSource: false,
-          deferCleanup: false,
-        };
-      }
       case "pulse": {
-        if (record.deadlines.outstandingChallenge() !== control.challengeId) {
+        if (
+          (record.phase !== "activating" && record.phase !== "active") ||
+          record.deadlines.evaluate(nowMs) === "reservation_expired" ||
+          record.deadlines.outstandingChallenge() !== control.challengeId
+        ) {
           return { code: "invalid_challenge" };
         }
         if (!this.#validateCredit(record, control)) {
@@ -852,23 +923,7 @@ export class LiveProvider {
           state: "active",
           terminal: undefined,
           cleanup: null,
-          challenge: undefined,
           startSource: activating && !record.sourceStarted,
-          deferCleanup: false,
-        };
-      }
-      case "ack": {
-        if (!this.#validateCredit(record, control)) {
-          return { code: "invalid_cursor" };
-        }
-        this.#applyCredit(record, control);
-        this.#armTimer(record);
-        return {
-          state: this.#stateFor(record),
-          terminal: undefined,
-          cleanup: null,
-          challenge: undefined,
-          startSource: false,
           deferCleanup: false,
         };
       }
@@ -884,7 +939,10 @@ export class LiveProvider {
             return { code: "invalid_request" };
           }
           const acked = control.receivedSeq ? BigInt(control.receivedSeq) : 0n;
-          if (acked !== record.highestSent) {
+          if (
+            acked !== record.highestSent ||
+            control.finalSeq !== control.receivedSeq
+          ) {
             return { code: "invalid_cursor" };
           }
         }
@@ -899,7 +957,6 @@ export class LiveProvider {
           state: "closed",
           terminal: record.terminal,
           cleanup: null,
-          challenge: undefined,
           startSource: false,
           deferCleanup: true,
         };
@@ -907,16 +964,6 @@ export class LiveProvider {
       default:
         return { code: "invalid_request" };
     }
-  }
-
-  #stateFor(record: ProviderSessionRecord): "activating" | "active" | "closed" {
-    if (record.phase === "closed" || record.phase === "closing") {
-      return "closed";
-    }
-    if (record.phase === "active" || record.phase === "draining") {
-      return "active";
-    }
-    return "activating";
   }
 
   #validateCredit(
@@ -929,11 +976,67 @@ export class LiveProvider {
   }
 
   #applyCredit(record: ProviderSessionRecord, control: LiveControlWire): void {
-    const received = control.receivedSeq ? BigInt(control.receivedSeq) : 0n;
-    const consumed = control.consumedSeq ? BigInt(control.consumedSeq) : 0n;
-    const advanced = consumed > record.highestConsumed;
+    this.#advance(
+      record,
+      control.receivedSeq ? BigInt(control.receivedSeq) : 0n,
+      control.consumedSeq ? BigInt(control.consumedSeq) : 0n,
+    );
+  }
+
+  /** Apply one cumulative credit. It needs no reply, sequence or retry. */
+  async #handleCredit(msg: LocalAuthorizationRequestMessage): Promise<void> {
+    const { data, subject } = msg;
+    const record = this.#sessions.get(
+      subject.slice(subject.lastIndexOf(".") + 1),
+    );
+    if (
+      !record ||
+      record.closed ||
+      record.phase !== "active" ||
+      subject !== record.controlSubject
+    )
+      return;
+    if (data.length !== CREDIT_BYTES || msg.headers || msg.reply) {
+      this.#routeTelemetry.rejection("invalid_protocol");
+      return;
+    }
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const received = view.getBigUint64(1);
+    const consumed = view.getBigUint64(9);
+    const contextDigest = base64urlEncode(data.subarray(17, 49));
+    const guard = record.callerGuard;
+    try {
+      guard.verifyProofDigest(
+        base64urlEncode(data.subarray(49)),
+        await liveCreditProofDigest(subject, data.subarray(0, 49)),
+      );
+      // Credit can carry an identity-preserving renewal of its signer.
+      if (contextDigest !== guard.contextDigest) {
+        const candidate = await guard.prepareReplacement(contextDigest);
+        if (guard.commitReplacement(candidate)) {
+          candidate.release();
+          throw new Error("caller authority is not current");
+        }
+        record.consumer = { ...record.consumer, contextDigest };
+      }
+      if (!guard.isCurrent() && (await guard.reconcile())) return;
+    } catch {
+      this.#routeTelemetry.rejection("invalid_signature");
+      return;
+    }
+    record.telemetry.frame("control", "receive");
+    this.#advance(record, received, consumed);
+    this.#armTimer(record);
+  }
+
+  #advance(
+    record: ProviderSessionRecord,
+    received: bigint,
+    consumed: bigint,
+  ): void {
+    const before = record.highestConsumed;
     if (record.flow.applyCredit(received, consumed)) return;
-    if (advanced) record.deadlines.noteStallReset(this.#clock.nowMs());
+    if (consumed > before) record.deadlines.noteStallReset(this.#clock.nowMs());
     if (record.outstandingEmpty()) record.deadlines.outstandingCleared();
   }
 
@@ -985,7 +1088,7 @@ export class LiveProvider {
   }
 
   async #publishControlError(
-    msg: Msg,
+    msg: LocalAuthorizationRequestMessage,
     control: LiveControlWire,
     code: string,
     _caller: LiveProviderCaller | undefined,
@@ -1022,7 +1125,7 @@ export class LiveProvider {
   }
 
   async #publishReceiptAck(
-    msg: Msg,
+    msg: LocalAuthorizationRequestMessage,
     control: LiveControlWire,
     receipt: ClosedReceipt,
   ): Promise<void> {
@@ -1035,8 +1138,14 @@ export class LiveProvider {
       requestId,
       action: control.action,
       state: "closed",
-      acceptedReceivedSeq: receipt.receivedSeq,
-      acceptedConsumedSeq: receipt.consumedSeq,
+      acceptedReceivedSeq:
+        control.action === "end-ack"
+          ? control.receivedSeq
+          : receipt.receivedSeq,
+      acceptedConsumedSeq:
+        control.action === "end-ack"
+          ? control.consumedSeq
+          : receipt.consumedSeq,
       terminal: {
         reason: receipt.reason,
         error: null,
@@ -1159,8 +1268,26 @@ export class LiveProvider {
     );
   }
 
-  async #publishSigned(subject: string, body: Uint8Array): Promise<void> {
+  async #publishSigned(
+    subject: string,
+    body: Uint8Array,
+    offerLimit?: number,
+  ): Promise<void> {
     const headers = await this.#liveHeaders(subject, body);
+    if (offerLimit !== undefined) {
+      let remaining =
+        Math.min(offerLimit, this.#host.nats.info?.max_payload ?? 0) -
+        body.length -
+        1024;
+      for (const [name, value] of this.#host.ownGuard.offerMaterial(
+        headers.get("authorization-context"),
+      )) {
+        if (value.length <= remaining) {
+          headers.append(name, value);
+          remaining -= value.length;
+        }
+      }
+    }
     this.#host.nats.publish(subject, body, { headers });
   }
 
@@ -1181,11 +1308,36 @@ export class LiveProvider {
   ): Promise<boolean> {
     if (this.#publicationBlocked(record, frameClass)) return false;
     try {
-      const headers = await this.#liveHeaders(record.dataSubject, body);
-      // Final transport admission after the awaited signature: the fence,
-      // phase, cancellation, or authority may have moved while signing.
-      if (this.#publicationBlocked(record, frameClass)) return false;
-      this.#host.nats.publish(record.dataSubject, body, { headers });
+      if (frameClass === "data") {
+        // Keep the context current across a credit wait. The signed subject
+        // already identifies the session. The transcript binds the digest too.
+        const context = this.#ownDigest();
+        if (!context) return false;
+        const input = body.subarray(0, -DATA_TRAILER_BYTES);
+        const signingDigest = await liveServerProofDigest(
+          context,
+          record.dataSubject,
+          input,
+          record,
+        );
+        const proof = this.#host.signLiveData
+          ? this.#host.signLiveData(signingDigest)
+          : await this.#host.sign(signingDigest);
+        const digest = base64urlDecode(context);
+        if (digest.length !== 32 || proof.length !== 64) return false;
+        body.set(digest, input.length);
+        body.set(proof, input.length + 32);
+        if (this.#publicationBlocked(record, frameClass)) return false;
+        this.#host.nats.publish(record.dataSubject, body);
+      } else {
+        const headers = await this.#liveHeaders(
+          record.dataSubject,
+          body,
+          record,
+        );
+        if (this.#publicationBlocked(record, frameClass)) return false;
+        this.#host.nats.publish(record.dataSubject, body, { headers });
+      }
       record.telemetry.frame(frameClass, "send");
       return true;
     } catch {
@@ -1206,7 +1358,11 @@ export class LiveProvider {
     );
   }
 
-  async #liveHeaders(subject: string, body: Uint8Array) {
+  async #liveHeaders(
+    subject: string,
+    body: Uint8Array,
+    record?: ProviderSessionRecord,
+  ) {
     const digest = this.#ownDigest();
     if (!digest) {
       throw new LiveStreamError(
@@ -1215,12 +1371,23 @@ export class LiveProvider {
       );
     }
     const proof = base64urlEncode(
-      await this.#host.sign(await liveServerProofDigest(digest, subject, body)),
+      await this.#host.sign(
+        await liveServerProofDigest(digest, subject, body, record),
+      ),
     );
+    const sessionKey = this.#host.identity.sessionKey;
+    const cached = record?.frameHeaders;
+    // Only publications on the session lane pass a record. NATS encodes
+    // headers synchronously during publish, before the lane is released.
+    if (cached?.digest === digest && cached.sessionKey === sessionKey) {
+      cached.headers.set("trellis-live-proof", proof);
+      return cached.headers;
+    }
     const headers = natsHeaders();
-    headers.set("authorization-context", digest);
-    headers.set("session-key", this.#host.identity.sessionKey);
-    headers.set("trellis-live-proof", proof);
+    headers.append("authorization-context", digest);
+    headers.append("session-key", sessionKey);
+    headers.append("trellis-live-proof", proof);
+    if (record) record.frameHeaders = { digest, sessionKey, headers };
     return headers;
   }
 
@@ -1239,19 +1406,25 @@ export class LiveProvider {
     record: ProviderSessionRecord,
     startSource: (session: {
       emit: (value: unknown) => Promise<void>;
+      emitEncoded: (values: Iterable<string>) => Promise<void>;
       signal: AbortSignal;
       callerAuthority: () => ProviderAuthorityPort;
     }) => Promise<void>,
+    delivery: NonNullable<LiveDesc["delivery"]>,
   ): Promise<void> {
     const running = (async () => {
       try {
         await startSource({
           signal: record.abort.signal,
-          emit: async (value) => {
-            await this.#emit(record, value);
-          },
+          emit: (value) =>
+            this.#emit(record, [JSON.stringify(value)], delivery),
+          emitEncoded: (values) => this.#emit(record, values, delivery),
           callerAuthority: () => record.callerGuard,
         });
+        // A normal end must follow the last replaceable snapshot, even
+        // if the source stopped while the reader was out of credit.
+        if (record.latestDrain) await record.latestDrain;
+        if (record.abort.signal.aborted || record.closed) return undefined;
         return new LiveEnd("complete");
       } catch (cause) {
         if (record.abort.signal.aborted || record.closed) {
@@ -1275,7 +1448,44 @@ export class LiveProvider {
     await this.#terminate(record, end);
   }
 
-  async #emit(record: ProviderSessionRecord, value: unknown): Promise<void> {
+  async #emit(
+    record: ProviderSessionRecord,
+    values: Iterable<string>,
+    delivery: NonNullable<LiveDesc["delivery"]>,
+  ): Promise<void> {
+    if (record.emitInFlight) {
+      throw new LiveStreamError(
+        "concurrent_emit",
+        "a live emit is already in flight",
+      );
+    }
+    record.emitInFlight = true;
+    try {
+      const ready = values[Symbol.iterator]();
+      let next = ready.next();
+      while (!next.done) {
+        const deferred = await this.#emitValue(
+          record,
+          next.value,
+          delivery,
+          ready,
+        );
+        next =
+          deferred === undefined
+            ? ready.next()
+            : { done: false, value: deferred };
+      }
+    } finally {
+      record.emitInFlight = false;
+    }
+  }
+
+  async #emitValue(
+    record: ProviderSessionRecord,
+    json: string,
+    delivery: NonNullable<LiveDesc["delivery"]>,
+    ready: Iterator<string>,
+  ): Promise<string | undefined> {
     if (
       record.closed ||
       record.phase === "closing" ||
@@ -1283,8 +1493,12 @@ export class LiveProvider {
     ) {
       throw new LiveStreamError("closed", "live session is closed");
     }
-    const ownLost = await this.#ownAuthorityLost();
-    const callerLost = await record.callerGuard.reconcile();
+    const ownLost = this.#host.ownGuard.isCurrent()
+      ? undefined
+      : await this.#ownAuthorityLost();
+    const callerLost = record.callerGuard.isCurrent()
+      ? undefined
+      : await record.callerGuard.reconcile();
     if (ownLost || callerLost) {
       await this.#terminate(
         record,
@@ -1292,44 +1506,59 @@ export class LiveProvider {
       );
       throw new LiveStreamError("closed", "live session is closed");
     }
-    if (record.emitInFlight) {
-      throw new LiveStreamError(
-        "concurrent_emit",
-        "a live emit is already in flight",
-      );
-    }
     const maxDataBodyBytes = record.maxDataBodyBytes;
-    const seq = record.flow.nextFrameSeq();
-    if (seq === undefined) {
-      throw new LiveStreamError(
-        "resource_exhausted",
-        "live sequence exhausted",
-      );
-    }
-    const body = jsonBytes({
-      format: LIVE_VERSION,
-      type: "data",
-      sessionId: record.sessionId,
-      seq: seq.toString(),
-      value,
-    });
-    if (
-      record.flow.validateFrameSlot(body.length, maxDataBodyBytes) ===
-      "payload_too_large"
-    ) {
-      throw new LiveStreamError(
-        "payload_too_large",
-        "live data frame exceeds the negotiated body limit",
-      );
-    }
-    record.emitInFlight = true;
-    record.telemetry.buffered(body.length);
+    let stagedBytes = 0;
     try {
-      // Wait for credit through an owned notification, not a zero-delay spin.
-      while (
-        record.flow.validateFrameSlot(body.length, maxDataBodyBytes) ===
-        "window_full"
+      const body = encodeData([json]);
+      let slot = record.flow.validateFrameSlot(body.length, maxDataBodyBytes);
+      if (slot === "payload_too_large") {
+        throw new LiveStreamError(
+          "payload_too_large",
+          "live data frame exceeds the negotiated body limit",
+        );
+      }
+      // A claimed snapshot owns the next handoff until publication.
+      if (record.latestDrain && !record.pendingLatest) {
+        await record.latestDrain;
+        if (record.abort.signal.aborted) {
+          throw new LiveStreamError("cancelled", "live session was cancelled");
+        }
+        slot = record.flow.validateFrameSlot(body.length, maxDataBodyBytes);
+      }
+      if (
+        delivery !== "ordered" &&
+        (record.pendingLatest ||
+          slot === "window_full" ||
+          record.highestSent - record.highestConsumed >= record.publishLimit)
       ) {
+        if (delivery === "latest") {
+          record.telemetry.buffered(
+            body.length - (record.pendingLatest?.length ?? 0),
+          );
+          record.pendingLatest = body;
+          if (!record.latestDrain) {
+            record.latestDrain = this.#drainLatest(record);
+          } else if (
+            slot !== "window_full" &&
+            record.highestSent - record.highestConsumed < record.publishLimit
+          ) {
+            record.wakeCredit();
+          }
+        }
+        // Even a fully synchronous source must let credit and cancellation run.
+        if (++record.skippedSinceYield === 32) {
+          record.skippedSinceYield = 0;
+          await new Promise<void>((resolve) => {
+            if (typeof setImmediate === "function") setImmediate(resolve);
+            else setTimeout(resolve, 0);
+          });
+        }
+        return;
+      }
+      stagedBytes = body.length;
+      record.telemetry.buffered(stagedBytes);
+      // Wait for credit through an owned notification, not a zero-delay spin.
+      while (slot === "window_full") {
         if (record.abort.signal.aborted || record.closed) {
           throw new LiveStreamError("cancelled", "live session was cancelled");
         }
@@ -1337,27 +1566,158 @@ export class LiveProvider {
         if (record.abort.signal.aborted || record.closed) {
           throw new LiveStreamError("cancelled", "live session was cancelled");
         }
+        slot = record.flow.validateFrameSlot(body.length, maxDataBodyBytes);
       }
-      await this.#withSessionLane(record, async () => {
-        const published = await this.#tryPublishFrame(record, body, "data");
-        if (!published) {
+      return await this.#sendData(
+        record,
+        body,
+        delivery === "ordered" && record.kind === "standalone"
+          ? ready
+          : undefined,
+      );
+    } finally {
+      // Serialization can fail before the frame has entered the window.
+      if (stagedBytes) record.telemetry.buffered(-stagedBytes);
+    }
+  }
+
+  // A single waiter also handles a quiet source. Returning credit alone
+  // must deliver the final snapshot without requiring a subsequent emit.
+  async #drainLatest(record: ProviderSessionRecord): Promise<void> {
+    try {
+      while (record.pendingLatest && !record.abort.signal.aborted) {
+        const body = record.pendingLatest;
+        if (
+          record.highestSent - record.highestConsumed >= record.publishLimit ||
+          record.flow.validateFrameSlot(
+            body.length,
+            record.maxDataBodyBytes,
+          ) === "window_full"
+        ) {
+          await record.flow.waitCredit();
+          continue;
+        }
+        record.pendingLatest = undefined;
+        try {
+          await this.#sendData(record, body);
+        } finally {
+          record.telemetry.buffered(-body.length);
+        }
+      }
+    } catch (cause) {
+      if (!record.abort.signal.aborted) {
+        void this.#terminate(
+          record,
+          new LiveEnd(
+            "source_error",
+            cause instanceof LiveStreamError
+              ? cause
+              : new LiveStreamError("source_failed", "live publication failed"),
+          ),
+        );
+      }
+    } finally {
+      if (record.pendingLatest) {
+        record.telemetry.buffered(-record.pendingLatest.length);
+        record.pendingLatest = undefined;
+      }
+      record.latestDrain = undefined;
+    }
+  }
+
+  async #sendData(
+    record: ProviderSessionRecord,
+    body: Uint8Array,
+    ready?: Iterator<string>,
+  ): Promise<string | undefined> {
+    const seq = record.flow.nextFrameSeq();
+    if (seq === undefined) {
+      throw new LiveStreamError(
+        "resource_exhausted",
+        "live sequence exhausted",
+      );
+    }
+    let deferred: string | undefined;
+    let count = 1;
+    let extraBytes = 0;
+    await this.#withSessionLane(record, async () => {
+      // Take only ready readings that fit now. Never wait to fill a group.
+      if (ready && seq > 1n) {
+        const slots = Math.min(
+          MAX_GROUP,
+          C.windowFrames - Number(record.highestSent - record.highestConsumed),
+        );
+        const limit = Math.min(
+          MAX_GROUP_BYTES,
+          record.maxDataBodyBytes,
+          C.windowBytes - record.flow.outstandingBytes,
+        );
+        const parts: string[] = [];
+        // A group adds a count, two brackets and a comma per extra reading.
+        let total = body.length + 3;
+        while (
+          count < slots &&
+          total < limit &&
+          seq + BigInt(count) < 1n << 64n
+        ) {
+          const next = ready.next();
+          if (next.done) break;
+          const bytes = nodeBuffer
+            ? nodeBuffer.byteLength(next.value)
+            : encoder.encode(next.value).length;
+          if (total + 1 + bytes > limit) {
+            deferred = next.value;
+            break;
+          }
+          parts.push(next.value);
+          total += 1 + bytes;
+          count++;
+        }
+        if (count > 1) {
+          extraBytes = total - body.length;
+          body = encodeData(parts, body, total);
+        }
+      }
+      new DataView(body.buffer).setBigUint64(1, seq);
+      if (extraBytes) record.telemetry.buffered(extraBytes);
+      try {
+        if (!(await this.#tryPublishFrame(record, body, "data"))) {
           throw new LiveStreamError("source_failed", "live publication failed");
         }
-        // Keep successful handoff and watermark commit indivisible to controls.
-        const error = record.flow.commitFrame(seq, body.length);
-        if (error) {
-          throw new LiveStreamError(
-            "source_failed",
-            `live handoff accounting failed: ${error}`,
-          );
-        }
+      } finally {
+        if (extraBytes) record.telemetry.buffered(-extraBytes);
+      }
+      // Keep successful handoff and watermark commit indivisible to controls.
+      const error = record.flow.commitGroup(seq, count, body.length);
+      if (error) {
+        throw new LiveStreamError(
+          "source_failed",
+          `live handoff accounting failed: ${error}`,
+        );
+      }
+      // Only the first outstanding frame starts a stall deadline.
+      // Credit can clear it as soon as we release the session lane.
+      if (record.highestConsumed === seq - 1n) {
+        record.deadlines.dataAdmitted(this.#clock.nowMs());
+        this.#armTimer(record);
+      }
+    });
+    // Release the session lane before yielding. Watches ready in the same
+    // turn share one callback, so NATS can flush their writes together.
+    // The first item still yields immediately, even for a lone reader.
+    if (
+      typeof setImmediate === "function" &&
+      (seq === 1n || (seq - 1n) / 8n !== record.highestSent / 8n)
+    ) {
+      this.#nextTurn ??= new Promise<void>((resolve) => {
+        setImmediate(() => {
+          this.#nextTurn = undefined;
+          resolve();
+        });
       });
-      record.deadlines.dataAdmitted(this.#clock.nowMs());
-      this.#armTimer(record);
-    } finally {
-      record.telemetry.buffered(-body.length);
-      record.emitInFlight = false;
+      await this.#nextTurn;
     }
+    return deferred;
   }
 
   async #publishEnd(
@@ -1433,6 +1793,7 @@ export class LiveProvider {
       ownerSessionKey: record.consumer.sessionKey,
       baseSubject: record.baseSubject,
       reason: committed.reason,
+      endPublished: record.endPublished,
       cleanup: record.cleanupState === "complete" ? "complete" : "incomplete",
       finalSeq: record.highestSent.toString(),
       receivedSeq: record.highestReceived.toString(),
@@ -1511,7 +1872,6 @@ export class LiveProvider {
         state: "closed",
         terminal: record.lastControl?.outcome.terminal,
         cleanup: record.cleanupState === "unknown" ? null : record.cleanupState,
-        challenge: undefined,
         startSource: false,
         deferCleanup: false,
       };

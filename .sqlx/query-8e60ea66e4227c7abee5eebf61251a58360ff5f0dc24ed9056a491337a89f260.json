@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH existing AS (\n            SELECT source_id FROM trellis_events.event_sources\n            WHERE tenant_id = $1 AND fingerprint = $2\n        ), created AS (\n            INSERT INTO trellis_events.event_sources (\n                tenant_id, fingerprint, subject, owner_contract_id, owner_event_name,\n                publisher_kind, publisher_deployment_id, publisher_instance_id,\n                publisher_participant_id, publisher_principal_id, publisher_connection_id,\n                publisher_login_session_id, authorization_context_digest\n            )\n            SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13\n            WHERE NOT EXISTS (SELECT FROM existing)\n              AND NOT EXISTS (SELECT FROM trellis_events.events\n                              WHERE tenant_id = $1 AND stream_sequence = $14)\n            RETURNING source_id\n        )\n        INSERT INTO trellis_events.events (\n            tenant_id, source_id, stream_sequence, event_id, event_time, event_time_ns,\n            resolution, verification_status, trace_id, traceparent,\n            payload_size_bytes, message_digest, header_count, projected_at_ns\n        )\n        SELECT $1, source_id, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25\n        FROM (SELECT * FROM existing UNION ALL SELECT * FROM created) AS sources\n        ON CONFLICT (tenant_id, stream_sequence) DO NOTHING\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bytea",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Bytea",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8e60ea66e4227c7abee5eebf61251a58360ff5f0dc24ed9056a491337a89f260"
+}

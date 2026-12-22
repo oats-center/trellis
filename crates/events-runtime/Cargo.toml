@@ -26,6 +26,7 @@ trellis-protocol.workspace = true
 trellis-runtime-apis = { path = "../runtime-apis", version = "0.106.0-rc.4" }
 
 [dev-dependencies]
+runtime-trellis = { path = "../../integration/fixtures/runtime/crates/runtime-trellis" }
 tempfile.workspace = true
 trellis-testkit = { path = "../trellis-testkit" }
 trellis-local-nats = { path = "../local-nats" }

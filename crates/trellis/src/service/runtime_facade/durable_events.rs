@@ -288,7 +288,7 @@ where
         }
         let events = tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),
-            lease.nats().subscribe(subject.clone()),
+            crate::client::broadcast::EventInbox::subscribe(lease.nats(), &subject),
         )
         .await
         .map_err(|_| TrellisClientError::Timeout)?
@@ -313,6 +313,7 @@ where
                 crate::retry::Backoff::new(Duration::from_millis(250), Duration::from_secs(10));
             let mut log_limit = crate::retry::LogLimit::default();
             let mut reattaching = false;
+            let mut history = crate::client::broadcast::BroadcastHistory::default();
 
             loop {
                 if generations.terminal().is_some() {
@@ -407,7 +408,7 @@ where
                     let subscribed = async {
                         let events = tokio::time::timeout(
                             deadline.saturating_duration_since(Instant::now()),
-                            lease.nats().subscribe(subject.clone()),
+                            crate::client::broadcast::EventInbox::subscribe(lease.nats(), &subject),
                         )
                         .await
                         .map_err(|_| TrellisClientError::Timeout)?
@@ -476,7 +477,7 @@ where
                     continue;
                 }
 
-                let message = tokio::select! {
+                let mut message = tokio::select! {
                     message = events.next() => match message {
                         Some(message) => message,
                         None => {
@@ -508,15 +509,8 @@ where
                     vec![crate::telemetry::KeyValue::new("trellis.route", route)],
                     "cancelled",
                 );
-                let publisher = match event_auth
-                    .verify_event(
-                        message.subject.as_ref(),
-                        &message.payload,
-                        message.headers.as_ref(),
-                        &event_api_id,
-                        &publish_action,
-                        None,
-                    )
+                let publisher = match history
+                    .verify(event_auth, &mut message, &event_api_id, &publish_action)
                     .await
                 {
                     Ok(publisher) => publisher,
@@ -525,11 +519,9 @@ where
                             crate::service::EventVerificationFailure::Retryable(_) => "unavailable",
                             crate::service::EventVerificationFailure::Rejected(_) => "invalid",
                         });
-                        tracing::warn!(
-                            subject = %message.subject,
-                            error = %error.message(),
-                            "Event auth validation failed"
-                        );
+                        if let Some(held) = log_limit.admit() {
+                            tracing::warn!(subject=%message.subject,error=%error.message(),held,"Event auth validation failed");
+                        }
                         continue;
                     }
                 };
@@ -958,6 +950,7 @@ pub(super) async fn run_durable_event_pull_loop(
         return Ok(());
     }
     let mut replay = false;
+    let mut probe_original = false;
     let mut original_consumer_opened = false;
     // Initial 100 ms backoff preserves fast transient recovery and caps at 30 s.
     let mut retry_backoff = crate::retry::Backoff::new(
@@ -995,7 +988,11 @@ pub(super) async fn run_durable_event_pull_loop(
             return Ok(());
         }
         let is_replay = replay;
+        // Alternate when both cursors are busy. After draining replay,
+        // park only on originals, never on the empty replay cursor.
+        let skip_empty = is_replay || probe_original;
         replay = !replay;
+        probe_original = false;
         let (messages, auth) = match async {
             let lease = client
                 .acquire_transport(&[], &[], client.transport_deadline())
@@ -1015,6 +1012,7 @@ pub(super) async fn run_durable_event_pull_loop(
                     },
                     None,
                     Some(1),
+                    skip_empty,
                 )
                 .await?;
             Ok::<_, TrellisClientError>((messages, verifier))
@@ -1066,6 +1064,7 @@ pub(super) async fn run_durable_event_pull_loop(
             };
             let message = match result {
                 Ok(message) => {
+                    probe_original = is_replay;
                     retry_backoff.succeeded();
                     if retry_log_limit.recovered() {
                         tracing::info!(

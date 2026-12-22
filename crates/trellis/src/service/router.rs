@@ -99,6 +99,8 @@ async fn accepted_generation(
 pub struct RequestContext {
     /// Presented request transcript, untrusted until `verified_request` is available.
     pub session_request: Option<trellis_protocol::SessionRequest>,
+    /// Untrusted signed record, checked against the request digest by the authority owner.
+    pub(crate) live_authority: Option<Bytes>,
     /// Shared verified opening retained across dispatch and reply publication.
     pub(crate) verified_opening: VerifiedOpening,
     /// Whether this handler invocation reclaimed previously accepted work.
@@ -851,7 +853,9 @@ impl Router {
                                     )
                                 })) {
                                     Ok(stream) => live_router::source_from_handler::<D::Event, S>(
-                                        stream, failure,
+                                        stream,
+                                        failure,
+                                        D::DELIVERY,
                                     ),
                                     Err(panic) => {
                                         let end = failure.log(&format!(

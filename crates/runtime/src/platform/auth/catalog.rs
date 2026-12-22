@@ -81,7 +81,7 @@ pub(super) fn action_identity(selection: &ActionSelection) -> Vec<CatalogActionI
     let kind = match selection.action.kind {
         ActionKind::Rpc => ApiSurfaceKind::Rpc,
         ActionKind::Operation => ApiSurfaceKind::Operation,
-        ActionKind::Event => ApiSurfaceKind::Event,
+        ActionKind::Event | ActionKind::Broadcast => ApiSurfaceKind::Event,
         ActionKind::Live => ApiSurfaceKind::Live,
     };
     let directions = match selection.direction {
@@ -703,7 +703,7 @@ impl PostgresAuthorizationStore {
             let directions = match action.kind {
                 ActionKind::Rpc => vec![InteractionDirection::Call],
                 ActionKind::Operation => vec![InteractionDirection::Invoke],
-                ActionKind::Event => vec![
+                ActionKind::Event | ActionKind::Broadcast => vec![
                     InteractionDirection::Publish,
                     InteractionDirection::Subscribe,
                 ],

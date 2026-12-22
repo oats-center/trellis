@@ -174,7 +174,9 @@ naming the review link or, without a Console, the CLI command that shows it.
 computed per heartbeat) and `add(name, || async { ServiceHealthCheck::ok() })`,
 whose returned registration's `remove()` drops the check. A check returns
 `ServiceHealthCheck::ok()`, `::degraded(summary)` or `::failed(error)`. A device's connected
-client has the same `health()`.
+client has the same `health()`. Set the reporting interval in milliseconds with
+`DeviceConnectOptions::with_health_heartbeat_interval_ms` or
+`ServiceConnectOptions::with_health_heartbeat_interval_ms`.
 
 Register generated providers before `service.run().await`. The service lifecycle
 supervises its request host and workers. `run()` handles SIGTERM and Ctrl-C with
@@ -283,6 +285,13 @@ Rust schema-validation issue paths use JSON Pointer: an empty path is the root,
 `/` is an empty-name property, and property names escape `~` as `~0` and `/` as
 `~1`, including missing required fields.
 
+### Broadcasts
+
+For a Broadcast named `Position`, use the generated API client on each side.
+Call `client.publish_position(&reading).await?` to send or
+`client.subscribe_position().await?` to open the stream of typed results.
+Read it with `StreamExt::next` and drop the stream to stop listening.
+
 ### Events
 
 Owned event publication uses generated publishers. Durable handlers use declared
@@ -294,6 +303,17 @@ in its group. Shared pull-loop failures are reported by the service lifecycle,
 and unmatched messages are not acknowledged as completed work.
 
 ### Live
+
+For per-key replacement use `trellis_rs::latest_by(source, capacity,
+|position| position.vehicle.clone())` with a stream of results and a
+`std::num::NonZeroUsize` capacity. The adapter starts a Tokio task. Pin the
+output before iterating and drop it to cancel the task.
+
+A generated Live provider returns a stream of results. For ordered Live the
+SDK polls for additional ready values without waiting. Return Pending when
+the next reading is unavailable and keep each poll short. Under latest or
+best-effort delivery the runtime may keep polling while the reader is behind.
+Pace an open-ended source at the instrument's rate and honor cancellation.
 
 A raw `LiveSubscription<T>` is single-shot and ends on transient failures such
 as `PeerLost`, `Disconnected`, `SetupTimeout`, or `BindingChanged`. For
@@ -382,7 +402,9 @@ observation, inner None means unwritten or deleted. Use
 `observation.close().await?` and `observation.closed().await`; drop also closes.
 
 `StoreResourceHandle::list_page` and file metadata listing use the shared keyset
-pagination. Store readers and writers support bounded streaming through
+pagination. On the native backend, `metadata(key)` looks up the stored size and
+digest without reading the body. Read through EOF to verify the payload.
+Store readers and writers support bounded streaming through
 `write_from` and `read_into`. Reader drop starts owned cleanup on the creating
 Tokio runtime, including cross-thread drops; cleanup retains the generation
 lease. Whole-buffer helpers consume the same reader but retain the entire
@@ -463,7 +485,9 @@ Generated Operation references upload bytes with `upload(body)` or stream with
 `transfer_from(reader)` without a caller-supplied size or hash. Trellis counts
 and hashes bytes while sending and verifies size and SHA-256 on receipt.
 Download destination writes and upload backend-reader consumption release
-credit. Backend uploads pipeline bounded writes but await required
+credit. If Live starts during a transfer, the sender reduces the size of new
+frames and waits for outstanding bytes to drain within its local limit. This
+leaves the original grant intact. Backend uploads pipeline bounded writes but await required
 acknowledgements and metadata commit before success. Cancellation before commit
 aborts staging; after commit it cannot undo the committed object. Cancel an
 upload with `upload_from_with_cancel(reader, &TransferCancellation)`: it returns
@@ -474,6 +498,9 @@ A `stream;` Operation handler takes the caller's live bytes with
 `operation.take_upload_stream()` (an `AsyncRead`, returned once). End of file
 means verified size/digest and recorded delivery, after which
 `operation.upload()` returns the metadata; a failed transfer is a read error.
+For owned bytes, `stream.next_chunk().await?` yields `Some(bytes::Bytes)`
+without copying, or `None` at verified completion. Taking a chunk releases
+credit. Bound any queue of chunks retained by the handler.
 Serve generated downloads with
 `context.plan_stream_download_transfer(id, expires_at, info)` and
 `context.handle().spawn_stream_download_endpoint(plan, reader)`; `info` declares

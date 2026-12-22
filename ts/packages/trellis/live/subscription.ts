@@ -1,7 +1,8 @@
 // Consumer-side live subscription core and public owned handle.
 
 import { AsyncResult, UnexpectedError } from "@oatscenter/result";
-import { liveConstants } from "../auth/protocol_wasm.ts";
+import type { LiveDesc } from "../participant_runtime/api.ts";
+import { liveConstants, sampleWindows } from "./protocol.ts";
 import {
   LiveCancellation,
   type LiveCloseReceipt,
@@ -12,11 +13,22 @@ import { type LiveTelemetryKind, LiveTelemetryOwner } from "./telemetry.ts";
 
 const C = liveConstants();
 
-/** One verified and admitted application item. */
-export type Admitted<T> = { value: T; encodedLen: number };
+/** One verified application item. */
+export type Admitted<T> = {
+  value: T;
+  encodedLen: number;
+};
 
-/** One ordered receive slot: an application value or a filtered marker. */
-type Slot<T> = { kind: "value"; item: Admitted<T> } | { kind: "filtered" };
+/**
+ * One verified publication in sequence order. An undefined member was filtered
+ * or superseded. The byte charge is released after its last member is read.
+ */
+type Slot<T> = {
+  values: (T | undefined)[];
+  next: number;
+  charge: number;
+  superseded: boolean;
+};
 
 /** Consumer-visible session phase. */
 export type ConsumerPhase =
@@ -37,8 +49,8 @@ export type { LiveCloseReceipt };
  * Queue and cursors for one consumer session.
  *
  * The queue is the single bounded ingress; count and encoded bytes stay within
- * the negotiated window. Cursors are monotonic `bigint` values, never JS
- * numbers, so they cannot wrap at 65,535.
+ * the negotiated window. Local counters are safe integers and leave as `bigint`
+ * wire cursors, so they cannot wrap at 65,535.
  */
 export class ConsumerCore<T> {
   readonly sessionId: string;
@@ -46,19 +58,35 @@ export class ConsumerCore<T> {
   readonly #started = Promise.withResolvers<void>();
   #slots: Slot<T>[] = [];
   #queuedBytes = 0;
+  #supersededBytes = 0;
   #end: LiveEnd | undefined;
   #pendingEnd: LiveEnd | undefined;
-  #consumed = 0n;
-  #received = 0n;
+  #consumed = 0;
+  #received = 0;
+  #released = 0;
   #phase: ConsumerPhase = "prepared";
   #cancelled = false;
   #errorReported = false;
   #waiter: (() => void) | undefined;
-  #creditWaiter: (() => void) | undefined;
+  /** Wake the owning pump after an actual handoff or filtered release. */
+  onConsumption?: () => void;
+  /** First consumed cursor for which the waiting pump has work to do. */
+  wakeAt = 0;
+  /** Released byte total for which the waiting pump has work to do. */
+  wakeAtBytes = Infinity;
   readonly #endWaiters: Array<(end: LiveEnd) => void> = [];
   readonly #telemetry: LiveTelemetryOwner;
 
-  constructor(sessionId: string, kind: LiveTelemetryKind) {
+  readonly sampleWindow: bigint;
+  readonly coalesce: boolean;
+
+  constructor(
+    sessionId: string,
+    kind: LiveTelemetryKind,
+    delivery: LiveDesc["delivery"] = "ordered",
+  ) {
+    this.sampleWindow = sampleWindows[delivery];
+    this.coalesce = delivery === "latest";
     this.sessionId = sessionId;
     this.#telemetry = new LiveTelemetryOwner(kind, "consumer");
   }
@@ -129,15 +157,7 @@ export class ConsumerCore<T> {
 
   /** Admit one verified application item within the wire window. */
   admit(item: Admitted<T>): boolean {
-    if (this.#slots.length + 1 > C.windowFrames) return false;
-    if (this.#queuedBytes + item.encodedLen > C.windowBytes) return false;
-    this.#slots.push({ kind: "value", item });
-    this.#queuedBytes += item.encodedLen;
-    this.#received += 1n;
-    this.#telemetry.buffered(item.encodedLen);
-    this.wake();
-    this.wakeCredit();
-    return true;
+    return this.admitGroup([item.value], item.encodedLen);
   }
 
   /**
@@ -148,10 +168,35 @@ export class ConsumerCore<T> {
    * cannot admit the marker.
    */
   releaseFiltered(): boolean {
-    if (this.#slots.length + 1 > C.windowFrames) return false;
-    this.#slots.push({ kind: "filtered" });
-    this.#received += 1n;
-    this.wakeCredit();
+    return this.admitGroup([undefined], 0);
+  }
+
+  /**
+   * Admit the readings of one verified publication under its single charge.
+   *
+   * Returns `false` when the bounded window cannot hold it.
+   */
+  admitGroup(values: (T | undefined)[], charge: number): boolean {
+    if (this.#received - this.#consumed + values.length > C.windowFrames)
+      return false;
+    if (this.#queuedBytes + this.#supersededBytes + charge > C.windowBytes)
+      return false;
+    let delta = charge;
+    if (this.coalesce) {
+      // Release only the superseded payload. Its sequence remains charged
+      // until the reader takes the newest verified snapshot.
+      const last = this.#slots.at(-1);
+      if (last && !last.superseded && values[0] !== undefined) {
+        delta -= last.charge;
+        this.#supersededBytes += last.charge;
+        last.values = [undefined];
+        last.superseded = true;
+      }
+    }
+    this.#slots.push({ values, next: 0, charge, superseded: false });
+    this.#queuedBytes += delta;
+    this.#received += values.length;
+    if (delta) this.#telemetry.buffered(delta);
     this.wake();
     return true;
   }
@@ -164,36 +209,60 @@ export class ConsumerCore<T> {
    * Take the next application item, advancing the contiguous consumed prefix
    * across any filtered slots in front of it.
    */
-  consume(): Admitted<T> | undefined {
-    while (true) {
-      const slot = this.#slots.shift();
-      if (!slot) return undefined;
-      if (slot.kind === "filtered") {
-        this.#consumed += 1n;
-        this.wakeCredit();
-        continue;
+  consume(): { value: T } | undefined {
+    const taken = this.consumeReady(1);
+    return taken.length ? { value: taken[0] } : undefined;
+  }
+
+  /**
+   * Take up to `limit` readings of the first publication holding one, and
+   * advance the contiguous consumed prefix past them and any filtered slots
+   * on both sides. Never advance past another unread value.
+   */
+  consumeReady(limit: number): T[] {
+    const taken: T[] = [];
+    let slot: Slot<T> | undefined;
+    let from: Slot<T> | undefined;
+    const before = this.#consumed;
+    outer: while ((slot = this.#slots[0])) {
+      while (slot.next < slot.values.length) {
+        const value = slot.values[slot.next];
+        if (value !== undefined) {
+          if (taken.length === limit || (from && from !== slot)) break outer;
+          from = slot;
+          taken.push(value);
+          slot.values[slot.next] = undefined;
+        }
+        slot.next++;
+        this.#consumed++;
       }
-      this.#queuedBytes -= slot.item.encodedLen;
-      this.#telemetry.buffered(-slot.item.encodedLen);
-      this.#consumed += 1n;
-      // Filtered markers queued behind this value need no application
-      // handoff, so the contiguous consumed prefix may advance across them
-      // immediately (G09: value 1 + filtered 2 reports consumed 2).
-      while (this.#slots[0]?.kind === "filtered") {
-        this.#slots.shift();
-        this.#consumed += 1n;
+      this.#slots.shift();
+      this.#released += slot.charge;
+      if (slot.superseded) this.#supersededBytes -= slot.charge;
+      else if (slot.charge) {
+        this.#queuedBytes -= slot.charge;
+        this.#telemetry.buffered(-slot.charge);
       }
-      this.wakeCredit();
-      return slot.item;
     }
+    if (
+      this.#consumed > before &&
+      (this.#consumed >= this.wakeAt || this.#released >= this.wakeAtBytes)
+    )
+      this.onConsumption?.();
+    return taken;
   }
 
   consumedSeq(): bigint {
-    return this.#consumed;
+    return BigInt(this.#consumed);
+  }
+
+  /** Cumulative byte charge of completely consumed publications. */
+  releasedBytes(): number {
+    return this.#released;
   }
 
   receivedSeq(): bigint {
-    return this.#received;
+    return BigInt(this.#received);
   }
 
   queuedBytes(): number {
@@ -240,6 +309,7 @@ export class ConsumerCore<T> {
 
   discardQueue(): void {
     this.#slots = [];
+    this.#supersededBytes = 0;
     if (this.#queuedBytes > 0) {
       this.#telemetry.buffered(-this.#queuedBytes);
     }
@@ -297,20 +367,6 @@ export class ConsumerCore<T> {
   setWaiter(waiter: () => void): void {
     this.#waiter = waiter;
   }
-
-  /** Wake the control pump when consumption advances. */
-  wakeCredit(): void {
-    const waiter = this.#creditWaiter;
-    this.#creditWaiter = undefined;
-    waiter?.();
-  }
-
-  /** Wait for the next consumption advance. */
-  waitCredit(): Promise<void> {
-    return new Promise((resolve) => {
-      this.#creditWaiter = resolve;
-    });
-  }
 }
 
 /**
@@ -360,7 +416,10 @@ export class LiveSubscription<T> implements AsyncIterableIterator<T> {
     this.#permit = undefined;
   }
 
-  /** The terminal outcome; resolves once and never rejects. */
+  /**
+   * Resolves once and never rejects. Normal completion follows the last
+   * reading and verified END. Call `close()` to await remote cleanup as well.
+   */
   get closed(): Promise<LiveEnd> {
     return this.#closed.promise;
   }
@@ -378,7 +437,37 @@ export class LiveSubscription<T> implements AsyncIterableIterator<T> {
     return this;
   }
 
-  async next(): Promise<IteratorResult<T>> {
+  next(): Promise<IteratorResult<T>> {
+    return this.#take(() => this.#core.consume());
+  }
+
+  /**
+   * Read the same observation in ready batches instead of one at a time.
+   *
+   * Each batch holds the next one or more readings that already arrived
+   * together, in order; it never waits for more. The batches share this
+   * subscription's single reader, so use one form of iteration at a time.
+   * Taking a batch counts all of its readings as read for flow control.
+   */
+  batches(): AsyncIterableIterator<T[]> {
+    const iterator: AsyncIterableIterator<T[]> = {
+      [Symbol.asyncIterator]: () => iterator,
+      next: () =>
+        this.#take(() => {
+          const value = this.#core.consumeReady(Infinity);
+          return value.length ? { value } : undefined;
+        }),
+      return: async () => {
+        await this.return();
+        return { done: true, value: undefined };
+      },
+    };
+    return iterator;
+  }
+
+  async #take<R>(
+    consume: () => { value: R } | undefined,
+  ): Promise<IteratorResult<R>> {
     if (this.#nextPending) {
       throw new LiveUsageError("concurrent next() is not supported");
     }
@@ -394,9 +483,10 @@ export class LiveSubscription<T> implements AsyncIterableIterator<T> {
           this.#core.cancel();
           return { done: true, value: undefined };
         }
-        // A continuing current-authority check fences queued data before it is
-        // handed to the application.
-        const fenced = await this.#fence?.();
+        // An application can pause inside a group and resume before the
+        // pump's expiry timer runs. Check again at every public handoff.
+        const pending = this.#fence?.();
+        const fenced = pending && (await pending);
         if (fenced) {
           this.#core.discardQueue();
           this.#core.commitEnd(fenced);
@@ -411,7 +501,7 @@ export class LiveSubscription<T> implements AsyncIterableIterator<T> {
           return { done: true, value: undefined };
         }
         if (this.#activePhase()) {
-          const item = this.#core.consume();
+          const item = consume();
           if (item) {
             // Handing out the last queued value commits a pending normal end
             // immediately; the application need not poll once more.
@@ -494,6 +584,7 @@ export class LiveSubscription<T> implements AsyncIterableIterator<T> {
   /**
    * Explicitly close the observation.
    *
+   * After normal completion this awaits the existing cleanup receipt.
    * Returns the bounded close receipt directly; use `.orThrow()` or await the
    * result. This is intentionally not an `async` wrapper.
    */

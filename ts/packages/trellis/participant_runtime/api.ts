@@ -30,7 +30,13 @@ export function eventDescriptorIdentity(
 
 /** Derives one API-qualified event subject template. */
 export function eventSubject(apiId: string, action: string): string {
-  return `events.v1.${subjectToken(apiId)}.${action}`;
+  const namespace =
+    apiId === "trellis.health@v1"
+      ? "health"
+      : apiId === "trellis.auth@v1"
+        ? "auth"
+        : "events";
+  return `${namespace}.v1.${subjectToken(apiId)}.${action}`;
 }
 
 /** Derives an owner control subscription or an exact subject for one Live instance. */
@@ -188,6 +194,8 @@ export type LiveDesc<
   subject: string;
   input: I;
   event: E;
+  /** Source admission when the reader has no available credit. */
+  delivery?: "ordered" | "latest" | "best_effort";
   /** Exact permission required to subscribe to this live observation. */
   permission: PermissionAtom;
   subscribeCapabilities: readonly string[];

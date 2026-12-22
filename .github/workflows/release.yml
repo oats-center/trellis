@@ -723,7 +723,7 @@ jobs:
       - name: Build npm packages for downstream checks
         run: |
           npm run build:packages
-          tar -czf "$RUNNER_TEMP/check-packages.tar.gz" ts/packages/{result,trellis,trellis-testkit,trellis-svelte}/npm
+          tar -czf "$RUNNER_TEMP/check-packages.tar.gz" ts/packages/{result,trellis-verifier,trellis,trellis-testkit,trellis-svelte}/npm
 
       - name: Upload npm package builds
         uses: actions/upload-artifact@v7

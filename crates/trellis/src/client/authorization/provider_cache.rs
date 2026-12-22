@@ -210,6 +210,56 @@ mod tests {
             &issuer_key,
         )
         .unwrap();
+        let trust = RuntimeAuthorizationTrust {
+            instance_id: catalog.trellis_instance_id.clone(),
+            account: catalog.transport_audience.clone(),
+            issuer: issuer.clone(),
+            rotation_sequence: 0,
+            root_certificates: Vec::new(),
+            nats_server_name: None,
+            nats_sentinel: None,
+        };
+        // Before publication an observer can only use the supplied records.
+        // Even another valid certificate for this same key cannot substitute
+        // for the one named by the signed authority.
+        let observer = AuthorizationOwner::new(
+            trust.clone(),
+            URL_SAFE_NO_PAD.encode([9; 16]),
+            URL_SAFE_NO_PAD.encode(issuer_key.verifying_key().as_bytes()),
+        )
+        .unwrap();
+        let mut other = certificate.clone();
+        other.implementation_digest = URL_SAFE_NO_PAD.encode([7; 32]);
+        let other = other.sign(&issuer_key).unwrap();
+        let digest = authority.digest().unwrap();
+        let context = serde_json::to_vec(&authority).unwrap();
+        assert!(matches!(
+            observer
+                .resolve_offer_authority(
+                    &transport,
+                    &digest,
+                    &catalog.api_id,
+                    Some(&context),
+                    Some(&serde_json::to_vec(&other).unwrap())
+                )
+                .await,
+            Err(TrellisClientError::AuthorizationUnavailable(_))
+        ));
+        let lease = observer
+            .resolve_offer_authority(
+                &transport,
+                &digest,
+                &catalog.api_id,
+                Some(&context),
+                Some(&serde_json::to_vec(&certificate).unwrap()),
+            )
+            .await
+            .unwrap();
+        observer
+            .authorize_provider(&transport, &lease, &catalog.api_id, &action)
+            .await
+            .unwrap();
+
         for (prefix, digest, bytes) in [
             (
                 "api",
@@ -271,15 +321,7 @@ mod tests {
         // Start cold after expiry: no previously authenticated certificate can
         // mask a current-time rejection on the shared material-fetch path.
         let owner = AuthorizationOwner::new(
-            RuntimeAuthorizationTrust {
-                instance_id: catalog.trellis_instance_id.clone(),
-                account: catalog.transport_audience.clone(),
-                issuer: issuer.clone(),
-                rotation_sequence: 0,
-                root_certificates: Vec::new(),
-                nats_server_name: None,
-                nats_sentinel: None,
-            },
+            trust,
             authority.unsigned.runtime_id.clone(),
             certificate.session_public_key.clone(),
         )
@@ -337,7 +379,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let RegistryMaterial::Authority(authority) = authority_material.as_ref() else {
+        let RegistryMaterial::Authority {
+            signed: authority, ..
+        } = authority_material.as_ref()
+        else {
             panic!("authority material")
         };
         let issuer = owner.issuer(&transport, &issuer.key_id).await.unwrap();
@@ -657,6 +702,26 @@ mod tests {
         assert!(owner.assert_current(&authority).is_err());
         owner.assert_current(&replacement).unwrap();
         owner.assert_accepted_response_allowed(&authority).unwrap();
+        // Resolve through the real registry before the mirror retires the
+        // session. A subsequent hit for the exact same digest must fail.
+        let material = jetstream::new(transport.clone())
+            .create_key_value(jetstream::kv::Config {
+                bucket: super::super::registry::MATERIAL_BUCKET.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        material
+            .put(
+                format!("context.{}", replacement.digest()),
+                serde_json::to_vec(replacement.signed()).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        owner
+            .resolve_authority(&transport, replacement.digest())
+            .await
+            .unwrap();
         let retirement = SignedSessionRevocation {
             format: trellis_protocol::SESSION_REVOCATION_FORMAT_V1.into(),
             issuer_key_id: issuer.key_id.clone(),
@@ -690,7 +755,17 @@ mod tests {
             .unwrap()
             .unwrap();
         owner.accept_revocation(retirement).unwrap();
-        assert!(owner.assert_current(&replacement).is_err());
+        assert!(matches!(
+            owner
+                .resolve_authority(&transport, replacement.digest())
+                .await,
+            Err(TrellisClientError::Protocol(
+                trellis_protocol::ProtocolError::Authorization {
+                    code: trellis_protocol::AuthorizationErrorCode::SessionRevoked,
+                    ..
+                }
+            ))
+        ));
         assert!(owner.assert_accepted_response_allowed(&authority).is_err());
         assert!(owner
             .promote_own(replacement.clone(), Some(replacement.digest()))
@@ -1361,7 +1436,7 @@ impl AuthorizationOwner {
             if catalog.api_id != api_id {
                 return Err(super::core::AuthorizationVerificationError::PermissionDenied.into());
             }
-            catalog.authorizes(authority.signed(), action)
+            authority.has_catalog_grant(catalog, action)
         };
         if !delegated {
             if action.kind != trellis_protocol::ApiSurfaceKind::Event
@@ -1592,24 +1667,104 @@ impl AuthorizationOwner {
         Ok(())
     }
 
+    /// Reuse only published, issuer-signed material already verified for this
+    /// provider. An evicted certificate is fetched by the observer as usual.
+    pub(crate) fn offer_material(
+        &self,
+        own: &VerifiedSessionAuthority,
+        api_id: &str,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let binding = own
+            .authority()
+            .provider_bindings
+            .iter()
+            .find(|b| b.api_id == api_id)?;
+        let certificate = {
+            let state = self.state.read().ok()?;
+            let cell = &state
+                .material
+                .get(&(
+                    MaterialKind::Provider,
+                    binding.provider_certificate_digest.clone(),
+                ))?
+                .cell;
+            let RegistryMaterial::Provider(cert) = cell.get()?.as_ref().ok()?.as_ref() else {
+                return None;
+            };
+            Arc::clone(cert)
+        };
+        Some((
+            serde_json::to_vec(own.signed()).ok()?,
+            serde_json::to_vec(certificate.record()).ok()?,
+        ))
+    }
+
+    /// Resolve both hints through the same authenticated cache as registry
+    /// records. Only a verified authority can select a certificate digest.
+    pub(crate) async fn resolve_offer_authority(
+        &self,
+        transport: &async_nats::Client,
+        digest: &str,
+        api_id: &str,
+        authority: Option<&[u8]>,
+        certificate: Option<&[u8]>,
+    ) -> Result<AuthorizationLease, TrellisClientError> {
+        let lease = self
+            .resolve_authority_with_hint(transport, digest, authority)
+            .await?;
+        if let Some(bytes) = certificate {
+            let binding = lease
+                .authority()
+                .provider_bindings
+                .iter()
+                .find(|b| b.api_id == api_id)
+                .ok_or(super::core::AuthorizationVerificationError::PermissionDenied)?;
+            self.material_with_hint(
+                transport,
+                MaterialKind::Provider,
+                &binding.provider_certificate_digest,
+                Some(bytes),
+            )
+            .await?;
+        }
+        Ok(lease)
+    }
+
     /// Resolve a current peer, rejecting expiry and sticky retirement after cold reads.
     pub async fn resolve_authority(
         &self,
         transport: &async_nats::Client,
         digest: &str,
     ) -> Result<AuthorizationLease, TrellisClientError> {
+        self.resolve_authority_with_hint(transport, digest, None)
+            .await
+    }
+
+    async fn resolve_authority_with_hint(
+        &self,
+        transport: &async_nats::Client,
+        digest: &str,
+        inline: Option<&[u8]>,
+    ) -> Result<AuthorizationLease, TrellisClientError> {
         let material = self
-            .material(transport, MaterialKind::Authority, digest)
+            .material_with_hint(transport, MaterialKind::Authority, digest, inline)
             .await?;
-        let RegistryMaterial::Authority(signed) = material.as_ref() else {
+        let RegistryMaterial::Authority { signed, live } = material.as_ref() else {
             return Err(TrellisClientError::AuthorizationUnavailable(
                 "wrong authority material".into(),
             ));
         };
-        let issuer = self
-            .issuer(transport, &signed.unsigned.issuer_key_id)
-            .await?;
-        let authority = self.verify_authority(signed, &issuer, SessionAuthorityPurpose::Live)?;
+        let authority = live
+            .get_or_try_init(|| async {
+                let issuer = self
+                    .issuer(transport, &signed.unsigned.issuer_key_id)
+                    .await?;
+                self.verify_authority(signed, &issuer, SessionAuthorityPurpose::Live)
+            })
+            .await?
+            .clone();
+        // The issuer ID is a digest of the pinned key. Check its current
+        // status, our scope and the session lifetime on every resolution.
         self.assert_current(&authority)?;
         Ok(AuthorizationLease {
             authority,
@@ -1648,6 +1803,19 @@ impl AuthorizationOwner {
         proof: &SessionRequestProof,
         action: &CatalogActionIdentity,
     ) -> Result<VerifiedAuthorizationRequest, TrellisClientError> {
+        self.verify_request_with_hint(transport, request, payload, proof, action, None)
+            .await
+    }
+
+    pub(crate) async fn verify_request_with_hint(
+        &self,
+        transport: &async_nats::Client,
+        request: &SessionRequest,
+        payload: &[u8],
+        proof: &SessionRequestProof,
+        action: &CatalogActionIdentity,
+        inline: Option<&[u8]>,
+    ) -> Result<VerifiedAuthorizationRequest, TrellisClientError> {
         tokio::time::timeout(RESOLUTION_TIMEOUT, async {
             loop {
                 let mut changes = self.subscribe_changes();
@@ -1669,12 +1837,17 @@ impl AuthorizationOwner {
                     }
                 };
                 let result = async {
-                    let authority = self
-                        .resolve_authority(transport, &request.authority_digest)
-                        .await?;
-                    let certificate = self
-                        .authorize_provider(transport, &own, &request.api_id, action)
-                        .await?;
+                    // The local certificate is selected by our own authority.
+                    // Its read can overlap caller resolution. Recheck both
+                    // under the same owner lock before accepting the proof.
+                    let (authority, certificate) = tokio::try_join!(
+                        self.resolve_authority_with_hint(
+                            transport,
+                            &request.authority_digest,
+                            inline
+                        ),
+                        self.authorize_provider(transport, &own, &request.api_id, action),
+                    )?;
                     if certificate.generation != request.api_generation {
                         return Err(
                             super::core::AuthorizationVerificationError::PermissionDenied.into(),
@@ -1989,62 +2162,25 @@ impl AuthorizationOwner {
         transport: &async_nats::Client,
         authority_digest: &str,
     ) -> Result<VerifiedIssuerMetadata, TrellisClientError> {
-        let _permit = self.metadata_reads.try_acquire().map_err(|_| {
-            TrellisClientError::AuthorizationUnavailable("metadata read capacity reached".into())
-        })?;
         tokio::time::timeout(RESOLUTION_TIMEOUT, async {
             let material = self
                 .material(transport, MaterialKind::Authority, authority_digest)
                 .await?;
-            let RegistryMaterial::Authority(authority) = material.as_ref() else {
+            let RegistryMaterial::Authority {
+                signed: authority, ..
+            } = material.as_ref()
+            else {
                 return Err(TrellisClientError::AuthorizationUnavailable(
                     "wrong publisher material".into(),
                 ));
             };
-            let request = IssuerMetadataRequest {
-                trellis_instance_id: self.trust.instance_id.clone(),
-                transport_audience: self.trust.account.clone(),
-                request_nonce: URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>()),
-                query: IssuerMetadataQuery::AuthorityStatus {
+            self.read_metadata(
+                transport,
+                IssuerMetadataQuery::AuthorityStatus {
                     authorization_session_id: authority.unsigned.authorization_session_id.clone(),
                 },
-            };
-            let subject = trellis_protocol::ISSUER_METADATA_SUBJECT.to_string();
-            let reply = transport.new_inbox();
-            let mut replies = transport.subscribe(reply.clone()).await.map_err(|_| {
-                TrellisClientError::AuthorizationUnavailable(
-                    "metadata reply registration unavailable".into(),
-                )
-            })?;
-            transport.flush().await.map_err(|_| {
-                TrellisClientError::AuthorizationUnavailable(
-                    "metadata reply registration unavailable".into(),
-                )
-            })?;
-            transport
-                .publish_with_reply(
-                    subject.clone(),
-                    reply.clone(),
-                    serde_json::to_vec(&request)?.into(),
-                )
-                .await
-                .map_err(|_| {
-                    TrellisClientError::AuthorizationUnavailable(
-                        "metadata request unavailable".into(),
-                    )
-                })?;
-            while let Some(message) = replies.next().await {
-                if let Ok(metadata) = self
-                    .verify_metadata_inner(transport, &message.payload, &request, &subject, &reply)
-                    .await
-                {
-                    return Ok(metadata);
-                }
-                // Spoofed replies cannot consume the retained exchange.
-            }
-            Err(TrellisClientError::AuthorizationUnavailable(
-                "metadata reply unavailable".into(),
-            ))
+            )
+            .await
         })
         .await
         .map_err(|_| {
@@ -2067,7 +2203,7 @@ impl AuthorizationOwner {
                 &input.event.authority_digest,
             )
             .await?;
-        let RegistryMaterial::Authority(signed) = material.as_ref() else {
+        let RegistryMaterial::Authority { signed, .. } = material.as_ref() else {
             return Err(TrellisClientError::AuthorizationUnavailable(
                 "wrong authority material".into(),
             ));
@@ -2130,24 +2266,23 @@ impl AuthorizationOwner {
             ));
         };
         self.issuer(transport, &catalog.issuer_key_id).await?;
-        let provider_material = if !catalog.authorizes(signed, input.action) {
-            if let Some(binding) = signed
-                .unsigned
-                .provider_bindings
-                .iter()
-                .find(|binding| binding.api_id == input.event.api_id)
-            {
-                Some(
-                    self.material(
-                        transport,
-                        MaterialKind::Provider,
-                        &binding.provider_certificate_digest,
-                    )
-                    .await?,
+        // Only a publisher with a provider binding can need fallback evidence.
+        // Otherwise leave the membership lookup to historical verification.
+        let provider_material = if let Some(binding) = signed
+            .unsigned
+            .provider_bindings
+            .iter()
+            .find(|binding| binding.api_id == input.event.api_id)
+            .filter(|_| !catalog.authorizes(signed, input.action))
+        {
+            Some(
+                self.material(
+                    transport,
+                    MaterialKind::Provider,
+                    &binding.provider_certificate_digest,
                 )
-            } else {
-                None
-            }
+                .await?,
+            )
         } else {
             None
         };
@@ -2267,16 +2402,16 @@ impl AuthorizationOwner {
             payload,
             proof,
         } = input;
-        let provider = self
-            .resolve_authority(transport, &response.provider_authority_digest)
-            .await?;
-        let material = self
-            .material(
+        // Both digests are in the envelope. Neither grants authority until
+        // the response proof and the certificate binding have been checked.
+        let (provider, material) = tokio::try_join!(
+            self.resolve_authority(transport, &response.provider_authority_digest),
+            self.material(
                 transport,
                 MaterialKind::Provider,
                 &response.provider_certificate_digest,
-            )
-            .await?;
+            ),
+        )?;
         let RegistryMaterial::Provider(certificate) = material.as_ref() else {
             return Err(TrellisClientError::AuthorizationUnavailable(
                 "wrong provider material".into(),
@@ -2379,6 +2514,18 @@ impl AuthorizationOwner {
         kind: MaterialKind,
         digest: &str,
     ) -> Result<Arc<RegistryMaterial>, TrellisClientError> {
+        self.material_with_hint(transport, kind, digest, None).await
+    }
+
+    // A hint replaces only the registry read. The exact content address and
+    // issuer verification still precede insertion in the shared cache.
+    async fn material_with_hint(
+        &self,
+        transport: &async_nats::Client,
+        kind: MaterialKind,
+        digest: &str,
+        inline: Option<&[u8]>,
+    ) -> Result<Arc<RegistryMaterial>, TrellisClientError> {
         if digest.len() != 43
             || !URL_SAFE_NO_PAD
                 .decode(digest)
@@ -2401,8 +2548,10 @@ impl AuthorizationOwner {
                         Arc::strong_count(&entry.cell) == 1
                             && match entry.cell.get() {
                                 Some(Ok(material)) => Arc::strong_count(material) == 1,
-                                Some(Err(_)) => true,
-                                None => false,
+                                // A sibling failing in try_join! can cancel
+                                // initialization. With only the map holding
+                                // the cell, no reader still needs this slot.
+                                Some(Err(_)) | None => true,
                             }
                     })
                     .min_by_key(|(_, entry)| entry.last_used)
@@ -2430,9 +2579,36 @@ impl AuthorizationOwner {
                     // Registry reads are large state machines; on the heap
                     // they keep every resolver's debug stack frames small.
                     let material = Box::pin(AuthorizationRegistryReader::material(
-                        transport, kind, digest,
+                        transport, kind, digest, inline,
                     ))
                     .await?;
+                    // Recover only a missing catalog. A malformed record or a
+                    // registry error has already failed the request above.
+                    let material = match material {
+                        Some(value) => value,
+                        None if kind == MaterialKind::Catalog => {
+                            let answer = Box::pin(self.read_metadata(
+                                transport,
+                                IssuerMetadataQuery::CatalogResolve {
+                                    catalog_digest: digest.to_owned(),
+                                },
+                            ))
+                            .await?;
+                            let Some(trellis_protocol::IssuerMetadataValue::Catalog(catalog)) =
+                                answer.value()
+                            else {
+                                return Err(TrellisClientError::AuthorizationUnavailable(
+                                    "catalog unavailable".into(),
+                                ));
+                            };
+                            UnverifiedMaterial::Catalog((**catalog).clone())
+                        }
+                        None => {
+                            return Err(TrellisClientError::AuthorizationUnavailable(
+                                "record missing from the verification registry".into(),
+                            ))
+                        }
+                    };
                     let issuer = Box::pin(self.issuer(transport, material.issuer_key_id())).await?;
                     // Authenticate once; each use rechecks only what can change.
                     let material = match material {
@@ -2444,8 +2620,13 @@ impl AuthorizationOwner {
                             } else {
                                 SessionAuthorityPurpose::HistoricalEvent
                             };
-                            self.verify_authority(&authority, &issuer, purpose)?;
-                            RegistryMaterial::Authority(authority)
+                            let verified = self.verify_authority(&authority, &issuer, purpose)?;
+                            RegistryMaterial::Authority {
+                                signed: authority,
+                                live: OnceCell::new_with(
+                                    (purpose == SessionAuthorityPurpose::Live).then_some(verified),
+                                ),
+                            }
                         }
                         UnverifiedMaterial::Catalog(catalog) => {
                             RegistryMaterial::Catalog(Arc::new(AuthenticatedCatalog::authenticate(
@@ -2604,6 +2785,27 @@ impl AuthorizationOwner {
         transport: &async_nats::Client,
         key_id: &str,
     ) -> Result<(), TrellisClientError> {
+        let verified = self
+            .read_metadata(
+                transport,
+                IssuerMetadataQuery::IssuerKey {
+                    key_id: key_id.into(),
+                },
+            )
+            .await?;
+        if !matches!(verified.result(), IssuerMetadataResult::Value { .. }) {
+            return Err(TrellisClientError::AuthorizationUnavailable(
+                "historical issuer unavailable".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn read_metadata(
+        &self,
+        transport: &async_nats::Client,
+        query: IssuerMetadataQuery,
+    ) -> Result<VerifiedIssuerMetadata, TrellisClientError> {
         // Only the active forward-authenticated pin may attest a historical key.
         // This read can bootstrap mirror verification, but grants no application use.
         let _permit = self.metadata_reads.try_acquire().map_err(|_| {
@@ -2614,9 +2816,7 @@ impl AuthorizationOwner {
                 trellis_instance_id: self.trust.instance_id.clone(),
                 transport_audience: self.trust.account.clone(),
                 request_nonce: URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>()),
-                query: IssuerMetadataQuery::IssuerKey {
-                    key_id: key_id.into(),
-                },
+                query,
             };
             let subject = trellis_protocol::ISSUER_METADATA_SUBJECT;
             let reply = format!("{}.metadata", transport.new_inbox());
@@ -2648,19 +2848,16 @@ impl AuthorizationOwner {
                     .verify_metadata_inner(transport, &message.payload, &request, subject, &reply)
                     .await
                 {
-                    if !matches!(verified.result(), IssuerMetadataResult::Value { .. }) {
-                        break;
-                    }
-                    return Ok(());
+                    return Ok(verified);
                 }
             }
             Err(TrellisClientError::AuthorizationUnavailable(
-                "historical issuer unavailable".into(),
+                "metadata unavailable".into(),
             ))
         })
         .await
         .map_err(|_| {
-            TrellisClientError::AuthorizationUnavailable("historical issuer read timed out".into())
+            TrellisClientError::AuthorizationUnavailable("metadata read timed out".into())
         })?
     }
 

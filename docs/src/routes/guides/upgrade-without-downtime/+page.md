@@ -14,6 +14,28 @@ to the new one.
 The SDKs tell you when an instance serves and stop it without dropping its
 work, in TypeScript and Rust alike.
 
+## When to coordinate an upgrade
+
+Overlapping builds must share a compatible wire format. Schedule a coordinated
+cutover for the new Live delivery subjects, grouped DATA and one-way credit,
+Transfer proofs and separate Health and Auth streams. An older server can
+admit a client without granting the permissions it needs to open a Watch.
+Two instances can also both report ready and disagree about how to read a
+frame.
+
+1. Stage matching builds of the server, CLI and Console. Regenerate the SDKs
+   and rebuild Rust and TypeScript clients, services, Operation watchers and
+   devices. Move subscribers to the generated Health and Auth listeners.
+   Check broker capacity for the longer Event history.
+2. Drain publishers and in-flight transfers. Stop old peers and back up
+   PostgreSQL and JetStream together. Upgrade all server roles before
+   reconnecting the rebuilt peers. The server migrates existing history in
+   place. See [retention and disk use](/guides/running-trellis/upkeep#disk-use).
+3. Read a Watch past its first credit window (more than 512 ordered readings)
+   and verify that an Operation watcher receives the terminal result.
+   Complete a transfer and check both an earlier Event and a new Health
+   report before returning traffic to the installation.
+
 ## When an instance serves
 
 An instance serves once it is connected, its build is installed (after an
@@ -123,28 +145,6 @@ kills the process: systemd's `TimeoutStopSec` (90 s by default), Podman's stop
 timeout (10 s by default; raise it with `StopTimeout=`), Kubernetes'
 `terminationGracePeriodSeconds` (30 s by default).
 
-### What a stop did in 0.100.0-rc.50
-
-For comparison, the same test on 0.100.0-rc.50, the same in both SDKs: a caller
-sent one request every 100 ms while the stopping instance held a 2-second
-request, a running job, an open Live stream and an event delivery, and a second
-instance was serving.
-
-- SIGTERM ended the process at once; neither SDK handled the signal.
-  `service.stop()` in TypeScript returned within about 50 ms.
-- The slow request was lost: when its timeout ran out, its caller got
-  `TransportError: The request deadline elapsed.` A request the broker had
-  handed to the instance in its last moment could be lost the same way (one in
-  300 in one run, none in the others).
-- The running job resumed on the other instance about 4 s after SIGTERM, or
-  about 5 s after `service.stop()`, which cancelled it and returned it with its
-  retry delay.
-- The event delivery waited for its acknowledgement deadline, 30 s by default,
-  before it was delivered again, to the other instance.
-- The Live stream went silent. About 33 s later its caller saw
-  `LiveStreamError: live provider silent past the inactivity bound` and had to
-  open it again.
-
 ## The procedure
 
 Give each process its own instance, so the CLI and the Console show them apart.
@@ -185,8 +185,7 @@ the settings the new build needs while the old one runs; see
 
 ## What Trellis guarantees while two builds run
 
-- An older instance keeps serving after a newer build installs. Measured on
-  0.100.0-rc.50 with a request every 100 ms: no failures.
+- An older instance keeps serving after a newer build installs.
 - A new build that waits for approval leaves the old build serving.
 - Both builds answer for the same APIs, and a build may only change an API it
   provides compatibly, so a caller gets a valid answer from either.

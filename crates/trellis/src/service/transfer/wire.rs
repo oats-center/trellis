@@ -1,7 +1,9 @@
 //! Runtime authentication around the canonical, transport-neutral Transfer protocol.
 
 use async_nats::{HeaderMap, Message};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
+use sha2::{Digest as _, Sha256};
 use trellis_protocol::transfer::*;
 use trellis_protocol::*;
 
@@ -69,6 +71,59 @@ pub(crate) fn descriptor(
     Ok(descriptor)
 }
 
+// Authenticate a signed sequence gap even when the missing bytes prevent us
+// from computing that prefix. In-order DATA additionally goes through candidate_prefix.
+fn proof_body<'a>(
+    headers: &HeaderMap,
+    kind: TransferFrameKind,
+    payload: &'a [u8],
+) -> Result<std::borrow::Cow<'a, [u8]>, ServerError> {
+    if kind != TransferFrameKind::Data {
+        if headers.get(TRANSFER_PREFIX_HEADER).is_some() {
+            return Err(error("unexpected transfer prefix"));
+        }
+        return Ok(std::borrow::Cow::Borrowed(payload));
+    }
+    let encoded = header(headers, TRANSFER_PREFIX_HEADER)?;
+    if encoded.len() != 64 {
+        return Err(error("invalid transfer prefix"));
+    }
+    Ok(std::borrow::Cow::Owned(
+        URL_SAFE_NO_PAD.decode(encoded).map_err(error)?,
+    ))
+}
+
+// Match the bytes before request verification can consume replay state or
+// commit authority renewal. The caller installs this state only after admission.
+pub(crate) fn candidate_prefix(
+    message: &Message,
+    descriptor: &TransferFrameDescriptor,
+    expected_sequence: u64,
+    offset: u64,
+    hasher: &Sha256,
+) -> Result<Option<Sha256>, ServerError> {
+    if descriptor.kind != TransferFrameKind::Data || descriptor.sequence.get() != expected_sequence
+    {
+        return Ok(None);
+    }
+    let headers = message
+        .headers
+        .as_ref()
+        .ok_or_else(|| error("missing transfer headers"))?;
+    let signed = header(headers, TRANSFER_PREFIX_HEADER)?;
+    let mut next = hasher.clone();
+    next.update(&message.payload);
+    let expected = transfer_data_prefix(
+        offset,
+        message.payload.len() as u64,
+        next.clone().finalize().into(),
+    );
+    if URL_SAFE_NO_PAD.encode(expected) != signed {
+        return Err(error("transfer DATA prefix mismatch"));
+    }
+    Ok(Some(next))
+}
+
 pub(crate) fn frame_headers(
     descriptor: &TransferFrameDescriptor,
 ) -> Result<HeaderMap, ServerError> {
@@ -102,9 +157,9 @@ pub(crate) fn caller_headers(
     subject: &str,
     signal: &str,
     descriptor: &TransferFrameDescriptor,
-    payload: &[u8],
+    proof_body: &[u8],
 ) -> Result<HeaderMap, ServerError> {
-    let compact = transfer_frame_digest(descriptor, payload).map_err(error)?;
+    let compact = transfer_frame_digest(descriptor, proof_body).map_err(error)?;
     let owner = client.authorization_owner();
     let authority = owner.own_authority().map_err(error)?;
     owner.assert_current(&authority).map_err(error)?;
@@ -130,6 +185,12 @@ pub(crate) fn caller_headers(
         .create_request_proof(&request, &compact)
         .map_err(error)?;
     let mut headers = HeaderMap::new();
+    if descriptor.kind == TransferFrameKind::Data {
+        headers.insert(
+            TRANSFER_PREFIX_HEADER,
+            URL_SAFE_NO_PAD.encode(proof_body).as_str(),
+        );
+    }
     headers.insert("authorization-context", request.authority_digest.as_str());
     headers.insert("session-key", auth.session_key.as_str());
     headers.insert("proof", proof.as_str());
@@ -157,6 +218,7 @@ pub(crate) struct TransferPeer {
     owner: AuthorizationOwner,
     transport: async_nats::Client,
     expected: TransferIdentity,
+    initial_authority: std::sync::Arc<VerifiedSessionAuthority>,
     action: LiveAction,
 }
 
@@ -195,6 +257,7 @@ impl TransferPeer {
             owner: owner.clone(),
             transport: transport.clone(),
             expected: expected.clone(),
+            initial_authority: authority.verified(),
             action: action.clone(),
         })
     }
@@ -260,18 +323,30 @@ impl TransferPeer {
                     .map_err(|e| error(format!("transfer authority: {e:?}")))?,
             )
         };
-        let authority = self
-            .owner
-            .resolve_authority(&self.transport, &digest)
-            .await
-            .map_err(error)?;
+        // Only reuse the immutable signed API coordinates. verify_request
+        // still checks current caller and provider policy and consumes replay state.
+        let replacement;
+        let authority = if digest == self.initial_authority.digest() {
+            &*self.initial_authority
+        } else {
+            replacement = self
+                .owner
+                .resolve_authority(&self.transport, &digest)
+                .await
+                .map_err(error)?;
+            &*replacement
+        };
         let api = authority
             .authority()
             .apis
             .iter()
             .find(|api| api.api_id == self.action.api_id)
             .ok_or_else(|| error("transfer origin API unavailable"))?;
-        let compact = transfer_frame_digest(descriptor, &message.payload).map_err(error)?;
+        let compact = transfer_frame_digest(
+            descriptor,
+            &proof_body(headers, descriptor.kind, &message.payload)?,
+        )
+        .map_err(error)?;
         let proof = SessionRequestProof::parse(header(headers, "proof")?).map_err(error)?;
         let request_id = header(headers, "request-id")?;
         let request = SessionRequest {
@@ -348,13 +423,13 @@ impl TransferPeer {
         };
         let proof =
             TransferServerProof::parse(header(headers, TRANSFER_PROOF_HEADER)?).map_err(error)?;
-        verify_transfer_server_proof_encoded(
+        verify_transfer_server_proof(
             &proof,
             &digest,
             message.subject.as_str(),
             descriptor,
-            &message.payload,
-            &self.expected.session_key,
+            &proof_body(headers, descriptor.kind, &message.payload)?,
+            self.initial_authority.session_verifying_key(),
         )
         .map_err(error)?;
         if let Some(candidate) = candidate {
@@ -382,6 +457,7 @@ pub(crate) async fn publish_provider(
     subject: &str,
     descriptor: &TransferFrameDescriptor,
     payload: Bytes,
+    prefix: Option<[u8; 48]>,
 ) -> Result<(), ServerError> {
     local
         .reconcile()
@@ -392,11 +468,19 @@ pub(crate) async fn publish_provider(
         &digest,
         subject,
         descriptor,
-        &payload,
+        prefix
+            .as_ref()
+            .map_or(payload.as_ref(), |value| value.as_slice()),
         auth.live_signing_key(),
     )
     .map_err(error)?;
     let mut headers = frame_headers(descriptor)?;
+    if let Some(prefix) = prefix {
+        headers.insert(
+            TRANSFER_PREFIX_HEADER,
+            URL_SAFE_NO_PAD.encode(prefix).as_str(),
+        );
+    }
     headers.insert("authorization-context", digest.as_str());
     headers.insert("session-key", auth.session_key.as_str());
     headers.insert(TRANSFER_PROOF_HEADER, proof.as_str());
@@ -431,6 +515,7 @@ pub(crate) async fn publish_signal(
         subject,
         &descriptor,
         Bytes::from(serde_json::to_vec(&signal).map_err(error)?),
+        None,
     )
     .await
 }
@@ -449,5 +534,56 @@ pub(crate) async fn authority_failure(local: &TransferPeer, peer: &TransferPeer)
         if let Err(failure) = peer.guard.check_now() {
             return error(format!("transfer peer authority expired: {failure:?}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_data_cannot_change_the_prefix_for_the_next_admission() {
+        let descriptor = TransferFrameDescriptor {
+            transfer_id: "TR070W3GE1R70W3GE1R70W3GE1R7".into(),
+            kind: TransferFrameKind::Data,
+            sequence: U64s::new(2),
+            direction: TransferDirection::Send,
+            terminal: None,
+        };
+        let hash = Sha256::new_with_prefix(b"abc");
+        let expected = Sha256::digest(b"abcdef");
+        let mut headers = frame_headers(&descriptor).unwrap();
+        let signed = URL_SAFE_NO_PAD.encode(transfer_data_prefix(3, 3, expected.into()));
+        headers.insert(TRANSFER_PREFIX_HEADER, signed.as_str());
+        let mut frame = Message {
+            subject: "upload".into(),
+            reply: None,
+            payload: Bytes::from_static(b"def"),
+            headers: Some(headers),
+            status: None,
+            description: None,
+            length: 3,
+        };
+        // Same complete bytes, different split. A digest alone cannot detect this.
+        frame.payload = Bytes::from_static(b"cdef");
+        assert!(
+            candidate_prefix(&frame, &descriptor, 2, 2, &Sha256::new_with_prefix(b"ab")).is_err()
+        );
+        frame.payload = Bytes::from_static(b"deg");
+        assert!(candidate_prefix(&frame, &descriptor, 2, 3, &hash).is_err());
+        frame.payload = Bytes::from_static(b"def");
+        assert!(
+            candidate_prefix(&frame, &descriptor, 2, 3, &Sha256::new_with_prefix(b"xyz")).is_err()
+        );
+        let admitted = candidate_prefix(&frame, &descriptor, 2, 3, &hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.finalize(), expected);
+        frame
+            .headers
+            .as_mut()
+            .unwrap()
+            .append(TRANSFER_PREFIX_HEADER, signed.as_str());
+        assert!(candidate_prefix(&frame, &descriptor, 2, 3, &hash).is_err());
     }
 }

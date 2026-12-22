@@ -228,8 +228,8 @@ impl AuthorizationVerificationCore {
         if input.request.api_id != input.catalog.api_id
             || input.request.action != input.action.name
             || !input
-                .catalog
-                .authorizes(input.authority.signed(), input.action)
+                .authority
+                .has_catalog_grant(input.catalog, input.action)
         {
             return Err(AuthorizationVerificationError::PermissionDenied);
         }
@@ -260,8 +260,8 @@ impl AuthorizationVerificationCore {
             &body.transport_audience,
         )?;
         let mut authorized = input
-            .catalog
-            .authorizes(input.authority.signed(), input.action);
+            .authority
+            .has_catalog_grant(input.catalog, input.action);
         if !authorized {
             if let Some((certificate, issuer)) = input.provider {
                 authorized = certificate.authorizes_event_publication(

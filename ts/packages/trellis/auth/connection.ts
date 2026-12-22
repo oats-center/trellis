@@ -8,6 +8,7 @@ import { createAuth, type TrellisAuth } from "./session_auth.ts";
 import { base64urlDecode, base64urlEncode, sha256, utf8 } from "./utils.ts";
 import {
   initializeProtocolWasm,
+  protocolBindings,
   nkeyTransportPublicKey,
   signProvisionedAdmissionWasm,
   verifyOAuthAdmissionWasm,
@@ -15,6 +16,7 @@ import {
   assertSessionAuthorityHandleCurrentWasm,
   transportAuthorizationDigestWasm,
   classifyTransportAuthorizationWasm,
+  prepareTransportPolicy,
   type AuthorityIssuerKey,
   type AdmissionContext,
   type TransportAuthorizationV1,
@@ -33,8 +35,6 @@ import {
   type OwnAdmission,
 } from "../transport/generations.ts";
 import { Backoff } from "../backoff.ts";
-import { isErr } from "@oatscenter/result";
-import { parseId } from "../values.ts";
 
 /** Provisioned connectivity and trust; never principal, deployment, participant or implementation assertions. */
 export type ProvisionedConnectionOptions = {
@@ -73,16 +73,18 @@ type BrowserWakeGlobals = typeof globalThis & {
   window?: WakeEventTarget;
 };
 
-const policySchema = z.object({
-  format: z.literal("trellis.transport-authorization.v1"),
-  account: z.string(),
-  publishAllow: z.array(z.string()),
-  subscribeAllow: z.array(z.string()),
-  response: z
-    .object({ maxMessages: z.number().int(), ttlMs: z.number().int() })
-    .nullable(),
-  hardExpiresAt: z.number().int().nullable(),
-});
+const policySchema = z
+  .object({
+    format: z.literal("trellis.transport-authorization.v1"),
+    account: z.string(),
+    publishAllow: z.array(z.string()),
+    subscribeAllow: z.array(z.string()),
+    response: z
+      .object({ maxMessages: z.number().int(), ttlMs: z.number().int() })
+      .nullable(),
+    hardExpiresAt: z.number().int().nullable(),
+  })
+  .transform(prepareTransportPolicy);
 const registrySchema = z.object({
   materialBucket: z.string(),
   revocationBucket: z.string(),
@@ -234,7 +236,47 @@ export async function connectAdmitted(options: {
   // may already hold Auth's answer from before the change it announces.
   let renewalNoticed = false;
   let mirrorRecovery: AbortController | undefined;
-  const credentials = new WeakMap<NatsConnection, string>();
+  const credentials = new WeakMap<
+    NatsConnection,
+    { credential: string; attachmentId: string }
+  >();
+  const openSocket = async (
+    connect: TransportGenerationConnect,
+    credential: string,
+  ) => {
+    // Capture the challenge at CONNECT. Later INFO updates need not carry it.
+    let challenge: string | undefined;
+    const nc = settleFlushOnClose(
+      await transport.connect({
+        servers: connect.servers,
+        authenticator: [
+          ...connect.authenticators,
+          (nonce?: string) => {
+            if (!nonce || challenge)
+              throw new Error("AdmissionAttachmentMismatch");
+            challenge = nonce;
+          },
+        ],
+        inboxPrefix,
+        reconnect: false,
+        pingInterval: TRANSPORT_PING_INTERVAL_MS,
+        maxPingOut: TRANSPORT_MAX_PING_OUT,
+        timeout: connect.timeoutMs ?? 30_000,
+      }),
+    );
+    try {
+      if (!challenge) throw new Error("AdmissionAttachmentMismatch");
+      const attachmentId = protocolBindings().admission_attachment_id(
+        options.auth.sessionNkey,
+        challenge,
+      );
+      credentials.set(nc, { credential, attachmentId });
+      return nc;
+    } catch (error) {
+      await nc.close();
+      throw error;
+    }
+  };
   const noticed = new WeakSet<NatsConnection>();
   const preparedCredentials = new WeakMap<TransportGenerationConnect, string>();
   const pendingAdmissions = new WeakMap<
@@ -274,8 +316,9 @@ export async function connectAdmitted(options: {
     const lookup = (async () => {
       const epoch = ++preparationEpoch;
       const originalDigest = owner.ownDigest;
-      const credential = credentials.get(nc);
-      if (!credential) throw new Error("AdmissionUnavailable");
+      const socket = credentials.get(nc);
+      if (!socket) throw new Error("AdmissionUnavailable");
+      const { credential, attachmentId } = socket;
       let oauth: OAuthAdmission | undefined = existing?.oauth;
       if (options.kind === "user" && !oauth) {
         const verified = await verifyOAuthAdmissionWasm(utf8(credential), {
@@ -293,35 +336,27 @@ export async function connectAdmitted(options: {
           throw new Error("AdmissionBindingMismatch");
         oauth = verified.admission.credential;
       }
-      // The broker marker selects a socket, not authority: Auth must bind it to
-      // the proved runtime/key and certify the same attachment in its reply.
-      const attachmentInfo = await nc.request("$SYS.REQ.USER.INFO", undefined, {
-        timeout: options.timeout ?? 30_000,
-      });
-      const attachmentMarker = attachmentInfo.json<{
-        data?: { user?: unknown };
-      }>().data?.user;
+      // The challenge identifies the expected socket, but grants nothing.
+      // Require the independent broker marker and the signed Auth response.
+      const [attachmentInfo, context] = await Promise.all([
+        nc.request("$SYS.REQ.USER.INFO", undefined, {
+          timeout: options.timeout ?? 30_000,
+        }),
+        requestOwnAdmission({
+          nc,
+          owner,
+          auth: options.auth,
+          runtimeId: options.runtimeId,
+          attachmentId,
+          timeoutMs: options.timeout ?? 30_000,
+          signal,
+        }),
+      ]);
       if (
-        typeof attachmentMarker !== "string" ||
-        !attachmentMarker.startsWith("trellis.auth.v1:") ||
-        isErr(
-          parseId(
-            attachmentMarker.slice("trellis.auth.v1:".length),
-            "attachment",
-          ),
-        )
+        attachmentInfo.json<{ data?: { user?: unknown } }>().data?.user !==
+        `trellis.auth.v1:${attachmentId}`
       )
         throw new Error("AdmissionAttachmentMismatch");
-      const attachmentId = attachmentMarker.slice("trellis.auth.v1:".length);
-      const context = await requestOwnAdmission({
-        nc,
-        owner,
-        auth: options.auth,
-        runtimeId: options.runtimeId,
-        attachmentId,
-        timeoutMs: options.timeout ?? 30_000,
-        signal,
-      });
       // HTTP Date drops fractional seconds. If issuance crossed a second
       // boundary, this verified, nonce-bound reply gives a newer lower bound
       // on the issuer's clock before we check the authority's notBefore.
@@ -333,15 +368,12 @@ export async function connectAdmitted(options: {
           context.issuedAt * 1000 - Date.now(),
         );
       const registry = registrySchema.parse(context.registry);
-      // Broker diagnostics only correlate the physical attachment. Authority and
-      // policy still come exclusively from the issuer-signed pending reply.
-      const info = await nc.request("$SYS.REQ.USER.INFO", undefined, {
-        timeout: options.timeout ?? 30_000,
-      });
-      const broker = info.json<{ data?: { user?: unknown } }>();
+      // Every generation opens with reconnect disabled. The marker read on
+      // this socket cannot change attachments. Require the signed registry
+      // to bind that exact marker and reject a closed generation.
       if (
+        nc.isClosed() ||
         registry.attachmentId !== attachmentId ||
-        broker.data?.user !== `trellis.auth.v1:${registry.attachmentId}` ||
         registry.transportAuthorization.account !== options.transportAudience ||
         registry.admittedTransportAuthorization.account !==
           options.transportAudience
@@ -487,6 +519,7 @@ export async function connectAdmitted(options: {
   };
   const manager = new TransportGenerationManager({
     kind: options.kind,
+    restoresIntake: options.hooks?.onPreActivate !== undefined,
     nowSeconds: options.auth.currentIat,
     desiredPolicy: () => desired,
     applicationUsable: () => {
@@ -500,24 +533,9 @@ export async function connectAdmitted(options: {
     prepare,
     readAdmission,
     open: async (connect) => {
-      const nc = settleFlushOnClose(
-        await transport.connect({
-          servers: connect.servers,
-          authenticator: connect.authenticators,
-          inboxPrefix,
-          reconnect: false,
-          pingInterval: TRANSPORT_PING_INTERVAL_MS,
-          maxPingOut: TRANSPORT_MAX_PING_OUT,
-          timeout: connect.timeoutMs,
-        }),
-      );
       const credential = preparedCredentials.get(connect);
-      if (!credential) {
-        await nc.close();
-        throw new Error("AdmissionUnavailable");
-      }
-      credentials.set(nc, credential);
-      return nc;
+      if (!credential) throw new Error("AdmissionUnavailable");
+      return openSocket(connect, credential);
     },
     onPreActivate: async (generation) => {
       mirrorRecovery?.abort();
@@ -755,31 +773,21 @@ export async function connectAdmitted(options: {
       admission: credential,
       natsSentinel: options.natsSentinel,
     });
-    nc = settleFlushOnClose(
-      await transport.connect({
-        servers: options.servers,
-        ...authOptions,
-        // Like every later generation, the first never reconnects in place: a
-        // lost connection is replaced by a freshly admitted generation.
-        reconnect: false,
-        pingInterval: TRANSPORT_PING_INTERVAL_MS,
-        maxPingOut: TRANSPORT_MAX_PING_OUT,
-        timeout: options.timeout ?? 30_000,
-      }),
-    );
-    credentials.set(nc, credential);
+    const connect: TransportGenerationConnect = {
+      servers: options.servers,
+      authenticators: Array.isArray(authOptions.authenticator)
+        ? authOptions.authenticator
+        : [authOptions.authenticator],
+      inboxPrefix,
+      timeoutMs: options.timeout,
+    };
+    nc = await openSocket(connect, credential);
     const admission = await readAdmission(nc);
     const prepared: TransportGenerationPrepared = {
       contextDigest: admission.contextDigest,
       policy: admission.policy,
       policyDigest: await transportAuthorizationDigestWasm(admission.policy),
-      connect: {
-        servers: options.servers,
-        authenticators: Array.isArray(authOptions.authenticator)
-          ? authOptions.authenticator
-          : [authOptions.authenticator],
-        inboxPrefix,
-      },
+      connect,
     };
     await manager.initialize(nc, prepared);
     const abort = () => void manager.close();

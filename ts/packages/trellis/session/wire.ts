@@ -296,20 +296,7 @@ export function parseRuntimeSchema(
   );
 }
 
-export function base64urlEncode(data: Uint8Array): string {
-  const b64 = btoa(String.fromCharCode(...data));
-  return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-export function base64urlDecode(s: string): Uint8Array {
-  const normalized = s.replace(/-/g, "+").replace(/_/g, "/");
-  const padLen = (4 - (normalized.length % 4)) % 4;
-  const padded = normalized + "=".repeat(padLen);
-  const bin = atob(padded);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
+export { base64urlDecode, base64urlEncode } from "../auth/utils.ts";
 
 export function toArrayBuffer(data: Uint8Array): ArrayBuffer {
   const buf = data.buffer;

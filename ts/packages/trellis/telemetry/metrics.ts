@@ -645,10 +645,47 @@ function catalogBoundaries(name: TrellisCatalogDuration): number[] {
   }
 }
 
+const preparedAttributes = new WeakMap<object, Record<string, string>>();
+
+/** Sanitize fixed labels once for repeated observations. @internal */
+export function prepareCatalogAttributes(
+  attributes: Record<string, string>,
+): Readonly<Record<string, string>> {
+  const labels = Object.freeze(catalogAttributes(attributes));
+  preparedAttributes.set(labels, labels);
+  return labels;
+}
+
+/** Fixed Transfer metric dimensions shared by the wire and buffer owners. @internal */
+export const transferLabels = {
+  upload: {
+    client: prepareCatalogAttributes({
+      "trellis.direction": "upload",
+      "trellis.side": "client",
+    }),
+    provider: prepareCatalogAttributes({
+      "trellis.direction": "upload",
+      "trellis.side": "provider",
+    }),
+  },
+  download: {
+    client: prepareCatalogAttributes({
+      "trellis.direction": "download",
+      "trellis.side": "client",
+    }),
+    provider: prepareCatalogAttributes({
+      "trellis.direction": "download",
+      "trellis.side": "provider",
+    }),
+  },
+} as const;
+
 /** Sanitizes catalog attributes to the bounded key and value set. */
 function catalogAttributes(
   attributes: Record<string, string | number>,
 ): Record<string, string> {
+  const prepared = preparedAttributes.get(attributes);
+  if (prepared) return prepared;
   const sanitized: Record<string, string> = {};
   for (const [key, value] of Object.entries(attributes)) {
     if (!CATALOG_ATTRIBUTE_KEYS.has(key)) continue;

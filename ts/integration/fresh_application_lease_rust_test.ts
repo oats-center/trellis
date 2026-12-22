@@ -13,7 +13,7 @@ import {
 import { spawnTracked } from "./_support/process.ts";
 import { rustFixtureArgv, withTrellisRuntime } from "./_support/runtime.ts";
 
-test("Rust fresh RPC started during loss is sent once on the replacement while its provider intake is still attaching", async () => {
+test("Rust fresh RPC started during loss waits for provider readiness and is sent once on the replacement", async () => {
   await withTrellisRuntime(
     async (runtime) => {
       const contract = participants.TransportGrowthSubject.participant;
@@ -134,11 +134,20 @@ test("Rust fresh RPC started during loss is sent once on the replacement while i
             stage.subs.some((sub) => sub.subject.endsWith(".Watch")),
         );
         const before = stage.outboundContexts.length;
-        // The replacement is published, but its provider intake's broker
-        // readiness probe is withheld. Outgoing calls do not depend on that
-        // intake: a call started now goes out on the replacement, once.
+        // The broker has seen the subscriptions, but the replacement
+        // cannot be published until its provider readiness reply arrives.
         await send("START_ADVANCE");
         await marker("TRANSPORT_GROWTH_ADVANCE_STARTED");
+        assert.equal(advances, 1);
+        assert.equal(
+          gate
+            .connection(stageId)!
+            .outboundContexts.slice(before)
+            .some((out) => out.subject.endsWith(".Advance")),
+          false,
+        );
+        await readiness.release();
+        readiness = undefined;
         await marker("TRANSPORT_GROWTH_ADVANCE_OK", 2);
         assert.deepEqual(advances, 2);
         assert.deepEqual(
@@ -148,7 +157,6 @@ test("Rust fresh RPC started during loss is sent once on the replacement while i
             .filter((out) => out.subject.endsWith(".Advance")).length,
           1,
         );
-        await readiness.release();
         await runtime.waitFor(async () => {
           const before = lines.length;
           await send("AUTH_STATUS");

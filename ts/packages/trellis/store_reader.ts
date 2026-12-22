@@ -73,7 +73,7 @@ export function boundedObjectStream(
   // Msg.size() includes subject and ACK reply as well as payload/headers.
   // The fixed ACK reserve never grows to accommodate an object or a message.
   const budget =
-    Math.max(1024 * 1024, maxPayload) +
+    Math.max(2 * 1024 * 1024, maxPayload) +
     new TextEncoder().encode(subject).length +
     new TextEncoder().encode(stream).length +
     1024;

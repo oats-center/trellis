@@ -326,6 +326,7 @@ export async function installProviderIngress<TA extends RuntimeApi, TRequests>(
         ...installRpcIngress(ctx, ingress, registration),
       });
     }
+    let subscriptionsFlushed = false;
     if (!reinstateGeneric) {
       for (const registration of ctx.liveRegistrations.values()) {
         // The open intake and the provider's disposal are recorded when it
@@ -357,9 +358,13 @@ export async function installProviderIngress<TA extends RuntimeApi, TRequests>(
           throw ingressRetiredError(target.id);
         }
         if (entry) entry.reopen = installed.reopen;
+        // The Live installer waits for a PONG on this same connection.
+        // That also covers every RPC subscription queued before it.
+        subscriptionsFlushed = true;
       }
     }
     for (const [intakeId, intake] of ctx.generationIntakes) {
+      subscriptionsFlushed = false;
       const installed = await intake({
         id: ingress.id,
         nc: ingress.nc,
@@ -381,11 +386,9 @@ export async function installProviderIngress<TA extends RuntimeApi, TRequests>(
         dispose: installed.dispose,
       });
     }
-    // The SUBs above are only queued client-side. Flush proves the broker has
-    // accepted the candidate's routes before it becomes the default and the
-    // superseded intake is drained, so cutover cannot drop a request into a
-    // gap with no queue-group member.
-    await target.nc.flush();
+    // Keep the broker barrier for survivor reactivation, RPC-only
+    // generations and any intake installed after the last Live route.
+    if (!subscriptionsFlushed) await target.nc.flush();
   } catch (cause) {
     // Retain the partially installed attachment: registered intake may have
     // accepted work. Stop new deliveries and keep it discoverable so the

@@ -195,6 +195,21 @@ byte-capped pulls rather than an eager push subscription. The source-buffer
 budget does not grow with object size. This bounds adapter buffering, not
 whole-process memory or buffers retained by application code.
 
+Rust resolves metadata by key without opening a chunk consumer. Download
+setup and committed upload recovery check the stored metadata. A successful
+lookup alone cannot establish that the payload is intact. Reading the body
+through EOF verifies it.
+
+Rust pulls at most two broker payload limits (capped at 2 MiB) plus 8 KiB
+for envelopes per batch. It passes each chunk from the validated stream to
+the destination writer before requesting the next one. TypeScript requests
+512 KiB chunks for streaming writes, subject to the broker payload limit.
+Each TypeScript read pulls at most the larger of 2 MiB and the broker payload
+limit plus envelope space. A paused reader never starts another pull.
+The Transfer sender can retain the store reader's immutable payloads directly.
+An application-provided iterator can reuse its storage, so the sender still
+snapshots those chunks before advancing.
+
 Readers validate the bound object's metadata, chunk order and count, byte count,
 and SHA-256 digest. Successful EOF requires completed integrity verification;
 earlier chunks may already have reached the caller, so partial output is not a

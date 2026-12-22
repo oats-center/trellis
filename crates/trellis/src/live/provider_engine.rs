@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
+use futures_util::{stream::Peekable, FutureExt, Stream, StreamExt};
 use tokio::time::Instant;
+use trellis_protocol::live::LiveDelivery;
 
 use trellis_protocol::{
     LiveControl, LiveControlAck, LiveEndReason, LiveErrorCode, LiveSessionKind, LiveSessionState,
@@ -22,9 +23,9 @@ use super::authority::{LiveAuthorityGuard, LiveAuthorityLost, PinnedPeerIdentity
 use super::deadlines::{DeadlineAction, LiveDeadlines};
 use super::manager::{LiveSessionManager, ProviderPermit};
 use super::provider::{
-    bounded_message, challenge_frame, control_ack, control_error, data_frame, end_frame,
-    provider_failure, receipt_for, terminal_from_end, ChallengeState, ProviderPhase,
-    ProviderReservationIdentity, ProviderSession, ProviderSessionSubjects,
+    bounded_message, challenge_frame, control_ack, control_error, end_frame, provider_failure,
+    receipt_for, terminal_from_end, ChallengeState, ProviderPhase, ProviderReservationIdentity,
+    ProviderSession, ProviderSessionSubjects,
 };
 use super::types::{CloseCleanupState, LiveEnd, LiveStreamError};
 
@@ -41,7 +42,7 @@ pub(crate) struct ProviderOpenRequest {
 /// One domain source item ready for publication.
 pub(crate) enum SourceItem {
     /// One application value encoded by the generated codec.
-    Value(serde_json::Value),
+    Value(serde_json::Value, LiveDelivery),
     /// Normal end of the source.
     End,
 }
@@ -64,7 +65,6 @@ pub(crate) struct CachedControl {
     state: LiveSessionState,
     terminal: Option<WireTerminal>,
     cleanup: Option<trellis_protocol::CleanupStatus>,
-    challenge: Option<ChallengeState>,
     defer_cleanup: bool,
 }
 
@@ -75,6 +75,14 @@ pub(crate) struct PendingCloseAck {
     pub control: LiveControl,
     /// Pins the receiving attachment until this request's signed handoff.
     pub lease: crate::client::TransportLease,
+}
+
+/// The second arrival (cleanup or authenticated control) owns the reply.
+/// A retry during cleanup supersedes the prior request and releases its lease.
+#[derive(Default)]
+pub(crate) struct CloseHandoff {
+    cleanup: Option<CloseCleanupState>,
+    pending: Option<PendingCloseAck>,
 }
 
 /// One registered provider session with its source factory and cleanup hook.
@@ -103,18 +111,15 @@ pub(crate) struct ProviderSessionRecord {
     pub telemetry: std::sync::Mutex<super::telemetry::LiveTelemetryOwner>,
     /// Serializes every signed handoff for this session: DATA, challenge, END,
     /// acknowledgements and error replies share one ordering boundary.
-    pub output_lane: tokio::sync::Mutex<()>,
+    /// Only the stable header fields survive between publications.
+    pub output_lane: tokio::sync::Mutex<async_nats::HeaderMap>,
     /// Owned source driver task, joined on the one termination path.
     pub source_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// One close driver per session.
     pub cleanup_driver_started: AtomicBool,
-    /// Observed cleanup outcome once the driver records it.
-    pub cleanup_result: std::sync::Mutex<Option<CloseCleanupState>>,
+    pub close_handoff: std::sync::Mutex<CloseHandoff>,
     /// Last committed logical control and its cached semantic outcome.
     pub control_receipt: std::sync::Mutex<Option<CachedControl>>,
-    /// Latest close acknowledgement, when a retry arrives while cleanup runs.
-    /// Replacing it releases the prior request's receiving-generation lease.
-    pub pending_close_ack: std::sync::Mutex<Option<PendingCloseAck>>,
     /// Exactly one terminal frame is published per session.
     pub end_sent: AtomicBool,
     /// The generation that accepted this session. Held for the session lifetime
@@ -150,6 +155,7 @@ impl ProviderSessionRecord {
             data_subject: trellis_protocol::derive_live_data_subject(
                 manager.provider_connection_id(),
                 &request.consumer.connection_id,
+                &request.open_id,
                 &session_id,
             )
             .map_err(|_| LiveErrorCode::InvalidSubject)?,
@@ -177,11 +183,18 @@ impl ProviderSessionRecord {
         self.manager.upgrade().ok_or(LiveErrorCode::Disconnected)
     }
 
-    pub(crate) async fn signed_headers(
+    async fn signed_headers(
         &self,
+        template: &mut async_nats::HeaderMap,
         subject: &str,
         body: &[u8],
     ) -> Result<async_nats::HeaderMap, LiveErrorCode> {
+        self.check_handoff().await?;
+        self.manager()?
+            .signed_reply_headers(template, subject, body)
+    }
+
+    async fn check_handoff(&self) -> Result<(), LiveErrorCode> {
         // Re-establish exact coverage for both retained guards before signing
         // a handoff, so a just-renewed local context is adopted in place.
         self.own_guard
@@ -192,27 +205,7 @@ impl ProviderSessionRecord {
             .reconcile()
             .await
             .map_err(|_| LiveErrorCode::PermissionDenied)?;
-        let manager = self.manager()?;
-        let authority = manager
-            .authorization_owner()
-            .own_authority()
-            .map_err(|_| LiveErrorCode::AuthorizationUnavailable)?;
-        let digest = authority.digest();
-        if digest.is_empty() {
-            return Err(LiveErrorCode::AuthorizationUnavailable);
-        }
-        let proof = trellis_protocol::sign_live_server_proof(
-            digest,
-            subject,
-            body,
-            manager.auth_handle().live_signing_key(),
-        )
-        .map_err(|_| LiveErrorCode::AuthorizationUnavailable)?;
-        let mut headers = async_nats::HeaderMap::new();
-        headers.insert("authorization-context", digest);
-        headers.insert("session-key", manager.auth_handle().session_key.as_str());
-        headers.insert("trellis-live-proof", proof.as_str());
-        Ok(headers)
+        Ok(())
     }
 
     /// Build one signed offer body for this reservation.
@@ -236,7 +229,7 @@ impl ProviderSessionRecord {
             request_id: request_id.to_owned(),
             session_id: self.session.session_id.clone(),
             base_subject: self.session.base_subject.clone(),
-            data_subject: self.session.data_subject.clone(),
+            data_subject: self.session.data_subject.to_string(),
             control_subject: self.session.control_subject.clone(),
             provider: trellis_protocol::LiveOfferProvider {
                 connection_id: provider.connection_id.clone(),
@@ -284,10 +277,10 @@ impl ProviderSessionRecord {
             // deferred to the one close driver.
             let cleanup = if cached.defer_cleanup {
                 cached.cleanup.or_else(|| {
-                    self.cleanup_result
+                    self.close_handoff
                         .lock()
                         .ok()
-                        .and_then(|result| *result)
+                        .and_then(|handoff| handoff.cleanup)
                         .map(|state| match state {
                             CloseCleanupState::Complete => {
                                 trellis_protocol::CleanupStatus::Complete
@@ -302,55 +295,33 @@ impl ProviderSessionRecord {
                 state: cached.state,
                 terminal: cached.terminal,
                 cleanup,
-                challenge: cached.challenge,
                 start_source: false,
                 defer_cleanup: cached.defer_cleanup && cleanup.is_none(),
             });
         }
         let outcome = match control {
-            LiveControl::Activate(_) => {
-                // A new logical activation is only legal from OFFERED; a replay
-                // of the same sequence returned the cached outcome above.
-                if self.session.phase() != ProviderPhase::Offered {
-                    return Err(LiveErrorCode::StaleControl);
-                }
-                let challenge_id = trellis_protocol::generate_nonce(
-                    trellis_protocol::model::TokenKind::LiveChallenge,
-                )
-                .map_err(|_| LiveErrorCode::ProtocolError)?;
-                let last_sent_seq = self.session.flow.highest_sent.load(Ordering::Acquire);
-                self.session.set_phase(ProviderPhase::Activating);
-                if let Ok(mut telemetry) = self.telemetry.lock() {
-                    telemetry.activating();
-                }
-                let challenge = ChallengeState {
-                    challenge_id,
-                    last_sent_seq,
-                };
-                if let Ok(mut slot) = self.session.challenge.lock() {
-                    *slot = Some(challenge.clone());
-                }
-                self.with_deadlines(|deadlines| {
-                    deadlines.begin_activating(now, challenge.challenge_id.clone());
-                });
-                self.deadline_changed();
-                ControlOutcome {
-                    state: LiveSessionState::Activating,
-                    terminal: None,
-                    cleanup: None,
-                    challenge: Some(challenge),
-                    start_source: false,
-                    defer_cleanup: false,
-                }
-            }
             LiveControl::Pulse(pulse) => {
-                let activating = matches!(self.session.phase(), ProviderPhase::Activating);
+                // A concurrent stop must never be overwritten by a late pulse.
+                let mut phase = self
+                    .session
+                    .phase
+                    .lock()
+                    .map_err(|_| LiveErrorCode::Closed)?;
+                let activating = *phase == ProviderPhase::Activating;
+                if !activating && *phase != ProviderPhase::Active {
+                    return Err(LiveErrorCode::Closed);
+                }
                 // Validate every cursor before any state mutation.
                 self.session
                     .validate_credit(pulse.received_seq.get(), pulse.consumed_seq.get())?;
                 let accepted = self
                     .with_deadlines(|deadlines| {
-                        if deadlines.outstanding_challenge() != Some(pulse.challenge_id.as_str()) {
+                        // A delayed timer must never let a late pulse revive a reservation.
+                        if deadlines.evaluate(Instant::now())
+                            == Some(DeadlineAction::ReservationExpired)
+                            || deadlines.outstanding_challenge()
+                                != Some(pulse.challenge_id.as_str())
+                        {
                             return false;
                         }
                         if activating {
@@ -368,11 +339,12 @@ impl ProviderSessionRecord {
                     *challenge = None;
                 }
                 if activating {
-                    self.session.set_phase(ProviderPhase::Active);
+                    *phase = ProviderPhase::Active;
                     if let Ok(mut telemetry) = self.telemetry.lock() {
                         telemetry.active();
                     }
                 }
+                drop(phase);
                 self.apply_credit_and_note(
                     pulse.received_seq.get(),
                     pulse.consumed_seq.get(),
@@ -383,19 +355,7 @@ impl ProviderSessionRecord {
                     state: LiveSessionState::Active,
                     terminal: None,
                     cleanup: None,
-                    challenge: None,
                     start_source: activating && !self.source_started.swap(true, Ordering::AcqRel),
-                    defer_cleanup: false,
-                }
-            }
-            LiveControl::Ack(ack) => {
-                self.apply_credit_and_note(ack.received_seq.get(), ack.consumed_seq.get(), now)?;
-                ControlOutcome {
-                    state: current_state(self.session.phase()),
-                    terminal: None,
-                    cleanup: None,
-                    challenge: None,
-                    start_source: false,
                     defer_cleanup: false,
                 }
             }
@@ -407,12 +367,19 @@ impl ProviderSessionRecord {
                     state: LiveSessionState::Closed,
                     terminal: Some(terminal_from_end(&self.committed_end())),
                     cleanup: None,
-                    challenge: None,
                     start_source: false,
                     defer_cleanup: true,
                 }
             }
             LiveControl::EndAck(ack) => {
+                if !self.end_sent.load(Ordering::Acquire) {
+                    return Err(LiveErrorCode::InvalidRequest);
+                }
+                if ack.final_seq.get() != self.session.flow.highest_sent.load(Ordering::Acquire)
+                    || ack.received_seq != ack.final_seq
+                {
+                    return Err(LiveErrorCode::InvalidCursor);
+                }
                 self.session
                     .apply_credit(ack.received_seq.get(), ack.consumed_seq.get())?;
                 self.fence_and_begin_close(now);
@@ -420,7 +387,6 @@ impl ProviderSessionRecord {
                     state: LiveSessionState::Closed,
                     terminal: Some(terminal_from_end(&self.committed_end())),
                     cleanup: None,
-                    challenge: None,
                     start_source: false,
                     defer_cleanup: true,
                 }
@@ -451,7 +417,6 @@ impl ProviderSessionRecord {
                 state: outcome.state,
                 terminal: outcome.terminal.clone(),
                 cleanup: outcome.cleanup,
-                challenge: outcome.challenge.clone(),
                 defer_cleanup: outcome.defer_cleanup,
             });
         }
@@ -459,6 +424,14 @@ impl ProviderSessionRecord {
 
     /// Fence once and enter the bounded close exchange.
     fn fence_and_begin_close(&self, now: Instant) {
+        // An authenticated control can outlive the active session lookup.
+        // A reply must not restart the close timer or re-add a retired gauge.
+        if matches!(
+            self.session.phase(),
+            ProviderPhase::Closing | ProviderPhase::Closed
+        ) {
+            return;
+        }
         self.commit_end(LiveEnd::new(LiveEndReason::Cancelled, None));
         self.begin_close(now);
     }
@@ -542,7 +515,44 @@ impl ProviderSessionRecord {
     ) -> super::manager::ClosedReceipt {
         let _permit = self.permit.lock().ok().and_then(|mut slot| slot.take());
         let end = self.committed_end();
-        receipt_for(&self.session, &end, cleanup, now_ms)
+        receipt_for(
+            &self.session,
+            &end,
+            cleanup,
+            now_ms,
+            self.end_sent.load(Ordering::Acquire),
+        )
+    }
+
+    /// Apply one cumulative credit. It needs no reply, sequence or retry: a
+    /// later credit supersedes it and each pulse repeats the same cursors.
+    pub(crate) async fn dispatch_credit(&self, message: &async_nats::Message) {
+        if message.headers.is_some()
+            || message.reply.is_some()
+            || message.subject.as_str() != self.session.control_subject
+            || self.session.phase() != ProviderPhase::Active
+        {
+            return;
+        }
+        let credit = match self
+            .caller_guard
+            .verify_credit(&message.subject, &message.payload)
+            .await
+        {
+            Ok(credit) => credit,
+            Err(error) => {
+                tracing::debug!(?error, "live credit rejected");
+                return;
+            }
+        };
+        // The peer can receive DATA before the awaited publish commits it
+        // locally, so apply credit behind that publication's lane.
+        let _lane = self.output_lane.lock().await;
+        if let Err(error) =
+            self.apply_credit_and_note(credit.received, credit.consumed, Instant::now())
+        {
+            tracing::debug!(?error, "live credit rejected");
+        }
     }
 
     /// Authenticate and apply one owner-control message, then reply if safe.
@@ -552,6 +562,10 @@ impl ProviderSessionRecord {
         message: async_nats::Message,
         lease: crate::client::TransportLease,
     ) {
+        tracing::trace!(
+            target: "trellis::live::flow",
+            "control_received"
+        );
         let Some(reply) = message.reply.clone() else {
             return;
         };
@@ -585,18 +599,32 @@ impl ProviderSessionRecord {
             .get("request-id")
             .map_or_else(String::new, ToString::to_string);
         match self.handle_control(&control, now).await {
-            // A close acknowledgement waits for owned cleanup to settle and is
-            // published by the close driver, never on the dispatch path.
             Ok(outcome) if outcome.defer_cleanup => {
-                if let Ok(mut pending) = self.pending_close_ack.lock() {
-                    *pending = Some(PendingCloseAck {
-                        reply: reply.to_string(),
-                        request_id,
-                        control,
-                        lease,
-                    });
+                let pending = PendingCloseAck {
+                    reply: reply.to_string(),
+                    request_id,
+                    control,
+                    lease,
+                };
+                // END can start cleanup while authentication is still running.
+                // A completed driver will never poll a newly installed reply.
+                let settled = {
+                    let Ok(mut handoff) = self.close_handoff.lock() else {
+                        return;
+                    };
+                    if let Some(cleanup) = handoff.cleanup {
+                        Some((pending, cleanup))
+                    } else {
+                        handoff.pending = Some(pending);
+                        None
+                    }
+                };
+                if let Some((pending, cleanup)) = settled {
+                    tracing::trace!(target: "trellis::live::close", "close_ack_after_cleanup");
+                    self.publish_close_ack(pending, cleanup).await;
+                } else {
+                    self.spawn_close_driver(nats.clone());
                 }
-                self.spawn_close_driver(nats.clone());
             }
             Ok(outcome) => {
                 let ack = ack_for(&self.session, &control, &request_id, &outcome);
@@ -604,8 +632,8 @@ impl ProviderSessionRecord {
                     return;
                 };
                 let published = {
-                    let _lane = self.output_lane.lock().await;
-                    let signed = self.signed_headers(reply.as_str(), &body).await;
+                    let mut lane = self.output_lane.lock().await;
+                    let signed = self.signed_headers(&mut lane, reply.as_str(), &body).await;
                     let Ok(signed) = signed else {
                         return;
                     };
@@ -625,9 +653,6 @@ impl ProviderSessionRecord {
                     self.spawn_close_driver(nats.clone());
                     return;
                 }
-                if let Some(challenge) = outcome.challenge.clone() {
-                    let _ = publish_challenge(self, nats, &challenge).await;
-                }
                 if outcome.start_source {
                     self.start_source_once(nats.clone()).await;
                 }
@@ -637,8 +662,8 @@ impl ProviderSessionRecord {
                 let Ok(body) = serde_json::to_vec(&error) else {
                     return;
                 };
-                let _lane = self.output_lane.lock().await;
-                let signed = self.signed_headers(reply.as_str(), &body).await;
+                let mut lane = self.output_lane.lock().await;
+                let signed = self.signed_headers(&mut lane, reply.as_str(), &body).await;
                 let Ok(signed) = signed else {
                     return;
                 };
@@ -666,6 +691,14 @@ impl ProviderSessionRecord {
             self.spawn_close_driver(nats);
             return;
         }
+        // Authority reconciliation can yield to cancellation. Serialize the
+        // final decision and task registration with cleanup taking this slot.
+        let Ok(mut task) = self.source_task.lock() else {
+            return;
+        };
+        if self.cancellation.is_cancelled() || self.session.phase() != ProviderPhase::Active {
+            return;
+        }
         let Ok(source) = take_source(&self.source_factory) else {
             self.commit_end(provider_failure(
                 LiveErrorCode::ProtocolError,
@@ -689,9 +722,7 @@ impl ProviderSessionRecord {
             )
             .await;
         });
-        if let Ok(mut slot) = self.source_task.lock() {
-            *slot = Some(handle);
-        }
+        *task = Some(handle);
     }
 
     /// Return the earlier of the session deadline and the guards' expiry.
@@ -734,21 +765,11 @@ impl ProviderSessionRecord {
         let record = Arc::clone(self);
         tokio::spawn(async move {
             let cleanup = record.run_owned_cleanup().await;
-            let end = record.finish_closed(Instant::now(), cleanup).await;
-            record.publish_pending_close_ack(cleanup, &end).await;
+            record.finish_closed(Instant::now(), cleanup).await;
         });
     }
 
-    /// Publish the latest deferred close acknowledgement, if one is pending.
-    async fn publish_pending_close_ack(&self, cleanup: CloseCleanupState, end: &LiveEnd) {
-        let Some(pending) = self
-            .pending_close_ack
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take())
-        else {
-            return;
-        };
+    async fn publish_close_ack(&self, pending: PendingCloseAck, cleanup: CloseCleanupState) {
         let status = Some(match cleanup {
             CloseCleanupState::Complete => trellis_protocol::CleanupStatus::Complete,
             _ => trellis_protocol::CleanupStatus::Incomplete,
@@ -758,14 +779,14 @@ impl ProviderSessionRecord {
             &pending.control,
             &pending.request_id,
             LiveSessionState::Closed,
-            Some(terminal_from_end(end)),
+            Some(terminal_from_end(&self.committed_end())),
             status,
         );
         let Ok(body) = serde_json::to_vec(&ack) else {
             return;
         };
-        let _lane = self.output_lane.lock().await;
-        let signed = self.signed_headers(&pending.reply, &body).await;
+        let mut lane = self.output_lane.lock().await;
+        let signed = self.signed_headers(&mut lane, &pending.reply, &body).await;
         let Ok(signed) = signed else {
             return;
         };
@@ -776,14 +797,11 @@ impl ProviderSessionRecord {
             .await;
     }
 
-    pub(crate) async fn finish_closed(&self, now: Instant, cleanup: CloseCleanupState) -> LiveEnd {
+    pub(crate) async fn finish_closed(&self, now: Instant, cleanup: CloseCleanupState) {
         if self.finished.swap(true, Ordering::AcqRel) {
-            return self.committed_end();
+            return;
         }
         let now_ms = crate::client::now_iat_seconds() * 1_000;
-        if let Ok(mut result) = self.cleanup_result.lock() {
-            *result = Some(cleanup);
-        }
         // The cached close outcome now reports the settled cleanup state for
         // any same-sequence replay that still reaches this record.
         if let Ok(mut receipt) = self.control_receipt.lock() {
@@ -808,7 +826,16 @@ impl ProviderSessionRecord {
             telemetry.end(&self.committed_end());
             telemetry.cleanup_finished();
         }
-        self.committed_end()
+        let pending = {
+            let Ok(mut handoff) = self.close_handoff.lock() else {
+                return;
+            };
+            handoff.cleanup = Some(cleanup);
+            handoff.pending.take()
+        };
+        if let Some(pending) = pending {
+            self.publish_close_ack(pending, cleanup).await;
+        }
     }
 
     /// Lock the deadline owner and apply one transition.
@@ -864,12 +891,6 @@ impl ProviderSessionRecord {
         }
         self.cancellation.cancel();
         self.with_deadlines(|deadlines| deadlines.begin_closing(now));
-        self.deadline_changed();
-    }
-
-    /// Record that one application frame became outstanding.
-    pub(crate) fn note_data_admitted(&self, now: Instant) {
-        self.with_deadlines(|deadlines| deadlines.data_admitted(now));
         self.deadline_changed();
     }
 
@@ -977,8 +998,6 @@ pub(crate) struct ControlOutcome {
     pub state: LiveSessionState,
     pub terminal: Option<WireTerminal>,
     pub cleanup: Option<trellis_protocol::CleanupStatus>,
-    /// One challenge to publish on the data subject after the acknowledgement.
-    pub challenge: Option<ChallengeState>,
     /// Start the source after a verified first Pulse acknowledgement is sent.
     pub start_source: bool,
     /// The close acknowledgement waits for owned cleanup to settle.
@@ -987,61 +1006,192 @@ pub(crate) struct ControlOutcome {
 
 fn current_state(phase: ProviderPhase) -> LiveSessionState {
     match phase {
-        ProviderPhase::Offered | ProviderPhase::Activating => LiveSessionState::Activating,
+        ProviderPhase::Activating => LiveSessionState::Activating,
         ProviderPhase::Active => LiveSessionState::Active,
         ProviderPhase::Closing | ProviderPhase::Closed => LiveSessionState::Closed,
     }
 }
 
-/// Publish one provider data frame and account for its credit cost.
-///
-/// # Errors
-///
-/// Returns a wire error when the frame exceeds the window or the negotiated
-/// body limit, or when the publication handoff fails.
-pub(crate) async fn publish_data_frame(
+/// Wait, replace or discard before assigning a sequence. Once admitted,
+/// publication and watermark commit cannot be interrupted by a newer value.
+async fn publish_data_frame<S: Stream<Item = Result<SourceItem, String>> + Unpin>(
     record: &ProviderSessionRecord,
     nats: &async_nats::Client,
     value: serde_json::Value,
     max_data_body_bytes: u64,
-) -> Result<u64, LiveErrorCode> {
+    delivery: LiveDelivery,
+    mut source: Pin<&mut Peekable<S>>,
+) -> Result<(), LiveErrorCode> {
     let session = &record.session;
-    // Every signed handoff for this session shares one ordering lane. The
-    // watermark advances only after a successful transport handoff.
-    let _lane = record.output_lane.lock().await;
-    if matches!(
-        session.phase(),
-        ProviderPhase::Closing | ProviderPhase::Closed
-    ) {
-        return Err(LiveErrorCode::Closed);
-    }
-    let seq = session.next_frame_seq()?;
-    let body = serde_json::to_vec(&data_frame(&session.session_id, seq, value))
-        .map_err(|_| LiveErrorCode::ProtocolError)?;
-    let body_len = body.len() as u64;
-    // Admission is checked before anything is signed or published; a full
-    // window returns ResourceExhausted without consuming the sequence.
-    session.validate_frame_slot(body_len, max_data_body_bytes)?;
-    let headers = record.signed_headers(&session.data_subject, &body).await?;
-    // The serialized frame is retained payload until the wire handoff.
-    if let Ok(telemetry) = record.telemetry.lock() {
-        telemetry.buffered(body_len as i64);
-    }
-    let published = nats
-        .publish_with_headers(session.data_subject.clone(), headers, Bytes::from(body))
-        .await;
-    if let Ok(telemetry) = record.telemetry.lock() {
-        telemetry.buffered(-(body_len as i64));
-    }
-    published.map_err(|_| LiveErrorCode::PeerLost)?;
-    session.commit_frame(seq, body_len)?;
-    if let Ok(telemetry) = record.telemetry.lock() {
-        telemetry.frame(
-            super::telemetry::LiveFrameClass::Data,
-            super::telemetry::LiveDirection::Send,
+    let stage = |value: serde_json::Value| {
+        // Keep sequence, proof and authority unset until admission.
+        let mut body = Vec::with_capacity(256);
+        body.push(b'D');
+        body.extend_from_slice(&[0; 8]);
+        serde_json::to_writer(&mut body, &value).map_err(|_| LiveErrorCode::ProtocolError)?;
+        let len = (body.len() + super::DATA_TRAILER_BYTES) as u64;
+        if len > max_data_body_bytes {
+            return Err(LiveErrorCode::PayloadTooLarge);
+        }
+        let staged = record
+            .telemetry
+            .lock()
+            .ok()
+            .map(|owner| owner.stage(len as i64));
+        Ok((body, len, staged))
+    };
+    let mut pending = stage(value)?;
+    let mut replaceable = delivery == LiveDelivery::Latest;
+    let publish_limit = super::sample_window(delivery);
+    loop {
+        let lane = record.output_lane.lock().await;
+        if !matches!(session.phase(), ProviderPhase::Active) {
+            return Ok(());
+        }
+        if !session.has_frame_slots(1, pending.1, max_data_body_bytes)?
+            || publish_limit.is_some_and(|window| {
+                session.flow.highest_sent.load(Ordering::Acquire)
+                    - session.flow.highest_consumed.load(Ordering::Acquire)
+                    >= window
+            })
+        {
+            if delivery == LiveDelivery::BestEffort {
+                drop(lane);
+                tokio::task::consume_budget().await;
+                return Ok(());
+            }
+            tracing::trace!(
+                target: "trellis::live::flow",
+                consumed = session.flow.highest_consumed.load(Ordering::Acquire), "window_blocked"
+            );
+            let credit = session.flow.credit.notified();
+            tokio::pin!(credit);
+            credit.as_mut().enable();
+            drop(lane);
+            tokio::select! {
+                biased;
+                _ = record.cancellation.cancelled() => {
+                    if matches!(session.phase(), ProviderPhase::Active) {
+                        record.begin_close(Instant::now());
+                    }
+                    return Ok(());
+                }
+                _ = &mut credit => {}
+                next = source.as_mut().peek(), if replaceable => {
+                    // Leave errors for the normal driver.
+                    // At EOF we still owe the reader this last value.
+                    match next {
+                        None | Some(Ok(SourceItem::End)) => replaceable = false,
+                        Some(Err(_)) => return Ok(()),
+                        Some(Ok(SourceItem::Value(..))) => {
+                            let Some(Ok(SourceItem::Value(value, _))) = source.next().await else {
+                                return Err(LiveErrorCode::ProtocolError);
+                            };
+                            pending = stage(value)?;
+                            tokio::task::consume_budget().await;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let (mut body, body_len, staged) = pending;
+        let seq = session.next_frame_seq()?;
+        body[1..9].copy_from_slice(&seq.to_be_bytes());
+        let mut count = 1;
+        // Never wait for a second value or for extra credit. Leave a pending
+        // item, error, or item that does not fit for the ordinary source driver.
+        if seq > 1
+            && session.kind == LiveSessionKind::Standalone
+            && delivery == LiveDelivery::Ordered
+        {
+            let limit = max_data_body_bytes.min(super::MAX_GROUP_BYTES);
+            while count < super::MAX_GROUP
+                && seq.checked_add(count as u64).is_some()
+                && !record.cancellation.is_cancelled()
+            {
+                let Some(Some(Ok(SourceItem::Value(next, LiveDelivery::Ordered)))) =
+                    source.as_mut().peek().now_or_never()
+                else {
+                    break;
+                };
+                // The first reading becomes a counted JSON array once another
+                // reading fits behind it.
+                let before = body.len();
+                body.push(b',');
+                serde_json::to_writer(&mut body, next).map_err(|_| LiveErrorCode::ProtocolError)?;
+                let framing = if count == 1 { 3 } else { 1 };
+                let total = (body.len() + framing + super::DATA_TRAILER_BYTES) as u64;
+                if total > limit || !session.has_frame_slots(count as u64 + 1, total, limit)? {
+                    body.truncate(before);
+                    break;
+                }
+                // Peekable retains the ready item until this exact poll.
+                if !matches!(
+                    source.next().now_or_never(),
+                    Some(Some(Ok(SourceItem::Value(..))))
+                ) {
+                    return Err(LiveErrorCode::ProtocolError);
+                }
+                if count == 1 {
+                    body[0] = b'G';
+                    let offset = super::DATA_PREFIX_BYTES;
+                    body.splice(offset..offset, [0, b'[']);
+                }
+                count += 1;
+                body[super::DATA_PREFIX_BYTES] = count as u8;
+            }
+            if count > 1 {
+                body.push(b']');
+            }
+        }
+        let total = (body.len() + super::DATA_TRAILER_BYTES) as u64;
+        let extra_staged = if count > 1 {
+            record
+                .telemetry
+                .lock()
+                .ok()
+                .map(|owner| owner.stage((total - body_len) as i64))
+        } else {
+            None
+        };
+        record.check_handoff().await?;
+        if record.cancellation.is_cancelled() || session.phase() != ProviderPhase::Active {
+            return Ok(());
+        }
+        record
+            .manager()?
+            .seal_data(&session.data_subject, &mut body)?;
+        let published = nats
+            .publish(session.data_subject.clone(), Bytes::from(body))
+            .await;
+        drop((staged, extra_staged));
+        published.map_err(|_| LiveErrorCode::PeerLost)?;
+        session.commit_group(seq, count as u64, total)?;
+        tracing::trace!(
+            target: "trellis::live::flow",
+            seq, "data_published"
         );
+        // Credit also holds the output lane. Only the empty-to-outstanding
+        // transition starts the stall clock. Record it before credit can clear it.
+        if session.flow.highest_consumed.load(Ordering::Acquire) == seq - 1 {
+            record.with_deadlines(|deadlines| deadlines.data_admitted(Instant::now()));
+            record.deadline_changed();
+        }
+        if let Ok(telemetry) = record.telemetry.lock() {
+            telemetry.frame(
+                super::telemetry::LiveFrameClass::Data,
+                super::telemetry::LiveDirection::Send,
+            );
+        }
+        drop(lane);
+        // A ready source can otherwise fill the whole window before the NATS
+        // writer runs. Let the writer send a prefix while we still have credit.
+        if seq == 1 || (seq - 1) / 8 != (seq + (count as u64 - 1)) / 8 {
+            tokio::task::yield_now().await;
+        }
+        return Ok(());
     }
-    Ok(seq)
 }
 
 /// Publish one provider challenge frame.
@@ -1055,8 +1205,11 @@ pub(crate) async fn publish_challenge(
     challenge: &ChallengeState,
 ) -> Result<(), LiveErrorCode> {
     let session = &record.session;
-    let _lane = record.output_lane.lock().await;
-    if session.phase() == ProviderPhase::Closed {
+    let mut lane = record.output_lane.lock().await;
+    if !matches!(
+        session.phase(),
+        ProviderPhase::Activating | ProviderPhase::Active
+    ) {
         return Err(LiveErrorCode::Closed);
     }
     // The stored nonce and watermark are immutable across retries, so a retry
@@ -1067,7 +1220,9 @@ pub(crate) async fn publish_challenge(
         challenge.last_sent_seq,
     ))
     .map_err(|_| LiveErrorCode::ProtocolError)?;
-    let headers = record.signed_headers(&session.data_subject, &body).await?;
+    let headers = record
+        .signed_headers(&mut lane, &session.data_subject, &body)
+        .await?;
     nats.publish_with_headers(session.data_subject.clone(), headers, Bytes::from(body))
         .await
         .map_err(|_| LiveErrorCode::PeerLost)?;
@@ -1094,12 +1249,10 @@ pub(crate) async fn publish_end(
     terminal: WireTerminal,
 ) -> Result<(), LiveErrorCode> {
     let session = &record.session;
-    let _lane = record.output_lane.lock().await;
-    // Exactly one terminal frame per session: a later source/close path cannot
-    // publish a second END with a different cause. The claim is one-shot, but
-    // the single handoff is retried within a bounded budget so a transient
-    // publication failure does not lose the terminal frame.
-    if record.end_sent.swap(true, Ordering::AcqRel) {
+    let mut lane = record.output_lane.lock().await;
+    // The output lane serializes publication with END acknowledgements.
+    // Only a successful handoff can be acknowledged from a retained receipt.
+    if record.end_sent.load(Ordering::Acquire) {
         return Ok(());
     }
     if session.phase() == ProviderPhase::Closed {
@@ -1108,7 +1261,9 @@ pub(crate) async fn publish_end(
     let final_seq = session.flow.highest_sent.load(Ordering::Acquire);
     let body = serde_json::to_vec(&end_frame(&session.session_id, final_seq, terminal))
         .map_err(|_| LiveErrorCode::ProtocolError)?;
-    let headers = record.signed_headers(&session.data_subject, &body).await?;
+    let headers = record
+        .signed_headers(&mut lane, &session.data_subject, &body)
+        .await?;
     let mut last_error = None;
     for attempt in 0..END_PUBLISH_ATTEMPTS {
         match nats
@@ -1120,6 +1275,7 @@ pub(crate) async fn publish_end(
             .await
         {
             Ok(()) => {
+                record.end_sent.store(true, Ordering::Release);
                 if let Ok(telemetry) = record.telemetry.lock() {
                     telemetry.frame(
                         super::telemetry::LiveFrameClass::Control,
@@ -1183,17 +1339,18 @@ pub(crate) fn source_failure_end(message: &str) -> LiveEnd {
 /// Drain a provider source until it ends or the session closes.
 ///
 /// The driver polls the source serially: it never starts a second poll while a
-/// publication is in flight, so one staged frame per session bounds memory.
+/// publication is in flight.
 pub(crate) async fn drive_source<S>(
     session: Arc<ProviderSession>,
     record: Arc<ProviderSessionRecord>,
     nats: async_nats::Client,
     max_data_body_bytes: u64,
     cancellation: super::types::LiveCancellation,
-    mut source: S,
+    source: S,
 ) where
     S: Stream<Item = Result<SourceItem, String>> + Unpin,
 {
+    let mut source = source.peekable();
     loop {
         if !matches!(session.phase(), ProviderPhase::Active) {
             // The one termination owner (close, deadline or authority fence)
@@ -1227,40 +1384,21 @@ pub(crate) async fn drive_source<S>(
                 record.spawn_close_driver(nats.clone());
                 return;
             }
-            Some(Ok(SourceItem::Value(value))) => {
-                // Wait for credit without blocking control handling: the owner
-                // control path runs on its own task and the output lane is
-                // released between attempts.
-                loop {
-                    let credit = session.flow.credit.notified();
-                    tokio::pin!(credit);
-                    credit.as_mut().enable();
-                    if !matches!(session.phase(), ProviderPhase::Active) {
-                        return;
-                    }
-                    match publish_data_frame(&record, &nats, value.clone(), max_data_body_bytes)
-                        .await
-                    {
-                        Ok(_) => {
-                            record.note_data_admitted(Instant::now());
-                            break;
-                        }
-                        Err(LiveErrorCode::ResourceExhausted) => {
-                            tokio::select! {
-                                _ = cancellation.cancelled() => {
-                                    record.begin_close(Instant::now());
-                                    return;
-                                }
-                                _ = &mut credit => {}
-                            }
-                        }
-                        Err(code) => {
-                            record.commit_end(provider_failure(code, "live publication failed"));
-                            record.begin_close(Instant::now());
-                            record.spawn_close_driver(nats.clone());
-                            return;
-                        }
-                    }
+            Some(Ok(SourceItem::Value(value, delivery))) => {
+                if let Err(code) = publish_data_frame(
+                    &record,
+                    &nats,
+                    value,
+                    max_data_body_bytes,
+                    delivery,
+                    Pin::new(&mut source),
+                )
+                .await
+                {
+                    record.commit_end(provider_failure(code, "live publication failed"));
+                    record.begin_close(Instant::now());
+                    record.spawn_close_driver(nats.clone());
+                    return;
                 }
             }
         }
@@ -1331,7 +1469,6 @@ mod control_receipt_tests {
             state: trellis_protocol::LiveSessionState::Active,
             terminal: None,
             cleanup: None,
-            challenge: None,
             defer_cleanup: false,
         }
     }

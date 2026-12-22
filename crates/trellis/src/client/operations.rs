@@ -1099,7 +1099,7 @@ where
         )
         .await?;
         if !matches!(
-            &prepared.peer.binding,
+            &prepared.verified.peer.binding,
             trellis_protocol::SessionBinding::Service { deployment_id, .. }
                 if deployment_id == &self.data.deployment_id
         ) {

@@ -1,6 +1,7 @@
 //! The single broker ACL projection of accepted application authority.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use trellis_protocol::transfer;
 
 use sqlx::PgConnection;
@@ -14,6 +15,29 @@ use super::{
     authorization_sessions::AdmissionPlan,
     postgres::{json, AuthError, PostgresAuthorizationStore},
 };
+
+// Only the signed catalog and its definition's routes are immutable.
+// Never cache a caller's effective permissions or transport policy.
+pub(super) struct TransportCatalog {
+    digest: String,
+    snapshot: trellis_protocol::SignedCatalogSnapshot,
+    routes: BTreeMap<String, ActionRoute>,
+    pub(super) bytes: bytes::Bytes,
+}
+
+#[derive(Default)]
+pub(super) struct TransportCatalogs(Mutex<VecDeque<Arc<TransportCatalog>>>);
+
+impl TransportCatalogs {
+    pub(super) fn get(&self, digest: &str) -> Option<Arc<TransportCatalog>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|entry| entry.digest == digest)
+            .cloned()
+    }
+}
 
 impl PostgresAuthorizationStore {
     pub(super) async fn compile_transport(
@@ -47,37 +71,142 @@ impl PostgresAuthorizationStore {
         let own_token = trellis_protocol::encode_subject_token(own_runtime);
         let mut responds = false;
         let mut operation_providers = BTreeSet::new();
+        // Issuance has projected any shared catalogs into this tenant in
+        // this same transaction. Fetch all routes and signed snapshots in
+        // one round trip. Select the accepted tenant row before the joins:
+        // a missing snapshot must never fall back to another tenant.
+        let api_ids: Vec<_> = authority
+            .apis
+            .iter()
+            .map(|api| api.api_id.as_str())
+            .collect();
+        // Pin hits across the SQL await so eviction cannot turn a hit into
+        // a miss. Always select the current tenant, revision and issuer.
+        let cached: BTreeMap<_, _> = authority
+            .apis
+            .iter()
+            .filter_map(|api| {
+                let digest = api.catalog_snapshot_digest.as_str();
+                self.transport_catalogs
+                    .get(digest)
+                    .map(|entry| (digest, entry))
+            })
+            .collect();
+        type RouteRow = (
+            String,
+            i64,
+            i64,
+            String,
+            String,
+            Option<serde_json::Value>,
+            Option<Vec<u8>>,
+        );
+        let rows = sqlx::query_as::<_, RouteRow>(
+            "WITH accepted AS ( \
+               SELECT DISTINCT ON (api_id) tenant_id, api_id, generation, accepted_revision, definition_digest, actions_json \
+               FROM trellis_platform.accepted_apis \
+               WHERE api_id = ANY($1) AND tenant_id IN ($2, 'system') \
+               ORDER BY api_id, (tenant_id = $2) DESC \
+             ) \
+             SELECT a.api_id, a.generation, a.accepted_revision, a.definition_digest, \
+                    COALESCE(w.snapshot_digest, s.snapshot_digest), \
+                    CASE WHEN COALESCE(w.snapshot_digest, s.snapshot_digest) = ANY($4) THEN NULL ELSE a.actions_json END, \
+                    CASE WHEN COALESCE(w.snapshot_digest, s.snapshot_digest) = ANY($4) THEN NULL ELSE COALESCE(w.signed_bytes, s.signed_bytes) END \
+             FROM accepted a JOIN trellis_platform.api_verification_snapshots s \
+               ON s.tenant_id = a.tenant_id AND s.api_id = a.api_id AND s.source_digest IS NULL \
+              AND s.generation = a.generation AND s.accepted_revision = a.accepted_revision \
+              AND s.issuer_key_id = $3 \
+             LEFT JOIN trellis_platform.api_verification_snapshots w \
+               ON w.tenant_id = $2 AND w.source_digest = s.snapshot_digest",
+        )
+        .bind(&api_ids)
+        .bind(self.tenant_id())
+        .bind(&plan.issuer.key_id)
+        .bind(cached.keys().copied().collect::<Vec<_>>())
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut catalogs: BTreeMap<_, _> = rows
+            .into_iter()
+            .map(
+                |(api, generation, revision, definition, digest, actions, bytes)| {
+                    (
+                        api,
+                        (generation, revision, definition, digest, actions, bytes),
+                    )
+                },
+            )
+            .collect();
         for reference in &authority.apis {
-            let (generation, revision, actions_json): (i64, i64, serde_json::Value) =
-                sqlx::query_as(
-                    "SELECT generation, accepted_revision, actions_json \
-                     FROM trellis_platform.accepted_apis \
-                     WHERE api_id = $1 AND tenant_id IN ($2, 'system') \
-                     ORDER BY CASE WHEN tenant_id = $2 THEN 0 ELSE 1 END \
-                     LIMIT 1",
-                )
-                .bind(&reference.api_id)
-                .bind(self.tenant_id())
-                .fetch_one(&mut *conn)
-                .await?;
-            let generation_u64 = u64::try_from(generation).map_err(|_| AuthError::Denied)?;
-            let revision_u64 = u64::try_from(revision).map_err(|_| AuthError::Denied)?;
-            if generation_u64 != reference.generation.get()
-                || revision_u64 != reference.accepted_revision.get()
+            let (generation, revision, definition, digest, actions, bytes) = catalogs
+                .remove(&reference.api_id)
+                .ok_or(AuthError::Denied)?;
+            if u64::try_from(generation).ok() != Some(reference.generation.get())
+                || u64::try_from(revision).ok() != Some(reference.accepted_revision.get())
+                || digest != reference.catalog_snapshot_digest
             {
                 return Err(AuthError::Denied);
             }
-            let stored_actions: std::collections::BTreeMap<
-                String,
-                super::catalog::StoredApiAction,
-            > = serde_json::from_value(actions_json)?;
-            let routes: std::collections::BTreeMap<String, ActionRoute> = stored_actions
-                .into_iter()
-                .map(|(k, v)| (k, v.route))
-                .collect();
-            let catalog = self.catalog_in_transaction(conn, &reference.api_id).await?;
-            if catalog.digest()? != reference.catalog_snapshot_digest {
+            let hit = cached.get(digest.as_str());
+            let entry = if let Some(entry) = hit {
+                Arc::clone(entry)
+            } else {
+                let bytes = bytes.ok_or(AuthError::Denied)?;
+                let snapshot: trellis_protocol::SignedCatalogSnapshot =
+                    serde_json::from_slice(&bytes)?;
+                if snapshot.digest()? != digest {
+                    return Err(AuthError::Denied);
+                }
+                let mut stored: BTreeMap<String, super::catalog::StoredApiAction> =
+                    serde_json::from_value(actions.ok_or(AuthError::Denied)?)?;
+                // Older accepted APIs persisted the physical route alongside
+                // the action. Rebuild only these unparameterized platform
+                // routes on cache fill, leaving signed grants and revisions intact.
+                if matches!(
+                    reference.api_id.as_str(),
+                    "trellis.auth@v1" | "trellis.health@v1"
+                ) {
+                    for action in stored.values_mut() {
+                        if action.identity.kind == ApiSurfaceKind::Event
+                            && action.route.subject.starts_with("events.v1.")
+                        {
+                            action.route.subject = trellis_protocol::derive_event_subject(
+                                &reference.api_id,
+                                &action.identity.name,
+                            )?;
+                        }
+                    }
+                }
+                Arc::new(TransportCatalog {
+                    digest,
+                    snapshot,
+                    routes: stored.into_iter().map(|(k, v)| (k, v.route)).collect(),
+                    bytes: bytes.into(),
+                })
+            };
+            let catalog = &entry.snapshot;
+            let routes = &entry.routes;
+            if catalog.trellis_instance_id != self.settings.instance_id
+                || catalog.transport_audience != self.settings.account
+                || catalog.issuer_key_id != plan.issuer.key_id
+                || catalog.api_id != reference.api_id
+                || catalog.generation != reference.generation
+                || catalog.accepted_revision != reference.accepted_revision
+                || catalog.definition_digest != definition
+            {
                 return Err(AuthError::Denied);
+            }
+            if hit.is_none() {
+                let mut cache = self
+                    .transport_catalogs
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !cache.iter().any(|old| old.digest == entry.digest) {
+                    if cache.len() >= 64 {
+                        cache.pop_front();
+                    }
+                    cache.push_back(Arc::clone(&entry));
+                }
             }
             let mut caller = Vec::new();
             for selected in &authority.capabilities {
@@ -127,6 +256,7 @@ impl PostgresAuthorizationStore {
                     .ok_or(AuthError::Denied)?;
                 providers.extend(implementation.implemented_actions.iter().cloned());
             }
+            let mut operation_owners = None;
             for action in &catalog.actions {
                 let identity = &action.identity;
                 let can_call = caller.contains(&identity);
@@ -167,40 +297,39 @@ impl PostgresAuthorizationStore {
                         }
                         // Established work retains its deployment owner. The set
                         // contains all eligible owners, never a sticky selection.
-                        let deployments: Vec<String> = sqlx::query_scalar(
-                            "SELECT DISTINCT d.deployment_id \
-                             FROM trellis_platform.deployments d \
-                             JOIN trellis_platform.instances i \
-                               ON i.deployment_id = d.deployment_id \
-                             WHERE d.tenant_id IN ($5, 'system') \
-                               AND i.state = 'active' \
-                               AND d.state = 'active' \
-                               AND d.binding_json IS NOT NULL \
-                               AND EXISTS ( \
-                                   SELECT 1 \
-                                   FROM jsonb_array_elements(COALESCE(d.binding_json->'providedApis', '[]'::jsonb)) provided \
-                                   WHERE provided->>'api_id' = $1 \
-                                     AND (provided->>'generation')::BIGINT = $2 \
-                                     AND (NOT $3 OR EXISTS ( \
-                                         SELECT 1 \
-                                         FROM jsonb_array_elements(COALESCE(provided->'implemented_actions', '[]'::jsonb)) action \
-                                         WHERE action->>'kind' = 'operation' \
-                                           AND action->>'direction' = 'invoke' \
-                                           AND action->>'name' = $4 \
-                                     )) \
-                               )",
-                        )
-                        .bind(&reference.api_id)
-                        .bind(generation)
-                        .bind(direction == PermissionAction::Invoke)
-                        .bind(&identity.name)
-                        .bind(self.tenant_id())
-                        .fetch_all(&mut *conn)
-                        .await?;
-                        for deployment in deployments {
+                        // All operation directions share the same eligible
+                        // deployments. Only Invoke also requires the named
+                        // operation in that deployment's implementation.
+                        if operation_owners.is_none() {
+                            let owners: Vec<(String, Vec<String>)> = sqlx::query_as(
+                                "SELECT d.deployment_id, ARRAY( \
+                                    SELECT action->>'name' \
+                                    FROM jsonb_array_elements(provided->'implemented_actions') action \
+                                    WHERE action->>'kind' = 'operation' AND action->>'direction' = 'invoke' \
+                                      AND action->>'name' IS NOT NULL \
+                                 ) FROM trellis_platform.deployments d \
+                                 CROSS JOIN LATERAL jsonb_array_elements(d.binding_json->'providedApis') provided \
+                                 WHERE d.tenant_id IN ($3, 'system') AND d.state = 'active' \
+                                   AND provided->>'api_id' = $1 AND (provided->>'generation')::BIGINT = $2 \
+                                   AND EXISTS (SELECT 1 FROM trellis_platform.instances i \
+                                               WHERE i.deployment_id = d.deployment_id AND i.state = 'active')",
+                            )
+                            .bind(&reference.api_id)
+                            .bind(generation)
+                            .bind(self.tenant_id())
+                            .fetch_all(&mut *conn)
+                            .await?;
+                            operation_owners = Some(owners);
+                        }
+                        for (deployment, invoked) in operation_owners.iter().flatten() {
+                            if direction == PermissionAction::Invoke
+                                && !invoked.contains(&identity.name)
+                            {
+                                continue;
+                            }
                             let base = trellis_protocol::derive_bound_operation_subject(
                                 &reference.api_id,
-                                &deployment,
+                                deployment,
                                 &identity.name,
                             )?;
                             if can_call {
@@ -223,7 +352,7 @@ impl PostgresAuthorizationStore {
                             if can_provide
                                 && authority.provider_bindings.iter().any(|provider| {
                                     provider.api_id == reference.api_id
-                                        && provider.deployment_id == deployment
+                                        && &provider.deployment_id == deployment
                                 })
                             {
                                 if direction == PermissionAction::Invoke {
@@ -272,7 +401,14 @@ impl PostgresAuthorizationStore {
                         PermissionAction::Publish | PermissionAction::Subscribe,
                     ) => {
                         if identity.direction == PermissionAction::Publish {
-                            publish.insert(subject.clone());
+                            // Bind the final token to the admitted runtime so no other
+                            // publisher can retransmit a signed reading on that route.
+                            if subject.starts_with("broadcast.v1.") {
+                                let base = subject.strip_suffix(".*").ok_or(AuthError::Denied)?;
+                                publish.insert(format!("{base}.{own_runtime}"));
+                            } else {
+                                publish.insert(subject.clone());
+                            }
                         } else if can_call {
                             subscribe.insert(subject.clone());
                         }
@@ -327,10 +463,10 @@ impl PostgresAuthorizationStore {
             }
         }
         if !authority.capabilities.is_empty() {
-            subscribe.insert(format!("live.v1.data.*.{own_token}.*"));
+            subscribe.insert(format!("live.v1.data.*.{own_token}.*.*"));
         }
         if responds {
-            publish.insert(format!("live.v1.data.{own_token}.*.*"));
+            publish.insert(format!("live.v1.data.{own_token}.*.*.*"));
         }
         if matches!(
             &authority.binding,

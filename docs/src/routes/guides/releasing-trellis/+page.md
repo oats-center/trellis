@@ -45,7 +45,7 @@ Before pushing, run every suite the pipeline runs:
 npm test
 ```
 
-After generation, the Pipeline builds the four npm packages once in parallel
+After generation, the Pipeline builds the npm packages once in parallel
 with the native binaries. Type checks, demos and examples restore those outputs. The demo job packs the verified
 build for publication. The fixture producer stages executables from the current
 Cargo invocation in a private directory.
@@ -217,6 +217,7 @@ The `Deploy Site to GitHub Pages` workflow deploys on every push to `main`. The 
 The npm publish set is:
 
 - `@oatscenter/result`
+- `@oatscenter/trellis-verifier` (optional Node package containing locked Rust sources)
 - `@oatscenter/trellis`
 - `@oatscenter/trellis-testkit`
 - `@oatscenter/trellis-svelte`

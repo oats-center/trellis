@@ -769,6 +769,13 @@ async fn restore_postgres_schemas(pool: &sqlx::PgPool, source: &Path) -> Result<
     .map_err(pg_err("query foreign keys"))?;
 
     let mut table_map = dump.tables;
+    // Backups before Events 0004 have only self-contained rows. Restoring
+    // one over a newer database must also clear the prior source dictionary.
+    if table_map.contains_key(&("trellis_events".into(), "events".into())) {
+        table_map
+            .entry(("trellis_events".into(), "event_sources".into()))
+            .or_default();
+    }
     // V1 schedules had no outbox. Restoring over a newer installation must
     // also discard its unsent slots, or they will fire after the restore.
     if table_map.contains_key(&("trellis_jobs".into(), "jobs_schedules".into())) {
@@ -2392,6 +2399,14 @@ mod tests {
             "CREATE SCHEMA trellis_platform; CREATE SCHEMA trellis_jobs;",
             include_str!("../migrations/platform/0001_init.sql"),
             include_str!("../../jobs-runtime/migrations/0001_init.sql"),
+            "CREATE SCHEMA trellis_events;",
+            include_str!("../../events-runtime/migrations/0001_init.sql"),
+            "INSERT INTO trellis_events.events
+                (tenant_id, stream_sequence, event_time, event_time_ns, subject, resolution,
+                 verification_status, payload_size_bytes, payload_bytes, headers_json,
+                 projected_at, projected_at_ns)
+             VALUES ('default', 1, '1970-01-01T00:00:01Z', 1000000000, 'delivery.old',
+                     'resolved', 'verified', 4, 'sent', '{}', '1970-01-01T00:00:01Z', 1000000000);",
             "INSERT INTO trellis_platform.tenants
                 (tenant_id, kind, title, revision, created_at, updated_at)
                 VALUES ('staging', 'workspace', 'Staging', 1, 1, 1);
@@ -2414,10 +2429,21 @@ mod tests {
         let target = trellis_local_postgres::test_harness::TestPostgres::new().await;
         let pool = target.pool();
         crate::storage::migrate_all(pool).await.unwrap();
-        sqlx::query("UPDATE trellis_platform.installation SET skip_account_confirmation = TRUE")
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::raw_sql(
+            "UPDATE trellis_platform.installation SET skip_account_confirmation = TRUE;
+             WITH source AS (
+                 INSERT INTO trellis_events.event_sources (tenant_id, fingerprint, subject)
+                 VALUES ('default', sha256('source'), 'delivery.new') RETURNING source_id
+             )
+             INSERT INTO trellis_events.events
+                 (tenant_id, stream_sequence, event_time, event_time_ns, source_id, resolution,
+                  verification_status, payload_size_bytes, message_digest, header_count, projected_at_ns)
+             SELECT 'default', 1, '1970-01-01T00:00:02Z', 2000000000, source_id, 'resolved',
+                    'verified', 4, sha256('message'), 1, 2000000000 FROM source",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
         let current = dir.path().join("current.json");
         dump_postgres_schemas(pool, &current).await.unwrap();
         sqlx::query(
@@ -2431,6 +2457,19 @@ mod tests {
         .unwrap();
 
         restore_postgres_schemas(pool, &path).await.unwrap();
+        let body: Vec<u8> = sqlx::query_scalar(
+            "SELECT payload_bytes FROM trellis_events.event_details WHERE subject = 'delivery.old'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(body, b"sent");
+        assert!(!sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM trellis_events.event_sources WHERE subject = 'delivery.new')"
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap());
         let owner: String = sqlx::query_scalar(
             "SELECT tenant_id FROM trellis_platform.webhook_urls
              JOIN trellis_platform.webhook_endpoints USING (tenant_id, deployment_id, endpoint)
@@ -2454,6 +2493,13 @@ mod tests {
             .await
             .unwrap());
         restore_postgres_schemas(pool, &current).await.unwrap();
+        let subject: String = sqlx::query_scalar(
+            "SELECT subject FROM trellis_events.event_details WHERE stream_sequence = 1",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(subject, "delivery.new");
         assert!(sqlx::query_scalar::<_, bool>(skip)
             .fetch_one(pool)
             .await

@@ -8,6 +8,28 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking** [Upgrade the server, CLI, Console, services and applications together](docs/src/routes/guides/upgrade-without-downtime/+page.md#when-to-coordinate-an-upgrade). Live and Operation watches use new delivery subjects and permissions. On an admitted connection, the provider sends the offer and delivery challenge in the first round trip. The reader activates delivery with its first signed pulse in the second.
+- Ordered Live sends the first reading immediately. Rust streams and TypeScript providers using `emitReady(readings)` can share one signature across up to sixteen ready readings without waiting to fill a group. Each reading keeps its sequence. Credit is a signed one-way message. Providers pause at 512 unread readings or 1 MiB. Readers report progress after half the window or 250 ms.
+- Rust and TypeScript Live readers finish once they verify the signed end and hand out all queued readings. Calling `close()` after completion waits for the cleanup receipt. The provider can confirm it even after releasing the session.
+- Events migration `0004` keeps existing records through normal expiry, shares repeated publisher and routing data, and replaces the automatic substring index with [optional acceleration for ID and trace searches](docs/src/routes/guides/running-trellis/postgres/+page.md#substring-search-indexes). New Event inspections read the original message from JetStream and check its digest against the PostgreSQL index. Expired messages can still have searchable summaries.
+- Health keeps seven days of signed reports and transitions by default. Explicit transport limits and the separate 30-day status and metrics history remain in effect.
+- Auth checks the retained JetStream revision before resending a previously acknowledged catalog during admission. Missing and replaced catalogs are republished.
+- Rust and TypeScript recover a missing verification catalog by digest from the issuer. Existing catalog signature, scope and revocation checks still apply.
+- **Breaking** Upgrade the server and both SDKs together. Health reports and status changes go directly to `TRELLIS_HEALTH`. Auth notices go to `TRELLIS_AUTH_NOTICES`. Move platform subscriptions to the regenerated live listeners before upgrading. Application Event consumers and HTTP deliveries cannot target platform messages. Existing history stays at its original sequences until expiry.
+- JetStream now keeps application Events for `[events] history_retention_days`, the same window as Console history (90 days by default, previously seven on the broker). Allow for the extra storage and ensure any explicit `dead_letter_retention_days` covers this window.
+- **Breaking** Upgrade both Transfer peers together. Rust and TypeScript sign each DATA frame's byte range and running SHA-256 for both direct streams and stored transfers. Completion and EOF verify the whole object.
+- Rust handlers can read owned upload chunks with `OperationUploadStream::next_chunk()`. Direct stream Operations report the first checkpoint, coalesce progress within 250 ms and report the exact final byte count.
+- Both SDKs pace bulk sends on connections shared with Live. Providers retry failed connections more frequently during subscription recovery, which can increase traffic during an outage.
+
+### Added
+
+- Node applications can install the matching `@oatscenter/trellis-verifier` to opt into native proof verification and Live DATA signing independently. The [installation guide](docs/src/routes/guides/libraries/typescript/+page.md#optional-native-proof-verification-in-node) covers the Rust build requirements. Node still defaults to WebAssembly verification and Node crypto signing.
+- TypeScript Live readers can iterate `subscription.batches()` to take all readings that arrived together in one step.
+- Contracts can declare a Broadcast for signed, non-retained updates to current subscribers. Rust and TypeScript generate publishers and listeners for separately granted directions. Each listener keeps up to 64 waiting messages or 8 MiB of signed data and drops incoming messages that do not fit, with a rate-limited warning.
+- Live contracts can opt into `delivery latest;` for a replaceable snapshot or `delivery best_effort;` for disposable samples in Rust and TypeScript. Ordered delivery remains the default. Latest also coalesces verified snapshots at the receiver. Use the Rust `latest_by` or TypeScript `latestBy` adapter over ordered Live for independent snapshots. Upgrade the compiler, server and both endpoint SDKs before deploying a contract using these policies.
+
 ## [0.106.0-rc.4] - 2026-12-19
 
 ### Changed

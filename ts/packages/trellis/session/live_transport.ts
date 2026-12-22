@@ -9,7 +9,12 @@ import {
 } from "@oatscenter/result";
 import type { VerifiedAuthority } from "../auth/authority.ts";
 import type { JsonValue } from "../codec.ts";
-import { TransportError, UnexpectedError } from "../errors/index.ts";
+import {
+  TransportError,
+  UnexpectedError,
+  type SchemaValidationError,
+  type ValidationError,
+} from "../errors/index.ts";
 import { LiveAuthorityGuard } from "../live/authority.ts";
 import { openLive, openLiveOperationWatch } from "../live/client_open.ts";
 import { LiveProvider, parseLiveOpen } from "../live/provider.ts";
@@ -31,6 +36,7 @@ import {
 } from "./handler_errors.ts";
 import { traceIdFromTraceparent } from "./helpers.ts";
 import {
+  type LocalAuthorizationRequestMessage,
   type SessionCaller,
   toCatalogAction,
   verifyLocalAuthorization,
@@ -52,7 +58,7 @@ import {
 export async function authenticateLiveRequest<TA extends RuntimeApi, TRequests>(
   ctx: SessionContext<TA, TRequests>,
   args: {
-    msg: Msg;
+    msg: LocalAuthorizationRequestMessage;
     permission: DescriptorPermissionAtom | undefined;
     requiredCapabilities: readonly string[];
   },
@@ -174,6 +180,7 @@ export function subscribeLive<
             timeoutMs: ctx.timeout,
             sessionKey: ctx.auth.sessionKey,
             live: ctx.connection.live,
+            sign: ctx.auth.signLiveData ?? ctx.auth.sign,
             createRequestProof: (s, p, r) =>
               ctx.createRequestProof(s, p, r, descriptor.permission),
             authority: {
@@ -193,6 +200,7 @@ export function subscribeLive<
           },
           subject,
           payload,
+          descriptor.delivery,
         );
         // The abort listener was installed before the open; a signal that
         // fired during it is observed here. The bounded close exchange tells
@@ -384,6 +392,7 @@ async function startLiveProvider<
       context: { live, subject },
     });
   }
+  let verification: Promise<void> | undefined;
   const ownGuard = await LiveAuthorityGuard.retain(
     cache,
     contextDigest,
@@ -393,6 +402,13 @@ async function startLiveProvider<
       action: toCatalogAction(descriptor.permission),
     },
     args.retainAuthority,
+    {
+      stageReconnect: (pending) => {
+        verification = pending;
+        // A synchronous subscription failure can dispose us before the join.
+        void pending.catch(() => undefined);
+      },
+    },
   );
   const own = ownGuard.identity;
   if (own.binding.kind !== "service" && own.binding.kind !== "device") {
@@ -423,7 +439,8 @@ async function startLiveProvider<
       deploymentId: own.binding.deploymentId,
       instanceId: own.binding.instanceId,
     },
-    sign: async (digest) => await ctx.auth.sign(digest),
+    sign: (digest) => Promise.resolve(ctx.auth.sign(digest)),
+    signLiveData: ctx.auth.signLiveData,
     ownGuard,
     refreshOwnAuthority,
     action: toCatalogAction(descriptor.permission),
@@ -496,7 +513,9 @@ async function startLiveProvider<
     args.registerIntake?.({ ...open, dispose });
     // Registration is usable only once the broker has acknowledged SUB, as
     // for RPC handlers: an opening sent right after it must find the route.
-    await nc.flush();
+    // The bounded intake can verify callers while the local certificate is
+    // read. Offers await candidate publication, gated on both checks here.
+    await Promise.all([nc.flush(), verification]);
   } catch (cause) {
     const error = createTransportError({
       code: "trellis.live.listen_failed",
@@ -641,7 +660,7 @@ async function acceptLiveOpen<
         binding: callerValue.binding,
         contextDigest: callerValue.authorityDigest,
       },
-      async ({ emit, signal }) => {
+      async ({ emitEncoded, signal }) => {
         // A handler's failure is unexpected: it is logged once under a new
         // error ID and the caller's session ends with that reference only,
         // as an RPC caller gets. Runtime Live failures pass through.
@@ -673,24 +692,39 @@ async function acceptLiveOpen<
             `An unexpected error has occurred. Reference: ${error.id}`,
           );
         };
+        const emitReady = (events: readonly TEvent[]) =>
+          AsyncResult.from(
+            (async () => {
+              let result: Result<
+                void,
+                SchemaValidationError | ValidationError | UnexpectedError
+              > = ok(undefined);
+              // Validate lazily. Waiting for credit never builds a second queue.
+              function* encoded() {
+                for (const event of events) {
+                  const payload = encodeRuntimeSchema(
+                    descriptor.event,
+                    event,
+                  ).take();
+                  if (isErr(payload)) {
+                    result = payload;
+                    return;
+                  }
+                  yield payload;
+                }
+              }
+              await emitEncoded(encoded());
+              return result;
+            })(),
+          );
         let returned: unknown;
         try {
           returned = await handler({
             input: parsed as TInput,
             caller: callerValue,
             signal,
-            emit: (event: TEvent) =>
-              AsyncResult.from(
-                (async () => {
-                  const payload = encodeRuntimeSchema(
-                    descriptor.event,
-                    event,
-                  ).take();
-                  if (isErr(payload)) return payload;
-                  await emit(JSON.parse(payload));
-                  return ok(undefined);
-                })(),
-              ),
+            emit: (event) => emitReady([event]),
+            emitReady,
           });
         } catch (cause) {
           if (signal.aborted || cause instanceof LiveStreamError) throw cause;
@@ -700,6 +734,8 @@ async function acceptLiveOpen<
           throw failed(returned.error);
         }
       },
+      "standalone",
+      descriptor.delivery,
     );
   } catch (cause) {
     if (!replyOwned) return;
@@ -802,6 +838,7 @@ export function watchJson<T, TA extends RuntimeApi, TRequests>(
             timeoutMs: ctx.timeout,
             sessionKey: ctx.auth.sessionKey,
             live: ctx.connection.live,
+            sign: ctx.auth.signLiveData ?? ctx.auth.sign,
             createRequestProof: (s, p, r) =>
               ctx.createRequestProof(s, p, r, observePermission),
             authority: {

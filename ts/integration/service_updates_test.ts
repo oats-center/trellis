@@ -16,6 +16,7 @@ import { TrellisService } from "@oatscenter/trellis/service";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
+import { deadline } from "@nats-io/nats-core";
 import nacl from "tweetnacl";
 
 import { participants as breakingProviders } from "../../integration/fixtures/client-upgrade-breaking/packages/client-upgrade/index.js";
@@ -718,15 +719,8 @@ test("a provider announced while the caller is renewing is reached without waiti
               connection.subs.some((sub) => sub.subject === notice),
           );
         assert(proxy);
-        // A renewal asks the broker who this attachment is, asks Auth for its
-        // authority, then asks the broker again. Withhold that second answer,
-        // so the renewal holds Auth's answer from before the provider exists.
-        let answers = 0;
-        const hold = gate.armResponseHold(
-          "$SYS.REQ.USER.INFO",
-          proxy.id,
-          () => ++answers === 2,
-        );
+        // Hold the actual admission reply Auth signed before the new provider existed.
+        const hold = gate.armResponseHold("trellis.auth.admission.", proxy.id);
         try {
           // An issuer rotation is an ordinary reason for every session to renew.
           const discovery: {
@@ -744,7 +738,7 @@ test("a provider announced while the caller is renewing is reached without waiti
             expectedCurrentKeyId: current.keyId,
             idempotencyKey: newId("idempotencyKey"),
           });
-          await hold.held;
+          await deadline(hold.held, 10_000);
           const announced = gate.waitForDelivery(notice, proxy.id);
           const identity = await runtime.registerService({
             name: "announced-provider",
@@ -786,7 +780,10 @@ test("a provider announced while the caller is renewing is reached without waiti
         await caller.stop();
       }
     },
-    { interruptibleNativeProxy: true },
+    {
+      interruptibleNativeProxy: true,
+      authorization: { issuerActivationDelaySeconds: 1 },
+    },
   );
 });
 

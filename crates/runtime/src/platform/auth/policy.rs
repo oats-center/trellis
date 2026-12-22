@@ -152,36 +152,43 @@ pub(super) async fn capability_with_tenant(
     if trellis_idl::role_member_name(capability_id).is_some() {
         return Err(AuthError::Invalid("select a whole API role".into()));
     }
-    resolve_capability(conn, workspace, capability_id).await
+    active_capabilities(conn, workspace, &[capability_id])
+        .await?
+        .remove(capability_id)
+        .ok_or_else(|| AuthError::NotFound(format!("no capability {capability_id}")))
 }
 
-async fn resolve_capability(
+async fn active_capabilities(
     conn: &mut PgConnection,
     workspace: Option<&str>,
-    capability_id: &str,
-) -> Result<(String, CapabilityAuthority), AuthError> {
-    let row: Option<(String, i64, i64)> = sqlx::query_as(
-        "SELECT tenant_id, identity_generation, consent_revision \
+    ids: &[&str],
+) -> Result<BTreeMap<String, (String, CapabilityAuthority)>, AuthError> {
+    let rows: Vec<(String, String, i64, i64)> = sqlx::query_as(
+        "SELECT DISTINCT ON (capability_id) capability_id, tenant_id, identity_generation, consent_revision \
          FROM trellis_platform.capability_identities \
-         WHERE capability_id = $1 AND state = 'active' \
+         WHERE capability_id = ANY($1) AND state = 'active' \
            AND ($2::text IS NULL OR tenant_id IN ($2, 'system')) \
-         ORDER BY (tenant_id = 'system') DESC, tenant_id ASC \
-         LIMIT 1",
+         ORDER BY capability_id, (tenant_id = 'system') DESC, tenant_id",
     )
-    .bind(capability_id)
+    .bind(ids)
     .bind(workspace)
-    .fetch_optional(conn)
+    .fetch_all(conn)
     .await?;
-    let (tenant_id, generation, consent_revision) =
-        row.ok_or_else(|| AuthError::NotFound(format!("no capability {capability_id}")))?;
-    Ok((
-        tenant_id,
-        CapabilityAuthority {
-            capability_id: capability_id.into(),
-            identity_generation: U64s::new(to_u64(generation)?),
-            consent_revision: U64s::new(to_u64(consent_revision)?),
-        },
-    ))
+    let mut result = BTreeMap::new();
+    for (id, tenant, generation, revision) in rows {
+        result.insert(
+            id.clone(),
+            (
+                tenant,
+                CapabilityAuthority {
+                    capability_id: id,
+                    identity_generation: U64s::new(to_u64(generation)?),
+                    consent_revision: U64s::new(to_u64(revision)?),
+                },
+            ),
+        );
+    }
+    Ok(result)
 }
 
 pub(super) async fn capability(
@@ -224,43 +231,34 @@ pub(super) async fn current_members(
     conn: &mut PgConnection,
     id: &str,
 ) -> Result<Option<Vec<String>>, AuthError> {
-    current_members_in(conn, id, None).await
+    Ok(active_groups(conn, &[id], None).await?.remove(id))
 }
 
-async fn current_members_in(
+// Resolve all selected groups in this snapshot. An empty group must still
+// appear, and membership is scoped to the tenant that owns the group.
+async fn active_groups(
     conn: &mut PgConnection,
-    id: &str,
+    ids: &[&str],
     workspace: Option<&str>,
-) -> Result<Option<Vec<String>>, AuthError> {
-    let row: Option<(String, Vec<String>)> = sqlx::query_as(
-        "SELECT tenant_id, member_capability_ids \
-         FROM trellis_platform.capability_identities \
-         WHERE capability_id = $1 AND state = 'active' AND kind = 'group' \
-           AND ($2::text IS NULL OR tenant_id IN ($2, 'system')) \
-         ORDER BY (tenant_id = 'system') DESC, tenant_id ASC \
-         LIMIT 1",
+) -> Result<BTreeMap<String, Vec<String>>, AuthError> {
+    let rows: Vec<(String, Vec<String>)> = sqlx::query_as(
+        "SELECT g.capability_id, ARRAY( \
+            SELECT m.capability_id FROM trellis_platform.capability_identities m \
+            WHERE m.tenant_id = g.tenant_id AND m.state = 'active' \
+              AND m.capability_id = ANY(g.member_capability_ids) ORDER BY m.capability_id \
+         ) FROM ( \
+            SELECT DISTINCT ON (capability_id) capability_id, tenant_id, member_capability_ids \
+            FROM trellis_platform.capability_identities \
+            WHERE capability_id = ANY($1) AND state = 'active' AND kind = 'group' \
+              AND ($2::text IS NULL OR tenant_id IN ($2, 'system')) \
+            ORDER BY capability_id, (tenant_id = 'system') DESC, tenant_id \
+         ) g",
     )
-    .bind(id)
+    .bind(ids)
     .bind(workspace)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some((tenant_id, member_ids)) = row else {
-        return Ok(None);
-    };
-    if member_ids.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-    let active: Vec<String> = sqlx::query_scalar(
-        "SELECT capability_id \
-         FROM trellis_platform.capability_identities \
-         WHERE tenant_id = $1 AND capability_id = ANY($2) AND state = 'active' \
-         ORDER BY capability_id",
-    )
-    .bind(&tenant_id)
-    .bind(&member_ids)
     .fetch_all(conn)
     .await?;
-    Ok(Some(active))
+    Ok(rows.into_iter().collect())
 }
 
 /// An app's "allowed without asking" list with each listed group's current
@@ -269,10 +267,16 @@ pub(super) async fn with_members(
     conn: &mut PgConnection,
     listed: Vec<String>,
 ) -> Result<Vec<String>, AuthError> {
+    let ids: Vec<_> = listed.iter().map(String::as_str).collect();
+    let groups = active_groups(conn, &ids, None).await?;
     let mut all = listed.clone();
     for id in &listed {
-        for member in current_members(conn, id).await?.unwrap_or_default() {
-            all.push(trellis_idl::role_selection_id(&member));
+        if let Some(members) = groups.get(id) {
+            all.extend(
+                members
+                    .iter()
+                    .map(|member| trellis_idl::role_selection_id(member)),
+            );
         }
     }
     Ok(all)
@@ -479,10 +483,12 @@ pub(super) async fn entitlements(
     }
 
     // Holding a group is holding its current members.
+    let ids: Vec<_> = sources.iter().map(|(id, _, _)| id.as_str()).collect();
+    let groups = active_groups(conn, &ids, None).await?;
     let mut expanded = Vec::new();
     for (id, deadline, source) in &sources {
-        for member in current_members(conn, id).await?.unwrap_or_default() {
-            expanded.push((member, *deadline, source.clone()));
+        for member in groups.get(id).into_iter().flatten() {
+            expanded.push((member.clone(), *deadline, source.clone()));
         }
     }
     sources.extend(expanded);
@@ -545,34 +551,36 @@ pub(super) async fn evaluate(
         .chain(&result.selection.optional)
         .cloned()
         .collect();
-    let mut apis = BTreeMap::new();
+    if selected
+        .iter()
+        .any(|id| trellis_idl::role_member_name(id).is_some())
+    {
+        return Err(AuthError::Invalid("select a whole API role".into()));
+    }
+    let mut ids: Vec<_> = selected.iter().map(String::as_str).collect();
+    let groups = active_groups(conn, &ids, workspace).await?;
+    ids.extend(groups.values().flatten().map(String::as_str));
+    let active = active_capabilities(conn, workspace, &ids).await?;
     for selected in selected {
-        let current = match capability_with_tenant(conn, workspace, &selected).await {
-            Ok((_, value)) => Some(value),
-            Err(AuthError::NotFound(_)) => None,
-            Err(error) => return Err(error),
-        };
+        let current = active.get(&selected).map(|(_, cap)| cap);
         let is_required = required.contains(&selected);
         let consent_deadline = root.consent_deadlines.get(&selected).copied();
-        if let (Some(current), Some(members)) = (
-            current.as_ref(),
-            current_members_in(conn, &selected, workspace).await?,
-        ) {
+        if let (Some(current), Some(members)) = (current, groups.get(&selected)) {
             // A group stands for its current members. Approval covers the
             // group's `grants` wording, exactly as for a capability.
-            let consented = if root
+            let consented: &[String] = if root
                 .approved
                 .as_ref()
                 .is_none_or(|approved| approved.contains(current))
             {
                 members
             } else {
-                Vec::new()
+                &[]
             };
             // A role is indivisible even if it is optional. In particular, a
             // viewer cannot activate an editor selection through the read
             // actions they share. Recheck after revocation on every issuance.
-            if whole_role(&selected, &consented)
+            if whole_role(&selected, consented)
                 && consented.iter().any(|id| !entitled.contains_key(id))
             {
                 if is_required {
@@ -581,19 +589,18 @@ pub(super) async fn evaluate(
                 continue;
             }
             let mut granted = 0;
-            for member in &consented {
+            for member in consented {
                 if let Some(entitlement) = entitled.get(member) {
-                    let (_, member_cap) = resolve_capability(conn, workspace, member).await?;
+                    let (_, member_cap) = active
+                        .get(member)
+                        .ok_or_else(|| AuthError::NotFound(format!("no capability {member}")))?;
                     grant(
-                        conn,
                         &mut result,
-                        &mut apis,
                         member,
                         member_cap,
                         entitlement,
                         consent_deadline,
-                    )
-                    .await?;
+                    );
                     granted += 1;
                 }
             }
@@ -604,7 +611,7 @@ pub(super) async fn evaluate(
         }
         let consent = !(selected == super::deployments::SELF_HEALTH_CAPABILITY
             && result.principal_kind == trellis_protocol::PrincipalKind::User)
-            && current.as_ref().is_some_and(|current| {
+            && current.is_some_and(|current| {
                 root.approved
                     .as_ref()
                     .is_none_or(|approved| approved.contains(current))
@@ -613,18 +620,65 @@ pub(super) async fn evaluate(
             (current, entitled.get(&selected), consent)
         {
             grant(
-                conn,
                 &mut result,
-                &mut apis,
                 &selected,
                 current,
                 entitlement,
                 consent_deadline,
-            )
-            .await?;
+            );
         } else if is_required {
             result.required_missing.push(selected);
         }
+    }
+    // A capability may be granted directly and through several groups.
+    // Apply each deadline above, then resolve its catalog only once.
+    result
+        .capabilities
+        .sort_by(|a, b| a.capability_id.cmp(&b.capability_id));
+    result.capabilities.dedup();
+    let mut apis = BTreeMap::new();
+    let granted: Vec<_> = result
+        .capabilities
+        .iter()
+        .map(|cap| cap.capability_id.as_str())
+        .collect();
+    let catalogs: Vec<(String, String, i64, i64, String)> = sqlx::query_as(
+        "SELECT DISTINCT ON (c.capability_id) c.capability_id, a.api_id, a.generation, a.accepted_revision, s.snapshot_digest \
+         FROM trellis_platform.capability_identities c \
+         JOIN trellis_platform.accepted_apis a \
+           ON a.tenant_id = c.tenant_id AND a.api_id = c.api_id \
+         JOIN trellis_platform.api_verification_snapshots s \
+           ON s.tenant_id = a.tenant_id AND s.source_digest IS NULL \
+          AND s.api_id = a.api_id \
+          AND s.generation = a.generation \
+          AND s.accepted_revision = a.accepted_revision \
+          AND s.issuer_key_id = ( \
+              SELECT key_id FROM trellis_platform.authorization_issuers \
+              WHERE is_current = TRUE \
+          ) \
+         WHERE c.capability_id = ANY($1) AND c.state = 'active' \
+           AND ($2::text IS NULL OR c.tenant_id IN ($2, 'system')) \
+         ORDER BY c.capability_id, (c.tenant_id = 'system') DESC, c.tenant_id",
+    )
+    .bind(&granted)
+    .bind(workspace)
+    .fetch_all(&mut *conn)
+    .await?;
+    if catalogs.len() != granted.len() {
+        // A missing catalog is a failed lookup, not evidence that access
+        // was revoked. Preserve the single-row lookup's error classification.
+        return Err(sqlx::Error::RowNotFound.into());
+    }
+    for (_, api_id, generation, revision, catalog_snapshot_digest) in catalogs {
+        apis.insert(
+            api_id.clone(),
+            AuthorityApi {
+                api_id,
+                generation: U64s::new(to_u64(generation)?),
+                accepted_revision: U64s::new(to_u64(revision)?),
+                catalog_snapshot_digest,
+            },
+        );
     }
     // Provider rights and resource ownership are independent of caller grants.
     for provider in root.providers {
@@ -669,15 +723,13 @@ pub(super) async fn evaluate(
 }
 
 /// Add one entitled, consented capability to an evaluation.
-async fn grant(
-    conn: &mut PgConnection,
+fn grant(
     result: &mut Evaluation,
-    apis: &mut BTreeMap<String, AuthorityApi>,
     id: &str,
-    authority: CapabilityAuthority,
+    authority: &CapabilityAuthority,
     entitlement: &Entitlement,
     consent_deadline: Option<i64>,
-) -> Result<(), AuthError> {
+) {
     // Entitlement unions and consent bounds apply only to this right.
     if let Some(deadline) = entitlement.deadline.iter().chain(&consent_deadline).min() {
         let current = result
@@ -692,53 +744,7 @@ async fn grant(
         .entry(id.to_owned())
         .or_default()
         .extend(entitlement.sources.iter().cloned());
-    let (api_id, generation, accepted_revision, catalog_snapshot_digest): (
-        String,
-        i64,
-        i64,
-        String,
-    ) = sqlx::query_as(
-        "SELECT a.api_id, a.generation, a.accepted_revision, s.snapshot_digest \
-         FROM trellis_platform.capability_identities c \
-         JOIN trellis_platform.accepted_apis a \
-           ON a.tenant_id = c.tenant_id AND a.api_id = c.api_id \
-         JOIN trellis_platform.api_verification_snapshots s \
-           ON s.tenant_id = a.tenant_id AND s.source_digest IS NULL \
-          AND s.api_id = a.api_id \
-          AND s.generation = a.generation \
-          AND s.accepted_revision = a.accepted_revision \
-          AND s.issuer_key_id = ( \
-              SELECT key_id FROM trellis_platform.authorization_issuers \
-              WHERE is_current = TRUE \
-          ) \
-         WHERE c.capability_id = $1 AND c.state = 'active' \
-           AND ($2::text IS NULL OR c.tenant_id IN ($2, 'system')) \
-         ORDER BY (c.tenant_id = 'system') DESC, c.tenant_id ASC \
-         LIMIT 1",
-    )
-    .bind(id)
-    .bind(
-        result
-            .native
-            .as_ref()
-            .map(|instance| instance.tenant_id.as_str()),
-    )
-    .fetch_one(conn)
-    .await?;
-    let api = AuthorityApi {
-        api_id,
-        generation: U64s::new(to_u64(generation)?),
-        accepted_revision: U64s::new(to_u64(accepted_revision)?),
-        catalog_snapshot_digest,
-    };
-    apis.insert(api.api_id.clone(), api);
-    if !result.capabilities.contains(&authority) {
-        result.capabilities.push(authority);
-        result
-            .capabilities
-            .sort_by(|left, right| left.capability_id.cmp(&right.capability_id));
-    }
-    Ok(())
+    result.capabilities.push(authority.clone());
 }
 
 /// Apply policy and its enforcement intents within the caller's aggregate transaction.

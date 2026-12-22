@@ -8,6 +8,7 @@ import { existsSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
+import { z } from "zod";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/nats-core";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
@@ -760,6 +761,7 @@ for (const adoption of ["after", "during"] as const) {
           name: "fenced-serving",
           contract,
         });
+        const parked = Promise.withResolvers<void>();
         const release = Promise.withResolvers<void>();
         let stopBegan = false;
         let acceptedWhileStopping = 0;
@@ -774,7 +776,10 @@ for (const adoption of ["after", "during"] as const) {
           await service.handleExtend(() => Result.ok({}));
           await service.handlePark(async () => {
             if (role === "stopping" && stopBegan) acceptedWhileStopping++;
-            if (role === "stopping" && ++parks === 1) await release.promise;
+            if (role === "stopping" && ++parks === 1) {
+              parked.resolve();
+              await release.promise;
+            }
             return Result.ok({ value: role });
           });
           await service.handleProgress(async ({ emit }) => {
@@ -804,9 +809,7 @@ for (const adoption of ["after", "during"] as const) {
             const answer = caller.park({}).orThrow();
             const settled = await Promise.race([
               answer.then(() => true),
-              new Promise<false>((resolve) =>
-                setTimeout(() => resolve(false), 200),
-              ),
+              parked.promise.then(() => false),
             ]);
             if (!settled) held = answer;
           }
@@ -844,6 +847,47 @@ for (const adoption of ["after", "during"] as const) {
             await runtime.waitFor(() => installing, { timeoutMs: 90_000 });
             stopBegan = true;
             stopped = old.service.stop();
+          }
+          // Stop queues UNSUB on another connection. Wait until the broker
+          // routes both actions to a single remaining peer before the burst.
+          // Keep the install barrier and held request in place throughout.
+          const system = await connect({
+            servers: runtime.natsUrl,
+            authenticator: credsAuthenticator(
+              await runtime.natsCredentials("system"),
+            ),
+          });
+          try {
+            const routes = [
+              apis.transport_growth.API.actions["rpc:Park"].subject,
+              apis.transport_growth.API.actions["live:Progress"].subject,
+            ];
+            const inventory = z.object({
+              data: z.object({
+                total: z.number(),
+                connections: z.array(
+                  z.object({
+                    subscriptions_list: z.array(z.string()).optional(),
+                  }),
+                ),
+              }),
+            });
+            await runtime.waitFor(async () => {
+              const reply = await system.request(
+                "$SYS.REQ.SERVER.PING.CONNZ",
+                JSON.stringify({ subscriptions: true }),
+              );
+              const { data } = inventory.parse(reply.json());
+              assert.equal(data.connections.length, data.total);
+              return routes.every(
+                (route) =>
+                  data.connections.filter((connection) =>
+                    connection.subscriptions_list?.includes(route),
+                  ).length === 1,
+              );
+            });
+          } finally {
+            await system.close();
           }
           const values = await Promise.all(
             Array.from({ length: 20 }, () => caller.park({}).orThrow()),
@@ -983,39 +1027,20 @@ test("a stopping typescript instance ends at once a Live session it accepted on 
           }
         }
         assert(accepted, "no Live session reached the installing generation");
-        // Its caller asks it to activate, which that generation can do only
-        // once its install ends. The request reaching it shows the caller
-        // already listens for the session's frames. Every generation of the
-        // instance hears each session's controls, so the request is the one
-        // naming the session whose frames the caller now subscribes to.
-        const dataSubscriptions = () =>
+        // Wait for this observation's first pulse on the installing
+        // generation. Other sessions may still be settling their closes.
+        const controlRoutes = () =>
           gate
-            .connections()
-            .flatMap((observed) => observed.subs)
-            .filter((sub) => sub.subject.startsWith("live.v1.data."));
-        const earlier = dataSubscriptions().length;
+            .connection(connection)
+            ?.deliveries.map((delivery) => delivery.subject)
+            .filter((route) => route.startsWith(`${subject}.observe.`)) ?? [];
+        const earlier = new Set(controlRoutes());
         const first = accepted.next().then(
           (next) => next,
           (error: unknown) => error,
         );
         await runtime.waitFor(
-          () => {
-            const session = dataSubscriptions()
-              .slice(earlier)
-              .at(0)
-              ?.subject.split(".")
-              .at(-1);
-            return (
-              session !== undefined &&
-              gate
-                .connection(connection)
-                ?.deliveries.some(
-                  (delivery) =>
-                    delivery.subject.startsWith(`${subject}.observe.`) &&
-                    delivery.subject.endsWith(`.${session}`),
-                )
-            );
-          },
+          () => controlRoutes().some((route) => !earlier.has(route)),
           { timeoutMs: 10_000 },
         );
 

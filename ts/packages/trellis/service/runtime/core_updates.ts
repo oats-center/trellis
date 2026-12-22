@@ -186,6 +186,8 @@ export function operationUploadPersistence(
   type Progress = NonNullable<RuntimeOperationSnapshot["transfer"]>;
   let latest: Progress | undefined;
   let persistedBytes = 0;
+  // Keep the first checkpoint prompt, then coalesce direct stream progress.
+  let checkpointStep = 1024 * 1024;
   let pendingSince: number | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let worker: Promise<void> | undefined;
@@ -200,7 +202,7 @@ export function operationUploadPersistence(
         const remaining =
           250 - (performance.now() - (pendingSince ?? performance.now()));
         if (
-          latest.transferredBytes - persistedBytes < 1024 * 1024 &&
+          latest.transferredBytes - persistedBytes < checkpointStep &&
           remaining > 0
         ) {
           timer = setTimeout(drain, remaining);
@@ -220,6 +222,7 @@ export function operationUploadPersistence(
         ).take();
         if (isErr(result)) throw result.error;
         persistedBytes = progress.transferredBytes;
+        if (stream) checkpointStep = 16 * 1024 * 1024;
         rt.log.debug(
           {
             operationId: getRuntime().id,
@@ -250,7 +253,7 @@ export function operationUploadPersistence(
           latest &&
           latest.transferredBytes > persistedBytes &&
           (timer === undefined ||
-            latest.transferredBytes - persistedBytes >= 1024 * 1024)
+            latest.transferredBytes - persistedBytes >= checkpointStep)
         )
           drain();
       });

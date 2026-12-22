@@ -5,12 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::data_plane::flow::{FlowError, FlowLimits, SenderWindow};
-use bytes::Bytes;
 
 use trellis_protocol::{
-    LiveControl, LiveControlAck, LiveControlAckAction, LiveControlError, LiveDataFrame,
-    LiveEndFrame, LiveEndReason, LiveErrorCode, LiveOfferKind, LiveSessionKind, LiveSessionState,
-    U64s, WireTerminal, CLEANUP_GRACE_MS, WINDOW_BYTES, WINDOW_FRAMES,
+    LiveControl, LiveControlAck, LiveControlAckAction, LiveControlError, LiveEndFrame,
+    LiveEndReason, LiveErrorCode, LiveOfferKind, LiveSessionKind, LiveSessionState, U64s,
+    WireTerminal, CLEANUP_GRACE_MS, WINDOW_BYTES, WINDOW_FRAMES,
 };
 
 use super::authority::{LiveAuthorityLost, PinnedPeerIdentity};
@@ -22,17 +21,10 @@ use super::types::{
 /// Provider session phase.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ProviderPhase {
-    Offered,
     Activating,
     Active,
     Closing,
     Closed,
-}
-
-/// One application frame staged for serialized publication.
-pub(crate) struct StagedFrame {
-    pub encoded: Bytes,
-    pub len: u64,
 }
 
 fn flow_error(error: FlowError) -> LiveErrorCode {
@@ -51,7 +43,7 @@ pub(crate) struct ProviderSession {
     pub open_id: String,
     pub kind: LiveSessionKind,
     pub base_subject: String,
-    pub data_subject: String,
+    pub data_subject: async_nats::Subject,
     pub control_subject: String,
     pub consumer: PinnedPeerIdentity,
     pub phase: Mutex<ProviderPhase>,
@@ -61,9 +53,8 @@ pub(crate) struct ProviderSession {
     /// this holds only the values needed to re-publish the same challenge.
     pub challenge: Mutex<Option<ChallengeState>>,
     pub flow: SenderWindow,
+    // Protected by the same output lane as publication and cursor application.
     pub cleanup_complete: AtomicBool,
-    /// One staged producer application frame; a second concurrent emit is rejected.
-    pub staged: Mutex<Option<StagedFrame>>,
 }
 
 /// Identity fields of one offered provider reservation.
@@ -115,10 +106,10 @@ impl ProviderSession {
             open_id,
             kind,
             base_subject,
-            data_subject,
+            data_subject: data_subject.into(),
             control_subject,
             consumer,
-            phase: Mutex::new(ProviderPhase::Offered),
+            phase: Mutex::new(ProviderPhase::Activating),
             challenge: Mutex::new(None),
             flow: SenderWindow::new(FlowLimits {
                 max_frame_bytes: WINDOW_BYTES,
@@ -126,7 +117,6 @@ impl ProviderSession {
                 window_bytes: WINDOW_BYTES,
             }),
             cleanup_complete: AtomicBool::new(true),
-            staged: Mutex::new(None),
         }
     }
 
@@ -154,32 +144,39 @@ impl ProviderSession {
 
     /// Return the next uncommitted DATA sequence.
     ///
-    /// The caller holds the session output lane across frame construction and
-    /// handoff, so the returned sequence cannot race another publication. The
-    /// watermark only advances in [`Self::commit_frame`] after a successful
+    /// The sole source driver holds the output lane for construction and
+    /// handoff, releasing it only while waiting for credit. The
+    /// watermark only advances in [`Self::commit_group`] after a successful
     /// handoff, so a challenge cannot advertise an unsent frame.
     pub(crate) fn next_frame_seq(&self) -> Result<u64, LiveErrorCode> {
         self.flow.next_frame_seq().map_err(flow_error)
     }
 
-    /// Validate one application frame against the exact credit window without
+    /// Validate a publication's slot count and total byte charge without
     /// consuming a sequence or publishing anything.
     ///
     /// # Errors
     ///
-    /// Returns [`LiveErrorCode::PayloadTooLarge`] for an oversize frame and
-    /// [`LiveErrorCode::ResourceExhausted`] when the window is full.
-    pub(crate) fn validate_frame_slot(
+    /// An oversize frame or unavailable ledger fails immediately. Only a
+    /// full window can be resolved by waiting for more credit.
+    pub(crate) fn has_frame_slots(
         &self,
+        count: u64,
         len: u64,
         max_data_body_bytes: u64,
-    ) -> Result<(), LiveErrorCode> {
-        self.flow
-            .validate_frame_slot(len, max_data_body_bytes)
-            .map_err(flow_error)
+    ) -> Result<bool, LiveErrorCode> {
+        match self.flow.validate_frame_slot(len, max_data_body_bytes) {
+            Ok(()) => {
+                let outstanding = self.flow.highest_sent.load(Ordering::Acquire)
+                    - self.flow.highest_consumed.load(Ordering::Acquire);
+                Ok(count <= WINDOW_FRAMES - outstanding)
+            }
+            Err(FlowError::WindowFull) => Ok(false),
+            Err(error) => Err(flow_error(error)),
+        }
     }
 
-    /// Commit one successfully handed-off application frame.
+    /// Commit one successfully handed-off publication of `count` readings.
     ///
     /// The watermark advances only here, after the handoff succeeded; a
     /// challenge or END can therefore never advertise an unsent frame.
@@ -187,9 +184,16 @@ impl ProviderSession {
     /// # Errors
     ///
     /// Returns [`LiveErrorCode::ResourceExhausted`] when the ledger is
-    /// unavailable. Bounds were validated by [`Self::validate_frame_slot`].
-    pub(crate) fn commit_frame(&self, seq: u64, len: u64) -> Result<(), LiveErrorCode> {
-        self.flow.commit_frame(seq, len).map_err(flow_error)
+    /// unavailable. Bounds were validated by [`Self::has_frame_slots`].
+    pub(crate) fn commit_group(
+        &self,
+        first: u64,
+        count: u64,
+        len: u64,
+    ) -> Result<(), LiveErrorCode> {
+        self.flow
+            .commit_group(first, count, len)
+            .map_err(flow_error)
     }
 
     /// Validate one reported cursor pair before any state mutation.
@@ -228,6 +232,7 @@ pub(crate) fn receipt_for(
     end: &LiveEnd,
     cleanup: CloseCleanupState,
     now_ms: u64,
+    end_published: bool,
 ) -> ClosedReceipt {
     ClosedReceipt {
         session_id: session.session_id.clone(),
@@ -237,6 +242,7 @@ pub(crate) fn receipt_for(
         error_code: end.error().map(|error| error.code()),
         cleanup,
         final_seq: session.flow.highest_sent.load(Ordering::Acquire),
+        end_published,
         expires_at_ms: super::manager::receipt_expiry(now_ms),
     }
 }
@@ -264,9 +270,7 @@ pub(crate) fn control_ack(
         control_seq: control.control_seq(),
         request_id: request_id.to_owned(),
         action: match control {
-            LiveControl::Activate(_) => LiveControlAckAction::Activate,
             LiveControl::Pulse(_) => LiveControlAckAction::Pulse,
-            LiveControl::Ack(_) => LiveControlAckAction::Ack,
             LiveControl::Close(_) => LiveControlAckAction::Close,
             LiveControl::EndAck(_) => LiveControlAckAction::EndAck,
         },
@@ -293,18 +297,6 @@ pub(crate) fn control_error(
         control_seq: control.control_seq(),
         request_id: request_id.to_owned(),
         code,
-    }
-}
-
-/// Build one data frame body for a staged application value.
-#[must_use]
-pub(crate) fn data_frame(session_id: &str, seq: u64, value: serde_json::Value) -> LiveDataFrame {
-    LiveDataFrame {
-        format: trellis_protocol::LIVE_VERSION.to_owned(),
-        kind: LiveOfferKind::Data,
-        session_id: session_id.to_owned(),
-        seq: U64s::new(seq),
-        value,
     }
 }
 

@@ -79,6 +79,10 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
+# Live verifies a signature for every frame. Keep the rest of the module small.
+[profile.protocol-wasm.package.curve25519-dalek]
+opt-level = 3
+
 [workspace.package]
 version = "0.106.0-rc.4"
 edition = "2021"

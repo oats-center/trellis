@@ -188,36 +188,52 @@ pub(super) async fn credential_snapshot(
                 return Err(AuthError::Denied);
             }
             let deadline = families.1.map_or(deadline, |expiry| deadline.min(expiry));
-            let mut approved: Vec<CapabilityAuthority> = serde_json::from_value(approved)?;
+            let approved: Vec<CapabilityAuthority> = serde_json::from_value(approved)?;
             let basis: BTreeMap<String, GrantConsentBasis> = serde_json::from_value(basis)?;
             let mut consent_deadlines = BTreeMap::new();
             let mut retained = Vec::new();
-            for cap in approved.drain(..) {
+            // Match the latest decision for the exact grant, including the
+            // capability generation and the consent wording it approved.
+            let ids: Vec<_> = approved
+                .iter()
+                .map(|cap| cap.capability_id.as_str())
+                .collect();
+            type Decision = (String, i64, i64, String, Option<i64>, i64);
+            let rows: Vec<Decision> = sqlx::query_as(
+                "SELECT DISTINCT ON (capability_id, capability_generation, consent_revision) \
+                    capability_id, capability_generation, consent_revision, decision, expires_at, revision \
+                 FROM trellis_platform.remembered_consent \
+                 WHERE tenant_id = $1 AND principal_id = $2 AND client_id = $3 \
+                   AND binding_kind = $4 AND binding_value = $5 AND capability_id = ANY($6) \
+                 ORDER BY capability_id, capability_generation, consent_revision, revision DESC",
+            )
+            .bind(&grant_tenant_id)
+            .bind(&principal)
+            .bind(&client)
+            .bind(&kind)
+            .bind(&value)
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await?;
+            let decisions: BTreeMap<_, _> = rows
+                .iter()
+                .map(|(id, generation, consent, decision, expiry, revision)| {
+                    (
+                        (id, *generation, *consent),
+                        (decision.as_str(), *expiry, *revision),
+                    )
+                })
+                .collect();
+            for cap in approved {
                 let approval = basis.get(&cap.capability_id).ok_or(AuthError::Denied)?;
-                let consent: Option<(String, Option<i64>, i64)> = sqlx::query_as(
-                    "SELECT decision, expires_at, revision \
-                     FROM trellis_platform.remembered_consent \
-                     WHERE tenant_id = $1 \
-                       AND principal_id = $2 \
-                       AND client_id = $3 \
-                       AND binding_kind = $4 \
-                       AND binding_value = $5 \
-                       AND capability_id = $6 \
-                       AND capability_generation = $7 \
-                       AND consent_revision = $8 \
-                     ORDER BY revision DESC \
-                     LIMIT 1",
-                )
-                .bind(&grant_tenant_id)
-                .bind(&principal)
-                .bind(&client)
-                .bind(&kind)
-                .bind(&value)
-                .bind(&cap.capability_id)
-                .bind(i64::try_from(cap.identity_generation.get()).map_err(|_| AuthError::Denied)?)
-                .bind(i64::try_from(cap.consent_revision.get()).map_err(|_| AuthError::Denied)?)
-                .fetch_optional(&mut *conn)
-                .await?;
+                let consent = decisions
+                    .get(&(
+                        &cap.capability_id,
+                        i64::try_from(cap.identity_generation.get())
+                            .map_err(|_| AuthError::Denied)?,
+                        i64::try_from(cap.consent_revision.get()).map_err(|_| AuthError::Denied)?,
+                    ))
+                    .copied();
                 let expires = if let Some((decision, expires, _)) =
                     consent.filter(|(_, _, revision)| {
                         u64::try_from(*revision).unwrap_or(0) > approval.revision
@@ -559,7 +575,8 @@ fn submit_only(
         participant_digest: String::new(),
         principal_id: principal.clone(),
         graph: None,
-        evidence: String::new(),
+        revision: 0,
+        evidence_digest: String::new(),
         resources: resources.clone(),
         required: required.clone(),
         optional: vec![],
@@ -736,6 +753,7 @@ pub(crate) struct AdmissionPlan {
     pub(super) not_after: i64,
     /// The issued authority's canonical signed bytes.
     pub(super) authority_json: String,
+    pub(super) registry: Value,
 }
 
 impl PostgresAuthorizationStore {
@@ -747,7 +765,7 @@ impl PostgresAuthorizationStore {
         now: i64,
     ) -> Result<Result<IssuedAuthority, AuthError>, AuthError> {
         Ok(self
-            .issue_admission_in_transaction(tx, admission, renew_session, now)
+            .issue_admission_in_transaction(tx, admission, renew_session, None, now)
             .await?
             .map(|(issued, _)| issued))
     }
@@ -757,43 +775,47 @@ impl PostgresAuthorizationStore {
         tx: &mut PgTx<'_>,
         admission: &AdmissionIdentity,
         renew_session: Option<&str>,
+        attached_digest: Option<&str>,
         now: i64,
     ) -> Result<Result<(IssuedAuthority, AdmissionPlan), AuthError>, AuthError> {
         let signer = self.current_signer(tx.conn()).await?;
         let issuer = issuer_key(&signer);
-        if let Some(session) = renew_session {
-            let exact: bool = sqlx::query_scalar(
-                "SELECT EXISTS( \
-                    SELECT 1 FROM trellis_platform.authorization_sessions \
-                    WHERE authorization_session_id = $1 \
-                      AND state = 'active' \
-                      AND runtime_id = $2 \
-                      AND session_public_key = $3 \
-                 )",
+        let (kind, grant, identity) = match &admission.credential {
+            Credential::OAuthGrant(grant) => ("oauthGrant", Some(grant.as_str()), None),
+            Credential::ProvisionedIdentity(identity) => {
+                ("provisionedIdentity", None, Some(identity.as_str()))
+            }
+        };
+        // Read the renewal binding and lifetime once in this serializable
+        // snapshot. Check the credential before any retirement decision.
+        let renewal = if let Some(session) = renew_session {
+            let (binding, deadline, matches): (String, i64, bool) = sqlx::query_as(
+                "SELECT binding_key, hard_deadline, \
+                        credential_kind = $4 AND oauth_grant_id IS NOT DISTINCT FROM $5 \
+                        AND identity_key_id IS NOT DISTINCT FROM $6 \
+                        AND original_refresh_family_id IS NOT DISTINCT FROM $7 \
+                 FROM trellis_platform.authorization_sessions \
+                 WHERE authorization_session_id = $1 AND state = 'active' \
+                   AND runtime_id = $2 AND session_public_key = $3 AND tenant_id = $8",
             )
             .bind(session)
             .bind(&admission.runtime_id)
             .bind(&admission.session_public_key)
-            .fetch_one(tx.conn())
-            .await?;
-            if !exact {
-                return Err(AuthError::Retired);
-            }
-            if session_credential(tx.conn(), session).await? != admission.credential {
+            .bind(kind)
+            .bind(grant)
+            .bind(identity)
+            .bind(&admission.refresh_family_id)
+            .bind(self.tenant_id())
+            .fetch_optional(tx.conn())
+            .await?
+            .ok_or(AuthError::Retired)?;
+            if !matches {
                 return Err(AuthError::Denied);
             }
-            let original: Option<String> = sqlx::query_scalar(
-                "SELECT original_refresh_family_id \
-                 FROM trellis_platform.authorization_sessions \
-                 WHERE authorization_session_id = $1",
-            )
-            .bind(session)
-            .fetch_one(tx.conn())
-            .await?;
-            if original != admission.refresh_family_id {
-                return Err(AuthError::Denied);
-            }
-        }
+            Some((session, binding, deadline))
+        } else {
+            None
+        };
         let family_deadline = match (&admission.credential, &admission.refresh_family_id) {
             (Credential::OAuthGrant(grant), Some(family)) => {
                 match self
@@ -859,68 +881,46 @@ impl PostgresAuthorizationStore {
             }
         }
         let binding_key = digest(&(&current.principal_id, &current.binding))?;
-        let mut session = if let Some(session) = renew_session {
-            let exact: bool = sqlx::query_scalar(
-                "SELECT EXISTS( \
-                    SELECT 1 FROM trellis_platform.authorization_sessions \
-                    WHERE authorization_session_id = $1 \
-                      AND state = 'active' \
-                      AND binding_key = $2 \
-                      AND runtime_id = $3 \
-                      AND session_public_key = $4 \
-                 )",
-            )
-            .bind(session)
-            .bind(&binding_key)
-            .bind(&admission.runtime_id)
-            .bind(&admission.session_public_key)
-            .fetch_one(tx.conn())
-            .await?;
-            if !exact {
+        let existing: Option<(String, i64)> = if let Some((session, binding, deadline)) = renewal {
+            if binding != binding_key {
                 return Err(AuthError::Retired);
             }
-            Some(session.to_owned())
+            Some((session.to_owned(), deadline))
         } else {
-            sqlx::query_scalar(
-                "SELECT authorization_session_id \
+            // Return mismatches explicitly. Filtering them out would allow
+            // a different credential to be treated as a new session.
+            let found: Option<(String, i64, bool)> = sqlx::query_as(
+                "SELECT authorization_session_id, hard_deadline, \
+                        credential_kind = $5 AND oauth_grant_id IS NOT DISTINCT FROM $6 \
+                        AND identity_key_id IS NOT DISTINCT FROM $7 \
+                        AND original_refresh_family_id IS NOT DISTINCT FROM $8 \
                  FROM trellis_platform.authorization_sessions \
-                 WHERE tenant_id = $1 \
-                   AND binding_key = $2 \
-                   AND runtime_id = $3 \
-                   AND session_public_key = $4 \
-                   AND state = 'active'",
+                 WHERE tenant_id = $1 AND binding_key = $2 AND runtime_id = $3 \
+                   AND session_public_key = $4 AND state = 'active'",
             )
             .bind(self.tenant_id())
             .bind(&binding_key)
             .bind(&admission.runtime_id)
             .bind(&admission.session_public_key)
+            .bind(kind)
+            .bind(grant)
+            .bind(identity)
+            .bind(&admission.refresh_family_id)
             .fetch_optional(tx.conn())
-            .await?
+            .await?;
+            if let Some((id, deadline, matches)) = found {
+                if !matches {
+                    return Err(AuthError::Denied);
+                }
+                Some((id, deadline))
+            } else {
+                None
+            }
         };
-        if let Some(existing) = &session {
-            if session_credential(tx.conn(), existing).await? != admission.credential {
-                return Err(AuthError::Denied);
-            }
-            let original: Option<String> = sqlx::query_scalar(
-                "SELECT original_refresh_family_id \
-                 FROM trellis_platform.authorization_sessions \
-                 WHERE authorization_session_id = $1",
-            )
-            .bind(existing)
-            .fetch_one(tx.conn())
-            .await?;
-            if original != admission.refresh_family_id {
-                return Err(AuthError::Denied);
-            }
-            let expired: bool = sqlx::query_scalar(
-                "SELECT hard_deadline <= $2 \
-                 FROM trellis_platform.authorization_sessions \
-                 WHERE authorization_session_id = $1",
-            )
-            .bind(existing)
-            .bind(now)
-            .fetch_one(tx.conn())
-            .await?;
+        let mut existing_deadline = i64::MAX;
+        let mut session = None;
+        if let Some((ref existing, deadline)) = existing {
+            let expired = deadline <= now;
             if expired
                 || !current.required_missing.is_empty()
                 || loses_authority(tx.conn(), existing, &current, now).await?
@@ -942,31 +942,19 @@ impl PostgresAuthorizationStore {
                 if renew_session.is_some() {
                     return Ok(Err(AuthError::Retired));
                 }
-                session = None;
+            } else {
+                session = Some(existing.clone());
+                existing_deadline = deadline;
             }
         }
         if !current.required_missing.is_empty() {
             return Ok(Err(AuthError::RequiredMissing));
         }
         let session = session.unwrap_or_else(|| IdKind::Session.generate());
-        let (kind, grant, identity) = match &admission.credential {
-            Credential::OAuthGrant(grant) => ("oauthGrant", Some(grant.as_str()), None),
-            Credential::ProvisionedIdentity(identity) => {
-                ("provisionedIdentity", None, Some(identity.as_str()))
-            }
-        };
-        let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT hard_deadline \
-             FROM trellis_platform.authorization_sessions \
-             WHERE authorization_session_id = $1",
-        )
-        .bind(&session)
-        .fetch_optional(tx.conn())
-        .await?;
         let hard_deadline = current
             .root_not_after
             .min(family_deadline)
-            .min(existing.unwrap_or(i64::MAX));
+            .min(existing_deadline);
         let expires_at = current
             .not_after
             .min(hard_deadline)
@@ -999,8 +987,10 @@ impl PostgresAuthorizationStore {
             .iter()
             .map(|cap| cap.capability_id.clone())
             .collect();
+        // CONNECT and its signed admission often issue an identical projection.
+        // Avoid writing a new row version when no persisted evidence changes.
         sqlx::query(
-            "INSERT INTO trellis_platform.authorization_sessions ( \
+            "INSERT INTO trellis_platform.authorization_sessions AS stored ( \
                 authorization_session_id, tenant_id, principal_id, binding_kind, \
                 binding_key, binding_json, runtime_id, session_public_key, \
                 credential_kind, oauth_grant_id, identity_key_id, \
@@ -1014,16 +1004,20 @@ impl PostgresAuthorizationStore {
              ) \
              ON CONFLICT (authorization_session_id) DO UPDATE SET \
                 hard_deadline = LEAST( \
-                    trellis_platform.authorization_sessions.hard_deadline, \
+                    stored.hard_deadline, \
                     EXCLUDED.hard_deadline \
                 ), \
                 latest_context_expiry = GREATEST( \
-                    trellis_platform.authorization_sessions.latest_context_expiry, \
+                    stored.latest_context_expiry, \
                     EXCLUDED.latest_context_expiry \
                 ), \
                 approved_capabilities_json = EXCLUDED.approved_capabilities_json, \
                 approved_capability_ids = EXCLUDED.approved_capability_ids, \
-                revision = trellis_platform.authorization_sessions.revision + 1",
+                revision = stored.revision + 1 \
+             WHERE stored.hard_deadline > EXCLUDED.hard_deadline \
+                OR stored.latest_context_expiry < EXCLUDED.latest_context_expiry \
+                OR stored.approved_capabilities_json IS DISTINCT FROM EXCLUDED.approved_capabilities_json \
+                OR stored.approved_capability_ids IS DISTINCT FROM EXCLUDED.approved_capability_ids",
         )
         .bind(&session)
         .bind(self.tenant_id())
@@ -1092,6 +1086,7 @@ impl PostgresAuthorizationStore {
             .await?;
         }
         let mut providers = current.providers.clone();
+        let mut certificates = Vec::with_capacity(providers.len());
         if let SessionBinding::Service {
             deployment_id,
             instance_id,
@@ -1146,39 +1141,7 @@ impl PostgresAuthorizationStore {
                 .sign(&signer)?;
                 let cert_digest = certificate.digest()?;
                 provider.provider_certificate_digest = cert_digest.clone();
-                sqlx::query(
-                    "INSERT INTO trellis_platform.provider_certificates ( \
-                        certificate_digest, tenant_id, deployment_id, instance_id, \
-                        principal_id, api_id, api_generation, implementation_digest, \
-                        issuer_key_id, implemented_actions_json, signed_bytes, \
-                        issued_at, expires_at \
-                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
-                     ON CONFLICT (certificate_digest) DO NOTHING",
-                )
-                .bind(&cert_digest)
-                .bind(self.tenant_id())
-                .bind(deployment_id)
-                .bind(instance_id)
-                .bind(&current.principal_id)
-                .bind(&provider.api_id)
-                .bind(i64::try_from(provider.generation.get()).map_err(|_| AuthError::Denied)?)
-                .bind(&provider.implementation_digest)
-                .bind(&issuer.key_id)
-                .bind(serde_json::to_value(&certificate.implemented_actions)?)
-                .bind(json(&certificate)?.into_bytes())
-                .bind(now)
-                .bind(expires_at)
-                .execute(tx.conn())
-                .await?;
-                enqueue_effect(
-                    tx,
-                    self.tenant_id(),
-                    "authority_publish",
-                    &serde_json::json!({"kind": "provider", "digest": cert_digest}),
-                    None,
-                    now,
-                )
-                .await?;
+                certificates.push((cert_digest, certificate));
             }
         }
         let mut extensions = serde_json::Map::new();
@@ -1311,13 +1274,64 @@ impl PostgresAuthorizationStore {
         // Canonical signed bytes, stored and served exactly; the digest addresses them.
         let authority_json = json(&authority)?;
         let digest = text_digest(&authority_json);
+        let registry = admission_registry(tx.conn(), self.tenant_id(), &issuer).await?;
         super::own_context::ensure_first_reply_fits(
             &self.settings,
             &issuer.key_id,
             &authority.unsigned,
             &authority_json,
-            admission_registry(tx.conn(), self.tenant_id(), &issuer).await?,
+            registry.clone(),
         )?;
+        let plan = AdmissionPlan {
+            signer,
+            issuer,
+            native,
+            not_after,
+            authority_json,
+            registry,
+        };
+        // The attachment references the committed (digest, session) pair.
+        // Recompute all policy and signed bytes first. Only an exact match
+        // proves CONNECT already stored these certificates, authority,
+        // retention bound and durable publication intents atomically.
+        if attached_digest == Some(digest.as_str()) {
+            return Ok(Ok((IssuedAuthority { authority, digest }, plan)));
+        }
+        for (cert_digest, certificate) in certificates {
+            sqlx::query(
+                "INSERT INTO trellis_platform.provider_certificates ( \
+                        certificate_digest, tenant_id, deployment_id, instance_id, \
+                        principal_id, api_id, api_generation, implementation_digest, \
+                        issuer_key_id, implemented_actions_json, signed_bytes, \
+                        issued_at, expires_at \
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+                     ON CONFLICT (certificate_digest) DO NOTHING",
+            )
+            .bind(&cert_digest)
+            .bind(self.tenant_id())
+            .bind(&certificate.deployment_id)
+            .bind(&certificate.instance_id)
+            .bind(&current.principal_id)
+            .bind(&certificate.api_id)
+            .bind(i64::try_from(certificate.generation.get()).map_err(|_| AuthError::Denied)?)
+            .bind(&certificate.implementation_digest)
+            .bind(&certificate.issuer_key_id)
+            .bind(serde_json::to_value(&certificate.implemented_actions)?)
+            .bind(json(&certificate)?.into_bytes())
+            .bind(now)
+            .bind(expires_at)
+            .execute(tx.conn())
+            .await?;
+            enqueue_effect(
+                tx,
+                self.tenant_id(),
+                "authority_publish",
+                &serde_json::json!({"kind": "provider", "digest": cert_digest}),
+                None,
+                now,
+            )
+            .await?;
+        }
         let api_ids: Vec<String> = authority
             .unsigned
             .apis
@@ -1335,8 +1349,8 @@ impl PostgresAuthorizationStore {
         .bind(&digest)
         .bind(self.tenant_id())
         .bind(&session)
-        .bind(&issuer.key_id)
-        .bind(authority_json.as_bytes())
+        .bind(&plan.issuer.key_id)
+        .bind(plan.authority_json.as_bytes())
         .bind(serde_json::to_value(&authority.unsigned.apis)?)
         .bind(&api_ids)
         .bind(now)
@@ -1347,13 +1361,18 @@ impl PostgresAuthorizationStore {
         ))?)
         .execute(tx.conn())
         .await?;
+        // Reserve up to one minute of issuer retention on extension. This
+        // shared high-water mark is separate from every signed expiry and
+        // each record's exact acceptance deadline. Concurrent reconnects in
+        // the covered interval need no write to the common signer row.
         sqlx::query(
             "UPDATE trellis_platform.authorization_issuers \
-             SET maximum_acceptance_deadline = GREATEST(maximum_acceptance_deadline, $1) \
-             WHERE key_id = $2",
+             SET maximum_acceptance_deadline = $3 \
+             WHERE key_id = $2 AND maximum_acceptance_deadline < $1",
         )
         .bind(maximum_acceptance)
-        .bind(&issuer.key_id)
+        .bind(&plan.issuer.key_id)
+        .bind(maximum_acceptance.saturating_add(60))
         .execute(tx.conn())
         .await?;
         enqueue_effect(
@@ -1365,16 +1384,7 @@ impl PostgresAuthorizationStore {
             now,
         )
         .await?;
-        Ok(Ok((
-            IssuedAuthority { authority, digest },
-            AdmissionPlan {
-                signer,
-                issuer,
-                native,
-                not_after,
-                authority_json,
-            },
-        )))
+        Ok(Ok((IssuedAuthority { authority, digest }, plan)))
     }
 
     pub(super) async fn catalog_in_transaction(

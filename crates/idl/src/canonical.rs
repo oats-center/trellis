@@ -163,6 +163,9 @@ pub(crate) fn selected_surface_digest_cached(
                 );
                 append_errors(&mut output, graph, api, errors, schemas)?;
             }
+            ActionDefinition::Broadcast { payload } => {
+                append_schema(&mut output, graph, payload, schemas)?
+            }
             ActionDefinition::Event {
                 payload,
                 parameters,
@@ -173,9 +176,16 @@ pub(crate) fn selected_surface_digest_cached(
                     &serde_json::to_string(parameters).expect("event paths serialize"),
                 );
             }
-            ActionDefinition::Live { input, event } => {
+            ActionDefinition::Live {
+                input,
+                event,
+                delivery,
+            } => {
                 append_schema(&mut output, graph, input, schemas)?;
                 append_schema(&mut output, graph, event, schemas)?;
+                if *delivery != LiveDelivery::Ordered {
+                    append_digest_field(&mut output, delivery.as_str());
+                }
             }
         }
     }
@@ -814,6 +824,9 @@ fn render_action(output: &mut String, id: &ActionId, value: &ActionDefinition, i
                 output.push_str("    upload;\n");
             }
         }
+        ActionDefinition::Broadcast { payload } => {
+            writeln!(output, "    payload {};", imports.ty(payload)).unwrap()
+        }
         ActionDefinition::Event {
             payload,
             parameters,
@@ -832,9 +845,16 @@ fn render_action(output: &mut String, id: &ActionId, value: &ActionDefinition, i
                 .unwrap();
             }
         }
-        ActionDefinition::Live { input, event } => {
+        ActionDefinition::Live {
+            input,
+            event,
+            delivery,
+        } => {
             writeln!(output, "    input {};", imports.ty(input)).unwrap();
             writeln!(output, "    event {};", imports.ty(event)).unwrap();
+            if *delivery != LiveDelivery::Ordered {
+                writeln!(output, "    delivery {};", delivery.as_str()).unwrap();
+            }
         }
     }
     output.push_str("  }\n");
@@ -854,6 +874,12 @@ fn render_selection(output: &mut String, value: &ActionSelection, indent: &str) 
     let prefix = match value.direction {
         InteractionDirection::Call => "rpc",
         InteractionDirection::Invoke => "operation",
+        InteractionDirection::Publish if value.action.kind == ActionKind::Broadcast => {
+            "publish broadcast"
+        }
+        InteractionDirection::Subscribe if value.action.kind == ActionKind::Broadcast => {
+            "subscribe broadcast"
+        }
         InteractionDirection::Publish => "publish event",
         InteractionDirection::Subscribe if value.action.kind == ActionKind::Event => {
             "subscribe event"
@@ -1329,6 +1355,12 @@ fn selection_key(value: &ActionSelection) -> String {
     let prefix = match value.direction {
         InteractionDirection::Call => "rpc",
         InteractionDirection::Invoke => "operation",
+        InteractionDirection::Publish if value.action.kind == ActionKind::Broadcast => {
+            "publish broadcast"
+        }
+        InteractionDirection::Subscribe if value.action.kind == ActionKind::Broadcast => {
+            "subscribe broadcast"
+        }
         InteractionDirection::Publish => "publish event",
         InteractionDirection::Subscribe if value.action.kind == ActionKind::Event => {
             "subscribe event"
@@ -1415,8 +1447,10 @@ fn collect_action(
                 .values()
                 .for_each(|value| collect_ref(value, root, refs));
         }
-        ActionDefinition::Event { payload, .. } => collect_ref(payload, root, refs),
-        ActionDefinition::Live { input, event } => {
+        ActionDefinition::Event { payload, .. } | ActionDefinition::Broadcast { payload } => {
+            collect_ref(payload, root, refs)
+        }
+        ActionDefinition::Live { input, event, .. } => {
             collect_ref(input, root, refs);
             collect_ref(event, root, refs);
         }
@@ -1439,8 +1473,10 @@ fn action_refs<'a>(value: &'a ActionDefinition, refs: &mut Vec<&'a TypeRef>) {
             refs.extend(update);
             refs.extend(signals.values());
         }
-        ActionDefinition::Event { payload, .. } => refs.push(payload),
-        ActionDefinition::Live { input, event } => refs.extend([input, event]),
+        ActionDefinition::Event { payload, .. } | ActionDefinition::Broadcast { payload } => {
+            refs.push(payload)
+        }
+        ActionDefinition::Live { input, event, .. } => refs.extend([input, event]),
     }
 }
 
@@ -1537,6 +1573,7 @@ fn raw_kind(value: ActionKind) -> &'static str {
     match value {
         ActionKind::Rpc => "rpc",
         ActionKind::Operation => "operation",
+        ActionKind::Broadcast => "broadcast",
         ActionKind::Event => "event",
         ActionKind::Live => "live",
     }

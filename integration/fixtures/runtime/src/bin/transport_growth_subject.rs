@@ -255,14 +255,21 @@ async fn run(telemetry: &TelemetryGuard) -> Result<(), Box<dyn std::error::Error
                     return Err("an Advance is already held".into());
                 }
                 let api = growth(&api).clone();
-                emit("TRANSPORT_GROWTH_ADVANCE_STARTED")?;
                 held_advance = Some(tokio::spawn(async move {
-                    match api
-                        .advance(&Empty {
-                            extra: Default::default(),
-                        })
-                        .await
-                    {
+                    let input = Empty {
+                        extra: Default::default(),
+                    };
+                    let call = api.advance(&input);
+                    tokio::pin!(call);
+                    // Tell the harness only after the SDK has actually tried
+                    // the call, even when the transport is still unavailable.
+                    let initial = futures_util::poll!(&mut call);
+                    let _ = emit("TRANSPORT_GROWTH_ADVANCE_STARTED");
+                    let result = match initial {
+                        std::task::Poll::Pending => call.await,
+                        std::task::Poll::Ready(result) => result,
+                    };
+                    match result {
                         Ok(_) => {
                             let _ = emit("TRANSPORT_GROWTH_ADVANCE_OK");
                         }

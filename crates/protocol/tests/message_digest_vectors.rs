@@ -4,8 +4,10 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use trellis_protocol::transfer::{
-    transfer_frame_digest, transfer_server_proof_digest, TransferFrameDescriptor,
+    transfer_data_prefix, transfer_frame_digest, transfer_server_proof_digest,
+    TransferFrameDescriptor,
 };
 use trellis_protocol::{
     live_server_proof_digest, session_event_signing_digest, session_request_signing_digest,
@@ -32,6 +34,19 @@ fn per_message_digests_match_the_pinned_cross_language_vectors() {
     assert!(!vectors.is_empty());
     for vector in vectors {
         let payload = bytes(vector["payloadHex"].as_str().unwrap());
+        let payload = if let Some(previous) = vector["previousHex"].as_str() {
+            let previous = bytes(previous);
+            let mut hash = Sha256::new_with_prefix(&previous);
+            hash.update(&payload);
+            transfer_data_prefix(
+                previous.len() as u64,
+                payload.len() as u64,
+                hash.finalize().into(),
+            )
+            .to_vec()
+        } else {
+            payload
+        };
         let text = |name: &str| vector[name].as_str().unwrap().to_owned();
         let actual = match vector["kind"].as_str().unwrap() {
             "transferFrame" => URL_SAFE_NO_PAD.encode(

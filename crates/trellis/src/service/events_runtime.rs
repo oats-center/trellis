@@ -34,18 +34,77 @@ impl EventsRuntime {
     /// Return the subject of the message at `sequence`, or `None` when the
     /// stream no longer holds it because it expired, was purged, or was deleted.
     pub async fn stream_message_subject(&self, sequence: u64) -> Result<Option<String>, String> {
-        let stream = jetstream::new(self.nats.clone())
-            .get_stream_no_info(EVENT_STREAM)
+        Ok(self.raw_message(sequence).await?.map(|msg| msg.subject))
+    }
+
+    /// Read the original publication in this account. An expired sequence
+    /// returns `None`. Broker failures remain errors.
+    pub async fn stream_message(
+        &self,
+        sequence: u64,
+    ) -> Result<Option<jetstream::message::StreamMessage>, String> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let Some(mut raw) = self.raw_message(sequence).await? else {
+            return Ok(None);
+        };
+        // async-nats 0.53 replaces repeated headers in get_raw_message,
+        // while consumer delivery appends them. Preserve the same values and
+        // order that the projector authenticated, including continuation lines.
+        let encoded = raw.headers.take();
+        let mut message =
+            jetstream::message::StreamMessage::try_from(raw).map_err(|error| error.to_string())?;
+        if let Some(encoded) = encoded {
+            let bytes = STANDARD
+                .decode(encoded)
+                .map_err(|error| error.to_string())?;
+            let text = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+            let mut lines = text.lines().peekable();
+            if lines.next().and_then(|line| line.split_whitespace().next()) != Some("NATS/1.0") {
+                return Err("invalid JetStream header block".into());
+            }
+            while let Some(line) = lines.next() {
+                if line.is_empty() {
+                    continue;
+                }
+                let (name, value) = line.split_once(':').ok_or("invalid JetStream header")?;
+                let name = name
+                    .parse::<async_nats::HeaderName>()
+                    .map_err(|error| error.to_string())?;
+                let mut value = value.trim_start().to_owned();
+                while let Some(next) = lines.next_if(|s| s.starts_with(char::is_whitespace)) {
+                    value.push_str(next);
+                }
+                message.headers.append(name, value.trim_end());
+            }
+        }
+        Ok(Some(message))
+    }
+
+    async fn raw_message(
+        &self,
+        sequence: u64,
+    ) -> Result<Option<jetstream::stream::RawMessage>, String> {
+        use jetstream::response::Response;
+        #[derive(serde::Deserialize)]
+        struct Stored {
+            message: jetstream::stream::RawMessage,
+        }
+        let response: Response<Stored> = jetstream::new(self.nats.clone())
+            .request(
+                format!("STREAM.MSG.GET.{EVENT_STREAM}"),
+                &serde_json::json!({"seq": sequence}),
+            )
             .await
             .map_err(|error| error.to_string())?;
-        match stream.get_raw_message(sequence).await {
-            Ok(message) => Ok(Some(message.subject.to_string())),
-            Err(error)
-                if error.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound =>
+        match response {
+            Response::Ok(stored) => Ok(Some(stored.message)),
+            Response::Err { error }
+                if error.error_code() == jetstream::ErrorCode::NO_MESSAGE_FOUND =>
             {
                 Ok(None)
             }
-            Err(error) => Err(error.to_string()),
+            Response::Err { error } => Err(error.to_string()),
         }
     }
 

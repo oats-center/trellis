@@ -12,7 +12,7 @@ use runtime_trellis::types::Value;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use std::io::Write as _;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use trellis_rs::service::{generate_transfer_id, FileTransferInfo, ServerError};
 
 fn emit(value: serde_json::Value) {
@@ -44,21 +44,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             assert!(operation.take_upload_stream().is_none(), "taken once");
             let mut hasher = Sha256::new();
             let mut size = 0usize;
-            let mut buffer = vec![0; 64 * 1024];
             let mut announced = false;
             loop {
-                let read = match stream.read(&mut buffer).await {
-                    Ok(read) => read,
+                let bytes = match stream.next_chunk().await {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => break,
                     Err(error) => {
                         emit(json!({"streamError": error.to_string()}));
                         return Err(ServerError::Internal(error.to_string()));
                     }
                 };
-                if read == 0 {
-                    break;
-                }
-                hasher.update(&buffer[..read]);
-                size += read;
+                hasher.update(&bytes);
+                size += bytes.len();
                 if !announced {
                     announced = true;
                     // The caller is still sending: bytes reach the handler

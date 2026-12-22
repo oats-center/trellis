@@ -1,6 +1,7 @@
 import { auth, events as eventlog, health, jobs } from trellis;
 
 model Value { value: string; }
+model Position { vehicle: string; value: string; }
 model UpdateDetail { count: int64; payload: bytes; }
 model Update { value: string; nested: UpdateDetail; }
 model Empty {}
@@ -37,8 +38,11 @@ api runtime@v1 {
   rpc Generate { input Value; output Value; download; }
   event Changed { payload Value; params [value]; }
   live Watch { input Empty; event Value; }
+  live Latest { input Empty; event Value; delivery latest; }
+  live Fleet { input Empty; event Position; }
+  live Preview { input Empty; event Value; delivery best_effort; }
   capabilities {
-    capability transfers.transport { title "Transport"; description "Exercise the runtime transport surfaces."; grants "The caller may invoke and observe the fixture transports."; allows { rpc Echo; operation Work; operation Upload; operation Ingest; publish event Changed; subscribe event Changed; live Watch; } }
+    capability transfers.transport { title "Transport"; description "Exercise the runtime transport surfaces."; grants "The caller may invoke and observe the fixture transports."; allows { rpc Echo; operation Work; operation Upload; operation Ingest; publish event Changed; subscribe event Changed; live Watch; live Latest; live Fleet; live Preview; } }
     capability echo.call { title "Echo"; description "Invoke the echo RPC."; grants "The caller may echo values."; allows { rpc Echo; } }
     capability operations.work { title "Work"; description "Execute the work operation."; grants "The caller may execute and control work."; allows { operation Work; } }
     capability transfers.download { title "Download"; description "Download a fixture value."; grants "The caller may download values."; allows { rpc Download; rpc Generate; } }
@@ -176,6 +180,7 @@ service OperationProvider {
   implements runtime;
   job keyedWork { title "Keyed work"; description "Rust keyed queue acceptance."; payload KeyedValue; result KeyedValue; key_concurrency { path key; policy queue; } }
 }
+service StreamSender { use runtime { required capability transfers.transport; } }
 service OperationCaller { use runtime { required capability operations.work; } }
 agent EchoCaller { use runtime { required capability echo.call; } }
 agent Observer {
@@ -643,3 +648,15 @@ service MovingService {
     verify token { secret config apiKey; header "X-Hook-Token"; }
   }
 }
+
+api positions@v1 {
+  title "Fleet positions";
+  description "One authorized reading for all current listeners.";
+  broadcast Position { payload Sample; }
+  capabilities {
+    capability position.send { title "Publish positions"; description "Send readings."; grants "Publish positions."; allows { publish broadcast Position; } }
+    capability position.read { title "Observe positions"; description "Receive new readings."; grants "Observe positions."; allows { subscribe broadcast Position; } }
+  }
+}
+service PositionSource { use positions { required capability position.send; } }
+service PositionDisplay { use positions { required capability position.read; } }

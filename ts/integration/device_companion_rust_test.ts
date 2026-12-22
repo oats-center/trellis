@@ -190,6 +190,28 @@ test("Rust device companion renews admitted authority and resumes after restart 
         try {
           await marker("DEVICE_COMPANION_READY");
           if (leg === 0) {
+            const observer = await runtime.connectClient({
+              name: "companion-health",
+              contract: apps.Observer.request,
+            });
+            try {
+              const instance = await runtime.waitFor(async () => {
+                const report = await observer
+                  .healthInspect({
+                    participantKind: "device",
+                    contractId: participants.AgentDevice.participant.identity,
+                  })
+                  .orThrow();
+                return report.instances[0] ?? false;
+              });
+              assert.equal(
+                Date.parse(instance.heartbeatDeadline) -
+                  Date.parse(instance.observedAt),
+                90_000,
+              );
+            } finally {
+              await observer.connection.close();
+            }
             assert(nonce);
             assert(scope);
             assert(clientId);

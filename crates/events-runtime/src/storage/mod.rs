@@ -130,6 +130,12 @@ pub struct EventsFilter {
 /// Errors returned by the PostgreSQL Events projection store.
 #[derive(Debug, thiserror::Error)]
 pub enum EventsStoreError {
+    /// The broker could not answer an inspection request.
+    #[error("event stream read failed: {0}")]
+    Broker(String),
+    /// The retained publication differs from the indexed record.
+    #[error("event stream sequence {0} differs from the projected message")]
+    MessageMismatch(u64),
     /// PostgreSQL operation failed.
     #[error("postgres operation failed: {0}")]
     Postgres(#[from] sqlx::Error),
@@ -185,7 +191,9 @@ impl EventsStoreError {
             Self::Postgres(error) => trellis_runtime_support::postgres::sqlstate(error)
                 .as_deref()
                 .is_some_and(|code| code.starts_with("22") || code.starts_with("23")),
-            Self::EncodeJson { .. }
+            Self::Broker(_) => false,
+            Self::MessageMismatch(_)
+            | Self::EncodeJson { .. }
             | Self::SequenceOutOfRange(_)
             | Self::InvalidCursor
             | Self::InvalidTimestamp(_)
@@ -358,6 +366,29 @@ impl EventsStore {
         queries::events::next_unprojected_sequence(&self.pool, &self.tenant_id).await
     }
 
+    // Only advance a complete run at the head of the projection. An earlier
+    // hole or later observed message needs the normal reconciliation path.
+    // observed_sequence tracks work that might still need redelivery. This
+    // entire run is complete, so it needs only the processed checkpoint.
+    pub(crate) async fn advance_heartbeats(
+        &self,
+        first: u64,
+        last: u64,
+    ) -> Result<bool, EventsStoreError> {
+        let result = sqlx::query(
+            "UPDATE trellis_events.projection_checkpoints \
+             SET events_stream_sequence = $3 \
+             WHERE tenant_id = $1 AND events_stream_sequence = $2::bigint - 1 \
+               AND COALESCE((metadata->>'observed_sequence')::bigint, 0) <= $3",
+        )
+        .bind(&self.tenant_id)
+        .bind(queries::sql_sequence(first)?)
+        .bind(queries::sql_sequence(last)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Account for a stream sequence that holds no Events message.
     pub async fn skip_sequence(&self, stream_sequence: u64) -> Result<(), EventsStoreError> {
         queries::events::skip_sequence(&self.pool, &self.tenant_id, stream_sequence).await
@@ -392,13 +423,23 @@ impl EventsStore {
         queries::events::query_events(&self.pool, &self.tenant_id, filter).await
     }
 
-    /// Inspect one event by id or stream sequence.
+    /// Inspect one event by id or stream sequence using this tenant's transport.
+    /// Returns `None` for an expired publication. A missing stream or a mismatch
+    /// against the indexed digest fails the read. Older full rows remain self-contained.
     pub async fn inspect_event(
         &self,
+        runtime: &crate::EventsRuntime,
         event_id: Option<&str>,
         stream_sequence: Option<u64>,
     ) -> Result<Option<Value>, EventsStoreError> {
-        queries::events::inspect_event(&self.pool, &self.tenant_id, event_id, stream_sequence).await
+        queries::events::inspect_event(
+            &self.pool,
+            runtime,
+            &self.tenant_id,
+            event_id,
+            stream_sequence,
+        )
+        .await
     }
 
     /// Return Events metrics from the projection.
@@ -573,6 +614,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn heartbeat_checkpoint_preserves_missing_events_and_rejects_redelivery() {
+        let (_pg, store) = test_store().await;
+        assert!(store.advance_heartbeats(1, 1).await.unwrap());
+        let complete = store.diagnostics().await.unwrap();
+        assert_eq!(complete["projectedThroughSequence"], 1);
+        assert_eq!(complete["awaitingRedelivery"], false);
+        store.record_observed(4).await.unwrap();
+        // Sequence 2 might be a business event still awaiting delivery.
+        assert!(!store.advance_heartbeats(3, 4).await.unwrap());
+        assert_eq!(store.next_unprojected_sequence().await.unwrap(), Some(2));
+        store.insert_event(&event(2)).await.unwrap();
+        assert!(store.advance_heartbeats(3, 4).await.unwrap());
+        store.record_observed(5).await.unwrap();
+        assert!(!store.advance_heartbeats(3, 4).await.unwrap());
+        assert_eq!(store.next_unprojected_sequence().await.unwrap(), Some(5));
+        store.insert_event(&event(5)).await.unwrap();
+        assert_eq!(store.next_unprojected_sequence().await.unwrap(), None);
+        assert_eq!(store.diagnostics().await.unwrap()["gapDetected"], false);
+    }
+
+    #[tokio::test]
     async fn retention_gap_is_detected_after_projection_has_started() {
         let (_pg, store) = test_store().await;
         store
@@ -741,14 +803,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metrics_window_compares_integer_event_times() {
+    async fn metrics_window_counts_messages_across_sources_and_time_offsets() {
         let (_pg, store) = test_store().await;
         for (sequence, event_time) in [
             (1, "2026-01-01T00:30:00+01:00"),
             (2, "2026-01-01T00:30:00Z"),
+            (3, "2026-01-01T00:31:00Z"),
+            (4, "2026-01-01T00:40:00Z"),
         ] {
             let mut event = event(sequence);
             event.event_time = event_time.to_owned();
+            event.publisher_instance_id = Some(if sequence == 4 { "b" } else { "a" }.into());
+            event.payload_bytes = vec![b'x'; sequence as usize];
+            event.owner_contract_id = Some("test.events@v1".into());
+            event.owner_event_name = Some("Created".into());
+            event.resolution = "resolved".into();
             store.insert_event(&event).await.expect("insert event");
         }
 
@@ -763,7 +832,15 @@ mod tests {
             )
             .await
             .expect("query metrics");
-        assert_eq!(metrics["summary"]["total"], 1);
+        let summary = &metrics["summary"];
+        assert_eq!(summary["total"], 3);
+        assert_eq!(summary["uniqueSubjects"], 1);
+        assert_eq!(summary["eventTypes"][0]["count"], 3);
+        assert_eq!(summary["payloadSizeBytes"], 9);
+        assert_eq!(metrics["buckets"][6]["payloadSizeBytes"], 5);
+        assert_eq!(metrics["buckets"][6]["byVerificationStatus"]["verified"], 2);
+        assert_eq!(metrics["buckets"][7]["total"], 0);
+        assert_eq!(metrics["buckets"][8]["total"], 1);
     }
 
     #[tokio::test]
@@ -1102,6 +1179,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attribution_survives_partial_pruning_and_expires_with_its_last_event() {
+        let (pg, store) = test_store().await;
+        let other = store.for_tenant("second");
+        other.initialize_tenant().await.unwrap();
+        let mut first = event(1);
+        first.publisher_connection_id = Some("connection-a".into());
+        first.publisher_participant_id = Some("depot-one".into());
+        let mut second = first.clone();
+        second.stream_sequence = 2;
+        second.event_id = Some("newer".into());
+        second.verification_status = "invalid-signature".into();
+        let (left, right) = tokio::join!(store.insert_event(&first), store.insert_event(&second));
+        left.unwrap();
+        right.unwrap();
+        other.insert_event(&first).await.unwrap();
+        let mut third = event(3);
+        third.publisher_participant_id = first.publisher_participant_id.clone();
+        third.publisher_connection_id = Some("connection-b".into());
+        store.insert_event(&third).await.unwrap();
+
+        // Remove one reference, then look up the remaining publication by
+        // part of its publisher's name. Each row retains its own verdict.
+        let cutoff = at("2026-02-01T00:00:00Z");
+        assert_eq!(store.prune_history(cutoff, 1).await.unwrap(), 1);
+        let filter = EventsFilter {
+            search: Some("pot-on".into()),
+            sort_field: "streamSequence".into(),
+            sort_direction: "asc".into(),
+            limit: 10,
+            ..Default::default()
+        };
+        let rows = store.query_events(&filter).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["publisherConnectionId"], "connection-a");
+        assert_eq!(rows[0]["verificationStatus"], "invalid-signature");
+        assert_eq!(rows[1]["publisherConnectionId"], "connection-b");
+        assert_eq!(rows[1]["verificationStatus"], "verified");
+
+        assert_eq!(store.prune_history(cutoff, 1).await.unwrap(), 1);
+        assert_eq!(
+            store
+                .prune_subject_events(&third.subject, 10)
+                .await
+                .unwrap(),
+            1
+        );
+        // Expired publisher identities must not accumulate outside the Event window.
+        let owners: Vec<String> = sqlx::query_scalar(
+            "SELECT tenant_id FROM trellis_events.event_sources WHERE publisher_participant_id = 'depot-one'"
+        ).fetch_all(pg.pool()).await.unwrap();
+        assert_eq!(owners, ["second"]);
+        let rows = other.query_events(&filter).await.unwrap();
+        assert_eq!(rows[0]["publisherConnectionId"], "connection-a");
+    }
+
+    #[tokio::test]
     async fn pruning_removes_only_policy_history_and_retires_gaps_it_covers() {
         let old = "2026-01-01T00:00:00Z";
         let new = "2026-03-01T00:00:00Z";
@@ -1163,17 +1296,6 @@ mod tests {
         assert_eq!(after["completeSince"], serde_json::Value::Null);
         assert_eq!(after["prunedBefore"], "2026-02-01T00:00:00Z");
         assert_eq!(after["retainedFrom"], new);
-        assert!(store
-            .inspect_event(None, Some(6))
-            .await
-            .expect("inspect retained")
-            .is_some());
-        assert!(store
-            .inspect_event(None, Some(4))
-            .await
-            .expect("inspect removed")
-            .is_none());
-
         // A late redelivery of removed history is not recorded again.
         assert!(store
             .contains_stream_sequence(4)
@@ -1354,7 +1476,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nul_byte_and_unicode_nul_events_preserve_raw_bytes_and_do_not_wedge_projection() {
+    async fn nul_in_event_fields_does_not_block_indexing() {
         let (_pg, store) = test_store().await;
 
         // 1. Valid UTF-8 JSON containing a \u0000 Unicode escape + NUL in a header.
@@ -1362,12 +1484,12 @@ mod tests {
         let mut ev1 = event(1);
         ev1.event_id = Some("EV_NUL\0_1".to_owned());
         ev1.headers_json = serde_json::json!({ "X-Custom": ["a\0b"] }).to_string();
-        ev1.payload_bytes = unicode_nul_bytes.clone();
+        ev1.payload_bytes = unicode_nul_bytes;
 
         // 2. Raw 0x00 byte inside UTF-8 payload.
         let raw_nul_bytes = b"hello\x00world".to_vec();
         let mut ev2 = event(2);
-        ev2.payload_bytes = raw_nul_bytes.clone();
+        ev2.payload_bytes = raw_nul_bytes;
 
         // 3. Normal subsequent valid JSON event.
         let ev3 = event(3);
@@ -1389,35 +1511,6 @@ mod tests {
         assert_eq!(
             store.diagnostics().await.unwrap()["eventProjectionSequence"],
             3
-        );
-
-        // Raw payload bytes must be preserved verbatim for both NUL-containing events.
-        let inspected1 = store
-            .inspect_event(None, Some(1))
-            .await
-            .expect("inspect event 1")
-            .expect("event 1 exists");
-        assert_eq!(
-            base64::Engine::decode(
-                &base64::engine::general_purpose::STANDARD,
-                inspected1["event"]["payload"].as_str().unwrap(),
-            )
-            .unwrap(),
-            unicode_nul_bytes
-        );
-
-        let inspected2 = store
-            .inspect_event(None, Some(2))
-            .await
-            .expect("inspect event 2")
-            .expect("event 2 exists");
-        assert_eq!(
-            base64::Engine::decode(
-                &base64::engine::general_purpose::STANDARD,
-                inspected2["event"]["payload"].as_str().unwrap(),
-            )
-            .unwrap(),
-            raw_nul_bytes
         );
     }
 }

@@ -183,10 +183,25 @@ fn retention_settings_are_validated_where_they_are_read() {
             .validate_for_mode(RuntimeMode::All)
     };
     with("events", "history_retention_days = 365").expect("a longer event history");
-    with("events", "dead_letter_retention_days = 7").expect("the event stream's retention");
+    with(
+        "events",
+        "history_retention_days = 17\ndead_letter_retention_days = 17",
+    )
+    .expect("the journal can expire at the same time as the original");
+    assert!(matches!(
+        with("events", "history_retention_days = 200000"),
+        Err(ConfigError::InvalidRetention {
+            field: "history_retention_days",
+            ..
+        })
+    ));
     // A dead letter removed while its original can still be delivered would
     // be recorded again instead of deduplicated.
-    let error = with("events", "dead_letter_retention_days = 6").unwrap_err();
+    let error = with(
+        "events",
+        "history_retention_days = 17\ndead_letter_retention_days = 16",
+    )
+    .unwrap_err();
     assert!(matches!(
         error,
         ConfigError::InvalidRetention {
@@ -195,7 +210,6 @@ fn retention_settings_are_validated_where_they_are_read() {
             ..
         }
     ));
-    assert!(error.to_string().contains("at least 7"));
     assert!(matches!(
         with("jobs", "history_retention_days = 0"),
         Err(ConfigError::InvalidRetention {

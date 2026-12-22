@@ -121,6 +121,8 @@ export type TrellisSigner = (
 
 export type TrellisAuth = {
   sessionKey: string;
+  /** Optional session-key signer for Live DATA digests only. */
+  signLiveData?: (digest: Uint8Array) => Uint8Array;
   sign: TrellisSigner;
   currentIat?: () => number;
   /** Current authorization-context digest bound into v1 request and event proofs. */
@@ -189,8 +191,21 @@ export type LiveHandlerContext<TInput, TEvent> = {
   input: TInput;
   caller: SessionCaller;
   signal: AbortSignal;
+  /** Publish one reading under the selected delivery policy. */
   emit(
     event: TEvent,
+  ): AsyncResult<
+    void,
+    SchemaValidationError | ValidationError | UnexpectedError
+  >;
+  /**
+   * Publish an already available sequence under the same policy as emit.
+   * Ordered Live may share proofs across consecutive readings. Await before
+   * emitting again and keep the input unchanged until settlement. A failure
+   * can follow a published prefix. An empty sequence does nothing.
+   */
+  emitReady(
+    events: readonly TEvent[],
   ): AsyncResult<
     void,
     SchemaValidationError | ValidationError | UnexpectedError

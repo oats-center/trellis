@@ -548,7 +548,13 @@ async fn outbox_orders_revocation_before_kicks_and_fences_expired_claims() {
             .public_key();
         let admission = fixture_admission(&f, &nkey, NOW).await;
         f.store
-            .admit_connection(&admission, &nkey, &nkey, "offline-broker", 8, NOW)
+            .admit_connection(
+                &admission,
+                &nkey,
+                &nkey,
+                ("offline-broker", 8, "challenge-8"),
+                NOW,
+            )
             .await
     }
     .unwrap();

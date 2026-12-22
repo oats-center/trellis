@@ -104,7 +104,13 @@ async fn physical_kick_queues_exact_attachment_without_retiring_its_logical_sess
     let credential = crate::platform::auth::tests::fixture_admission(&f, &nkey, NOW).await;
     let (attachment, _) = f
         .store
-        .admit_connection(&credential, &nkey, &nkey, "server-a", 17, NOW)
+        .admit_connection(
+            &credential,
+            &nkey,
+            &nkey,
+            ("server-a", 17, "challenge-17"),
+            NOW,
+        )
         .await
         .unwrap();
     let session = attachment.authorization_session_id.clone();

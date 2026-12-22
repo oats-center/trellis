@@ -61,7 +61,7 @@ To run multiple `trellis-server` replicas behind a load balancer:
 ## Upgrading from 0.104.1
 
 1. Take a [complete backup](/guides/running-trellis/upkeep) and rehearse restoring it into an empty database with an isolated broker. Use `--database-url` to select the recovery database. Keep the original installation available for recovery.
-2. Budget space for indexes and time for migrations. On large installations, prebuild the two [substring search indexes](#substring-search-indexes) while the old server is running. Measure write throughput and projection lag on a representative copy. Check that `statement_timeout_ms` allows the remaining index builds to finish.
+2. Budget space for indexes and time for migrations. On large installations, review the [substring search indexes](#substring-search-indexes) and plan the Event index change during the maintenance window. Measure write throughput and projection lag on a representative copy. Check that `statement_timeout_ms` allows the remaining index builds to finish.
 3. Schedule a maintenance window. Stop the old replicas and split roles. Start one upgraded `platform` or `all` server first. Startup checks the installation and broker, then applies forward migrations under a lease. Each split role migrates its own storage when it starts.
 4. Start the remaining upgraded roles and replicas. Check readiness, workspace sign-in, webhook publication and scheduled jobs before resuming normal traffic. If you need to return to the earlier release, recover the pre-upgrade backup with its matching JetStream data. Changes since the backup will need separate recovery.
 
@@ -73,21 +73,30 @@ The Console searches event metadata and audit records, including the JSON
 details in the audit log. The CLI also supports audit search. Event payloads
 and incoming webhook bodies are outside the event search.
 
-Trellis migrations install PostgreSQL's pg_trgm extension and build GIN
-indexes for these searches. They take additional disk space and add work on
-inserts. Very short or common terms can still read much of the history.
-Narrow the workspace and time range first.
+Events migration `0004` removes the old seven-field search index. It
+preserves existing records, including their stored bodies. New records
+share routing and publisher details within a workspace. Unused source
+records expire with their last Event. The default indexes support exact
+Event ID lookup, sequence, chronological browsing, retention and source
+references. Size sorting, filters and partial-text searches remain available.
 
-On large installations, build the indexes concurrently before upgrading
-to avoid blocking writes during the index builds. The migrations reuse
-these names. If the extension is unavailable or the migration role cannot
-install it, search still works without these indexes. A database administrator
-can run the following statements separately outside a transaction, including
-after the upgrade.
+For installations that frequently look up fragments of Event IDs and trace
+IDs, a database administrator can opt into the narrower index below **after**
+migration. Run each statement outside a transaction. The index adds disk use
+and work per insert. Short or frequent search terms can still scan many rows.
+Try narrowing the time range first.
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
+CREATE INDEX CONCURRENTLY IF NOT EXISTS operator_event_search
+ON trellis_events.events USING gin (event_id gin_trgm_ops, trace_id gin_trgm_ops);
+```
+
+The security audit has its own search index. If the audit migration could
+not install the extension, a database administrator can add the index later.
+
+```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS operator_audit_search
 ON trellis_platform.security_audit USING gin (
     lower(kind) gin_trgm_ops,
@@ -95,23 +104,11 @@ ON trellis_platform.security_audit USING gin (
     lower(coalesce(actor_principal_id, '')) gin_trgm_ops,
     lower(data_json::text) gin_trgm_ops
 );
-
-CREATE INDEX CONCURRENTLY IF NOT EXISTS operator_event_search
-ON trellis_events.events USING gin (
-    event_id gin_trgm_ops,
-    subject gin_trgm_ops,
-    owner_contract_id gin_trgm_ops,
-    owner_event_name gin_trgm_ops,
-    publisher_deployment_id gin_trgm_ops,
-    publisher_participant_id gin_trgm_ops,
-    trace_id gin_trgm_ops
-);
 ```
 
-The migrations reuse existing indexes with these names. After a manual
-concurrent build, check that PostgreSQL reports both indexes as valid.
-If the migrations skipped them, installing the extension later does not rerun
-the migrations. Use the statements above to add the indexes.
+Check that PostgreSQL reports each concurrent build as valid. A logical
+Trellis backup contains the data. Reapply optional indexes after restoring
+to a fresh database.
 
 ## Backup and Restore
 

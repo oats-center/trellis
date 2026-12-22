@@ -1,15 +1,15 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT stream_sequence, event_id, event_time, subject,\n                owner_contract_id, owner_event_name, resolution, verification_status,\n                publisher_kind, publisher_deployment_id, publisher_instance_id,\n                publisher_participant_id, publisher_principal_id,\n                publisher_connection_id, publisher_login_session_id,\n                authorization_context_digest, trace_id,\n                payload_size_bytes, payload_bytes, headers_json\n            FROM trellis_events.events\n            WHERE tenant_id = $1 AND stream_sequence = $2\n            ORDER BY stream_sequence DESC\n            LIMIT 1\n            ",
+  "query": "\n            SELECT stream_sequence AS \"stream_sequence!\", event_id,\n                event_time AS \"event_time!\", subject AS \"subject!\",\n                owner_contract_id, owner_event_name, resolution AS \"resolution!\",\n                verification_status AS \"verification_status!\",\n                publisher_kind, publisher_deployment_id, publisher_instance_id,\n                publisher_participant_id, publisher_principal_id,\n                publisher_connection_id, publisher_login_session_id,\n                authorization_context_digest, trace_id,\n                payload_size_bytes AS \"payload_size_bytes!\", payload_bytes, headers_json, message_digest\n            FROM trellis_events.event_details\n            WHERE tenant_id = $1 AND stream_sequence = $2\n            ORDER BY stream_sequence DESC\n            LIMIT 1\n            ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "stream_sequence",
+        "name": "stream_sequence!",
         "type_info": "Int8",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "stream_sequence"
           }
         }
@@ -20,29 +20,29 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "event_id"
           }
         }
       },
       {
         "ordinal": 2,
-        "name": "event_time",
+        "name": "event_time!",
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "event_time"
           }
         }
       },
       {
         "ordinal": 3,
-        "name": "subject",
+        "name": "subject!",
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "subject"
           }
         }
@@ -53,7 +53,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "owner_contract_id"
           }
         }
@@ -64,29 +64,29 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "owner_event_name"
           }
         }
       },
       {
         "ordinal": 6,
-        "name": "resolution",
+        "name": "resolution!",
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "resolution"
           }
         }
       },
       {
         "ordinal": 7,
-        "name": "verification_status",
+        "name": "verification_status!",
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "verification_status"
           }
         }
@@ -97,7 +97,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "publisher_kind"
           }
         }
@@ -108,7 +108,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "publisher_deployment_id"
           }
         }
@@ -119,7 +119,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "publisher_instance_id"
           }
         }
@@ -130,7 +130,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "publisher_participant_id"
           }
         }
@@ -141,7 +141,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "publisher_principal_id"
           }
         }
@@ -152,7 +152,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "publisher_connection_id"
           }
         }
@@ -163,7 +163,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "publisher_login_session_id"
           }
         }
@@ -174,7 +174,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "authorization_context_digest"
           }
         }
@@ -185,18 +185,18 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "trace_id"
           }
         }
       },
       {
         "ordinal": 17,
-        "name": "payload_size_bytes",
+        "name": "payload_size_bytes!",
         "type_info": "Int8",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "payload_size_bytes"
           }
         }
@@ -207,7 +207,7 @@
         "type_info": "Bytea",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "payload_bytes"
           }
         }
@@ -218,8 +218,19 @@
         "type_info": "Jsonb",
         "origin": {
           "Table": {
-            "table": "trellis_events.events",
+            "table": "trellis_events.event_details",
             "name": "headers_json"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "message_digest",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.event_details",
+            "name": "message_digest"
           }
         }
       }
@@ -231,14 +242,6 @@
       ]
     },
     "nullable": [
-      false,
-      true,
-      false,
-      false,
-      true,
-      true,
-      false,
-      false,
       true,
       true,
       true,
@@ -248,10 +251,19 @@
       true,
       true,
       true,
-      false,
-      false,
-      false
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
     ]
   },
-  "hash": "a215b8022bf0f83fc731099940f9a0e2dd811a7bc597df68ae5d8699968eebbd"
+  "hash": "1b0e47c76a6bc61e7f431d6f5c258240468ae009897af8e5e69099044c3ee0dd"
 }

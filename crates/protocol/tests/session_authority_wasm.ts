@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import {
+  createHash,
+  createPublicKey,
+  verify as verifySignature,
+} from "node:crypto";
 import "../../../ts/packages/trellis/auth/protocol_wasm_provider.ts";
 import { initializeProtocolWasmSync } from "../../../ts/packages/trellis/auth/protocol_wasm.ts";
 import { readFile } from "node:fs/promises";
@@ -8,6 +12,7 @@ import { trellisCrypto } from "../../../ts/packages/trellis/auth/crypto.ts";
 import { createAuth } from "../../../ts/packages/trellis/auth/session_auth.ts";
 import {
   create_session_authority_handle,
+  session_request_proof_inputs,
   verify_session_event,
   verify_session_request,
 } from "../../../ts/packages/trellis/auth/protocol_wasm/provider/trellis_protocol_wasm.js";
@@ -71,6 +76,36 @@ try {
     !verify({ ...fixture.request, acceptedRevision: "4" }, fixture.payload).ok,
   );
   assert(!verify(fixture.request, fixture.payload.replace("true", "false")).ok);
+  // Verify the detached inputs with an independent Ed25519 implementation.
+  // A valid signature must not authorize different bytes or a revoked session.
+  const prepare = (payload: string, knownRevoked: boolean) =>
+    JSON.parse(
+      session_request_proof_inputs(
+        handle,
+        JSON.stringify({
+          request: fixture.request,
+          proof: fixture.proof,
+          policy: fixture.verification.policy,
+          knownRevoked,
+        }),
+        createHash("sha256").update(payload).digest(),
+      ),
+    );
+  const check = (payload: string) => {
+    const { key, digest } = prepare(payload, false);
+    return verifySignature(
+      null,
+      Buffer.from(digest, "base64url"),
+      createPublicKey({
+        format: "jwk",
+        key: { kty: "OKP", crv: "Ed25519", x: key },
+      }),
+      Buffer.from(fixture.proof, "base64url"),
+    );
+  };
+  assert(check(fixture.payload));
+  assert(!check(fixture.payload.replace("true", "false")));
+  assert.equal(prepare(fixture.payload, true).error.code, "SessionRevoked");
   const changed = structuredClone(fixture.authority);
   changed.binding.origin = "https://other.example";
   assert.throws(() =>
@@ -134,6 +169,7 @@ try {
     originalPublication: unknown,
     payload = fixture.payload,
     proof = fixture.eventProof,
+    verdictOnly = true,
   ) =>
     JSON.parse(
       verify_session_event(
@@ -144,11 +180,18 @@ try {
           policy: fixture.eventVerification.policy,
           originalPublication,
           knownRevoked: true,
+          verdictOnly,
         }),
         createHash("sha256").update(payload).digest(),
       ),
     );
-  const retained = verify(fixture.event, fixture.originalPublication);
+  const retained = verify(
+    fixture.event,
+    fixture.originalPublication,
+    fixture.payload,
+    fixture.eventProof,
+    false,
+  );
   assert.deepEqual(retained.ok, true);
   assert.deepEqual(retained.eventProofDigest, fixture.eventProofDigest);
   assert.deepEqual(retained.publisherAuthority, fixture.publisherAuthority);

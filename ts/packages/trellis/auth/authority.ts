@@ -9,6 +9,7 @@ import {
 } from "@nats-io/jetstream";
 import {
   assertSessionAuthorityHandleCurrentWasm,
+  nativeProofVerifier,
   verifyAdmissionContextWasm,
   type AdmissionGet,
   type AdmissionContext,
@@ -32,7 +33,7 @@ import {
   type SessionResponse,
   verifyAuthorityMetadataWasm,
   verifySessionEventWasm,
-  verifySessionRequestWasm,
+  verifySessionRequestForDispatch,
   verifySessionResponseWasm,
   type IssuerMetadataQuery,
   type IssuerMetadataResponse,
@@ -40,7 +41,7 @@ import {
   signedBytes,
 } from "./protocol_wasm.ts";
 import { payloadSha256 } from "./message_digests.ts";
-import { type JsonValue } from "./utils.ts";
+import { base64urlEncode, type JsonValue } from "./utils.ts";
 import { requestIssuerMetadata } from "./issuer_metadata.ts";
 
 const authorityLeaseToken = Symbol("verified authority lease");
@@ -48,13 +49,16 @@ const authorityLeaseToken = Symbol("verified authority lease");
 type RecordObject = { [key: string]: JsonValue };
 type CachedAuthority = {
   /** Private admission candidates cannot serve application frames before commit. */
-  unpublished?: boolean;
+  unpublished?: Promise<boolean>;
   handle: SessionAuthorityHandle;
+  /** Last second this immutable handle passed the owner's live time check. */
+  currentAt?: number;
   authority: SessionAuthority;
   digest: string;
   references: number;
   retired: boolean;
   byteLength: number;
+  offerAuthority?: string;
 };
 type VerifiedMaterial = {
   bytes: Uint8Array;
@@ -131,6 +135,10 @@ export class VerifiedAuthority {
   get published(): boolean {
     return !this.#entry.unpublished;
   }
+  /** Settle with the exact candidate when there is no published transport to serve an opening. @internal */
+  get reconnectPublication(): Promise<boolean> | undefined {
+    return this.#owner.transportAvailable ? undefined : this.#entry.unpublished;
+  }
   /** Internal verifier access requires the module-private lease token. */
   entry(token: typeof authorityLeaseToken): CachedAuthority {
     if (token !== authorityLeaseToken || this.#released)
@@ -189,6 +197,17 @@ export class VerifiedAuthority {
     if (this.#released) throw new Error("authority lease released");
     this.#owner.assertCurrent(this.#entry);
   }
+  /** Check a signature with the authenticated key. Coverage is checked separately. */
+  verifyProofDigest(proof: string, digest: Uint8Array): void {
+    const entry = this.entry(authorityLeaseToken);
+    if (nativeProofVerifier)
+      return nativeProofVerifier(
+        proof,
+        digest,
+        entry.authority.sessionPublicKey,
+      );
+    entry.handle.verify_proof_digest(proof, digest);
+  }
   /** Authorize a dispatcher action through its actual signed whole-capability membership. */
   async authorize(apiId: string, action: CatalogActionIdentity): Promise<void> {
     this.assertCurrent();
@@ -218,9 +237,16 @@ export class VerifiedAuthority {
     apiId: string,
     generation: string,
     action: CatalogActionIdentity,
+    certificate?: Uint8Array,
   ): Promise<void> {
     this.assertCurrent();
-    await this.#owner.authorizeProvider(this.#entry, apiId, generation, action);
+    await this.#owner.authorizeProvider(
+      this.#entry,
+      apiId,
+      generation,
+      action,
+      certificate,
+    );
     this.assertCurrent();
   }
   /** Release local material only; accepted domain work is not rolled back. */
@@ -673,10 +699,19 @@ export class SessionAuthorityOwner {
     return verified;
   }
 
+  /** Corrected current time used by every authority check. */
+  get nowUnixSeconds(): number {
+    return this.#now();
+  }
+
   /** Clock and bounds shared by all request/event/provider verification. */
   policy(): SessionAuthorityVerificationPolicy {
+    return this.#policyAt(this.#now());
+  }
+
+  #policyAt(nowUnixSeconds: number): SessionAuthorityVerificationPolicy {
     return {
-      nowUnixSeconds: this.#now(),
+      nowUnixSeconds,
       // The Rust SDK accepts the same window, so a request that waited in a
       // provider's queue or a resend is judged alike by either provider.
       allowedClockSkewSeconds: 30,
@@ -759,7 +794,10 @@ export class SessionAuthorityOwner {
   }> {
     const epoch = ++this.#ownPreparationEpoch;
     const candidate = await this.#verify(bytes, "live");
-    candidate.unpublished = true;
+    const publication = Promise.withResolvers<boolean>();
+    candidate.unpublished = publication.promise;
+    if (bytes.length <= 24 * 1024)
+      candidate.offerAuthority = base64urlEncode(bytes);
     try {
       if (
         candidate.authority.runtimeId !== expected.runtimeId ||
@@ -796,8 +834,9 @@ export class SessionAuthorityOwner {
           finished = true;
           const previous = this.#own;
           this.#own = candidate;
-          candidate.unpublished = false;
+          candidate.unpublished = undefined;
           this.#ownAvailable = true;
+          publication.resolve(true);
           if (previous) {
             previous.retired = true;
             if (!previous.references) previous.handle.free();
@@ -813,6 +852,7 @@ export class SessionAuthorityOwner {
         dispose: () => {
           if (finished) return;
           finished = true;
+          publication.resolve(false);
           candidate.retired = true;
           if (!candidate.references) candidate.handle.free();
         },
@@ -832,14 +872,43 @@ export class SessionAuthorityOwner {
     return VerifiedAuthority.acquire(authorityLeaseToken, this, this.#own);
   }
 
+  /** Whether the owner still has a published transport. @internal */
+  get transportAvailable(): boolean {
+    return this.#ownAvailable;
+  }
+
   /** Suspend application intake when the logical transport has no current generation. */
   setTransportAvailable(available: boolean): void {
     this.#ownAvailable = available;
     for (const listener of this.#listeners) listener();
   }
 
+  /** Signed registry evidence for this exact local Live opening. @internal */
+  openingAuthority(digest: string): string | undefined {
+    return this.#own?.digest === digest ? this.#own.offerAuthority : undefined;
+  }
+
+  /** Return only cached signed public records for this exact local offer. @internal */
+  offerMaterial(digest: string, apiId: string): [string, string][] {
+    const own = this.#own;
+    if (!own || own.digest !== digest) return [];
+    const binding = own.authority.providerBindings.find(
+      (b) => b.apiId === apiId,
+    );
+    if (!binding) return [];
+    const hints: [string, string][] = [];
+    if (own.offerAuthority)
+      hints.push(["trellis-live-authority", own.offerAuthority]);
+    const cert = this.#materials.get(
+      "provider." + binding.providerCertificateDigest,
+    );
+    if (cert && cert.bytes.length <= 24 * 1024)
+      hints.push(["trellis-live-certificate", base64urlEncode(cert.bytes)]);
+    return hints;
+  }
+
   /** Resolve immutable peer material once per digest, bounded independently from active local identity. */
-  async peer(digest: string): Promise<VerifiedAuthority> {
+  async peer(digest: string, inline?: Uint8Array): Promise<VerifiedAuthority> {
     await this.#settleMirrorUpdates();
     if (this.#own?.digest === digest) return this.own();
     let entry = this.#peers.get(digest);
@@ -849,7 +918,7 @@ export class SessionAuthorityOwner {
         if (this.#pending.size >= 32)
           throw new Error("authority resolution budget exceeded");
         pending = (async () => {
-          const bytes = await this.#read("authority", digest);
+          const bytes = inline ?? (await this.#read("authority", digest));
           const verified = await this.#verify(bytes, "live");
           try {
             if (verified.digest !== digest)
@@ -894,8 +963,9 @@ export class SessionAuthorityOwner {
     proof: string,
     action: CatalogActionIdentity,
     role: "consumer" | "provider" = "consumer",
+    inline?: Uint8Array,
   ): Promise<{ caller: VerifiedAuthority; requestProofDigest: string }> {
-    const caller = await this.peer(request.authorityDigest);
+    const caller = await this.peer(request.authorityDigest, inline);
     try {
       if (role === "provider")
         await caller.authorizeProvider(
@@ -905,7 +975,7 @@ export class SessionAuthorityOwner {
         );
       else await caller.authorize(request.apiId, action);
       const entry = caller.entry(authorityLeaseToken);
-      const verified = await verifySessionRequestWasm({
+      const requestProofDigest = await verifySessionRequestForDispatch({
         authorityHandle: entry.handle,
         request,
         payloadSha256: await payloadSha256(payload),
@@ -913,9 +983,8 @@ export class SessionAuthorityOwner {
         policy: this.policy(),
         knownRevoked: this.isRevoked(entry.authority.authorizationSessionId),
       });
-      if (!verified.ok) throw new Error(verified.error.code);
       caller.assertCurrent();
-      return { caller, requestProofDigest: verified.requestProofDigest };
+      return { caller, requestProofDigest };
     } catch (error) {
       caller.release();
       throw error;
@@ -932,14 +1001,17 @@ export class SessionAuthorityOwner {
   ): Promise<
     Extract<AuthenticatedCaller["binding"], { kind: "service" | "device" }>
   > {
-    const provider = await this.peer(response.providerAuthorityDigest);
-    let certificateLease: RetainedMaterialLease<ProviderMaterial> | undefined;
+    // The envelope names both records. Settle both reads so that a
+    // successful lease is released even if its sibling fails.
+    const [authority, metadata] = await Promise.allSettled([
+      this.peer(response.providerAuthorityDigest),
+      this.#metadata("provider", response.providerCertificateDigest),
+    ]);
     try {
-      certificateLease = await this.#metadata(
-        "provider",
-        response.providerCertificateDigest,
-      );
-      const certificate = certificateLease.material;
+      if (authority.status === "rejected") throw authority.reason;
+      if (metadata.status === "rejected") throw metadata.reason;
+      const provider = authority.value;
+      const certificate = metadata.value.material;
       const issuer = await this.#issuer(String(certificate.record.issuerKeyId));
       await this.#settleMirrorUpdates();
       const verified = await verifySessionResponseWasm({
@@ -985,8 +1057,8 @@ export class SessionAuthorityOwner {
       }
       return provider.authority.binding;
     } finally {
-      certificateLease?.release();
-      provider.release();
+      if (metadata.status === "fulfilled") metadata.value.release();
+      if (authority.status === "fulfilled") authority.value.release();
     }
   }
 
@@ -1179,11 +1251,16 @@ export class SessionAuthorityOwner {
     const issuer = this.#liveIssuer(entry.authority.issuerKeyId);
     if (issuer?.state !== "active")
       throw new Error("issuer unavailable for live authority");
+    const revoked = this.isRevoked(entry.authority.authorizationSessionId);
+    // The owner's policy bounds are fixed. Only time and known revocation
+    // vary for this handle. Compare exact seconds even if the clock moves back.
+    if (!revoked && entry.currentAt === now) return;
     assertSessionAuthorityHandleCurrentWasm(
       entry.handle,
-      this.policy(),
-      this.isRevoked(entry.authority.authorizationSessionId),
+      this.#policyAt(now),
+      revoked,
     );
+    entry.currentAt = now;
   }
 
   /** Shared authorization used by RPC, events and long-lived adapters. */
@@ -1307,6 +1384,7 @@ export class SessionAuthorityOwner {
     apiId: string,
     generation: string,
     action: CatalogActionIdentity,
+    certificateBytes?: Uint8Array,
   ): Promise<void> {
     this.assertCurrent(entry);
     const authority = entry.authority;
@@ -1322,6 +1400,8 @@ export class SessionAuthorityOwner {
     const certificateLease = await this.#metadata(
       "provider",
       binding.providerCertificateDigest,
+      undefined,
+      certificateBytes,
     );
     const certificate = certificateLease.material.record;
     try {
@@ -1502,6 +1582,17 @@ export class SessionAuthorityOwner {
     const prefix =
       kind === "authority" ? "context" : kind === "catalog" ? "api" : kind;
     const entry = await this.#material.get(`${prefix}.${key}`);
+    if (kind === "catalog" && (!entry || entry.operation !== "PUT")) {
+      // Only a confirmed absence permits recovery. Malformed registry
+      // records and failed reads still fail closed.
+      const response = await this.#readIssuerMetadata({
+        kind: "catalogResolve",
+        catalogDigest: key,
+      });
+      if (response.result.kind !== "value")
+        throw new AuthorityUnavailableError("catalog unavailable");
+      return signedBytes(response.result.payload);
+    }
     if (!entry || entry.operation !== "PUT" || entry.value.length > 1024 * 1024)
       throw new Error("authority material unavailable");
     return entry.value;
@@ -1790,11 +1881,13 @@ export class SessionAuthorityOwner {
     kind: "provider",
     digest: string,
     at?: number,
+    inline?: Uint8Array,
   ): Promise<RetainedMaterialLease<ProviderMaterial>>;
   async #metadata(
     kind: "catalog" | "provider",
     digest: string,
     at?: number,
+    inline?: Uint8Array,
   ): Promise<RetainedMaterialLease<CatalogMaterial | ProviderMaterial>> {
     const key = `${kind}.${digest}`;
     const cached = this.#materials.get(key);
@@ -1810,7 +1903,7 @@ export class SessionAuthorityOwner {
       pending = (async () => {
         const verified = await this.#authenticateMaterial(
           kind,
-          await this.#read(kind, digest),
+          inline ?? (await this.#read(kind, digest)),
           at,
         );
         try {

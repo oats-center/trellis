@@ -96,6 +96,7 @@ where
     });
     let mut staged: Option<super::telemetry::Payload> = None;
     let mut transferred = 0u64;
+    let mut consumed = 0;
     let mut hasher = Sha256::new();
     let mut eof = false;
     let mut control_seq = 0;
@@ -104,10 +105,15 @@ where
     let mut credit_wait = None;
     let result: Result<(), ServerError> = async {
         loop {
+            // Never split a staged frame. Only the next read uses the live
+            // frame limit, and only authenticated consumption frees capacity.
+            let (frame_limit, byte_limit) =
+                super::transfer_limits(&client, max_frame_bytes, effective.1);
             if let Some(bytes) = staged.as_ref() {
-                if window
-                    .validate_frame_slot(bytes.len() as u64, max_frame_bytes)
-                    .is_ok()
+                if transferred - consumed + bytes.len() as u64 <= byte_limit
+                    && window
+                        .validate_frame_slot(bytes.len() as u64, max_frame_bytes)
+                        .is_ok()
                 {
                     if let Some(wait) = credit_wait.take() {
                         crate::telemetry::lifecycle::Observation::finish(wait, "ok");
@@ -143,6 +149,11 @@ where
                             terminal: None,
                         },
                         bytes.into_bytes(),
+                        Some(transfer_data_prefix(
+                            transferred,
+                            len,
+                            hasher.clone().finalize().into(),
+                        )),
                     )
                     .await?;
                     // Single event owner: credit cannot be processed between handoff and commit.
@@ -241,7 +252,11 @@ where
                                     transport.window_frames.min(declared_frames),
                                     transport.window_bytes.min(declared_bytes),
                                 );
-                                max_frame_bytes = max_frame_bytes.min(effective.1);
+                                (max_frame_bytes, effective.1) = super::transfer_limits(
+                                    &client,
+                                    max_frame_bytes.min(effective.1),
+                                    effective.1,
+                                );
                                 window = SenderWindow::new(FlowLimits {
                                     max_frame_bytes,
                                     window_frames: effective.0,
@@ -314,6 +329,7 @@ where
                                     Some(consumed_bytes.get()),
                                 )
                                 .map_err(|e| error(format!("download credit: {e:?}")))?;
+                            consumed = consumed_bytes.get();
                         }
                         TransferControl::Cancel { .. } => {
                             backend.take();
@@ -363,7 +379,7 @@ where
                 },
                 bytes = async {
                     let reader = reader.as_mut().ok_or_else(|| error("download reader missing"))?;
-                    super::read_ready_frame(reader, max_frame_bytes as usize)
+                    super::read_ready_frame(reader, frame_limit as usize)
                         .await
                         .map_err(error)
                 }, if activated && !eof && staged.is_none() => {
@@ -429,6 +445,7 @@ where
                             }),
                         },
                         Bytes::new(),
+                        None,
                     )
                     .await?;
                     eof = true;

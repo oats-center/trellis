@@ -115,6 +115,101 @@ fn authority_budget_bounds_issuance_and_permissive_readers() {
 }
 
 #[test]
+fn resolved_grants_follow_the_exact_authority_catalog_and_action() {
+    use trellis_protocol::{
+        ApiSurfaceKind, AuthenticatedCatalog, CatalogAction, CatalogActionIdentity,
+        CatalogCapability, CatalogCapabilityMembership, PermissionAction, SignedCatalogSnapshot,
+        CATALOG_SNAPSHOT_FORMAT_V1,
+    };
+    let (_, pinned, initial, policy) = issued();
+    let issuer = SigningKey::from_bytes(&[2; 32]);
+    let read = CatalogActionIdentity {
+        kind: ApiSurfaceKind::Event,
+        name: "Changed".into(),
+        direction: PermissionAction::Subscribe,
+    };
+    let grant = &initial.unsigned.capabilities[0];
+    let catalog = |revision| {
+        let signed = SignedCatalogSnapshot {
+            format: CATALOG_SNAPSHOT_FORMAT_V1.into(),
+            issuer_key_id: pinned.key_id.clone(),
+            trellis_instance_id: initial.unsigned.trellis_instance_id.clone(),
+            transport_audience: initial.unsigned.transport_audience.clone(),
+            api_id: initial.unsigned.apis[0].api_id.clone(),
+            generation: U64s::new(1),
+            accepted_revision: U64s::new(3),
+            definition_digest: URL_SAFE_NO_PAD.encode([9; 32]),
+            actions: vec![CatalogAction {
+                identity: read.clone(),
+                introduced_revision: U64s::new(1),
+            }],
+            capabilities: vec![CatalogCapability {
+                capability_id: grant.capability_id.clone(),
+                identity_generation: grant.identity_generation,
+                consent_revision: U64s::new(revision),
+                memberships: vec![CatalogCapabilityMembership {
+                    action: read.clone(),
+                    member_since_revision: U64s::new(2),
+                }],
+            }],
+            issued_at: 1_100,
+            extensions: Map::new(),
+            critical: vec![],
+            signature: String::new(),
+        }
+        .sign(&issuer)
+        .unwrap();
+        AuthenticatedCatalog::authenticate(
+            signed,
+            &pinned,
+            &initial.unsigned.trellis_instance_id,
+            &initial.unsigned.transport_audience,
+        )
+        .unwrap()
+    };
+    let accepted = catalog(2);
+    let changed = catalog(3);
+    let verify = |mut body: UnsignedSessionAuthority| {
+        body.apis[0].catalog_snapshot_digest = accepted.digest().to_owned();
+        let signed = sign_session_authority(body, &issuer).unwrap();
+        verify_session_authority(SessionAuthorityVerificationInput {
+            issuer: &pinned,
+            trellis_instance_id: &signed.unsigned.trellis_instance_id,
+            transport_audience: &signed.unsigned.transport_audience,
+            authority: &signed,
+            policy: &policy,
+            purpose: SessionAuthorityPurpose::Live,
+            revocation_cutoff: None,
+        })
+        .unwrap()
+    };
+    let reader = verify(initial.unsigned.clone());
+    assert!(reader.has_catalog_grant(&accepted, &read));
+    assert!(!reader.has_catalog_grant(&changed, &read));
+    for other in [
+        CatalogActionIdentity {
+            direction: PermissionAction::Publish,
+            ..read.clone()
+        },
+        CatalogActionIdentity {
+            kind: ApiSurfaceKind::Live,
+            ..read.clone()
+        },
+        CatalogActionIdentity {
+            name: "Deleted".into(),
+            ..read.clone()
+        },
+    ] {
+        assert!(!reader.has_catalog_grant(&accepted, &other));
+    }
+    let mut reduced = initial.unsigned.clone();
+    reduced.capabilities.clear();
+    assert!(!verify(reduced).has_catalog_grant(&accepted, &read));
+    assert!(reader.has_catalog_grant(&accepted, &read));
+    assert!(reader.assert_current(&policy, true).is_err());
+}
+
+#[test]
 fn provider_publication_requires_exact_signed_implementation_and_never_grants_caller_rights() {
     use trellis_protocol::{
         ApiSurfaceKind, AuthorityProvider, CatalogAction, CatalogActionIdentity, PermissionAction,

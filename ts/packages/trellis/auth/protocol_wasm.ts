@@ -13,6 +13,59 @@ type JsonObject = { [key: string]: JsonValue };
 /** Generated bindings of the request-serving protocol build. */
 export type ProviderProtocolWasmModule = typeof ProviderProtocolWasm;
 
+// Resolve only on explicit opt-in, before any session or proof work. Both
+// the main thread and Live workers load this module independently.
+const node =
+  globalThis.process?.release?.name === "node" ? globalThis.process : undefined;
+const verifier = z
+  .enum(["wasm", "native"])
+  .default("wasm")
+  .parse(node?.env.TRELLIS_VERIFIER);
+
+const liveSigner = z
+  .enum(["default", "native"])
+  .default("default")
+  .parse(node?.env.TRELLIS_LIVE_SIGNER);
+
+type NativeProofs = {
+  verifyProofDigest: typeof clientProtocolWasm.verify_proof_digest;
+  LiveDataSigner: new (seed: Uint8Array) => {
+    signDigest(digest: Uint8Array): Uint8Array;
+  };
+};
+
+let nativeProofs: NativeProofs | undefined;
+if (node && (verifier === "native" || liveSigner === "native")) {
+  try {
+    const require = node
+      .getBuiltinModule("node:module")
+      .createRequire(import.meta.url);
+    nativeProofs = require("@oatscenter/trellis-verifier");
+    if (
+      verifier === "native" &&
+      typeof nativeProofs?.verifyProofDigest !== "function"
+    )
+      throw new Error("missing native proof verifier");
+    if (
+      liveSigner === "native" &&
+      typeof nativeProofs?.LiveDataSigner !== "function"
+    )
+      throw new Error("missing native Live DATA signer");
+  } catch (cause) {
+    throw new Error(
+      "Native proofs require a working @oatscenter/trellis-verifier installation",
+      { cause },
+    );
+  }
+}
+
+/** Strict signature verification for Node, including retained authority leases. */
+export const nativeProofVerifier =
+  verifier === "native" ? nativeProofs?.verifyProofDigest : undefined;
+/** Only explicit signing opt-in permits the add-on to import an ephemeral seed. */
+export const NativeLiveDataSigner =
+  liveSigner === "native" ? nativeProofs?.LiveDataSigner : undefined;
+
 // Callers use the client build. Services and devices select the provider build,
 // a superset, before first use; one process runs exactly one instance.
 let protocolWasm: typeof clientProtocolWasm = clientProtocolWasm;
@@ -567,6 +620,7 @@ export type SessionRevocation = {
 
 /** Exact protocol-owned public issuer metadata lookup. */
 export type IssuerMetadataQuery =
+  | { kind: "catalogResolve"; catalogDigest: string }
   | { kind: "authorityResolve"; contextDigest: string }
   | { kind: "authorityStatus"; authorizationSessionId: string }
   | { kind: "issuerKey"; keyId: string }
@@ -805,15 +859,14 @@ export async function verifySessionEventWasm(args: {
   originalPublication: OriginalEventPublication | null;
   knownRevoked: boolean;
 }): Promise<
-  | { ok: true; authorityDigest: string; publisherAuthority: SessionAuthority }
-  | { ok: false; error: AuthorizationVerificationError }
+  { ok: true } | { ok: false; error: AuthorizationVerificationError }
 > {
   await initializeProtocolWasm();
   const { authorityHandle, payloadSha256, ...verification } = args;
   return JSON.parse(
     protocolWasm.verify_session_event(
       authorityHandle,
-      JSON.stringify(verification),
+      JSON.stringify({ ...verification, verdictOnly: true }),
       payloadSha256,
     ),
   );
@@ -954,6 +1007,20 @@ export function assertSessionAuthorityHandleCurrentWasm(
   handle.assert_current(JSON.stringify(policy), knownRevoked);
 }
 
+const policyJson = new WeakMap<TransportAuthorizationV1, string>();
+
+/** Retain the exact JSON of an SDK-owned, schema-parsed admission snapshot. @internal */
+export function prepareTransportPolicy(
+  policy: TransportAuthorizationV1,
+): TransportAuthorizationV1 {
+  Object.freeze(policy.publishAllow);
+  Object.freeze(policy.subscribeAllow);
+  if (policy.response) Object.freeze(policy.response);
+  Object.freeze(policy);
+  policyJson.set(policy, JSON.stringify(policy));
+  return policy;
+}
+
 /**
  * Canonical digest of a signed transport-authorization policy.
  *
@@ -964,7 +1031,9 @@ export async function transportAuthorizationDigestWasm(
   policy: TransportAuthorizationV1,
 ): Promise<string> {
   await initializeProtocolWasm();
-  return protocolWasm.transport_authorization_digest(JSON.stringify(policy));
+  return protocolWasm.transport_authorization_digest(
+    policyJson.get(policy) ?? JSON.stringify(policy),
+  );
 }
 
 /**
@@ -981,36 +1050,46 @@ export async function classifyTransportAuthorizationWasm(
   if (!Number.isFinite(nowUnixSeconds)) {
     throw new Error("now must be a finite number");
   }
-  // Time enters only through the admitted policy's hard deadline; subject
-  // coverage between two immutable policies never changes, so it is computed
-  // once (at time 0, before every valid deadline) and reused.
-  if (
-    admitted.hardExpiresAt !== null &&
-    admitted.hardExpiresAt <= nowUnixSeconds
-  ) {
-    await initializeProtocolWasm();
-    return JSON.parse(
-      protocolWasm.classify_transport_authorization(
-        JSON.stringify(admitted),
-        JSON.stringify(allowed),
-        nowUnixSeconds,
-      ),
-    ) as TransportPolicyClass;
+  // Only SDK-owned admission snapshots are immutable. Public callers can
+  // mutate nested policy fields, so serialize other inputs on each check.
+  const admittedJson = policyJson.get(admitted) ?? JSON.stringify(admitted);
+  const allowedJson = policyJson.get(allowed) ?? JSON.stringify(allowed);
+  const expired =
+    admitted.hardExpiresAt !== null && admitted.hardExpiresAt <= nowUnixSeconds;
+  // Keep both strings separate. Joining a large policy to every small
+  // subject requirement would allocate and hash the entire pair each time.
+  if (!expired) {
+    const cached = transportClassCache.get(allowedJson)?.get(admittedJson);
+    if (cached) return cached;
   }
-  const admittedJson = JSON.stringify(admitted);
-  const allowedJson = JSON.stringify(allowed);
-  const key = `${admittedJson}\u0000${allowedJson}`;
-  const cached = transportClassCache.get(key);
-  if (cached) return cached;
   await initializeProtocolWasm();
   const relation = JSON.parse(
-    protocolWasm.classify_transport_authorization(admittedJson, allowedJson, 0),
+    protocolWasm.classify_transport_authorization(
+      admittedJson,
+      allowedJson,
+      expired ? nowUnixSeconds : 0,
+    ),
   ) as TransportPolicyClass;
-  if (transportClassCache.size >= 256) transportClassCache.clear();
-  transportClassCache.set(key, relation);
+  // Subject coverage is time independent until the hard deadline.
+  if (expired) return relation;
+  if (transportClassCount >= 256) {
+    transportClassCache.clear();
+    transportClassCount = 0;
+  }
+  let entries = transportClassCache.get(allowedJson);
+  if (!entries) {
+    entries = new Map();
+    transportClassCache.set(allowedJson, entries);
+  }
+  if (!entries.has(admittedJson)) transportClassCount++;
+  entries.set(admittedJson, relation);
   return relation;
 }
-const transportClassCache = new Map<string, TransportPolicyClass>();
+const transportClassCache = new Map<
+  string,
+  Map<string, TransportPolicyClass>
+>();
+let transportClassCount = 0;
 
 /** Authenticate exact request bytes and captured API identity through Rust/WASM. */
 export async function verifySessionRequestWasm(
@@ -1025,6 +1104,41 @@ export async function verifySessionRequestWasm(
       payloadSha256,
     ),
   ) as VerifySessionRequestResult;
+}
+
+/** Authenticate against the retained authority before dispatching a request. */
+export async function verifySessionRequestForDispatch(
+  args: VerifySessionRequestArgs,
+): Promise<string> {
+  if (!nativeProofVerifier) {
+    const verified = await verifySessionRequestWasm(args);
+    if (!verified.ok) throw new Error(verified.error.code);
+    return verified.requestProofDigest;
+  }
+  await initializeProtocolWasm();
+  const { authorityHandle, payloadSha256, ...input } = args;
+  // WASM checks the request context and selects the key from the verified
+  // handle. Only the native signature check authenticates this digest.
+  const prepared:
+    | { digest: string; key: string }
+    | { error: AuthorizationVerificationError } = JSON.parse(
+    providerProtocol().session_request_proof_inputs(
+      authorityHandle,
+      JSON.stringify(input),
+      payloadSha256,
+    ),
+  );
+  if ("error" in prepared) throw new Error(prepared.error.code);
+  try {
+    nativeProofVerifier(
+      input.proof,
+      base64urlDecode(prepared.digest),
+      prepared.key,
+    );
+  } catch (cause) {
+    throw new Error("InvalidRequestProof", { cause });
+  }
+  return prepared.digest;
 }
 
 /** Wire reason a live observation ended. */
@@ -1079,7 +1193,7 @@ export type LiveControlWire = {
   type: "control";
   sessionId: string;
   controlSeq: string;
-  action: "activate" | "pulse" | "ack" | "close" | "end-ack";
+  action: "pulse" | "close" | "end-ack";
   reason?: string;
   challengeId?: string;
   finalSeq?: string;
@@ -1139,7 +1253,7 @@ export type LiveControlResponse =
         sessionId: string;
         controlSeq: string;
         requestId: string;
-        action: "activate" | "pulse" | "ack" | "close" | "end-ack";
+        action: "pulse" | "close" | "end-ack";
         state: "activating" | "active" | "closed";
         acceptedReceivedSeq: string;
         acceptedConsumedSeq: string;
@@ -1184,6 +1298,7 @@ export type LiveConstants = {
   consumerStallMs: number;
   ackMaxDelayMs: number;
   ackFrameThreshold: number;
+  ackByteThreshold: number;
   windowFrames: number;
   windowBytes: number;
   maxOpenBodyBytes: number;
@@ -1246,16 +1361,27 @@ export function liveGenerateNonce(
   return protocolWasm.live_generate_nonce(kind);
 }
 
+/** Subscribe to a single opening before the responder is known. */
+export function liveDataSubscription(
+  consumerConnectionId: string,
+  openId: string,
+): string {
+  initializeProtocolWasmSync();
+  return protocolWasm.live_data_subscription(consumerConnectionId, openId);
+}
+
 /** Derive the exact live delivery subject through the shared protocol. */
 export function liveDataSubject(
   providerConnectionId: string,
   consumerConnectionId: string,
+  openId: string,
   sessionId: string,
 ): string {
   initializeProtocolWasmSync();
   return protocolWasm.live_data_subject(
     providerConnectionId,
     consumerConnectionId,
+    openId,
     sessionId,
   );
 }
@@ -1613,6 +1739,8 @@ export function verifyProofDigest(
   digest: Uint8Array,
   providerKey: string,
 ): void {
+  if (nativeProofVerifier)
+    return nativeProofVerifier(proof, digest, providerKey);
   initializeProtocolWasmSync();
   protocolWasm.verify_proof_digest(proof, digest, providerKey);
 }
@@ -1657,7 +1785,7 @@ export function transferParseTerminal(raw: Uint8Array): TransferTerminalWire {
   ) as TransferTerminalWire;
 }
 
-/** Return the compact 32-byte request-proof payload; never copies file bytes into it. */
+/** Digest the packed prefix for DATA or the raw payload for any other frame. */
 export function transferFrameDigest(
   descriptor: TransferFrameDescriptor,
   payload: Uint8Array,
@@ -1668,7 +1796,7 @@ export function transferFrameDigest(
   );
 }
 
-/** Return the Transfer-only provider signature digest over actual subject and bytes. */
+/** Return the provider signature digest over the actual subject and DATA prefix or control bytes. */
 export function transferServerProofDigest(
   contextDigest: string,
   subject: string,

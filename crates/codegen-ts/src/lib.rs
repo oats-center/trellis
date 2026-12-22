@@ -315,7 +315,9 @@ fn validate_names(
                         );
                         names
                     }
-                    ActionDefinition::Event { .. } => vec![format!("{alias}Event")],
+                    ActionDefinition::Event { .. } | ActionDefinition::Broadcast { .. } => {
+                        vec![format!("{alias}Event")]
+                    }
                     ActionDefinition::Live { .. } => {
                         vec![format!("{alias}Input"), format!("{alias}Event")]
                     }
@@ -1443,13 +1445,13 @@ fn render_api(
                     ));
                 }
             }
-            ActionDefinition::Event { payload, .. } => {
+            ActionDefinition::Event { payload, .. } | ActionDefinition::Broadcast { payload } => {
                 lines.push(format!(
                     "export type {base}Event = {};",
                     type_ref(payload, package, modules)
                 ));
             }
-            ActionDefinition::Live { input, event } => {
+            ActionDefinition::Live { input, event, .. } => {
                 lines.push(format!(
                     "export type {base}Input = {};",
                     type_ref_variant(graph, input, package, modules, TypeVariant::Input)
@@ -1515,7 +1517,7 @@ fn render_action(
     let subject = js_string(match id.kind {
         ActionKind::Rpc => &api.subjects().rpc[&id.name],
         ActionKind::Operation => &api.subjects().operations[&id.name],
-        ActionKind::Event => &api.subjects().events[&id.name].template,
+        ActionKind::Event | ActionKind::Broadcast => &api.subjects().events[&id.name].template,
         ActionKind::Live => &api.subjects().lives[&id.name],
     });
     match action {
@@ -1581,6 +1583,10 @@ fn render_action(
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        ActionDefinition::Broadcast {payload} => format!(
+            "{{ kind: \"event\", descriptorName: {descriptor}, subject: {subject}, payload: {}, parameters: [] }}",
+            type_codec(payload,package,modules)
+        ),
         ActionDefinition::Event {
             payload,
             parameters,
@@ -1590,9 +1596,14 @@ fn render_action(
             type_codec(payload, package, modules),
             serde_json::to_string(parameters).expect("event parameters")
         ),
-        ActionDefinition::Live { input, event } => format!(
+        ActionDefinition::Live {
+            input,
+            event,
+            delivery,
+        } => format!(
             "{{ kind: \"live\", descriptorName: {descriptor}, subject: {subject}, \
-            input: {}, event: {} }}",
+            delivery: {}, input: {}, event: {} }}",
+            js_string(delivery.as_str()),
             type_codec(input, package, modules),
             type_codec(event, package, modules)
         ),
@@ -1611,14 +1622,14 @@ fn render_action_type(
         js_string(match id.kind {
             ActionKind::Rpc => "rpc",
             ActionKind::Operation => "operation",
-            ActionKind::Event => "event",
+            ActionKind::Event | ActionKind::Broadcast => "event",
             ActionKind::Live => "live",
         }),
         js_string(&descriptor_name(id)),
         js_string(match id.kind {
             ActionKind::Rpc => &api.subjects().rpc[&id.name],
             ActionKind::Operation => &api.subjects().operations[&id.name],
-            ActionKind::Event => &api.subjects().events[&id.name].template,
+            ActionKind::Event | ActionKind::Broadcast => &api.subjects().events[&id.name].template,
             ActionKind::Live => &api.subjects().lives[&id.name],
         })
     );
@@ -1686,6 +1697,10 @@ fn render_action_type(
                 .collect::<Vec<_>>()
                 .join("; ")
         ),
+        ActionDefinition::Broadcast {payload} => format!(
+            "{{ {common}; readonly payload: typeof {}; readonly parameters: readonly [] }}",
+            type_codec(payload,package,modules)
+        ),
         ActionDefinition::Event {
             payload,
             parameters,
@@ -1694,8 +1709,9 @@ fn render_action_type(
             type_codec(payload, package, modules),
             render_string_matrix_type(parameters)
         ),
-        ActionDefinition::Live { input, event } => format!(
-            "{{ {common}; readonly input: typeof {}; readonly event: typeof {} }}",
+        ActionDefinition::Live { input, event, delivery } => format!(
+            "{{ {common}; readonly delivery: {}; readonly input: typeof {}; readonly event: typeof {} }}",
+            js_string(delivery.as_str()),
             type_codec(input, package, modules),
             type_codec(event, package, modules)
         ),
@@ -2032,7 +2048,7 @@ fn render_method_docs(
         let api = find_api(graph, id)?;
         for action in api.actions().keys() {
             if let Some((name, docs)) = documented(api, action)? {
-                if action.kind == ActionKind::Event {
+                if matches!(action.kind, ActionKind::Event | ActionKind::Broadcast) {
                     methods.insert(format!("publish{name}"), docs.clone());
                     methods.insert(format!("on{name}"), docs);
                 } else {
@@ -2046,8 +2062,10 @@ fn render_method_docs(
         for selected in &selection.actions {
             if let Some((name, docs)) = documented(api, &selected.action)? {
                 let method = match (&selected.action.kind, &selected.direction) {
-                    (ActionKind::Event, InteractionDirection::Publish) => format!("publish{name}"),
-                    (ActionKind::Event, _) => format!("on{name}"),
+                    (ActionKind::Event | ActionKind::Broadcast, InteractionDirection::Publish) => {
+                        format!("publish{name}")
+                    }
+                    (ActionKind::Event | ActionKind::Broadcast, _) => format!("on{name}"),
                     // Surface names are ASCII, so the first byte is a character.
                     _ => {
                         name.get(..1).unwrap_or_default().to_ascii_lowercase()
@@ -3045,7 +3063,7 @@ fn descriptor_name(id: &ActionId) -> String {
         match id.kind {
             ActionKind::Rpc => "rpc",
             ActionKind::Operation => "operation",
-            ActionKind::Event => "event",
+            ActionKind::Event | ActionKind::Broadcast => "event",
             ActionKind::Live => "live",
         },
         id.name

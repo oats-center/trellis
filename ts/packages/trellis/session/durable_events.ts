@@ -398,9 +398,9 @@ export class DurableEventConsumers<TA extends RuntimeApi> {
     const nc = lease?.nc ?? this.#host.nats();
     try {
       const js = lease ? jetstream(nc) : this.#host.js();
-      const jsm = lease
-        ? await jetstreamManager(nc)
-        : await jetstreamManager(this.#host.nats());
+      // Consumer lookups already check the API. Avoid an account-info
+      // round trip on every delivery.
+      const jsm = await jetstreamManager(nc, { checkAPI: false });
       return await work({ nc, js, jsm, ...(lease ? { lease } : {}) });
     } finally {
       lease?.release();
@@ -475,6 +475,7 @@ export class DurableEventConsumers<TA extends RuntimeApi> {
               // A service takes no delivery before it serves.
               await this.#serving?.promise;
               let replay = false;
+              let probeOriginal = false;
               while (
                 !this.#stopped &&
                 !this.#draining &&
@@ -482,14 +483,27 @@ export class DurableEventConsumers<TA extends RuntimeApi> {
               ) {
                 fetchingReplay = replay;
                 const isReplay = replay;
+                const probe = isReplay || probeOriginal;
                 replay = !replay;
+                probeOriginal = false;
                 // One bounded batch per fetch on the current ready generation, pinned
                 // through the handler and its ack. Idle iterations release promptly,
                 // so growth is adopted on the next fetch with no second logical
                 // consumer.
-                await this.#withDurableEventGeneration(async ({ js }) => {
+                await this.#withDurableEventGeneration(async ({ js, jsm }) => {
+                  // Alternate under load, but park the idle worker on originals.
+                  // JS fetch has a one-second minimum expiry. Probe the other
+                  // cursor first, including deliveries awaiting redelivery.
+                  const cursor = isReplay ? replayInfo : info;
+                  if (probe) {
+                    const state = await jsm.consumers.info(
+                      cursor.stream_name,
+                      cursor.name,
+                    );
+                    if (!state.num_pending && !state.num_ack_pending) return;
+                  }
                   const messages = await js.consumers
-                    .getConsumerFromInfo(isReplay ? replayInfo : info)
+                    .getConsumerFromInfo(cursor)
                     .fetch({ max_messages: 1, expires: 1_000 });
                   loop.messages.add(messages);
                   if (!this.#durableEventConsumerGroupReady(group, loop)) {
@@ -504,6 +518,7 @@ export class DurableEventConsumers<TA extends RuntimeApi> {
                       messages,
                       isReplay,
                     ).orThrow();
+                    probeOriginal = isReplay && messages.getProcessed() > 0;
                     errorBackoff.succeeded();
                     if (logLimit.recovered()) {
                       this.#host.log.info(

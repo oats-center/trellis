@@ -8,6 +8,7 @@ import type {
   VerifiedAuthority,
 } from "../auth/authority.ts";
 import { LiveEnd, LiveStreamError } from "./types.ts";
+import { liveServerProofDigest } from "./protocol.ts";
 
 /** Actual authenticated client/deployment identity, including browser/native bindings. */
 export type PinnedPeerIdentity = Pick<
@@ -113,6 +114,10 @@ export class LiveAuthorityGuard {
     digest: string,
     requirement: LiveGuardRequirement,
     retainAuthority?: () => VerifiedAuthority,
+    options?: {
+      certificate?: Uint8Array;
+      stageReconnect?: (verification: Promise<void>) => void;
+    },
   ): Promise<LiveAuthorityGuard> {
     const lease = retainAuthority
       ? retainAuthority()
@@ -142,11 +147,21 @@ export class LiveAuthorityGuard {
                 (binding) => binding.apiId === requirement.apiId,
               )?.generation;
         if (!generation) throw new LiveAuthorityGuardError("permission_lost");
-        await lease.authorizeProvider(
+        const verification = lease.authorizeProvider(
           requirement.apiId,
           generation,
           requirement.action,
+          options?.certificate,
         );
+        // A reconnect candidate cannot publish until its installer succeeds.
+        // In every other case, verify before returning the guard.
+        if (
+          requirement.kind === "local-provider" &&
+          lease.reconnectPublication &&
+          options?.stageReconnect
+        )
+          options.stageReconnect(verification);
+        else await verification;
       }
       lease.assertCurrent();
       return new LiveAuthorityGuard(
@@ -173,21 +188,69 @@ export class LiveAuthorityGuard {
   get contextDigest(): string {
     return this.#lease?.digest ?? "";
   }
+  /** Public evidence for a signed opening on this exact provider generation. */
+  offerMaterial(digest: string): [string, string][] {
+    return this.#requirement.kind === "local-provider" &&
+      digest === this.contextDigest
+      ? this.#owner.offerMaterial(digest, this.#requirement.apiId)
+      : [];
+  }
+
   /** Deadline of this exact authority, not a historical CONNECT credential. */
   get expiresAtSeconds(): number {
     return this.#lease?.authority.expiresAt ?? 0;
   }
 
+  /** Time left on the retained authority; at most one second too long. */
+  get remainingMs(): number {
+    return (this.expiresAtSeconds - this.#owner.nowUnixSeconds) * 1_000;
+  }
+
+  /** Check the pinned signer before resolving any refreshed context named by the frame. */
+  async verifyServerProof(
+    proof: string,
+    contextDigest: string,
+    subject: string,
+    body: Uint8Array,
+    session?: object,
+  ): Promise<void> {
+    const digest = await liveServerProofDigest(
+      contextDigest,
+      subject,
+      body,
+      session,
+    );
+    this.verifyProofDigest(proof, digest);
+  }
+
+  /** Verify a frame digest with the key retained for this exact signer. */
+  verifyProofDigest(proof: string, digest: Uint8Array): void {
+    if (!this.#lease) throw new LiveAuthorityGuardError("unavailable");
+    this.#lease.verifyProofDigest(proof, digest);
+  }
+
+  get #promotedDigest(): string | undefined {
+    const digest = this.#tracksLocal ? this.#owner.ownDigest : undefined;
+    return digest && digest !== this.contextDigest ? digest : undefined;
+  }
+
+  /** Check the retained lease synchronously. Reconcile on renewal or loss. */
+  isCurrent(): boolean {
+    return !this.#promotedDigest && this.checkNow() === undefined;
+  }
+
   /** Adopt an already promoted own renewal without changing accepted Live state. */
   async reconcile(): Promise<LiveAuthorityLost | undefined> {
-    if (
-      this.#tracksLocal &&
-      this.#owner.ownDigest &&
-      this.#owner.ownDigest !== this.contextDigest
-    ) {
+    // After socket loss, SUB can route an opening before its readiness PONG.
+    // Wait for this admission to commit or be discarded. During ordinary
+    // rollover the published survivor can still serve the opening immediately.
+    const publication = this.#lease?.reconnectPublication;
+    if (publication && !(await publication)) return "unavailable";
+    const digest = this.#promotedDigest;
+    if (digest) {
       let candidate: LiveAuthorityGuard | undefined;
       try {
-        candidate = await this.prepareReplacement(this.#owner.ownDigest);
+        candidate = await this.prepareReplacement(digest);
         return this.commitReplacement(candidate);
       } catch (error) {
         return authorityLostFrom(error) ?? "unavailable";
@@ -200,20 +263,22 @@ export class LiveAuthorityGuard {
 
   /** Local current-time and sticky retirement check; frames perform no registry reads. */
   checkNow(): LiveAuthorityLost | undefined {
-    if (!this.#lease) return "unavailable";
-    if (!this.#lease.published) return "unavailable";
-    if (this.#owner.isRevoked(this.#lease.authority.authorizationSessionId))
-      return "revoked";
-    if (this.#lease.authority.expiresAt <= this.#owner.policy().nowUnixSeconds)
-      return "expired";
-    if (!sameIdentity(this.#lease.authority, this.#identity))
-      return "identity_changed";
+    const lease = this.#lease;
+    if (!lease?.published) return "unavailable";
     try {
-      this.#lease.assertCurrent();
-      return undefined;
+      // The owner already checks revocation and corrected time on every
+      // handoff. Only repeat those lookups to classify a rejected lease.
+      lease.assertCurrent();
     } catch {
+      if (this.#owner.isRevoked(lease.authority.authorizationSessionId))
+        return "revoked";
+      if (lease.authority.expiresAt <= this.#owner.nowUnixSeconds)
+        return "expired";
       return "unavailable";
     }
+    if (!sameIdentity(lease.authority, this.#identity))
+      return "identity_changed";
+    return undefined;
   }
 
   /** Validate replacement identity, authority and action before mutating active Live state. */
@@ -234,6 +299,7 @@ export class LiveAuthorityGuard {
   commitReplacement(
     candidate: LiveAuthorityGuard,
   ): LiveAuthorityLost | undefined {
+    if (candidate.#requirement !== this.#requirement) return "permission_lost";
     if (
       candidate.#owner !== this.#owner ||
       !sameIdentity(candidate.#identity, this.#identity)
@@ -284,10 +350,13 @@ function sameIdentity(
     left.runtimeId === right.runtimeId &&
     left.sessionPublicKey === right.sessionPublicKey &&
     left.principalId === right.principalId &&
-    left.binding.kind === right.binding.kind &&
-    Object.entries(left.binding).every(
-      ([key, value]) => Reflect.get(right.binding, key) === value,
-    ) &&
-    Object.keys(left.binding).length === Object.keys(right.binding).length
+    // The pinned binding and the retained authority normally share the same
+    // immutable object. Compare fields after an identity-preserving renewal.
+    (left.binding === right.binding ||
+      (left.binding.kind === right.binding.kind &&
+        Object.entries(left.binding).every(
+          ([key, value]) => Reflect.get(right.binding, key) === value,
+        ) &&
+        Object.keys(left.binding).length === Object.keys(right.binding).length))
   );
 }

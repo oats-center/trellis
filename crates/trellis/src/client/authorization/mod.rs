@@ -25,9 +25,8 @@ pub use provider_cache::{
 pub(crate) use refresh::install_prepared_authorization;
 pub(crate) use refresh::spawn_authorization_context_refresh_task;
 pub(crate) use refresh::AuthorizationRefreshRuntime;
-pub use transport::read_own_admission;
 pub use transport::resource_action_marker;
-pub(crate) use transport::{policy_covers, ResourceTransportAction, ResourceTransportKind};
+pub(crate) use transport::{ResourceTransportAction, ResourceTransportKind};
 pub(super) use types::AuthorizationCredential;
 pub(crate) use types::OwnTransportSnapshot;
 pub use types::{

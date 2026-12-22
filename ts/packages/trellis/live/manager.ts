@@ -20,6 +20,7 @@ export type ClosedReceipt = {
   readonly ownerConnectionId: string;
   readonly ownerSessionKey: string;
   readonly baseSubject: string;
+  readonly endPublished: boolean;
   readonly reason: string;
   readonly cleanup: "complete" | "incomplete";
   readonly finalSeq: string;
@@ -307,6 +308,8 @@ export class LiveSessionManager {
   insertReceipt(receipt: Omit<ClosedReceipt, "expiresAtMs">): void {
     const now = performance.now();
     this.#expireReceipts(now);
+    // Refreshes belong at the back of the expiry queue.
+    this.#receipts.delete(receipt.sessionId);
     this.#receipts.set(receipt.sessionId, {
       ...receipt,
       expiresAtMs: now + C.tombstoneMs,
@@ -332,7 +335,8 @@ export class LiveSessionManager {
 
   #expireReceipts(nowMs: number): void {
     for (const [sessionId, receipt] of this.#receipts) {
-      if (receipt.expiresAtMs > nowMs) continue;
+      // A fixed lifetime on the monotonic clock preserves insertion order.
+      if (receipt.expiresAtMs > nowMs) break;
       this.#receipts.delete(sessionId);
       const entry = this.#sessions.get(sessionId);
       // Drop the retained owner only once the terminal receipt has expired.

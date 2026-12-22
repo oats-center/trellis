@@ -899,6 +899,7 @@ fn is_internal_npm_package(name: &str) -> bool {
         name,
         "@oatscenter/result"
             | "@oatscenter/trellis"
+            | "@oatscenter/trellis-verifier"
             | "@oatscenter/trellis-svelte"
             | "@oatscenter/trellis-testkit"
     )

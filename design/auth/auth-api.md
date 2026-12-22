@@ -465,7 +465,8 @@ are durably revoked before connection kicks are attempted.
 
 Attachment admission, closure, and confirmed kicks enqueue their declared
 `Connections.Opened`, `Connections.Closed`, and `Connections.Kicked`
-events in the transition's SQL transaction. A confirmed kick is
+notices in the transition's SQL transaction. The signed notifications go to
+`TRELLIS_AUTH_NOTICES` under `auth.v1.<api-token>`. A confirmed kick is
 recorded separately from disconnect observation, so either callback order emits
 one closure and one kick event. Outbox retries retain the event ID, occurrence
 time, subject, descriptor, and generated payload.

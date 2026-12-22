@@ -2,9 +2,26 @@
 
 Revision 7 is an unreleased clean cutover. The Rust protocol crate owns canonical
 encoding and cryptographic verification; the Rust SDK consumes it directly and
-TypeScript consumes its WASM build. The one exception is the
-[per-message proof digests](#per-message-proof-digests), which TypeScript
-computes natively against pinned vectors. Native IDL owns cross-service
+TypeScript consumes its WASM build. TypeScript computes
+[per-message proof digests](#per-message-proof-digests) in the host runtime
+against pinned vectors. Node can opt into a native build of the same Rust
+verifier for inbound session requests (including Live credit), Live provider
+proofs and Transfer DATA. For requests the provider WASM checks the authority,
+API stamp, route and clock, and derives the digest and session key from the
+request and verified authority. Dispatch requires signature verification and
+a current authority lease. Both bindings enforce
+canonical encoding, a 32-byte digest and strict Ed25519 verification. The
+choice applies to inline checks and Live workers. A rejected proof is final.
+Authority validation, permissions and revocation retain the same WASM path.
+
+Node signs Live DATA with Node crypto by default. An independent
+`TRELLIS_LIVE_SIGNER=native` selection lets the Node-API module import the
+ephemeral session seed on first DATA use. The signer belongs to that session
+key and signs the same 32-byte Live digest for single and grouped DATA. It
+does not sign control frames or receive the deployment seed. Verification
+alone never passes private key material to the module.
+
+Native IDL owns cross-service
 contracts. This document describes boundaries and invariants, not a second
 schema source.
 
@@ -12,6 +29,12 @@ TypeScript ships two WASM builds. Callers load the client build. Services and
 devices load the provider build, a superset that adds request verification,
 Operation record validation, provisioned admission and provider-side Transfer
 and Live helpers. One process runs exactly one build.
+
+When verifying a SessionEvent, the SDK retains its verified authority handle
+across the WASM call. The verifier can return just the verdict on success.
+Both result forms run the same native checks. Failures still carry the
+verification error, and the SDK still checks current authority or historical
+revocation cutoff before using the retained caller identity.
 
 ## Selected installation and public verification metadata
 
@@ -104,12 +127,62 @@ assignment determine eligibility.
 ## Own authority, revocation mirror, and renewal
 
 Private signed admission binds the exact runtime key and broker attachment.
+The broker issues a fresh challenge in INFO. Auth verifies its signature
+under the ephemeral user NKey before deriving the attachment ID. Hash
+the concatenation of `trellis.auth.attachment`, a zero byte, the public NKey
+in NATS text form, a zero byte and the exact challenge bytes with SHA-256.
+Encode the first 16 bytes as a canonical ULID and prefix it with `AT`.
+The bits identify the socket and carry no timestamp or permission.
+
+On CONNECT both SDKs can now send `$SYS.REQ.USER.INFO` and the signed
+AdmissionGet together. They require the broker's `trellis.auth.v1:<id>`
+marker and the issuer-signed registry to match the derived ID before
+promotion. Auth still checks current policy in the request transaction.
+A generation cannot authenticate a second socket. A disconnect requires a
+fresh generation and a fresh marker. Upgrade all Trellis Auth responders
+before deploying these SDKs. Older responders allocate independent random IDs.
 Replies use key-bound inboxes and bind the request nonce and subjects. Verify
 installation, `transportAudience`, issuer trust, identity, lifetime,
 catalog/resource evidence, and transport policy before promotion. Signed session
 authorities carry logical capabilities, API stamps, provider bindings, and
 resource digest separately from NATS subject patterns
 (`TransportAuthorizationV1` in `AdmissionContext.registry`).
+
+Authority issuance and any extension of the issuer's maximum acceptance
+deadline commit in the same serializable transaction. When session issuance
+extends this shared retention bound, Auth reserves one extra minute so nearby
+admissions can avoid updating the same issuer row. The reserve does not extend
+signed expiries, per-authority acceptance deadlines or issuer trust. Reissuing an identical
+session projection leaves the stored session revision unchanged. A shorter
+hard deadline, a later context expiry or changed approved capabilities still
+updates the session. Connection activity advances the instance's last-seen
+time monotonically.
+
+Each admission evaluates current policy in its transaction. Group expansion
+keeps the selected group's tenant and excludes inactive members. A single
+lookup can cover multiple capabilities, but the grant still checks each
+generation, consent revision and deadline. Operation routes share a set of
+active deployments for each API generation. Invocation also requires that
+the deployment implements the named operation.
+
+The attachment references the authority committed at CONNECT. When
+AdmissionGet derives exactly the same signed authority digest, that transaction
+already stored the provider certificates, authority, issuer retention bound
+and durable publication work. Auth skips those duplicate writes. It still
+evaluates policy, checks the session for reductions, derives current routes
+and signs the response for the new request nonce. Equal timestamps alone
+do not authorize reuse.
+
+Auth may reuse a signed catalog and its definition's derived routes by
+snapshot digest. The transaction still selects the active tenant mapping,
+generation, accepted revision, definition digest and issuer. It checks the
+installation and account and compiles permissions anew. An in-memory hit
+cannot establish that the broker still has a copy.
+
+After commit, Auth publishes the issuer chain first. It can publish up to
+four independent catalog snapshots or provider certificates concurrently.
+All those writes must succeed before it publishes the referencing authority
+and replies to the requester. The durable outbox still owns recovery.
 
 One logical owner retains verified authority and an ordered revocation mirror
 across physical generations. The mirror only informs verification of other
@@ -162,8 +235,9 @@ authority and retained response validation still enforces its security checks.
 Never automatically retransmit potentially executed application requests. A
 broker no-responders reply proves no provider received the request, so callers
 resend the same signed request, with its request ID and proof unchanged, for up
-to five seconds within its deadline, with pauses doubling from 100 ms to one
-second; this covers a provider that is reconnecting. A caller never sends a
+to five seconds within its deadline. Finite RPC pauses double from 100 ms
+to one second. [Live openings](../core/live-observation-sessions.md) use
+shorter initial pauses during subscription recovery. A caller never sends a
 finite request, first send or resend, once its deadline has passed: a request
 whose transport acquisition, proof creation, or resend wakeup ran late fails as
 a timeout without reaching the broker.
@@ -236,6 +310,59 @@ same, and a certificate is within its validity window at the use time (live
 time, or authenticated publication time for retained events). Issuer
 revocation, retirement and session revocation are never cached as authorized.
 
+Before releasing an admission reply, Auth confirms the required signed
+catalogs, provider certificates and session authority. For a catalog it has
+published, a responder remembers the acknowledged KV revision for the exact
+digest in its own account. It retains at most 64 such entries. A later request
+uses one short-lived headers-only JetStream consumer filtered to those catalog
+keys to compare their latest stream sequences with the acknowledged revisions.
+A match avoids resending the catalog. These sequences identify records within
+the same stream history. They confer no authority on a catalog.
+
+A missing key, a different revision, a cache miss or an inconclusive probe
+requires an acknowledged write. Overlapping admissions can share a write that
+started after both arrived. A failed or canceled write establishes no progress.
+The responder bounds the probe at 250 ms, deletes its consumer after use and
+requests cleanup after five seconds of inactivity on cancellation. Provider
+certificates, session authorities and the durable publication outbox keep
+their existing acknowledgment rules. Each caller still goes through its own
+permission and attachment checks.
+
+When the verification registry confirms a missing catalog, either SDK can
+ask the issuer for that single signed snapshot by digest on
+`trellis.auth.metadata.get` using `catalogResolve`. Auth reads the exact
+digest in the workspace. The default account may also use system snapshots.
+The recipient verifies the signed exchange, the requested digest and the
+snapshot's own signature and scope before caching it. A lookup grants no
+permission. Unavailable metadata, corrupt registry records and digest
+mismatches fail verification. The reader never writes to the registry.
+
+Rust and WebAssembly remember up to 32 successful catalog decisions per
+verified session authority. Each decision covers one authenticated catalog
+digest and the exact action kind, name and direction. A renewal starts with
+no decisions, even on the same connection. Only the match between these
+immutable records is reusable. Provider certificate eligibility, current
+trust, revocation and message proofs remain separate checks. Historical
+Events still use their publication time and cutoff rules.
+
+The Rust client keeps the verified live session authority alongside its signed
+record in the bounded material cache. Each use checks current issuer trust,
+installation and account, session lifetime, local replacement and revocation
+state. Historical event verification uses the signed record and its own time
+and cutoff rules. Each message still requires its own proof.
+
+The TypeScript authority owner remembers the exact Unix second when an
+immutable handle passed the live validity check. It repeats the shared
+verifier's check when the clock moves in either direction. Even within that
+second, each use checks owner shutdown, revocation capacity, current issuer
+trust and observed session revocation. A replacement handle starts with no
+previous result.
+
+Each Rust transport generation can remember successful subject coverage under
+its immutable broker admission, separately for publish and subscribe. A lease
+still requires an unexpired admission whose entire policy is safe under current
+authority, even when it needs no specific subjects.
+
 ## Per-message proof digests
 
 Each request, response, event, Transfer frame and Live server message is signed
@@ -246,14 +373,34 @@ unsigned integers, times are 8-byte big-endian signed Unix seconds, and
 digests are the raw 32 bytes of their canonical unpadded base64url form.
 `H(x)` is SHA-256 of the exact received or sent bytes.
 
+On Node the TypeScript SDK can sign these digests synchronously with a reused
+native Ed25519 key. Other platforms retain the WebCrypto and portable paths.
+For Live data, each TypeScript endpoint can reuse the encoded proof prefix
+while the session, context digest and subject match. Each frame gets its own
+body hash and signature, including when several proofs are in flight.
+
+After the offer binds the provider to its signed authority, both SDKs reuse
+the parsed Ed25519 session key for Live frames and control replies. On JSON messages the signer
+header must still match the pinned identity. A proof naming a refreshed context
+is verified with that same key before resolving the replacement. The receiver
+checks the replacement's identity and current action coverage before admission.
+
 | Message                 | Components, in order                                                                                                                                                                                                                                                           |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Request                 | `trellis.message.request.v1`, authority digest, API id, API generation, accepted revision, action, subject, reply subject (empty when none), request id, issued-at, `H(payload)`                                                                                               |
 | Event                   | `trellis.message.event.v1`, authority digest, API id, API generation, accepted revision, action, subject, event id, event time, issued-at, `H(payload)`                                                                                                                        |
 | Response                | `trellis.message.response.v1`, installation id, transport audience, provider authority digest, provider certificate digest, API id, API generation, action, request authority digest, request id, request proof digest, subject, `success` or `error`, `H(payload)`, issued-at |
-| Transfer frame          | `trellis.transfer-frame.v1`, canonical JSON of the frame descriptor, `H(payload)`                                                                                                                                                                                              |
+| Transfer DATA           | `trellis.transfer-prefix.v1`, canonical JSON of the frame descriptor, packed prefix commitment                                                                                                                                                                                 |
+| Other Transfer frames   | `trellis.transfer-frame.v1`, canonical JSON of the frame descriptor, `H(payload)`                                                                                                                                                                                              |
 | Transfer provider proof | `trellis.transfer-server-proof.v1`, context digest, subject, Transfer frame digest                                                                                                                                                                                             |
 | Live provider proof     | `trellis.live-server-proof.v1`, context digest, subject, `H(body)`                                                                                                                                                                                                             |
+
+For [Live DATA](../core/live-observation-sessions.md), `body` covers all
+bytes before the trailer. This includes the tag and big-endian first sequence,
+then either the exact UTF-8 JSON value or the count and every length and
+value in the ordered group. The trailing raw context digest is a separate proof input and
+the signature follows it. The signed session subject and pinned offer supply
+the session and key. Other Live messages sign the whole JSON body.
 
 The verifier checks every ID it signs or verifies by kind, and a bare ULID or
 another kind's ID is refused as `invalid_format`. A request ID is `RQ` (in
@@ -272,17 +419,36 @@ A frame descriptor holds `transferId`, `direction`, `sequence` as a decimal
 string, `kind`, and `terminal` for EOF only. A caller's Transfer request proof
 signs the request digest whose payload is the 32-byte frame digest.
 
+For [Transfer DATA](../core/files-transfer-patterns.md#one-pass-data-proofs),
+the third component is a single 48-byte value. It concatenates the starting
+byte offset, frame length and SHA-256 of all bytes through that frame.
+The receiver verifies the signature and independently reconstructs the
+commitment from its admitted bytes and the current payload before delivery.
+The header carries the commitment in unpadded base64url.
+
 The Rust protocol crate is the reference implementation. TypeScript computes
 these digests natively because they run on every message; the vectors in
 `integration/fixtures/protocol/message-digests` are checked by both. Field
 validation and every authorization decision stay in the shared verifier: a
 signer only signs its own messages, and the verifier recomputes the digest.
-Verifiers take the payload's SHA-256 rather than the payload: each SDK hashes
-the bytes it already holds, natively, and payload bytes never cross into WASM.
-TypeScript computes DATA-frame digests natively and the few completion, EOF,
-control and signal frames through the shared protocol.
+For Transfer, TypeScript computes the running SHA-256 and DATA frame digest
+locally. No bulk bytes cross into WASM. The shared protocol processes
+completion, EOF, control and signal frames.
 
 ## Live, Transfer, Operations, and Jobs
+
+After verifying a candidate generation, the TypeScript service installs its
+application and Operation subscriptions concurrently. Both groups must finish
+and receive broker acknowledgments before promotion. A stop or failed install
+retains ownership of both groups until their installation settles.
+
+A Live caller subscribes for one fresh opening on its own connection before
+sending the signed request. The provider signs the offer and a challenge on
+the exact delivery subject. The caller verifies both before answering with
+a signed pulse. Only a valid pulse from the pinned caller can start the source.
+Live credit is a one-way signed update. Verify
+[the compact credit fields](../core/live-observation-sessions.md#identity-and-authentication),
+the actual control subject and the retained authority before advancing credit.
 
 Established Live and Transfer interactions retain authenticated owner-directed
 subjects and generation ownership. Fresh openings are fenced until usable

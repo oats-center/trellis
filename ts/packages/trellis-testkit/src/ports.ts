@@ -28,7 +28,9 @@ export type ReservedPort = {
 
 /** Listens on loopback TCP `port`. */
 async function listenOn(port: number): Promise<Server> {
-  const listener = createServer();
+  // A reconnect can reach this reservation before the child binds. Never
+  // let an accepted socket keep listener.close() waiting for that client.
+  const listener = createServer((socket) => socket.destroy());
   await new Promise<void>((resolve, reject) => {
     listener.once("error", reject);
     listener.listen(port, "127.0.0.1", () => {

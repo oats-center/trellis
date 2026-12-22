@@ -6,6 +6,23 @@ import { getApiRuntime } from "./participant_runtime/participant.ts";
 import { Trellis, type TrellisAuth } from "./session.ts";
 import type { TrellisTransportProvider } from "./transport/generations.ts";
 
+/** Spread periodic reports over one interval without delaying initial or change reports. */
+export function scheduleHealthHeartbeats(
+  intervalMs: number,
+  report: () => void,
+): () => void {
+  let periodic: ReturnType<typeof setInterval> | undefined;
+  const offset = 1 + Math.floor(Math.random() * intervalMs);
+  const first = setTimeout(() => {
+    periodic = setInterval(report, intervalMs);
+    report();
+  }, offset);
+  return () => {
+    clearTimeout(first);
+    if (periodic !== undefined) clearInterval(periodic);
+  };
+}
+
 /** Publish the native Health descriptor through ordinary SessionEvent signing,
  * capability/catalog authorization and generation-fenced JetStream publication.
  */

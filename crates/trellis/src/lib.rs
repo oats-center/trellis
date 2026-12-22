@@ -52,6 +52,8 @@
 pub mod client;
 
 pub(crate) mod data_plane;
+mod latest_by;
+pub use latest_by::latest_by;
 pub(crate) mod live;
 pub(crate) mod retry;
 

@@ -77,6 +77,7 @@ pub struct DeviceConnectOptions<'a, C> {
     participant_id: &'a str,
     identity_seed_base64url: &'a str,
     companion: Option<CompanionSession<'a>>,
+    health_heartbeat_interval_ms: u64,
     timeout_ms: u64,
     name: Option<&'a str>,
     contract_type: std::marker::PhantomData<C>,
@@ -100,6 +101,7 @@ impl<'a, C: crate::generated::ParticipantDescriptor> DeviceConnectOptions<'a, C>
             participant_id: C::ID,
             identity_seed_base64url,
             companion: None,
+            health_heartbeat_interval_ms: HEALTH_HEARTBEAT_INTERVAL_MS,
             timeout_ms: crate::service::DEFAULT_TIMEOUT_MS,
             name: None,
             contract_type: std::marker::PhantomData,
@@ -111,6 +113,15 @@ impl<'a, C> DeviceConnectOptions<'a, C> {
     /// Set the request/connect timeout in milliseconds.
     pub const fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Set the signed device heartbeat interval in milliseconds (1,000–600,000).
+    /// The default is 30 seconds. Health marks a silent device offline after
+    /// twice the interval. Connection fails for an out-of-range interval.
+    #[must_use]
+    pub const fn with_health_heartbeat_interval_ms(mut self, interval_ms: u64) -> Self {
+        self.health_heartbeat_interval_ms = interval_ms;
         self
     }
 
@@ -792,14 +803,22 @@ fn spawn_health_heartbeat_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let subject = crate::runtime_health::events::Heartbeat::SUBJECT.to_owned();
-        let mut interval =
-            tokio::time::interval(std::time::Duration::from_millis(config.publish_interval_ms));
+        // Report admission immediately. Spread the first periodic deadline across
+        // one interval so a fleet starting together does not stay synchronized.
+        let period = std::time::Duration::from_millis(config.publish_interval_ms);
+        let offset = 1 + rand::random::<u64>() % config.publish_interval_ms;
+        let first = tokio::time::Instant::now() + std::time::Duration::from_millis(offset);
+        let mut interval = tokio::time::interval_at(first, period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut initial = true;
         loop {
-            // A phase change publishes at once, so a watcher sees an instance
-            // start serving or stopping without waiting for the interval.
-            tokio::select! {
-                _ = interval.tick() => {}
-                () = config.health.publish_requested() => {}
+            if initial {
+                initial = false;
+            } else {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    () = config.health.publish_requested() => {}
+                }
             }
             // The heartbeat follows the current generation and never pins one
             // forever: each publish acquires a suitable generation and releases
@@ -1016,6 +1035,8 @@ impl<'a> UserConnectOptions<'a> {
 
 /// Internal authenticated Trellis transport.
 pub struct TrellisClient {
+    pub(super) broadcast_sequences:
+        std::sync::Mutex<std::collections::HashMap<&'static str, Arc<tokio::sync::Mutex<u64>>>>,
     nats: async_nats::Client,
     inbox_prefix: String,
     authorization_provider: AuthorizationOwner,
@@ -1477,7 +1498,7 @@ impl TrellisClient {
             companion_descriptor: C::COMPANION,
             name: opts.name,
             timeout_ms: opts.timeout_ms,
-            health_heartbeat_interval_ms: HEALTH_HEARTBEAT_INTERVAL_MS,
+            health_heartbeat_interval_ms: opts.health_heartbeat_interval_ms,
             kind: trellis_protocol::PrincipalKind::Device,
         })
         .await
@@ -1673,6 +1694,7 @@ impl TrellisClient {
         Ok(Self {
             nats,
             inbox_prefix,
+            broadcast_sequences: Default::default(),
             authorization_provider: provider.provider,
             authorization_provider_stop: provider.stop,
             authorization_provider_task: provider.task,
@@ -1948,6 +1970,14 @@ impl TrellisClient {
     where
         D: EventDescriptor,
     {
+        if D::SUBJECT.starts_with("broadcast.v1.") {
+            return timeout(
+                Duration::from_millis(self.timeout_ms),
+                self.broadcast::<D>(event),
+            )
+            .await
+            .map_err(|_| TrellisClientError::Timeout)?;
+        }
         self.publish_prepared(&prepare_event::<D>(event)?).await
     }
 
@@ -2045,7 +2075,7 @@ impl TrellisClient {
         }
         let subscriber = timeout(
             deadline.saturating_duration_since(Instant::now()),
-            lease.nats().subscribe(subject.clone()),
+            crate::client::broadcast::EventInbox::subscribe(lease.nats(), &subject),
         )
         .await
         .map_err(|_| TrellisClientError::Timeout)?
@@ -2074,6 +2104,7 @@ impl TrellisClient {
         };
 
         struct LiveSubscriptionState {
+            history: super::broadcast::BroadcastHistory,
             generations: crate::client::TransportGenerationManager,
             owner: crate::client::AuthorizationOwner,
             subject: String,
@@ -2081,7 +2112,7 @@ impl TrellisClient {
             publication: tokio::sync::watch::Receiver<Option<u64>>,
             active: Option<(
                 crate::client::TransportLease,
-                async_nats::Subscriber,
+                super::broadcast::EventInbox,
                 crate::service::LocalAuthVerifier,
             )>,
             backoff: crate::retry::Backoff,
@@ -2090,6 +2121,7 @@ impl TrellisClient {
         }
 
         let initial_state = LiveSubscriptionState {
+            history: Default::default(),
             generations,
             owner,
             subject,
@@ -2201,7 +2233,10 @@ impl TrellisClient {
                         let subscribed = async {
                             let subscriber = timeout(
                                 deadline.saturating_duration_since(Instant::now()),
-                                lease.nats().subscribe(state.subject.clone()),
+                                crate::client::broadcast::EventInbox::subscribe(
+                                    lease.nats(),
+                                    &state.subject,
+                                ),
                             )
                             .await
                             .map_err(|_| TrellisClientError::Timeout)?
@@ -2302,24 +2337,21 @@ impl TrellisClient {
                             state.reattaching = true;
                             continue;
                         }
-                        NextStep::Message(message) => {
+                        NextStep::Message(mut message) => {
                             state.owner.own_authority()?;
-                            if let Err(error) = verifier
-                                .verify_event(
-                                    message.subject.as_ref(),
-                                    &message.payload,
-                                    message.headers.as_ref(),
-                                    D::API_ID,
-                                    &publish_action,
-                                    None,
-                                )
+                            if let Err(error) = state
+                                .history
+                                .verify(verifier, &mut message, D::API_ID, &publish_action)
                                 .await
                             {
-                                tracing::warn!(
-                                    subject = %message.subject,
-                                    error = %error.message(),
-                                    "Event auth validation failed"
-                                );
+                                if let Some(held) = state.log_limit.admit() {
+                                    tracing::warn!(
+                                        subject = %message.subject,
+                                        error = %error.message(),
+                                        held,
+                                        "Event auth validation failed"
+                                    );
+                                }
                                 continue;
                             }
                             state
@@ -2353,6 +2385,11 @@ impl TrellisClient {
         D: EventDescriptor,
         D::Event: Send + 'static,
     {
+        if D::SUBJECT.starts_with("broadcast.v1.") {
+            return Err(TrellisClientError::EventSubscriptionProtocol(
+                "broadcasts have no durable consumer or acknowledgements".into(),
+            ));
+        }
         let messages = self
             .event_messages(
                 options,
@@ -2428,7 +2465,7 @@ impl TrellisClient {
         let lease = self
             .acquire_transport(&[], &[], self.transport_deadline())
             .await?;
-        self.event_messages_with_transport(lease, options, filter_subject, max_messages)
+        self.event_messages_with_transport(lease, options, filter_subject, max_messages, false)
             .await
     }
 
@@ -2438,6 +2475,7 @@ impl TrellisClient {
         options: EventSubscribeOptions,
         filter_subject: Option<String>,
         max_messages: Option<usize>,
+        skip_empty: bool,
     ) -> Result<BoxStream<'static, Result<EventMessage<T>, TrellisClientError>>, TrellisClientError>
     {
         let jetstream = jetstream::new(lease.nats().clone());
@@ -2487,6 +2525,12 @@ impl TrellisClient {
 
         let messages: BoxStream<'static, Result<jetstream::Message, TrellisClientError>> =
             if let Some(max_messages) = max_messages {
+                // The lookup above returned a fresh snapshot on this transport.
+                // Include unacked work so delayed redeliveries still get a pull.
+                let info = consumer.cached_info();
+                if skip_empty && info.num_pending == 0 && info.num_ack_pending == 0 {
+                    return Ok(Box::pin(futures_util::stream::empty()));
+                }
                 let batch = timeout(
                     Duration::from_millis(self.timeout_ms),
                     consumer

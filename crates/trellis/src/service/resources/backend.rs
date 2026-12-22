@@ -11,7 +11,7 @@ use base64::{
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout_at;
 
 use super::{
@@ -436,7 +436,56 @@ struct StoreGuard {
     store: async_nats::jetstream::object_store::ObjectStore,
     context: async_nats::jetstream::Context,
     bucket: String,
+    // A finite pull can carry two broker payloads (up to 2 MiB total)
+    // plus envelope space. Never prefetch a second batch while paused.
     read_batch_bytes: usize,
+}
+
+impl StoreGuard {
+    async fn object_metadata(
+        &self,
+        key: &str,
+    ) -> Result<Option<(async_nats::jetstream::object_store::ObjectInfo, Vec<u8>)>, ServerError>
+    {
+        let info = match self.store.info(key).await {
+            Ok(info) if !info.deleted => info,
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == InfoErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(nats_error(error)),
+        };
+        if info.bucket != self.bucket
+            || info.name != key
+            || info
+                .options
+                .as_ref()
+                .is_some_and(|options| options.link.is_some())
+            || info.nuid.is_empty()
+            || info
+                .nuid
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '.' | '*' | '>'))
+        {
+            return Err(nats_error(
+                "invalid object metadata or unsupported object link",
+            ));
+        }
+        let encoded = info
+            .digest
+            .as_deref()
+            .and_then(|digest| digest.strip_prefix("SHA-256="))
+            .ok_or_else(|| nats_error("missing object SHA-256 digest"))?;
+        let digest = URL_SAFE
+            .decode(encoded)
+            .or_else(|_| URL_SAFE_NO_PAD.decode(encoded))
+            .map_err(nats_error)?;
+        if digest.len() != 32 || (info.size == 0) != (info.chunks == 0) {
+            return Err(nats_error("invalid object size, chunk count, or digest"));
+        }
+        if info.size == 0 && Sha256::digest([]).as_slice() != digest {
+            return Err(nats_error("object digest mismatch"));
+        }
+        Ok(Some((info, digest)))
+    }
 }
 
 /// One object opened for streaming, pinned to its generation for the whole
@@ -622,6 +671,7 @@ impl BoundStoreResourceClient {
                         .server_info()
                         .max_payload
                         .min(1024 * 1024)
+                        .saturating_mul(2)
                         .saturating_add(8192),
                 })
             }
@@ -645,6 +695,7 @@ impl BoundStoreResourceClient {
                         .server_info()
                         .max_payload
                         .min(1024 * 1024)
+                        .saturating_mul(2)
                         .saturating_add(8192),
                     _lease: Some(lease),
                     store,
@@ -659,44 +710,10 @@ impl BoundStoreResourceClient {
     pub(crate) async fn open(&self, key: &str) -> Result<Option<BoundStoreObject>, ServerError> {
         self.bounded("store open object", |deadline| async move {
             let guard = self.guard(ResourceTransportAction::Read, deadline).await?;
-            let info = match guard.store.info(key).await {
-                Ok(info) if !info.deleted => info,
-                Ok(_) => return Ok(None),
-                Err(error) if error.kind() == InfoErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(nats_error(error)),
+            let Some((info, digest)) = guard.object_metadata(key).await? else {
+                return Ok(None);
             };
-            if info.bucket != guard.bucket
-                || info.name != key
-                || info
-                    .options
-                    .as_ref()
-                    .is_some_and(|options| options.link.is_some())
-                || info.nuid.is_empty()
-                || info
-                    .nuid
-                    .chars()
-                    .any(|c| c.is_whitespace() || matches!(c, '.' | '*' | '>'))
-            {
-                return Err(nats_error(
-                    "invalid object metadata or unsupported object link",
-                ));
-            }
-            let encoded = info
-                .digest
-                .as_deref()
-                .and_then(|digest| digest.strip_prefix("SHA-256="))
-                .ok_or_else(|| nats_error("missing object SHA-256 digest"))?;
-            let digest = URL_SAFE
-                .decode(encoded)
-                .or_else(|_| URL_SAFE_NO_PAD.decode(encoded))
-                .map_err(nats_error)?;
-            if digest.len() != 32 || (info.size == 0) != (info.chunks == 0) {
-                return Err(nats_error("invalid object size, chunk count, or digest"));
-            }
             if info.size == 0 {
-                if Sha256::digest([]).as_slice() != digest {
-                    return Err(nats_error("object digest mismatch"));
-                }
                 return Ok(Some(BoundStoreObject {
                     info,
                     chunks: futures_util::stream::empty().boxed(),
@@ -929,6 +946,18 @@ impl fmt::Debug for BoundStoreResourceClient {
 }
 
 impl StoreResourceClient for BoundStoreResourceClient {
+    async fn metadata(&self, key: &str) -> Result<Option<StoreObjectInfo>, ServerError> {
+        self.bounded("store metadata", |deadline| async move {
+            let guard = self.guard(ResourceTransportAction::Read, deadline).await?;
+            guard
+                .object_metadata(key)
+                .await?
+                .map(|(info, _)| store_object_info(&info))
+                .transpose()
+        })
+        .await
+    }
+
     async fn read_into<W>(
         &self,
         key: &str,
@@ -943,9 +972,12 @@ impl StoreResourceClient for BoundStoreResourceClient {
             return Ok(None);
         };
         let info = store_object_info(object.info())?;
-        tokio::io::copy(&mut object, writer)
-            .await
-            .map_err(nats_error)?;
+        // A newly opened object has no partially consumed chunk. Pass its
+        // validated bytes straight to the sink, keeping downstream pressure
+        // on the finite pull and polling through digest validation and EOF.
+        while let Some(chunk) = object.chunks.try_next().await.map_err(nats_error)? {
+            writer.write_all(&chunk).await.map_err(nats_error)?;
+        }
         Ok(Some(info))
     }
 

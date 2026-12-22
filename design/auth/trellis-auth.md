@@ -38,7 +38,7 @@ authoritative.
 | Entitlement path               | `auth_direct_capabilities`, `auth_role_assignments`, `auth_oidc_role_mappings` | How a principal holds a capability or group: a direct grant, a role, or an identity-provider claim mapped to roles.                                                     |
 | Logical authorization session  | `auth_authorization_sessions`                                                  | One runtime's continuing authority under one credential root. `active`, `superseded` (lost authority), or `revoked` (root gone).                                        |
 | Session authority              | `auth_session_authorities`                                                     | An immutable, issuer-signed `trellis.session-authority.v1`, addressed by digest and retained as history.                                                                |
-| Attachment                     | `auth_attachments`                                                             | One physical broker connection bound to a session authority and ephemeral NKey: `pending`, `admitted`, or `closed`.                                                     |
+| Attachment                     | `trellis_platform.attachments`                                                 | One physical broker connection bound to a session authority and ephemeral NKey: `pending`, `admitted`, or `closed`.                                                     |
 | Issuer                         | `auth_authorization_issuers`, `auth_issuer_rotations`                          | Auth's signing key: `active`, `retired`, or `compromised`, linked by signed rotations.                                                                                  |
 | Enforcement work, effects      | `auth_enforcement_work`, `auth_post_commit_actions`                            | Durable scoped reevaluation work, and ordered effects (revocations, kicks, publications) committed with the change that caused them.                                    |
 
@@ -62,9 +62,7 @@ connects again under a new logical ID with whatever authority remains.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending: authority issued for a broker client
-    pending --> admitted: broker confirms the connection
-    pending --> closed
+    [*] --> admitted: Auth commits the CONNECT decision
     admitted --> closed: disconnect or kick
     closed --> [*]
 ```
@@ -85,8 +83,8 @@ whose original family it was; revoking the grant revokes all of them.
 
 ## Entitlements
 
-One compiler (`policy::evaluate`) decides authority, reading one SQLite
-transaction:
+One compiler (`policy::evaluate`) decides authority within a serializable
+PostgreSQL transaction.
 
 1. **Holdings.** The union of the principal's direct grants, role assignments,
    and, for an OIDC login, roles mapped from that login's fresh verified claims.
@@ -124,13 +122,20 @@ path.
    `default_sentinel`.
 1. The broker's Auth Callout receives a CONNECT, checks the server, account,
    expiry, and request key, and verifies the nonce signature with the
-   connection's ephemeral NKey (`auth_callout.rs`).
+   connection's ephemeral NKey (`auth_callout.rs`). Each callout handles up
+   to four CONNECT requests concurrently to limit contention among
+   serializable writers. Disconnect recording and signed context requests
+   run independently of that limit.
 2. The CONNECT token is the credential: a short OAuth admission bound to the
    DPoP key from the token endpoint, or a provisioned identity proof signed by
    the installed identity key (`revocation.rs`, `admit_connection`).
 3. In one transaction, Auth checks the credential root: principal active; login,
    grant, and original refresh family live; client active; or deployment and
    instance current (`authorization_sessions.rs`, `credential_snapshot`).
+   Auth may reuse an immutable compiled package graph by its complete
+   evidence digest. The transaction selects the installed revision and
+   current commitments, compares different revisions when necessary, and
+   evaluates live policy and grants on every admission and renewal.
 4. The compiler evaluates authority. A missing required selection denies
    admission.
 5. On renewal, the logical ID survives only if no still-usable authority issued
@@ -138,10 +143,16 @@ path.
    Otherwise the session is retired and a new ID begins.
 6. Auth signs the session authority (64 KiB budget) with the transaction's
    current issuer, stores it with its comparison projection, records the
-   session and a pending attachment with its transport policy, and commits the
-   publication effect.
+   session and an admitted attachment with its transport policy, and commits
+   the publication effect. The attachment identifies the exact broker client
+   to disconnect if the session loses authority.
 7. The Callout returns an authorized-user JWT carrying that transport policy.
-   The SDK verifies its signed authority before any application work.
+   The SDK requests its signed context and reads the broker's attachment
+   marker in parallel. Auth checks the attachment and reevaluates current
+   authority in a second transaction. Policy may have changed since CONNECT.
+   The SDK verifies the signed response and the marker before application
+   work. Live DATA and credit use local verification without a database
+   transaction for each frame.
 
 TypeScript OAuth clients estimate the issuer's clock from HTTP `Date` during
 discovery and token exchange. They use that clock for admission, issuer and
@@ -399,18 +410,35 @@ Neither SDK dials servers the broker reports or reconnects a connection in
 place: after a loss it opens a new transport generation over the advertised
 list.
 
-A client whose broker is lost opens a replacement generation on its own
-schedule. A TypeScript client that is idle backs off between failed attempts:
-1 s, 2 s, 4 s, then 8 s. While a caller waits for the transport (a finite RPC,
-an Operation, a Live opening, a publish awaiting its acknowledgement, or a
-request waiting for verified authority to return), it retries 1 s after the
-last failed attempt instead, however many callers are waiting, so a request
-sent as the broker returns does not time out behind the idle schedule.
-Background work keeps the idle schedule: a wait with no deadline, and a
-service's health heartbeat, never pull an attempt forward, so a running service
-does not retry once a second for a whole outage. A
-waiting Rust caller asks for an attempt every 500 ms within its deadline, so it
-has no idle backoff to wait out.
+After losing its usable connection, each SDK opens a replacement immediately.
+If the socket dial fails, Rust providers with registered intake and TypeScript
+connections restoring provider subscriptions can schedule up to 36
+retries with 35–75 ms of jittered delay. A disconnected provider cannot
+see pending requests. Other TypeScript connections spread idle probes over
+500–750 ms intervals to reduce competition for admission. They can schedule
+up to five probes while idle or up to ten at 250–300 ms while a caller
+waits. Both limits count attempts since the same loss. A policy change on
+a healthy connection does not use these probes.
+TypeScript reuses the session's Ed25519 signer for the NATS challenge.
+Every new socket needs a new signature over its broker nonce. Normal
+admission, identity verification and intake readiness still precede publication.
+
+TypeScript uses one timer per logical connection. After the probes its idle
+backoff is 1 s, 2 s, 4 s, then 8 s between attempts. Server rate limits take
+precedence. During the initial probes, waiting callers share one immediate
+retry per outage. If demand arrives during a dial and that socket fails,
+the next probe can run immediately just as it can when a timer is pending.
+The retry still consumes one attempt from the same budget. Later, while a
+caller waits for the transport (a finite RPC, an Operation,
+a Live opening, a publish awaiting its acknowledgement, or a request waiting
+for verified authority to return), it can bring a longer wait forward to 1 s
+after the last failure. Background work such as a service heartbeat keeps
+the idle schedule.
+
+In Rust, the adoption worker cancels the pending probe whenever work arrives.
+A waiting caller asks for an attempt immediately and every 500 ms within its
+deadline. After the short probes, requests and background work such as
+revocation mirror recovery drive further attempts.
 
 ### Installation TLS (`crates/bootstrap/src/tls.rs`, `tls.rs`)
 
@@ -874,9 +902,10 @@ Provisioned credentials still require the client's identity-key signature:
 prerequisite, and Auth never signs on the client's behalf.
 
 Already admitted Trellis connections may request their own context for one
-exact physical attachment. The signed AdmissionGet requires canonical
-`attachmentId` from that socket's broker marker; its signed response registry
-must echo that exact ID. Overlapping sockets of the same runtime/key resolve
+exact physical attachment. The SDK can derive the expected `attachmentId`
+from the [signed CONNECT challenge](auth-protocol.md#own-authority-revocation-mirror-and-renewal)
+and issue AdmissionGet while reading the socket's broker marker.
+Both the marker and signed response registry must match that ID. Overlapping sockets of the same runtime/key resolve
 independently, never by selecting the newest attachment; foreign, disconnected,
 and missing attachments deny.
 
@@ -966,6 +995,9 @@ reused CID with another attachment marker is never kicked. Unavailable or
 malformed inventory is retryable, not proof of absence. `CONNZ`'s filtered
 `num_connections`, not its global `total`, establishes CID absence. Effects have
 bounded claims, retry backoff, stale-claim recovery, and predecessor ordering.
+One statement locks eligible rows, assigns the batch a fresh lease token
+and returns the claimed actions in queue order. Each settlement still
+identifies one action by its ID and token and checks the lease deadline.
 An effect's identity includes its predecessor, so an identical payload queued
 behind another predecessor is a separate action rather than a dropped edge. An
 expired or superseded claim cannot acknowledge or reschedule work and is not an
@@ -1375,8 +1407,8 @@ Already admitted Trellis connections may publish bounded public verification
 lookups to `trellis.auth.metadata.get`, regardless of administrative capability.
 This dedicated read-only bootstrap uses the IssuerMetadataRequest and
 SignedIssuerMetadata protocol for IssuerKey, AuthorityResolve, AuthorityStatus,
-and IssuerChain. It is the only NATS path for this material; there are no typed
-Auth RPCs for it. Its answers are protocol types (`AuthorityMaterial`,
+and IssuerChain. There are no typed Auth RPCs for this endpoint.
+Its answers are protocol types (`AuthorityMaterial`,
 `AuthorizationSessionStatus`, `IssuerChain`) carrying the exact signed JSON of
 each artifact, and verification decodes them for the query that asked. The HTTP
 issuer chain serves the same `IssuerChain` for clients that have no NATS
@@ -1391,6 +1423,13 @@ Unavailable never clears known revocation or establishes authority. Lookups
 return only the selected immutable verification material, logical status/cutoff,
 or pinned-to-target signed issuer chain, never credentials or policy
 enumeration.
+
+SDKs can also read published verification material from the NATS KV registry.
+On a cache miss Rust reads the known stream on the leased connection without
+querying stream metadata or retaining that connection across generations.
+Independent authority and certificate reads can overlap when both records
+are already identified, as in a signed RPC response. Each record still
+requires authentication and the verifier checks their binding before use.
 
 Cold provider-certificate material reads authenticate the immutable signature,
 installation/account binding, identity, and validity bounds without applying

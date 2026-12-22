@@ -19,7 +19,7 @@
 //! credential. The worker then promotes a safe survivor or opens a new
 //! generation from the latest authorization.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -30,8 +30,7 @@ use tokio::sync::watch;
 use trellis_protocol::{TransportAuthorizationV1, TransportPolicyClass};
 
 use crate::client::authorization::{
-    policy_covers, read_own_admission, AuthorizationContextCache, OwnTransitionGuard,
-    OwnTransportSnapshot, PreparedOwnCandidate,
+    AuthorizationContextCache, OwnTransitionGuard, OwnTransportSnapshot, PreparedOwnCandidate,
 };
 use crate::client::{SessionAuth, TrellisClientError};
 use crate::live::manager::LiveSessionManager;
@@ -40,8 +39,8 @@ use crate::live::manager::LiveSessionManager;
 const ADMISSION_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often a waiting caller re-requests adoption while its deadline holds.
-/// This keeps retries demand-driven: an idle logical connection never retries a
-/// failed open on its own. A caller that re-requests adoption waits on a
+/// After brief recovery probes, requests and background work drive retries.
+/// A caller that re-requests adoption waits on a
 /// separate condition channel, so its own request never resolves its own wait.
 const ADOPTION_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -167,8 +166,13 @@ pub(crate) struct TransportGeneration {
     job_keys: tokio::sync::OnceCell<Arc<crate::jobs::keys::NatsKeyCoordinator>>,
     id: u64,
     nats: async_nats::Client,
+    attachment_id: String,
     context_digest: String,
     admitted_policy: TransportAuthorizationV1,
+    // Positive subject coverage belongs to this immutable broker admission.
+    // Directions are independent even when the subject strings coincide.
+    covered_publish: Mutex<HashSet<String>>,
+    covered_subscribe: Mutex<HashSet<String>>,
     /// Refusal notices registered by exact subject on this attachment. The
     /// broker reports a refusal only as a connection error, and the refused
     /// subscriber stays open with no messages, so a subscriber that must
@@ -210,6 +214,58 @@ pub(crate) struct TransportGeneration {
 }
 
 impl TransportGeneration {
+    /// Test only the subjects required by this lease. Admission already validated
+    /// the policy. Its deadline and safety under current authority remain dynamic.
+    fn covers(
+        &self,
+        publish: &[String],
+        subscribe: &[String],
+        now: i64,
+    ) -> Result<bool, TrellisClientError> {
+        if self
+            .admitted_policy
+            .hard_expires_at
+            .is_some_and(|expiry| expiry <= now)
+        {
+            return Ok(false);
+        }
+        for (required, allowed, cache) in [
+            (
+                publish,
+                &self.admitted_policy.publish_allow,
+                &self.covered_publish,
+            ),
+            (
+                subscribe,
+                &self.admitted_policy.subscribe_allow,
+                &self.covered_subscribe,
+            ),
+        ] {
+            if required.is_empty() {
+                continue;
+            }
+            let mut covered = cache.lock().map_err(|_| {
+                TrellisClientError::TransportUnavailable("subject coverage unavailable".into())
+            })?;
+            if required.iter().all(|subject| covered.contains(subject)) {
+                continue;
+            }
+            if !trellis_protocol::subject_union_covered_by(required, allowed)? {
+                return Ok(false);
+            }
+            // Limit both count and retained bytes for parameterized subjects.
+            for subject in required {
+                if subject.len() <= 1024 {
+                    if covered.len() == 128 {
+                        covered.clear();
+                    }
+                    covered.insert(subject.clone());
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn state(&self) -> GenerationState {
         GenerationState::from_u8(self.state.load(Ordering::Acquire))
     }
@@ -673,6 +729,11 @@ impl TransportLease {
         &self.generation.nats
     }
 
+    /// Immutable socket identity, also checked on every renewal.
+    pub(crate) fn attachment_id(&self) -> &str {
+        &self.generation.attachment_id
+    }
+
     /// Open the service's keys bucket once on this connection. Failed opens
     /// leave the cell empty for the next attempt.
     pub(crate) async fn job_keys(
@@ -727,12 +788,8 @@ impl TransportLease {
         subject: &str,
         now_seconds: i64,
     ) -> Result<bool, TrellisClientError> {
-        policy_covers(
-            &self.generation.admitted_policy,
-            &[],
-            &[subject.to_owned()],
-            now_seconds,
-        )
+        self.generation
+            .covers(&[], &[subject.to_owned()], now_seconds)
     }
 
     /// The exact generation's lease source without retaining a lifetime pin.
@@ -1979,7 +2036,7 @@ impl TransportGenerationManager {
             if !generation_is_safe(generation, desired, now)? {
                 continue;
             }
-            if policy_covers(&generation.admitted_policy, publish, subscribe, now)? {
+            if generation.covers(publish, subscribe, now)? {
                 if let Some(error) = self.inner.terminated_error() {
                     return Err(error);
                 }
@@ -2037,12 +2094,15 @@ async fn await_adoption(
 async fn run_worker(inner: Arc<ManagerInner>, mut work_rx: watch::Receiver<u64>) {
     let mut availability = inner.contexts.watch_availability();
     let mut terminal = inner.terminal.subscribe();
+    let mut probes = 0;
+    let mut failures = crate::retry::LogLimit::default();
     loop {
         if inner.is_terminated() {
             shutdown(&inner).await;
             inner.stopped.send_replace(true);
             return;
         }
+        let mut probe = false;
         {
             let _guard = inner.reconcile.lock().await;
             // A logical stop must preempt network admission, including a
@@ -2052,7 +2112,19 @@ async fn run_worker(inner: Arc<ManagerInner>, mut work_rx: watch::Receiver<u64>)
                 _ = terminal.wait_for(|cause| cause.is_some()) => {}
                 result = reconcile(&inner) => {
                     if let Err(error) = result {
-                        tracing::warn!(%error, "transport generation reconciliation failed");
+                        // A caller can ask for an immediate dial. A provider
+                        // cannot see incoming demand until its subscriptions
+                        // are back, so cover gaps in background recovery.
+                        probe = matches!(error, TrellisClientError::NatsConnect(_))
+                            && probes < 36
+                            && inner.published.borrow().is_none()
+                            && inner.intake_owners.lock().is_ok_and(|owners| !owners.is_empty());
+                        if let Some(held) = failures.admit() {
+                            tracing::warn!(%error, held, "transport generation reconciliation failed");
+                        }
+                    } else if inner.published.borrow().is_some() {
+                        probes = 0;
+                        failures.recovered();
                     }
                 }
             }
@@ -2063,7 +2135,14 @@ async fn run_worker(inner: Arc<ManagerInner>, mut work_rx: watch::Receiver<u64>)
             inner.stopped.send_replace(true);
             return;
         }
+        // A fresh request can arrive just as connectivity returns. Let it
+        // wake the worker immediately. The timer only fills idle gaps, and
+        // a new reconciliation always cancels the previous timer.
         tokio::select! {
+            _ = async {
+                let delay = Duration::from_millis(35 + rand::random::<u64>() % 41);
+                tokio::time::sleep(delay).await;
+            }, if probe => probes += 1,
             result = work_rx.changed() => {
                 if result.is_err() {
                     return;
@@ -2369,9 +2448,8 @@ async fn reconcile(inner: &Arc<ManagerInner>) -> Result<(), TrellisClientError> 
             Ok(candidate) => candidate,
             Err(error) => {
                 inner.clear_opening(id);
-                // Do not self-signal: retries stay demand-driven so an outage
-                // does not spin the worker.
-                tracing::warn!(
+                // The worker owns retry pacing and rate-limited warnings.
+                tracing::debug!(
                     event = "transport_generation.open_failed",
                     generation_id = id,
                     context_digest = %desired.context_digest,
@@ -2408,7 +2486,32 @@ async fn reconcile(inner: &Arc<ManagerInner>) -> Result<(), TrellisClientError> 
         // becomes the default generation, with each adoption bounded by the
         // connection budget. A failed or timed-out adoption rolls the candidate
         // back and leaves the current generation untouched.
-        let intake = match inner.adopt_owners(&candidate).await {
+        // A fresh admission reissues provider certificates. Use the broker
+        // subscription round trip to fill a bounded number of cache entries.
+        // This is optional work. Every dispatch still checks its own binding,
+        // and a slow or unavailable registry must not delay the intake barrier.
+        let warm = async {
+            let owner = &inner.contexts.owner;
+            if let Ok(own) = owner.staged_own_authority() {
+                let reads = own
+                    .authority()
+                    .provider_bindings
+                    .iter()
+                    .take(4)
+                    .map(|binding| {
+                        owner.provider_certificate(&candidate.nats, &own, &binding.api_id)
+                    });
+                futures_util::future::join_all(reads).await;
+            }
+        };
+        let adoption = inner.adopt_owners(&candidate);
+        tokio::pin!(adoption);
+        let result = tokio::select! {
+            biased;
+            () = Box::pin(warm) => adoption.await,
+            result = &mut adoption => result,
+        };
+        let intake = match result {
             Ok(intake) => intake,
             Err(failure) => {
                 inner.clear_opening(id);
@@ -2608,8 +2711,13 @@ fn generation_is_safe(
     allowed: &TransportAuthorizationV1,
     now: i64,
 ) -> Result<bool, TrellisClientError> {
-    Ok(generation.admitted_policy.classify(allowed, now)?
-        != TransportPolicyClass::ReductionRequired)
+    let admitted = &generation.admitted_policy;
+    // Both policies were validated at installation. Identical policies need
+    // only the time check. A changed policy must still cover the entire socket.
+    if admitted.hard_expires_at.is_some_and(|expiry| expiry <= now) {
+        return Ok(false);
+    }
+    Ok(admitted == allowed || admitted.is_covered_by(allowed)?)
 }
 
 /// Whether policy `admitted` fully serves the desired policy `allowed`.
@@ -2695,7 +2803,8 @@ async fn open_generation(
     let subscription_refusals = RefusalNotices::default();
     let event_refusals = Arc::clone(&subscription_refusals);
     let auth_state = state.clone();
-    let authenticated = Arc::new(AtomicBool::new(false));
+    let attachment = Arc::new(std::sync::OnceLock::new());
+    let authenticated = Arc::clone(&attachment);
     let nats_sentinel = inner.contexts.nats_sentinel();
     let options = ConnectOptions::with_auth_callback(move |nonce| {
         let nats_sentinel = nats_sentinel.clone();
@@ -2720,7 +2829,13 @@ async fn open_generation(
             // closed. async-nats treats an auth-callback error as fatal, so no
             // replacement physical connection can be established. Failover is
             // the manager's job: it opens a fresh generation.
-            if authenticated.swap(true, Ordering::AcqRel) {
+            if authenticated
+                .set(trellis_protocol::admission_attachment_id(
+                    &session_nkey,
+                    &nonce,
+                ))
+                .is_err()
+            {
                 return Err(async_nats::AuthError::new(
                     "transport generation already authenticated; refusing reconnect",
                 ));
@@ -2792,9 +2907,13 @@ async fn open_generation(
     // CONNECT carries admission, not application authority. Obtain the issuer-
     // signed, request-correlated logical authority and exact compiled ACL before
     // exposing the attachment. A new context digest alone is not an ACL change.
+    let attachment_id = attachment.get().ok_or_else(|| {
+        TrellisClientError::AuthorizationUnavailable("missing broker challenge".into())
+    })?;
     let response = Box::pin(inner.contexts.fetch_own_context(
         &inner.auth,
         &nats,
+        attachment_id,
         ADMISSION_READ_TIMEOUT,
     ))
     .await?;
@@ -2815,22 +2934,13 @@ async fn open_generation(
             ));
         }
     }
-    let admission = read_own_admission(&nats, ADMISSION_READ_TIMEOUT).await?;
-    let attachment = admission
-        .authenticated_user
-        .strip_prefix("trellis.auth.v1:")
-        .and_then(|id| {
-            trellis_protocol::model::parse_id(id, &[trellis_protocol::model::IdKind::Attachment])
-                .ok()
-        })
-        .ok_or_else(|| {
-            TrellisClientError::TransportUnavailable("broker attachment identity malformed".into())
-        })?;
-    if response.attachment_id != attachment.to_string()
-        || policy.classify(
-            &response.desired,
-            inner.contexts.owner.policy().now_unix_seconds,
-        )? != TransportPolicyClass::Current
+    // fetch_own_context already matched the signed attachment to the
+    // broker marker and the signed CONNECT challenge. This generation
+    // cannot authenticate a second socket.
+    if policy.classify(
+        &response.desired,
+        inner.contexts.owner.policy().now_unix_seconds,
+    )? != TransportPolicyClass::Current
     {
         inner.clear_opening(id);
         return Err(TrellisClientError::TransportUnavailable(
@@ -2859,8 +2969,11 @@ async fn open_generation(
         job_keys: Default::default(),
         id,
         nats,
+        attachment_id: attachment_id.clone(),
         context_digest: marker.clone(),
         admitted_policy: policy,
+        covered_publish: Mutex::default(),
+        covered_subscribe: Mutex::default(),
         subscription_refusals,
         state,
         lease_state: Arc::new(std::sync::Mutex::new(LeaseState::default())),

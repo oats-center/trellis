@@ -83,8 +83,13 @@ impl SenderWindow {
 
     /// Record successful transport handoff; failed handoffs must not call this.
     pub(crate) fn commit_frame(&self, seq: u64, len: u64) -> Result<(), FlowError> {
+        self.commit_group(seq, 1, len)
+    }
+
+    /// Record one publication of `count` consecutive sequences under one charge.
+    pub(crate) fn commit_group(&self, first: u64, count: u64, len: u64) -> Result<(), FlowError> {
         let mut state = self.state.lock().map_err(|_| FlowError::Unavailable)?;
-        state.commit_frame(seq, len)?;
+        state.commit_group(first, count, len)?;
         self.highest_sent
             .store(state.highest_sent(), Ordering::Release);
         Ok(())

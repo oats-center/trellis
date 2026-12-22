@@ -131,6 +131,17 @@ impl SenderWindowHandle {
         }
     }
 
+    /// Commit one publication of `count` sequences (`0` = ok, `1..=4` = `FlowError::code`).
+    pub fn commit_group(&mut self, first: u64, count: u32, len: f64) -> u8 {
+        if !len.is_finite() || len < 0.0 || len.fract() != 0.0 {
+            return trellis_protocol::data_plane::FlowError::PayloadTooLarge.code();
+        }
+        match self.inner.commit_group(first, count.into(), len as u64) {
+            Ok(()) => 0,
+            Err(error) => error.code(),
+        }
+    }
+
     /// Validate authenticated peer credit without mutating state
     /// (`0` = ok, `1..=4` = `FlowError::code`).
     pub fn validate_credit(

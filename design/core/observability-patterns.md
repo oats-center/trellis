@@ -39,6 +39,9 @@ Provisioned devices use the same event. Auth assigns the runtime-owned
 and requires it during native credential selection. Contract authors need not
 declare this internal runtime dependency. Users and application OAuth grants
 cannot select this publishing right, even through administrative assignment.
+A device can choose its own reporting interval from 1 to 600 seconds, as
+a service can. This trades traffic for failure detection time. The default
+remains 30 seconds for both. An ordinary browser session needs no such timer.
 
 Example payload for an application-declared health RPC:
 
@@ -66,6 +69,11 @@ Heartbeat behavior:
 - `TrellisService.connect(...)`, Rust `TrellisClient::connect_service(...)`,
   `TrellisDevice.connect(...)`, and Rust `TrellisClient::connect_device(...)`
   publish baseline samples automatically after authenticated bootstrap
+- both SDKs report at startup, then choose a random first periodic deadline
+  within one configured interval per connected service or device. Subsequent
+  deadlines use the full interval. This spreads periodic work after a fleet
+  restart. Phase and settings changes report immediately without resetting
+  that schedule. A host stops periodic reporting when its transport closes
 - baseline heartbeats include runtime metadata, instance identity and publish
   interval; TypeScript heartbeats also list a built-in `nats` connectivity
   check, which Rust leaves out because an arriving heartbeat already proves the
@@ -144,18 +152,36 @@ Health subsystem rules:
   `trellis.nativeParticipant.v1` in the signed authority extensions retains the
   authoritative participant ID, installed revision and digest; payload claims
   do not establish contract identity.
-- `TRELLIS_HEALTH` sources only the generated Heartbeat subject from the ordinary
-  raw event stream, avoiding overlapping NATS subject capture. It uses file storage, limits
-  retention, a default 24-hour maximum age, no size bound unless
-  `transport_max_bytes` sets one, and no
-  inactive threshold on projector durables. Health-only mode owns the raw stream
-  but does not require an Events SQL store or Events projector.
+- `TRELLIS_HEALTH` captures signed Heartbeat and StatusChanged messages
+  directly under `health.v1.<api-token>`. It keeps seven days by default,
+  with an optional `transport_max_bytes` limit. Health-only mode needs
+  neither the application stream nor an Events database.
+- `TRELLIS_AUTH_NOTICES` captures signed Auth connection, session, issuer,
+  account flow and configuration notices under `auth.v1.<api-token>` for
+  seven days. Issuance, revocation, audit and the verification material KV
+  remain independent of notice retention. Generated descriptors and the
+  signed envelope are shared with Events. Access still requires the
+  specific action grant.
+- Upgrade server and SDKs together. The runtime detaches the legacy
+  heartbeat source in place. The Health durable retains its sequence and
+  handles earlier signed samples. The application stream retains earlier
+  platform records at their original sequences until expiry. The Events
+  projector skips legacy heartbeats and checks legacy signed notices against
+  their original subjects. Admission derives current routes for earlier
+  grants. Pending Auth effects take the new route before signing.
+- Health consumes the full Health stream to account for each sequence.
+  A notification about a committed transition never renews a heartbeat
+  deadline. A rejected report is recorded for diagnostics. Either can advance
+  only the next expected sequence, without masking an earlier missing sample.
 - JetStream ingress time is canonical for freshness. Publisher sample time is
   retained only as diagnostic data. A participant becomes offline at
   `observedAt + 2 * publishIntervalMs`.
 - the health store retains only latest instance state, status intervals,
   five-minute metric buckets, bounded rejection diagnostics, and a transition
-  outbox; it does not retain one SQL row per raw sample
+  outbox. An interval spans consecutive reports with the same effective
+  status and ordered check names and statuses. Latency and diagnostic changes
+  update the latest sample without splitting that interval. Each accepted
+  latency measurement still contributes to its check's metric bucket.
 - health projection is independent from Events storage; it must not depend on an
   Events store to answer latest or freshness queries
 - health stores bounded history according to runtime config, with a default of
@@ -166,17 +192,22 @@ Health subsystem rules:
   publishes cross-process invalidation; RPC responses include that revision and
   projection completeness diagnostics
 - only meaningful effective-status transitions publish the durable
-  `Health.StatusChanged` event on the normal event stream
+  `Health.StatusChanged` notification on the Health stream
 
 Events subsystem rules:
 
-- Events captures Trellis-owned event subjects under `events.v1.>` and stores
-  queryable metadata plus raw payloads for those events
+- Events captures application subjects under `events.v1.>`. PostgreSQL indexes
+  metadata and the verification outcome. JetStream retains the original message
 - jobs lifecycle and worker-presence subjects are jobs subsystem stream traffic,
   not initial Events input
-- Events stores full NATS-valid payloads
+- `Events.Query` reads the index. For new records, `Events.Inspect` fetches
+  one message by sequence in the tenant's stream and checks its subject and
+  SHA-256 digest against the projection before returning its headers and bytes.
+  The digest covers the length-prefixed subject and header map (sorted names,
+  ordered values, JSON encoding) followed by the exact payload. A replacement
+  at the same sequence cannot inherit the original verification result
 - Events keeps recorded events for `[events] history_retention_days`, default
-  90 days, longer than the event stream's 7. Removal follows
+  90 days, also used for raw Event replay and exhaustion advisories. Removal follows
   [data-retention.md](./data-retention.md): one stream-sequence prefix by
   recording time, and a removed sequence is never recorded again
 - Events projector and retention loops are singleton runtime loops coordinated

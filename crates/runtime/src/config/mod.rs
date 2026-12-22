@@ -18,14 +18,15 @@ pub use trellis_runtime_support::postgres::{
     is_loopback_postgres_url, redact_postgres_url, PostgresPoolConfig, PostgresTlsMode,
 };
 
-/// Days the Events projection keeps recorded events when `[events]` does not say.
+/// Default days of Event history in JetStream and the searchable projection.
 pub const DEFAULT_EVENTS_HISTORY_DAYS: u32 = 90;
 /// Days settled dead letters are kept when `[events]` does not say.
 pub const DEFAULT_DEAD_LETTER_RETENTION_DAYS: u32 = 90;
 /// Days of job lifecycle kept when `[jobs]` does not say.
 pub const DEFAULT_JOBS_HISTORY_DAYS: u32 = 30;
-/// Days the `trellis` event stream keeps events.
-pub const EVENT_STREAM_RETENTION_DAYS: u32 = 7;
+/// Default age limit of the `trellis` stream. Installations override it with
+/// `[events] history_retention_days`.
+pub const EVENT_STREAM_RETENTION_DAYS: u32 = DEFAULT_EVENTS_HISTORY_DAYS;
 
 /// TOML runtime configuration for `trellis-server`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -649,17 +650,33 @@ impl RuntimeConfig {
                 return Err(invalid(field, "must be greater than zero".to_owned()));
             }
         }
+        let event_days = self.events_history_retention_days();
+        // JetStream max_age is a signed number of nanoseconds. Reject a
+        // duration that would overflow before changing any stream limits.
+        if name == SubsystemName::Events {
+            for (field, days) in [
+                ("history_retention_days", event_days),
+                (
+                    "dead_letter_retention_days",
+                    self.dead_letter_retention_days(),
+                ),
+            ] {
+                if i64::try_from(crate::resources::days(days).as_nanos()).is_err() {
+                    return Err(invalid(field, "exceeds JetStream's maximum age".to_owned()));
+                }
+            }
+        }
         // A removed dead letter must not be recorded again: its original
         // event stays deliverable for the event stream's whole retention, and
         // the journal entry is what makes a repeated exhaustion a duplicate.
         if subsystem
             .dead_letter_retention_days
-            .is_some_and(|days| days < EVENT_STREAM_RETENTION_DAYS)
+            .is_some_and(|days| days < event_days)
         {
             return Err(invalid(
                 "dead_letter_retention_days",
                 format!(
-                    "must be at least {EVENT_STREAM_RETENTION_DAYS}, the event stream's \
+                    "must be at least {event_days}, the event stream's \
                     retention, so a removed dead letter cannot be recorded again"
                 ),
             ));
@@ -668,7 +685,7 @@ impl RuntimeConfig {
         Ok(())
     }
 
-    /// Days the Events projection keeps recorded events.
+    /// Days of history for the application Event stream and its SQL projection.
     pub fn events_history_retention_days(&self) -> u32 {
         self.events
             .as_ref()
@@ -681,7 +698,9 @@ impl RuntimeConfig {
         self.events
             .as_ref()
             .and_then(|events| events.dead_letter_retention_days)
-            .unwrap_or(DEFAULT_DEAD_LETTER_RETENTION_DAYS)
+            .unwrap_or_else(|| {
+                DEFAULT_DEAD_LETTER_RETENTION_DAYS.max(self.events_history_retention_days())
+            })
     }
 
     /// Days of job lifecycle the Jobs streams and settled job rows are kept.
@@ -777,7 +796,15 @@ impl RuntimeConfig {
                 &mut self.jobs,
                 (Some(DEFAULT_JOBS_HISTORY_DAYS), None, None, None),
             ),
-            (&mut self.health, (Some(30), Some(24), None, None)),
+            (
+                &mut self.health,
+                (
+                    Some(30),
+                    Some(crate::health::DEFAULT_TRANSPORT_RETENTION_HOURS),
+                    None,
+                    None,
+                ),
+            ),
             (
                 &mut self.events,
                 (
@@ -1490,8 +1517,9 @@ impl AuthorizationConfig {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubsystemConfig {
-    /// Days of SQL history kept: health intervals and metric buckets, recorded
-    /// events, or settled job history. For `[jobs]` it is also how long a job
+    /// Days of history kept for health intervals and metric buckets, recorded
+    /// events, or settled jobs. For `[events]` this also controls JetStream replay.
+    /// For `[jobs]` it is also how long a job
     /// waits for a worker, and the Jobs streams keep one day more.
     /// Read by `[health]`, `[events]` and `[jobs]`.
     #[serde(skip_serializing_if = "Option::is_none")]

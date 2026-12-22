@@ -1,3 +1,4 @@
+import { Kvm } from "@nats-io/kv";
 import { credsAuthenticator } from "@nats-io/nats-core";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { connect } from "@nats-io/transport-node";
@@ -14,6 +15,7 @@ import { apis as webApis } from "../packages/trellis/internal_sdk/generated/inde
 import { adminParticipant } from "../packages/trellis-testkit/src/admin/methods.ts";
 
 import {
+  apis,
   apps,
   participants,
 } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
@@ -21,48 +23,26 @@ import {
 import { rustFixtureArgv, withTrellisRuntime } from "./_support/runtime.ts";
 import { spawnTracked } from "./_support/process.ts";
 
-test("Auth connection lifecycle events survive the fenced outbox", async () => {
+test("Auth connection notices survive a blocked stream and outbox restart", async () => {
   await withTrellisRuntime(async (runtime) => {
-    let phase = "initial-lifecycle";
-    const admin = await runtime.connectClient({
-      name: "auth-events-admin",
-      contract: adminParticipant,
-    });
+    let manager = await jetstreamManager(await runtime.connectNats());
     await runtime.registerService({
       name: "auth-events-provider",
       contract: participants.EventService.participant,
     });
-    const qualified = "events.v1.dHJlbGxpcy5hdXRoQHYx.Connections";
+    const stream = "TRELLIS_AUTH_NOTICES";
     const lifecycleRows = async (
       attachmentId: string,
       name: "Opened" | "Closed" | "Kicked",
     ) => {
-      const query = await admin.eventsQuery({
-        subject: `${qualified}.${name}`,
-      });
-      if (query.isErr()) {
-        console.error(
-          JSON.stringify({
-            event: "auth-lifecycle-query-failed",
-            phase,
-            attachmentId,
-            name,
-            error: query.error.toSerializable(),
-          }),
-        );
-      }
-      const rows = query.orThrow().items;
+      const descriptor = webApis.auth.API.actions[`event:Connections.${name}`];
+      const { state } = await manager.streams.info(stream);
       const matching = [];
-      for (const row of rows) {
-        const detail = (
-          await admin.eventsInspect({ eventId: row.eventId }).orThrow()
-        ).event;
-        const payload = webApis.auth.API.actions[
-          `event:Connections.${name}`
-        ].payload.decode(JSON.parse(new TextDecoder().decode(detail.payload)));
-        if (payload.attachmentId === attachmentId) {
-          matching.push({ row, detail, payload });
-        }
+      for (let seq = state.first_seq; seq <= state.last_seq; seq++) {
+        const message = await manager.streams.getMessage(stream, { seq });
+        if (message?.subject !== descriptor.subject) continue;
+        const payload = descriptor.payload.decode(message.json());
+        if (payload.attachmentId === attachmentId) matching.push(payload);
       }
       return matching;
     };
@@ -70,14 +50,13 @@ test("Auth connection lifecycle events survive the fenced outbox", async () => {
       attachmentId: string,
       name: "Opened" | "Closed" | "Kicked",
     ) => {
-      const { detail, payload } = await runtime.waitFor(
+      const payload = await runtime.waitFor(
         async () => {
           const rows = await lifecycleRows(attachmentId, name);
           return rows.length === 1 ? rows[0] : undefined;
         },
         { timeoutMs: 30_000, intervalMs: 100 },
       );
-      assert.deepEqual(detail.row.subject, `${qualified}.${name}`);
       assert.deepEqual(payload.attachmentId, attachmentId);
       return payload;
     };
@@ -155,62 +134,40 @@ test("Auth connection lifecycle events survive the fenced outbox", async () => {
     );
     await kickedClient.connection.close().catch(() => undefined);
 
-    const nats = await connect({
-      servers: runtime.natsUrl,
-      authenticator: credsAuthenticator(
-        await runtime.natsCredentials("trellis"),
-      ),
+    const { config: streamConfig } = await manager.streams.info(stream);
+    await manager.streams.update(streamConfig.name, {
+      ...streamConfig,
+      max_msg_size: 1,
     });
-    try {
-      const manager = await jetstreamManager(nats);
-      const eventStream = (await manager.streams.list().next()).find((stream) =>
-        stream.config.subjects?.some((subject) =>
-          subject.startsWith("events."),
-        ),
-      );
-      if (!eventStream) throw new Error("event stream missing");
-      const streamConfig = eventStream.config;
-      phase = "outbox-publication-blocked";
-      await manager.streams.update(streamConfig.name, {
-        ...streamConfig,
-        max_msg_size: 1,
-      });
-      const recoveryClient = await runtime.connectClient({
-        name: "auth-events-recovery",
-        contract: apps.Alpha.request,
-      });
-      const recovery = await connectionFor(apps.Alpha.request.id);
-      assert.deepEqual(
-        (await lifecycleRows(recovery.attachmentId, "Opened")).length,
-        0,
-      );
-      await manager.streams.update(streamConfig.name, streamConfig);
-      phase = "host-restarting";
-      await runtime.restart();
-      phase = "outbox-replay-after-restart";
-      await waitForEvent(recovery.attachmentId, "Opened");
-      assert.deepEqual(
-        await lifecycleRows(recovery.attachmentId, "Opened").then(
-          (r) => r.length,
-        ),
-        1,
-      );
-      assert.deepEqual(
-        new Set([
-          opened.attachmentId,
-          kicked.attachmentId,
-          recovery.attachmentId,
-        ]).size,
-        3,
-      );
-      await recoveryClient.connection.close();
-    } finally {
-      await nats.close();
-    }
+    const recoveryClient = await runtime.connectClient({
+      name: "auth-events-recovery",
+      contract: apps.Alpha.request,
+    });
+    const recovery = await connectionFor(apps.Alpha.request.id);
+    assert.deepEqual(
+      (await lifecycleRows(recovery.attachmentId, "Opened")).length,
+      0,
+    );
+    await manager.streams.update(streamConfig.name, streamConfig);
+    await runtime.restart();
+    manager = await jetstreamManager(await runtime.connectNats());
+    await waitForEvent(recovery.attachmentId, "Opened");
+    assert.deepEqual(
+      await lifecycleRows(recovery.attachmentId, "Opened").then(
+        (r) => r.length,
+      ),
+      1,
+    );
+    assert.deepEqual(
+      new Set([opened.attachmentId, kicked.attachmentId, recovery.attachmentId])
+        .size,
+      3,
+    );
+    await recoveryClient.connection.close();
   });
 });
 
-test("runtime Events transports Health.StatusChanged on its qualified subject", async () => {
+test("Health publishes transitions directly to its own stream", async () => {
   await withTrellisRuntime(async (runtime) => {
     const identity = await runtime.registerService({
       name: "health-events",
@@ -233,6 +190,7 @@ test("runtime Events transports Health.StatusChanged on its qualified subject", 
     });
     try {
       const descriptor = webApis.health.API.actions["event:StatusChanged"];
+      const { streams } = await jetstreamManager(await runtime.connectNats());
       // The first sample initializes Health; only subsequent transitions emit
       // StatusChanged. Wait for the initial projection before changing it.
       await runtime.waitFor(async () =>
@@ -245,41 +203,21 @@ test("runtime Events transports Health.StatusChanged on its qualified subject", 
       for (const status of ["unhealthy", "healthy"] as const) {
         healthy = status === "healthy";
         await runtime.waitFor(async () => {
-          const rows = await reader
-            .eventsQuery({ subject: descriptor.subject })
-            .orThrow();
-          const observed = [];
-          for (const row of rows.items) {
-            const detail = await reader
-              .eventsInspect({ eventId: row.eventId })
-              .orThrow();
-            const payload = descriptor.payload.decode(
-              JSON.parse(new TextDecoder().decode(detail.event.payload)),
-            );
-            observed.push({
-              instanceId: payload.participant.instanceId,
-              status: payload.status,
-            });
-            if (
-              payload.participant.instanceId === identity.instanceId &&
-              payload.status === status
-            )
-              return payload;
-          }
-          throw new Error(
-            JSON.stringify(
-              {
-                workdir: runtime.workdir,
-                expected: { instanceId: identity.instanceId, status },
-                health: (await reader.healthQuery({}).orThrow()).items,
-                events: observed,
-              },
-              (_key, value: unknown) =>
-                typeof value === "bigint" ? value.toString() : value,
-            ),
+          const message = await streams.getMessage("TRELLIS_HEALTH", {
+            last_by_subj: descriptor.subject,
+          });
+          if (!message) return false;
+          const payload = descriptor.payload.decode(message.json());
+          return (
+            payload.participant.instanceId === identity.instanceId &&
+            payload.status === status
           );
         });
       }
+      // Service admission and both transitions have completed. This installation
+      // hasn't published a single application Event.
+      assert.equal((await streams.info("trellis")).state.messages, 0);
+      assert.deepEqual((await reader.eventsQuery({}).orThrow()).items, []);
     } finally {
       await service.stop();
       await exit;
@@ -816,6 +754,24 @@ for (const sdk of ["rust", "typescript"] as const) {
           1,
         );
 
+        // An idle replay cursor must not hold up each original for a full
+        // pull expiry. Give the real broker and handler time for a burst.
+        const burst = Array.from({ length: 12 }, (_, i) => "burst-" + i);
+        for (const value of burst) {
+          await alpha.publishAlpha({ site: sdk, value }).orThrow();
+        }
+        const delivered = await runtime.waitFor(
+          async () => {
+            const stats = await alpha.deliveryStats({}).orThrow();
+            const values = stats.successes.filter((value) =>
+              value.startsWith("burst-"),
+            );
+            return values.length >= burst.length && values;
+          },
+          { timeoutMs: 5_000 },
+        );
+        assert.deepEqual(delivered, burst);
+
         await alpha.publishAlpha({ site: sdk, value: "crash" }).orThrow();
         await runtime.waitFor(
           async () => (await alpha.deliveryStats({}).orThrow()).active === 1n,
@@ -848,6 +804,73 @@ for (const sdk of ["rust", "typescript"] as const) {
     });
   });
 }
+
+test("Node listeners and the Rust projector recover a missing signed catalog", async () => {
+  await withTrellisRuntime(async (runtime) => {
+    const participant = participants.EventServiceBoth.participant;
+    const identity = await runtime.registerService({
+      name: "catalog-reader",
+      contract: participant,
+    });
+    const service = await TrellisService.connect({
+      trellisUrl: runtime.trellisUrl,
+      participant,
+      seed: identity.seed,
+    }).orThrow();
+    try {
+      const received: string[] = [];
+      await service
+        .onAlpha(
+          ({ event }) => {
+            received.push(event.value);
+          },
+          {},
+          { mode: "ephemeral" },
+        )
+        .orThrow();
+      const operator = await runtime.connectClient({
+        name: "catalog-inspector",
+        contract: adminParticipant,
+      });
+      const publisher = await runtime.connectClient({
+        name: "catalog-publisher",
+        contract: apps.Alpha.request,
+      });
+      const nc = await runtime.connectNats();
+      const kv = await new Kvm(nc).open("TRELLIS_AUTH_MATERIAL");
+      const context = await kv.get(
+        `context.${publisher.ownAuthority.current?.authorityDigest}`,
+      );
+      assert(context);
+      const api = apis.RuntimeTrellisEventsV1.API;
+      const reference = context
+        .json<{
+          apis: Array<{ apiId: string; catalogSnapshotDigest: string }>;
+        }>()
+        .apis.find((a) => a.apiId === api.identity);
+      assert(reference);
+      const key = `api.${reference.catalogSnapshotDigest}`;
+      assert.equal((await kv.get(key))?.operation, "PUT");
+      await kv.purge(key);
+      await publisher
+        .publishAlpha({ site: "depot", value: "recovered" })
+        .orThrow();
+      await runtime.waitFor(async () => received.includes("recovered"));
+      const row = await runtime.waitFor(
+        async () =>
+          (
+            await operator
+              .eventsQuery({ subject: api.actions["event:Alpha"].subject })
+              .orThrow()
+          ).items[0],
+      );
+      assert.equal(row.verificationStatus, "verified");
+      assert.notEqual((await kv.get(key))?.operation, "PUT");
+    } finally {
+      await service.stop();
+    }
+  });
+});
 
 test("explicit ephemeral delivery works alongside a declared durable consumer", async () => {
   await withTrellisRuntime(async (runtime) => {

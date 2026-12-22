@@ -17,6 +17,19 @@ fallback. Revision 7 targets Node 24 or 26 and npm ESM for native TypeScript
 tooling, and browser ESM for browser applications. Use ordinary npm dependencies
 and Node's standard test runner for native TypeScript tools and tests.
 
+Node uses WASM by default. For native verification of inbound session
+requests, Live provider proofs and Transfer DATA, install the matching `@oatscenter/trellis-verifier` alongside
+the SDK and start Node with `TRELLIS_VERIFIER=native`. Its install script needs
+stable Rust, Cargo and a linker. Explicit native selection requires a working
+module at startup. Unset the variable or set it to `wasm` for the default.
+Browsers use WASM. Authorization policy stays in the shared protocol.
+
+Node signs Live DATA with Node crypto by default. Set
+`TRELLIS_LIVE_SIGNER=native` independently to let the same optional package
+sign Live DATA in a provider process. The add-on imports the ephemeral session
+seed at first use. Enabling native verification alone keeps signing in Node
+crypto. Both choices preserve the wire format.
+
 ## Generate
 
 Author native IDL, run `trellis update` after dependency changes, and run
@@ -100,6 +113,10 @@ pending until an administrator approves it, logging the review link and printing
 it as a QR code on stderr. An administrator's rejection fails `connect`;
 `signal` cancels the wait.
 
+Set the heartbeat interval in milliseconds with
+`TrellisDevice.connect({ ..., health: { publishIntervalMs: 120_000 } })`
+or `TrellisService.connect({ ..., runtime: { health: { publishIntervalMs: 30_000 } } })`.
+
 `service.health.setInfo({ version, info })` and
 `service.health.add(name, () => ({ status, summary, error, info }))` add to the
 automatic heartbeats, with `status` `"ok"`, `"degraded"` or `"failed"`;
@@ -131,12 +148,15 @@ Requests are never replayed. Signed reply verification waits for
 already-received ordered revocation updates before its live checks, never for a
 lost or lagging mirror; it does not retransmit the request.
 
-When the broker is lost, an idle client retries it after 1 s, 2 s, 4 s, then
-every 8 s. A request waiting for the transport or for verified authority makes
-the client retry 1 s after its last failed attempt instead, however many
-requests wait, so a request sent as the broker returns succeeds within its
-timeout. Background work, such as a service's heartbeats, keeps the idle
-schedule.
+After a lost connection the SDK immediately tries to reconnect. If the socket
+dial fails, a provider restoring subscriptions can retry up to 36 times at
+35–75 ms intervals. Other clients can retry up to five times at 500–750 ms
+while idle or up to ten times at 250–300 ms while a caller waits. Both limits
+count attempts since the same loss. Waiting callers share one immediate retry
+from this budget. After these probes, delays double from one to eight seconds.
+A caller waiting for transport or verified authority can shorten a longer wait
+to one second after the last failure. Server rate limits take precedence.
+Background work such as service heartbeats keeps the idle schedule.
 
 ### Node native applications
 
@@ -282,6 +302,12 @@ observation of the same work rather than starting replacement business work.
 
 ## Events And Live
 
+For a Broadcast named `Position`, use the generated methods on the authorized
+services. Call `await source.publishPosition(reading).orThrow()` to send and
+`await display.onPosition(({ event }) => { render(event) }).orThrow()` to
+listen. The listener is ephemeral. Durable mode and consumer groups are
+rejected.
+
 For a declared event `Orders.Changed`, generated service methods include
 `publishOrdersChanged(...)` and, when selected, `onOrdersChanged(...)`:
 
@@ -298,6 +324,23 @@ The `event` is the typed payload; `context` carries runtime metadata. Durable
 delivery comes from declared Consumer resources. The runtime owns durable
 identity, local concurrency, retry, proof verification, and the scoped Events
 DLQ.
+
+For per-key replacement import `latestBy` from `@oatscenter/trellis` and
+iterate `latestBy(source, 5000, (position) => position.vehicle)`. Use a
+positive safe integer limit and stable Map keys. Close the iterator when
+finished and pass cancellation to sources that can block.
+
+Use `await emit(value).orThrow()` for one reading. For a ready array, use
+`await emitReady(readings).orThrow()` to let ordered Live share proofs. Keep
+the array and its values unchanged until completion. Await each call before
+starting another. A failed call may already have published a valid prefix.
+For latest and best effort, successful emission allows the source to advance
+even when the value may be replaced or discarded.
+
+A reader that handles many readings can iterate `subscription.batches()`. Each
+batch is an array of one or more readings that arrived together, in order. It
+never waits to fill a batch. Taking a batch counts all of it as read, so finish
+it before asking for the next. Use one form of iteration per subscription.
 
 Live providers receive an abort signal. Stop connection-scoped work when it
 aborts, and close or abort a caller subscription when no longer needed. A caller
@@ -371,6 +414,11 @@ backpressure drives cumulative credit. The connection `timeout` covers transfer
 activation from transport acquisition through the provider reply, and separately
 bounds cancellation; it is not a body lifetime limit. A cancellation timeout
 releases local ownership but does not confirm remote cleanup.
+
+While a Live observation shares the connection, a bulk sender waits for
+consumption credits sooner to leave room for interactive traffic. Starting
+Live during a transfer does not renegotiate the grant or recall bytes that
+are already queued.
 
 For `stream;` Operations, callers use the same `.transfer(body).start()`. The
 handler starts immediately; `transfer.stream()` returns the caller's live bytes

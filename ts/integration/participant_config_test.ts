@@ -384,9 +384,40 @@ test("a device reads its own settings over its type's and follows live changes",
       issuers: [server.trust.issuer],
       natsSentinel: server.natsSentinel,
       seed: identity.identitySeedBase64url,
+      health: { publishIntervalMs: 1_000 },
       participant,
     }).orThrow();
     try {
+      const observer = await runtime.connectClient({
+        name: "device-observer",
+        contract: apps.Observer.request,
+      });
+      try {
+        // The check was added after the initial report. Wait for a real periodic sample.
+        device.health.add("sensor", () => ({ status: "ok" }));
+        const instance = await runtime.waitFor(async () => {
+          const report = await observer
+            .healthInspect({
+              participantKind: "device",
+              contractId: participant.identity,
+            })
+            .orThrow();
+          return (
+            report.instances.find((entry) =>
+              entry.latestSample.checks.some(
+                (check) => check.name === "sensor",
+              ),
+            ) ?? false
+          );
+        });
+        assert.equal(
+          Date.parse(instance.heartbeatDeadline) -
+            Date.parse(instance.observedAt),
+          2_000,
+        );
+      } finally {
+        await observer.connection.close();
+      }
       assert.deepEqual(device.config.current, {
         site: "Greenhouse 2",
         interval: 60,

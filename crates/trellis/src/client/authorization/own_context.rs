@@ -61,9 +61,10 @@ impl AuthorizationContextCache {
         &self,
         auth: &SessionAuth,
         nats: &async_nats::Client,
+        attachment: &str,
         timeout: Duration,
     ) -> Result<super::refresh::OwnContextReply, TrellisClientError> {
-        super::refresh::fetch_own_context(self, auth, nats, timeout).await
+        super::refresh::fetch_own_context(self, auth, nats, attachment, timeout).await
     }
     pub(crate) fn new(
         owner: AuthorizationOwner,

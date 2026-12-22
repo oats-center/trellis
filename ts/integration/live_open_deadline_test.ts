@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
+import { deadline } from "@nats-io/nats-core";
 import { TransportError } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
 import {
@@ -38,11 +39,9 @@ test("a Live opening resend that wakes after the caller's timeout is never sent"
       });
       let stopService: (() => Promise<void>) | undefined;
       try {
-        // With no provider the broker answers no-responders and the opening is
-        // resent after 100, 200, 400, and 800 ms; its last resend waits
-        // 1000 ms and would go out at about 2.5 s. A caller whose event loop
-        // is busy from 2 s until after its 3 s timeout wakes with that resend
-        // overdue.
+        // With no provider the broker explicitly permits resending. Stall
+        // the event loop during the longer backoff so the next scheduled
+        // resend wakes after the original deadline.
         const started = Date.now();
         const late = client.runtimeWatch({});
         await new Promise((resolve) => setTimeout(resolve, 2_000));
@@ -91,7 +90,67 @@ test("a Live opening resend that wakes after the caller's timeout is never sent"
   );
 });
 
-test("a Live session whose data subscription is refused during activation ends at once", async () => {
+test("a Watch delivered during reconnect waits for the provider's admission to commit", async () => {
+  await withTrellisRuntime(
+    async (runtime) => {
+      const gate = runtime.nativeTransportGate();
+      const identity = await runtime.registerService({
+        name: "live-recover-provider",
+        contract: participants.Provider.participant,
+      });
+      const service = await TrellisService.connect({
+        trellisUrl: runtime.trellisUrl,
+        participant: participants.Provider.participant,
+        seed: identity.seed,
+      }).orThrow();
+      let starts = 0;
+      await service.handleWatch(async ({ emit }) => {
+        starts++;
+        await emit({ value: "restored" }).orThrow();
+      });
+      const client = await runtime.connectClient({
+        name: "live-recover-viewer",
+        contract: apps.Caller.request,
+      });
+      try {
+        const original = gate
+          .connections()
+          .find(
+            (c) => !c.closed && c.subs.some((sub) => sub.subject === WATCH),
+          );
+        assert(original);
+        gate.arm(WATCH);
+        runtime.dropNativeConnection(original.id);
+        const replacement = await deadline(gate.barrierHeld(), 10_000);
+        const delivered = gate.waitForDelivery(WATCH, replacement);
+        const result = Promise.resolve(client.runtimeWatch({}));
+        await deadline(delivered, 10_000);
+        // The broker routes the Watch before acknowledging the provider's SUB.
+        // Keep the barrier held across a real server exchange.
+        await runtime.callAdminRpc("authCapabilitiesList", {});
+        assert.equal(starts, 0);
+        await gate.release();
+        const watch = (await deadline(result, 10_000)).orThrow();
+        try {
+          assert.deepEqual((await deadline(watch.next(), 10_000)).value, {
+            value: "restored",
+          });
+          assert.equal(starts, 1);
+        } finally {
+          await watch.close();
+        }
+      } finally {
+        await gate.release();
+        await client.connection.close();
+        await service.stop();
+        await service.wait();
+      }
+    },
+    { interruptibleNativeProxy: true },
+  );
+});
+
+test("Live recovers lost opening messages without premature delivery or duplicate sources", async () => {
   await withTrellisRuntime(
     async (runtime) => {
       const gate = runtime.nativeTransportGate();
@@ -104,25 +163,78 @@ test("a Live session whose data subscription is refused during activation ends a
         participant: participants.Provider.participant,
         seed: identity.seed,
       }).orThrow();
+      let starts = 0;
+      const finish = Promise.withResolvers<void>();
       await service.handleWatch(async ({ emit }) => {
+        starts++;
         await emit({ value: "ready" }).orThrow();
+        if (starts === 2) await finish.promise;
       });
       const client = await runtime.connectClient({
         name: "live-refused-caller",
         contract: apps.Caller.request,
       });
+      // Lose the initial delivery challenge, leaving the signed offer intact.
+      // The next publication on that route must still find the source idle.
+      const forward = gate.onClientFrame.bind(gate);
+      let dropped: string | undefined;
+      let startsAtRetry: number | undefined;
+      gate.onClientFrame = (connection, op, raw) => {
+        const held = forward(connection, op, raw);
+        if (op.kind === "pub" && op.subject.startsWith("live.v1.data.")) {
+          if (!dropped) {
+            dropped = op.subject;
+            return true;
+          }
+          if (op.subject === dropped) startsAtRetry ??= starts;
+        }
+        return held;
+      };
       try {
-        const observation = await client.runtimeWatch({}).orThrow();
-        // The broker refuses the caller's subscription to the session's frames,
-        // which the caller opens as it starts to activate.
+        const recovered = await client.runtimeWatch({}).orThrow();
+        const droppedPulse = gate.dropNextRequest(`${WATCH}.observe.`);
+        assert.deepEqual((await recovered.next()).value, { value: "ready" });
+        assert((await recovered.next()).done);
+        await deadline(droppedPulse, 5_000);
+        assert.equal(startsAtRetry, 0);
+        assert.equal(starts, 1);
+        gate.onClientFrame = forward;
+
+        // Withhold the first pulse acknowledgement while DATA arrives.
+        // The reader must stay parked until a verified retry succeeds.
+        const delayed = await client.runtimeWatch({}).orThrow();
+        const hold = gate.armResponseHold(`${WATCH}.observe.`);
+        try {
+          const first = delayed.next();
+          const { requestSubject } = await deadline(hold.held, 5_000);
+          const retry = gate.waitForDelivery(requestSubject);
+          assert.equal(
+            await deadline(
+              Promise.race([
+                first.then(() => "premature"),
+                retry.then(() => "retry"),
+              ]),
+              10_000,
+            ),
+            "retry",
+          );
+          assert.deepEqual((await deadline(first, 5_000)).value, {
+            value: "ready",
+          });
+          assert.equal(starts, 2, "a pulse retry cannot restart the source");
+        } finally {
+          finish.resolve();
+          await hold.release();
+        }
+        assert((await delayed.next()).done);
+
         const refused = gate.refuseNextSubscription("live.v1.data.");
+        const observation = await client.runtimeWatch({}).orThrow();
         const started = Date.now();
         const first = observation.next().then(
           (next) => next,
           (error: unknown) => error,
         );
-        // A session that ends any other way never subscribes, so the refusal
-        // is awaited only after the session ended on it.
         const end = await Promise.race([
           observation.closed,
           new Promise<"open">((resolve) =>
@@ -140,7 +252,13 @@ test("a Live session whose data subscription is refused during activation ends a
           (await first) instanceof Error,
           "the caller's read reports the end",
         );
+        assert.equal(
+          starts,
+          2,
+          "a refused subscription cannot start another source",
+        );
       } finally {
+        gate.onClientFrame = forward;
         await client.connection.close();
         await service.stop();
         await service.wait();
@@ -150,7 +268,7 @@ test("a Live session whose data subscription is refused during activation ends a
   );
 });
 
-test("a Rust Live session whose data subscription is refused during activation ends at once", async () => {
+test("a Rust Live session whose data subscription is refused during opening ends at once", async () => {
   await withTrellisRuntime(
     async (runtime) => {
       const gate = runtime.nativeTransportGate();
@@ -185,16 +303,12 @@ test("a Rust Live session whose data subscription is refused during activation e
         await runtime.waitFor(() => /^NATIVE_LOGIN .+\n/m.test(output), {
           timeoutMs: 60_000,
         });
+        const refused = gate.refuseNextSubscription("live.v1.data.");
         await authorizeRustNativeLogin(runtime, output, apps.Caller.request);
         await runtime.waitFor(() => output.includes("prepared\n"), {
           timeoutMs: 60_000,
         });
-        // The broker refuses the caller's subscription to the session's frames,
-        // which the caller opens as it starts to activate.
-        const refused = gate.refuseNextSubscription("live.v1.data.");
         caller.stdin.write("activate\n");
-        // A session that ends any other way never subscribes, so the refusal
-        // is awaited only after the session ended on it.
         const end = await runtime.waitFor(
           () => {
             const line = output
@@ -232,72 +346,79 @@ test("a Rust Live session whose data subscription is refused during activation e
   );
 });
 
-test("a prepared Rust Live session first read after the caller's timeout still activates", async () => {
-  await withTrellisRuntime(async (runtime) => {
-    const identity = await runtime.registerService({
-      name: "live-late-read-provider",
-      contract: participants.Provider.participant,
-    });
-    const service = await TrellisService.connect({
-      trellisUrl: runtime.trellisUrl,
-      participant: participants.Provider.participant,
-      seed: identity.seed,
-    }).orThrow();
-    await service.handleWatch(async ({ emit }) => {
-      await emit({ value: "ready" }).orThrow();
-    });
-    const callerArgv = rustFixtureArgv("caller");
-    const caller = spawnTracked(callerArgv[0], callerArgv.slice(1), {
-      env: {
-        ...process.env,
-        TRELLIS_URL: runtime.trellisUrl,
-        TRELLIS_CA_CERTIFICATE: runtime.caCertificatePath,
-        TRELLIS_CALLER_MODE: "live-activation",
-        XDG_CONFIG_HOME: join(runtime.workdir, "rust-caller-config"),
-      },
-    });
-    caller.stderr.pipe(process.stderr);
-    let output = "";
-    caller.stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-    try {
-      await runtime.waitFor(() => /^NATIVE_LOGIN .+\n/m.test(output), {
-        timeoutMs: 60_000,
+test("a prepared Rust Live session first read after the caller's timeout can recover a lost pulse", async () => {
+  await withTrellisRuntime(
+    async (runtime) => {
+      const identity = await runtime.registerService({
+        name: "live-late-read-provider",
+        contract: participants.Provider.participant,
       });
-      await authorizeRustNativeLogin(runtime, output, apps.Caller.request);
-      await runtime.waitFor(() => output.includes("prepared\n"), {
-        timeoutMs: 60_000,
+      const service = await TrellisService.connect({
+        trellisUrl: runtime.trellisUrl,
+        participant: participants.Provider.participant,
+        seed: identity.seed,
+      }).orThrow();
+      await service.handleWatch(async ({ emit }) => {
+        await emit({ value: "ready" }).orThrow();
       });
-      // The caller's 5 s request timeout bounds the opening exchange, which
-      // began before "prepared". The session's 15 s reservation began with it,
-      // and the first read comes after the timeout but well within that.
-      await new Promise((resolve) => setTimeout(resolve, 5_500));
-      caller.stdin.write("activate\n");
-      const end = await runtime.waitFor(
-        () => {
-          const line = output
-            .split("\n")
-            .find((candidate) => candidate.startsWith('{"error"'));
-          return line
-            ? (JSON.parse(line) as {
-                first: string;
-                reason: string;
-                error: string | null;
-              })
-            : false;
+      const callerArgv = rustFixtureArgv("caller");
+      const caller = spawnTracked(callerArgv[0], callerArgv.slice(1), {
+        env: {
+          ...process.env,
+          TRELLIS_URL: runtime.trellisUrl,
+          TRELLIS_CA_CERTIFICATE: runtime.caCertificatePath,
+          TRELLIS_CALLER_MODE: "live-activation",
+          XDG_CONFIG_HOME: join(runtime.workdir, "rust-caller-config"),
         },
-        { timeoutMs: 20_000 },
-      );
-      assert.equal(end.error, null, JSON.stringify(end));
-      assert.match(end.first, /^Some\(Ok\(.*"ready"/);
-    } finally {
-      caller.kill("SIGKILL");
-      await caller.exited;
-      await service.stop();
-      await service.wait();
-    }
-  });
+      });
+      caller.stderr.pipe(process.stderr);
+      let output = "";
+      caller.stdout.on("data", (chunk: Buffer) => {
+        output += chunk.toString();
+      });
+      try {
+        await runtime.waitFor(() => /^NATIVE_LOGIN .+\n/m.test(output), {
+          timeoutMs: 60_000,
+        });
+        await authorizeRustNativeLogin(runtime, output, apps.Caller.request);
+        await runtime.waitFor(() => output.includes("prepared\n"), {
+          timeoutMs: 60_000,
+        });
+        // The caller's 5 s request timeout bounds the opening exchange, which
+        // began before "prepared". The session's 15 s reservation began with it,
+        // and the first read comes after the timeout but well within that.
+        await new Promise((resolve) => setTimeout(resolve, 5_500));
+        const droppedPulse = runtime
+          .nativeTransportGate()
+          .dropNextRequest(`${WATCH}.observe.`);
+        caller.stdin.write("activate\n");
+        const end = await runtime.waitFor(
+          () => {
+            const line = output
+              .split("\n")
+              .find((candidate) => candidate.startsWith('{"error"'));
+            return line
+              ? (JSON.parse(line) as {
+                  first: string;
+                  reason: string;
+                  error: string | null;
+                })
+              : false;
+          },
+          { timeoutMs: 20_000 },
+        );
+        await deadline(droppedPulse, 5_000);
+        assert.equal(end.error, null, JSON.stringify(end));
+        assert.match(end.first, /^Some\(Ok\(.*"ready"/);
+      } finally {
+        caller.kill("SIGKILL");
+        await caller.exited;
+        await service.stop();
+        await service.wait();
+      }
+    },
+    { interruptibleNativeProxy: true },
+  );
 });
 
 test("every Rust Live session in a burst of data subscription refusals ends at once", async () => {
@@ -347,16 +468,12 @@ test("every Rust Live session in a burst of data subscription refusals ends at o
         await runtime.waitFor(() => /^NATIVE_LOGIN .+\n/m.test(output), {
           timeoutMs: 60_000,
         });
+        const refused = gate.refuseNextSubscriptions("live.v1.data.", sessions);
         await authorizeRustNativeLogin(runtime, output, apps.Caller.request);
         await runtime.waitFor(() => output.includes("prepared\n"), {
           timeoutMs: 60_000,
         });
-        // The broker refuses every session's subscription to its frames, which
-        // all the sessions open together as they start to activate.
-        const refused = gate.refuseNextSubscriptions("live.v1.data.", sessions);
         caller.stdin.write("activate\n");
-        // A session that ends any other way never subscribes, so the refusals
-        // are awaited only after every session ended on its own.
         const ends = await runtime.waitFor(
           () => {
             const lines = output

@@ -125,9 +125,9 @@ async fn publish(context: &jetstream::Context, id: &str) {
         .expect("broker stores event");
 }
 
-async fn projected(store: &EventsStore, id: &str) -> Option<Value> {
+async fn projected(runtime: &EventsRuntime, store: &EventsStore, id: &str) -> Option<Value> {
     store
-        .inspect_event(Some(id), None)
+        .inspect_event(runtime, Some(id), None)
         .await
         .expect("inspect event")
         .map(|inspected| inspected["event"]["row"].clone())
@@ -146,7 +146,7 @@ async fn redelivered_event_fills_its_place_in_history() {
     let runtime = EventsRuntime::from_nats(client);
     let query = EventsQuery::new(store.clone(), runtime.clone(), Arc::new(NoBindings));
     let (verifier, verification) = verifier();
-    let projector = start_events_projector(runtime, store.clone(), verifier)
+    let projector = start_events_projector(runtime.clone(), store.clone(), verifier)
         .await
         .expect("start projector");
 
@@ -156,7 +156,7 @@ async fn redelivered_event_fills_its_place_in_history() {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if verification.held_attempts.load(Ordering::SeqCst) > 0
-                && projected(&store, "later-2").await.is_some()
+                && projected(&runtime, &store, "later-2").await.is_some()
             {
                 break;
             }
@@ -165,14 +165,14 @@ async fn redelivered_event_fills_its_place_in_history() {
     })
     .await
     .expect("timed out waiting for later events to project past the held one");
-    assert!(projected(&store, HELD).await.is_none());
+    assert!(projected(&runtime, &store, HELD).await.is_none());
     let waiting = query.diagnostics().await.expect("diagnostics");
     assert_eq!(waiting["gapDetected"], false);
     assert_eq!(waiting["catchingUp"], true);
 
     verification.released.store(true, Ordering::SeqCst);
     tokio::time::timeout(Duration::from_secs(20), async {
-        while projected(&store, HELD).await.is_none() {
+        while projected(&runtime, &store, HELD).await.is_none() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
@@ -209,7 +209,7 @@ async fn event_discarded_before_projection_is_reported_missing() {
     let runtime = EventsRuntime::from_nats(client);
     let query = EventsQuery::new(store.clone(), runtime.clone(), Arc::new(NoBindings));
     let (verifier, verification) = verifier();
-    let projector = start_events_projector(runtime, store.clone(), verifier)
+    let projector = start_events_projector(runtime.clone(), store.clone(), verifier)
         .await
         .expect("start projector");
 
@@ -218,7 +218,7 @@ async fn event_discarded_before_projection_is_reported_missing() {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if verification.held_attempts.load(Ordering::SeqCst) > 0
-                && projected(&store, "kept").await.is_some()
+                && projected(&runtime, &store, "kept").await.is_some()
             {
                 break;
             }
@@ -253,7 +253,9 @@ async fn event_discarded_before_projection_is_reported_missing() {
     })
     .await
     .expect("the projector records the discarded event as missing");
-    let kept = projected(&store, "kept").await.expect("kept event");
+    let kept = projected(&runtime, &store, "kept")
+        .await
+        .expect("kept event");
     assert_eq!(reported["completeSince"], kept["eventTime"]);
     projector.stop().await;
     drop(store);
@@ -351,4 +353,96 @@ async fn cross_replica_watch_fanout_delivers_projected_events_per_tenant() {
     assert_eq!(frame.last_stream_sequence.0, 3);
     assert_eq!(frame.events.len(), 1);
     assert_eq!(frame.events[0].row.subject, "events.v1.orders.Created");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inspection_binds_arbitrary_payloads_and_headers_to_the_original_publication() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use trellis_events_runtime::EventsStoreError;
+
+    let (_server, _nats_directory, client) = start_nats().await;
+    let context = jetstream::new(client.clone());
+    create_event_stream(&context, -1).await;
+    let pg = TestPostgres::new().await;
+    migrate(pg.pool()).await.unwrap();
+    let store = EventsStore::open(pg.pool().clone(), DEFAULT_TENANT_ID)
+        .await
+        .unwrap();
+    let runtime = EventsRuntime::from_nats(client);
+    let (verify, _) = verifier();
+    let projector = start_events_projector(runtime.clone(), store.clone(), verify)
+        .await
+        .unwrap();
+
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert("Nats-Msg-Id", "binary");
+    headers.append("X-Example", "first");
+    headers.append("X-Example", "second");
+    let subject = "events.v1.test.Changed";
+    let body = b"\xff\0hello\\u0000";
+    let original = context
+        .publish_with_headers(subject, headers.clone(), body.as_slice().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let detail = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(detail) = store
+                .inspect_event(&runtime, Some("binary"), None)
+                .await
+                .unwrap()
+            {
+                break detail;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("inspect projected message");
+    assert_eq!(detail["event"]["payload"], STANDARD.encode(body));
+    assert_eq!(detail["event"]["headers"]["X-Example"], "first,second");
+    projector.stop().await;
+
+    // Restore a different publication at exactly the same stream position.
+    // Neither the sequence nor the message ID alone proves its identity.
+    for change in ["header", "payload", "subject"] {
+        context.delete_stream("trellis").await.unwrap();
+        create_event_stream(&context, -1).await;
+        let mut modified = headers.clone();
+        let mut bytes = *body;
+        let mut target = subject;
+        match change {
+            "header" => {
+                modified.insert("X-Example", "first");
+                modified.append("X-Example", "third");
+            }
+            "payload" => bytes[0] ^= 1,
+            _ => target = "events.v1.test.Other",
+        }
+        let ack = context
+            .publish_with_headers(target, modified, bytes.to_vec().into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(ack.sequence, original.sequence);
+        let result = store
+            .inspect_event(&runtime, None, Some(ack.sequence))
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(EventsStoreError::MessageMismatch(seq)) if seq == original.sequence
+            ),
+            "{change}"
+        );
+    }
+
+    // Losing the stream itself must not be reported as ordinary message expiry.
+    context.delete_stream("trellis").await.unwrap();
+    assert!(matches!(
+        store.inspect_event(&runtime, Some("binary"), None).await,
+        Err(EventsStoreError::Broker(_))
+    ));
 }

@@ -146,12 +146,13 @@ pub(crate) async fn close_attachment(
 
 impl PostgresAuthorizationStore {
     /// Publish committed immutable verification material and await its broker acknowledgment.
+    /// Returns the KV revision for unconditional writes.
     pub(crate) async fn publish_verification_material(
         self: &Arc<Self>,
         material: &kv::Store,
         kind: &str,
         key: &str,
-    ) -> Result<(), AuthError> {
+    ) -> Result<Option<u64>, AuthError> {
         if kind == "http" {
             let record: Option<(Vec<u8>, i64)> = sqlx::query_as(
                 "SELECT signed_bytes,maximum_acceptance_deadline FROM trellis_platform.http_contexts
@@ -159,11 +160,11 @@ impl PostgresAuthorizationStore {
                 .bind(self.tenant_id()).bind(key).fetch_optional(self.pool()).await?;
             // A delayed effect can outlive its issuance record.
             let Some((bytes, deadline)) = record else {
-                return Ok(());
+                return Ok(None);
             };
             let remaining = deadline - crate::clock::unix_now();
             if remaining <= 0 {
-                return Ok(());
+                return Ok(None);
             }
             let subject = format!("context.{key}");
             if let Err(error) = material
@@ -182,7 +183,7 @@ impl PostgresAuthorizationStore {
                     return Err(AuthError::Broker(error.to_string()));
                 }
             }
-            return Ok(());
+            return Ok(None);
         }
         let prefix = match kind {
             "authority" => "context",
@@ -191,12 +192,18 @@ impl PostgresAuthorizationStore {
             "rotation" => "rotation",
             _ => return Err(AuthError::Invalid("unknown verification material".into())),
         };
-        let bytes = self.resolve_verification_material(kind, key).await?;
-        material
-            .put(format!("{prefix}.{key}"), bytes.into())
+        let cached = (kind == "catalog")
+            .then(|| self.transport_catalogs.get(key))
+            .flatten();
+        let bytes = match cached {
+            Some(entry) => entry.bytes.clone(),
+            None => self.resolve_verification_material(kind, key).await?.into(),
+        };
+        let revision = material
+            .put(format!("{prefix}.{key}"), bytes)
             .await
             .map_err(|error| AuthError::Broker(error.to_string()))?;
-        Ok(())
+        Ok(Some(revision))
     }
 
     /// Publish the issuer chain links that the registry may still lack.

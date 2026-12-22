@@ -1,0 +1,168 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH batches AS (\n            SELECT source_id, subject, owner_contract_id, owner_event_name,\n                   resolution, verification_status, (event_time_ns / $3::bigint) * $3 AS bucket,\n                   grouping(source_id) = 0 AS by_source,\n                   count(*) AS n, sum(payload_size_bytes) AS bytes\n            FROM trellis_events.events\n            WHERE tenant_id = $1 AND ($2::bigint IS NULL OR event_time_ns >= $2)\n            GROUP BY GROUPING SETS ((source_id, subject, owner_contract_id, owner_event_name),\n                                    (resolution, verification_status, bucket))\n        ), labeled AS (\n            SELECT coalesce(s.subject, b.subject) AS subject,\n                   coalesce(s.owner_contract_id, b.owner_contract_id) AS owner_contract_id,\n                   coalesce(s.owner_event_name, b.owner_event_name) AS owner_event_name,\n                   b.by_source, b.bucket, b.resolution, b.verification_status, b.n, b.bytes\n            FROM batches b LEFT JOIN trellis_events.event_sources s\n              ON s.tenant_id = $1 AND s.source_id = b.source_id\n        )\n        SELECT owner_contract_id AS \"owner_contract_id?\", owner_event_name AS \"owner_event_name?\",\n               resolution AS \"resolution?\", verification_status AS \"verification_status?\",\n               bucket AS \"start_ns?\", by_source AS \"event_type!\",\n               (SELECT count(DISTINCT subject) FROM labeled) AS \"unique_subjects!\",\n               coalesce(sum(n), 0)::bigint AS \"count!\",\n               coalesce(sum(bytes), 0)::bigint AS \"payload_size_bytes!\",\n               coalesce(sum(n) FILTER (\n                   WHERE resolution != 'resolved' OR verification_status != 'verified'\n               ), 0)::bigint AS \"integrity_exceptions!\",\n               COALESCE(SUM(n) FILTER (WHERE resolution = 'resolved'), 0)::bigint AS \"resolved!\",\n               COALESCE(SUM(n) FILTER (WHERE resolution = 'unresolved'), 0)::bigint AS \"unresolved!\",\n               COALESCE(SUM(n) FILTER (WHERE resolution = 'malformed'), 0)::bigint AS \"malformed!\",\n               COALESCE(SUM(n) FILTER (WHERE verification_status = 'verified'), 0)::bigint AS \"verified!\",\n               COALESCE(SUM(n) FILTER (WHERE verification_status = 'missing-proof'), 0)::bigint AS \"missing_proof!\",\n               COALESCE(SUM(n) FILTER (WHERE verification_status = 'invalid-signature'), 0)::bigint AS \"invalid_signature!\",\n               COALESCE(SUM(n) FILTER (WHERE verification_status = 'missing-session'), 0)::bigint AS \"missing_session!\",\n               COALESCE(SUM(n) FILTER (WHERE verification_status = 'subject-denied'), 0)::bigint AS \"subject_denied!\",\n               COALESCE(SUM(n) FILTER (WHERE verification_status = 'outside-session-window'), 0)::bigint AS \"outside_session_window!\",\n               COALESCE(SUM(n) FILTER (WHERE verification_status = 'auth-unavailable'), 0)::bigint AS \"auth_unavailable!\"\n        FROM labeled\n        GROUP BY by_source, GROUPING SETS ((), (owner_contract_id, owner_event_name),\n                                          (resolution), (verification_status), (bucket))\n        HAVING by_source = (grouping(owner_contract_id) = 0)\n           AND (grouping(bucket) = 1 OR bucket IS NOT NULL)\n        ORDER BY sum(n) DESC, owner_contract_id, owner_event_name\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_contract_id?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_event_name?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "resolution?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "resolution"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "verification_status?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trellis_events.events",
+            "name": "verification_status"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "start_ns?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "event_type!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "unique_subjects!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "payload_size_bytes!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "integrity_exceptions!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "resolved!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "unresolved!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "malformed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "verified!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "missing_proof!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "invalid_signature!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "missing_session!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "subject_denied!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 18,
+        "name": "outside_session_window!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 19,
+        "name": "auth_unavailable!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "43170af196975b37292f402667a3e8d4cdcf1ea265f4198ca9c2d58978db0540"
+}

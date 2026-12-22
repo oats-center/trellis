@@ -4,6 +4,7 @@ import {
   type OriginalEventPublication,
   type SessionRequest,
 } from "../auth/protocol_wasm.ts";
+import { base64urlDecode } from "../auth/utils.ts";
 import { type Msg } from "@nats-io/nats-core";
 import {
   AuthorityUnavailableError,
@@ -184,6 +185,15 @@ export async function verifyLocalAuthorization(
         // for as a caller waits for a briefly absent provider; rejecting the
         // request instead would leave its caller waiting out its whole
         // deadline for a provider that is serving.
+        const hints = args.message.subject.startsWith("live.v1.route.")
+          ? args.message.headers?.values("trellis-live-authority")
+          : undefined;
+        const inline =
+          hints?.length === 1 &&
+          hints[0].length <= 32 * 1024 &&
+          /^[A-Za-z0-9_-]+$/.test(hints[0])
+            ? base64urlDecode(hints[0])
+            : undefined;
         let changed = Promise.withResolvers<boolean>();
         const unsubscribe = cache.subscribeChanges(() => changed.resolve(true));
         const waitUntil = performance.now() + SERVICE_AVAILABILITY_WAIT_MS;
@@ -197,6 +207,7 @@ export async function verifyLocalAuthorization(
                 proof,
                 action,
                 args.kind === "provider-request" ? "provider" : "consumer",
+                inline,
               );
               break;
             } catch (error) {

@@ -1,10 +1,5 @@
 /** A finite RPC is never sent after its deadline, first send or resend. */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtemp, open, rm, type FileHandle } from "node:fs/promises";
-import { closeSync, openSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { type BaseError } from "@oatscenter/result";
@@ -36,7 +31,6 @@ test("a request whose deadline passes before it is sent is never sent", async ()
         name: "deadline-caller",
         contract: apps.Caller.request,
       });
-      const fifos = await mkdtemp(join(tmpdir(), "rpc-deadline-"));
       let stopService: (() => Promise<void>) | undefined;
       try {
         const assertTimedOut = (outcome: Result<unknown, BaseError>) => {
@@ -52,7 +46,7 @@ test("a request whose deadline passes before it is sent is never sent", async ()
         // resent after 100, 200, 400, and 800 ms; its last resend waits 1000 ms
         // and would go out at about 2.5 s. A caller whose event loop is busy
         // from 2 s until after its 3 s deadline wakes with that resend overdue.
-        let started = Date.now();
+        const started = Date.now();
         const resent = client.echo({ value: "resent" }, { timeout: 3_000 });
         await new Promise((resolve) => setTimeout(resolve, 2_000));
         const sentBeforeStall = echoesSent();
@@ -79,25 +73,12 @@ test("a request whose deadline passes before it is sent is never sent", async ()
           value: "ready",
         });
 
-        // Proof creation signs on the libuv thread pool. Occupy every pool
-        // thread with a FIFO open that blocks until a writer arrives, so the
-        // proof completes only after the deadline, as it does when blocking
-        // file or crypto work saturates a real caller's pool.
-        const poolSize = Number(process.env.UV_THREADPOOL_SIZE ?? 4);
-        const readers: Promise<FileHandle>[] = [];
-        for (let index = 0; index < poolSize; index++) {
-          const fifo = join(fifos, String(index));
-          execFileSync("mkfifo", [fifo]);
-          readers.push(open(fifo, "r"));
-        }
-        started = Date.now();
-        const late = client.echo({ value: "late" }, { timeout: 1_000 });
-        await new Promise((resolve) =>
-          setTimeout(resolve, started + 1_200 - Date.now()),
-        );
-        for (let index = 0; index < poolSize; index++)
-          closeSync(openSync(join(fifos, String(index)), "w"));
-        for (const reader of await Promise.all(readers)) await reader.close();
+        // Stall the caller's event loop before the asynchronous transport
+        // acquisition can resume. The first publish must recheck the deadline
+        // even when a timer cannot run until after the stall.
+        const late = client.echo({ value: "late" }, { timeout: 50 });
+        const resumeAt = Date.now() + 75;
+        while (Date.now() < resumeAt);
         assertTimedOut(await late);
 
         // A later request on the same connection is received and answered, so
@@ -116,7 +97,6 @@ test("a request whose deadline passes before it is sent is never sent", async ()
           value: "delayed",
         });
       } finally {
-        await rm(fifos, { recursive: true, force: true });
         await client.connection.close();
         await stopService?.();
       }
@@ -147,50 +127,46 @@ test("a request in flight when its connection closes ends as closed and leaves n
             .at(-1) ?? false,
         { timeoutMs: 30_000 },
       );
-      const fifos = await mkdtemp(join(tmpdir(), "rpc-closing-"));
       const unhandled: unknown[] = [];
       const record = (reason: unknown) => unhandled.push(reason);
       process.on("unhandledRejection", record);
-      let closing: Promise<void> | undefined;
       try {
-        // Stall proof creation on the libuv thread pool, as in the deadline
-        // test above, so the request has its transport but has not subscribed
-        // to its reply when the connection starts to close.
-        const poolSize = Number(process.env.UV_THREADPOOL_SIZE ?? 4);
-        const readers: Promise<FileHandle>[] = [];
-        for (let index = 0; index < poolSize; index++) {
-          const fifo = join(fifos, String(index));
-          execFileSync("mkfifo", [fifo]);
-          readers.push(open(fifo, "r"));
-        }
+        // Observe an actual publication and lose it on the wire so there
+        // can be no reply. Hold the drain flush to distinguish logical
+        // closure from a later socket close or request timeout.
+        const dropped = gate.dropNextRequest(ECHO);
         const started = Date.now();
         const request = client.echo({ value: "closing" }, { timeout: 1_500 });
-        // Let the request acquire its transport and reach proof creation.
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        // Closing drains the connection, which ends with a flush; withholding
-        // the broker's answer keeps it draining while the proof completes.
+        assert.equal(await Promise.race([dropped, request]), ECHO);
         const drain = gate.holdNextPong(connection.id);
-        closing = client.connection.close();
-        await drain.held;
-        for (let index = 0; index < poolSize; index++)
-          closeSync(openSync(join(fifos, String(index)), "w"));
-        for (const reader of await Promise.all(readers)) await reader.close();
-
-        const outcome = await request;
-        await drain.release();
+        const closing = client.connection.close();
+        try {
+          assert.equal(
+            await Promise.race([
+              drain.held.then(() => "held"),
+              closing.then(() => "closed"),
+            ]),
+            "held",
+          );
+          const outcome = await request;
+          assert(outcome.isErr());
+          assert(
+            outcome.error instanceof TransportError,
+            String(outcome.error),
+          );
+          assert.equal(outcome.error.code, "trellis.request.closed");
+        } finally {
+          await drain.release();
+          await closing;
+        }
         // Past the request's deadline nothing it started is still running: no
         // deadline timer fires and no settlement is left unhandled.
         await new Promise((resolve) =>
           setTimeout(resolve, started + 2_000 - Date.now()),
         );
         assert.deepEqual(unhandled.map(String), []);
-        assert(outcome.isErr());
-        assert(outcome.error instanceof TransportError, String(outcome.error));
-        assert.equal(outcome.error.code, "trellis.request.closed");
       } finally {
         process.off("unhandledRejection", record);
-        await rm(fifos, { recursive: true, force: true });
-        await closing;
         await client.connection.close();
       }
     },

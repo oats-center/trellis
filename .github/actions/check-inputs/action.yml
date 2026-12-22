@@ -10,7 +10,7 @@ inputs:
     description: Download the protocol WASM packages.
     default: "false"
   packages:
-    description: Restore the four npm package builds for local consumers.
+    description: Restore the npm package builds for local consumers.
     default: "false"
   portal:
     description: Download the embedded browser apps.

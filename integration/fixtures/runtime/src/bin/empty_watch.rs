@@ -21,6 +21,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if frames.next().await.is_some() {
         return Err("empty Watch emitted an application frame".into());
     }
+    // With no DATA the verified END is the only evidence of success. Asking
+    // for confirmation afterwards must never cancel the finished observation.
+    let receipt = frames.close().await?;
+    if !receipt.end().is_complete()
+        || receipt.remote() != trellis_rs::CloseRemoteState::Confirmed
+        || receipt.cleanup() != trellis_rs::CloseCleanupState::Complete
+    {
+        return Err(format!("empty Watch cleanup failed: {receipt:?}").into());
+    }
     println!("empty watch complete");
     std::io::stdout().flush()?;
     Ok(())

@@ -144,6 +144,39 @@ mod tests {
     }
 
     #[test]
+    fn live_replacement_must_preserve_delivery_semantics() {
+        let source = r#"
+            model Point { position: uint32; }
+            api map@v1 {
+              title "Map"; description "Vehicle map.";
+              live Watch { input Point; event Point; }
+              capabilities { public { allows { live Watch; } } }
+            }
+        "#;
+        let ordered = compile(source).unwrap();
+        let id = ordered.root_package().apis().keys().next().unwrap();
+        let api = ordered.api(id).unwrap();
+        let with_delivery = |mode: &str| {
+            compile(source.replace("event Point;", &format!("event Point; delivery {mode};")))
+        };
+        assert!(with_delivery("unreliable").is_err());
+        let explicit = with_delivery("ordered").unwrap();
+        assert_eq!(ordered.root_digest(), explicit.root_digest());
+        let latest = with_delivery("latest").unwrap();
+        let preview = with_delivery("best_effort").unwrap();
+        for graph in [&latest, &preview] {
+            let text = canonical_package(graph, graph.root(), CanonicalMode::Semantic).unwrap();
+            let restored = compile(text).unwrap();
+            assert_eq!(graph.root_digest(), restored.root_digest());
+            assert!(!crate::compare_implementation(api, restored.api(id).unwrap()).compatible);
+        }
+        assert!(
+            !crate::compare_implementation(latest.api(id).unwrap(), preview.api(id).unwrap())
+                .compatible
+        );
+    }
+
+    #[test]
     fn job_policy_fixture_round_trips_canonically() {
         let graph = compile(include_str!("../fixtures/job-policy.trellis")).unwrap();
         let resource = graph

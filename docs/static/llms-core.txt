@@ -724,13 +724,22 @@ records fail visibly; the runtime never deletes or recreates them as empty
 state.
 
 Runtime data has explicit retention. `[events] history_retention_days`
-(default 90) keeps the recorded event history beyond the event stream's 7 days;
-`[events] dead_letter_retention_days` (default 90, at least 7) keeps resolved
-and dismissed dead letters, while open ones stay until settled;
+(default 90) governs both JetStream replay and searchable Event history.
+The stream ages messages from broker receipt and SQL ages rows from recording.
+`Events.Query` searches metadata. Partial text search works by default. A
+database administrator can opt into a PostgreSQL trigram index for Event ID
+and trace ID fragments. For new rows `Events.Inspect` reads
+the original message from JetStream and checks it against the indexed digest.
+After broker expiry, inspection returns `NotFoundError` even if a summary
+remains. Earlier full records remain inspectable until the index prunes them.
+`[events] dead_letter_retention_days` must cover the Event window and defaults
+to the longer of that window and 90 days. It keeps resolved and dismissed
+dead letters, while open ones stay until settled.
 `[jobs] history_retention_days` (default 30) bounds the job lifecycle streams
 and settled jobs, while failed and dead jobs stay for retry and replay; a job
 no worker claims within it expires with an error saying so. A
 changed limit is applied to the existing streams at the next start.
+
 `Health.Storage`, the Console Health page, `trellis storage`, and the
 `trellis.storage.bytes`, `trellis.storage.records` and
 `trellis.storage.oldest.age` gauges report each data class's size and oldest
@@ -763,6 +772,28 @@ deployment/instance identity; the signed `trellis.nativeParticipant.v1`
 extension supplies installed revision and participant digest, never payload
 claims. No health declaration is needed in service contracts, and initial
 publication does not gate connection.
+
+The SDK sends an initial report immediately and spreads the first periodic
+report across one interval. Later reports use the configured interval (30 s
+by default). A quiet service or device still runs its checks and sends signed
+health reports. Lifecycle and settings changes can trigger extra reports.
+Ordinary app and user sessions do not publish these heartbeats. Choose a
+service or device interval between 1 and 600 seconds. The offline deadline
+is twice the interval from broker receipt. For example, a sensor reporting
+every two minutes can take four minutes to appear offline.
+
+Health heartbeats and status changes go directly to TRELLIS_HEALTH. Auth
+notices go to TRELLIS_AUTH_NOTICES. Use generated descriptors for these
+notifications. Durable application consumers and outgoing HTTP Event
+deliveries cannot target them. Events.Query covers application Events and may include
+older platform records retained across an upgrade. Health keeps the latest
+sample, status history and five-minute metrics separately from recorded
+Events. `Health.Inspect` starts a new interval when the effective status or
+the list of check names and statuses changes. A slower successful check
+updates its latency metrics and latest sample within the same interval.
+`[health] transport_retention_hours` defaults to 168 (seven days) for
+JetStream replay. `[health] history_retention_days` defaults to 30 days for
+projected history.
 
 A participant can add its own version, structured details, and named checks to
 every heartbeat; checks run at each publication. A check reports `ok`,
@@ -822,6 +853,11 @@ native apps obtain a DPoP-bound OAuth token whose signed Trellis admission
 authorizes CONNECT for a fresh runtime key. These are different identity
 lifecycles, not interchangeable shortcuts. Neither accepts a raw NATS URL/JWT or
 a client-authored assignment as authority.
+
+Upgrade the Trellis servers handling admission before deploying SDKs that
+derive attachment IDs from the NATS CONNECT challenge. Each SDK verifies
+that the broker marker and the signed admission name the same socket.
+This upgrade requires no NATS broker or client library changes.
 
 Provisioned services and devices prove possession of their identity key and a
 fresh runtime/session key for the configured installation/account. Auth derives
@@ -1441,6 +1477,23 @@ violates them with `ValidationError` before the handler runs, and TypeScript
 callers refuse to send one, so handlers need not re-check them. Cursor-paginated RPCs end only when `nextCursor` is absent, and
 pagination does not generally promise a snapshot.
 
+### Broadcasts
+
+Use `broadcast Position { payload Sample; }` inside an API when all current
+listeners may see every reading and loss is acceptable. Grant publish and
+subscribe separately with `allows { publish broadcast Position; }` and
+`allows { subscribe broadcast Position; }`. Choose a name distinct from all
+Events in that API. The authorization catalog uses Event publish/subscribe
+permissions. Readers verify each signed publication and reject old sequences
+from the same publisher runtime during the subscription. A new listener has
+no sequence history or initial value. Each listener queues up to 64 waiting
+frames or 8 MiB of signed payloads. A frame that cannot fit is dropped on
+arrival with a rate-limited warning. The listener checks queued readings in order
+and skips any whose proof expired while waiting. The limits exclude transport
+buffers and work in progress. Keep the last useful value per vehicle in
+application code. Use Live for per-reader filtering or flow control and
+Events for retention, outbox delivery or durable consumption.
+
 ### Events
 
 Event subjects include the encoded qualified API identity and unpadded base64url
@@ -1468,15 +1521,57 @@ effects remain at least once.
 ### Live
 
 Live observations and Operation watchers are authorized live sessions negotiated
-with bounded opening requests. The provider signs its offer and frames; control
+with bounded opening requests. The SDK subscribes for one fresh opening before
+sending it. The provider signs the offer and a challenge on the delivery path.
+First read answers the verified challenge. Only a verified answer can start
+the source. A prepared handle expires after 15 seconds from opening. Control
 responses bind the session ID, logical command sequence, and command hash, and
 continued authority is rechecked from retained context rather than a network
 lookup per frame. Both SDKs verify the exact consumer binding in Live offers. A
 session has protocol liveness and credit bounds, not a total age or message cap.
-Closing returns a receipt whose remote-cleanup state is complete, incomplete, or
-unconfirmed, and reconnect is an explicit new open rather than a silent reopen.
+Normal completion requires a verified END and delivery of the remaining queue.
+After iteration, close() awaits the same remote cleanup receipt. Check remote
+for confirmation and cleanup for the provider's result. Reconnect explicitly
+opens a new observation.
 
 Live uses `trellis.live.v1` even for application APIs such as `documents@v2`.
+Upgrade the Trellis server, providers, callers and Operation watchers together when moving to
+opening-scoped delivery subjects, grouped Live DATA and one-way credit. A peer that only accepts single DATA
+cannot follow a grouped observation. The SDK handles the binary framing.
+
+Choose a Live value that makes sense as one unit of delivery. For example,
+send position, speed and heading sampled together as one vehicle snapshot.
+Ordered standalone Live sends the first reading alone. Up to sixteen subsequent
+ready readings can share one proof without a collection timer. Each retains
+its own sequence and read. The publication is charged once, at its exact
+size. A group holds at most 64 KiB, so a larger reading travels alone. The receiver
+authenticates and decodes the whole publication before exposing a reading.
+Latest, best effort and Operation watches send individual readings.
+
+A standalone Live action defaults to ordered delivery. Use `delivery latest;`
+for one replaceable snapshot per observation. The provider replaces a pending
+value under pressure. Each read takes the newest verified snapshot available.
+Normal completion waits for the final snapshot. Use `delivery best_effort;`
+when any blocked sample, including the final one, may be discarded. Latest
+allows 16 outstanding frames and best effort six. All retain the 1 MiB cap.
+Every published frame is verified in sequence. Superseded slots release
+credit only on application reads. Include a source counter to detect omissions. Changing
+delivery semantics is incompatible, so offer a separate action for a new mode.
+
+For independent snapshots such as vehicle positions, use ordered Live with
+an SDK adapter before emission, after handoff, or both. The application
+selects the key and maximum pending key count. Replacements keep their turn.
+A new key at capacity waits. Budget separately for pending objects plus one
+waiting input per adapter. Draining through normal completion preserves each
+key's final value. Cross-key order can change. Avoid this for deltas.
+
+Application handoff releases credit, including handoff to a reader adapter.
+The sender pauses once 512 readings or 1 MiB have been sent but not yet read
+by the application, whichever comes first. A slow ordered reader can fall that
+far behind, so use latest when freshness matters more than completeness. The
+receiver reports progress after half of that window, or within 250 ms. Delivery
+to an iterator does not confirm that the application finished processing.
+
 Generated canonical opening subjects are
 `live.v1.route.<b64(full_api_id)>.<action>`, with unpadded base64url identity
 tokens. The application's major belongs to that full API identity, not the Live
@@ -1612,7 +1707,10 @@ cutoffs protect new keyed coordination from delayed old deletions.
 An HTTP declaration such as http Partner@v1 { title "Partner"; description
 "Submit orders."; post "/orders" { rpc orders.Create; status 201; } }
 selects native actions from a locked package. Generate OpenAPI with trellis
-openapi Partner. Use trellis http review, install and mount separately.
+openapi Partner. Put the declaration beside the service API in its IDL.
+Use trellis http review and install, then publish a path in Console under
+HTTP APIs or use trellis http mount. Under Service accounts, grant access
+before issuing a key for automation. Personal API keys act as the user.
 Before accepting native permission changes, run trellis http preview with
 the native API ID or a single-target HTTP declaration name. Repeat with
 --approve for each selected record against the same locked package.
@@ -1874,6 +1972,12 @@ identity and authority. In-flight transfers pin their admitting transport
 generation; authority growth does not migrate them, and physical disconnect
 interrupts them.
 
+Upgrade both Transfer peers together for the one-pass DATA proof format.
+Direct service-to-service streams, service-to-client downloads and stored
+transfers use the same wire format. The receiver verifies each signed byte
+range and running SHA-256 before delivery and checks the whole stream at
+completion. A stream handler can process verified bytes before completion.
+
 Use streaming bodies and readers for large objects. The runtime combines ready
 bytes without waiting for a full DATA frame, so slow producers still deliver
 their prefix. Reusing an unchanged authority context never skips per-frame
@@ -1884,22 +1988,26 @@ Staged `upload;` Operation grants last 15 minutes and admit at most 512 MiB;
 direct `stream;` Operation grants last 60 minutes with no staging byte cap; grant
 expiry ends an unfinished upload.
 
-Credit follows downstream consumption, not durability. Upload success requires
+Credit follows downstream consumption, not durability. Staged upload success requires
 completed backend staging and durable Operation transfer commit before the
 handler runs. An upload transport error or lost commit reply is not proof of
 rollback: staged bytes are retained for durable reconciliation, so resume the
 Operation before retrying. Once commit is underway, wire cancellation cannot
 promise an uncommitted outcome. Durable transfer progress is monotonic and may be
 coalesced: `chunkIndex`/`chunkBytes` identify the latest credited frame
-represented, and the final persisted `transferredBytes` is exact. Interrupted
-uncommitted uploads restart from byte zero on a fresh, authenticated Start
+represented, and the final persisted `transferredBytes` is exact. Direct
+streams can combine more bytes per intermediate progress update than staged
+uploads. Avoid using progress notifications to pace a producer. Interrupted
+uncommitted staged uploads restart from byte zero on a fresh, authenticated Start
 with the same invocation ID and input.
 
 Declare `stream;` instead of `upload;` on an Operation to deliver caller bytes
 directly to its running handler with no staging. The handler reads them once,
 backpressured by its reads; the stream ends only after the caller's size and
 SHA-256 are verified and delivery is recorded, and transfer failure,
-cancellation, or ownership loss ends it with an error. Streams cannot be
+cancellation, or ownership loss ends it with an error. After successful EOF the
+handler can reuse the verified digest for the original input. Hash transformed
+output or independently checked downstream bytes separately. Streams cannot be
 replayed, so an interrupted `stream` Operation fails and the caller starts a new
 one; choose `upload` when work must survive a provider crash. Receive grants may
 come from a store key or any provider byte source whose size and digest are
@@ -1928,6 +2036,10 @@ Declare these dependencies only when the application uses them:
   Live, so reread the affected query and summary.
 - Events: event history, Consumer observability, and the per-Consumer DLQ
   through its Query, Inspect, Metrics, Consumers, and Watch surfaces.
+- In `Auth.Audit.Query`, filter by `login.failed` to investigate rejected
+  password and OIDC sign-ins. Search by Portal session ID to follow a retry.
+  The optional `attemptedPrincipalId` identifies the account named in a
+  password attempt. The attempt has no authenticated actor.
 - Auth security events: `Connections.Opened/Closed/Kicked` publish generated
   `AuthSecurityEvent` values through the admitted Auth provider. Event IDs and
   occurrence times survive durable outbox retries. Identify attachments by

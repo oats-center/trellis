@@ -2,14 +2,16 @@ use std::time::Duration;
 
 use async_nats::jetstream::{self, stream};
 
-use crate::health::{DEFAULT_TRANSPORT_RETENTION_HOURS, HEALTH_STREAM, HEALTH_SUBJECT};
+use crate::health::{
+    DEFAULT_TRANSPORT_RETENTION_HOURS, HEALTH_STATUS_SUBJECT, HEALTH_STREAM, HEALTH_SUBJECT,
+};
 use crate::supervisor::RuntimeError;
 use crate::{RuntimeConfig, RuntimeMode, SubsystemName};
 use trellis_events_runtime::{DLQ_STREAM, DLQ_SUBJECTS, REPLAY_STREAM, REPLAY_SUBJECTS};
 
 pub(crate) const EVENT_STREAM: &str = "trellis";
-pub(crate) const EVENT_STREAM_RETENTION: Duration =
-    days(crate::config::EVENT_STREAM_RETENTION_DAYS);
+pub(crate) const AUTH_STREAM: &str = "TRELLIS_AUTH_NOTICES";
+const LEGACY_HEARTBEAT: &str = "events.v1.dHJlbGxpcy5oZWFsdGhAdjE.Heartbeat";
 pub(crate) const JOBS_STREAM: &str = "JOBS";
 pub(crate) const JOBS_WORK_STREAM: &str = "JOBS_WORK";
 pub(crate) const JOBS_ADVISORIES_STREAM: &str = "JOBS_ADVISORIES";
@@ -40,9 +42,19 @@ impl ExpectedRuntimeResources {
         let mut streams = Vec::new();
         if subsystems.contains(&SubsystemName::Platform)
             || subsystems.contains(&SubsystemName::Events)
-            || subsystems.contains(&SubsystemName::Health)
         {
-            streams.push(event_stream_config());
+            streams.push(event_stream_config(config));
+        }
+        if subsystems.contains(&SubsystemName::Platform) {
+            streams.push(stream::Config {
+                name: AUTH_STREAM.into(),
+                subjects: vec![format!(
+                    "auth.v1.{}.>",
+                    trellis_protocol::encode_subject_token("trellis.auth@v1")
+                )],
+                max_age: days(7),
+                ..Default::default()
+            });
         }
         if subsystems.contains(&SubsystemName::Events) {
             streams.extend(events_stream_configs(config));
@@ -50,7 +62,7 @@ impl ExpectedRuntimeResources {
         if subsystems.contains(&SubsystemName::Jobs) {
             streams.extend(jobs_stream_configs(config));
             if !subsystems.contains(&SubsystemName::Events) {
-                streams.push(advisory_stream_config());
+                streams.push(advisory_stream_config(config));
             }
         }
         if subsystems.contains(&SubsystemName::Health) {
@@ -139,11 +151,23 @@ fn stream_update(
     actual: &stream::Config,
     expected: &stream::Config,
 ) -> Result<Option<stream::Config>, &'static str> {
+    // Detach only the shipped heartbeat source. Updating the same stream
+    // preserves its sequence space, retained samples and durable cursor.
+    let migrate_health = expected.name == HEALTH_STREAM
+        && actual.subjects.is_empty()
+        && actual.sources.as_deref()
+            == Some(
+                &[stream::Source {
+                    name: EVENT_STREAM.into(),
+                    filter_subject: Some(LEGACY_HEARTBEAT.into()),
+                    ..Default::default()
+                }][..],
+            );
     if actual.name != expected.name
-        || actual.subjects != expected.subjects
+        || (!migrate_health
+            && (actual.subjects != expected.subjects || actual.sources != expected.sources))
         || actual.retention != expected.retention
         || actual.discard != expected.discard
-        || actual.sources != expected.sources
     {
         return Err("stream identity, subjects, retention, or discard policy differs");
     }
@@ -159,6 +183,7 @@ fn stream_update(
     if !matches!(
         expected.name.as_str(),
         EVENT_STREAM
+            | AUTH_STREAM
             | HEALTH_STREAM
             | JOBS_STREAM
             | JOBS_WORK_STREAM
@@ -179,7 +204,12 @@ fn stream_update(
     update.max_messages = unlimited(expected.max_messages);
     update.max_messages_per_subject = unlimited(expected.max_messages_per_subject);
     update.max_bytes = unlimited(expected.max_bytes);
-    let mut changed = update.max_age != actual.max_age
+    if migrate_health {
+        update.sources = None;
+        update.subjects.clone_from(&expected.subjects);
+    }
+    let mut changed = migrate_health
+        || update.max_age != actual.max_age
         || update.max_messages != actual.max_messages
         || update.max_messages_per_subject != actual.max_messages_per_subject
         || update.max_bytes != actual.max_bytes;
@@ -206,14 +236,14 @@ pub(crate) fn stream_is_compatible(actual: &stream::Config, expected: &stream::C
     stream_update(actual, expected).is_ok()
 }
 
-fn event_stream_config() -> stream::Config {
+fn event_stream_config(config: &RuntimeConfig) -> stream::Config {
     stream::Config {
         name: EVENT_STREAM.to_owned(),
         subjects: vec!["events.>".to_owned()],
         retention: stream::RetentionPolicy::Limits,
         storage: stream::StorageType::File,
         discard: stream::DiscardPolicy::Old,
-        max_age: EVENT_STREAM_RETENTION,
+        max_age: days(config.events_history_retention_days()),
         ..Default::default()
     }
 }
@@ -301,20 +331,20 @@ fn events_stream_configs(config: &RuntimeConfig) -> [stream::Config; 3] {
             allow_direct: true,
             ..Default::default()
         },
-        advisory_stream_config(),
+        advisory_stream_config(config),
     ]
 }
 
 /// A max-deliveries advisory is useful only while the original event it names
 /// is still in the event stream, so it keeps the event stream's retention.
-fn advisory_stream_config() -> stream::Config {
+fn advisory_stream_config(config: &RuntimeConfig) -> stream::Config {
     stream::Config {
         name: JOBS_ADVISORIES_STREAM.to_owned(),
         subjects: vec!["$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>".to_owned()],
         retention: stream::RetentionPolicy::Limits,
         storage: stream::StorageType::File,
         discard: stream::DiscardPolicy::New,
-        max_age: EVENT_STREAM_RETENTION,
+        max_age: days(config.events_history_retention_days()),
         max_messages: -1,
         max_messages_per_subject: -1,
         max_bytes: -1,
@@ -323,17 +353,15 @@ fn advisory_stream_config() -> stream::Config {
 }
 
 /// The Health stream keeps `[health] transport_retention_hours` of
-/// heartbeats. It has no size bound unless `transport_max_bytes` sets one:
+/// heartbeats and transitions. An optional `transport_max_bytes` sets a size bound.
 /// JetStream reserves a bound against the broker's storage whether or not the
-/// stream holds anything, and every heartbeat it holds is also in the event
-/// stream, which keeps them longer with no size bound.
+/// stream holds anything.
 fn health_stream_config(config: &RuntimeConfig) -> stream::Config {
     let health = config.health.as_ref();
     let max_age = Duration::from_secs(
         health
             .and_then(|health| health.transport_retention_hours)
-            .map(u64::from)
-            .unwrap_or(DEFAULT_TRANSPORT_RETENTION_HOURS)
+            .map_or(u64::from(DEFAULT_TRANSPORT_RETENTION_HOURS), u64::from)
             * 60
             * 60,
     );
@@ -342,11 +370,7 @@ fn health_stream_config(config: &RuntimeConfig) -> stream::Config {
         .map_or(-1, |bytes| i64::try_from(bytes).unwrap_or(i64::MAX));
     stream::Config {
         name: HEALTH_STREAM.to_owned(),
-        sources: Some(vec![stream::Source {
-            name: EVENT_STREAM.into(),
-            filter_subject: Some(HEALTH_SUBJECT.into()),
-            ..Default::default()
-        }]),
+        subjects: vec![HEALTH_SUBJECT.into(), HEALTH_STATUS_SUBJECT.into()],
         retention: stream::RetentionPolicy::Limits,
         storage: stream::StorageType::File,
         discard: stream::DiscardPolicy::Old,
@@ -421,7 +445,17 @@ mod tests {
         // An installation from before retention defaults: unbounded lifecycle
         // and advisory streams that already hold data.
         let mut legacy = resources("");
+        legacy.streams.retain(|stream| stream.name != AUTH_STREAM);
         for stream in &mut legacy.streams {
+            if stream.name == HEALTH_STREAM {
+                stream.max_age = days(1);
+                stream.subjects.clear();
+                stream.sources = Some(vec![stream::Source {
+                    name: EVENT_STREAM.into(),
+                    filter_subject: Some(LEGACY_HEARTBEAT.into()),
+                    ..Default::default()
+                }]);
+            }
             if matches!(stream.name.as_str(), JOBS_STREAM | JOBS_ADVISORIES_STREAM) {
                 stream.max_age = Duration::ZERO;
             }
@@ -438,7 +472,7 @@ mod tests {
             .unwrap();
         for _ in 0..20 {
             jetstream
-                .publish(HEALTH_SUBJECT, vec![b'h'; 200].into())
+                .publish(LEGACY_HEARTBEAT, vec![b'h'; 200].into())
                 .await
                 .unwrap()
                 .await
@@ -452,7 +486,15 @@ mod tests {
         .await
         .expect("health stream sources every heartbeat");
 
-        let policy = "[jobs]\nhistory_retention_days = 3\n[health]\ntransport_max_bytes = 2048\n";
+        let event = jetstream
+            .publish("events.v1.orders.Paid", "retained".into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        let policy = "[events]\nhistory_retention_days = 120\n\
+                      [jobs]\nhistory_retention_days = 3\n\
+                      [health]\ntransport_max_bytes = 2048\n";
         resources(policy)
             .converge_streams(nats.clone(), &crate::capacity::Shortages::default())
             .await
@@ -468,17 +510,19 @@ mod tests {
             info(&jetstream, JOBS_WORK_STREAM).await.config.max_age,
             days(3) + JOBS_STREAM_GRACE
         );
-        assert_eq!(
-            info(&jetstream, JOBS_ADVISORIES_STREAM)
-                .await
-                .config
-                .max_age,
-            EVENT_STREAM_RETENTION
-        );
-        assert_eq!(
-            info(&jetstream, REPLAY_STREAM).await.config.max_age,
-            days(crate::config::DEFAULT_DEAD_LETTER_RETENTION_DAYS)
-        );
+        // Extending Event retention preserves the original at its published
+        // sequence and extends the horizon for retry and deduplication too.
+        let retained = jetstream
+            .get_stream(EVENT_STREAM)
+            .await
+            .unwrap()
+            .get_raw_message(event.sequence)
+            .await
+            .unwrap();
+        assert_eq!(retained.payload.as_ref(), b"retained");
+        for stream in [EVENT_STREAM, JOBS_ADVISORIES_STREAM, REPLAY_STREAM] {
+            assert_eq!(info(&jetstream, stream).await.config.max_age, days(120));
+        }
         let dlq = info(&jetstream, DLQ_STREAM).await;
         assert_eq!(
             (dlq.config.max_age, dlq.config.max_bytes),
@@ -488,9 +532,37 @@ mod tests {
         // A smaller size policy is applied in place: the oldest heartbeats
         // go, the newest stay.
         let health = info(&jetstream, HEALTH_STREAM).await;
+        assert_eq!(
+            health.config.max_age,
+            days(7),
+            "extend the existing Health stream in place"
+        );
         assert_eq!(health.config.max_bytes, 2048);
         assert!(health.state.messages > 0 && health.state.messages < 20);
         assert_eq!(health.state.last_sequence, 20);
+        let fresh = jetstream
+            .publish(HEALTH_SUBJECT, "fresh".into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(fresh.stream, HEALTH_STREAM);
+        assert_eq!(fresh.sequence, 21);
+        let opened =
+            trellis_protocol::derive_event_subject("trellis.auth@v1", "Connections.Opened")
+                .unwrap();
+        let notice = jetstream
+            .publish(opened, "opened".into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(notice.stream, AUTH_STREAM);
+        assert_eq!(
+            info(&jetstream, EVENT_STREAM).await.state.last_sequence,
+            event.sequence
+        );
+        let health = info(&jetstream, HEALTH_STREAM).await;
 
         // The storage report reads the same streams and PostgreSQL tables.
         // Only migrate events + jobs here so `trellis_platform` is absent and
@@ -500,7 +572,7 @@ mod tests {
         trellis_jobs_runtime::migrate(pg.pool()).await.unwrap();
         let config = RuntimeConfig::from_toml_str(&format!(
             "[storage]\nurl = \"{url}\"\n\
-            [jobs]\nhistory_retention_days = 3\n",
+            {policy}",
             url = pg.url(),
         ))
         .unwrap();
@@ -547,7 +619,8 @@ mod tests {
         let classes = crate::health::storage::collect(&config, &nats, pg.pool()).await;
         let recorded = class(&classes, "recordedEvents");
         assert_eq!(recorded.records, Some(2));
-        assert!(recorded.bytes >= 2000);
+        assert_eq!(class(&classes, "eventStream").retention, recorded.retention);
+        assert!(recorded.bytes > 0 && recorded.bytes < 2000);
         assert_eq!(
             recorded.oldest.map(|at| at.unix_timestamp()),
             Some(1_767_225_600)

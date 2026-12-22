@@ -144,6 +144,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
         .await?;
+    let samples = |_, _| {
+        futures_util::stream::iter((0..256).map(|i| {
+            Ok(Value {
+                value: i.to_string(),
+                extra: Default::default(),
+            })
+        }))
+        .chain(futures_util::stream::poll_fn(|_| {
+            println!("survey samples exhausted");
+            std::task::Poll::Ready(None)
+        }))
+    };
+    provider
+        .runtime_trellis_runtime_v1()
+        .register_fleet(move |input, ctx| {
+            let positions = samples(input, ctx).enumerate().map(|(i, event)| {
+                event.map(|item| runtime_trellis::types::Position {
+                    vehicle: if i == 40 {
+                        "parked"
+                    } else if i % 2 == 0 {
+                        "west"
+                    } else {
+                        "east"
+                    }
+                    .to_owned(),
+                    value: item.value,
+                    extra: Default::default(),
+                })
+            });
+            trellis_rs::latest_by(positions, std::num::NonZeroUsize::new(3).unwrap(), |p| {
+                p.vehicle.clone()
+            })
+        });
+    provider
+        .runtime_trellis_runtime_v1()
+        .register_latest(samples);
+    provider
+        .runtime_trellis_runtime_v1()
+        .register_preview(samples);
     if std::env::var_os("TRELLIS_FEED_EMPTY").is_some() {
         provider
             .runtime_trellis_runtime_v1()

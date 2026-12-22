@@ -167,7 +167,7 @@ pub fn compare_implementation(
             ),
             Some(next) => {
                 let path = format!("api.{}.{}.{}", previous_api.name, kind(id.kind), id.name);
-                if id.kind == ActionKind::Event {
+                if matches!(id.kind, ActionKind::Event | ActionKind::Broadcast) {
                     let comparison = Comparison {
                         old_api: previous_api,
                         new_api: replacement_api,
@@ -403,6 +403,28 @@ fn compare_action(
             compare_errors(old, new, comparison, path, issues);
         }
         (
+            ActionDefinition::Broadcast { payload: a },
+            ActionDefinition::Broadcast { payload: x },
+        ) => match direction {
+            InteractionDirection::Publish => compare_schema(
+                a,
+                old_graph,
+                x,
+                new_graph,
+                &format!("{path}.payload"),
+                issues,
+            ),
+            InteractionDirection::Subscribe => compare_schema(
+                x,
+                new_graph,
+                a,
+                old_graph,
+                &format!("{path}.payload"),
+                issues,
+            ),
+            _ => issue(issues, path, "invalid broadcast direction"),
+        },
+        (
             ActionDefinition::Event {
                 payload: a,
                 parameters: b,
@@ -440,9 +462,24 @@ fn compare_action(
             }
         }
         (
-            ActionDefinition::Live { input: a, event: b },
-            ActionDefinition::Live { input: x, event: y },
+            ActionDefinition::Live {
+                input: a,
+                event: b,
+                delivery: old,
+            },
+            ActionDefinition::Live {
+                input: x,
+                event: y,
+                delivery: new,
+            },
         ) => {
+            if old != new {
+                issue(
+                    issues,
+                    format!("{path}.delivery"),
+                    "Live delivery semantics changed",
+                );
+            }
             compare_schema(a, old_graph, x, new_graph, &format!("{path}.input"), issues);
             compare_schema(y, new_graph, b, old_graph, &format!("{path}.event"), issues);
         }
@@ -978,6 +1015,7 @@ fn kind(value: ActionKind) -> &'static str {
     match value {
         ActionKind::Rpc => "rpc",
         ActionKind::Operation => "operation",
+        ActionKind::Broadcast => "broadcast",
         ActionKind::Event => "event",
         ActionKind::Live => "live",
     }

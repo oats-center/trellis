@@ -9,12 +9,12 @@ use std::task::{Context, Poll};
 
 use futures_util::{Stream, StreamExt};
 
+use trellis_protocol::live::{LiveDelivery, ACK_BYTE_THRESHOLD};
 use trellis_protocol::{
-    LiveControl, LiveControlAck, LiveControlAckAction, LiveControlActivate, LiveControlClose,
-    LiveControlCredit, LiveControlEndAck, LiveControlError, LiveControlPulse, LiveEndReason,
-    LiveErrorCode, LiveFrame, LiveOffer, U64s, ACK_FRAME_THRESHOLD, ACK_MAX_DELAY_MS,
-    CHALLENGE_RETRY_MS, CLOSE_EXCHANGE_MS, CLOSE_RETRY_MS, CONSUMER_STALL_MS,
-    HEARTBEAT_INTERVAL_MS, PEER_INACTIVITY_MS, WINDOW_BYTES, WINDOW_FRAMES,
+    LiveControl, LiveControlAck, LiveControlAckAction, LiveControlClose, LiveControlEndAck,
+    LiveControlError, LiveControlPulse, LiveEndReason, LiveErrorCode, LiveFrame, LiveOffer, U64s,
+    ACK_FRAME_THRESHOLD, ACK_MAX_DELAY_MS, CHALLENGE_RETRY_MS, CLOSE_EXCHANGE_MS, CLOSE_RETRY_MS,
+    CONSUMER_STALL_MS, HEARTBEAT_INTERVAL_MS, PEER_INACTIVITY_MS, WINDOW_BYTES, WINDOW_FRAMES,
 };
 
 use super::authority::{LiveAuthorityGuard, LiveAuthorityLost};
@@ -37,7 +37,7 @@ pub(crate) struct AdmittedItem<T> {
 /// value cannot advance the consumed prefix past that value.
 pub(crate) enum Slot<T> {
     Value(AdmittedItem<T>),
-    Filtered,
+    Filtered(u64),
 }
 
 /// Consumer-visible session phase.
@@ -51,19 +51,38 @@ pub(crate) enum ConsumerPhase {
     Closed,
 }
 
+/// Slot, byte and credit accounting change under the same lock as handoff.
+struct DeliveryQueue<T> {
+    slots: VecDeque<Slot<T>>,
+    bytes: u64,
+    /// No longer buffered, but still debited until the snapshot is read.
+    superseded_bytes: u64,
+    credited: u64,
+    /// Cumulative byte charge of completely consumed publications, and the
+    /// part of it already reported.
+    released_bytes: u64,
+    credited_bytes: u64,
+    /// Normal completion becomes visible when the last slot leaves this queue.
+    pending_end: Option<LiveEnd>,
+}
+
 /// The consumer session core shared by the handle and its pump.
 pub(crate) struct ConsumerCore<T> {
     pub(crate) session_id: String,
     pub(crate) phase: Mutex<ConsumerPhase>,
+    pub(crate) sample_window: Option<u64>,
+    pub(crate) allow_groups: bool,
+    pub(crate) coalesce: bool,
     /// Bounded ordered slot queue; count and encoded bytes stay within window.
-    pub(crate) queue: Mutex<VecDeque<Slot<T>>>,
-    pub(crate) queued_bytes: AtomicU64,
+    queue: Mutex<DeliveryQueue<T>>,
     pub(crate) received_seq: AtomicU64,
     pub(crate) consumed_seq: AtomicU64,
     pub(crate) cancelled: AtomicBool,
     /// Set once when the delivery path is confirmed active.
     pub(crate) ever_active: AtomicBool,
     pub(crate) end: Mutex<Option<LiveEnd>>,
+    /// The pump owns the signed END exchange, even if the reader has finished.
+    pub(crate) end_receipt: std::sync::OnceLock<LiveCloseReceipt>,
     pub(crate) end_notify: tokio::sync::Notify,
     /// One pending item already admitted to the application.
     pub(crate) pending: Mutex<Option<AdmittedItem<T>>>,
@@ -71,36 +90,49 @@ pub(crate) struct ConsumerCore<T> {
     pub(crate) waker: Mutex<Option<std::task::Waker>>,
     /// Whether the committed failure was already yielded once.
     pub(crate) error_reported: AtomicBool,
-    /// A verified remote normal end, pending until the queue drains.
-    pub(crate) pending_end: Mutex<Option<LiveEnd>>,
     pub(crate) start: tokio::sync::Notify,
-    /// Wakes the control pump when the application consumes an item.
+    /// Wakes the control pump to start the delay or send threshold credit.
     pub(crate) credit_notify: tokio::sync::Notify,
     /// One telemetry owner for this endpoint's whole local lifetime.
     pub(crate) telemetry: Mutex<super::telemetry::LiveTelemetryOwner>,
 }
 
 impl<T> ConsumerCore<T> {
-    pub(crate) fn new(session_id: String, kind: trellis_protocol::LiveSessionKind) -> Self {
+    pub(crate) fn new(
+        session_id: String,
+        kind: trellis_protocol::LiveSessionKind,
+        delivery: LiveDelivery,
+    ) -> Self {
         Self {
             session_id,
+            sample_window: super::sample_window(delivery),
+            allow_groups: kind == trellis_protocol::LiveSessionKind::Standalone
+                && delivery == LiveDelivery::Ordered,
+            coalesce: delivery == LiveDelivery::Latest,
             telemetry: Mutex::new(super::telemetry::LiveTelemetryOwner::new(
                 kind,
                 super::telemetry::LiveSide::Consumer,
             )),
             phase: Mutex::new(ConsumerPhase::Prepared),
-            queue: Mutex::new(VecDeque::new()),
-            queued_bytes: AtomicU64::new(0),
+            queue: Mutex::new(DeliveryQueue {
+                slots: VecDeque::new(),
+                bytes: 0,
+                superseded_bytes: 0,
+                credited: 0,
+                released_bytes: 0,
+                credited_bytes: 0,
+                pending_end: None,
+            }),
             received_seq: AtomicU64::new(0),
             consumed_seq: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             ever_active: AtomicBool::new(false),
             end: Mutex::new(None),
+            end_receipt: std::sync::OnceLock::new(),
             end_notify: tokio::sync::Notify::new(),
             pending: Mutex::new(None),
             waker: Mutex::new(None),
             error_reported: AtomicBool::new(false),
-            pending_end: Mutex::new(None),
             start: tokio::sync::Notify::new(),
             credit_notify: tokio::sync::Notify::new(),
         }
@@ -108,10 +140,8 @@ impl<T> ConsumerCore<T> {
 
     /// Record one verified remote normal end for draining.
     pub(crate) fn set_pending_end(&self, end: LiveEnd) {
-        if let Ok(mut slot) = self.pending_end.lock() {
-            if slot.is_none() {
-                *slot = Some(end);
-            }
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.pending_end.get_or_insert(end);
         }
         self.wake();
     }
@@ -121,15 +151,13 @@ impl<T> ConsumerCore<T> {
     /// Returns the committed end when draining completed, or `None` while
     /// items still wait to be handed to the application.
     pub(crate) fn drain_complete(&self) -> Option<LiveEnd> {
-        let queue_empty = self.queue.lock().is_ok_and(|queue| queue.is_empty());
-        if !queue_empty {
-            return None;
-        }
-        let pending = self
-            .pending_end
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take())?;
+        let pending = {
+            let mut queue = self.queue.lock().ok()?;
+            if !queue.slots.is_empty() {
+                return None;
+            }
+            queue.pending_end.take()?
+        };
         self.commit_end(pending.clone());
         Some(pending)
     }
@@ -144,9 +172,22 @@ impl<T> ConsumerCore<T> {
         self.received_seq.load(Ordering::Acquire)
     }
 
-    /// Record one verified received data frame.
-    pub(crate) fn record_received(&self) {
-        self.received_seq.fetch_add(1, Ordering::AcqRel);
+    /// Whether completely read publications released half the byte window.
+    pub(crate) fn byte_credit_due(&self) -> bool {
+        self.queue
+            .lock()
+            .is_ok_and(|queue| queue.released_bytes - queue.credited_bytes >= ACK_BYTE_THRESHOLD)
+    }
+
+    /// Return handoffs that raced this control. A handoff after
+    /// this snapshot observes the new credit base and signals the pump.
+    pub(crate) fn mark_credit_sent(&self, through: u64) -> u64 {
+        let Ok(mut queue) = self.queue.lock() else {
+            return 0;
+        };
+        queue.credited = through;
+        queue.credited_bytes = queue.released_bytes;
+        self.consumed_seq() - through
     }
 
     /// Record credit for a verified frame that is deliberately filtered.
@@ -155,16 +196,7 @@ impl<T> ConsumerCore<T> {
     /// advance past an earlier unread value. Returns `false` when the bounded
     /// slot window cannot admit the marker.
     pub(crate) fn release_filtered(&self) -> bool {
-        let Ok(mut queue) = self.queue.lock() else {
-            return false;
-        };
-        if queue.len() as u64 + 1 > WINDOW_FRAMES {
-            return false;
-        }
-        queue.push_back(Slot::Filtered);
-        drop(queue);
-        self.wake();
-        true
+        self.admit_group(std::iter::once(None), 0)
     }
 
     /// Return whether a committed failure was already yielded.
@@ -248,71 +280,139 @@ impl<T> ConsumerCore<T> {
     /// Returns `false` when the bounded queue would exceed the window; the
     /// caller closes the session with `consumer_slow`.
     pub(crate) fn admit(&self, item: AdmittedItem<T>) -> bool {
-        let queued = self.queued_bytes.load(Ordering::Acquire);
-        let (count, bytes) = {
-            let Ok(queue) = self.queue.lock() else {
-                return false;
-            };
-            (queue.len() as u64, queued)
-        };
-        if count + 1 > WINDOW_FRAMES || bytes + item.encoded_len > WINDOW_BYTES {
-            return false;
-        }
-        let encoded_len = item.encoded_len;
+        self.admit_group(std::iter::once(Some(item.value)), item.encoded_len)
+    }
+
+    /// Admit the readings of one verified publication under its single byte
+    /// charge. `None` marks a deliberately filtered reading. The last member
+    /// carries the charge, so it is released once the whole publication is read.
+    pub(crate) fn admit_group(
+        &self,
+        values: impl ExactSizeIterator<Item = Option<T>>,
+        encoded_len: u64,
+    ) -> bool {
         let Ok(mut queue) = self.queue.lock() else {
             return false;
         };
-        queue.push_back(Slot::Value(item));
-        drop(queue);
-        self.queued_bytes.fetch_add(encoded_len, Ordering::AcqRel);
-        if let Ok(telemetry) = self.telemetry.lock() {
-            telemetry.buffered(encoded_len as i64);
+        let count = values.len();
+        if (queue.slots.len() + count) as u64 > WINDOW_FRAMES
+            || encoded_len > WINDOW_BYTES - queue.bytes - queue.superseded_bytes
+        {
+            return false;
         }
-        self.wake();
+        // Only verified, contiguous snapshots reach this point. Drop the
+        // superseded payload but keep its slot charged until the next read.
+        let mut delta = 0;
+        let mut values = values.enumerate().peekable();
+        let supersedes = matches!(values.peek(), Some((_, Some(_))));
+        let replaced = if self.coalesce && supersedes {
+            queue.slots.back_mut().and_then(|slot| {
+                let Slot::Value(old) = slot else {
+                    return None;
+                };
+                let marker = Slot::Filtered(old.encoded_len);
+                Some(std::mem::replace(slot, marker))
+            })
+        } else {
+            None
+        };
+        if let Some(Slot::Value(old)) = &replaced {
+            queue.bytes -= old.encoded_len;
+            queue.superseded_bytes += old.encoded_len;
+            delta -= old.encoded_len as i64;
+        }
+        let was_empty = queue.slots.is_empty();
+        for (index, value) in values {
+            let charge = if index + 1 == count { encoded_len } else { 0 };
+            let slot = match value {
+                Some(value) => {
+                    queue.bytes += charge;
+                    delta += charge as i64;
+                    Slot::Value(AdmittedItem {
+                        value,
+                        encoded_len: charge,
+                    })
+                }
+                None => {
+                    queue.superseded_bytes += charge;
+                    Slot::Filtered(charge)
+                }
+            };
+            queue.slots.push_back(slot);
+        }
+        self.received_seq.fetch_add(count as u64, Ordering::Release);
+        drop(queue);
+        drop(replaced);
+        if delta != 0 {
+            if let Ok(telemetry) = self.telemetry.lock() {
+                telemetry.buffered(delta);
+            }
+        }
+        if was_empty {
+            self.wake();
+        }
         true
     }
 
     pub(crate) fn has_queued(&self) -> bool {
-        self.queue.lock().is_ok_and(|queue| !queue.is_empty())
+        self.queue.lock().is_ok_and(|queue| !queue.slots.is_empty())
     }
 
     /// Take the next application item, advancing the contiguous consumed
     /// prefix across any filtered slots in front of it.
     pub(crate) fn consume(&self) -> Option<AdmittedItem<T>> {
-        loop {
-            let slot = {
-                let Ok(mut queue) = self.queue.lock() else {
-                    return None;
-                };
-                queue.pop_front()
-            };
-            match slot {
-                Some(Slot::Filtered) => {
-                    self.consumed_seq.fetch_add(1, Ordering::AcqRel);
-                    self.credit_notify.notify_one();
+        let mut queue = self.queue.lock().ok()?;
+        let mut item = None;
+        let before = queue.slots.len();
+        let unreported = queue.released_bytes - queue.credited_bytes;
+        // Release leading markers, at most one value and every filtered
+        // marker following it, without skipping another unread value.
+        while let Some(slot) = queue.slots.front() {
+            if item.is_some() && matches!(slot, Slot::Value(_)) {
+                break;
+            }
+            match queue.slots.pop_front()? {
+                Slot::Value(value) => {
+                    queue.bytes -= value.encoded_len;
+                    queue.released_bytes += value.encoded_len;
+                    item = Some(value);
                 }
-                Some(Slot::Value(item)) => {
-                    self.queued_bytes
-                        .fetch_sub(item.encoded_len, Ordering::AcqRel);
-                    if let Ok(telemetry) = self.telemetry.lock() {
-                        telemetry.buffered(-(item.encoded_len as i64));
-                    }
-                    self.consumed_seq.fetch_add(1, Ordering::AcqRel);
-                    // Filtered markers behind this value need no application
-                    // handoff, so the contiguous consumed prefix may advance
-                    // across them immediately.
-                    if let Ok(mut queue) = self.queue.lock() {
-                        while matches!(queue.front(), Some(Slot::Filtered)) {
-                            queue.pop_front();
-                            self.consumed_seq.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
-                    self.credit_notify.notify_one();
-                    return Some(item);
+                Slot::Filtered(bytes) => {
+                    queue.superseded_bytes -= bytes;
+                    queue.released_bytes += bytes;
                 }
-                None => return None,
             }
         }
+        let advanced = (before - queue.slots.len()) as u64;
+        if advanced == 0 {
+            return None;
+        }
+        let draining = queue.pending_end.is_some();
+        let threshold = if let Some(window) = self.sample_window {
+            window.div_ceil(2)
+        } else {
+            ACK_FRAME_THRESHOLD
+        };
+        let bytes_due = unreported < ACK_BYTE_THRESHOLD
+            && queue.released_bytes - queue.credited_bytes >= ACK_BYTE_THRESHOLD;
+        let previous = self.consumed_seq.fetch_add(advanced, Ordering::AcqRel) - queue.credited;
+        drop(queue);
+        if let Some(value) = item.as_ref().filter(|value| value.encoded_len != 0) {
+            if let Ok(telemetry) = self.telemetry.lock() {
+                telemetry.buffered(-(value.encoded_len as i64));
+            }
+        }
+        // During the local drain every handoff advances the stall deadline.
+        // While active, intermediate handoffs cannot postpone pending credit.
+        // Filtered slots can carry the cursor across the threshold in one step.
+        if draining
+            || bytes_due
+            || previous == 0
+            || (previous < threshold && previous + advanced >= threshold)
+        {
+            self.credit_notify.notify_one();
+        }
+        item
     }
 
     /// Discard every queued item without advancing the consumed cursor.
@@ -323,8 +423,9 @@ impl<T> ConsumerCore<T> {
         let Ok(mut queue) = self.queue.lock() else {
             return;
         };
-        queue.clear();
-        let released = self.queued_bytes.swap(0, Ordering::AcqRel);
+        queue.slots.clear();
+        queue.superseded_bytes = 0;
+        let released = std::mem::take(&mut queue.bytes);
         drop(queue);
         if released > 0 {
             if let Ok(telemetry) = self.telemetry.lock() {
@@ -458,7 +559,8 @@ impl<T> LiveSubscription<T> {
         }
     }
 
-    /// Return the committed terminal outcome, waiting for closure.
+    /// Wait for the terminal outcome. Normal completion requires a verified
+    /// END and an empty queue. Use `close` to also await remote cleanup confirmation.
     pub async fn closed(&self) -> LiveEnd {
         loop {
             let notified = self.core.end_notify.notified();
@@ -492,6 +594,24 @@ impl<T> LiveSubscription<T> {
     /// Repeated close calls share one exchange and receipt. The close keeps the
     /// session's actual cursors, not hard-coded zeros.
     pub async fn close(&mut self) -> Result<LiveCloseReceipt, TrellisClientError> {
+        if let Some(end) = self.core.committed_end().filter(LiveEnd::is_complete) {
+            // An explicit close can still ask for remote confirmation. Reuse
+            // the bounded exchange that owns the transport and admission.
+            if !self._drain.is_finished() {
+                let _ = (&mut self._drain).await;
+            }
+            return Ok(self.core.end_receipt.get().cloned().unwrap_or_else(|| {
+                LiveCloseReceipt::new(
+                    end,
+                    CloseRemoteState::Unconfirmed,
+                    CloseCleanupState::Unknown,
+                )
+            }));
+        }
+        // A close that discards a pending drain must never turn it into
+        // successful delivery when the receipt arrives.
+        self.core
+            .commit_end(LiveEnd::new(LiveEndReason::Cancelled, None));
         self.core.discard_queue();
         self.core.wake();
         if let Some(receipt) = self.close_result.lock().ok().and_then(|slot| slot.clone()) {
@@ -543,6 +663,15 @@ impl<T> LiveSubscription<T> {
 
 impl<T> Drop for LiveSubscription<T> {
     fn drop(&mut self) {
+        if self
+            .core
+            .committed_end()
+            .is_some_and(|end| end.is_complete())
+        {
+            // Detach the bounded END acknowledgement. Aborting it would
+            // discard the receipt and send a second, conflicting cancellation.
+            return;
+        }
         // Synchronous local fence: no new yields, no new scheduling, and every
         // blocked waiter wakes before any asynchronous work is enqueued.
         self.core.cancelled.store(true, Ordering::Release);
@@ -629,7 +758,8 @@ impl<T> Stream for LiveSubscription<T> {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        if this.core.committed_end().is_some() {
+        let ended = this.core.is_closed();
+        if ended && this._drain.is_finished() {
             // The session settled: a retained closed handle must not keep
             // provider-context evidence leased.
             if let Ok(mut slot) = this.guard.lock() {
@@ -644,7 +774,11 @@ impl<T> Stream for LiveSubscription<T> {
             this.core.discard_queue();
             return Poll::Ready(None);
         }
-        if this.core.committed_end().is_none() && matches!(this.core.phase(), ConsumerPhase::Active)
+        if !ended
+            && matches!(
+                this.core.phase(),
+                ConsumerPhase::Active | ConsumerPhase::Draining
+            )
         {
             let guard = this.guard.lock().ok().and_then(|slot| slot.clone());
             if let Some(guard) = guard {
@@ -672,8 +806,8 @@ pub(crate) struct ConsumerControl {
     pub(crate) inbox_prefix: String,
     pub(crate) session_id: String,
     pub(crate) control_subject: String,
-    /// Provider runtime key pinned at offer acceptance.
-    pub(crate) pinned_session_key: String,
+    /// Parsed key from the authority that authenticated the pinned identity.
+    pub(crate) provider_key: ed25519_dalek::VerifyingKey,
     /// Provider identity tuple pinned at offer acceptance.
     pub(crate) pinned_identity: super::authority::PinnedPeerIdentity,
     /// Retained provider authority for responses and identity-preserving
@@ -692,11 +826,17 @@ impl ConsumerControl {
 }
 
 impl ConsumerControl {
-    fn signed_headers(
+    fn signed_request(
         &self,
         reply: &str,
         body: &[u8],
-    ) -> Result<(async_nats::HeaderMap, String), TrellisClientError> {
+    ) -> Result<
+        (
+            trellis_protocol::SessionRequest,
+            trellis_protocol::SessionRequestProof,
+        ),
+        TrellisClientError,
+    > {
         let authority = self.owner.own_authority()?;
         let context_digest = authority.digest();
         let api = authority
@@ -717,29 +857,11 @@ impl ConsumerControl {
             action: self.action.identity.name.clone(),
             subject: self.control_subject.clone(),
             reply_subject: Some(reply.to_owned()),
-            request_id: request_id.clone(),
+            request_id,
             issued_at: iat,
         };
         let (proof, _) = self.auth.create_request_proof(&request, body)?;
-        let mut headers = async_nats::HeaderMap::new();
-        headers.insert(
-            "Trellis-Session-Request",
-            serde_json::to_string(&request)?.as_str(),
-        );
-        headers.insert("authorization-context", context_digest);
-        headers.insert("session-key", self.auth.session_key.as_str());
-        headers.insert("proof", proof.as_str());
-        headers.insert("iat", iat.to_string().as_str());
-        headers.insert("request-id", request_id.as_str());
-        headers.insert(
-            "Trellis-Api-Generation",
-            request.api_generation.get().to_string().as_str(),
-        );
-        headers.insert(
-            "Trellis-Accepted-Revision",
-            request.accepted_revision.get().to_string().as_str(),
-        );
-        Ok((headers, request_id))
+        Ok((request, proof))
     }
 }
 
@@ -768,7 +890,7 @@ impl ConsumerControl {
             inbox_prefix: self.inbox_prefix.clone(),
             session_id: self.session_id.clone(),
             control_subject: self.control_subject.clone(),
-            pinned_session_key: self.pinned_session_key.clone(),
+            provider_key: self.provider_key,
             pinned_identity: self.pinned_identity.clone(),
             provider_guard: self.provider_guard.clone(),
             close_started: AtomicBool::new(true),
@@ -791,60 +913,61 @@ impl ConsumerControl {
         control: &LiveControl,
         control_seq: u64,
     ) -> Result<LiveControlAck, TrellisClientError> {
-        self.last_control_seq.store(control_seq, Ordering::Release);
+        let action = control.action();
         let body = control_body_bytes(control)?;
+        // Every attempt has a new private inbox, so even a retry of the same
+        // sequence signs a different reply subject.
         let reply = format!(
             "{}.{}",
             self.inbox_prefix,
             super::client_open::LIVE_INBOX_COUNTER.fetch_add(1, Ordering::Relaxed)
         );
-        let (headers, request_id) = self.signed_headers(&reply, &body)?;
-        let mut subscriber = self
+        let mut replies = self
             .nats
             .subscribe(reply.clone())
             .await
             .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
+        let (request, proof) = self.signed_request(&reply, &body)?;
+        let headers =
+            super::compact::request_headers(&request, &self.auth.session_key, proof.as_str())?;
         self.nats
-            .publish_with_reply_and_headers(
-                self.control_subject.clone(),
-                reply.clone(),
-                headers,
-                body,
-            )
+            .publish_with_reply_and_headers(self.control_subject.clone(), reply, headers, body)
             .await
             .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
         let response = tokio::time::timeout(
             std::time::Duration::from_millis(trellis_protocol::CONTROL_TIMEOUT_MS),
-            subscriber.next(),
+            replies.next(),
         )
         .await
         .map_err(|_| TrellisClientError::Timeout)?
         .ok_or(TrellisClientError::Timeout)?;
-        if response.subject.as_str() != reply {
-            return Err(TrellisClientError::LiveProtocol(
-                "control reply arrived on a foreign subject".into(),
-            ));
-        }
-        self.reconcile_provider_context(&response).await?;
-        parse_control_response(self, &response, &request_id, control_seq, control.action())
+        parse_control_response(self, &response, &request.request_id, control_seq, action).await
     }
 
-    /// Accept an identity-preserving provider context from one signed reply.
-    ///
-    /// The response proof is already bound to this digest and the pinned key;
-    /// this step retains exact coverage before the response is trusted.
-    async fn reconcile_provider_context(
+    /// Publish cumulative credit. The provider never acknowledges it.
+    pub(crate) async fn send_credit(
         &self,
-        response: &async_nats::Message,
+        received: u64,
+        consumed: u64,
     ) -> Result<(), TrellisClientError> {
-        let digest = response
-            .headers
-            .as_ref()
-            .and_then(|headers| headers.get("authorization-context"))
-            .map(ToString::to_string)
-            .ok_or_else(|| {
-                TrellisClientError::LiveProtocol("control reply omitted context".into())
-            })?;
+        let authority = self.owner.own_authority()?;
+        let payload = super::compact::seal_credit(
+            self.auth.live_signing_key(),
+            &self.control_subject,
+            authority.digest(),
+            received,
+            consumed,
+        )
+        .ok_or_else(|| TrellisClientError::LiveProtocol("invalid credit".into()))?;
+        self.nats
+            .publish(self.control_subject.clone(), payload)
+            .await
+            .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))
+    }
+
+    /// Adopt a covered provider refresh only after authenticating the reply
+    /// and correlating it with this exact control attempt.
+    async fn reconcile_provider_context(&self, digest: &str) -> Result<(), TrellisClientError> {
         let guard = self
             .provider_guard
             .lock()
@@ -857,7 +980,7 @@ impl ConsumerControl {
         if digest == guard.context_digest() {
             return Ok(());
         }
-        let candidate = guard.prepare_replacement(&digest).await.map_err(|lost| {
+        let candidate = guard.prepare_replacement(digest).await.map_err(|lost| {
             TrellisClientError::AuthorizationUnavailable(format!("control reply context: {lost:?}"))
         })?;
         guard.commit_replacement(candidate).map_err(|lost| {
@@ -892,10 +1015,7 @@ impl ConsumerControl {
         consumed: u64,
     ) -> Option<CloseCleanupState> {
         let deadline = tokio::time::Instant::now() + close_exchange();
-        let control_seq = self
-            .last_control_seq
-            .load(Ordering::Acquire)
-            .saturating_add(1);
+        let control_seq = self.next_control_seq();
         let control = close_control(
             &self.session_id,
             control_seq,
@@ -937,9 +1057,7 @@ pub(crate) fn control_body_bytes(
     control: &LiveControl,
 ) -> Result<bytes::Bytes, TrellisClientError> {
     let value = match control {
-        LiveControl::Activate(body) => serde_json::to_value(body)?,
         LiveControl::Pulse(body) => serde_json::to_value(body)?,
-        LiveControl::Ack(body) => serde_json::to_value(body)?,
         LiveControl::Close(body) => serde_json::to_value(body)?,
         LiveControl::EndAck(body) => serde_json::to_value(body)?,
     };
@@ -1015,20 +1133,6 @@ pub(crate) const fn ack_frame_threshold() -> u64 {
     ACK_FRAME_THRESHOLD
 }
 
-/// Build the activate control body for one session.
-#[must_use]
-pub(crate) fn activate_control(session_id: &str) -> LiveControl {
-    LiveControl::Activate(LiveControlActivate {
-        action: trellis_protocol::ActivateAction::Activate,
-        received_seq: U64s::new(0),
-        consumed_seq: U64s::new(0),
-        format: trellis_protocol::LIVE_VERSION.to_owned(),
-        kind: trellis_protocol::LiveControlKind::Control,
-        session_id: session_id.to_owned(),
-        control_seq: U64s::new(1),
-    })
-}
-
 /// Build one pulse control body.
 #[must_use]
 pub(crate) fn pulse_control(
@@ -1041,25 +1145,6 @@ pub(crate) fn pulse_control(
     LiveControl::Pulse(LiveControlPulse {
         action: trellis_protocol::PulseAction::Pulse,
         challenge_id: challenge_id.to_owned(),
-        received_seq: U64s::new(received),
-        consumed_seq: U64s::new(consumed),
-        format: trellis_protocol::LIVE_VERSION.to_owned(),
-        kind: trellis_protocol::LiveControlKind::Control,
-        session_id: session_id.to_owned(),
-        control_seq: U64s::new(control_seq),
-    })
-}
-
-/// Build one credit control body.
-#[must_use]
-pub(crate) fn credit_control(
-    session_id: &str,
-    control_seq: u64,
-    received: u64,
-    consumed: u64,
-) -> LiveControl {
-    LiveControl::Ack(LiveControlCredit {
-        action: trellis_protocol::AckAction::Ack,
         received_seq: U64s::new(received),
         consumed_seq: U64s::new(consumed),
         format: trellis_protocol::LIVE_VERSION.to_owned(),
@@ -1154,7 +1239,7 @@ pub(crate) fn validate_frame_sequence(
 ///
 /// Returns a protocol error for an unknown response shape; a `control-error`
 /// surfaces its wire code.
-pub(crate) fn parse_control_response(
+async fn parse_control_response(
     control: &ConsumerControl,
     message: &async_nats::Message,
     expected_request_id: &str,
@@ -1166,29 +1251,29 @@ pub(crate) fn parse_control_response(
         .as_ref()
         .ok_or_else(|| TrellisClientError::LiveProtocol("control reply omitted headers".into()))?;
     let context_digest = headers
-        .get("authorization-context")
+        .get(super::CONTEXT_HEADER)
         .ok_or_else(|| TrellisClientError::LiveProtocol("control reply omitted context".into()))?
         .to_string();
     let session_key = headers
-        .get("session-key")
+        .get(super::SESSION_HEADER)
         .ok_or_else(|| TrellisClientError::LiveProtocol("control reply omitted signer".into()))?
         .to_string();
     let proof = headers
-        .get("trellis-live-proof")
+        .get(super::PROOF_HEADER)
         .ok_or_else(|| TrellisClientError::LiveProtocol("control reply omitted proof".into()))?
         .to_string();
-    if session_key != control.pinned_session_key {
+    if session_key != control.pinned_identity.session_key {
         return Err(TrellisClientError::LiveProtocol(
             "control reply signer does not match the pinned provider".into(),
         ));
     }
-    trellis_protocol::verify_live_server_proof_encoded(
+    trellis_protocol::verify_live_server_proof(
         &trellis_protocol::LiveServerProof::parse(proof)
             .map_err(|error| TrellisClientError::LiveProtocol(error.to_string()))?,
         &context_digest,
         message.subject.as_str(),
         &message.payload,
-        &control.pinned_session_key,
+        &control.provider_key,
     )
     .map_err(|error| TrellisClientError::LiveProtocol(error.to_string()))?;
     let value: serde_json::Value = serde_json::from_slice(&message.payload)
@@ -1206,6 +1291,7 @@ pub(crate) fn parse_control_response(
                     "control reply does not answer this attempt".into(),
                 ));
             }
+            control.reconcile_provider_context(&context_digest).await?;
             Ok(ack)
         }
         Some("control-error") => {
@@ -1219,6 +1305,7 @@ pub(crate) fn parse_control_response(
                     "control error does not answer this attempt".into(),
                 ));
             }
+            control.reconcile_provider_context(&context_digest).await?;
             Err(TrellisClientError::LiveProtocol(format!(
                 "live control rejected with '{:?}'",
                 error.code
@@ -1235,9 +1322,7 @@ pub(crate) fn parse_control_response(
 fn ack_action_matches(action: LiveControlAckAction, expected: &str) -> bool {
     matches!(
         (action, expected),
-        (LiveControlAckAction::Activate, "activate")
-            | (LiveControlAckAction::Pulse, "pulse")
-            | (LiveControlAckAction::Ack, "ack")
+        (LiveControlAckAction::Pulse, "pulse")
             | (LiveControlAckAction::Close, "close")
             | (LiveControlAckAction::EndAck, "end-ack")
     )
@@ -1324,6 +1409,7 @@ mod tests {
         let core = Arc::new(ConsumerCore::<u8>::new(
             "session".into(),
             trellis_protocol::LiveSessionKind::Standalone,
+            LiveDelivery::Ordered,
         ));
         core.set_phase(ConsumerPhase::Active);
         let probe = ProbeWaker::new(&core, true);
@@ -1347,6 +1433,7 @@ mod tests {
         let core = Arc::new(ConsumerCore::<u8>::new(
             "session".into(),
             trellis_protocol::LiveSessionKind::Standalone,
+            LiveDelivery::Ordered,
         ));
         core.set_phase(ConsumerPhase::Activating);
         assert!(core.admit(AdmittedItem {
@@ -1369,6 +1456,7 @@ mod tests {
         let core = ConsumerCore::new(
             "session".into(),
             trellis_protocol::LiveSessionKind::Standalone,
+            LiveDelivery::Ordered,
         );
         assert!(!core.has_queued());
         assert_eq!(core.consumed_seq(), 0);
@@ -1391,6 +1479,7 @@ mod tests {
         let core = ConsumerCore::new(
             "session".into(),
             trellis_protocol::LiveSessionKind::Standalone,
+            LiveDelivery::Ordered,
         );
         assert!(core.admit(AdmittedItem {
             value: 1_u8,
@@ -1405,23 +1494,104 @@ mod tests {
     }
 
     #[test]
-    fn last_handoff_commits_a_pending_normal_end() {
-        // G10: handing out the final queued value commits `complete` without
-        // another `next()` call.
+    fn credit_survives_handoffs_during_an_ack_and_a_filtered_threshold_crossing() {
+        use futures_util::FutureExt as _;
+
         let core = ConsumerCore::new(
             "session".into(),
             trellis_protocol::LiveSessionKind::Standalone,
+            LiveDelivery::Ordered,
         );
+        for value in 1..=ACK_FRAME_THRESHOLD {
+            assert!(core.admit(AdmittedItem {
+                value,
+                encoded_len: 1
+            }));
+        }
+        // One frame was credited on the delay. More values are consumed
+        // before the acknowledgment gets back.
+        assert_eq!(core.consume().unwrap().value, 1);
+        assert!(core.credit_notify.notified().now_or_never().is_some());
+        let sent = core.consumed_seq();
+        for value in 2..ACK_FRAME_THRESHOLD {
+            assert_eq!(core.consume().unwrap().value, value);
+        }
+        assert_eq!(core.mark_credit_sent(sent), ACK_FRAME_THRESHOLD - 2);
+
+        // Releasing the last value also releases the two markers behind it.
+        // The new prefix skips straight past the credit threshold.
+        assert!(core.release_filtered());
+        assert!(core.release_filtered());
+        assert_eq!(core.consume().unwrap().value, ACK_FRAME_THRESHOLD);
+        assert!(core.credit_notify.notified().now_or_never().is_some());
+        assert_eq!(core.consumed_seq(), core.received_seq());
+        assert_eq!(core.mark_credit_sent(core.consumed_seq()), 0);
+
+        // The next isolated value must wake the pump to start a fresh delay.
         assert!(core.admit(AdmittedItem {
-            value: 9_u8,
-            encoded_len: 4,
+            value: 99,
+            encoded_len: 1
+        }));
+        assert_eq!(core.consume().unwrap().value, 99);
+        assert!(core.credit_notify.notified().now_or_never().is_some());
+    }
+
+    #[test]
+    fn latest_drains_the_newest_verified_value_without_crediting_a_stalled_reader() {
+        let core = ConsumerCore::new(
+            "map".into(),
+            trellis_protocol::LiveSessionKind::Standalone,
+            LiveDelivery::Latest,
+        );
+        core.set_phase(ConsumerPhase::Active);
+        for value in 1..=3 {
+            assert!(core.admit(AdmittedItem {
+                value,
+                encoded_len: WINDOW_BYTES / 3
+            }));
+        }
+        assert_eq!(core.consumed_seq(), 0);
+        assert!(!core.admit(AdmittedItem {
+            value: 4,
+            encoded_len: 64
         }));
         core.set_pending_end(LiveEnd::complete());
-        assert!(core.committed_end().is_none());
-        let item = core.consume().expect("final value");
-        assert_eq!(item.value, 9);
-        let committed = core.drain_complete().expect("drain commits the end");
-        assert!(committed.is_complete());
+        core.set_phase(ConsumerPhase::Draining);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(core.poll_item(&mut cx), Poll::Ready(Some(Ok(3)))));
+        assert_eq!(core.consumed_seq(), 3);
+        assert!(core.committed_end().is_some_and(|end| end.is_complete()));
+    }
+
+    #[test]
+    fn draining_reports_progress_until_the_last_handoff_commits_the_end() {
+        use futures_util::FutureExt as _;
+
+        let core = ConsumerCore::new(
+            "session".into(),
+            trellis_protocol::LiveSessionKind::Standalone,
+            LiveDelivery::Ordered,
+        );
+        core.set_phase(ConsumerPhase::Active);
+        for value in 1..=3 {
+            assert!(core.admit(AdmittedItem {
+                value,
+                encoded_len: 4
+            }));
+        }
+        core.set_pending_end(LiveEnd::complete());
+        core.set_phase(ConsumerPhase::Draining);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for expected in 1..=2 {
+            // Even the second handoff, below the active credit threshold,
+            // must wake the pump so it can extend the stall deadline.
+            let progress = core.credit_notify.notified();
+            assert!(matches!(core.poll_item(&mut cx), Poll::Ready(Some(Ok(n))) if n == expected));
+            assert!(progress.now_or_never().is_some());
+            assert!(core.committed_end().is_none());
+        }
+        assert!(matches!(core.poll_item(&mut cx), Poll::Ready(Some(Ok(3)))));
+        // No extra poll is required to observe completion.
         assert!(core.committed_end().is_some_and(|end| end.is_complete()));
     }
 
@@ -1432,6 +1602,7 @@ mod tests {
         let core = ConsumerCore::new(
             "session".into(),
             trellis_protocol::LiveSessionKind::Standalone,
+            LiveDelivery::Ordered,
         );
         for index in 1..=70_001_u64 {
             assert!(core.admit(AdmittedItem {
@@ -1455,6 +1626,7 @@ mod tests {
         let core = ConsumerCore::new(
             "session".into(),
             trellis_protocol::LiveSessionKind::Standalone,
+            LiveDelivery::Ordered,
         );
         assert!(core.admit(AdmittedItem {
             value: 1_u8,

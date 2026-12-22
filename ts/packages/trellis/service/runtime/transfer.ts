@@ -7,7 +7,7 @@ import {
 import type { Msg } from "@nats-io/nats-core";
 import type { LoggerLike } from "../../globals.ts";
 import { base64urlEncode } from "../../auth/utils.ts";
-import { frames } from "../../transfer/frames.ts";
+import { frames, transferLimits } from "../../transfer/frames.ts";
 import type { TrellisTransportProvider } from "../../transport/generations.ts";
 import type { PermissionAtom } from "../../participant_runtime/api.ts";
 import {
@@ -20,7 +20,11 @@ import {
 import type { StoreError } from "../../errors/StoreError.ts";
 import { TransferError } from "../../errors/TransferError.ts";
 import { TypedStore, TypedStoreEntry } from "../../store.ts";
-import { transferFrameDigest } from "../../auth/message_digests.ts";
+import {
+  transferFrameDigest,
+  transferDataPrefix,
+  TRANSFER_PREFIX_HEADER,
+} from "../../auth/message_digests.ts";
 import type {
   FileInfo,
   ReceiveTransferGrant,
@@ -48,12 +52,16 @@ import {
 import { createSha256, type IncrementalSha256 } from "../../sha256.ts";
 import { processReceiveBudget } from "../../data_plane/budget.ts";
 import { SenderWindow } from "../../data_plane/flow.ts";
+import type { LiveSessionManager } from "../../live/manager.ts";
 import { LiveAuthorityGuard } from "../../live/authority.ts";
 import {
   recordCatalogCounter,
   recordCatalogDuration,
 } from "../../telemetry/mod.ts";
-import { recordCatalogUpDown } from "../../telemetry/metrics.ts";
+import {
+  recordCatalogUpDown,
+  transferLabels,
+} from "../../telemetry/metrics.ts";
 import {
   AsyncValueBroadcaster,
   deferred,
@@ -136,6 +144,7 @@ export type DownloadSource =
       key?: never;
     };
 type ServiceTransferOpts = {
+  live: LiveSessionManager;
   log?: LoggerLike;
   name: string;
   connectionId: string;
@@ -423,7 +432,7 @@ export class ServiceTransfer {
                 recordCatalogUpDown(
                   "trellis.transfer.buffered.bytes",
                   -msg.data.length,
-                  { "trellis.direction": "upload", "trellis.side": "provider" },
+                  transferLabels.upload.provider,
                 );
               };
               dataLane = dataLane
@@ -436,7 +445,7 @@ export class ServiceTransfer {
               recordCatalogUpDown(
                 "trellis.transfer.buffered.bytes",
                 msg.data.length,
-                { "trellis.direction": "upload", "trellis.side": "provider" },
+                transferLabels.upload.provider,
               );
               wire!.run(dataLane);
             },
@@ -486,10 +495,14 @@ export class ServiceTransfer {
         transferId,
       ),
     };
-    const maxFrameBytes = Math.min(
-      C.maxFrameBytes,
-      (this.opts.transport.currentNats().info?.max_payload ?? 0) -
-        C.headerReserve,
+    const { maxFrameBytes, windowBytes } = transferLimits(
+      this.opts.live,
+      Math.min(
+        C.maxFrameBytes,
+        (this.opts.transport.currentNats().info?.max_payload ?? 0) -
+          C.headerReserve,
+      ),
+      C.windowBytes,
     );
     if (maxFrameBytes <= 0) {
       throw new Error("NATS payload limit cannot carry transfer frames");
@@ -525,7 +538,7 @@ export class ServiceTransfer {
         ...subjects,
         maxFrameBytes,
         windowFrames: window[0],
-        windowBytes: window[1],
+        windowBytes: Math.min(window[1], windowBytes),
       },
       expiresAt: new Date(Date.now() + args.expiresInMs).toISOString(),
     };
@@ -890,10 +903,7 @@ export class ServiceTransfer {
                     recordCatalogUpDown(
                       "trellis.transfer.buffered.bytes",
                       retainedBytes,
-                      {
-                        "trellis.direction": "upload",
-                        "trellis.side": "provider",
-                      },
+                      transferLabels.upload.provider,
                     );
                     let offset = 0;
                     while (true) {
@@ -911,10 +921,7 @@ export class ServiceTransfer {
                     recordCatalogUpDown(
                       "trellis.transfer.buffered.bytes",
                       -retainedBytes,
-                      {
-                        "trellis.direction": "upload",
-                        "trellis.side": "provider",
-                      },
+                      transferLabels.upload.provider,
                     );
                     await reader.cancel().catch(() => {});
                     reader.releaseLock();
@@ -1135,6 +1142,7 @@ export class ServiceTransfer {
       sequence[0] !== control.controlSeq ||
       kind?.length !== 1 ||
       kind[0] !== "control" ||
+      msg.headers?.values(TRANSFER_PREFIX_HEADER)?.length ||
       msg.headers?.values(C.terminalHeader)?.length
     )
       throw new Error("transfer control descriptor mismatch");
@@ -1256,20 +1264,19 @@ export class ServiceTransfer {
       await this.#signal(session, { type: "cancelled" });
       session.wire.fail(new Error("transfer cancelled"));
     } else if (control.action === "credit" || control.action === "end-ack") {
+      const consumedBytes = transferParseCounter(control.consumedBytes);
       if (
         !session.active ||
         !session.window ||
-        session.window.applyCredit(
-          received,
-          consumed,
-          transferParseCounter(control.consumedBytes),
-        )
+        session.window.applyCredit(received, consumed, consumedBytes)
       )
         throw new Error("invalid transfer cumulative credit");
-      recordCatalogCounter("trellis.transfer.credit.controls", 1, {
-        "trellis.direction": "download",
-        "trellis.side": "provider",
-      });
+      session.consumedBytes = Number(consumedBytes);
+      recordCatalogCounter(
+        "trellis.transfer.credit.controls",
+        1,
+        transferLabels.download.provider,
+      );
       if (control.action === "end-ack") {
         if (
           !session.completing ||
@@ -1282,16 +1289,12 @@ export class ServiceTransfer {
   }
 
   #startUpload(session: ProviderSession): void {
-    const C = transferConstants();
     const args = session.upload;
     if (!args) throw new Error("upload session not installed");
     session.credit = new TransferCredit(
       session.wire,
-      {
-        frameStep: C.creditFrameStep,
-        byteStep: C.creditByteStep,
-        maxDelayMs: C.creditMaxDelayMs,
-      },
+      session.windowFrames,
+      session.windowBytes,
       (received, consumed) =>
         this.#signal(session, {
           type: "credit",
@@ -1430,6 +1433,19 @@ export class ServiceTransfer {
     if (control !== "data" && control !== "complete") {
       throw new Error("invalid upload frame kind");
     }
+    const prefixes = msg.headers?.values(TRANSFER_PREFIX_HEADER);
+    let proofBody: Uint8Array = msg.data;
+    const candidate = control === "data" ? session.hash.copy() : undefined;
+    if (candidate) {
+      candidate.update(msg.data);
+      proofBody = transferDataPrefix(
+        session.bytes,
+        msg.data.length,
+        candidate.snapshot(),
+      );
+      if (prefixes?.length !== 1 || prefixes[0] !== base64urlEncode(proofBody))
+        throw new Error("upload DATA prefix mismatch");
+    } else if (prefixes?.length) throw new Error("unexpected transfer prefix");
     await this.#verify(
       session,
       msg,
@@ -1440,7 +1456,7 @@ export class ServiceTransfer {
           sequence: seq.toString(),
           kind: control,
         },
-        msg.data,
+        proofBody,
       ),
     );
     if (control === "complete") {
@@ -1544,7 +1560,7 @@ export class ServiceTransfer {
       await this.#settle(session);
       return;
     }
-    if (control !== "data" || seq !== session.received + 1n) {
+    if (!candidate || seq !== session.received + 1n) {
       throw new Error("upload DATA sequence gap");
     }
     session.bytes += msg.data.length;
@@ -1557,7 +1573,7 @@ export class ServiceTransfer {
     )
       throw new Error("upload maximum bytes exceeded");
     session.received = seq;
-    session.hash.update(msg.data);
+    session.hash = candidate;
     handoff();
     session.ingress.push(seq, msg.data);
   }
@@ -1620,9 +1636,16 @@ export class ServiceTransfer {
         source,
         session.maxFrameBytes,
         session.wire.abort.signal,
-        "download",
+        session.source ? "download" : "store",
       )) {
-        while (window.validateFrameSlot(frame.length) === "window_full") {
+        // Keep the negotiated window intact if Live starts mid-download.
+        // Pace new sends using only authenticated consumption.
+        while (
+          window.validateFrameSlot(frame.length) === "window_full" ||
+          (session.bytes - session.consumedBytes >=
+            transferConstants().creditByteStep &&
+            (this.opts.live.consumerCount() || this.opts.live.providerCount()))
+        ) {
           const started = performance.now();
           try {
             await transferWait(window.waitCredit(), session.wire.abort.signal);
@@ -1642,9 +1665,14 @@ export class ServiceTransfer {
         if (seq === undefined || window.validateFrameSlot(frame.length)) {
           throw new Error("download frame accounting failed");
         }
+        session.hash.update(frame);
         const headers = await session.wire.serverHeaders(
           requireNatsStreamTransport(grant).dataSubject,
-          frame,
+          transferDataPrefix(
+            session.bytes,
+            frame.length,
+            session.hash.snapshot(),
+          ),
           seq.toString(),
           "data",
         );
@@ -1670,7 +1698,6 @@ export class ServiceTransfer {
         if (session.bytes > grant.info.size) {
           throw new Error("download source size exceeded");
         }
-        session.hash.update(frame);
       }
       const digest = `SHA-256=${base64urlEncode(session.hash.digest())}`;
       if (

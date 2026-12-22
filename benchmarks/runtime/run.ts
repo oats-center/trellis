@@ -5,6 +5,7 @@ import { mkdir, open, readFile, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { text } from "node:stream/consumers";
 import { pipeline } from "node:stream/promises";
@@ -57,6 +58,10 @@ const { values: args } = parseArgs({
     "keep-workdir": { type: "boolean", default: false },
     diagnostics: { type: "boolean", default: false },
     "http-chunk": { type: "string", default: String(64 * 1024) },
+    "compare-digest": { type: "boolean", default: false },
+    "compare-chunks": { type: "boolean", default: false },
+    "direct-streams": { type: "boolean", default: false },
+    "http-edge": { type: "string" },
     "http-tls": { type: "boolean", default: false },
   },
 });
@@ -80,6 +85,18 @@ const lane = z
     "contract",
   ])
   .parse(args.lane);
+const directStreams = args["direct-streams"];
+if (directStreams && lane !== "rust" && lane !== "transfer")
+  throw new Error("--direct-streams needs the rust or transfer lane");
+const compareChunks = args["compare-chunks"];
+if (compareChunks && (lane !== "rust" || !directStreams))
+  throw new Error("--compare-chunks requires --lane=rust and --direct-streams");
+const compareDigest = args["compare-digest"] || compareChunks;
+if (compareDigest && !directStreams)
+  throw new Error("--compare-digest requires --direct-streams");
+const edgeBin = args["http-edge"];
+if (edgeBin && (!directStreams || !args["http-tls"]))
+  throw new Error("--http-edge requires --direct-streams and --http-tls");
 const providerCount = positive.parse(args.providers);
 if (lane === "transfer" && providerCount !== 1) {
   throw new Error(
@@ -240,17 +257,22 @@ try {
         maxOutstanding,
         lane,
         providerCount,
+        directStreams,
+        compareDigest,
+        compareChunks,
         diagnostics: args.diagnostics,
         httpChunkBytes,
         httpTls: args["http-tls"],
-        topology: `loopback; native NATS TCP; ${args["http-tls"] ? "mutual-TLS" : "plaintext"} HTTP/1.1 keep-alive with ${httpChunkBytes}-byte body chunks; no compression or HTTP caching`,
+        httpEdge: Boolean(edgeBin),
+        topology: `loopback; native NATS TCP; ${args["http-tls"] ? "mutual-TLS" : "plaintext"} HTTP/1.1 ${edgeBin ? "via streaming mTLS reverse proxy" : "direct"} keep-alive with ${httpChunkBytes}-byte body chunks; no compression or HTTP caching`,
         setup:
           "Contracts, resources and platform grants prepared before measurement; backend warm; fresh login includes ordinary login/consent and distinct OAuth custody. First-process connect includes lazy SDK initialization, not module parsing; OS caches are not cleared",
         security: args["http-tls"]
-          ? "Trellis production auth; HTTP mutual TLS plus per-request Ed25519 signatures. Channel identity and request authorization are matched; Trellis revocation, authority renewal and brokered per-frame proofs have no HTTP equivalent"
+          ? "Trellis production auth; HTTP mutual TLS plus per-request Ed25519 signatures. Trellis revocation, authority renewal and brokered per-frame proofs have no HTTP equivalent"
           : "Trellis production auth; HTTP unauthenticated lower bound, NOT security equivalent",
-        storage:
-          "Trellis JetStream object storage. HTTP raw: local file, closed but not fsynced; HTTP store: the provider's NATS Object Store; HTTP stream: no storage",
+        storage: directStreams
+          ? "Generated downloads and streaming upload handlers. No object storage in the measured transfers"
+          : "Trellis JetStream object storage. HTTP raw: local file, closed but not fsynced; HTTP store: the provider's NATS Object Store; HTTP stream: no storage",
         telemetry: {
           traces: process.env.OTEL_TRACES_SAMPLER ?? "SDK defaults",
           endpointConfigured: Boolean(process.env.OTEL_EXPORTER_OTLP_ENDPOINT),
@@ -454,6 +476,9 @@ try {
     sessionCounts,
     idleSeconds,
     warmups,
+    directStreams,
+    compareDigest,
+    compareChunks,
     workload:
       lane === "transfer" ||
       lane === "lifecycle" ||
@@ -502,7 +527,7 @@ try {
       }
     });
   }
-  if (lane === "transfer" || lane === "rust") {
+  if (!directStreams && (lane === "transfer" || lane === "rust")) {
     // Finite storage workloads are measurements, not provider startup. In
     // particular, repeated large-object rounds must not consume readiness time.
     const storage = await startWorker(lane === "rust" ? "rust" : "worker.ts", {
@@ -540,6 +565,23 @@ try {
       throw error;
     }
   });
+  let httpUrl = z.url().parse(httpReady.httpUrl);
+  let edgePid: number | undefined;
+  if (edgeBin && httpTlsDir) {
+    const edge = spawnTracked(resolve(edgeBin), [httpTlsDir, httpUrl]);
+    children.push(edge);
+    edge.stderr.pipe(process.stderr, { end: false });
+    const lines = createInterface({ input: edge.stdout });
+    try {
+      const ready = await deadline(lines[Symbol.asyncIterator]().next());
+      httpUrl = z
+        .url({ protocol: /^https$/, hostname: /^127\.0\.0\.1$/ })
+        .parse(ready.value);
+      edgePid = positive.parse(edge.pid);
+    } finally {
+      lines.close();
+    }
+  }
   await writeFile(`${output}/phase.txt`, "baseline-idle");
   await new Promise((resolve) =>
     setTimeout(
@@ -557,11 +599,12 @@ try {
     .parse(JSON.parse(resourceRows.at(-1)!));
   await writeFile(
     `${output}/processes.json`,
-    JSON.stringify(
-      currentProcesses.processes.filter(({ role }) =>
+    JSON.stringify([
+      ...currentProcesses.processes.filter(({ role }) =>
         ["provider", "http-provider", "nats", "trellis-server"].includes(role),
       ),
-    ),
+      ...(edgePid ? [{ pid: edgePid, role: "http-edge" }] : []),
+    ]),
   );
   if (lane === "browser") {
     const browser = await chromium.launch({
@@ -859,7 +902,7 @@ try {
       ...options,
       role: "client",
       clientId: apps.Caller.request.id,
-      httpUrl: z.url().parse(httpReady.httpUrl),
+      httpUrl,
       natsUrl: runtime.natsUrl,
       natsCreds: creds,
     });
@@ -897,13 +940,14 @@ try {
     const rows = nativeSamples.parse(
       JSON.parse(await readFile(`${output}/native-samples.json`, "utf8")),
     );
-    rows.push(
-      ...nativeSamples.parse(
-        JSON.parse(
-          await readFile(`${output}/native-store-samples.json`, "utf8"),
+    if (!directStreams)
+      rows.push(
+        ...nativeSamples.parse(
+          JSON.parse(
+            await readFile(`${output}/native-store-samples.json`, "utf8"),
+          ),
         ),
-      ),
-    );
+      );
     const windows = [
       {
         scenario: "rust/all-workloads",
@@ -1008,7 +1052,7 @@ try {
       {
         ...options,
         role: "client",
-        httpUrl: z.url().parse(httpReady.httpUrl),
+        httpUrl,
       },
     );
     const result = await client.exited;
@@ -1092,21 +1136,23 @@ try {
     // Do not charge the later raw reference to the client's after-disconnect
     // observation window; it is a distinct unsigned diagnostic workload.
     await writeFile(`${output}/phase.txt`, "raw-core-nats-diagnostic");
-    const store = z
-      .array(
-        z.object({
-          scenario: z.string(),
-          transport: z.literal("store"),
-          bytes: z.number(),
-          warmup: z.boolean(),
-          startedUnixMs: z.number(),
-          durationMs: z.number(),
-          error: z.string().optional(),
-        }),
-      )
-      .parse(
-        JSON.parse(await readFile(`${output}/store-samples.json`, "utf8")),
-      );
+    const store = directStreams
+      ? []
+      : z
+          .array(
+            z.object({
+              scenario: z.string(),
+              transport: z.literal("store"),
+              bytes: z.number(),
+              warmup: z.boolean(),
+              startedUnixMs: z.number(),
+              durationMs: z.number(),
+              error: z.string().optional(),
+            }),
+          )
+          .parse(
+            JSON.parse(await readFile(`${output}/store-samples.json`, "utf8")),
+          );
     const raw = await rawTransfer({
       connect: runtime.connectNats.bind(runtime),
       sizes,

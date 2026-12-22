@@ -66,6 +66,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         server.nats_servers.clone(),
         server.trust.clone(),
     )
+    .with_health_heartbeat_interval_ms(45_000)
     .with_timeout_ms(timeout_ms);
     let activation = DeviceActivationOptions::new(options, &identity.activation_key_base64url);
     let activation = match provisioning_secret.as_deref() {

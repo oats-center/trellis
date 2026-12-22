@@ -405,28 +405,11 @@ export async function ensureOperationControlLoop(
       // with a half-installed control intake (the barrier flushes after this).
       let liveObservation: OperationLiveObservation | undefined;
       try {
-        liveObservation = await createOperationLiveProvider(
-          rt,
-          ctx,
-          {
-            nc: target.nc,
-            lease: target.lease,
-            retainAuthority: target.retainAuthority,
-          },
-          async (controlMsg) => {
-            const validated = await authenticateOperationMessage(
-              rt,
-              controlMsg,
-              ctx,
-              false,
-              ctx.permissions?.observe,
-              ctx.observeCapabilities ?? [],
-            );
-            const authenticated = validated.take();
-            if (isErr(authenticated)) return undefined;
-            return authenticated.caller;
-          },
-        );
+        liveObservation = await createOperationLiveProvider(rt, ctx, {
+          nc: target.nc,
+          lease: target.lease,
+          retainAuthority: target.retainAuthority,
+        });
       } catch (error) {
         // A generation-owned candidate must not activate with a half-built
         // observation provider. Retire the already-created control subscription

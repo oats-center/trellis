@@ -1,6 +1,7 @@
 //! Revision-pinned native authority over current deployment materialization.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::Value;
 use sqlx::PgConnection;
@@ -22,7 +23,8 @@ pub(super) struct NativeInstanceProjection {
     pub principal_id: String,
     /// Compiled only when a pinned revision was compared with its replacement.
     pub graph: Option<Arc<PackageGraph>>,
-    pub evidence: String,
+    pub revision: i64,
+    pub evidence_digest: String,
     pub resources: Value,
     pub required: Vec<String>,
     pub optional: Vec<String>,
@@ -30,13 +32,52 @@ pub(super) struct NativeInstanceProjection {
 }
 
 impl NativeInstanceProjection {
-    /// The installed revision's package graph.
-    pub(super) fn graph(&self) -> Result<Arc<PackageGraph>, AuthError> {
-        match &self.graph {
-            Some(graph) => Ok(Arc::clone(graph)),
-            None => trellis_idl::compile_evidence(decode(&self.evidence)?)
-                .map_err(|error| AuthError::Invalid(error.to_string())),
+    /// Reuse only immutable IDL content. The transaction still selects the
+    /// installed revision and evaluates live bindings, policy and grants.
+    pub(super) async fn graph(
+        &self,
+        conn: &mut PgConnection,
+    ) -> Result<Arc<PackageGraph>, AuthError> {
+        if let Some(graph) = &self.graph {
+            return Ok(Arc::clone(graph));
         }
+        // Index the IDL compiler's bounded cache by the digest of the entire
+        // canonical evidence, without extending the lifetime of any graph.
+        static GRAPHS: Mutex<VecDeque<(String, Weak<PackageGraph>)>> = Mutex::new(VecDeque::new());
+        if let Some(graph) = GRAPHS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(digest, _)| digest == &self.evidence_digest)
+            .and_then(|(_, graph)| graph.upgrade())
+        {
+            return Ok(graph);
+        }
+        let evidence: String = sqlx::query_scalar(
+            "SELECT projection_json FROM trellis_platform.installed_participants \
+             WHERE tenant_id = $1 AND participant_id = $2 AND revision = $3 AND evidence_digest = $4"
+        )
+        .bind(&self.tenant_id)
+        .bind(&self.participant_id)
+        .bind(self.revision)
+        .bind(&self.evidence_digest)
+        .fetch_optional(conn)
+        .await?
+        .ok_or(AuthError::Denied)?;
+        if super::postgres::text_digest(&evidence) != self.evidence_digest {
+            return Err(AuthError::Unavailable);
+        }
+        let graph = trellis_idl::compile_evidence(decode(&evidence)?)
+            .map_err(|error| AuthError::Invalid(error.to_string()))?;
+        let mut graphs = GRAPHS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        graphs.retain(|(digest, _)| digest != &self.evidence_digest);
+        if graphs.len() >= 16 {
+            graphs.pop_front();
+        }
+        graphs.push_back((self.evidence_digest.clone(), Arc::downgrade(&graph)));
+        Ok(graph)
     }
 }
 
@@ -55,13 +96,18 @@ pub(super) async fn project_instance(
         String,
         String,
         String,
+        i64,
+        String,
         Option<Value>,
         bool,
     );
+    // Only a revision mismatch needs both package closures for comparison.
     let row: Option<ProjectionRow> = sqlx::query_as(
         "SELECT i.tenant_id, i.deployment_id, d.participant_id, i.principal_id, \
-                p.participant_digest, p.projection_json, c.projection_json, \
-                d.binding_json, i.installed_revision = d.binding_installed_revision \
+                p.participant_digest, \
+                CASE WHEN p.revision <> c.revision THEN p.projection_json ELSE '' END, \
+                CASE WHEN p.revision <> c.revision THEN c.projection_json ELSE '' END, \
+                p.revision, p.evidence_digest, d.binding_json, i.installed_revision = d.binding_installed_revision \
          FROM trellis_platform.instances i \
          JOIN trellis_platform.principals u ON u.principal_id = i.principal_id \
          JOIN trellis_platform.deployments d ON d.deployment_id = i.deployment_id \
@@ -92,6 +138,8 @@ pub(super) async fn project_instance(
         participant_digest,
         pinned,
         current,
+        revision,
+        evidence_digest,
         binding_json,
         is_current,
     ) = row.ok_or(AuthError::Denied)?;
@@ -107,7 +155,8 @@ pub(super) async fn project_instance(
             principal_id,
             participant_digest,
             graph: None,
-            evidence: pinned,
+            revision,
+            evidence_digest,
             resources: binding.resource_commitments,
             required: binding.required_capabilities,
             optional: binding.optional_capabilities,
@@ -200,7 +249,7 @@ pub(super) async fn project_instance(
                     direction: match identity.kind {
                         ActionKind::Rpc => InteractionDirection::Call,
                         ActionKind::Operation => InteractionDirection::Invoke,
-                        ActionKind::Event => InteractionDirection::Publish,
+                        ActionKind::Event | ActionKind::Broadcast => InteractionDirection::Publish,
                         ActionKind::Live => InteractionDirection::Subscribe,
                     },
                 })
@@ -354,7 +403,8 @@ pub(super) async fn project_instance(
         participant_digest,
         principal_id,
         graph: Some(graph),
-        evidence: pinned,
+        revision,
+        evidence_digest,
         resources,
         required,
         optional,

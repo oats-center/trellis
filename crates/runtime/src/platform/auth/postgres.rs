@@ -534,6 +534,7 @@ pub(crate) struct PostgresAuthorizationStore {
     pool: PgPool,
     tenant_id: String,
     shared: Arc<SharedState>,
+    pub(super) transport_catalogs: Arc<super::transport::TransportCatalogs>,
     pub(super) dispatcher: Arc<super::http_dispatch::Dispatcher>,
     pub(super) keys: StorageKeys,
     pub(crate) settings: AuthSettings,
@@ -690,6 +691,7 @@ impl PostgresAuthorizationStore {
             pool,
             tenant_id: DEFAULT_TENANT_ID.to_string(),
             shared,
+            transport_catalogs: Default::default(),
             dispatcher: Arc::new(super::http_dispatch::Dispatcher::new()?),
             keys,
             settings,
@@ -703,6 +705,7 @@ impl PostgresAuthorizationStore {
             pool: self.pool.clone(),
             tenant_id: tenant_id.into(),
             shared: Arc::clone(&self.shared),
+            transport_catalogs: Arc::clone(&self.transport_catalogs),
             dispatcher: self.dispatcher.clone(),
             keys: self.keys.clone(),
             settings: self.settings.clone(),
@@ -1155,12 +1158,18 @@ impl PostgresAuthorizationStore {
         let mut backoff = Backoff::new(Duration::from_millis(5), Duration::from_millis(250));
         let mut log_limit = LogLimit::new(Duration::from_secs(10));
         let mut attempts: u32 = 0;
+        let started = std::time::Instant::now();
 
         let (value, wake, pending_audit) = loop {
             attempts = attempts.saturating_add(1);
-            let mut raw_tx = self.pool.begin().await?;
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
-                .execute(&mut *raw_tx)
+            let retry_elapsed = if attempts > 1 {
+                started.elapsed()
+            } else {
+                Duration::ZERO
+            };
+            let raw_tx = self
+                .pool
+                .begin_with("BEGIN ISOLATION LEVEL SERIALIZABLE")
                 .await?;
             let mut pg_tx = PgTx::<'env>::new(raw_tx);
             let outcome = body(&mut pg_tx).await;
@@ -1168,10 +1177,18 @@ impl PostgresAuthorizationStore {
             match outcome {
                 Ok(value) => match raw_tx.commit().await {
                     Ok(()) => {
+                        tracing::debug!(
+                            op = op_name,
+                            attempts,
+                            elapsed_us = started.elapsed().as_micros() as u64,
+                            retry_us = retry_elapsed.as_micros() as u64,
+                            "platform transaction committed"
+                        );
                         if log_limit.recovered() {
                             tracing::info!(
                                 op = op_name,
                                 attempts,
+                                retry_us = retry_elapsed.as_micros() as u64,
                                 "serializable platform transaction succeeded after retry"
                             );
                         }
@@ -1269,9 +1286,9 @@ impl PostgresAuthorizationStore {
 
         let (result, wake, pending_audit) = loop {
             attempts = attempts.saturating_add(1);
-            let mut raw_tx = self.pool.begin().await?;
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
-                .execute(&mut *raw_tx)
+            let raw_tx = self
+                .pool
+                .begin_with("BEGIN ISOLATION LEVEL SERIALIZABLE")
                 .await?;
             let mut pg_tx = PgTx::<'env>::new(raw_tx);
             let outcome = async {

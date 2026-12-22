@@ -534,7 +534,7 @@ impl<'a> Parser<'a> {
                         return Err(self.error_previous("duplicate hook"));
                     }
                 }
-                kind @ ("rpc" | "operation" | "event" | "live") => {
+                kind @ ("rpc" | "operation" | "event" | "broadcast" | "live") => {
                     api.actions.push(self.action(kind.to_owned())?)
                 }
                 "roles" | "capabilities" => {
@@ -577,7 +577,7 @@ impl<'a> Parser<'a> {
                     self.token(TokenKind::Semi)?;
                     MemberValue::Flag
                 }
-                "pagination" => {
+                "pagination" | "delivery" => {
                     let value = self.ident()?;
                     self.token(TokenKind::Semi)?;
                     MemberValue::Name(value)
@@ -1265,14 +1265,16 @@ impl<'a> Parser<'a> {
             "live" => ("subscribe".to_owned(), "live".to_owned()),
             "publish" | "subscribe" => {
                 let kind = self.ident()?;
-                if kind != "event" {
-                    return Err(self.error_previous("publish/subscribe requires 'event'"));
+                if kind != "event" && kind != "broadcast" {
+                    return Err(
+                        self.error_previous("publish/subscribe requires 'event' or 'broadcast'")
+                    );
                 }
                 (first, kind)
             }
             _ => {
                 return Err(self.error_previous(
-                    "expected rpc, operation, live, publish event, or subscribe event",
+                    "expected rpc, operation, live, publish or subscribe event or broadcast",
                 ))
             }
         };

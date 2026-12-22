@@ -4,9 +4,8 @@ Run from the repository root on Linux. This uses the ordinary production server,
 real NATS/JetStream, generated clients, and the existing testkit for isolated
 provisioning. Execution does **not** build executables.
 
-See [Streaming Transfer performance](TRANSFER_PERFORMANCE.md) for measured
-before/after results, Live latency tradeoffs, and the separately proposed window
-negotiation follow-up.
+See the [Rust and Node benchmark instructions](../../paper/experiments/README.md)
+to compare streaming transfers through an HTTPS reverse proxy.
 
 ```sh
 cargo build --release -p trellis-server -p trellis-cli
@@ -140,17 +139,15 @@ Storage-only measurements run in a finite, separately admitted worker after
 provider readiness. Repeated large-object rounds do not consume the startup
 deadline; a failed storage worker fails the run and leaves its diagnostic logs.
 
-The focused TypeScript Transfer lane also records 30 idle Live first-frame
-probes at a 50 ms offered interval, then runs one upload and one download of the
-largest configured object simultaneously. Both payloads and the persisted
-Operation result are verified. Live probes repeat only while DATA is active
-(after download delivery and upload source supply have started, before download
-EOF and upload Transfer commit). Their durations include client scheduler delay;
-the mixed CPU window covers both complete file workflows plus the probes. Short
-objects may finish before 30 loaded probes fit; counts remain visible and the
-report does not invent tail percentiles. This is Live **opening/first-frame**
-responsiveness, not steady-feed update latency, and is not an HTTP-equivalent or
-native Rust Live measurement. It adds no speed-based pass/fail threshold.
+Both lanes measure Live time to first frame and Echo RPC latency when idle
+and during a simultaneous upload and download of the largest configured size.
+Node waits for both sources to start and uses a persisted upload. Rust waits
+200 ms and uses a staged upload. Each probe series runs sequentially on a
+50 ms schedule, up to 30 attempts. Loaded probes can start while either
+direction remains active. The timer includes any late start, including time
+waiting for an earlier probe to finish. Subtract each sample's
+`schedulerDelayMs` from its `durationMs` before summarizing to measure time
+from actual start. These probes measure opening a new Live observation.
 
 Raw NATS additionally compares the same 64 KiB payloads with 16 versus 64
 outstanding frames under the same 4 MiB byte cap. This separates frame-count
@@ -224,7 +221,39 @@ verification; first payload byte and setup are reported separately for
 downloads. Image-sized objects use binary payloads; image decoding and rendering
 are not measured.
 
-### HTTP transfer modes and matched security
+### Isolating direct streams
+
+Add `--direct-streams` to `--lane=transfer` or `--lane=rust` to restrict the
+transfer comparison to generated downloads and uploads into hashing handlers.
+This skips object population, storage measurements, raw HTTP file I/O and
+mixed workloads. The raw NATS diagnostic still runs separately. Each HTTP
+upload streams a single PUT over one HTTP/1.1 connection. Keep-alive permits
+reuse between requests. Neither client stripes the body across connections.
+
+Pass `--compare-digest` with `--direct-streams` to alternate two handlers on
+the same installation. Both consume the entire upload. `upload-stream`
+independently hashes the bytes in the handler. `upload-stream-verified` counts
+them, checks the count against the committed metadata and returns the runtime's
+verified digest. The caller compares the result against an independently
+computed source digest. Only the first handler independently detects a
+same-length change between runtime verification and the handler.
+
+For Rust, `--lane=rust --direct-streams --compare-chunks` includes the digest
+comparison and adds `upload-stream-chunks`. This handler takes ownership of
+each verified chunk. Compare it with `upload-stream-verified`, which reads
+through `AsyncRead`. Both count the bytes and return the committed digest.
+Their order alternates on successive trials.
+
+For a routed baseline, build the [loopback Go edge](../../paper/experiments/platform/edge/main.go)
+with Go 1.24 or newer and pass `--http-edge=/path/to/edge` with
+`--http-tls --direct-streams`. It streams one HTTP/1.1 request to a fixed origin
+with mutual TLS on both legs. The origin still verifies the original request
+signature. The caller checks the returned digest or downloaded body as before.
+The proxy reuses the fixture's TLS identities. It has no policy or discovery
+service. Workload windows report its CPU under `http-edge` and include that
+process in the HTTP server total.
+
+### HTTP transfer modes and security
 
 Both HTTP servers (Node `node:http`/`node:https` and Rust axum/hyper) serve
 three transfer modes, so each Trellis workload has an HTTP counterpart with the
@@ -241,7 +270,13 @@ store through the ordinary service store API; it mounts no handlers. Uploads
 report two boundaries: **verified** (receiver checked size and digest) and
 **durable** (required write completed). Trellis `upload-staged` completes at
 the staged commit; `upload-persisted` additionally copies into the service
-store and re-reads it.
+store and re-reads it. After completion, both providers emit a JSON line
+with `event` set to `persisted-upload` in `provider-<index>.stdout.log`.
+`copyMs` covers opening the staged body and writing the service object.
+`readBackMs` covers opening and independently hashing that object. These
+provider intervals exclude Operation completion. Compare them with the
+caller's commit-to-completion time without assuming the clocks are aligned.
+Exclude warmups and the Node mixed run when summarizing isolated uploads.
 
 `--http-chunk=<bytes>` (default 65536) sets one body chunk policy for both
 languages' clients and servers. `--http-tls` generates an ephemeral CA, server
@@ -286,50 +321,3 @@ infrastructure state for diagnosis. Preserved workdirs contain credentials and
 must not be published. Setup always registers contract/resource evidence and
 consent policy before timing; backend and OS caches are warm. Workload logs and
 telemetry can affect results, so keep telemetry settings matched across runs.
-
-## Generated input-schema setup
-
-Generated Rust SDKs embed each RPC's input JSON Schema as a string literal, and
-`Router::register_rpc` parses and compiles that schema once when the handler is
-registered. Requests reuse the compiled validator. This was measured on
-2026-11-18 (revision `fc15ec7f`) to decide whether to cache validators by
-schema or share identical literals during generation. Neither change was made.
-
-The measured SDK is the `performance-trellis` crate that `cargo xtask install`
-generates here. It includes the built-in Trellis APIs, so it holds 151 RPC
-descriptors, 111 of them from `trellis.auth`. That is more RPCs than one
-realistic service registers. A throwaway release-build program registered all
-151 on a fresh `Router` with no-op handlers, and separately compiled the same
-151 literals with the router's `jsonschema` options (Draft 2019-09). The host
-was a 32-core Xeon Gold 6426Y under unrelated load (load average about 37), so
-best-of-20 is the figure to use. Medians under that load were roughly 2.5x
-higher.
-
-| Measurement (151 RPCs)                             | Result             |
-| -------------------------------------------------- | ------------------ |
-| First registration in a fresh process (best of 20) | 16.0 ms            |
-| Schema parse and compile alone, fresh process      | 12.7 ms            |
-| Registration, warm (median of 30)                  | 7.3 ms             |
-| Schema compile, warm (median of 30)                | 6.6 ms (parse 0.4) |
-| Compile of the 118 distinct schemas only, warm     | 5.5 ms             |
-| Largest schema (2,420 B), compile                  | 113 µs             |
-
-Compilation is most of registration, but registering every RPC costs 13 to
-16 ms even at this size. A service with a few dozen RPCs spends about 3 ms.
-A cache keyed by schema would skip the 33 repeated compiles, which saves about
-1 ms in this SDK. That is below the 50 ms threshold that would justify caching.
-
-Validating one request against an already compiled schema took 54 ns for the
-benchmark's `Value` input and 118 ns for `Auth.Apis.List`'s page request with a
-cursor and search term. Parsing the same payload from bytes took 100 ns and
-310 ns. Validation is cheaper than decoding the request.
-
-The 151 input-schema literals total 106 KB of the 1.26 MB generated source.
-There are 118 distinct literals (90 KB), so 16 KB are exact repeats. The most
-repeated is the shared auth page-request schema, which appears 11 times. The
-compiler already merges identical string constants. A release binary that
-registers all 151 RPCs contains each distinct schema exactly once: 90 KB of a
-9.5 MB stripped binary (about 1%), with zero bytes of repeats. The rlib also
-contains 90 KB. Sharing a static per resolved input type during generation
-would make the generated source 16 KB smaller and leave the binary the same
-size.

@@ -41,8 +41,9 @@ use self::store::{HeartbeatIdentity, ProjectionCommit};
 
 pub(crate) const HEALTH_STREAM: &str = "TRELLIS_HEALTH";
 pub(crate) const HEALTH_SUBJECT: &str = Heartbeat::SUBJECT;
+pub(crate) const HEALTH_STATUS_SUBJECT: &str = HealthStatusChangedEvent::SUBJECT;
 const INVALIDATION_PREFIX: &str = "health.v1.invalidation";
-pub(crate) const DEFAULT_TRANSPORT_RETENTION_HOURS: u64 = 24;
+pub(crate) const DEFAULT_TRANSPORT_RETENTION_HOURS: u32 = 7 * 24;
 const DEFAULT_HISTORY_RETENTION_DAYS: i64 = 30;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -511,15 +512,13 @@ async fn run_owner(
         .map_err(|error| RuntimeError::Health(error.to_string()))?;
     let durable = format!("health-projector-{}", config.projection_id).to_lowercase();
     let consumer = stream
-        .get_or_create_consumer(
-            &durable,
-            consumer::pull::Config {
-                durable_name: Some(durable.clone()),
-                filter_subject: HEALTH_SUBJECT.to_string(),
-                ack_policy: consumer::AckPolicy::Explicit,
-                ..Default::default()
-            },
-        )
+        // The checkpoint tracks the stream's sequence, including the
+        // collector's own notifications. Preserve the durable on upgrade.
+        .create_consumer(consumer::pull::Config {
+            durable_name: Some(durable),
+            ack_policy: consumer::AckPolicy::Explicit,
+            ..Default::default()
+        })
         .await
         .map_err(|error| RuntimeError::Health(error.to_string()))?;
     let mut messages = consumer
@@ -600,6 +599,17 @@ async fn project_message(
         RuntimeError::Health("health message timestamp is out of range".to_string())
     })?;
     let stream_sequence = info.stream_sequence;
+    if message.subject.as_str() == HealthStatusChangedEvent::SUBJECT {
+        // The outbox produced this notification from a committed transition.
+        // Never use its body to change participant state or renew a deadline.
+        if let Err(error) = store.settle_non_sample(stream_sequence, None).await {
+            return redeliver(message, stream_sequence, error).await;
+        }
+        return message
+            .ack()
+            .await
+            .map_err(|error| RuntimeError::Health(error.to_string()));
+    }
     let original = trellis_protocol::OriginalEventPublication {
         published_at: info
             .published
@@ -678,11 +688,9 @@ async fn project_message(
         Ok(value) => value,
         Err(reason) => {
             if let Err(error) = store
-                .record_rejection(
+                .settle_non_sample(
                     stream_sequence,
-                    message.subject.as_str(),
-                    observed_at_ns,
-                    &reason,
+                    Some((message.subject.as_str(), observed_at_ns, &reason)),
                 )
                 .await
             {

@@ -598,8 +598,17 @@ pub(crate) async fn start(context: &RuntimeContext) -> Result<SubsystemHandle, R
                                     })
                                 };
                                 let body = &effect.payload["event"];
+                                // A pending pre-upgrade effect has no signature yet. Keep
+                                // its action ID, predecessor fence, event ID and time.
+                                // Restore checks the route against the stored descriptor.
+                                let mut subject = text(&effect.payload, "subject")?;
+                                if let Some(path) =
+                                    subject.strip_prefix("events.v1.dHJlbGxpcy5hdXRoQHYx.")
+                                {
+                                    subject = format!("auth.v1.dHJlbGxpcy5hdXRoQHYx.{path}");
+                                }
                                 let event = trellis_rs::client::PreparedTrellisEvent::restore(
-                                    text(&effect.payload, "subject")?,
+                                    subject,
                                     serde_json::to_vec(body)?.into(),
                                     text(&effect.payload, "descriptor")?,
                                     text(body, "eventId")?,

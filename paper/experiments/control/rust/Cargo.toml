@@ -1,0 +1,99 @@
+[package]
+name = "trellis-signed-control"
+version = "0.0.0"
+edition = "2021"
+publish = false
+default-run = "trellis-signed-control"
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+async-nats = "0.53"
+base64 = "0.23"
+ed25519-dalek = "3"
+futures-util = "0.3"
+getrandom = { version = "0.4", features = ["std"] }
+hex = "0.4"
+nix = { version = "0.31", features = ["resource", "time", "process"] }
+prost = "0.14"
+rcgen = "0.14"
+trellis-protocol = { path = "../../../../crates/protocol" }
+runtime-trellis = { path = "../../../../integration/fixtures/runtime/crates/runtime-trellis" }
+rustix = { version = "1", features = ["time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "io-util", "io-std", "process", "sync"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.14", features = ["tls-ring"] }
+tonic-prost = "0.14"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+trellis-rs = { path = "../../../../crates/trellis" }
+trellis-testkit = { path = "../../../../crates/trellis-testkit" }
+
+[build-dependencies]
+cc = "1"
+prost-build = "0.14"
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14"
+
+[patch.crates-io]
+trellis-rs = { path = "../../../../crates/trellis" }
+trellis-protocol = { path = "../../../../crates/protocol" }
+trellis-models = { path = "../../../../crates/models" }
+
+[[bin]]
+name = "survey-telemetry"
+path = "../../platform/telemetry.rs"
+required-features = ["platform"]
+
+[features]
+platform = ["dep:axum", "dep:reqwest", "dep:rumqttc"]
+retention = ["dep:trellis-events-runtime", "dep:sqlx"]
+
+[dependencies.axum]
+version = "0.8"
+optional = true
+
+[dependencies.reqwest]
+version = "0.13"
+default-features = false
+features = ["json"]
+optional = true
+
+[dependencies.rumqttc]
+version = "0.25"
+default-features = false
+features = ["use-rustls-no-provider"]
+optional = true
+
+
+[[bin]]
+name = "survey-link"
+path = "../../platform/link.rs"
+
+[[bin]]
+name = "survey-delivery"
+path = "../../platform/delivery.rs"
+
+[[bin]]
+name = "survey-observers"
+path = "../../platform/observers.rs"
+
+[dependencies.trellis-events-runtime]
+path = "../../../../crates/events-runtime"
+optional = true
+
+[dependencies.sqlx]
+version = "0.9.1"
+default-features = false
+features = ["postgres", "runtime-tokio"]
+optional = true
+
+[[bin]]
+name = "survey-retention"
+path = "../../platform/retention.rs"
+required-features = ["retention"]

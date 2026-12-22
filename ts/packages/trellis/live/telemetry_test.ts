@@ -52,6 +52,7 @@ const capture = startCapture();
 after(() => capture.shutdown());
 
 test("prepared failure records one live end", async () => {
+  await capture.flush();
   const beforeLiveEnds = capture.total("trellis.live.ends");
   const owner = new LiveTelemetryOwner("standalone", "consumer");
   owner.prepared();
@@ -120,4 +121,37 @@ test("cleanup pending is a paired gauge with the live session", async () => {
     }),
     pending - 1,
   );
+});
+
+test("repeated observations keep DATA, control and peer byte counts separate", async () => {
+  const provider = new LiveTelemetryOwner("standalone", "provider");
+  const consumer = new LiveTelemetryOwner("standalone", "consumer");
+  const sent = {
+    "trellis.side": "provider",
+    "trellis.class": "data",
+    "trellis.direction": "send",
+  };
+  const before = capture.total("trellis.live.frames", sent);
+  provider.frame("data", "send");
+  consumer.frame("data", "receive");
+  provider.frame("control", "send");
+  provider.frame("data", "send");
+  provider.buffered(160);
+  consumer.buffered(250);
+  provider.buffered(-160);
+  await capture.flush();
+  assert.equal(capture.total("trellis.live.frames", sent) - before, 2);
+  assert.equal(
+    capture.total("trellis.live.buffered.bytes", {
+      "trellis.side": "provider",
+    }),
+    0,
+  );
+  assert.equal(
+    capture.total("trellis.live.buffered.bytes", {
+      "trellis.side": "consumer",
+    }),
+    250,
+  );
+  consumer.buffered(-250);
 });

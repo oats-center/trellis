@@ -113,7 +113,7 @@ async function startTsProvider(
     for (const wake of state.waiters.splice(0)) wake();
     return Result.ok(status(state));
   });
-  await service.handleWatch(async ({ input, emit, signal }) => {
+  await service.handleWatch(async ({ input, emitReady, signal }) => {
     const state = stateOf(input.runId, input.streamId);
     state.starts += 1;
     state.active += 1;
@@ -123,16 +123,19 @@ async function startTsProvider(
       while (true) {
         if (signal.aborted) return;
         if (next <= state.through) {
-          await emit({
-            runId: input.runId,
-            streamId: input.streamId,
-            sourceGeneration: generation,
-            index: next,
-            payload: new Uint8Array(state.payloadBytes),
-            padding: "p".repeat(state.paddingBytes),
-          }).orThrow();
-          state.emitted += 1;
-          next += 1n;
+          const count = Math.min(4, Number(state.through - next + 1n));
+          await emitReady(
+            Array.from({ length: count }, (_, i) => ({
+              runId: input.runId,
+              streamId: input.streamId,
+              sourceGeneration: generation,
+              index: next + BigInt(i),
+              payload: new Uint8Array(state.payloadBytes),
+              padding: "p".repeat(state.paddingBytes),
+            })),
+          ).orThrow();
+          state.emitted += count;
+          next += BigInt(count);
           continue;
         }
         if (state.finish) return;
@@ -367,7 +370,24 @@ test("V3 TypeScript caller drives Rust liveprobe provider", async () => {
           },
           { timeoutMs: 120_000 },
         );
-        await runProbeScenario(runtime, caller);
+        // Observe the real Rust wire so a fallback to one proof per reading
+        // cannot silently lose this interoperability coverage.
+        const observer = await runtime.connectNats();
+        let grouped = 0;
+        const traffic = observer.subscribe("live.v1.data.>", {
+          callback(error, message) {
+            if (error) throw error;
+            if (message.data[0] === 0x47) grouped += message.data[9];
+          },
+        });
+        try {
+          await observer.flush();
+          await runProbeScenario(runtime, caller);
+          await observer.flush();
+          assert(grouped > 0, "received grouped readings from Rust");
+        } finally {
+          traffic.unsubscribe();
+        }
       } finally {
         await caller.connection.close();
       }
@@ -509,9 +529,55 @@ test("V3 Rust caller drives TypeScript liveprobe provider", async () => {
         },
         { timeoutMs: 120_000 },
       );
+      const observer = await runtime.connectNats();
+      const own = new Set<string>();
+      let forged = 0;
+      // The Rust caller keeps the quiet Watch open while consuming the busy one.
+      // Accepting either publication would report a gap on a healthy Watch.
+      const subjects = new Set<string>();
+      let injected = false;
+      observer.subscribe("live.v1.data.>", {
+        callback(error, message) {
+          if (error) throw error;
+          subjects.add(message.subject);
+          if (injected || message.data[0] !== 0x47) return;
+          const other = [...subjects].find(
+            (subject) => subject !== message.subject,
+          );
+          const packet = Buffer.from(message.data);
+          if (!other || packet.readBigUInt64BE(1) < 2n) return;
+          injected = true;
+          observer.publish(other, message.data);
+          packet.writeBigUInt64BE(4096n, 1);
+          observer.publish(message.subject, packet);
+        },
+      });
+      // Replay each genuine credit and send copies with another cursor or
+      // signature. Only the caller's own signed cursors may move the window.
+      observer.subscribe("live.v1.route.>", {
+        callback(error, message) {
+          if (error) throw error;
+          if (message.data[0] !== 0x43) return;
+          const credit = Buffer.from(message.data);
+          const key = credit.toString("base64");
+          if (own.delete(key)) return;
+          assert(!message.reply, "credit requests no answer");
+          for (const byte of [undefined, 16, credit.length - 1]) {
+            const copy = Buffer.from(credit);
+            if (byte !== undefined) copy[byte] ^= 1;
+            own.add(copy.toString("base64"));
+            observer.publish(message.subject, copy);
+          }
+          forged += 2;
+        },
+      });
+      await observer.flush();
       assertProbeSummary(
         await runRustLiveProbeCaller(runtime, "v3-rust-ts-caller"),
       );
+      await observer.flush();
+      assert(injected);
+      assert(forged > 0, "the caller sent credit");
     } finally {
       await installer.connection.close();
       await provider.stop();
@@ -581,7 +647,7 @@ test("a caller stalled past a re-sent challenge keeps its Feed's credit flowing"
       );
       // Block this process, the TypeScript caller included, as a starved
       // caller is blocked: the provider's challenge then arrives again after
-      // it is answered. Every frame past the provider's 64-frame window
+      // it is answered. The burst exceeds the initial window and
       // needs the caller's later consumption credit.
       Atomics.wait(
         new Int32Array(new SharedArrayBuffer(4)),

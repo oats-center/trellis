@@ -113,9 +113,10 @@ if (options.role !== "client") {
     await saveMetrics();
     process.exit(rows.some((row) => row.error) ? 1 : 0);
   }
-  for (const size of options.sizes) {
-    await store.put(String(size), payloadChunks(size)).orThrow();
-  }
+  if (!options.directStreams)
+    for (const size of options.sizes) {
+      await store.put(String(size), payloadChunks(size)).orThrow();
+    }
   await service.handleEcho(({ input }) => ok(input));
   await service.handlePutRecord(async ({ input }) => {
     await service.kv.records.put(input.value, input).orThrow();
@@ -146,15 +147,26 @@ if (options.role !== "client") {
     if (!transfer) {
       throw new Error("Upload arrived without its supported transfer");
     }
+    const started = performance.now();
     const body = await transfer.stream().orThrow();
     await store.put(`upload-${input.value}`, body).orThrow();
+    const copied = performance.now();
     const stored = await store.get(`upload-${input.value}`).orThrow();
     if (!stored) throw new Error("Persisted upload is missing");
-    return await op
-      .complete({
-        value: (await streamDigest(await stored.stream().orThrow())).digest,
-      })
-      .orThrow();
+    const { size, digest } = await streamDigest(
+      await stored.stream().orThrow(),
+    );
+    const verified = performance.now();
+    const outcome = await op.complete({ value: digest }).orThrow();
+    console.log(
+      JSON.stringify({
+        event: "persisted-upload",
+        bytes: size,
+        copyMs: copied - started,
+        readBackMs: verified - copied,
+      }),
+    );
+    return outcome;
   });
   // Stream-to-store: the staged commit is the only durable write; complete
   // with the runtime-verified digest instead of copying and re-reading.
@@ -175,6 +187,17 @@ if (options.role !== "client") {
   await service.handleUploadStream(async ({ input, op, transfer }) => {
     if (!transfer) throw new Error("Stream upload arrived without a transfer");
     const stream = await transfer.stream().orThrow();
+    if (input.value.startsWith("verified:")) {
+      let consumed = 0;
+      for await (const chunk of stream) consumed += chunk.length;
+      const info = await transfer.completed().orThrow();
+      const encoded = info.digest?.replace(/^SHA-256=/, "");
+      if (consumed !== info.size || !encoded)
+        throw new Error("Incomplete verified stream");
+      return await op
+        .complete({ value: Buffer.from(encoded, "base64url").toString("hex") })
+        .orThrow();
+    }
     const hash = createHash("sha256");
     if (input.value.startsWith("store:")) {
       await store
@@ -1308,6 +1331,8 @@ if (options.role !== "client") {
             : (["trellis", "http"] as const)) {
             if (transport === "trellis") {
               for (const scenario of ["download", "download-stream"] as const) {
+                if (options.directStreams && scenario !== "download-stream")
+                  continue;
                 await measure(
                   scenario,
                   "trellis",
@@ -1347,12 +1372,18 @@ if (options.role !== "client") {
                   index < 0,
                 );
               }
-              for (const scenario of [
-                "upload-persisted",
-                "upload-staged",
-                "upload-stream",
-                "upload-stream-store",
-              ] as const) {
+              const uploads = options.directStreams
+                ? options.compareDigest
+                  ? ["upload-stream", "upload-stream-verified"]
+                  : ["upload-stream"]
+                : [
+                    "upload-persisted",
+                    "upload-staged",
+                    "upload-stream",
+                    "upload-stream-store",
+                  ];
+              if (options.compareDigest && index % 2) uploads.reverse();
+              for (const scenario of uploads) {
                 await measure(
                   scenario,
                   "trellis",
@@ -1368,14 +1399,16 @@ if (options.role !== "client") {
                         ? client.uploadStaged({ value: String(size) })
                         : scenario === "upload-stream"
                           ? client.uploadStream({ value: String(size) })
-                          : scenario === "upload-stream-store"
-                            ? client.uploadStream({ value: `store:${size}` })
-                            : client.upload({ value: String(size) })
+                          : scenario === "upload-stream-verified"
+                            ? client.uploadStream({ value: `verified:${size}` })
+                            : scenario === "upload-stream-store"
+                              ? client.uploadStream({ value: `store:${size}` })
+                              : client.upload({ value: String(size) })
                     )
                       .transfer(body)
                       .start()
                       .orThrow();
-                    // Authenticated commit: verified and durably staged.
+                    // Stream commit confirms verified delivery. Staged commit includes storage.
                     const committedMs = performance.now() - started;
                     const result = await operation.wait().orThrow();
                     if (
@@ -1400,7 +1433,8 @@ if (options.role !== "client") {
                       payloadSuppliedMs,
                       committedMs,
                       verifiedMs: committedMs,
-                      ...(scenario === "upload-stream"
+                      ...(scenario === "upload-stream" ||
+                      scenario === "upload-stream-verified"
                         ? {}
                         : {
                             durableMs:
@@ -1418,6 +1452,7 @@ if (options.role !== "client") {
               continue;
             }
             for (const mode of HTTP_MODES) {
+              if (options.directStreams && mode !== "stream") continue;
               await measure(
                 `download-${mode}`,
                 "http",
@@ -1559,7 +1594,11 @@ if (options.role !== "client") {
           }
         }
       }
-      if (options.workload === "transfer" && options.sizes.length) {
+      if (
+        !options.directStreams &&
+        options.workload === "transfer" &&
+        options.sizes.length
+      ) {
         // Responsiveness probes: Live first frame, or an Echo RPC round trip.
         const probeLive = async (
           scenario: string,

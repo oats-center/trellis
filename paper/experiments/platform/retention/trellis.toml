@@ -1,0 +1,12 @@
+[package]
+name = "history-study"
+version = "0.100.0"
+
+[sources]
+study = "contract.trellis"
+
+[generate.typescript]
+output = "generated"
+
+[dependencies]
+trellis = { package = "trellis", path = "../../../../crates/builtin-contracts" }

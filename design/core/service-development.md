@@ -66,6 +66,12 @@ least once. Use Jobs for private queued work. Consumer concurrency is local per
 process; retry and Events DLQ behavior are runtime-managed. Live observations
 are transient and owner-cancelled, not durable replay.
 
+Each durable Events worker alternates between originals and targeted replay
+while both have work. It checks the alternate cursor for pending or unacknowledged
+deliveries before waiting there. An idle worker waits on originals for up to
+one second before checking replay again. A worker holds only one pull at a time
+and keeps its transport generation through handling and settlement.
+
 Expected domain failures use generated Result-style errors. Preserve request
 correlation, cancellation, timeout, and orderly stop/wait behavior.
 

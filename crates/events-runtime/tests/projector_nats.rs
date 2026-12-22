@@ -4,6 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use trellis_rs::__internal::{FromProviderNats as _, RuntimeOwner as _};
 
+use runtime_trellis::apis::runtime_trellis_events_v1::events::Alpha;
+use runtime_trellis::participants::{
+    runtime_trellis_event_client, runtime_trellis_event_service_both,
+};
+use runtime_trellis::types::Sample;
 use trellis_events_runtime::{
     migrate, start_events_projector, EventVerifier, EventsRuntime, EventsStore,
     VerifiedEventPublisher, DEFAULT_TENANT_ID,
@@ -11,10 +16,7 @@ use trellis_events_runtime::{
 use trellis_local_postgres::test_harness::TestPostgres;
 use trellis_rs::client::{PreparedTrellisEvent, ServiceConnectWithContractOptions, TrellisClient};
 use trellis_rs::service::EventVerificationFailure;
-use trellis_runtime_apis::apis::trellis_health_v1::events::StatusChanged;
-use trellis_runtime_apis::participants::{
-    trellis_events_runtime as events_participant, trellis_health_runtime,
-};
+use trellis_runtime_apis::participants::trellis_events_runtime as events_participant;
 use trellis_runtime_apis::types::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -23,8 +25,14 @@ async fn signed_projection_preserves_order_and_durable_retention_gaps() {
         .start()
         .await
         .unwrap();
+    runtime
+        .register_service::<runtime_trellis_event_service_both::Participant>("projector provider")
+        .await
+        .unwrap();
     let publisher_identity = runtime
-        .register_service_sharing_apis::<trellis_health_runtime::Participant>("projector publisher")
+        .register_service_sharing_apis::<runtime_trellis_event_client::Participant>(
+            "projector publisher",
+        )
         .await
         .unwrap();
     let receiver_identity = runtime
@@ -204,42 +212,25 @@ async fn signed_projection_preserves_order_and_durable_retention_gaps() {
     });
 
     let prepare = || {
-        let now = time::OffsetDateTime::now_utc()
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap();
-        trellis_rs::client::prepare_event::<StatusChanged>(&HealthStatusChangedEvent {
-            changed_at: now.clone(),
-            last_seen_at: now.clone(),
-            header: HealthStatusChangedEventHeader {
-                id: HealthStatusChangedEventHeaderId(
-                    trellis_protocol::model::IdKind::Event.generate(),
-                ),
-                time: now,
-                extra: Default::default(),
-            },
-            participant: HealthStatusChangedEventParticipant {
-                contract_id: publisher_identity.participant_id().into(),
-                deployment_id: publisher_identity.deployment_id().into(),
-                instance_id: publisher_identity.instance_id().into(),
-                kind: HealthStatusChangedEventParticipantKind::Service,
-                name: publisher_identity.name().into(),
-                extra: Default::default(),
-            },
-            previous_status: HealthStatusChangedEventPreviousStatus::Healthy,
-            reported_status: HealthStatusChangedEventReportedStatus::Healthy,
-            status: HealthStatusChangedEventStatus::Healthy,
-            reason: "projection acceptance".into(),
-            summary: None,
+        trellis_rs::client::prepare_event::<Alpha>(&Sample {
+            site: "projector".into(),
+            value: "signed".into(),
             extra: Default::default(),
         })
         .unwrap()
     };
+    let event_runtime = EventsRuntime::from_nats(observer.clone());
     let wait_for_event = |store: EventsStore, event: &PreparedTrellisEvent| {
+        let runtime = event_runtime.clone();
         let id = event.event_id().to_owned();
         async move {
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
-                    if let Some(row) = store.inspect_event(Some(&id), None).await.unwrap() {
+                    if let Some(row) = store
+                        .inspect_event(&runtime, Some(&id), None)
+                        .await
+                        .unwrap()
+                    {
                         break row["event"]["row"].clone();
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
@@ -249,7 +240,6 @@ async fn signed_projection_preserves_order_and_durable_retention_gaps() {
             .expect("signed event must project through real historical authorization")
         }
     };
-    let event_runtime = EventsRuntime::from_nats(observer.clone());
     let projector = start_events_projector(event_runtime.clone(), store.clone(), verify.clone())
         .await
         .unwrap();
@@ -326,16 +316,16 @@ async fn signed_projection_preserves_order_and_durable_retention_gaps() {
     let replayed = wait_for_event(reopened.clone(), &retained).await;
     assert_eq!(replayed["verificationStatus"], "verified");
     assert!(reopened
-        .inspect_event(Some(discarded.event_id()), None)
+        .inspect_event(&event_runtime, Some(discarded.event_id()), None)
         .await
         .unwrap()
         .is_none());
     assert_eq!(reopened.diagnostics().await.unwrap()["gapDetected"], true);
     assert!(reopened
-        .inspect_event(Some(first_event.event_id()), None)
+        .inspect_event(&event_runtime, Some(first_event.event_id()), None)
         .await
         .unwrap()
-        .is_some());
+        .is_none());
     projector.stop().await;
     drop(reopened);
     assert_eq!(
@@ -352,7 +342,7 @@ async fn signed_projection_preserves_order_and_durable_retention_gaps() {
     let rebuilt = EventsStore::open(pg.pool().clone(), "rebuilt")
         .await
         .unwrap();
-    let projector = start_events_projector(event_runtime, rebuilt.clone(), verify.clone())
+    let projector = start_events_projector(event_runtime.clone(), rebuilt.clone(), verify.clone())
         .await
         .unwrap();
     let rebuilt_event = wait_for_event(rebuilt.clone(), &retained).await;

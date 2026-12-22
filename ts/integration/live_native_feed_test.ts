@@ -3,6 +3,7 @@ import { TrellisService } from "@oatscenter/trellis/service";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { createInterface } from "node:readline";
 import { TextDecoderStream } from "node:stream/web";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -197,7 +198,7 @@ test("NX03 empty finite Watch completes with no frames", async () => {
   });
 });
 
-test("L2 TypeScript caller receives rust Watch over live open", async () => {
+test("L2 TypeScript reads ordered, latest, keyed and best-effort Rust observations", async () => {
   await withTrellisRuntime(async (runtime) => {
     const identity = await runtime.registerService({
       name: "rust",
@@ -257,6 +258,48 @@ test("L2 TypeScript caller receives rust Watch over live open", async () => {
         `unexpected first frame: ${JSON.stringify(first)}`,
       );
       await iterator.return?.();
+      const lines = createInterface({ input: providerProcess.stdout });
+      let exhausted = 0;
+      lines.on("line", (line) => {
+        if (line === "survey samples exhausted") exhausted++;
+      });
+      for (const method of ["latest", "preview"] as const) {
+        const subscription = await client[method]({}).orThrow();
+        const reader = subscription[Symbol.asyncIterator]();
+        const first = Number((await reader.next()).value?.value);
+        if (method === "preview") assert.equal(first, 0);
+        else assert(first >= 0 && first < 255);
+        // Wait for the Rust source to finish with just one value consumed.
+        await runtime.waitFor(() => exhausted === 1, { timeoutMs: 10000 });
+        exhausted = 0;
+        const items = [first];
+        for await (const item of subscription) items.push(Number(item.value));
+        assert(items.length < 256);
+        assert(items.every((item, i) => i === 0 || item > items[i - 1]!));
+        if (method === "latest") assert.equal(items.at(-1), 255);
+        else assert(items.at(-1)! < 255);
+      }
+      const fleet = await client.fleet({}).orThrow();
+      const firstFix = await fleet[Symbol.asyncIterator]().next();
+      assert(!firstFix.done);
+      // The Rust source finishes while only one reading has been taken.
+      await runtime.waitFor(() => exhausted === 1, { timeoutMs: 10000 });
+      const fixes = new Map([
+        [firstFix.value.vehicle, Number(firstFix.value.value)],
+      ]);
+      for await (const { vehicle, value } of fleet) {
+        assert(Number(value) > (fixes.get(vehicle) ?? -1));
+        fixes.set(vehicle, Number(value));
+      }
+      assert.deepEqual(
+        fixes,
+        new Map([
+          ["parked", 40],
+          ["west", 254],
+          ["east", 255],
+        ]),
+      );
+      lines.close();
     } finally {
       if (!exited && providerProcess.pid !== undefined)
         process.kill(-providerProcess.pid, "SIGTERM");

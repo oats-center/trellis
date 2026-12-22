@@ -5,6 +5,7 @@
 pub mod data_plane;
 pub mod job_key_slot;
 pub mod live_state;
+mod proof;
 pub mod revocation_state;
 pub mod transfer_state;
 
@@ -49,6 +50,12 @@ pub fn normalize_operation_record(record_json: &str) -> Result<String, JsError> 
     let bytes =
         encode_operation_record(&record).map_err(|error| JsError::new(&error.to_string()))?;
     String::from_utf8(bytes[9..].to_vec()).map_err(|error| JsError::new(&error.to_string()))
+}
+
+/// Compute the public selector of the NATS socket being authenticated.
+#[wasm_bindgen]
+pub fn admission_attachment_id(nkey: &str, nonce: &str) -> String {
+    trellis_protocol::admission_attachment_id(nkey, nonce.as_bytes())
 }
 
 /// Sign the native own-admission request with the ephemeral session seed.
@@ -328,9 +335,9 @@ pub fn authorize_catalog_action(
             &input.transport_audience,
         )
         .map_err(|error| JsError::new(&error.to_string()))?;
-    let authorized = catalog
-        .inner
-        .authorizes(authority.authority.signed(), &action);
+    let authorized = authority
+        .authority
+        .has_catalog_grant(&catalog.inner, &action);
     Ok(json!({"ok": true, "authorized": authorized}).to_string())
 }
 
@@ -456,27 +463,7 @@ pub fn transfer_receive_window(available: f64, max_frame_bytes: f64) -> Result<S
 /// signature verification keeps the shared strict rules.
 #[wasm_bindgen]
 pub fn verify_proof_digest(proof: &str, digest: &[u8], public_key: &str) -> Result<(), JsError> {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    let decode = |value: &str, length: usize, field: &str| {
-        URL_SAFE_NO_PAD
-            .decode(value)
-            .ok()
-            .filter(|bytes| bytes.len() == length && URL_SAFE_NO_PAD.encode(bytes) == value)
-            .ok_or_else(|| JsError::new(&format!("{field} must be canonical base64url")))
-    };
-    let digest: [u8; 32] = digest
-        .try_into()
-        .map_err(|_| JsError::new("proof digest must be 32 bytes"))?;
-    let key: [u8; 32] = decode(public_key, 32, "public key")?
-        .try_into()
-        .map_err(|_| JsError::new("public key must be 32 bytes"))?;
-    let signature: [u8; 64] = decode(proof, 64, "proof")?
-        .try_into()
-        .map_err(|_| JsError::new("proof must be 64 bytes"))?;
-    ed25519_dalek::VerifyingKey::from_bytes(&key)
-        .map_err(|_| JsError::new("invalid Ed25519 public key"))?
-        .verify_strict(&digest, &ed25519_dalek::Signature::from_bytes(&signature))
-        .map_err(|_| JsError::new("provider signature verification failed"))
+    proof::verify_proof_digest(proof, digest, public_key).map_err(JsError::new)
 }
 
 /// Return canonical Transfer limits and protocol header names as JSON.
@@ -549,7 +536,7 @@ pub fn transfer_parse_terminal(raw: &[u8]) -> Result<String, JsError> {
     serde_json::to_string(&value).map_err(|error| JsError::new(&error.to_string()))
 }
 
-/// Compute a compact frame digest as base64url, hashing raw bytes in place.
+/// Digest the packed prefix for DATA or the raw payload for any other frame.
 #[wasm_bindgen]
 pub fn transfer_frame_digest(descriptor_json: &str, payload: &[u8]) -> Result<String, JsError> {
     let descriptor =
@@ -558,7 +545,7 @@ pub fn transfer_frame_digest(descriptor_json: &str, payload: &[u8]) -> Result<St
         .map_err(|error| JsError::new(&error.to_string()))
 }
 
-/// Compute the Transfer-domain provider signature digest as base64url.
+/// Compute the provider signature digest using the packed prefix for DATA.
 #[wasm_bindgen]
 pub fn transfer_server_proof_digest(
     context_digest: &str,
@@ -577,7 +564,7 @@ pub fn transfer_server_proof_digest(
     .map_err(|error| JsError::new(&error.to_string()))
 }
 
-/// Verify a Transfer-only provider proof against the pinned session key.
+/// Verify a provider signature. DATA also requires checking the local prefix.
 #[wasm_bindgen]
 pub fn transfer_verify_server_proof(
     proof: &str,
@@ -786,6 +773,9 @@ struct WireSessionEvent {
     proof: SessionEventProof,
     policy: SessionAuthorityVerificationPolicy,
     original_publication: Option<OriginalEventPublication>,
+    // SDK readers already hold a verified authority and only need the outcome.
+    #[serde(default)]
+    verdict_only: bool,
     known_revoked: bool,
 }
 
@@ -947,6 +937,13 @@ pub fn create_session_authority_handle(
 
 #[wasm_bindgen]
 impl VerifiedSessionAuthorityHandle {
+    /// Verify a provider proof using the session key from this signed authority.
+    /// The caller separately checks current coverage before admitting the frame.
+    pub fn verify_proof_digest(&self, proof: &str, digest: &[u8]) -> Result<(), JsError> {
+        proof::verify_provider_proof(proof, digest, self.authority.session_verifying_key())
+            .map_err(JsError::new)
+    }
+
     /// Return immutable authenticated material and its content address.
     pub fn projection(&self) -> Result<String, JsError> {
         Ok(self.projection.clone())
@@ -1019,9 +1016,7 @@ pub fn live_parse_control(raw: &[u8]) -> Result<String, JsError> {
     let control = trellis_protocol::parse_live_control(raw)
         .map_err(|error| JsError::new(&error.to_string()))?;
     let projection = match &control {
-        trellis_protocol::LiveControl::Activate(body) => serde_json::to_value(body),
         trellis_protocol::LiveControl::Pulse(body) => serde_json::to_value(body),
-        trellis_protocol::LiveControl::Ack(body) => serde_json::to_value(body),
         trellis_protocol::LiveControl::Close(body) => serde_json::to_value(body),
         trellis_protocol::LiveControl::EndAck(body) => serde_json::to_value(body),
     }
@@ -1042,13 +1037,12 @@ pub fn live_parse_frame(raw: &[u8], max_data_body_bytes: f64) -> Result<String, 
     }
     let frame = trellis_protocol::parse_live_frame(raw, max_data_body_bytes as u64)
         .map_err(|error| JsError::new(&error.to_string()))?;
-    let projection = match &frame {
-        trellis_protocol::LiveFrame::Data(body) => serde_json::to_value(body),
-        trellis_protocol::LiveFrame::Challenge(body) => serde_json::to_value(body),
-        trellis_protocol::LiveFrame::End(body) => serde_json::to_value(body),
+    match &frame {
+        trellis_protocol::LiveFrame::Data(body) => serde_json::to_string(body),
+        trellis_protocol::LiveFrame::Challenge(body) => serde_json::to_string(body),
+        trellis_protocol::LiveFrame::End(body) => serde_json::to_string(body),
     }
-    .map_err(|error| JsError::new(&error.to_string()))?;
-    serde_json::to_string(&projection).map_err(|error| JsError::new(&error.to_string()))
+    .map_err(|error| JsError::new(&error.to_string()))
 }
 
 /// Parse one strict signed provider offer and return its canonical projection.
@@ -1113,6 +1107,7 @@ pub fn live_constants() -> Result<String, JsError> {
         "consumerStallMs": CONSUMER_STALL_MS,
         "ackMaxDelayMs": ACK_MAX_DELAY_MS,
         "ackFrameThreshold": ACK_FRAME_THRESHOLD,
+        "ackByteThreshold": trellis_protocol::live::ACK_BYTE_THRESHOLD,
         "windowFrames": WINDOW_FRAMES,
         "windowBytes": WINDOW_BYTES,
         "maxOpenBodyBytes": MAX_OPEN_BODY_BYTES,
@@ -1143,16 +1138,28 @@ pub fn live_negotiate_max_data_body_bytes(consumer: f64, provider: f64) -> Resul
         .map_err(|error| JsError::new(&error.to_string()))
 }
 
+/// Derive the consumer subscription for one opening.
+#[wasm_bindgen]
+pub fn live_data_subscription(
+    consumer_connection_id: &str,
+    open_id: &str,
+) -> Result<String, JsError> {
+    trellis_protocol::derive_live_data_subscription(consumer_connection_id, open_id)
+        .map_err(|error| JsError::new(&error.to_string()))
+}
+
 /// Derive the exact live delivery subject for one observation.
 #[wasm_bindgen]
 pub fn live_data_subject(
     provider_connection_id: &str,
     consumer_connection_id: &str,
+    open_id: &str,
     session_id: &str,
 ) -> Result<String, JsError> {
     trellis_protocol::derive_live_data_subject(
         provider_connection_id,
         consumer_connection_id,
+        open_id,
         session_id,
     )
     .map_err(|error| JsError::new(&error.to_string()))
@@ -1275,6 +1282,59 @@ fn json_result(value: Value) -> String {
     })
 }
 
+#[cfg(feature = "provider")]
+impl WireSessionRequest {
+    fn parse(request_json: &str, payload_sha256: &[u8]) -> Result<(Self, [u8; 32]), String> {
+        if request_json.len() > 16_384 {
+            return Err(input_error_result(""));
+        }
+        let hash = payload_sha256
+            .try_into()
+            .map_err(|_| input_error_result("payloadSha256"))?;
+        let request = serde_json::from_str(request_json).map_err(|_| input_error_result(""))?;
+        Ok((request, hash))
+    }
+
+    fn verification<'a>(
+        &'a self,
+        authority: &'a VerifiedSessionAuthorityHandle,
+        payload_sha256: [u8; 32],
+    ) -> SessionRequestVerificationInput<'a> {
+        SessionRequestVerificationInput {
+            authority: &authority.authority,
+            request: &self.request,
+            payload_sha256,
+            proof: &self.proof,
+            policy: &self.policy,
+            known_revoked: self.known_revoked,
+        }
+    }
+}
+
+/// Derive the inputs for an external strict Ed25519 check. No authenticated
+/// caller or success verdict crosses this boundary before signature verification.
+#[cfg(feature = "provider")]
+#[wasm_bindgen]
+pub fn session_request_proof_inputs(
+    authority: &VerifiedSessionAuthorityHandle,
+    request_json: &str,
+    payload_sha256: &[u8],
+) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let (input, hash) = match WireSessionRequest::parse(request_json, payload_sha256) {
+        Ok(input) => input,
+        Err(error) => return error,
+    };
+    let verification = input.verification(authority, hash);
+    match trellis_protocol::authorization::session_request_verification_digest(&verification) {
+        Ok(digest) => json_result(json!({
+            "digest": URL_SAFE_NO_PAD.encode(digest),
+            "key": authority.authority.authority().session_public_key,
+        })),
+        Err(error) => protocol_error_result(&error),
+    }
+}
+
 /// Authenticate a target request with the same native transcript implementation.
 ///
 /// This authenticates bytes and API stamps; dispatch subsequently requires the
@@ -1286,25 +1346,11 @@ pub fn verify_session_request(
     request_json: &str,
     payload_sha256: &[u8],
 ) -> String {
-    if request_json.len() > 16_384 {
-        return input_error_result("");
-    }
-    let Ok(payload_sha256) = <[u8; 32]>::try_from(payload_sha256) else {
-        return input_error_result("payloadSha256");
-    };
-
-    let input: WireSessionRequest = match serde_json::from_str(request_json) {
+    let (input, hash) = match WireSessionRequest::parse(request_json, payload_sha256) {
         Ok(input) => input,
-        Err(_) => return input_error_result(""),
+        Err(error) => return error,
     };
-    let result = verify_session_request_protocol(SessionRequestVerificationInput {
-        authority: &authority.authority,
-        request: &input.request,
-        payload_sha256,
-        proof: &input.proof,
-        policy: &input.policy,
-        known_revoked: input.known_revoked,
-    });
+    let result = verify_session_request_protocol(input.verification(authority, hash));
     match result {
         Ok(verified) => json_result(json!({
             "ok": true,
@@ -1349,6 +1395,7 @@ pub fn verify_session_event(
         known_revoked: input.known_revoked,
     });
     match result {
+        Ok(_) if input.verdict_only => r#"{"ok":true}"#.to_owned(),
         Ok(verified) => json_result(json!({
             "ok": true,
             "authorityDigest": verified.authority().digest(),

@@ -244,6 +244,18 @@ impl HealthStore {
         }
 
         if let Some(current) = &current {
+            // Health.Inspect history exposes each check's name and status.
+            // Latency and diagnostic details belong to the latest sample and
+            // metrics. Updating them must not split a continuous status interval.
+            let statuses: fn(&Value) -> (&Value, &Value) =
+                |check| (&check["name"], &check["status"]);
+            let checks_changed = current
+                .checks_json
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(statuses)
+                .ne(checks_json.as_array().into_iter().flatten().map(statuses));
             if current.effective_status != "offline"
                 && observed_at_ns > current.heartbeat_deadline_ns
             {
@@ -344,8 +356,7 @@ impl HealthStore {
                     },
                 )
                 .await?;
-            } else if current.effective_status != sample.reported_status.as_str()
-                || current.checks_json != checks_json
+            } else if current.effective_status != sample.reported_status.as_str() || checks_changed
             {
                 close_interval(&mut tx, &self.tenant_id, identity, observed_at_ns).await?;
                 insert_interval(
@@ -708,28 +719,41 @@ impl HealthStore {
         Ok(())
     }
 
-    pub(crate) async fn record_rejection(
+    // Only account for the next sequence. A missing earlier heartbeat may
+    // still be redelivered and must not be hidden by a later notification.
+    pub(crate) async fn settle_non_sample(
         &self,
         stream_sequence: u64,
-        subject: &str,
-        observed_at_ns: i64,
-        reason: &str,
+        rejection: Option<(&str, i64, &str)>,
     ) -> Result<(), HealthStoreError> {
-        sqlx::query!(
-            r#"
+        let mut tx = self.pool.begin().await?;
+        let sequence = i64::try_from(stream_sequence).unwrap_or(i64::MAX);
+        if let Some((subject, observed_at_ns, reason)) = rejection {
+            sqlx::query!(
+                r#"
             INSERT INTO trellis_health.health_rejections (
                 tenant_id, stream_sequence, subject, observed_at_ns, reason
             ) VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT (tenant_id, stream_sequence) DO NOTHING
             "#,
-            &self.tenant_id,
-            i64::try_from(stream_sequence).unwrap_or(i64::MAX),
-            subject,
-            observed_at_ns,
-            reason,
+                &self.tenant_id,
+                sequence,
+                subject,
+                observed_at_ns,
+                reason,
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "UPDATE trellis_health.health_projection_meta SET last_stream_sequence = $2 \
+             WHERE tenant_id = $1 AND last_stream_sequence = $2::bigint - 1",
         )
-        .execute(&self.pool)
+        .bind(&self.tenant_id)
+        .bind(sequence)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1248,18 +1272,38 @@ mod tests {
             .expect("deadline changes projection");
         assert_eq!(offline.revision, 2);
 
+        // An offline notification is output, not another sample. A
+        // redelivery must not consume the next heartbeat's sequence.
+        store.settle_non_sample(2, None).await.unwrap();
+        store.settle_non_sample(2, None).await.unwrap();
         let resumed = store
             .project_sample(
                 &identity(),
                 &sample("HB01J00000000000000000000001"),
                 observed + 61_000_000_000,
                 observed + 61_000_000_000,
-                2,
+                3,
             )
             .await
             .expect("project resumed sample")
             .expect("resumed sample changes projection");
         assert_eq!(resumed.revision, 3);
+
+        // A slower check still contributes to metrics without fragmenting
+        // the resumed healthy interval or publishing another transition.
+        let mut slower = sample("HB01J00000000000000000000002");
+        slower.checks[0].latency_ms = wire(8.0).unwrap();
+        store
+            .project_sample(
+                &identity(),
+                &slower,
+                observed + 61_500_000_000,
+                observed + 61_500_000_000,
+                4,
+            )
+            .await
+            .expect("project latency change")
+            .expect("latest sample changes projection");
         assert_eq!(
             store
                 .pending_transitions(10)
@@ -1333,6 +1377,7 @@ mod tests {
             .await
             .expect("inspect health projection")
             .expect("health participant exists");
+        assert!(!inspect.projection.gap_detected);
         assert_eq!(inspect.history.len(), 3);
 
         let metrics = store
@@ -1353,7 +1398,10 @@ mod tests {
             .await
             .expect("query health metrics");
         assert_eq!(metrics.series.len(), 1);
-        assert_eq!(metrics.summary.sample_count.0, 2);
+        assert_eq!(metrics.summary.sample_count.0, 3);
+        let check = &metrics.series[0].buckets[0].checks[0];
+        assert_eq!(check.latency_max_ms.0 .0, 8.0);
+        assert_eq!(check.latency_average_ms.0 .0, 10.0 / 3.0);
         assert_eq!(metrics.series[0].buckets[0].offline_ms.0, 1_000);
 
         let intervals: i64 = sqlx::query_scalar!(

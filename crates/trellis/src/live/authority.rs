@@ -30,6 +30,14 @@ impl PinnedPeerIdentity {
             binding: body.binding.clone(),
         }
     }
+    fn matches(&self, authority: &VerifiedSessionAuthority) -> bool {
+        let body = authority.authority();
+        self.connection_id == body.runtime_id
+            && self.session_key == body.session_public_key
+            && self.principal_id == body.principal_id
+            && self.binding == body.binding
+    }
+
     /// Only provisioned services and devices have participant identities.
     pub(crate) fn participant_id(&self) -> &str {
         match &self.binding {
@@ -98,7 +106,8 @@ struct RetainedAuthority {
     catalog: Option<Arc<trellis_protocol::AuthenticatedCatalog>>,
     certificate: Option<Arc<trellis_protocol::AuthenticatedProviderCertificate>>,
 }
-pub(crate) struct LiveAuthorityCandidate {
+pub(crate) struct LiveAuthorityCandidate<'a> {
+    guard: &'a LiveAuthorityGuard,
     retained: RetainedAuthority,
 }
 pub(crate) struct LiveAuthorityGuard {
@@ -207,15 +216,8 @@ impl LiveAuthorityGuard {
                 .assert_issuer_current(&certificate.issuer_key_id)
                 .map_err(|_| LiveAuthorityLost::Revoked)?;
         }
-        if PinnedPeerIdentity::from_authority(&retained.authority) != self.identity {
+        if !self.identity.matches(&retained.authority) {
             return Err(LiveAuthorityLost::IdentityChanged);
-        }
-        if let LiveGuardRequirement::Observer(action) = &self.requirement {
-            if !retained.catalog.as_ref().is_some_and(|catalog| {
-                catalog.authorizes(retained.authority.signed(), &action.identity)
-            }) {
-                return Err(LiveAuthorityLost::PermissionLost);
-            }
         }
         if retained.certificate.as_ref().is_some_and(|certificate| {
             certificate.expires_at <= self.owner.policy().now_unix_seconds
@@ -227,7 +229,7 @@ impl LiveAuthorityGuard {
     pub(crate) async fn prepare_replacement(
         &self,
         digest: &str,
-    ) -> Result<LiveAuthorityCandidate, LiveAuthorityLost> {
+    ) -> Result<LiveAuthorityCandidate<'_>, LiveAuthorityLost> {
         let authority = if self.tracks_local {
             let own = self
                 .owner
@@ -244,7 +246,7 @@ impl LiveAuthorityGuard {
                 .map_err(|_| LiveAuthorityLost::CoverageLost)?
                 .verified()
         };
-        if PinnedPeerIdentity::from_authority(&authority) != self.identity {
+        if !self.identity.matches(&authority) {
             return Err(LiveAuthorityLost::IdentityChanged);
         }
         let mut retained = RetainedAuthority {
@@ -287,12 +289,20 @@ impl LiveAuthorityGuard {
         self.owner
             .assert_current(&retained.authority)
             .map_err(|_| LiveAuthorityLost::Revoked)?;
-        Ok(LiveAuthorityCandidate { retained })
+        Ok(LiveAuthorityCandidate {
+            guard: self,
+            retained,
+        })
     }
     pub(crate) fn commit_replacement(
         &self,
-        candidate: LiveAuthorityCandidate,
+        candidate: LiveAuthorityCandidate<'_>,
     ) -> Result<(), LiveAuthorityLost> {
+        // The immutable action was checked by prepare_replacement. A candidate
+        // for another guard may name this peer but cover a different action.
+        if !std::ptr::eq(self, candidate.guard) {
+            return Err(LiveAuthorityLost::PermissionLost);
+        }
         self.owner
             .assert_current(&candidate.retained.authority)
             .map_err(|_| LiveAuthorityLost::Revoked)?;
@@ -309,7 +319,7 @@ impl LiveAuthorityGuard {
                 return Err(LiveAuthorityLost::Expired);
             }
         }
-        if PinnedPeerIdentity::from_authority(&candidate.retained.authority) != self.identity {
+        if !self.identity.matches(&candidate.retained.authority) {
             return Err(LiveAuthorityLost::IdentityChanged);
         }
         *self
@@ -320,6 +330,38 @@ impl LiveAuthorityGuard {
     }
     pub(crate) fn subscribe_changes(&self) -> tokio::sync::broadcast::Receiver<()> {
         self.owner.subscribe_changes()
+    }
+    /// Authenticate one credit and adopt a refresh of its signer's authority.
+    pub(super) async fn verify_credit(
+        &self,
+        subject: &str,
+        payload: &[u8],
+    ) -> Result<super::compact::Credit, LiveErrorCode> {
+        let credit = {
+            let retained = self
+                .retained
+                .read()
+                .map_err(|_| LiveErrorCode::PermissionDenied)?;
+            // Every replacement keeps this exact consumer key.
+            super::compact::open_credit(
+                retained.authority.session_verifying_key(),
+                subject,
+                payload,
+            )
+        }
+        .ok_or(LiveErrorCode::PermissionDenied)?;
+        if credit.context != self.context_digest() {
+            let candidate = self
+                .prepare_replacement(&credit.context)
+                .await
+                .map_err(|_| LiveErrorCode::PermissionDenied)?;
+            self.commit_replacement(candidate)
+                .map_err(|_| LiveErrorCode::PermissionDenied)?;
+        }
+        self.reconcile()
+            .await
+            .map_err(|_| LiveErrorCode::PermissionDenied)?;
+        Ok(credit)
     }
     pub(crate) async fn verify_control_request(
         &self,

@@ -43,6 +43,38 @@ test("G09 a filtered frame cannot advance the prefix past an unread value", () =
   assert.deepEqual(core.queuedBytes(), 0);
 });
 
+test("a partial group releases slots through filtered readings but holds its byte charge", () => {
+  const core = new ConsumerCore<number>("session", "standalone");
+  assert(core.admitGroup([1, undefined, 3], 60000));
+  assert(core.admitGroup([4], 100));
+  assert.equal(core.consume()?.value, 1);
+  assert.equal(core.consumedSeq(), 2n);
+  assert.equal(core.releasedBytes(), 0);
+  assert.equal(core.queuedBytes(), 60100);
+  assert.deepEqual(core.consumeReady(Infinity), [3]);
+  assert.equal(core.releasedBytes(), 60000);
+  assert.equal(core.queuedBytes(), 100);
+  assert.equal(core.consume()?.value, 4);
+});
+
+test("latest holds credit for superseded snapshots until the final read", async () => {
+  const core = new ConsumerCore<number>("map", "standalone", "latest");
+  const sub = new LiveSubscription(core, new LiveCancellation(), noopClose);
+  core.setPhase("active");
+  for (const value of [1, 2, 3]) {
+    assert(core.admit({ value, encodedLen: 340000 }));
+  }
+  assert.equal(core.queuedBytes(), 340000);
+  assert.equal(core.consumedSeq(), 0n);
+  assert(!core.admit({ value: 4, encodedLen: 40000 }));
+  core.setPendingEnd(new LiveEnd("complete"));
+  core.setPhase("draining");
+  assert.equal((await sub[Symbol.asyncIterator]().next()).value, 3);
+  assert.equal(core.consumedSeq(), 3n);
+  assert.equal(core.queuedBytes(), 0);
+  assert.equal((await sub.closed).reason, "complete");
+});
+
 test("G10 final handoff commits complete and resolves closed", async () => {
   const core = new ConsumerCore<number>("session", "standalone");
   const sub = new LiveSubscription(core, new LiveCancellation(), noopClose);

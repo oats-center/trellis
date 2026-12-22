@@ -97,7 +97,7 @@ export class TransferIngress implements AsyncIterable<Uint8Array> {
   readonly windowFrames: number;
   readonly windowBytes: number;
   readonly consumed: (seq: bigint, bytes: number) => void;
-  readonly direction: "upload" | "download";
+  readonly #labels: Readonly<Record<string, string>>;
 
   constructor(
     maxFrameBytes: number,
@@ -110,7 +110,10 @@ export class TransferIngress implements AsyncIterable<Uint8Array> {
     this.windowFrames = windowFrames;
     this.windowBytes = windowBytes;
     this.consumed = consumed;
-    this.direction = direction;
+    this.#labels =
+      direction === "upload"
+        ? transferLabels.upload.provider
+        : transferLabels.download.client;
   }
 
   /** Bytes retained by the downstream ingress, excluding the verification lane. */
@@ -137,10 +140,11 @@ export class TransferIngress implements AsyncIterable<Uint8Array> {
     this.#received = seq;
     this.#values.push({ seq, chunk });
     this.#bytes += chunk.length;
-    recordCatalogUpDown("trellis.transfer.buffered.bytes", chunk.length, {
-      "trellis.direction": this.direction,
-      "trellis.side": this.direction === "upload" ? "provider" : "client",
-    });
+    recordCatalogUpDown(
+      "trellis.transfer.buffered.bytes",
+      chunk.length,
+      this.#labels,
+    );
     this.#wake?.();
   }
 
@@ -160,10 +164,11 @@ export class TransferIngress implements AsyncIterable<Uint8Array> {
     this.#error = error;
     this.#closed = true;
     this.#values = [];
-    recordCatalogUpDown("trellis.transfer.buffered.bytes", -this.#bytes, {
-      "trellis.direction": this.direction,
-      "trellis.side": this.direction === "upload" ? "provider" : "client",
-    });
+    recordCatalogUpDown(
+      "trellis.transfer.buffered.bytes",
+      -this.#bytes,
+      this.#labels,
+    );
     this.#bytes = 0;
     this.#wake?.();
   }
@@ -177,10 +182,7 @@ export class TransferIngress implements AsyncIterable<Uint8Array> {
         recordCatalogUpDown(
           "trellis.transfer.buffered.bytes",
           -value.chunk.length,
-          {
-            "trellis.direction": this.direction,
-            "trellis.side": this.direction === "upload" ? "provider" : "client",
-          },
+          this.#labels,
         );
         this.consumed(value.seq, value.chunk.length);
         yield value.chunk;
@@ -193,4 +195,7 @@ export class TransferIngress implements AsyncIterable<Uint8Array> {
     }
   }
 }
-import { recordCatalogUpDown } from "../../../telemetry/metrics.ts";
+import {
+  recordCatalogUpDown,
+  transferLabels,
+} from "../../../telemetry/metrics.ts";

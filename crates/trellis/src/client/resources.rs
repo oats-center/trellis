@@ -796,7 +796,7 @@ impl<D: ConsumerDescriptor> ConsumerHandle<D> {
                     }
                     let mut batch = client
                         .inner()
-                        .event_messages_with_transport(lease, options.clone(), None, Some(1))
+                        .event_messages_with_transport(lease, options.clone(), None, Some(1), false)
                         .await
                         .map_err(|error| {
                             Box::new(error) as Box<dyn std::error::Error + Send + Sync>

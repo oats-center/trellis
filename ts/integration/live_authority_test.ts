@@ -6,6 +6,7 @@
  * waiting for another domain frame, and the provider source must settle.
  */
 
+import { deadline } from "@nats-io/nats-core";
 import { TrellisService } from "@oatscenter/trellis/service";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -21,7 +22,7 @@ import { newId } from "@oatscenter/trellis";
 
 /** Built server binary supplied by the live test harness. */
 
-test("G02/T14 revoking the caller fences a quiet live observation", async () => {
+test("G02/T14 revoking the caller fences quiet and partially read live observations", async () => {
   await withTrellisRuntime(
     async (runtime) => {
       const admin = await runtime.connectClient({
@@ -30,7 +31,7 @@ test("G02/T14 revoking the caller fences a quiet live observation", async () => 
       });
       let starts = 0;
       let cleanups = 0;
-      let emitted = 0;
+
       const identity = await runtime.registerService({
         name: "live-authority",
         contract: participants.Provider.participant,
@@ -42,15 +43,17 @@ test("G02/T14 revoking the caller fences a quiet live observation", async () => 
         seed: identity.seed,
       }).orThrow();
       const serviceExit = service.wait().catch((error: unknown) => error);
-      // One value, then quiet: the session is ACTIVE with no further frames, so
-      // any end after revocation cannot be attributed to a delivered frame.
-      await service.handleWatch(async ({ emit, signal }) => {
-        starts += 1;
-        await emit({ value: "quiet-session" }).orThrow();
-        emitted += 1;
-        await new Promise<void>((resolve) => {
-          signal.addEventListener("abort", () => resolve(), { once: true });
-        });
+      // Both sources go quiet, one with unread values in a signed group.
+      await service.handleWatch(async ({ emit, emitReady, signal }) => {
+        if (++starts === 1) await emit({ value: "quiet-session" }).orThrow();
+        else
+          await emitReady(
+            ["first", "second", "third", "fourth"].map((value) => ({ value })),
+          ).orThrow();
+        if (!signal.aborted)
+          await new Promise<void>((resolve) => {
+            signal.addEventListener("abort", () => resolve(), { once: true });
+          });
         cleanups += 1;
       });
 
@@ -60,26 +63,12 @@ test("G02/T14 revoking the caller fences a quiet live observation", async () => 
       });
       try {
         const handle = await client.runtimeWatch({}).orThrow();
-        type DrainOutcome = {
-          kind: "ended" | "threw";
-          count: number;
-          message?: string;
-        };
-        const drain: Promise<DrainOutcome> = (async () => {
-          let count = 0;
-          try {
-            for await (const _value of handle) count += 1;
-            return { kind: "ended", count };
-          } catch (error) {
-            return {
-              kind: "threw",
-              count,
-              message: error instanceof Error ? error.message : String(error),
-            };
-          }
-        })();
-        await runtime.waitFor(() => emitted === 1, { timeoutMs: 15_000 });
-        assert.deepEqual(starts, 1);
+        assert.deepEqual((await handle.next()).value, {
+          value: "quiet-session",
+        });
+        const partial = await client.runtimeWatch({}).orThrow();
+        assert.deepEqual((await partial.next()).value, { value: "first" });
+        assert.deepEqual((await partial.next()).value, { value: "second" });
 
         const session = client.ownAuthority.current;
         assert(session?.loginSessionId);
@@ -89,23 +78,19 @@ test("G02/T14 revoking the caller fences a quiet live observation", async () => 
         };
         await admin.sessionsRevoke(revoke).orThrow();
 
-        // The observation must terminate on its own, without another data frame
-        // and without the application asking again.
-        const settled = await Promise.race<DrainOutcome | "timeout">([
-          drain,
-          new Promise<"timeout">((resolve) =>
-            setTimeout(() => resolve("timeout"), 20_000),
-          ),
-        ]);
-        assert(
-          settled !== "timeout",
-          "a revoked observation must fence itself",
+        // Both must close without another poll. No verified, buffered
+        // reading may be handed to the application after revocation.
+        const ends = await deadline(
+          Promise.all([handle.closed, partial.closed]),
+          20_000,
         );
-        // A drained value followed by a bounded failure, or an immediate
-        // failure, are both valid; a silent infinite wait is not.
-        assert(settled.kind === "ended" || settled.kind === "threw");
-        await runtime.waitFor(() => cleanups === 1, { timeoutMs: 15_000 });
-        assert.deepEqual(cleanups, 1);
+        for (const end of ends) assert.notEqual(end.reason, "complete");
+        const next = await partial.next().catch((error: unknown) => {
+          assert(error instanceof Error);
+          return { done: true };
+        });
+        assert(next.done);
+        await runtime.waitFor(() => cleanups === 2, { timeoutMs: 15_000 });
       } finally {
         await client.connection.close();
         await service.stop();
@@ -115,5 +100,65 @@ test("G02/T14 revoking the caller fences a quiet live observation", async () => 
     {
       trellis: { source: repoTrellisSource() },
     },
+  );
+});
+
+test("an expired reader cannot resume inside a verified group before its timers run", async () => {
+  await withTrellisRuntime(
+    async (runtime) => {
+      const contract = participants.Provider.participant;
+      const identity = await runtime.registerService({
+        name: "live-pause",
+        contract,
+      });
+      const service = await TrellisService.connect({
+        trellisUrl: runtime.trellisUrl,
+        participant: contract,
+        name: "live-pause",
+        seed: identity.seed,
+      }).orThrow();
+      const exit = service.wait().catch((error: unknown) => error);
+      try {
+        await service.handleWatch(async ({ emitReady, signal }) => {
+          await emitReady(
+            ["first", "second", "third"].map((value) => ({ value })),
+          ).orThrow();
+          if (!signal.aborted)
+            await new Promise<void>((resolve) =>
+              signal.addEventListener("abort", () => resolve(), { once: true }),
+            );
+        });
+        const client = await runtime.connectClient({
+          name: "live-pause-caller",
+          contract: apps.Caller.request,
+        });
+        try {
+          const stream = await client.runtimeWatch({}).orThrow();
+          assert.equal((await stream.next()).value?.value, "first");
+          assert.equal((await stream.next()).value?.value, "second");
+          // Simulate suspension of this reader's event loop until the actual
+          // signed deadline. An async wait would let renewal and the pump run.
+          const authority = client.ownAuthority.current;
+          assert(authority);
+          const remaining = authority.expiresAt * 1000 - Date.now();
+          assert(remaining > 0 && remaining <= 31_000);
+          Atomics.wait(
+            new Int32Array(new SharedArrayBuffer(4)),
+            0,
+            0,
+            remaining + 1,
+          );
+          await assert.rejects(stream.next(), {
+            code: "authorization_expired",
+          });
+        } finally {
+          await client.connection.close();
+        }
+      } finally {
+        await service.stop();
+        assert.equal(await exit, undefined);
+      }
+    },
+    { authorization: { contextLifetimeSeconds: 30 } },
   );
 });

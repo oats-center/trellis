@@ -206,7 +206,11 @@ mod tests {
         let context = client.authorization_context().unwrap().unwrap().context;
         let nats = client.runtime_nats();
         let digest = context.digest().unwrap();
+        let catalog_digest = &context.unsigned.apis[0].catalog_snapshot_digest;
         for query in [
+            IssuerMetadataQuery::CatalogResolve {
+                catalog_digest: catalog_digest.clone(),
+            },
             IssuerMetadataQuery::AuthorityResolve {
                 context_digest: digest,
             },
@@ -259,6 +263,16 @@ mod tests {
             match value {
                 IssuerMetadataValue::IssuerKey(_) => {
                     unreachable!("this caller exercises context, session and rotation reads")
+                }
+                IssuerMetadataValue::Catalog(catalog) => {
+                    catalog
+                        .verify(
+                            &trust.issuer,
+                            &request.trellis_instance_id,
+                            &request.transport_audience,
+                        )
+                        .unwrap();
+                    assert_eq!(catalog.digest().unwrap(), *catalog_digest);
                 }
                 IssuerMetadataValue::Authority(material) => {
                     assert_eq!(

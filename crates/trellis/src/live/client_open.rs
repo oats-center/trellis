@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
+use trellis_protocol::live::{LiveDelivery, ACK_FRAME_THRESHOLD};
 use trellis_protocol::{
     derive_live_data_subject, CatalogActionIdentity, LiveControl, LiveErrorCode, LiveFrame,
     LiveOffer, LiveOfferKind, LiveSessionKind, OPEN_RESERVATION_MS,
@@ -17,10 +18,12 @@ use crate::client::{AuthorizationOwner, TransportLease, TrellisClientError};
 use super::authority::{LiveAction, LiveAuthorityGuard, LiveGuardRequirement, PinnedPeerIdentity};
 use super::deadlines::{DeadlineAction, LiveDeadlines};
 use super::subscription::{
-    activate_control, authority_failure, consumer_failure, credit_control, end_ack_control,
-    pulse_control, ConsumerControl, ConsumerCore, ConsumerPhase,
+    authority_failure, consumer_failure, end_ack_control, pulse_control, ConsumerControl,
+    ConsumerCore, ConsumerPhase,
 };
-use super::types::{LiveCancellation, LiveEnd, LiveEndReason};
+use super::types::{
+    CloseCleanupState, CloseRemoteState, LiveCancellation, LiveCloseReceipt, LiveEnd, LiveEndReason,
+};
 
 /// Inputs for one client-side live open.
 pub(crate) struct ClientOpen<'a> {
@@ -43,8 +46,45 @@ pub(crate) struct ClientOpen<'a> {
 
 /// One verified prepared observation, before its first iteration.
 pub(crate) struct PreparedClientSession {
+    pub verified: VerifiedOffer,
+    ingress: OpeningSubscription,
+    refusal: crate::client::SubscriptionRefusal,
+    permit: super::manager::ConsumerPermit,
+}
+
+/// The subscription is scoped to a single random opening. While awaiting the
+/// offer or first poll, drain the transport but retain only a bounded number
+/// of small control candidates. The ordinary pump authenticates them in order.
+struct OpeningSubscription {
+    subscription: async_nats::Subscriber,
+    pending: Vec<async_nats::Message>,
+}
+
+impl OpeningSubscription {
+    async fn buffer_until<F: std::future::Future>(&mut self, ready: F) -> F::Output {
+        tokio::pin!(ready);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut ready => return result,
+                Some(frame) = self.subscription.next() => {
+                    if self.pending.len() < 8
+                        && frame.payload.first() == Some(&b'{')
+                        && frame.payload.len() <= trellis_protocol::MAX_CONTROL_BODY_BYTES
+                        && frame.length <= 2 * trellis_protocol::MAX_CONTROL_BODY_BYTES
+                    {
+                        self.pending.push(frame);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct VerifiedOffer {
     pub offer: LiveOffer,
     pub peer: PinnedPeerIdentity,
+    pub provider_key: ed25519_dalek::VerifyingKey,
     pub max_data_body_bytes: u64,
     pub context_digest: String,
     /// Absolute local opening/reservation deadline started before the opening
@@ -131,8 +171,8 @@ pub(crate) async fn open_client_session(
         "Trellis-Session-Request",
         serde_json::to_string(&request)?.as_str(),
     );
-    headers.insert("authorization-context", consumer_digest.as_str());
-    headers.insert("session-key", consumer.session_key.as_str());
+    headers.insert(super::CONTEXT_HEADER, consumer_digest.as_str());
+    headers.insert(super::SESSION_HEADER, consumer.session_key.as_str());
     headers.insert("proof", proof.as_str());
     headers.insert("request-id", request_id.as_str());
     headers.insert("iat", request.issued_at.to_string().as_str());
@@ -144,62 +184,119 @@ pub(crate) async fn open_client_session(
         "Trellis-Accepted-Revision",
         request.accepted_revision.get().to_string().as_str(),
     );
-    let mut subscriber =
-        tokio::time::timeout_at(step_timeout(), lease.nats().subscribe(reply.clone()))
-            .await
-            .map_err(|_| TrellisClientError::Timeout)?
-            .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
-    // The opening is sent again only when the broker reports that no provider
-    // received it, as for requests.
-    let wait_until = tokio::time::Instant::now() + crate::client::SERVICE_AVAILABILITY_WAIT;
-    let mut pause = crate::retry::Backoff::new(
-        std::time::Duration::from_millis(100),
-        std::time::Duration::from_secs(1),
-    );
-    let response = loop {
-        // Signing, subscribing, or a late resend wakeup can run past the
-        // deadline, and the timeouts poll the send before their timer. An
-        // opening sent then would reserve a provider session for a caller
-        // that has already been told it timed out, so it is not sent.
-        if tokio::time::Instant::now() >= deadline {
-            return Err(TrellisClientError::Timeout);
+    // The signed request already pins this public record by digest. Leave
+    // room for proof headers and use the registry for larger authorities.
+    if open.kind == LiveSessionKind::Standalone && authority.digest() == consumer_digest {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let bytes = serde_json::to_vec(authority.signed())?;
+        if bytes.len() <= 24 * 1024 {
+            let hint = URL_SAFE_NO_PAD.encode(bytes);
+            let remaining = lease
+                .nats()
+                .max_payload()
+                .saturating_sub(open.body.len() + 4096);
+            if hint.len() <= remaining {
+                headers.insert("trellis-live-authority", hint.as_str());
+            }
         }
-        tokio::time::timeout_at(
-            step_timeout(),
-            lease.nats().publish_with_reply_and_headers(
-                subject.clone(),
-                reply.clone(),
-                headers.clone(),
-                open.body.clone(),
-            ),
-        )
+    }
+    let manager = client.live_manager().ok_or_else(|| {
+        TrellisClientError::Bootstrap("live manager is unavailable for this connection".into())
+    })?;
+    let permit = manager.clone().admit_consumer().map_err(|code| {
+        TrellisClientError::Live(super::types::LiveStreamError::new(
+            code,
+            format!("local live admission rejected: {}", code.as_str()),
+        ))
+    })?;
+    // The broker processes SUB before OPEN on the same leased connection.
+    // Register first so even an immediate refusal survives the offer exchange.
+    let route =
+        trellis_protocol::derive_live_data_subscription(&consumer.connection_id, &open.open_id)
+            .map_err(|error| TrellisClientError::LiveProtocol(error.to_string()))?;
+    let refusal = lease.watch_subscription_refusal(&route);
+    let subscription = tokio::time::timeout_at(step_timeout(), lease.nats().subscribe(route))
         .await
         .map_err(|_| TrellisClientError::Timeout)?
         .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
-        let response = tokio::time::timeout_at(step_timeout(), subscriber.next())
-            .await
-            .map_err(|_| TrellisClientError::Timeout)?
-            .ok_or(TrellisClientError::Timeout)?;
-        let retry_at = tokio::time::Instant::now() + pause.next_delay();
-        if response.status != Some(async_nats::StatusCode::NO_RESPONDERS)
-            || retry_at >= wait_until.min(deadline)
-        {
-            break response;
-        }
-        tokio::time::sleep(pause.failed()).await;
+    let mut ingress = OpeningSubscription {
+        subscription,
+        pending: Vec::new(),
     };
+    let verified = ingress
+        .buffer_until(async {
+            let mut subscriber =
+                tokio::time::timeout_at(step_timeout(), lease.nats().subscribe(reply.clone()))
+                    .await
+                    .map_err(|_| TrellisClientError::Timeout)?
+                    .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
+            // The opening is sent again only when the broker reports that no provider
+            // received it, as for requests.
+            let wait_until = tokio::time::Instant::now() + crate::client::SERVICE_AVAILABILITY_WAIT;
+            // Cover the provider's brief resubscription window before backing
+            // off. Each retry requires an explicit broker NO_RESPONDERS reply.
+            // Check more frequently while intake is returning. Space the later
+            // retries out to keep eight pauses and 320 ms of total sleep.
+            let mut short_retries = [20, 20, 20, 20, 60, 60, 60, 60].into_iter();
+            let mut pause =
+                crate::retry::Backoff::new(Duration::from_millis(80), Duration::from_secs(1));
+            let response = loop {
+                // Signing, subscribing, or a late resend wakeup can run past the
+                // deadline, and the timeouts poll the send before their timer. An
+                // opening sent then would reserve a provider session for a caller
+                // that has already been told it timed out, so it is not sent.
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(TrellisClientError::Timeout);
+                }
+                tokio::time::timeout_at(
+                    step_timeout(),
+                    lease.nats().publish_with_reply_and_headers(
+                        subject.clone(),
+                        reply.clone(),
+                        headers.clone(),
+                        open.body.clone(),
+                    ),
+                )
+                .await
+                .map_err(|_| TrellisClientError::Timeout)?
+                .map_err(|error| TrellisClientError::NatsRequest(error.to_string()))?;
+                let response = tokio::time::timeout_at(step_timeout(), subscriber.next())
+                    .await
+                    .map_err(|_| TrellisClientError::Timeout)?
+                    .ok_or(TrellisClientError::Timeout)?;
+                if response.status != Some(async_nats::StatusCode::NO_RESPONDERS) {
+                    break response;
+                }
+                let delay = match short_retries.next() {
+                    Some(ms) => Duration::from_millis(ms),
+                    None => pause.failed(),
+                };
+                let retry_at = tokio::time::Instant::now() + delay;
+                if retry_at >= wait_until.min(deadline) {
+                    break response;
+                }
+                tokio::time::sleep_until(retry_at).await;
+            };
 
-    verify_offer(
-        provider,
-        &open,
-        &request_id,
-        &response,
-        reservation_deadline,
-        &consumer,
-        &consumer_digest,
-        lease,
-    )
-    .await
+            verify_offer(
+                provider,
+                &open,
+                &request_id,
+                &response,
+                reservation_deadline,
+                &consumer,
+                &consumer_digest,
+                lease,
+            )
+            .await
+        })
+        .await?;
+    Ok(PreparedClientSession {
+        verified,
+        ingress,
+        refusal,
+        permit,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -212,7 +309,7 @@ async fn verify_offer(
     consumer: &PinnedPeerIdentity,
     consumer_digest: &str,
     transport_lease: TransportLease,
-) -> Result<PreparedClientSession, TrellisClientError> {
+) -> Result<VerifiedOffer, TrellisClientError> {
     if response.status == Some(async_nats::StatusCode::NO_RESPONDERS) {
         return Err(crate::client::ServiceUnavailableError.into());
     }
@@ -255,7 +352,7 @@ async fn verify_offer(
     let context_digest = response
         .headers
         .as_ref()
-        .and_then(|headers| headers.get("authorization-context"))
+        .and_then(|headers| headers.get(super::CONTEXT_HEADER))
         .map(ToString::to_string)
         .ok_or_else(|| {
             TrellisClientError::LiveProtocol("offer omitted its authorization context".into())
@@ -263,13 +360,13 @@ async fn verify_offer(
     let session_key = response
         .headers
         .as_ref()
-        .and_then(|headers| headers.get("session-key"))
+        .and_then(|headers| headers.get(super::SESSION_HEADER))
         .map(ToString::to_string)
         .ok_or_else(|| TrellisClientError::LiveProtocol("offer omitted its signer".into()))?;
     let proof = response
         .headers
         .as_ref()
-        .and_then(|headers| headers.get("trellis-live-proof"))
+        .and_then(|headers| headers.get(super::PROOF_HEADER))
         .map(ToString::to_string)
         .ok_or_else(|| TrellisClientError::LiveProtocol("offer omitted its proof".into()))?;
     trellis_protocol::verify_live_server_proof_encoded(
@@ -281,8 +378,33 @@ async fn verify_offer(
         &session_key,
     )
     .map_err(|error| TrellisClientError::LiveProtocol(error.to_string()))?;
+    let hint = |name: &'static str| -> Result<Option<Vec<u8>>, TrellisClientError> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let Some(headers) = &response.headers else {
+            return Ok(None);
+        };
+        let mut values = headers.get_all(name);
+        let Some(value) = values.next() else {
+            return Ok(None);
+        };
+        if values.next().is_some() || value.as_str().len() > 32 * 1024 {
+            return Err(TrellisClientError::LiveProtocol(
+                "invalid offer evidence header".into(),
+            ));
+        }
+        URL_SAFE_NO_PAD
+            .decode(value.as_str())
+            .map(Some)
+            .map_err(|error| TrellisClientError::LiveProtocol(error.to_string()))
+    };
     let lease = provider
-        .resolve_authority(transport_lease.nats(), &context_digest)
+        .resolve_offer_authority(
+            transport_lease.nats(),
+            &context_digest,
+            open.api_id,
+            hint("trellis-live-authority")?.as_deref(),
+            hint("trellis-live-certificate")?.as_deref(),
+        )
         .await
         .map_err(|error| TrellisClientError::LiveProtocol(error.to_string()))?;
     let peer = PinnedPeerIdentity::from_authority(&lease);
@@ -305,6 +427,7 @@ async fn verify_offer(
     let expected_data = derive_live_data_subject(
         &offer.provider.connection_id,
         &offer.consumer.connection_id,
+        &open.open_id,
         &offer.session_id,
     )
     .map_err(|error| TrellisClientError::LiveProtocol(error.to_string()))?;
@@ -342,6 +465,13 @@ async fn verify_offer(
         transport_lease.nats().max_payload() as u64,
     )
     .map_err(|error| TrellisClientError::LiveProtocol(error.to_string()))?;
+    if offer.limits.window_frames != trellis_protocol::WINDOW_FRAMES
+        || offer.limits.window_bytes != trellis_protocol::WINDOW_BYTES
+    {
+        return Err(TrellisClientError::LiveProtocol(
+            "offer window does not match protocol limits".into(),
+        ));
+    }
     if offer.limits.max_data_body_bytes > negotiated {
         return Err(TrellisClientError::LiveProtocol(
             "offer exceeds the negotiated data body limit".into(),
@@ -370,10 +500,11 @@ async fn verify_offer(
     .map_err(|lost| {
         TrellisClientError::AuthorizationUnavailable(format!("provider guard: {lost:?}"))
     })?;
-    Ok(PreparedClientSession {
+    Ok(VerifiedOffer {
         max_data_body_bytes: offer.limits.max_data_body_bytes,
         offer,
         peer,
+        provider_key: *lease.session_verifying_key(),
         context_digest,
         deadline,
         provider_guard,
@@ -388,8 +519,7 @@ async fn verify_offer(
 ///
 /// # Errors
 ///
-/// Returns a setup error when the data subscription cannot be flushed or the
-/// consumer admission bound is reached.
+/// Returns a setup error when the consumer admission bound is reached.
 pub(crate) async fn install_live_handle<D>(
     client: &crate::client::TrellisClient,
     prepared: PreparedClientSession,
@@ -398,7 +528,7 @@ where
     D: crate::generated::LiveDescriptor,
     D::Event: crate::generated::Codec + Send + 'static,
 {
-    install_prepared_handle(client, prepared, |value| {
+    install_prepared_handle(client, prepared, D::DELIVERY, |value| {
         <D::Event as crate::generated::Codec>::decode(value)
             .map(Some)
             .map_err(|error| TrellisClientError::Codec(error.to_string()))
@@ -413,8 +543,7 @@ where
 ///
 /// # Errors
 ///
-/// Returns a setup error when the data subscription cannot be flushed or the
-/// consumer admission bound is reached.
+/// Returns a setup error when the consumer admission bound is reached.
 pub(crate) async fn install_operation_watch_handle<T, F>(
     client: &crate::client::TrellisClient,
     prepared: PreparedClientSession,
@@ -424,30 +553,28 @@ where
     T: Send + 'static,
     F: Fn(serde_json::Value) -> Result<Option<T>, TrellisClientError> + Send + 'static,
 {
-    install_prepared_handle(client, prepared, decode).await
+    install_prepared_handle(client, prepared, LiveDelivery::Ordered, decode).await
 }
 
 async fn install_prepared_handle<T, F>(
     client: &crate::client::TrellisClient,
     prepared: PreparedClientSession,
+    delivery: LiveDelivery,
     decode: F,
 ) -> Result<crate::live::subscription::LiveSubscription<T>, TrellisClientError>
 where
     T: Send + 'static,
     F: Fn(serde_json::Value) -> Result<Option<T>, TrellisClientError> + Send + 'static,
 {
+    let PreparedClientSession {
+        verified: prepared,
+        ingress,
+        refusal,
+        permit,
+    } = prepared;
     if tokio::time::Instant::now() >= prepared.deadline {
         return Err(TrellisClientError::Timeout);
     }
-    let manager = client.live_manager().ok_or_else(|| {
-        TrellisClientError::Bootstrap("live manager is unavailable for this connection".into())
-    })?;
-    let permit = manager.clone().admit_consumer().map_err(|code| {
-        TrellisClientError::Live(super::types::LiveStreamError::new(
-            code,
-            format!("local live admission rejected: {}", code.as_str()),
-        ))
-    })?;
     // The observation pins the generation the opening exchange already acquired;
     // its control and data pump use that exact physical attachment, so a loss of
     // any other generation never affects this session.
@@ -455,6 +582,7 @@ where
     let core = Arc::new(ConsumerCore::new(
         prepared.offer.session_id.clone(),
         prepared.offer.session_kind,
+        delivery,
     ));
     core.set_phase(ConsumerPhase::Prepared);
     let provider_guard = std::sync::Arc::new(prepared.provider_guard);
@@ -475,7 +603,7 @@ where
         inbox_prefix: client.inbox_prefix().to_owned(),
         session_id: prepared.offer.session_id.clone(),
         control_subject: prepared.offer.control_subject.clone(),
-        pinned_session_key: prepared.peer.session_key.clone(),
+        provider_key: prepared.provider_key,
         pinned_identity: prepared.peer.clone(),
         provider_guard: std::sync::Arc::clone(&provider_guard_slot),
         close_started: std::sync::atomic::AtomicBool::new(false),
@@ -499,7 +627,8 @@ where
         permit,
     );
     let drain = pump.spawn(
-        nats,
+        ingress,
+        refusal,
         prepared.offer.data_subject.clone(),
         pump_lease,
         close_slot.clone(),
@@ -599,20 +728,11 @@ pub(crate) fn reservation_budget() -> Duration {
 /// Sleep until an optional deadline; wait forever when none is scheduled.
 async fn wait_until(deadline: Option<tokio::time::Instant>) {
     match deadline {
+        // A threshold crossing is already due. Sleeping would round it
+        // up to a timer tick, even with a full receive queue.
+        Some(deadline) if deadline <= tokio::time::Instant::now() => {}
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
-    }
-}
-
-/// Return the earlier of two optional monotonic deadlines.
-fn earliest_deadline(
-    first: Option<tokio::time::Instant>,
-    second: Option<tokio::time::Instant>,
-) -> Option<tokio::time::Instant> {
-    match (first, second) {
-        (Some(first), Some(second)) => Some(first.min(second)),
-        (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
-        (None, None) => None,
     }
 }
 
@@ -620,18 +740,23 @@ fn earliest_deadline(
 ///
 /// Signed authorization validity uses the existing wall-clock policy; only the
 /// local wake is monotonic.
-fn guard_deadline(guard: &LiveAuthorityGuard) -> Option<tokio::time::Instant> {
+fn guard_deadline(guard: &LiveAuthorityGuard) -> tokio::time::Instant {
     let expires_at = guard.expires_at_seconds();
     let now = crate::client::now_iat_seconds() as i64;
     let remaining = expires_at.saturating_sub(now).max(0) as u64;
-    Some(tokio::time::Instant::now() + Duration::from_secs(remaining))
+    tokio::time::Instant::now() + Duration::from_secs(remaining)
 }
 
 /// Releases the consumer session when the pump task actually exits.
-struct PumpCleanup<T>(Arc<ConsumerCore<T>>);
+struct PumpCleanup<T>(Arc<ConsumerCore<T>>, super::subscription::ProviderGuardSlot);
 
 impl<T> Drop for PumpCleanup<T> {
     fn drop(&mut self) {
+        if self.0.committed_end().is_some_and(|end| end.is_complete()) {
+            if let Ok(mut slot) = self.1.lock() {
+                slot.take();
+            }
+        }
         self.0.cleanup_finished();
     }
 }
@@ -699,9 +824,10 @@ impl<T> ConsumerPump<T> {
     ///
     /// Never returns an error: every failure commits one terminal outcome on
     /// the consumer core so the application sees exactly one diagnosis.
-    pub(crate) fn spawn<F>(
+    fn spawn<F>(
         self,
-        nats: async_nats::Client,
+        mut ingress: OpeningSubscription,
+        mut refusal: crate::client::SubscriptionRefusal,
         data_subject: String,
         lease: TransportLease,
         close_slot: Arc<std::sync::Mutex<Option<TransportLease>>>,
@@ -711,9 +837,6 @@ impl<T> ConsumerPump<T> {
         T: Send + 'static,
         F: Fn(serde_json::Value) -> Result<Option<T>, TrellisClientError> + Send + 'static,
     {
-        // Register before subscribing, so the broker's refusal of the data
-        // subscription is retained until this pump exits.
-        let mut refusal = lease.watch_subscription_refusal(&data_subject);
         tokio::spawn(async move {
             // The pump releases its independent lease and any leftover handle
             // slot when this task ends, so a naturally terminal session frees
@@ -724,108 +847,103 @@ impl<T> ConsumerPump<T> {
             };
             // Actual local cleanup completion is this task's exit, including
             // every early return and the aborted-by-Drop path.
-            let _cleanup = PumpCleanup(Arc::clone(&self.core));
+            let _cleanup = PumpCleanup(
+                Arc::clone(&self.core),
+                Arc::clone(&self.control.provider_guard),
+            );
             let mut guard_changes = self.guard.subscribe_changes();
             // A prepared handle keeps an active deadline and admission even
             // when the application never iterates it: the reservation starts
             // before the opening exchange and does not restart here.
-            tokio::select! {
-                _ = self.core.start.notified() => {}
-                _ = self.cancellation.cancelled() => return,
-                _ = tokio::time::sleep_until(self.deadline) => {
-                    self.core.commit_end(consumer_failure(
-                        LiveErrorCode::SetupTimeout,
-                        "live prepared session expired before activation",
-                    ));
-                    self.core.wake();
-                    return;
-                }
+            let started = ingress
+                .buffer_until(async {
+                    tokio::select! {
+                        biased;
+                        _ = self.cancellation.cancelled() => false,
+                        () = refusal.refused() => {
+                            self.core.commit_end(consumer_failure(
+                                LiveErrorCode::Disconnected,
+                                "live data subscription failed: the broker refused it",
+                            ));
+                            false
+                        }
+                        _ = tokio::time::sleep_until(self.deadline) => {
+                            self.core.commit_end(consumer_failure(
+                                LiveErrorCode::SetupTimeout,
+                                "live prepared session expired before activation",
+                            ));
+                            false
+                        }
+                        _ = self.core.start.notified() => true,
+                    }
+                })
+                .await;
+            if !started {
+                self.core.wake();
+                return;
             }
             let session_id = self.core.session_id.clone();
             let mut deadlines = LiveDeadlines::prepared_until(self.deadline);
-            let mut subscription = match nats.subscribe(data_subject.clone()).await {
-                Ok(subscription) => subscription.peekable(),
-                Err(_) => {
-                    self.core.commit_end(consumer_failure(
-                        LiveErrorCode::Disconnected,
-                        "live data subscription could not be installed",
-                    ));
-                    return;
-                }
-            };
-            if nats.flush().await.is_err() {
-                self.core.commit_end(consumer_failure(
-                    LiveErrorCode::Disconnected,
-                    "live data subscription could not be flushed",
-                ));
-                return;
-            }
             self.core.set_phase(ConsumerPhase::Activating);
             if let Err(lost) = self.guard.reconcile().await {
                 self.core.commit_end(authority_failure(&lost));
                 return;
             }
-
-            // Activation: bounded fresh-proof retries within the reservation.
             let reservation_deadline = self.deadline;
-            let activate = activate_control(&session_id);
-            let activate_seq = self.control.next_control_seq();
-            loop {
-                let attempt = tokio::select! {
-                    _ = self.cancellation.cancelled() => {
-                        self.core.discard_queue();
-                        self.core.commit_end(LiveEnd::new(LiveEndReason::Cancelled, None));
-                        return;
-                    }
-                    // No provider frame can reach this session any more.
-                    () = refusal.refused() => {
-                        self.core.commit_end(consumer_failure(
-                            LiveErrorCode::Disconnected,
-                            "live data subscription failed: the broker refused it",
-                        ));
-                        return;
-                    }
-                    frame = std::pin::Pin::new(&mut subscription).peek() => {
-                        if frame.is_none() {
-                            self.core.commit_end(consumer_failure(
-                                LiveErrorCode::Disconnected,
-                                "live data subscription failed: it ended",
-                            ));
-                            return;
-                        }
-                        // A provider frame before the reply, such as the END
-                        // of a session its stopping provider ended, is read
-                        // by the loop below.
-                        break;
-                    }
-                    result = self.control.send_control(&activate, activate_seq) => result,
-                };
-                match attempt {
-                    Ok(ack) if ack.state != trellis_protocol::LiveSessionState::Closed => break,
-                    Ok(_) => {
-                        self.core.commit_end(consumer_failure(
-                            LiveErrorCode::SetupTimeout,
-                            "live session closed during activation",
-                        ));
-                        return;
-                    }
-                    Err(_) if tokio::time::Instant::now() < reservation_deadline => continue,
-                    Err(_) => {
-                        self.core.commit_end(consumer_failure(
-                            LiveErrorCode::SetupTimeout,
-                            "live activation did not complete within the reservation",
-                        ));
-                        return;
-                    }
-                }
-            }
+            let subscription = futures_util::stream::iter(ingress.pending)
+                .chain(ingress.subscription)
+                .filter(move |message| {
+                    std::future::ready(message.subject.as_str() == data_subject)
+                });
 
-            let mut next_expected: u64 = 1;
+            // Independent sessions already give a busy executor work. For a
+            // lightly loaded connection, overlap at most four small proofs.
+            // Buffered preserves order, including controls. Dropping the pump
+            // aborts outstanding tasks. Neither path admits data speculatively.
+            let workers = tokio::runtime::Handle::current().metrics().num_workers();
+            let parallel = self
+                .permit
+                .as_ref()
+                .is_some_and(|p| p.can_parallelize(workers));
+            let control = Arc::clone(&self.control);
+            let limit = self.max_data_body_bytes;
+            let subscription = if parallel {
+                futures_util::future::Either::Left(
+                    subscription
+                        .map(move |message| {
+                            if message.payload.len() > 4096
+                                || !matches!(message.payload.first(), Some(b'D' | b'G'))
+                            {
+                                return futures_util::future::Either::Left(
+                                    futures_util::future::ready(Ok((message, None))),
+                                );
+                            }
+                            let control = Arc::clone(&control);
+                            let check = tokio::spawn(async move {
+                                let frame = authenticate_frame(&control, &message, limit);
+                                (message, Some(frame))
+                            });
+                            futures_util::future::Either::Right(
+                                tokio_util::task::AbortOnDropHandle::new(check),
+                            )
+                        })
+                        .buffered(4),
+                )
+            } else {
+                futures_util::future::Either::Right(subscription.map(|message| Ok((message, None))))
+            };
+            let subscription = subscription.peekable();
+            tokio::pin!(subscription);
+            // Losing a select to DATA leaves these waits registered. The
+            // subscription, cancellation token and timer live for the pump.
+            let refused = refusal.refused();
+            let cancelled = self.cancellation.cancelled();
+            let timer = tokio::time::sleep_until(reservation_deadline);
+            tokio::pin!(refused, cancelled, timer);
+            let mut last_received: u64 = 0;
             let mut last_credit_sent: u64 = 0;
-            // One logical credit control is outstanding at a time; retries
-            // reuse its identical body and sequence, and newer consumption is
-            // coalesced into the next logical control.
-            let mut pending_credit: Option<(u64, u64, u64)> = None;
+            let mut last_large_frame = 0;
+            let mut waiting_challenge: Option<String> = None;
             // The provider re-sends an unanswered challenge unchanged, so one
             // can arrive again after this pump answered it. Every control
             // sequence must reach the provider in order, and it consumes a
@@ -835,6 +953,7 @@ impl<T> ConsumerPump<T> {
             // and leave every later control a gap. The flag records whether
             // the provider acknowledged this pulse.
             let mut answered: Option<(LiveControl, bool)> = None;
+            let mut activation = None;
             loop {
                 if self.core.committed_end().is_some() {
                     return;
@@ -843,15 +962,25 @@ impl<T> ConsumerPump<T> {
                     // The data subscription and peer pulse work are stopped;
                     // only the bounded local drain and its stall deadline
                     // remain. Local handoff progress re-arms that clock.
-                    if self.core.drain_complete().is_some() {
+                    let ended = self.core.end_notify.notified();
+                    if self.core.is_closed() || self.core.drain_complete().is_some() {
                         return;
                     }
                     let next = deadlines.next_due();
                     tokio::select! {
-                        _ = self.cancellation.cancelled() => {
+                        biased;
+                        _ = &mut cancelled => {
                             self.core.discard_queue();
                             self.core.commit_end(LiveEnd::new(LiveEndReason::Cancelled, None));
                             return;
+                        }
+                        _ = ended => return,
+                        _ = self.core.credit_notify.notified() => {
+                            let consumed = self.core.consumed_seq();
+                            if consumed > last_credit_sent {
+                                deadlines.note_stall_reset(tokio::time::Instant::now());
+                                last_credit_sent = consumed;
+                            }
                         }
                         _ = wait_until(next) => {
                             let now = tokio::time::Instant::now();
@@ -864,25 +993,96 @@ impl<T> ConsumerPump<T> {
                                 return;
                             }
                         }
-                        _ = self.core.end_notify.notified() => {
-                            let consumed = self.core.consumed_seq();
-                            if consumed > last_credit_sent {
-                                deadlines.note_consumption(
-                                    tokio::time::Instant::now(),
-                                    consumed - last_credit_sent,
-                                );
-                                last_credit_sent = consumed;
-                            }
-                            if self.core.drain_complete().is_some() {
-                                return;
-                            }
-                        }
                     }
                     continue;
                 }
-                let next = earliest_deadline(deadlines.next_due(), guard_deadline(&self.guard));
+                if let Some(challenge_id) = waiting_challenge.take() {
+                    if activation.is_some() {
+                        // The outstanding pulse already answers this retry.
+                        continue;
+                    }
+                    if let Err(lost) = self.guard.reconcile().await {
+                        self.core.discard_queue();
+                        self.core.commit_end(authority_failure(&lost));
+                        return;
+                    }
+                    let pulse = match &answered {
+                        Some((LiveControl::Pulse(pulse), true))
+                            if pulse.challenge_id == challenge_id =>
+                        {
+                            continue;
+                        }
+                        Some((pulse @ LiveControl::Pulse(previous), false))
+                            if previous.challenge_id == challenge_id =>
+                        {
+                            pulse.clone()
+                        }
+                        _ => pulse_control(
+                            &session_id,
+                            self.control.next_control_seq(),
+                            &challenge_id,
+                            self.core.received_seq(),
+                            self.core.consumed_seq(),
+                        ),
+                    };
+                    let control_seq = pulse.control_seq().get();
+                    answered = Some((pulse.clone(), false));
+                    if matches!(self.core.phase(), ConsumerPhase::Activating) {
+                        let control = Arc::clone(&self.control);
+                        activation = Some(Box::pin(async move {
+                            control.send_control(&pulse, control_seq).await
+                        }));
+                        continue;
+                    }
+                    let ack = tokio::select! {
+                        _ = &mut cancelled => {
+                            self.core.discard_queue();
+                            self.core.commit_end(LiveEnd::new(
+                                LiveEndReason::Cancelled,
+                                None,
+                            ));
+                            return;
+                        }
+                        result = self.control.send_control(&pulse, control_seq) =>
+                            result,
+                    };
+                    if ack.is_ok_and(|ack| ack.state == trellis_protocol::LiveSessionState::Active)
+                    {
+                        answered = Some((pulse, true));
+                        deadlines.fresh_round_trip(tokio::time::Instant::now(), false);
+                    }
+                    continue;
+                }
+                // A sampling window can fill before the regular threshold.
+                // A waiting latest snapshot needs prompt credit. Keep best
+                // effort batched even when full: refilling on every handoff
+                // keeps a slow reader permanently one full window behind.
+                let consumed = self.core.consumed_seq();
+                let unreported = consumed - last_credit_sent;
+                // Both ends know the whole window, so half of it in readings or
+                // bytes is enough. Never advance credit past the application.
+                if (unreported >= ACK_FRAME_THRESHOLD
+                    || self.core.byte_credit_due()
+                    || last_large_frame > last_credit_sent
+                    || self.core.sample_window.is_some_and(|window| {
+                        consumed - last_credit_sent >= window.div_ceil(2)
+                            || (self.core.coalesce
+                                && self.core.received_seq() - last_credit_sent >= window)
+                    }))
+                    && consumed > last_credit_sent
+                {
+                    deadlines.prompt_credit(tokio::time::Instant::now());
+                }
+                let expiry = guard_deadline(&self.guard);
+                let next = deadlines.next_due().map_or(expiry, |due| due.min(expiry));
+                if next != timer.deadline() {
+                    timer.as_mut().reset(next);
+                }
+                let activating = activation.is_some();
                 tokio::select! {
-                    _ = self.cancellation.cancelled() => {
+                    // Bound control work ahead of an always-ready DATA stream.
+                    biased;
+                    _ = &mut cancelled => {
                         self.core.discard_queue();
                         self.core.commit_end(LiveEnd::new(LiveEndReason::Cancelled, None));
                         return;
@@ -890,10 +1090,9 @@ impl<T> ConsumerPump<T> {
                     _ = self.core.credit_notify.notified() => {
                         let consumed = self.core.consumed_seq();
                         if consumed > last_credit_sent {
-                            deadlines.note_consumption(
-                                tokio::time::Instant::now(),
-                                consumed - last_credit_sent,
-                            );
+                            // Arm the maximum delay. The loop checks the
+                            // cumulative threshold against ready DATA.
+                            deadlines.note_consumption(tokio::time::Instant::now(), 0);
                         }
                     }
                     _ = guard_changes.recv() => {
@@ -903,7 +1102,13 @@ impl<T> ConsumerPump<T> {
                             return;
                         }
                     }
-                    _ = wait_until(next) => {
+                    _ = async {
+                        // Threshold credit is already due. Do not round it up
+                        // to the runtime's next timer tick.
+                        if next > tokio::time::Instant::now() {
+                            timer.as_mut().await;
+                        }
+                    } => {
                         let now = tokio::time::Instant::now();
                         if let Err(lost) = self.guard.reconcile().await {
                             self.core.discard_queue();
@@ -927,56 +1132,96 @@ impl<T> ConsumerPump<T> {
                             }
                             Some(DeadlineAction::CreditDue) => {
                                 deadlines.credit_sent();
-                                if pending_credit.is_none() {
-                                    let consumed = self.core.consumed_seq();
-                                    if consumed > last_credit_sent {
-                                        pending_credit = Some((
-                                            self.control.next_control_seq(),
-                                            self.core.received_seq(),
-                                            consumed,
-                                        ));
-                                    }
+                                let consumed = self.core.consumed_seq();
+                                if consumed <= last_credit_sent {
+                                    continue;
                                 }
-                                if let Some((control_seq, received, consumed)) = pending_credit {
-                                    let acked = self
-                                        .control
-                                        .send_control(
-                                            &credit_control(
-                                                &session_id,
-                                                control_seq,
-                                                received,
-                                                consumed,
-                                            ),
-                                            control_seq,
-                                        )
-                                        .await
-                                        .is_ok();
-                                    if acked {
-                                        last_credit_sent = last_credit_sent.max(consumed);
-                                        pending_credit = None;
-                                    } else {
-                                        // Retain the logical control and re-arm one
-                                        // bounded retry with the identical body.
-                                        deadlines.note_consumption(now, 0);
-                                    }
+                                let received = self.core.received_seq();
+                                if self.control.send_credit(received, consumed).await.is_err() {
+                                    deadlines.note_consumption(now, 0);
+                                    continue;
                                 }
+                                tracing::trace!(
+                                    target: "trellis::live::flow",
+                                    consumed, received, "credit_published"
+                                );
+                                last_credit_sent = consumed;
+                                if self.core.mark_credit_sent(consumed) != 0 {
+                                    deadlines.note_consumption(now, 0);
+                                }
+                                tokio::task::yield_now().await;
                             }
                             _ => {}
                         }
                     }
-                    () = refusal.refused() => {
+                    () = &mut refused => {
                         self.core.commit_end(consumer_failure(
                             LiveErrorCode::Disconnected,
                             "live data subscription failed: the broker refused it",
                         ));
                         return;
                     }
-                    message = subscription.next() => {
+                    ack = async {
+                        match &mut activation {
+                            Some(pulse) => pulse.await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        activation = None;
+                        let now = tokio::time::Instant::now();
+                        // Loss of the pulse or its reply is ambiguous. Retry
+                        // the same logical control with a fresh request proof.
+                        if now < reservation_deadline
+                            && matches!(ack, Err(TrellisClientError::Timeout))
+                        {
+                            if let Some((LiveControl::Pulse(pulse), false)) = &answered {
+                                waiting_challenge = Some(pulse.challenge_id.clone());
+                                continue;
+                            }
+                        }
+                        if now >= reservation_deadline
+                            || !ack.is_ok_and(|ack| {
+                                ack.state == trellis_protocol::LiveSessionState::Active
+                            })
+                        {
+                            self.core.commit_end(consumer_failure(
+                                LiveErrorCode::SetupTimeout, "live activation was not confirmed",
+                            ));
+                            return;
+                        }
+                        if let Some((_, acknowledged)) = &mut answered {
+                            *acknowledged = true;
+                        }
+                        deadlines.commit_active(now, false);
+                        self.core.set_phase(ConsumerPhase::Active);
+                    }
+                    message = async {
+                        // A signed END can interrupt the pulse wait. Leave DATA
+                        // in order until the matching active ack is verified.
+                        if activating {
+                            if let Some(Ok((msg, _))) = subscription.as_mut().peek().await {
+                                if msg.payload.first() != Some(&b'{') {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        }
+                        subscription.next().await
+                    } => {
                         // Frames already received are read before the end.
                         let Some(message) = message else {
                             self.core.commit_end(consumer_failure(
                                 LiveErrorCode::Disconnected,
                                 "live data subscription failed: it ended",
+                            ));
+                            return;
+                        };
+                        tracing::trace!(
+                            target: "trellis::live::flow",
+                            expected = last_received.saturating_add(1), "frame_received"
+                        );
+                        let Ok((message, checked)) = message else {
+                            self.core.commit_end(consumer_failure(
+                                LiveErrorCode::ProtocolError, "live verification task stopped",
                             ));
                             return;
                         };
@@ -989,80 +1234,61 @@ impl<T> ConsumerPump<T> {
                         }
                         // Frames must authenticate against the pinned provider
                         // before they influence state; garbage is discarded.
-                        let Ok(frame) = trellis_protocol::parse_live_frame(
-                            &message.payload,
-                            self.max_data_body_bytes,
-                        ) else {
-                            if let Ok(telemetry) = self.core.telemetry.lock() {
-                                telemetry
-                                    .rejection(super::telemetry::LiveRejection::InvalidProtocol);
+                        let (frame, context) = match checked.unwrap_or_else(|| {
+                            authenticate_frame(&self.control, &message, limit)
+                        }) {
+                            Ok(frame) => frame,
+                            Err(reason) => {
+                                if let Ok(telemetry) = self.core.telemetry.lock() {
+                                    telemetry.rejection(reason);
+                                }
+                                continue;
                             }
-                            continue;
                         };
-                        if !verify_provider_frame(&self.control, &message, &frame) {
-                            if let Ok(telemetry) = self.core.telemetry.lock() {
-                                telemetry
-                                    .rejection(super::telemetry::LiveRejection::InvalidSignature);
+                        if let VerifiedFrame::Data(data) = &frame {
+                            // A replay must not replace coverage or release credit.
+                            if data.first <= last_received
+                                || (data.values.len() > 1 && !self.core.allow_groups)
+                            {
+                                continue;
                             }
-                            continue;
+                        }
+                        // Replace coverage only in receive order, after proof verification.
+                        if self.guard.context_digest() != context {
+                            let Ok(candidate) = self.guard.prepare_replacement(&context).await
+                            else {
+                                continue;
+                            };
+                            if self.guard.commit_replacement(candidate).is_err() {
+                                continue;
+                            }
                         }
                         if let Ok(telemetry) = self.core.telemetry.lock() {
                             telemetry.frame(
-                                super::telemetry::LiveFrameClass::Control,
+                                if matches!(frame, VerifiedFrame::Data(_)) {
+                                    super::telemetry::LiveFrameClass::Data
+                                } else {
+                                    super::telemetry::LiveFrameClass::Control
+                                },
                                 super::telemetry::LiveDirection::Receive,
                             );
-                            if matches!(frame, LiveFrame::Data(_)) {
-                                telemetry.frame(
-                                    super::telemetry::LiveFrameClass::Data,
-                                    super::telemetry::LiveDirection::Receive,
-                                );
-                            }
                         }
-                        match &frame {
-                            LiveFrame::Data(data) => {
-                                let seq = data.seq.get();
-                                if seq > next_expected {
+                        match frame {
+                            VerifiedFrame::Data(data) => {
+                                let seq = data.first;
+                                if seq != last_received + 1 {
                                     self.core.commit_end(consumer_failure(
                                         LiveErrorCode::DeliveryGap,
                                         "live delivery sequence gap",
                                     ));
                                     return;
                                 }
-                                if seq < next_expected {
-                                    // Already received; discard without credit.
-                                    continue;
-                                }
-                                next_expected = seq + 1;
-                                match decode(data.value.clone()) {
-                                    Ok(Some(value)) => {
-                                        // Charge the complete received DATA body,
-                                        // not a re-serialized value projection.
-                                        let encoded_len = message.payload.len() as u64;
-                                        if !self.core.admit(super::subscription::AdmittedItem {
-                                            value,
-                                            encoded_len,
-                                        }) {
-                                            self.core.commit_end(consumer_failure(
-                                                LiveErrorCode::ConsumerSlow,
-                                                "bounded live ingress exceeded",
-                                            ));
-                                            return;
-                                        }
-                                        self.core.record_received();
-                                    }
-                                    Ok(None) => {
-                                        // Keepalive and other filtered frames still
-                                        // occupy their ordered sequence slot and
-                                        // release credit once the prefix is clear.
-                                        self.core.record_received();
-                                        if !self.core.release_filtered() {
-                                            self.core.commit_end(consumer_failure(
-                                                LiveErrorCode::ConsumerSlow,
-                                                "bounded live ingress exceeded",
-                                            ));
-                                            return;
-                                        }
-                                    }
+                                // Validate every member before exposing any of this proof.
+                                let decoded = data.values.into_iter()
+                                    .map(&decode)
+                                    .collect::<Result<Vec<_>, _>>();
+                                let decoded = match decoded {
+                                    Ok(decoded) => decoded,
                                     Err(error) => {
                                         self.core.commit_end(consumer_failure(
                                             LiveErrorCode::ProtocolError,
@@ -1070,9 +1296,34 @@ impl<T> ConsumerPump<T> {
                                         ));
                                         return;
                                     }
+                                };
+                                last_received += decoded.len() as u64;
+                                // A large publication leaves little room for the next.
+                                if data.charge * 16 > trellis_protocol::WINDOW_BYTES {
+                                    last_large_frame = last_received;
+                                }
+                                // Filtered keepalives keep their slots in order.
+                                if !self.core.admit_group(decoded.into_iter(), data.charge) {
+                                    self.core.commit_end(consumer_failure(
+                                        LiveErrorCode::ConsumerSlow,
+                                        "bounded live ingress exceeded",
+                                    ));
+                                    return;
+                                }
+                                tracing::trace!(
+                                    target: "trellis::live::flow",
+                                    seq = last_received, "data_admitted"
+                                );
+                                // On a shared runtime a ready queue can monopolize the
+                                // thread. Let the application actually consume a prefix
+                                // before we fill the entire window.
+                                if (seq - 1) / 8 != last_received / 8
+                                    && last_received - self.core.consumed_seq() >= 8
+                                {
+                                    tokio::task::yield_now().await;
                                 }
                             }
-                            LiveFrame::Challenge(challenge) => {
+                            VerifiedFrame::Challenge(challenge) => {
                                 if challenge.last_sent_seq.get() > self.core.received_seq() {
                                     self.core.commit_end(consumer_failure(
                                         LiveErrorCode::DeliveryGap,
@@ -1080,55 +1331,10 @@ impl<T> ConsumerPump<T> {
                                     ));
                                     return;
                                 }
-                                let pulse = match &answered {
-                                    Some((LiveControl::Pulse(pulse), true))
-                                        if pulse.challenge_id == challenge.challenge_id =>
-                                    {
-                                        continue;
-                                    }
-                                    Some((pulse @ LiveControl::Pulse(previous), false))
-                                        if previous.challenge_id == challenge.challenge_id =>
-                                    {
-                                        pulse.clone()
-                                    }
-                                    _ => pulse_control(
-                                        &session_id,
-                                        self.control.next_control_seq(),
-                                        &challenge.challenge_id,
-                                        self.core.received_seq(),
-                                        self.core.consumed_seq(),
-                                    ),
-                                };
-                                let control_seq = pulse.control_seq().get();
-                                answered = Some((pulse.clone(), false));
-                                let ack = tokio::select! {
-                                    _ = self.cancellation.cancelled() => {
-                                        self.core.discard_queue();
-                                        self.core.commit_end(LiveEnd::new(
-                                            LiveEndReason::Cancelled,
-                                            None,
-                                        ));
-                                        return;
-                                    }
-                                    result = self.control.send_control(&pulse, control_seq) =>
-                                        result,
-                                };
-                                // Only a matching, authenticated pulse ack commits
-                                // activation or renews the fresh-round-trip clock.
-                                if let Ok(ack) = ack {
-                                    if ack.state == trellis_protocol::LiveSessionState::Active {
-                                        answered = Some((pulse, true));
-                                        let now = tokio::time::Instant::now();
-                                        if matches!(self.core.phase(), ConsumerPhase::Activating) {
-                                            deadlines.commit_active(now, false);
-                                            self.core.set_phase(ConsumerPhase::Active);
-                                        } else {
-                                            deadlines.fresh_round_trip(now, false);
-                                        }
-                                    }
-                                }
+                                // A provider retries the same challenge until answered.
+                                waiting_challenge = Some(challenge.challenge_id);
                             }
-                            LiveFrame::End(end) => {
+                            VerifiedFrame::End(end) => {
                                 if end.final_seq.get() != self.core.received_seq() {
                                     self.core.commit_end(consumer_failure(
                                         LiveErrorCode::DeliveryGap,
@@ -1136,23 +1342,15 @@ impl<T> ConsumerPump<T> {
                                     ));
                                     return;
                                 }
-                                // One end-ack confirms transport receipt, not
-                                // application processing; queued items drain
-                                // locally afterwards.
+                                // Snapshot the transport cursors before the reader drains.
                                 let control_seq = self.control.next_control_seq();
-                                let _ = self
-                                    .control
-                                    .send_control(
-                                        &end_ack_control(
-                                            &session_id,
-                                            control_seq,
-                                            end.final_seq.get(),
-                                            self.core.received_seq(),
-                                            self.core.consumed_seq(),
-                                        ),
-                                        control_seq,
-                                    )
-                                    .await;
+                                let ack = end_ack_control(
+                                    &session_id,
+                                    control_seq,
+                                    end.final_seq.get(),
+                                    self.core.received_seq(),
+                                    self.core.consumed_seq(),
+                                );
                                 let end = match &end.terminal.error {
                                     Some(error) => LiveEnd::new(
                                         end.terminal.reason,
@@ -1165,15 +1363,44 @@ impl<T> ConsumerPump<T> {
                                     ),
                                     None => LiveEnd::new(end.terminal.reason, None),
                                 };
-                                if end.is_complete() {
-                                    self.core.set_pending_end(end);
-                                    self.core.set_phase(ConsumerPhase::Draining);
-                                    deadlines.begin_draining();
-                                    deadlines.data_admitted(tokio::time::Instant::now());
-                                } else {
+                                if !end.is_complete() {
                                     self.core.commit_end(end);
+                                    let _ = self.control.send_control(&ack, control_seq).await;
                                     return;
                                 }
+                                // The verified END and the local queue decide completion.
+                                // Keep the pump's permit and generation until cleanup settles.
+                                self.core.set_phase(ConsumerPhase::Draining);
+                                self.core.set_pending_end(end.clone());
+                                last_credit_sent = self.core.consumed_seq();
+                                deadlines.begin_draining();
+                                deadlines.data_admitted(tokio::time::Instant::now());
+                                let _ = self.core.drain_complete();
+                                let response = tokio::time::timeout(
+                                    super::subscription::close_exchange(),
+                                    self.control.send_control(&ack, control_seq),
+                                ).await;
+                                use trellis_protocol::{CleanupStatus, LiveSessionState};
+                                let (remote, cleanup) = match response {
+                                    Ok(Ok(reply)) if reply.state == LiveSessionState::Closed => {
+                                        let cleanup = match reply.cleanup {
+                                            Some(CleanupStatus::Complete) => {
+                                                CloseCleanupState::Complete
+                                            }
+                                            Some(CleanupStatus::Incomplete) => {
+                                                CloseCleanupState::Incomplete
+                                            }
+                                            None => CloseCleanupState::Unknown,
+                                        };
+                                        (CloseRemoteState::Confirmed, cleanup)
+                                    }
+                                    _ => (
+                                        CloseRemoteState::Unconfirmed,
+                                        CloseCleanupState::Unknown,
+                                    ),
+                                };
+                                let receipt = LiveCloseReceipt::new(end, remote, cleanup);
+                                let _ = self.core.end_receipt.set(receipt);
                             }
                         }
                     }
@@ -1183,53 +1410,90 @@ impl<T> ConsumerPump<T> {
     }
 }
 
-/// Verify one provider-origin frame against the pinned session identity.
-///
-/// A frame that fails authentication is discarded without influencing state,
-/// so injected garbage cannot close a valid session.
-fn verify_provider_frame(
+// Keep verified DATA in its native compact representation. Its signed
+// subject already binds the session, so the pump needs only the sequence
+// and owned value. Control frames retain their validated wire fields.
+enum VerifiedFrame {
+    Data(super::compact::Data),
+    Challenge(trellis_protocol::LiveChallengeFrame),
+    End(trellis_protocol::LiveEndFrame),
+}
+
+fn authenticate_frame(
     control: &ConsumerControl,
     message: &async_nats::Message,
-    frame: &LiveFrame,
-) -> bool {
-    let headers = message.headers.as_ref();
-    let context_digest = headers
-        .and_then(|headers| headers.get("authorization-context"))
-        .map(ToString::to_string);
-    let session_key = headers
-        .and_then(|headers| headers.get("session-key"))
-        .map(ToString::to_string);
-    let proof = headers
-        .and_then(|headers| headers.get("trellis-live-proof"))
-        .map(ToString::to_string);
-    let (Some(context_digest), Some(session_key), Some(proof)) =
-        (context_digest, session_key, proof)
-    else {
-        return false;
+    limit: u64,
+) -> Result<(VerifiedFrame, String), super::telemetry::LiveRejection> {
+    use super::telemetry::LiveRejection::{InvalidProtocol, InvalidSignature};
+    if matches!(message.payload.first(), Some(b'D' | b'G')) {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let bytes = &message.payload;
+        if bytes.len() <= super::DATA_PREFIX_BYTES + super::DATA_TRAILER_BYTES
+            || bytes.len() as u64 > limit
+            || message.headers.is_some()
+        {
+            return Err(InvalidProtocol);
+        }
+        let (signed, trailer) = bytes.split_at(bytes.len() - super::DATA_TRAILER_BYTES);
+        let context: &[u8; 32] = trailer[..32].try_into().map_err(|_| InvalidSignature)?;
+        // Subscription and proof bind the exact session-specific delivery subject.
+        let digest = trellis_protocol::live::live_server_proof_digest_bytes(
+            context,
+            &message.subject,
+            signed,
+        )
+        .map_err(|_| InvalidSignature)?;
+        let signature =
+            ed25519_dalek::Signature::from_slice(&trailer[32..]).map_err(|_| InvalidSignature)?;
+        control
+            .provider_key
+            .verify_strict(&digest, &signature)
+            .map_err(|_| InvalidSignature)?;
+        return Ok((
+            VerifiedFrame::Data(super::compact::decode_data(signed, limit).ok_or(InvalidProtocol)?),
+            URL_SAFE_NO_PAD.encode(context),
+        ));
+    }
+    // Only CHALLENGE and END use the JSON envelope and NATS proof headers.
+    let frame =
+        trellis_protocol::parse_live_frame(&message.payload, 0).map_err(|_| InvalidProtocol)?;
+    let Some(headers) = message.headers.as_ref() else {
+        return Err(InvalidSignature);
     };
-    if session_key != control.pinned_session_key
-        || session_key != control.pinned_identity.session_key
-    {
-        return false;
+    let (Some(context_digest), Some(session_key), Some(proof)) = (
+        headers.get(super::CONTEXT_HEADER),
+        headers.get(super::SESSION_HEADER),
+        headers.get(super::PROOF_HEADER),
+    ) else {
+        return Err(InvalidSignature);
+    };
+    if session_key.as_str() != control.pinned_identity.session_key {
+        return Err(InvalidSignature);
     }
     // The session id binds every frame to this observation.
     if frame.session_id() != control.session_id {
-        return false;
+        return Err(InvalidSignature);
     }
-    let Ok(proof) = trellis_protocol::LiveServerProof::parse(proof) else {
-        return false;
+    let Ok(proof) = trellis_protocol::LiveServerProof::parse(proof.as_str()) else {
+        return Err(InvalidSignature);
     };
     // The exact provider context is resolved and verified asynchronously by
     // the pump before it inspects frame state; this synchronous pre-check only
     // rejects frames that cannot be authentic at all.
-    trellis_protocol::verify_live_server_proof_encoded(
+    trellis_protocol::verify_live_server_proof(
         &proof,
-        &context_digest,
+        context_digest.as_str(),
         &message.subject,
         &message.payload,
-        &session_key,
+        &control.provider_key,
     )
-    .is_ok()
+    .map_err(|_| InvalidSignature)?;
+    let control_frame = match frame {
+        LiveFrame::Challenge(challenge) => VerifiedFrame::Challenge(challenge),
+        LiveFrame::End(end) => VerifiedFrame::End(end),
+        LiveFrame::Data(_) => return Err(InvalidProtocol),
+    };
+    Ok((control_frame, context_digest.as_str().to_owned()))
 }
 
 /// One counter for every Live reply inbox under the client's prefix, openings

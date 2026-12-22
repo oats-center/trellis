@@ -1,6 +1,7 @@
 import { auth } from trellis;
 
 model Value { value: string; }
+model Position { vehicle: string; value: string; }
 model UpdateDetail { count: int64; payload: bytes; }
 model Update { value: string; nested: UpdateDetail; }
 model Empty {}
@@ -22,8 +23,11 @@ api runtime@v1 {
   rpc Generate { input Value; output Value; download; }
   event Changed { payload Value; params [value]; }
   live Watch { input Empty; event Value; }
+  live Latest { input Empty; event Value; delivery latest; }
+  live Fleet { input Empty; event Position; }
+  live Preview { input Empty; event Value; delivery best_effort; }
   capabilities {
-    capability transfers.transport { title "Transport"; description "Exercise the runtime transport surfaces."; grants "The caller may invoke and observe the fixture transports."; allows { rpc Echo; operation Work; operation Upload; operation Ingest; publish event Changed; subscribe event Changed; live Watch; } }
+    capability transfers.transport { title "Transport"; description "Exercise the runtime transport surfaces."; grants "The caller may invoke and observe the fixture transports."; allows { rpc Echo; operation Work; operation Upload; operation Ingest; publish event Changed; subscribe event Changed; live Watch; live Latest; live Fleet; live Preview; } }
     capability echo.call { title "Echo"; description "Invoke the echo RPC."; grants "The caller may echo values."; allows { rpc Echo; } }
     capability operations.work { title "Work"; description "Execute the work operation."; grants "The caller may execute and control work."; allows { operation Work; } }
     capability transfers.download { title "Download"; description "Download a fixture value."; grants "The caller may download values."; allows { rpc Download; rpc Generate; } }

@@ -1,4 +1,8 @@
-import type { Authenticator, NatsConnection } from "@nats-io/nats-core";
+import {
+  ConnectionError,
+  type Authenticator,
+  type NatsConnection,
+} from "@nats-io/nats-core";
 
 import { admittedPolicyCovers } from "../auth/authorization/transport_state.ts";
 import {
@@ -6,6 +10,7 @@ import {
   transportAuthorizationDigestWasm,
   type TransportAuthorizationV1,
 } from "../auth/protocol_wasm.ts";
+import { Backoff, LogLimit } from "../backoff.ts";
 import { TransportError } from "../errors/TransportError.ts";
 import { logger as noopLogger, type LoggerLike } from "../globals.ts";
 
@@ -161,7 +166,7 @@ export type TrellisTransportProvider = {
    * Register a caller waiting for a usable transport and return its release.
    *
    * While any caller is registered, a lost broker is retried at most 1 s after
-   * the last failed attempt instead of on the idle backoff (1 s, 2 s, 4 s, then
+   * the last failed attempt instead of on the idle backoff (up to
    * 8 s), so a request sent as the broker returns does not time out waiting
    * for the next scheduled attempt. Acquisitions that wait register
    * themselves; a caller waiting on something the transport must restore
@@ -170,6 +175,8 @@ export type TrellisTransportProvider = {
   demandRecovery(): () => void;
   /** The underlying failure from the latest failed recovery attempt, if any. */
   lastRecoveryFailure?(): unknown;
+  /** Observe logical shutdown before draining the underlying sockets. */
+  subscribeClose?(listener: () => void): () => void;
   /** Resolves when the logical connection closes. */
   closed(): Promise<void | Error>;
   /** Logical lifecycle event stream (logical disconnect/reconnect/closed). */
@@ -355,6 +362,8 @@ export class TransportGeneration {
 
 /** Dependencies owned by the logical connection that owns the manager. @internal */
 export type TransportGenerationManagerOptions = {
+  /** This connection restores provider subscriptions before activation. */
+  restoresIntake?: boolean;
   /** Bounded participant kind for telemetry; never a subject or grant. */
   kind: "user" | "service" | "device";
   nowSeconds(): number;
@@ -432,11 +441,14 @@ export class TransportGenerationManager implements TrellisTransportProvider {
   #failure?: {
     digest: string;
     attempts: number;
+    canAdvanceProbe: boolean;
+    backoff: Backoff;
     failedAtMs: number;
     nextRetryAtMs: number;
     minRetryAtMs?: number;
     cause?: unknown;
   };
+  readonly #openFailures = new LogLimit();
   #failureTimer?: ReturnType<typeof setTimeout>;
   /** Callers currently waiting for a usable generation. */
   #recoveryDemand = 0;
@@ -767,18 +779,13 @@ export class TransportGenerationManager implements TrellisTransportProvider {
   /** See {@link TrellisTransportProvider.demandRecovery}. @internal */
   demandRecovery(): () => void {
     this.#recoveryDemand += 1;
-    // Pull a pending idle-backoff retry forward to 1 s after the last failed
-    // attempt (never earlier than a server-mandated rate-limit retry floor);
-    // every failure restarts that second, which bounds the rate.
     const failure = this.#failure;
-    const demandedAtMs = failure
-      ? Math.max(failure.failedAtMs + 1_000, failure.minRetryAtMs ?? 0)
-      : undefined;
     if (
-      this.#failureTimer !== undefined &&
+      this.#recoveryDemand === 1 &&
       failure &&
-      demandedAtMs !== undefined &&
-      failure.nextRetryAtMs > demandedAtMs
+      this.#failureTimer !== undefined &&
+      (failure.canAdvanceProbe ||
+        failure.nextRetryAtMs > failure.failedAtMs + 1_000)
     ) {
       this.#scheduleRetry();
     }
@@ -1330,6 +1337,7 @@ export class TransportGenerationManager implements TrellisTransportProvider {
       reason,
     });
     this.#clearFailure();
+    this.#openFailures.recovered();
     if (!this.#logicalConnected) {
       this.#logicalConnected = true;
       this.#emitLogical({ type: "reconnect" });
@@ -2067,17 +2075,23 @@ export class TransportGenerationManager implements TrellisTransportProvider {
     try {
       nc = await this.#openCandidateConnection(prepared.connect);
     } catch (error) {
-      this.#recordFailure(prepared.policyDigest, error);
+      this.#recordFailure(
+        prepared.policyDigest,
+        error,
+        error instanceof ConnectionError,
+      );
       this.#emit({
         type: "transport_generation.open_failed",
         generationId: this.#nextId + 1,
         reason: this.#lastReason,
         outcome: "error",
       });
-      this.#log.warn(
-        { error },
-        "transport generation candidate failed to open",
-      );
+      const held = this.#openFailures.admit();
+      if (held !== undefined)
+        this.#log.warn(
+          { error, held },
+          "transport generation candidate failed to open",
+        );
       return;
     }
     // Until activation, this socket is not in the registered generation set.
@@ -2271,20 +2285,35 @@ export class TransportGenerationManager implements TrellisTransportProvider {
    *
    * A later authorization promotion clears it immediately; otherwise a single
    * timer retries, so waiters never spin and never wait indefinitely after a
-   * failed adoption. An idle connection backs off exponentially (1 s, 2 s,
-   * 4 s, then 8 s between attempts); while a caller is waiting the next
-   * attempt comes at most 1 s after this failure, so a request sent as the
-   * broker returns is not left to time out behind the idle schedule.
+   * failed adoption. Only socket failures with no usable connection get
+   * short probes. Policy changes and admission failures use normal backoff.
    */
-  #recordFailure(digest: string, cause?: unknown): void {
-    const attempts =
-      (this.#failure?.digest === digest ? this.#failure.attempts : 0) + 1;
+  #recordFailure(digest: string, cause?: unknown, socketFailure = false): void {
+    const previous =
+      this.#failure?.digest === digest ? this.#failure : undefined;
+    const attempts = (previous?.attempts ?? 0) + 1;
     const now = Date.now();
-    const exponentialDelayMs = Math.min(
-      1_000 * 2 ** Math.min(attempts - 1, 4),
-      8_000,
-    );
+    const backoff = previous?.backoff ?? new Backoff(1_000, 8_000);
     const rateLimitDelayMs = rateLimitRetryDelayMs(cause, attempts);
+    // A disconnected provider cannot see demand. Give its intake a shorter
+    // jittered timer while keeping a finite budget and honoring rate limits.
+    const intake = this.#options.restoresIntake;
+    // Spread idle clients over a wider interval so they compete less with
+    // foreground admissions. Demand can still advance one pending probe.
+    const idle = !intake && this.#recoveryDemand === 0;
+    const probe =
+      socketFailure &&
+      !this.#logicalConnected &&
+      attempts <= (intake ? 36 : idle ? 5 : 10) &&
+      rateLimitDelayMs === undefined &&
+      backoff.nextDelayMs === 1_000;
+    const delayMs = !probe
+      ? backoff.failed()
+      : intake
+        ? 35 + Math.random() * 40
+        : idle
+          ? 500 + Math.random() * 250
+          : 250 + Math.random() * 50;
     const minRetryAtMs =
       rateLimitDelayMs !== undefined ? now + rateLimitDelayMs : undefined;
     // Keep the failure record (so backoff keeps growing) and only push the
@@ -2292,8 +2321,10 @@ export class TransportGenerationManager implements TrellisTransportProvider {
     this.#failure = {
       digest,
       attempts,
+      canAdvanceProbe: probe && (previous?.canAdvanceProbe ?? true),
+      backoff,
       failedAtMs: now,
-      nextRetryAtMs: Math.max(now + exponentialDelayMs, minRetryAtMs ?? 0),
+      nextRetryAtMs: Math.max(now + delayMs, minRetryAtMs ?? 0),
       minRetryAtMs,
       cause,
     };
@@ -2303,20 +2334,22 @@ export class TransportGenerationManager implements TrellisTransportProvider {
   /**
    * Arm the single retry timer for the recorded failure.
    *
-   * With a caller waiting, the retry is pulled forward to 1 s after the
-   * last failed attempt (or now, if that has passed), except when a rate-limit
-   * retry floor is active. Every attempt that fails records a new failure
-   * time, so waiting callers trigger at most one attempt per second however
-   * many of them there are.
+   * Waiting callers share one immediate short probe per outage. During
+   * long backoff they can shorten the delay to one second after the last
+   * failure. Both paths respect the server's retry floor.
    */
   #scheduleRetry(): void {
     const failure = this.#failure;
     if (!failure || this.#closed) return;
     if (this.#recoveryDemand > 0) {
+      // Demand can arrive during a dial, when there is no timer to wake.
+      // Spend the same one advance here whether the timer was pending
+      // or the in-flight socket just failed. Never add a probe.
       const demandedAtMs = Math.max(
-        failure.failedAtMs + 1_000,
+        failure.canAdvanceProbe ? Date.now() : failure.failedAtMs + 1_000,
         failure.minRetryAtMs ?? 0,
       );
+      failure.canAdvanceProbe = false;
       failure.nextRetryAtMs = Math.min(failure.nextRetryAtMs, demandedAtMs);
     }
     if (this.#failureTimer !== undefined) clearTimeout(this.#failureTimer);

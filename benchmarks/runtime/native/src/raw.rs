@@ -38,8 +38,26 @@ pub(crate) async fn run(
                 let subject = format!("benchmark.raw.{}.{counter}", std::process::id());
                 let mut data = receiver.subscribe(format!("{subject}.data")).await?;
                 let mut credit = sender.subscribe(format!("{subject}.credit")).await?;
-                sender.flush().await?;
-                receiver.flush().await?;
+                // async-nats flushes the socket without waiting for a server
+                // PONG. Confirm both SUBs before the opposite peer can race
+                // ahead with the first DATA or credit. These empty messages
+                // follow the SUB on its own connection, outside the timer.
+                receiver
+                    .publish(format!("{subject}.data"), Default::default())
+                    .await?;
+                sender
+                    .publish(format!("{subject}.credit"), Default::default())
+                    .await?;
+                let (ready_data, ready_credit) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        tokio::join!(data.next(), credit.next())
+                    })
+                    .await?;
+                if ready_data.is_none_or(|m| !m.payload.is_empty())
+                    || ready_credit.is_none_or(|m| !m.payload.is_empty())
+                {
+                    return Err("raw stream subscription readiness failed".into());
+                }
                 let started_unix_ms = now();
                 let started = Instant::now();
                 let frames = size.div_ceil(frame);
@@ -57,9 +75,10 @@ pub(crate) async fn run(
                         if header.as_deref() != Some(sequence.to_string().as_str())
                             || message.payload.len() != frame.min(size - offset)
                         {
-                            return Err::<usize, Error>(
-                                "raw stream sequence/length mismatch".into(),
-                            );
+                            return Err::<usize, Error>(format!(
+                                "raw stream expected sequence {sequence} and {} bytes, received {header:?} and {} bytes",
+                                frame.min(size - offset), message.payload.len(),
+                            ).into());
                         }
                         hasher.update(&message.payload);
                         offset += message.payload.len();

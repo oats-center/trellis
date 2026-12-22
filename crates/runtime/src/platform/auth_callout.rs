@@ -27,7 +27,10 @@ use crate::{shutdown::StopHandle, supervisor::RuntimeError};
 
 const AUTH_CALLOUT_SUBJECT: &str = "$SYS.REQ.USER.AUTH";
 const DISCONNECT_SUBJECT: &str = "$SYS.ACCOUNT.*.DISCONNECT";
-const MAX_CONCURRENT_REQUESTS: usize = 32;
+// Concurrent CONNECT writers can force one another to repeat the whole
+// serializable admission. Leave room for signed context reads and disconnects
+// in the database pool while excess requests wait on the subscription.
+const MAX_CONCURRENT_REQUESTS: usize = 4;
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 // TLS client certificates are optional NATS telemetry, not Trellis admission
@@ -534,8 +537,11 @@ async fn process(
                 token.as_bytes(),
                 ephemeral,
                 &request.user_nkey,
-                &request.server.id,
-                request.client_info.id,
+                (
+                    &request.server.id,
+                    request.client_info.id,
+                    &request.client_info.nonce,
+                ),
                 crate::clock::unix_now(),
             )
             .await?;

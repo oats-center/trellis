@@ -252,6 +252,7 @@ export function createOperationHandle<
             ctx.auth,
             ctx.timeout,
             grant,
+            ctx.connection.live,
           );
           if (!(handle instanceof Object) || !("send" in handle)) {
             return err(

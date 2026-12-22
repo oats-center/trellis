@@ -1128,6 +1128,17 @@ fn resolve_api(
             ));
         }
     }
+    for id in actions.keys().filter(|id| id.kind == ActionKind::Broadcast) {
+        if actions.contains_key(&ActionId {
+            kind: ActionKind::Event,
+            name: id.name.clone(),
+        }) {
+            return Err(miette!(
+                "Broadcast and Event share the same publication name '{}'",
+                id.name
+            ));
+        }
+    }
     let mut hooks = BTreeMap::new();
     for (name, (input, event)) in &raw.hooks {
         if !actions.contains_key(&ActionId {
@@ -1321,6 +1332,18 @@ fn derive_api_subjects(
                     protocol(trellis_protocol::derive_operation_subject(api_id, &id.name))?,
                 );
             }
+            ActionDefinition::Broadcast { .. } => {
+                // Broadcast reuses the Event publish/subscribe grant namespace.
+                let base = protocol(trellis_protocol::derive_broadcast_subject(api_id, &id.name))?;
+                result.events.insert(
+                    id.name.clone(),
+                    trellis_protocol::DerivedEventSubjects {
+                        template: base.clone(),
+                        wildcard: format!("{base}.*"),
+                        base,
+                    },
+                );
+            }
             ActionDefinition::Event { parameters, .. } => {
                 let base = protocol(trellis_protocol::derive_event_subject(api_id, &id.name))?;
                 let mut template = base.clone();
@@ -1365,8 +1388,9 @@ fn resolve_action(
         "operation" => &[
             "input", "output", "progress", "update", "errors", "signals", "upload", "stream",
         ],
+        "broadcast" => &["payload"],
         "event" => &["payload", "params"],
-        "live" => &["input", "event"],
+        "live" => &["input", "event", "delivery"],
         _ => &[],
     };
     if let Some(member) = raw
@@ -1448,6 +1472,9 @@ fn resolve_action(
                 stream,
             }
         }
+        "broadcast" => ActionDefinition::Broadcast {
+            payload: type_member("payload")?,
+        },
         "event" => {
             let payload = type_member("payload")?;
             let parameters = match raw.members.get("params") {
@@ -1469,6 +1496,16 @@ fn resolve_action(
         "live" => ActionDefinition::Live {
             input: type_member("input")?,
             event: type_member("event")?,
+            delivery: match raw.members.get("delivery") {
+                None => crate::LiveDelivery::Ordered,
+                Some(MemberValue::Name(mode)) => match mode.as_str() {
+                    "ordered" => crate::LiveDelivery::Ordered,
+                    "latest" => crate::LiveDelivery::Latest,
+                    "best_effort" => crate::LiveDelivery::BestEffort,
+                    _ => return Err(miette!("unknown Live delivery mode '{mode}'")),
+                },
+                _ => return Err(miette!("invalid Live delivery mode")),
+            },
         },
         _ => unreachable!(),
     })
@@ -1478,6 +1515,7 @@ fn action_kind(value: &str) -> miette::Result<ActionKind> {
     Ok(match value {
         "rpc" => ActionKind::Rpc,
         "operation" => ActionKind::Operation,
+        "broadcast" => ActionKind::Broadcast,
         "event" => ActionKind::Event,
         "live" => ActionKind::Live,
         _ => return Err(miette!("unknown action kind '{value}'")),
@@ -1570,6 +1608,7 @@ fn raw_action_kind(value: ActionKind) -> &'static str {
     match value {
         ActionKind::Rpc => "rpc",
         ActionKind::Operation => "operation",
+        ActionKind::Broadcast => "broadcast",
         ActionKind::Event => "event",
         ActionKind::Live => "live",
     }
@@ -1593,8 +1632,10 @@ fn resolve_selection(
     let direction = match (raw.direction.as_str(), action.kind) {
         ("call", ActionKind::Rpc) => InteractionDirection::Call,
         ("invoke", ActionKind::Operation) => InteractionDirection::Invoke,
-        ("publish", ActionKind::Event) => InteractionDirection::Publish,
-        ("subscribe", ActionKind::Event | ActionKind::Live) => InteractionDirection::Subscribe,
+        ("publish", ActionKind::Event | ActionKind::Broadcast) => InteractionDirection::Publish,
+        ("subscribe", ActionKind::Event | ActionKind::Broadcast | ActionKind::Live) => {
+            InteractionDirection::Subscribe
+        }
         _ => {
             return Err(miette!(
                 "invalid direction '{}' for {}",
@@ -2772,6 +2813,11 @@ fn resolve_event(
     if !api.actions.contains_key(&id) {
         return Err(miette!("unknown event '{value}'"));
     }
+    if !api.subjects().events[action].base.starts_with("events.") {
+        return Err(miette!(
+            "'{value}' is a platform notification. Durable consumers require application Events"
+        ));
+    }
     Ok((api.identity.clone(), action.to_owned()))
 }
 
@@ -2907,8 +2953,9 @@ fn validate_cursor_usage(
                         check(signal, (false, false))?;
                     }
                 }
-                ActionDefinition::Event { payload, .. } => check(payload, (false, false))?,
-                ActionDefinition::Live { input, event } => {
+                ActionDefinition::Event { payload, .. }
+                | ActionDefinition::Broadcast { payload } => check(payload, (false, false))?,
+                ActionDefinition::Live { input, event, .. } => {
                     check(input, (false, false))?;
                     check(event, (false, false))?;
                 }
@@ -3475,8 +3522,9 @@ fn exported_types(package: &SemanticPackage) -> BTreeSet<TypeId> {
                         .values()
                         .for_each(|value| add(value, package, &mut result));
                 }
-                ActionDefinition::Event { payload, .. } => add(payload, package, &mut result),
-                ActionDefinition::Live { input, event } => {
+                ActionDefinition::Event { payload, .. }
+                | ActionDefinition::Broadcast { payload } => add(payload, package, &mut result),
+                ActionDefinition::Live { input, event, .. } => {
                     add(input, package, &mut result);
                     add(event, package, &mut result);
                 }

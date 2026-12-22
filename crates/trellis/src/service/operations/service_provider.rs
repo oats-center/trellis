@@ -104,20 +104,22 @@ where
                             })?,
                         )?;
                         if upload.state == "committed" {
-                            let objects = staging.list_objects().await?;
-                            let committed = objects.into_iter().any(|object| {
-                                object.key == upload.staging_key
-                                    && Some(object.size) == upload.size
-                                    && object
-                                        .digest
-                                        .as_deref()
-                                        .zip(upload.digest.as_deref())
-                                        .is_some_and(|(digest, expected)| {
-                                            crate::service::transfer::transfer_digests_match(
-                                                digest, expected,
-                                            )
-                                        })
-                            });
+                            let committed = staging
+                                .metadata(&upload.staging_key)
+                                .await?
+                                .is_some_and(|object| {
+                                    object.key == upload.staging_key
+                                        && Some(object.size) == upload.size
+                                        && object
+                                            .digest
+                                            .as_deref()
+                                            .zip(upload.digest.as_deref())
+                                            .is_some_and(|(digest, expected)| {
+                                                crate::service::transfer::transfer_digests_match(
+                                                    digest, expected,
+                                                )
+                                            })
+                                });
                             if committed {
                                 return Ok(Some(claimed));
                             }
@@ -488,7 +490,7 @@ where
                 let (progress_sender, progress_receiver) = watch::channel(None);
                 let checkpoint_bytes = Arc::new(AtomicU64::new(0));
                 let (stop_progress, stop_receiver) = oneshot::channel();
-                let progress_worker = coalesce_operation_upload_progress(
+                let progress_worker = coalesce_operation_upload_progress::<D>(
                     repository.clone(),
                     fence.clone(),
                     Arc::clone(&mutation_gate),
@@ -739,7 +741,7 @@ where
                 let checkpoint_bytes = Arc::new(AtomicU64::new(0));
                 let (stop_progress, stop_receiver) = oneshot::channel();
                 let (final_progress_sender, final_progress_receiver) = oneshot::channel();
-                let progress_worker = coalesce_operation_upload_progress(
+                let progress_worker = coalesce_operation_upload_progress::<D>(
                     repository.clone(),
                     fence.clone(),
                     Arc::clone(&mutation_gate),

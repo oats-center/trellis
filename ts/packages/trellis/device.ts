@@ -55,7 +55,10 @@ import {
   type ServiceHealth,
   ServiceHealthRuntime,
 } from "./service/runtime/health.ts";
-import { createHealthHeartbeatPublisher } from "./health_transport.ts";
+import {
+  createHealthHeartbeatPublisher,
+  scheduleHealthHeartbeats,
+} from "./health_transport.ts";
 import { Trellis } from "./session.ts";
 import { logger as noopLogger, type LoggerLike } from "./globals.ts";
 import { TransportError } from "./errors/index.ts";
@@ -207,6 +210,9 @@ export type TrellisDeviceConnectArgs<
 > = ProvisionedConnectionOptions & {
   participant: TContract;
   log?: LoggerLike | false;
+  /** Signed device heartbeat interval in milliseconds (1,000–600,000, default 30,000).
+   * Health marks a silent device offline after twice this interval. */
+  health?: { publishIntervalMs?: number };
   /** Independently consented native OAuth custody for the assigned companion. */
   companion?: { session: NativeOAuthSession; servers: readonly string[] };
 };
@@ -552,6 +558,16 @@ export async function connectDeviceWithDeps<TContract extends DeviceContract>(
   args: TrellisDeviceConnectArgs<TContract>,
   deps: DeviceConnectDeps,
 ): Promise<TrellisDeviceConnection<TContract>> {
+  const publishIntervalMs = args.health?.publishIntervalMs ?? 30_000;
+  if (
+    !Number.isSafeInteger(publishIntervalMs) ||
+    publishIntervalMs < 1000 ||
+    publishIntervalMs > 600000
+  ) {
+    throw new RangeError(
+      "Device heartbeat interval must be an integer from 1000 to 600000 ms",
+    );
+  }
   await trustAcceptedCertificatesFor(
     args.participant.identity,
     [args.servers].flat(),
@@ -635,6 +651,7 @@ export async function connectDeviceWithDeps<TContract extends DeviceContract>(
       {
         sessionKey: connected.auth.sessionKey,
         sign: connected.auth.sign,
+        signLiveData: connected.auth.signLiveData,
         contextDigest: () => connected.owner.ownDigest ?? "",
         authorityOwner: connected.owner,
       },
@@ -689,7 +706,7 @@ export async function connectDeviceWithDeps<TContract extends DeviceContract>(
       instanceId: binding.instanceId,
       contractId: binding.participantId,
       contractDigest: signed.participantDigest,
-      publishIntervalMs: 30_000,
+      publishIntervalMs,
     });
     const publishHealthSample = createHealthHeartbeatPublisher({
       nc: manager.currentNats(),
@@ -721,11 +738,11 @@ export async function connectDeviceWithDeps<TContract extends DeviceContract>(
       watched.onOutcome(() => void publishHealth());
     }
     await publishHealth();
-    const heartbeat = setInterval(
-      () => void publishHealth(),
+    const stopHeartbeats = scheduleHealthHeartbeats(
       health.publishIntervalMs,
+      () => void publishHealth(),
     );
-    void manager.closed().finally(() => clearInterval(heartbeat));
+    void manager.closed().finally(stopHeartbeats);
     if (companion) {
       const child = companion;
       void manager

@@ -191,6 +191,25 @@ test("P07 a signed open with a foreign reply is dropped without reflection", asy
       const sentinel = await firstWithin(foreignIterator, 5_000);
       assert(sentinel, "foreign callback subject must be observable");
 
+      // A real signed authority supplied inline cannot authenticate a
+      // different payload. Run the probe on a cold provider cache and keep
+      // its reply separate from the following valid opening.
+      const tamperReply = `${session.inboxPrefix}.tamper`;
+      const tamperInbox = observer.subscribe(tamperReply);
+      await observer.flush();
+      const tampered = await signedHeaders(
+        session,
+        base,
+        tamperReply,
+        openBody(),
+      );
+      assert(session.openingAuthority);
+      tampered.set("trellis-live-authority", session.openingAuthority);
+      callerNats.publish(base, openBody(), {
+        headers: tampered,
+        reply: tamperReply,
+      });
+
       // The caller's authenticated inbox receives a signed offer, proving the
       // signed-open path itself is admitted.
       const inboxReply = `${session.inboxPrefix}.p07`;
@@ -215,7 +234,15 @@ test("P07 a signed open with a foreign reply is dropped without reflection", asy
       });
       await callerNats.flush();
 
-      const reflected = await firstWithin(foreignIterator, 3_000);
+      const [reflected, acceptedTampering] = await Promise.all([
+        firstWithin(foreignIterator, 3_000),
+        firstWithin(tamperInbox[Symbol.asyncIterator](), 3_000),
+      ]);
+      assert.equal(
+        acceptedTampering,
+        undefined,
+        "an opening with a changed open ID must receive no response",
+      );
       assert(
         reflected === undefined,
         `a foreign-reply open must not reflect an error or application frame: ${

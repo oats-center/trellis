@@ -270,6 +270,7 @@ pub(crate) struct OperationWatchOpening {
 pub(crate) fn source_from_handler<TEvent, S>(
     stream: S,
     failure: LiveFailureLog,
+    delivery: crate::generated::LiveDelivery,
 ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<SourceItem, String>> + Send>>
 where
     TEvent: crate::generated::Codec + 'static,
@@ -280,7 +281,7 @@ where
             .catch_unwind()
             .map(move |item| match item {
                 Ok(Ok(event)) => crate::generated::Codec::encode(&event)
-                    .map(SourceItem::Value)
+                    .map(|value| SourceItem::Value(value, delivery))
                     .map_err(|error| failure.log(&format!("live event encoding failed: {error}"))),
                 Ok(Err(error)) => Err(failure.log(&error.to_string())),
                 Err(panic) => Err(failure.log(&format!(
@@ -355,7 +356,7 @@ where
     Box::pin(stream.map(|item| {
         match item {
             Ok(frame) => serde_json::from_slice(&frame)
-                .map(SourceItem::Value)
+                .map(|value| SourceItem::Value(value, crate::generated::LiveDelivery::Ordered))
                 .map_err(|error| error.to_string()),
             Err(error) => Err(error.to_string()),
         }
@@ -410,12 +411,11 @@ where
             .to_owned(),
         )
     })?;
-    let own_context_digest = client
+    let own_authority = client
         .authorization_owner()
         .own_authority()
-        .map_err(|error| ServerError::Internal(error.to_string()))?
-        .digest()
-        .to_owned();
+        .map_err(|error| ServerError::Internal(error.to_string()))?;
+    let own_context_digest = own_authority.digest().to_owned();
 
     let consumer = PinnedPeerIdentity {
         connection_id: caller.runtime_id.clone(),
@@ -469,6 +469,9 @@ where
     )
     .await
     .map_err(|lost| ServerError::Internal(format!("caller authority unavailable: {lost:?}")))?;
+    let offer_limit = opening
+        .receive_max_payload_bytes
+        .min(lease.nats().max_payload() as u64);
     let negotiated = trellis_protocol::negotiate_max_data_body_bytes(
         opening.receive_max_payload_bytes,
         lease.nats().max_payload() as u64,
@@ -539,6 +542,27 @@ where
         peer_inactivity_ms: trellis_protocol::PEER_INACTIVITY_MS,
         consumer_stall_ms: trellis_protocol::CONSUMER_STALL_MS,
     };
+    let challenge = crate::live::provider::ChallengeState {
+        challenge_id: trellis_protocol::generate_nonce(
+            trellis_protocol::model::TokenKind::LiveChallenge,
+        )
+        .map_err(|error| ServerError::Internal(error.to_string()))?,
+        last_sent_seq: 0,
+    };
+    let now = tokio::time::Instant::now();
+    let mut deadlines = LiveDeadlines::reserved(now);
+    deadlines.begin_activating(now, challenge.challenge_id.clone());
+    *session
+        .challenge
+        .lock()
+        .map_err(|_| ServerError::Internal("live challenge lock poisoned".into()))? =
+        Some(challenge.clone());
+    let mut telemetry = crate::live::telemetry::LiveTelemetryOwner::new_prepared(
+        session.kind,
+        crate::live::telemetry::LiveSide::Provider,
+    );
+    telemetry.activating();
+    let nats = lease.nats().clone();
     let record = std::sync::Arc::new(ProviderSessionRecord {
         session: std::sync::Arc::clone(&session),
         manager: std::sync::Arc::downgrade(manager),
@@ -551,23 +575,18 @@ where
         cancellation: request.cancellation,
         source_started: std::sync::atomic::AtomicBool::new(false),
         max_data_body_bytes: negotiated,
-        deadlines: std::sync::Mutex::new(LiveDeadlines::reserved(tokio::time::Instant::now())),
+        deadlines: std::sync::Mutex::new(deadlines),
         deadline_notify: tokio::sync::Notify::new(),
         finished: std::sync::atomic::AtomicBool::new(false),
-        telemetry: std::sync::Mutex::new(crate::live::telemetry::LiveTelemetryOwner::new_prepared(
-            session.kind,
-            crate::live::telemetry::LiveSide::Provider,
-        )),
-        output_lane: tokio::sync::Mutex::new(()),
+        telemetry: std::sync::Mutex::new(telemetry),
+        output_lane: tokio::sync::Mutex::default(),
         source_task: std::sync::Mutex::new(None),
         cleanup_driver_started: std::sync::atomic::AtomicBool::new(false),
-        cleanup_result: std::sync::Mutex::new(None),
+        close_handoff: Default::default(),
         control_receipt: std::sync::Mutex::new(None),
-        pending_close_ack: std::sync::Mutex::new(None),
         end_sent: std::sync::atomic::AtomicBool::new(false),
         _generation_lease: Some(lease),
     });
-    manager.insert_provider_session(session.session_id.clone(), std::sync::Arc::clone(&record));
     let offer = record
         .offer_body(
             &request_id,
@@ -579,28 +598,47 @@ where
         )
         .map_err(|code| ServerError::Internal(format!("offer build failed: {code:?}")))?;
     // Authenticate the exact offer bytes with the provider's live proof.
-    let headers = crate::service::live_router::sign_live_offer(
+    let mut headers = crate::service::live_router::sign_live_offer(
         client.auth(),
         &own_context_digest,
         &context.reply_to.clone().unwrap_or_default(),
         &offer,
     )
     .map_err(|error| ServerError::Internal(error.to_string()))?;
-    // Install the owner-control subscription before the offer is published so
-    // an immediate activation cannot be lost. The session's physical path runs
-    // on the generation that accepted it.
-    spawn_session_drivers(
-        record
-            ._generation_lease
-            .as_ref()
-            .expect("reserved session generation lease")
-            .nats()
-            .clone(),
-        std::sync::Arc::clone(&record),
-        negotiated,
-    )
-    .await
-    .map_err(|code| ServerError::Internal(format!("live control subscription failed: {code:?}")))?;
+    // The signed context digest commits to both records. Reserve space
+    // for proof headers and keep large records in the registry.
+    if let Some((authority, certificate)) = client
+        .authorization_owner()
+        .offer_material(&own_authority, request.api_id)
+    {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let mut remaining = offer_limit.saturating_sub(offer.len() as u64 + 1024);
+        for (name, bytes) in [
+            ("trellis-live-authority", authority),
+            ("trellis-live-certificate", certificate),
+        ] {
+            if bytes.len() <= 24 * 1024 {
+                let encoded = URL_SAFE_NO_PAD.encode(bytes);
+                if encoded.len() as u64 <= remaining {
+                    remaining -= encoded.len() as u64;
+                    headers.insert(name, encoded.as_str());
+                }
+            }
+        }
+    }
+    // reserve() already installed and flushed the shared owner control route.
+    // Make the reservation addressable and arm expiry before either publication.
+    manager.insert_provider_session(session.session_id.clone(), std::sync::Arc::clone(&record));
+    spawn_session_drivers(nats.clone(), std::sync::Arc::clone(&record));
+    if let Err(code) =
+        crate::live::provider_engine::publish_challenge(&record, &nats, &challenge).await
+    {
+        record.begin_close(tokio::time::Instant::now());
+        record.spawn_close_driver(nats);
+        return Err(ServerError::Internal(format!(
+            "live challenge failed: {code:?}"
+        )));
+    }
     Ok(LivePreparedResponse {
         offer,
         headers,
@@ -614,14 +652,7 @@ where
 /// Owner-control messages are drained by the route dispatcher; this task only
 /// evaluates the session's deadline owner, so it has no fixed polling period
 /// and no relation to the cleanup grace constant.
-pub(crate) async fn spawn_session_drivers(
-    nats: async_nats::Client,
-    record: std::sync::Arc<ProviderSessionRecord>,
-    _max_data_body_bytes: u64,
-) -> Result<(), LiveErrorCode> {
-    nats.flush()
-        .await
-        .map_err(|_| LiveErrorCode::Disconnected)?;
+fn spawn_session_drivers(nats: async_nats::Client, record: std::sync::Arc<ProviderSessionRecord>) {
     tokio::spawn(async move {
         let mut own_changes = record.own_guard.subscribe_changes();
         let mut caller_changes = record.caller_guard.subscribe_changes();
@@ -652,7 +683,6 @@ pub(crate) async fn spawn_session_drivers(
             }
         }
     });
-    Ok(())
 }
 
 /// Return the earlier of two optional monotonic deadlines.

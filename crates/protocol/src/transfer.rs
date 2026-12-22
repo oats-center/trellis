@@ -1274,29 +1274,62 @@ fn hash_components(components: &[&[u8]]) -> Result<[u8; 32], ProtocolError> {
     Ok(hash.finalize().into())
 }
 
-/// SHA-256 of length-prefixed domain, canonical descriptor and raw payload hash.
+/// Canonical base64url of the signed DATA prefix commitment.
+pub const TRANSFER_PREFIX_HEADER: &str = "trellis-transfer-prefix";
+
+/// Bind the exact frame boundaries to SHA-256 of all bytes through this frame.
+/// Both integers are unsigned, big-endian byte counts.
+pub fn transfer_data_prefix(offset: u64, length: u64, digest: [u8; 32]) -> [u8; 48] {
+    let mut prefix = [0; 48];
+    prefix[..8].copy_from_slice(&offset.to_be_bytes());
+    prefix[8..16].copy_from_slice(&length.to_be_bytes());
+    prefix[16..].copy_from_slice(&digest);
+    prefix
+}
+
+/// Digest of length-prefixed domain, canonical descriptor and body commitment.
 ///
-/// Only the small descriptor is serialized; the raw payload is hashed in place.
-/// Request proofs authenticate these 32 bytes instead of copying a whole frame.
+/// For DATA, pass the 48 bytes from [`transfer_data_prefix`]. A valid signature
+/// authenticates that commitment. Receivers must also match it to the local
+/// offset, frame length and running hash before admitting the ordered payload.
+/// For all other kinds pass the raw payload.
 pub fn transfer_frame_digest(
     descriptor: &TransferFrameDescriptor,
-    payload: &[u8],
+    proof_body: &[u8],
 ) -> Result<[u8; 32], ProtocolError> {
-    descriptor.validate(payload)?;
+    descriptor.validate(proof_body)?;
     let descriptor_bytes = canonicalize_json(&serde_json::to_value(descriptor)?)?;
+    if descriptor.kind == TransferFrameKind::Data {
+        let prefix: &[u8; 48] = proof_body
+            .try_into()
+            .map_err(|_| invalid("prefix", "invalid DATA commitment"))?;
+        let offset = u64::from_be_bytes(prefix[..8].try_into().unwrap());
+        let len = u64::from_be_bytes(prefix[8..16].try_into().unwrap());
+        if !(1..=MAX_TRANSFER_FRAME_BYTES).contains(&len)
+            || offset.checked_add(len).is_none()
+            || (descriptor.sequence.get() == 1) != (offset == 0)
+        {
+            return Err(invalid("prefix", "invalid DATA boundaries"));
+        }
+        return hash_components(&[
+            b"trellis.transfer-prefix.v1",
+            descriptor_bytes.as_bytes(),
+            prefix,
+        ]);
+    }
     hash_components(&[
         TRANSFER_FRAME_DOMAIN_V1.as_bytes(),
         descriptor_bytes.as_bytes(),
-        &Sha256::digest(payload),
+        &Sha256::digest(proof_body),
     ])
 }
 
 /// Canonical base64url compact frame digest for WASM/TypeScript signing.
 pub fn transfer_frame_digest_encoded(
     descriptor: &TransferFrameDescriptor,
-    payload: &[u8],
+    proof_body: &[u8],
 ) -> Result<String, ProtocolError> {
-    Ok(URL_SAFE_NO_PAD.encode(transfer_frame_digest(descriptor, payload)?))
+    Ok(URL_SAFE_NO_PAD.encode(transfer_frame_digest(descriptor, proof_body)?))
 }
 
 /// Provider proof digest binds its own domain, context, actual subject and frame.
@@ -1304,7 +1337,7 @@ pub fn transfer_server_proof_digest(
     context_digest: &str,
     subject: &str,
     descriptor: &TransferFrameDescriptor,
-    payload: &[u8],
+    proof_body: &[u8],
 ) -> Result<[u8; 32], ProtocolError> {
     let kind = validate_transfer_subject(subject)?;
     if subject.rsplit('.').next() != Some(descriptor.transfer_id.as_str())
@@ -1323,7 +1356,7 @@ pub fn transfer_server_proof_digest(
         ));
     }
     let context = decode_fixed::<32>(context_digest, "contextDigest")?;
-    let frame_digest = transfer_frame_digest(descriptor, payload)?;
+    let frame_digest = transfer_frame_digest(descriptor, proof_body)?;
     hash_components(&[
         TRANSFER_SERVER_PROOF_DOMAIN_V1.as_bytes(),
         &context,
@@ -1352,13 +1385,13 @@ pub fn transfer_server_proof_digest_encoded(
     context_digest: &str,
     subject: &str,
     descriptor: &TransferFrameDescriptor,
-    payload: &[u8],
+    proof_body: &[u8],
 ) -> Result<String, ProtocolError> {
     Ok(URL_SAFE_NO_PAD.encode(transfer_server_proof_digest(
         context_digest,
         subject,
         descriptor,
-        payload,
+        proof_body,
     )?))
 }
 
@@ -1379,47 +1412,49 @@ impl TransferServerProof {
     }
 }
 
-/// Sign exact provider-origin DATA, EOF or signal bytes.
+/// Sign a DATA prefix, EOF or signal as specified by [`transfer_frame_digest`].
 pub fn sign_transfer_server_proof(
     context_digest: &str,
     subject: &str,
     descriptor: &TransferFrameDescriptor,
-    payload: &[u8],
+    proof_body: &[u8],
     key: &SigningKey,
 ) -> Result<TransferServerProof, ProtocolError> {
-    let digest = transfer_server_proof_digest(context_digest, subject, descriptor, payload)?;
+    let digest = transfer_server_proof_digest(context_digest, subject, descriptor, proof_body)?;
     Ok(TransferServerProof(
         URL_SAFE_NO_PAD.encode(key.sign(&digest).to_bytes()),
     ))
 }
 
-/// Verify provider-origin DATA, EOF or signal against the pinned session key.
+/// Verify the provider signature. DATA also requires matching the local prefix
+/// as specified by [`transfer_frame_digest`].
 pub fn verify_transfer_server_proof(
     proof: &TransferServerProof,
     context_digest: &str,
     subject: &str,
     descriptor: &TransferFrameDescriptor,
-    payload: &[u8],
+    proof_body: &[u8],
     key: &VerifyingKey,
 ) -> Result<(), ProtocolError> {
-    let digest = transfer_server_proof_digest(context_digest, subject, descriptor, payload)?;
+    let digest = transfer_server_proof_digest(context_digest, subject, descriptor, proof_body)?;
     let signature = Signature::from_bytes(&decode_fixed::<64>(proof.as_str(), "proof")?);
     key.verify_strict(&digest, &signature)
         .map_err(|_| invalid("proof", "provider signature verification failed"))
 }
 
-/// Verify with a canonical base64url pinned provider public key.
+/// Verify with a canonical base64url pinned provider public key. DATA also
+/// requires matching the local prefix as specified by [`transfer_frame_digest`].
 pub fn verify_transfer_server_proof_encoded(
     proof: &TransferServerProof,
     context_digest: &str,
     subject: &str,
     descriptor: &TransferFrameDescriptor,
-    payload: &[u8],
+    proof_body: &[u8],
     provider_key: &str,
 ) -> Result<(), ProtocolError> {
     let key = VerifyingKey::from_bytes(&decode_fixed::<32>(provider_key, "sessionKey")?)
         .map_err(|_| invalid("sessionKey", "invalid Ed25519 public key"))?;
-    verify_transfer_server_proof(proof, context_digest, subject, descriptor, payload, &key)
+    verify_transfer_server_proof(proof, context_digest, subject, descriptor, proof_body, &key)
 }
 
 #[cfg(test)]
@@ -1595,7 +1630,8 @@ mod tests {
             &id(),
         )
         .unwrap();
-        let payload = vec![42; 256 * 1024];
+        let bytes = vec![42; 256 * 1024];
+        let payload = transfer_data_prefix(0, bytes.len() as u64, Sha256::digest(bytes).into());
         let proof =
             sign_transfer_server_proof(&context, &subject, &descriptor, &payload, &key).unwrap();
         verify_transfer_server_proof(
@@ -1607,7 +1643,7 @@ mod tests {
             &key.verifying_key(),
         )
         .unwrap();
-        let mut corrupt_payload = payload.clone();
+        let mut corrupt_payload = payload;
         let middle = corrupt_payload.len() / 2;
         corrupt_payload[middle] ^= 1;
         assert!(verify_transfer_server_proof(
@@ -1996,14 +2032,12 @@ mod tests {
         assert!(negotiate_transfer_max_frame_bytes(4096, 1_048_576).is_err());
         let usable = negotiate_transfer_max_frame_bytes(8192, 1_048_576).unwrap();
         let mut descriptor = data_descriptor();
-        transfer_frame_digest(&descriptor, &vec![42; usable as usize]).unwrap();
+        descriptor.validate(&vec![42; usable as usize]).unwrap();
         descriptor.sequence = U64s::new(0);
-        assert!(transfer_frame_digest(&descriptor, b"data").is_err());
+        assert!(descriptor.validate(b"data").is_err());
         descriptor.sequence = U64s::new(1);
-        assert!(transfer_frame_digest(
-            &descriptor,
-            &vec![42; MAX_TRANSFER_FRAME_BYTES as usize + 1]
-        )
-        .is_err());
+        assert!(descriptor
+            .validate(&vec![42; MAX_TRANSFER_FRAME_BYTES as usize + 1])
+            .is_err());
     }
 }

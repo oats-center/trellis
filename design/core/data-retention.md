@@ -172,7 +172,8 @@ class's size, record count, and oldest retained record from JetStream stream
 state and read-only PostgreSQL queries. The background sampler polls
 JetStream every 15 seconds. Every five minutes it uses PostgreSQL live row
 estimates, on-disk table sizes and indexed oldest timestamps. The on-demand
-report counts rows and sums recorded event and dead-letter payloads directly.
+report counts rows, measures recorded Event rows and sums dead-letter
+payload and header sizes.
 A class that cannot be measured may be absent. Platform storage covers its schema. Tenant-specific counts
 and byte estimates come from the tenant's projected rows and payloads.
 
@@ -180,16 +181,17 @@ and byte estimates come from the tenant's projected rows and payloads.
 
 ### JetStream streams
 
-| Data class (`Health.Storage` name)        | Stream                          | Default policy                                                                                                           | Setting                                                     | Depends on it                                                                                                                                        |
-| ----------------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Event stream (`eventStream`)              | `trellis`                       | 7 days                                                                                                                   | fixed                                                       | Consumer delivery and `replay all`, the Events projector, the Health stream source, dead-letter creation (the original is copied when exhausted)     |
-| Health reports (`healthStream`)           | `TRELLIS_HEALTH`                | 24 hours, no size bound                                                                                                  | `[health] transport_retention_hours`, `transport_max_bytes` | The Health projector                                                                                                                                 |
-| Webhook intake                            | `TRELLIS_WEBHOOKS_<deployment>` | 7 days or 64 MiB, whichever is reached first; a full stream refuses new requests; deleted when the deployment is removed | deployment settings `intakeRetention`, `intakeMaxBytes`     | `async` endpoints' verification, the request record's stored body                                                                                    |
-| Job history (`jobHistory`)                | `JOBS`                          | 30 days plus one                                                                                                         | `[jobs] history_retention_days`                             | Worker lifecycle folding, `Jobs.History`, the Jobs projector; the 2-minute publish deduplication window                                              |
-| Job queue (`jobWork`)                     | `JOBS_WORK` (work queue)        | removed when acknowledged; unclaimed jobs expire after 30 days                                                           | `[jobs] history_retention_days`                             | Workers                                                                                                                                              |
-| Job delivery notices (`jobAdvisories`)    | `JOBS_ADVISORIES`               | 7 days                                                                                                                   | fixed (the event stream's retention)                        | Consumer dead-letter creation                                                                                                                        |
-| Failed delivery log (`deadLetterJournal`) | `trellis_consumer_dlq`          | no age or size limit; resolved and dismissed entries purged after 90 days                                                | `[events] dead_letter_retention_days`                       | Dead-letter projection rebuilds, replay (the revision-one record holds the only copy of the original), command idempotency, exhaustion deduplication |
-| Delivery retries (`replayStream`)         | `trellis_consumer_replays`      | 90 days, one envelope per generation                                                                                     | `[events] dead_letter_retention_days`                       | Targeted replay delivery and once-per-generation dispatch                                                                                            |
+| Data class (`Health.Storage` name)         | Stream                          | Default policy                                                                                                           | Setting                                                     | Depends on it                                                                                                                                        |
+| ------------------------------------------ | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Event stream (`eventStream`)               | `trellis`                       | 90 days                                                                                                                  | `[events] history_retention_days`                           | Consumer delivery and `replay all`, the Events projector, the Health stream source, dead-letter creation (the original is copied when exhausted)     |
+| Auth notices                               | `TRELLIS_AUTH_NOTICES`          | 7 days                                                                                                                   | none                                                        | Sign-in and configuration notifications. Security audit and verification evidence have separate storage.                                             |
+| Health reports and status (`healthStream`) | `TRELLIS_HEALTH`                | 7 days, no size bound                                                                                                    | `[health] transport_retention_hours`, `transport_max_bytes` | The Health projector                                                                                                                                 |
+| Webhook intake                             | `TRELLIS_WEBHOOKS_<deployment>` | 7 days or 64 MiB, whichever is reached first; a full stream refuses new requests; deleted when the deployment is removed | deployment settings `intakeRetention`, `intakeMaxBytes`     | `async` endpoints' verification, the request record's stored body                                                                                    |
+| Job history (`jobHistory`)                 | `JOBS`                          | 30 days plus one                                                                                                         | `[jobs] history_retention_days`                             | Worker lifecycle folding, `Jobs.History`, the Jobs projector; the 2-minute publish deduplication window                                              |
+| Job queue (`jobWork`)                      | `JOBS_WORK` (work queue)        | removed when acknowledged; unclaimed jobs expire after 30 days                                                           | `[jobs] history_retention_days`                             | Workers                                                                                                                                              |
+| Job delivery notices (`jobAdvisories`)     | `JOBS_ADVISORIES`               | 90 days                                                                                                                  | `[events] history_retention_days`                           | Consumer dead-letter creation                                                                                                                        |
+| Failed delivery log (`deadLetterJournal`)  | `trellis_consumer_dlq`          | no age or size limit; resolved and dismissed entries purged after 90 days                                                | `[events] dead_letter_retention_days`                       | Dead-letter projection rebuilds, replay (the revision-one record holds the only copy of the original), command idempotency, exhaustion deduplication |
+| Delivery retries (`replayStream`)          | `trellis_consumer_replays`      | 90 days, one envelope per generation                                                                                     | `[events] dead_letter_retention_days`                       | Targeted replay delivery and once-per-generation dispatch                                                                                            |
 
 ### PostgreSQL schemas
 
@@ -244,8 +246,31 @@ redelivery and all eligible sends or replays have ended.
 
 ## Reasoning per class
 
-**Recorded events.** The event stream keeps 7 days; the projection keeps its own
-copy for 90 by default so history outlives the broker. Removal walks stream
+**Recorded events.** JetStream retains the original message for delivery,
+replay and inspection. Events migration `0004` leaves complete records in
+PostgreSQL readable until normal pruning. New rows store searchable metadata,
+a header count and a digest. A tenant shares one source row for identical
+subject, owning API and Event, publisher identifiers and authorization context.
+The verification outcome, trace and message identity belong to each Event.
+Inserts and retention hold the tenant checkpoint lock while linking sources or
+deleting the last reference. Both retention paths retire unused sources in the
+same transaction. The logical storage report counts each source once.
+Metrics count Events in the selected time window before joining shared
+sources. Subject counts use the subject text across sources and older inline
+records. Event types, verification outcomes and time buckets use the same
+statement snapshot. Dead-letter counts have their own resource filter.
+The optional ID and trace trigram index trades disk space and write work for
+potentially faster substring searches. Both layouts support the same filters.
+
+A missing message returns `NotFoundError` on
+inspection even if its summary is still searchable. A broker failure or a
+digest mismatch fails inspection without returning any bytes. Dead letters
+retain their own copies for retry.
+
+The stream and the searchable projection use the same configured duration,
+90 days by default. JetStream counts from broker receipt and the projection
+counts from recording, so a delayed projection can outlive the source. Extending
+retention cannot recover messages that have expired. Removal walks stream
 order from the oldest row and stops at the first row recorded within the
 window or at the first sequence not yet projected, so the removed history is
 always one sequence prefix. Retention is by recording time, not the publisher's
@@ -262,7 +287,7 @@ again. Gap tracking distinguishes the two kinds of absent history:
 
 **Dead letters.** An open entry (dead, replay pending, replaying) is kept
 indefinitely: the journal's revision-one record is the only copy of the
-original event, and the source stream drops it after 7 days. Only resolved and
+original event, and the source stream eventually drops it. Only resolved and
 dismissed entries are removed. The journal records are purged first, through
 the journal sequence the projection observed; a transition appended after it
 survives, so a concurrent replay request is never erased. That request has
@@ -275,9 +300,8 @@ is refused as unreplayable; the operator dismisses it. The sweep drops the
 original and the purged transitions from the projection row, and a projection
 rebuilt from the purged journal starts the entry at the surviving request, so
 both hold the same entry. A request that reads the entry before the purge but
-appends after it is refused as not found. The retention cannot be shorter
-than the event stream's 7 days: the
-journal is what turns a second exhaustion of the same original into a
+appends after it is refused as not found. Settled retention defaults to the longer of 90 days and the Event
+window. An explicit setting must cover that window. The journal is what turns a second exhaustion of the same original into a
 duplicate, and the original stays deliverable for that long. A replay envelope
 keeps the same retention; one nobody consumed in that time leaves its entry in
 replaying.
@@ -303,7 +327,7 @@ projection never shows a job Pending that no worker can receive. A job a
 worker has started is settled by its execution owner, not by retention.
 
 **Advisories.** A max-deliveries advisory only names an original event; once
-that event is gone from the 7-day event stream, the advisory cannot produce
+that event is gone from the event stream, the advisory cannot produce
 a dead letter, so it keeps the event stream's retention. An advisory that
 expires unprocessed records missing history, as before.
 

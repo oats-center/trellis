@@ -36,6 +36,7 @@ pub(crate) struct ClosedReceipt {
     pub error_code: Option<LiveErrorCode>,
     pub cleanup: CloseCleanupState,
     pub final_seq: u64,
+    pub end_published: bool,
     pub expires_at_ms: u64,
 }
 
@@ -352,7 +353,12 @@ impl LiveSessionManager {
                 let Some(session_id) = message.subject.rsplit('.').next().map(str::to_owned) else {
                     continue;
                 };
-                if let Some(record) = manager.provider_session(&session_id) {
+                let record = manager.provider_session(&session_id);
+                if message.payload.first() == Some(&b'C') {
+                    if let Some(record) = record {
+                        record.dispatch_credit(&message).await;
+                    }
+                } else if let Some(record) = record {
                     record.dispatch_control(&receiving, message, lease).await;
                 } else {
                     manager.dispatch_closed_receipt(&receiving, &message).await;
@@ -466,56 +472,82 @@ impl LiveSessionManager {
         let request_id = headers
             .get("request-id")
             .map_or_else(String::new, ToString::to_string);
-        let body = match &control {
+        let expected = trellis_protocol::derive_live_observe_subject(
+            &receipt.base_subject,
+            self.provider_connection_id(),
+            &receipt.session_id,
+        );
+        if expected.as_deref().ok() != Some(message.subject.as_str()) {
+            return;
+        }
+        let rejection = match &control {
+            trellis_protocol::LiveControl::EndAck(_) if !receipt.end_published => {
+                Some(LiveErrorCode::InvalidRequest)
+            }
+            trellis_protocol::LiveControl::EndAck(ack)
+                if ack.final_seq.get() != receipt.final_seq
+                    || ack.received_seq != ack.final_seq =>
+            {
+                Some(LiveErrorCode::InvalidCursor)
+            }
             trellis_protocol::LiveControl::Close(_) | trellis_protocol::LiveControl::EndAck(_) => {
-                let ack = trellis_protocol::LiveControlAck {
-                    format: trellis_protocol::LIVE_VERSION.to_owned(),
-                    kind: trellis_protocol::LiveOfferKind::ControlAck,
-                    session_id: receipt.session_id.clone(),
-                    control_seq: control.control_seq(),
-                    request_id,
-                    action: match &control {
-                        trellis_protocol::LiveControl::Close(_) => {
-                            trellis_protocol::LiveControlAckAction::Close
-                        }
-                        _ => trellis_protocol::LiveControlAckAction::EndAck,
-                    },
-                    state: trellis_protocol::LiveSessionState::Closed,
-                    accepted_received_seq: trellis_protocol::U64s::new(receipt.final_seq),
-                    accepted_consumed_seq: trellis_protocol::U64s::new(receipt.final_seq),
-                    terminal: Some(trellis_protocol::WireTerminal {
-                        reason: receipt.reason,
-                        error: receipt
-                            .error_code
-                            .map(|code| trellis_protocol::WireTerminalError {
-                                code,
-                                message: String::new(),
-                                trace_id: None,
-                            }),
-                    }),
-                    cleanup: Some(match receipt.cleanup {
-                        CloseCleanupState::Complete => trellis_protocol::CleanupStatus::Complete,
-                        _ => trellis_protocol::CleanupStatus::Incomplete,
-                    }),
-                };
-                serde_json::to_vec(&ack).ok()
+                None
             }
-            _ => {
-                let error = trellis_protocol::LiveControlError {
-                    format: trellis_protocol::LIVE_VERSION.to_owned(),
-                    kind: trellis_protocol::LiveOfferKind::ControlError,
-                    session_id: receipt.session_id.clone(),
-                    control_seq: control.control_seq(),
-                    request_id,
-                    code: LiveErrorCode::SessionNotFound,
-                };
-                serde_json::to_vec(&error).ok()
-            }
+            _ => Some(LiveErrorCode::SessionNotFound),
+        };
+        let body = if let Some(code) = rejection {
+            serde_json::to_vec(&trellis_protocol::LiveControlError {
+                format: trellis_protocol::LIVE_VERSION.to_owned(),
+                kind: trellis_protocol::LiveOfferKind::ControlError,
+                session_id: receipt.session_id.clone(),
+                control_seq: control.control_seq(),
+                request_id,
+                code,
+            })
+            .ok()
+        } else {
+            let ack = trellis_protocol::LiveControlAck {
+                format: trellis_protocol::LIVE_VERSION.to_owned(),
+                kind: trellis_protocol::LiveOfferKind::ControlAck,
+                session_id: receipt.session_id.clone(),
+                control_seq: control.control_seq(),
+                request_id,
+                action: match &control {
+                    trellis_protocol::LiveControl::Close(_) => {
+                        trellis_protocol::LiveControlAckAction::Close
+                    }
+                    _ => trellis_protocol::LiveControlAckAction::EndAck,
+                },
+                state: trellis_protocol::LiveSessionState::Closed,
+                accepted_received_seq: control
+                    .received_seq()
+                    .unwrap_or(trellis_protocol::U64s::new(0)),
+                accepted_consumed_seq: control
+                    .consumed_seq()
+                    .unwrap_or(trellis_protocol::U64s::new(0)),
+                terminal: Some(trellis_protocol::WireTerminal {
+                    reason: receipt.reason,
+                    error: receipt
+                        .error_code
+                        .map(|code| trellis_protocol::WireTerminalError {
+                            code,
+                            message: String::new(),
+                            trace_id: None,
+                        }),
+                }),
+                cleanup: Some(match receipt.cleanup {
+                    CloseCleanupState::Complete => trellis_protocol::CleanupStatus::Complete,
+                    _ => trellis_protocol::CleanupStatus::Incomplete,
+                }),
+            };
+            serde_json::to_vec(&ack).ok()
         };
         let Some(body) = body else {
             return;
         };
-        let Ok(headers) = self.signed_reply_headers(reply.as_str(), &body) else {
+        let Ok(headers) =
+            self.signed_reply_headers(&mut async_nats::HeaderMap::new(), reply.as_str(), &body)
+        else {
             return;
         };
         let _ = nats
@@ -523,9 +555,31 @@ impl LiveSessionManager {
             .await;
     }
 
+    /// Append the raw current authority digest and the independent DATA signature.
+    pub(super) fn seal_data(&self, subject: &str, body: &mut Vec<u8>) -> Result<(), LiveErrorCode> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use ed25519_dalek::Signer as _;
+        let authority = self
+            .owner
+            .own_authority()
+            .map_err(|_| LiveErrorCode::AuthorizationUnavailable)?;
+        let mut context = [0; 32];
+        if URL_SAFE_NO_PAD.decode_slice(authority.digest(), &mut context) != Ok(32) {
+            return Err(LiveErrorCode::AuthorizationUnavailable);
+        }
+        let digest =
+            trellis_protocol::live::live_server_proof_digest_bytes(&context, subject, body)
+                .map_err(|_| LiveErrorCode::AuthorizationUnavailable)?;
+        let proof = self.auth.live_signing_key().sign(&digest);
+        body.extend_from_slice(&context);
+        body.extend_from_slice(&proof.to_bytes());
+        Ok(())
+    }
+
     /// Sign one provider reply with the manager's current retained context.
-    fn signed_reply_headers(
+    pub(super) fn signed_reply_headers(
         &self,
+        template: &mut async_nats::HeaderMap,
         subject: &str,
         body: &[u8],
     ) -> Result<async_nats::HeaderMap, LiveErrorCode> {
@@ -544,10 +598,15 @@ impl LiveSessionManager {
             self.auth.live_signing_key(),
         )
         .map_err(|_| LiveErrorCode::AuthorizationUnavailable)?;
-        let mut headers = async_nats::HeaderMap::new();
-        headers.insert("authorization-context", digest);
-        headers.insert("session-key", self.auth.session_key.as_str());
-        headers.insert("trellis-live-proof", proof.as_str());
+        // The manager owns a fixed signing key. A renewal can replace its
+        // context while a frame waits for credit. Use the digest just signed.
+        if template.get(super::CONTEXT_HEADER).map(|v| v.as_str()) != Some(digest) {
+            template.insert(super::CONTEXT_HEADER, digest);
+            template.insert(super::SESSION_HEADER, self.auth.session_key.as_str());
+        }
+        // async-nats owns each queued map. Never cache the per-message proof.
+        let mut headers = template.clone();
+        headers.insert(super::PROOF_HEADER, proof.as_str());
         Ok(headers)
     }
 
@@ -583,7 +642,7 @@ impl LiveSessionManager {
                 record.cancellation.cancel();
                 record.begin_close(tokio::time::Instant::now());
                 let cleanup = record.run_owned_cleanup().await;
-                let _ = record
+                record
                     .finish_closed(tokio::time::Instant::now(), cleanup)
                     .await;
             })),
@@ -731,16 +790,19 @@ impl LiveSessionManager {
         self.current_nats()
     }
 
-    /// Return the cloneable signing material for provider publications.
-    #[must_use]
-    pub(crate) fn auth_handle(&self) -> Arc<SessionAuth> {
-        self.auth.clone()
-    }
-
     /// Return the retained authorization cache for provider guards.
     #[must_use]
     pub(crate) fn authorization_owner(&self) -> &crate::client::AuthorizationOwner {
         &self.owner
+    }
+
+    /// Include callers and providers when sharing a transport with bulk data.
+    pub(crate) fn has_active_sessions(&self) -> bool {
+        self.consumer_sessions.load(Ordering::Acquire) != 0
+            || self
+                .provider_admission
+                .lock()
+                .is_ok_and(|admission| admission.total != 0)
     }
 
     /// Count currently retained provider sessions.
@@ -771,6 +833,16 @@ impl Drop for ProviderPermit {
 /// Permit for one consumer session; releases its slot on drop.
 pub(crate) struct ConsumerPermit {
     manager: std::sync::Weak<LiveSessionManager>,
+}
+
+impl ConsumerPermit {
+    /// A scheduling hint only. Admission and credit never depend on this snapshot.
+    pub(super) fn can_parallelize(&self, workers: usize) -> bool {
+        workers > 1
+            && self.manager.upgrade().is_some_and(|manager| {
+                manager.consumer_sessions.load(Ordering::Relaxed) < workers as u64
+            })
+    }
 }
 
 impl Drop for ConsumerPermit {

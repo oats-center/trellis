@@ -7,6 +7,7 @@ use std::{
     ops::Range,
     path::PathBuf,
 };
+pub use trellis_protocol::live::LiveDelivery;
 
 macro_rules! identifier {
     ($name:ident) => {
@@ -197,11 +198,13 @@ impl PackageGraph {
                 errors: errors(names)?,
                 ..Default::default()
             },
-            ActionDefinition::Event { payload, .. } => ActionCodecProjection {
-                payload: Some(schema(payload)?),
-                ..Default::default()
-            },
-            ActionDefinition::Live { input, event } => ActionCodecProjection {
+            ActionDefinition::Event { payload, .. } | ActionDefinition::Broadcast { payload } => {
+                ActionCodecProjection {
+                    payload: Some(schema(payload)?),
+                    ..Default::default()
+                }
+            }
+            ActionDefinition::Live { input, event, .. } => ActionCodecProjection {
                 input: Some(schema(input)?),
                 payload: Some(schema(event)?),
                 ..Default::default()
@@ -598,6 +601,8 @@ pub enum ActionKind {
     Operation,
     /// Published event.
     Event,
+    /// A transient, shared publication.
+    Broadcast,
     /// Streaming live observation.
     Live,
 }
@@ -638,6 +643,11 @@ pub enum ActionDefinition {
         /// being durably staged first. Implies `upload`; not replayable.
         stream: bool,
     },
+    /// Signed transient data with no durable consumer or acknowledgement.
+    Broadcast {
+        /// Reading schema.
+        payload: TypeRef,
+    },
     /// Event definition.
     Event {
         /// Event payload schema.
@@ -651,6 +661,8 @@ pub enum ActionDefinition {
         input: TypeRef,
         /// Stream item schema.
         event: TypeRef,
+        /// How this source handles a reader without available credit.
+        delivery: LiveDelivery,
     },
 }
 

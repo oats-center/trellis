@@ -1428,7 +1428,7 @@ pub(super) async fn review_api(
                         trellis_idl::ActionKind::Operation => {
                             trellis_idl::InteractionDirection::Invoke
                         }
-                        trellis_idl::ActionKind::Event => {
+                        trellis_idl::ActionKind::Event | trellis_idl::ActionKind::Broadcast => {
                             trellis_idl::InteractionDirection::Publish
                         }
                         trellis_idl::ActionKind::Live => {
@@ -1775,7 +1775,7 @@ pub(super) async fn read_api(
         let kind = match id.kind {
             trellis_idl::ActionKind::Rpc => "rpc",
             trellis_idl::ActionKind::Operation => "operation",
-            trellis_idl::ActionKind::Event => "event",
+            trellis_idl::ActionKind::Event | trellis_idl::ActionKind::Broadcast => "event",
             trellis_idl::ActionKind::Live => "live",
         };
         let errors = |names: &std::collections::BTreeSet<String>| {
@@ -1846,6 +1846,9 @@ pub(super) async fn read_api(
                 entry.upload = *upload;
                 entry.stream = *stream;
             }
+            trellis_idl::ActionDefinition::Broadcast { payload } => {
+                entry.payload = Some(schema(payload)?);
+            }
             trellis_idl::ActionDefinition::Event {
                 payload,
                 parameters,
@@ -1853,7 +1856,7 @@ pub(super) async fn read_api(
                 entry.payload = Some(schema(payload)?);
                 entry.params = parameters.iter().map(|path| path.join(".")).collect();
             }
-            trellis_idl::ActionDefinition::Live { input, event } => {
+            trellis_idl::ActionDefinition::Live { input, event, .. } => {
                 entry.input = Some(schema(input)?);
                 entry.payload = Some(schema(event)?);
             }

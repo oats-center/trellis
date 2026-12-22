@@ -46,6 +46,12 @@ struct Options {
     #[serde(default)]
     warmups: usize,
     #[serde(default)]
+    direct_streams: bool,
+    #[serde(default)]
+    compare_digest: bool,
+    #[serde(default)]
+    compare_chunks: bool,
+    #[serde(default)]
     provider_index: usize,
     /// One declared HTTP body chunk policy for clients and servers.
     #[serde(default = "default_http_chunk")]
@@ -363,10 +369,12 @@ async fn main() -> Result<(), Error> {
                 metrics.shutdown()?;
                 return Ok(());
             }
-            for size in &options.sizes {
-                files
-                    .write_from(&size.to_string(), Payload::new(*size), Some(*size as u64))
-                    .await?;
+            if !options.direct_streams {
+                for size in &options.sizes {
+                    files
+                        .write_from(&size.to_string(), Payload::new(*size), Some(*size as u64))
+                        .await?;
+                }
             }
             Provider::new(&mut service)
                 .performance_trellis_performance_v1()
@@ -427,21 +435,29 @@ async fn main() -> Result<(), Error> {
                 .register_upload(move |_, input, op| {
                     let files = files.clone();
                     async move {
+                        let started = Instant::now();
                         let mut reader = op
                             .open_staged_upload()
                             .await?
                             .ok_or_else(|| ServerError::Internal("staged upload missing".into()))?;
                         let key = format!("upload-{}", input.value);
                         files.write_from(&key, &mut reader, None).await?;
+                        let copied = Instant::now();
                         let mut stored = Hasher::default();
                         files.read_into(&key, &mut stored).await?.ok_or_else(|| {
                             ServerError::Internal("persisted upload missing".into())
                         })?;
+                        let verified = Instant::now();
                         op.complete(operations::UploadOutput {
                             value: stored.digest(),
                             extra: Default::default(),
                         })
                         .await?;
+                        println!("{}", json!({
+                            "event": "persisted-upload", "bytes": stored.size,
+                            "copyMs": copied.duration_since(started).as_secs_f64() * 1000.0,
+                            "readBackMs": verified.duration_since(copied).as_secs_f64() * 1000.0,
+                        }));
                         Ok(())
                     }
                 });
@@ -459,6 +475,42 @@ async fn main() -> Result<(), Error> {
                         let mut stream = op
                             .take_upload_stream()
                             .ok_or_else(|| ServerError::Internal("stream upload missing".into()))?;
+                        if input.value.starts_with("verified:") {
+                            let consumed = if input.value.ends_with(":chunks") {
+                                let mut total = 0u64;
+                                while let Some(bytes) = stream
+                                    .next_chunk()
+                                    .await
+                                    .map_err(|e| ServerError::Internal(e.to_string()))?
+                                {
+                                    total += bytes.len() as u64;
+                                }
+                                total
+                            } else {
+                                tokio::io::copy(&mut stream, &mut tokio::io::sink())
+                                    .await
+                                    .map_err(|e| ServerError::Internal(e.to_string()))?
+                            };
+                            let info = op.upload().await?.ok_or_else(|| {
+                                ServerError::Internal("verified stream metadata missing".into())
+                            })?;
+                            if info.size != consumed {
+                                return Err(ServerError::Internal("incomplete stream".into()));
+                            }
+                            let digest = base64::Engine::decode(
+                                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                                info.digest
+                                    .trim_start_matches("SHA-256=")
+                                    .trim_end_matches('='),
+                            )
+                            .map_err(|e| ServerError::Internal(e.to_string()))?;
+                            op.complete(operations::UploadStreamOutput {
+                                value: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+                                extra: Default::default(),
+                            })
+                            .await?;
+                            return Ok(());
+                        }
                         let mut hashed = Hasher::default();
                         if let Some(size) = input.value.strip_prefix("store:") {
                             let mut tee = http::HashingReader::new(&mut stream);
@@ -591,7 +643,8 @@ async fn main() -> Result<(), Error> {
                     options.sizes.clone(),
                     options.http_chunk_bytes,
                     files,
-                    tls
+                    tls,
+                    options.direct_streams
                 ) => result?,
                 _ = stop.recv() => {}
             }
@@ -761,6 +814,17 @@ async fn main() -> Result<(), Error> {
                 cases.push(("http", format!("download-{mode}")));
                 cases.push(("http", format!("upload-{mode}")));
             }
+            if options.direct_streams {
+                cases.retain(|(_, name)| {
+                    matches!(name.as_str(), "download-stream" | "upload-stream")
+                });
+            }
+            if options.compare_digest {
+                cases.push(("trellis", "upload-stream-verified".into()));
+            }
+            if options.compare_chunks {
+                cases.push(("trellis", "upload-stream-chunks".into()));
+            }
             for size in &options.sizes {
                 let mut expected_hash = Hasher::default();
                 tokio::io::copy(&mut Payload::new(*size), &mut expected_hash).await?;
@@ -769,7 +833,13 @@ async fn main() -> Result<(), Error> {
                     // Alternate which transport goes first, as the TypeScript lane does.
                     let mut ordered: Vec<_> = cases.iter().collect();
                     if index % 2 == 1 {
-                        ordered.sort_by_key(|(transport, _)| *transport != "http");
+                        ordered.sort_by_key(|(transport, scenario)| {
+                            (
+                                *transport != "http",
+                                options.compare_digest && scenario == "upload-stream",
+                                options.compare_chunks && scenario == "upload-stream-verified",
+                            )
+                        });
                     }
                     for (transport, scenario) in ordered {
                         let transport = *transport;
@@ -860,9 +930,19 @@ async fn main() -> Result<(), Error> {
                                     }
                                     completed.output.ok_or("upload result missing")?.value
                                 }
-                                ("trellis", "upload-stream" | "upload-stream-store") => {
+                                (
+                                    "trellis",
+                                    "upload-stream"
+                                    | "upload-stream-store"
+                                    | "upload-stream-chunks"
+                                    | "upload-stream-verified",
+                                ) => {
                                     let value = if scenario == "upload-stream" {
                                         size.to_string()
+                                    } else if scenario == "upload-stream-verified" {
+                                        format!("verified:{size}")
+                                    } else if scenario == "upload-stream-chunks" {
+                                        format!("verified:{size}:chunks")
                                     } else {
                                         format!("store:{size}")
                                     };
@@ -992,97 +1072,100 @@ async fn main() -> Result<(), Error> {
                     }
                 }
             }
-            // Responsiveness idle and during one concurrent upload and download
-            // of the largest object, like the TypeScript transfer lane.
-            let size = options.sizes.iter().copied().max().unwrap_or(0);
-            let mut expected_hash = Hasher::default();
-            tokio::io::copy(&mut Payload::new(size), &mut expected_hash).await?;
-            let expected = expected_hash.digest();
-            samples.extend(probe(&api, "live-first-frame-idle", false, None).await);
-            samples.extend(probe(&api, "rpc-echo-idle", true, None).await);
-            tokio::fs::write(
-                options.output.join("phase.txt"),
-                "trellis/rust/mixed-upload-download",
-            )
-            .await?;
-            let active = std::sync::atomic::AtomicUsize::new(2);
-            let started = Instant::now();
-            let started_unix_ms = now();
-            let upload = async {
-                let result: Result<(), Error> = async {
-                    let handle = api
-                        .upload_staged()
-                        .start(&operations::UploadStagedInput {
-                            value: "mixed".into(),
-                            extra: Default::default(),
-                        })
-                        .await?;
-                    handle.upload_from(&mut Payload::new(size)).await?;
+            if !options.direct_streams {
+                // Responsiveness idle and during one concurrent upload and download
+                // of the largest object, like the TypeScript transfer lane.
+                let size = options.sizes.iter().copied().max().unwrap_or(0);
+                let mut expected_hash = Hasher::default();
+                tokio::io::copy(&mut Payload::new(size), &mut expected_hash).await?;
+                let expected = expected_hash.digest();
+                samples.extend(probe(&api, "live-first-frame-idle", false, None).await);
+                samples.extend(probe(&api, "rpc-echo-idle", true, None).await);
+                tokio::fs::write(
+                    options.output.join("phase.txt"),
+                    "trellis/rust/mixed-upload-download",
+                )
+                .await?;
+                let active = std::sync::atomic::AtomicUsize::new(2);
+                let started = Instant::now();
+                let started_unix_ms = now();
+                let upload = async {
+                    let result: Result<(), Error> = async {
+                        let handle = api
+                            .upload_staged()
+                            .start(&operations::UploadStagedInput {
+                                value: "mixed".into(),
+                                extra: Default::default(),
+                            })
+                            .await?;
+                        handle.upload_from(&mut Payload::new(size)).await?;
+                        active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        let completed = handle.wait().await?;
+                        if completed.output.ok_or("mixed upload result missing")?.value != expected
+                        {
+                            return Err("corrupt concurrent upload".into());
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    if result.is_err() {
+                        active.store(0, std::sync::atomic::Ordering::Release);
+                    }
+                    result
+                };
+                let download = async {
+                    let result: Result<(), Error> = async {
+                        let reply = api
+                            .download(&rpc::DownloadInput {
+                                value: size.to_string(),
+                                extra: Default::default(),
+                            })
+                            .await?;
+                        let mut received = Hasher::default();
+                        streaming_client
+                            .download_transfer_into(
+                                &reply.transfer.ok_or("download grant missing")?,
+                                &mut received,
+                            )
+                            .await?;
+                        if received.digest() != expected {
+                            return Err("corrupt concurrent download".into());
+                        }
+                        Ok(())
+                    }
+                    .await;
                     active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                    let completed = handle.wait().await?;
-                    if completed.output.ok_or("mixed upload result missing")?.value != expected {
-                        return Err("corrupt concurrent upload".into());
-                    }
-                    Ok(())
-                }
-                .await;
-                if result.is_err() {
-                    active.store(0, std::sync::atomic::Ordering::Release);
-                }
-                result
-            };
-            let download = async {
-                let result: Result<(), Error> = async {
-                    let reply = api
-                        .download(&rpc::DownloadInput {
-                            value: size.to_string(),
-                            extra: Default::default(),
-                        })
-                        .await?;
-                    let mut received = Hasher::default();
-                    streaming_client
-                        .download_transfer_into(
-                            &reply.transfer.ok_or("download grant missing")?,
-                            &mut received,
-                        )
-                        .await?;
-                    if received.digest() != expected {
-                        return Err("corrupt concurrent download".into());
-                    }
-                    Ok(())
-                }
-                .await;
-                active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                result
-            };
-            let probes = async {
-                // Probe only while both directions are moving DATA.
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                let (live, rpc_rows) = tokio::join!(
-                    probe(
-                        &api,
-                        "live-first-frame-under-transfer",
-                        false,
-                        Some(&active)
-                    ),
-                    probe(&api, "rpc-echo-under-transfer", true, Some(&active)),
-                );
-                live.into_iter().chain(rpc_rows).collect::<Vec<_>>()
-            };
-            let (uploaded, downloaded, probed) = tokio::join!(upload, download, probes);
-            samples.extend(probed);
-            samples.push(Sample {
-                scenario: "rust/mixed-upload-download".into(),
-                transport: "trellis",
-                started_unix_ms,
-                duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                bytes: Some(2 * size),
-                error: uploaded
-                    .and(downloaded)
-                    .err()
-                    .map(|error| error.to_string()),
-                ..Sample::default()
-            });
+                    result
+                };
+                let probes = async {
+                    // Start after 200 ms and keep probing while either transfer is active.
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    let (live, rpc_rows) = tokio::join!(
+                        probe(
+                            &api,
+                            "live-first-frame-under-transfer",
+                            false,
+                            Some(&active)
+                        ),
+                        probe(&api, "rpc-echo-under-transfer", true, Some(&active)),
+                    );
+                    live.into_iter().chain(rpc_rows).collect::<Vec<_>>()
+                };
+                let (uploaded, downloaded, probed) = tokio::join!(upload, download, probes);
+                samples.extend(probed);
+                samples.push(Sample {
+                    scenario: "rust/mixed-upload-download".into(),
+                    transport: "trellis",
+                    started_unix_ms,
+                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    bytes: Some(2 * size),
+                    error: uploaded
+                        .and(downloaded)
+                        .err()
+                        .map(|error| error.to_string()),
+                    ..Sample::default()
+                });
+            }
             if let (Some(url), Some(creds)) = (&options.nats_url, &options.nats_creds) {
                 tokio::fs::write(options.output.join("phase.txt"), "raw-core-nats-diagnostic")
                     .await?;

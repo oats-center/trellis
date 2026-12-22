@@ -37,7 +37,7 @@ async function awaitIdleBackoff(
 }
 
 test(
-  "waiting requests retry a lost broker at once, at most once per second, while an idle client backs off",
+  "idle recovery probes a lost broker briefly, then waiting requests share retries during long backoff",
   { timeout: 120_000 },
   async () => {
     await withTrellisRuntime(
@@ -61,8 +61,8 @@ test(
           await runtime.restart();
           const idleGaps = await awaitIdleBackoff(runtime);
           assert(
-            idleGaps.every((gap) => gap >= 800),
-            `idle client retried faster than its backoff: ${idleGaps.join(", ")}`,
+            idleGaps.length <= 15 && idleGaps.every((gap) => gap >= 200),
+            `idle client flooded the broker: ${idleGaps.join(", ")}`,
           );
 
           // The broker is back and the next idle attempt is 8 s away. A
@@ -75,7 +75,11 @@ test(
           // A burst of requests during an outage retries about once per
           // second, not once per request and not on the idle schedule.
           runtime.interruptNativeTransport();
-          await awaitIdleBackoff(runtime);
+          const recoveryGaps = await awaitIdleBackoff(runtime);
+          assert(
+            recoveryGaps.some((gap) => gap < 800),
+            `no subsecond attempt while idle: ${recoveryGaps.join(", ")}`,
+          );
           const before = runtime.nativeConnectionAttempts();
           const burst = await Promise.all(
             Array.from({ length: 20 }, () => client.state.saved.get()),
@@ -121,27 +125,35 @@ test(
           // connection, so through a long outage one is nearly always waiting.
           // Waiting heartbeats must not hold the service to once-a-second
           // attempts: once the backoff reaches its long steps it stays there.
+          const sockets = runtime
+            .nativeTransportGate()
+            .connections()
+            .filter((connection) => !connection.closed).length;
+          assert(sockets > 0);
           runtime.interruptNativeTransport();
-          const gaps: number[] = [];
+          // Intake and background sockets have independent jitter. Count every
+          // accepted attempt, including simultaneous ones. Once each socket
+          // is in long backoff, any 3.5 s window can contain at most one
+          // attempt per socket, even with a heartbeat waiting.
+          const started = performance.now();
+          const attempts: number[] = [];
           let seen = runtime.nativeConnectionAttempts();
-          let seenAt = Date.now();
-          const until = Date.now() + 32_000;
-          while (Date.now() < until) {
+          while (performance.now() - started < 32_000) {
             await delay(10);
-            const attempts = runtime.nativeConnectionAttempts();
-            if (attempts === seen) continue;
-            const now = Date.now();
-            // A service attempts its connections together, a few
-            // milliseconds apart; the backoff spaces the attempts.
-            if (now - seenAt >= 100) gaps.push(now - seenAt);
-            seen = attempts;
-            seenAt = now;
+            const count = runtime.nativeConnectionAttempts();
+            const elapsed = performance.now() - started;
+            if (elapsed >= 16_000) {
+              for (let i = seen; i < count; i++) attempts.push(elapsed);
+            }
+            seen = count;
           }
-          const long = gaps.findIndex((gap) => gap >= 3_500);
-          assert(
-            long >= 0 && gaps.slice(long).every((gap) => gap >= 3_500),
-            `service retried faster than its backoff: ${gaps.join(", ")}`,
-          );
+          assert(attempts.length >= sockets, "idle recovery stopped probing");
+          for (let i = sockets; i < attempts.length; i++) {
+            assert(
+              attempts[i] - attempts[i - sockets] >= 3_500,
+              `too many attempts for ${sockets} sockets during idle backoff: ${attempts.join(", ")}`,
+            );
+          }
 
           // The service recovers once the path is back and serves again.
           runtime.restoreNativeTransport();

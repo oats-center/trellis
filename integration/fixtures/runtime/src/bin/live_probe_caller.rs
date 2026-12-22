@@ -54,7 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("stall") {
         // One active Feed whose caller the harness stops past a heartbeat and
         // its re-sends, then 300 frames that need consumption credit well
-        // beyond the provider's 64-frame window.
+        // beyond the provider's initial 64-frame window.
         let mut stream = api
             .watch(&lives::WatchInput {
                 run_id: run_id.clone(),

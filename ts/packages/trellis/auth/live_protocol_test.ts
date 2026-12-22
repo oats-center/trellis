@@ -5,6 +5,7 @@ import "./protocol_wasm_provider.ts";
 
 import {
   liveDataSubject,
+  liveDataSubscription,
   liveGenerateNonce,
   liveLogicalControlHash,
   liveObserveSubject,
@@ -32,6 +33,8 @@ type ProofVector = {
 };
 
 test("provider server-message proofs match the pinned language-neutral vectors", async () => {
+  const sender = {};
+  const receiver = {};
   for (const vector of vectors as ProofVector[]) {
     const keySeed = new Uint8Array(
       (vector.keySeedHex.match(/../g) ?? []).map((byte) =>
@@ -45,6 +48,7 @@ test("provider server-message proofs match the pinned language-neutral vectors",
       vector.contextDigest,
       vector.subject,
       body,
+      sender,
     );
     const signature = await signer.sign(digest);
     assert.deepEqual(
@@ -58,6 +62,35 @@ test("provider server-message proofs match the pinned language-neutral vectors",
       vector.subject,
       body,
       publicKey,
+      receiver,
+    );
+    // A permissive decoder would recover the same signature when the
+    // unused bits in its final base64url character are nonzero.
+    const alias =
+      vector.proof.slice(0, -1) +
+      String.fromCharCode(vector.proof.charCodeAt(vector.proof.length - 1) + 1);
+    for (const malformed of [alias, vector.proof + "=="]) {
+      await assert.rejects(
+        liveVerifyServerProof(
+          malformed,
+          vector.contextDigest,
+          vector.subject,
+          body,
+          publicKey,
+          receiver,
+        ),
+      );
+    }
+    // A proof from before renewal must fail even on the same data subject.
+    await assert.rejects(
+      liveVerifyServerProof(
+        vector.proof,
+        base64urlEncode(new Uint8Array(32)),
+        vector.subject,
+        body,
+        publicKey,
+        receiver,
+      ),
     );
     await assert.rejects(
       liveVerifyServerProof(
@@ -66,7 +99,25 @@ test("provider server-message proofs match the pinned language-neutral vectors",
         `${vector.subject}x`,
         body,
         publicKey,
+        sender,
       ),
+    );
+  }
+});
+
+test("overlapping proofs on one session bind each body independently", async () => {
+  const { contextDigest, subject } = vectors[0]!;
+  const session = {};
+  const bodies = [utf8("first"), utf8("second"), utf8("third")];
+  const concurrent = await Promise.all(
+    bodies.map((body) =>
+      liveServerProofDigest(contextDigest, subject, body, session),
+    ),
+  );
+  for (const [index, body] of bodies.entries()) {
+    assert.deepEqual(
+      concurrent[index],
+      await liveServerProofDigest(contextDigest, subject, body),
     );
   }
 });
@@ -82,12 +133,18 @@ test("live subject derivation, nonces, and counters agree with Rust", () => {
 
   const provider = "provider-connection";
   const consumer = "consumer-connection";
-  const dataSubject = liveDataSubject(provider, consumer, nonce);
+  const open = liveGenerateNonce("open");
+  const dataSubject = liveDataSubject(provider, consumer, open, nonce);
+  assert.equal(
+    liveDataSubscription(consumer, open),
+    `live.v1.data.*.${base64urlEncode(utf8(consumer))}.${open}.*`,
+  );
+  assert.throws(() => liveDataSubscription(consumer, nonce));
   assert.deepEqual(
     dataSubject,
     `live.v1.data.${base64urlEncode(utf8(provider))}.${base64urlEncode(
       utf8(consumer),
-    )}.${nonce}`,
+    )}.${open}.${nonce}`,
   );
   liveValidateSubject(dataSubject);
   const base = "live.v1.route.YXBpQHYx.ZGVwLTAx.Watch";
@@ -105,17 +162,45 @@ test("live subject derivation, nonces, and counters agree with Rust", () => {
 test("live control and frame parsing is strict across the shared bridge", () => {
   const session = liveGenerateNonce("session");
   const challenge = liveGenerateNonce("challenge");
-  const control = `{"format":"trellis.live.v1","type":"control","sessionId":"${session}","controlSeq":"2","action":"ack","receivedSeq":"4","consumedSeq":"4"}`;
+  const control = `{"format":"trellis.live.v1","type":"control","sessionId":"${session}","controlSeq":"2","action":"pulse","challengeId":"${challenge}","receivedSeq":"4","consumedSeq":"4"}`;
   const parsed = liveParseControl(utf8(control));
-  assert.deepEqual(parsed.action, "ack");
+  assert.deepEqual(parsed.action, "pulse");
   assert.deepEqual(parsed.controlSeq, "2");
   const firstHash = liveLogicalControlHash(utf8(control));
-  assert.deepEqual(firstHash, liveLogicalControlHash(utf8(control)));
+  assert.notEqual(
+    firstHash,
+    liveLogicalControlHash(
+      utf8(control.replace('"consumedSeq":"4"', '"consumedSeq":"3"')),
+    ),
+  );
   assert.throws(() => liveParseControl(utf8(control.replace('"2"', '"02"'))));
   assert.throws(() =>
-    liveParseControl(utf8(control.replace('"ack"', '"unknown"'))),
+    liveParseControl(utf8(control.replace('"pulse"', '"unknown"'))),
   );
 
+  const data = {
+    format: "trellis.live.v1",
+    type: "data",
+    sessionId: session,
+    seq: "1",
+    value: { text: "oats 🌾", nested: [false, null, 1] },
+  };
+  const encoded = utf8(JSON.stringify(data));
+  const { value, ...envelope } = data;
+  const reordered = utf8(JSON.stringify({ value, ...envelope }, null, 2));
+  for (const body of [encoded, reordered]) {
+    assert.deepEqual(liveParseFrame(body, body.length), data);
+    assert.throws(() => liveParseFrame(body, body.length - 1));
+  }
+  for (const extra of [
+    { seq: "01" },
+    { sessionId: challenge },
+    { unknown: true },
+  ]) {
+    assert.throws(() =>
+      liveParseFrame(utf8(JSON.stringify({ ...data, ...extra })), 1_048_576),
+    );
+  }
   const frame = `{"format":"trellis.live.v1","type":"challenge","sessionId":"${session}","challengeId":"${challenge}","lastSentSeq":"0"}`;
   const parsedFrame = liveParseFrame(utf8(frame), 1_048_576);
   assert.deepEqual(parsedFrame.type, "challenge");

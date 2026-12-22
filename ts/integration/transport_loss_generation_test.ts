@@ -132,6 +132,40 @@ test(
           );
           assert(admitted, "the connection after the loss was never admitted");
           assert.deepEqual(resumed, []);
+
+          // Lose the next handshake while a caller is already waiting.
+          // The provider stays connected. Observe the new dial before the
+          // normal 250 ms probe, independently of how long Auth takes.
+          const handshake = gate.holdNextPong();
+          try {
+            runtime.dropNativeConnection(replacement.id);
+            await handshake.held;
+            const pending = gate
+              .connections()
+              .find(
+                (connection) =>
+                  connection.id > replacement.id && !connection.closed,
+              );
+            assert(pending);
+            const demand = caller.echo(
+              { value: "during handshake" },
+              { timeout: 5_000 },
+            );
+            const attempts = runtime.nativeConnectionAttempts();
+            runtime.dropNativeConnection(pending.id);
+            await runtime.waitFor(
+              () => runtime.nativeConnectionAttempts() > attempts,
+              {
+                timeoutMs: 220,
+                intervalMs: 5,
+              },
+            );
+            assert.deepEqual(await demand.orThrow(), {
+              value: "during handshake",
+            });
+          } finally {
+            await handshake.release();
+          }
         } finally {
           await caller.connection.close();
           await service.stop();

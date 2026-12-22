@@ -7,6 +7,7 @@
 
 mod auth;
 pub(crate) mod authorization;
+pub(crate) mod broadcast;
 mod connection;
 mod error;
 mod events;
@@ -103,8 +104,8 @@ pub use transfer::{
     NatsStreamTransferTransport, TransferCancellation, TransferTransport, UploadTransferGrant,
 };
 pub(crate) use transport_generations::{
-    GenerationIntake, GenerationIntakeHandle, GenerationIntakeRetireReason, TransportGeneration,
-    TransportGenerationManager, TransportLease,
+    GenerationIntake, GenerationIntakeHandle, GenerationIntakeRetireReason, SubscriptionRefusal,
+    TransportGeneration, TransportGenerationManager, TransportLease,
 };
 pub use webhooks::{
     verify_webhook_hmac, webhook_equal, webhook_hmac, webhook_response, within_webhook_window,

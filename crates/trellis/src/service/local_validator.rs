@@ -18,6 +18,10 @@ pub struct LocalAuthVerifier {
 }
 
 impl LocalAuthVerifier {
+    pub(crate) fn broadcast_policy(&self) -> trellis_protocol::SessionAuthorityVerificationPolicy {
+        self.owner.policy()
+    }
+
     /// Use the ordinary connected transport and its shared, pinned authority owner.
     pub fn new(
         owner: AuthorizationOwner,
@@ -109,7 +113,14 @@ impl LocalAuthVerifier {
                 }
                 Some(action) => {
                     self.owner
-                        .verify_request(transport, request, payload, &proof, action)
+                        .verify_request_with_hint(
+                            transport,
+                            request,
+                            payload,
+                            &proof,
+                            action,
+                            context.live_authority.as_deref(),
+                        )
                         .await
                 }
             };
@@ -270,6 +281,15 @@ impl LocalAuthVerifier {
             authority.verified().as_ref().clone()
         };
         let authority = authority.authority();
+        if subject.starts_with("broadcast.v1.")
+            && !subject
+                .rsplit_once('.')
+                .is_some_and(|(_, token)| token == authority.runtime_id)
+        {
+            return Err(EventVerificationFailure::rejected(
+                "broadcast runtime mismatch",
+            ));
+        }
         if headers
             .get("session-key")
             .is_some_and(|key| key.as_str() != authority.session_public_key)

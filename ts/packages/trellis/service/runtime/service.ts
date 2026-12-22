@@ -37,7 +37,10 @@ import { AsyncResult, BaseError, Result } from "@oatscenter/result";
 import { Value } from "typebox/value";
 import { ServiceHealthRuntime } from "./health.ts";
 import { ServiceLifecycle } from "./lifecycle.ts";
-import { createHealthHeartbeatPublisher } from "../../health_transport.ts";
+import {
+  createHealthHeartbeatPublisher,
+  scheduleHealthHeartbeats,
+} from "../../health_transport.ts";
 import { API as WEBHOOKS_API } from "../../internal_sdk/generated/apis/webhooks/mod.js";
 import { webhookHealthCheck } from "../../webhooks.ts";
 import type {
@@ -474,6 +477,7 @@ export function createConnectedService<
     {
       sessionKey: args.auth.sessionKey,
       sign: args.auth.sign,
+      signLiveData: args.auth.signLiveData,
       contextDigest: args.contextDigest,
       authorityOwner: args.auth.authorityOwner,
     },
@@ -614,7 +618,7 @@ export function createConnectedService<
   }
 
   const heartbeatEnabled = args.healthIdentity !== undefined;
-  let healthPublishTimer: ReturnType<typeof setInterval> | undefined;
+  let stopPeriodicReports: (() => void) | undefined;
   const healthPublishingAbort = new AbortController();
   const publishHealthSample = createHealthHeartbeatPublisher({
     nc: args.nc,
@@ -664,10 +668,8 @@ export function createConnectedService<
   };
   const stopHealthPublishing = (): Promise<void> => {
     healthPublishingAbort.abort();
-    if (healthPublishTimer !== undefined) {
-      clearInterval(healthPublishTimer);
-      healthPublishTimer = undefined;
-    }
+    stopPeriodicReports?.();
+    stopPeriodicReports = undefined;
     // Already-published work finishes its PubAck before service teardown; stop
     // cancels pending admission and never acquires a replacement generation.
     return publishingHeartbeat ?? Promise.resolve();
@@ -681,6 +683,7 @@ export function createConnectedService<
   });
 
   const operationTransfer = new ServiceTransfer({
+    live: connection.live,
     log: resolvedLog,
     name: args.name,
     connectionId: args.operationConnectionId,
@@ -744,9 +747,10 @@ export function createConnectedService<
     settings?.onOutcome(() => void publishHealthHeartbeat());
     // Generation 1 activates after construction, so admission must not block it.
     void publishHealthHeartbeat();
-    healthPublishTimer = setInterval(() => {
-      void publishHealthHeartbeat();
-    }, health.publishIntervalMs);
+    stopPeriodicReports = scheduleHealthHeartbeats(
+      health.publishIntervalMs,
+      () => void publishHealthHeartbeat(),
+    );
     void serviceTransport
       .closed()
       .then(stopHealthPublishing, stopHealthPublishing);

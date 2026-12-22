@@ -1,0 +1,12 @@
+import { events } from trellis;
+
+agent Reader {
+  use events {
+    required capability events.query;
+    required capability events.inspect;
+    required capability metrics.read;
+    required capability diagnostics.read;
+    required capability consumers.inspect;
+    required capability deadLetters.inspect;
+  }
+}

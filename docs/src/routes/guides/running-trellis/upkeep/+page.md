@@ -139,7 +139,7 @@ long it keeps it:
 
 ```toml
 [events]
-history_retention_days = 90      # the event history the Console searches
+history_retention_days = 90      # Event replay and the history the Console searches
 dead_letter_retention_days = 90  # failed deliveries after they're resolved or dismissed
 
 [jobs]
@@ -147,14 +147,56 @@ history_retention_days = 30      # finished jobs, and how long a job waits for a
 
 [health]
 history_retention_days = 30
-transport_retention_hours = 24
+transport_retention_hours = 168
 # transport_max_bytes = 268435456  # unset: no size bound
 ```
 
+A delivery confirmation belongs in application Events. A truck's radio
+going offline belongs in Health. Signing in to the fleet dashboard produces
+an Auth notice. These records have different audiences and retention needs.
+
+JetStream stores heartbeats and status changes directly in
+`TRELLIS_HEALTH`. The stream keeps seven days by default. An explicit
+`transport_retention_hours` setting still takes precedence. A byte limit
+can shorten that window. The 30-day setting above controls projected
+history, including status intervals and metric buckets.
+`TRELLIS_AUTH_NOTICES` keeps connection, session, issuer, account flow and
+configuration notifications for seven days. Auth retains its security audit
+and verification evidence separately.
+
+**Upgrade the server and SDKs together.** Drain publishers, back up the
+installation, stop old processes and upgrade all server roles before
+reconnecting rebuilt clients. The server updates the existing Health stream
+in place and creates the Auth stream. Old signed records stay at their
+original sequences until expiry. Earlier Auth and status entries remain
+searchable in Events. New entries go to their respective streams. Use
+`Health.Inspect` for participant history. Replace external subscriptions to
+old platform subjects with the regenerated descriptors.
+
+The Console searches a PostgreSQL index of application Events. When you
+open a new Event, the server retrieves the original headers and body from
+JetStream. It checks the subject and a digest of the entire message before
+returning it. If the message has expired, its summary may still appear
+in search, but inspection returns `NotFoundError`. The upgrade keeps
+previously recorded copies readable in PostgreSQL until they expire.
+Include both PostgreSQL and JetStream in backups.
+The same history setting controls replay from JetStream and the Console's
+searchable history. JetStream counts from receipt and the database counts
+from recording. An index that fell behind can retain rows longer. A restore
+from the stream alone can rebuild only the messages still there.
+
+Plan for more broker storage on upgrade. Previously the Event stream kept
+seven days. With the default 90-day window this can eventually use about
+13 times the space for application traffic at a steady rate. New heartbeats
+and Auth notices no longer count toward that space. Raising retention cannot
+bring back expired messages.
+
 A change takes effect at the next start, and a shorter time removes what it no
 longer covers. Failed deliveries nobody has dealt with are kept however old
-they are, because a retry needs the original event. `dead_letter_retention_days`
-can't be less than 7, the time the event stream itself keeps events. If you
+they are, because a retry needs the original event. The
+`dead_letter_retention_days` setting must cover the Event window to prevent
+a repeated failure from reopening an expired entry. If omitted, it defaults
+to the longer of 90 days and the Event window. If you
 replay a resolved or dismissed failed delivery just as retention removes it, the replay
 fails again with an error saying retention removed the original while the
 replay was being accepted. It can't be replayed after that; dismiss it.

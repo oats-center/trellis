@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { decode, fromPublic } from "@nats-io/nkeys";
+import { createAuth } from "./session_auth.ts";
 import { portableBackend } from "./crypto.ts";
 import {
   type SessionProofInput,
@@ -102,4 +104,35 @@ test("portable HKDF and HMAC match externally defined RFC vectors", async () => 
     toHex(mac),
     "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
   );
+});
+
+test("NKeys verifies each reconnect proof only for its own broker nonce", async () => {
+  const session = await createAuth({
+    sessionKeySeed: base64urlEncode(crypto.getRandomValues(new Uint8Array(32))),
+  });
+  const { authenticator } = await session.natsConnectOptions({
+    inboxPrefix: "_INBOX",
+    natsSentinel: "sentinel",
+    admission: "admission",
+  });
+  const authenticators = Array.isArray(authenticator)
+    ? authenticator
+    : [authenticator];
+  const verifier = fromPublic(session.sessionNkey);
+  const encoder = new TextEncoder();
+  const nonces = [crypto.randomUUID(), crypto.randomUUID()];
+  for (const nonce of nonces) {
+    const credentials = await Promise.all(
+      authenticators.map((authenticate) => authenticate(nonce)),
+    );
+    const proof = credentials.find((entry) => entry && "sig" in entry);
+    assert(proof && "sig" in proof && proof.sig);
+    const signature = decode(proof.sig);
+    for (const challenge of nonces) {
+      assert.equal(
+        verifier.verify(encoder.encode(challenge), signature),
+        challenge === nonce,
+      );
+    }
+  }
 });

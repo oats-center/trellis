@@ -226,15 +226,16 @@ export class TrellisServiceSession<
             },
           };
           const installing = (async () => {
-            try {
-              attached.push(await outbound.installProviderIngress(owned));
-              if (!this.#intakeFenced)
-                attached.push(
-                  await this.#runtime.installProviderIngress(owned),
-                );
-            } catch (error) {
-              // Retired by the stop partway through: nothing more to install.
-              if (!this.#intakeFenced) throw error;
+            // Both owners have the same verified candidate. Queue their SUBs
+            // concurrently and wait for both broker barriers, including on
+            // failure, so retirement cannot race the other installation.
+            const results = await Promise.allSettled([
+              outbound.installProviderIngress(owned),
+              this.#runtime.installProviderIngress(owned),
+            ]);
+            for (const result of results) {
+              if (result.status === "fulfilled") attached.push(result.value);
+              else if (!this.#intakeFenced) throw result.reason;
             }
             // A stop that began meanwhile retired this intake; wait for the
             // work it took before it did.

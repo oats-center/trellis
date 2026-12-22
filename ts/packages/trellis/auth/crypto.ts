@@ -3,7 +3,8 @@
  * Internal Trellis cryptography boundary.
  *
  * One process/document implementation performs every Trellis hash, signature,
- * HMAC, HKDF, and random-bytes operation. WebCrypto is preferred when the
+ * HMAC, HKDF, and random-bytes operation. Node signs with native KeyObjects.
+ * WebCrypto is preferred for the other operations when the
  * operations Trellis needs are usable; otherwise a portable implementation
  * built on the dependencies Trellis already ships is selected. The selected
  * backend is cached, and the wire formats are identical either way.
@@ -117,15 +118,33 @@ function webCryptoBackend(subtle: SubtleCrypto): TrellisCrypto {
       new Uint8Array(await subtle.digest("SHA-256", toArrayBuffer(data))),
     signerFromSeed: async (seed) => {
       const normalized = validateSeed(seed);
+      const pkcs8 = pkcs8FromSeed(normalized);
+      const publicKey = base64urlEncode(
+        nacl.sign.keyPair.fromSeed(normalized).publicKey,
+      );
+      // Protocol signatures cover short digests. Reuse the imported key and
+      // avoid dispatching each signature to a worker on Node.
+      const native =
+        typeof process === "undefined"
+          ? undefined
+          : process.getBuiltinModule?.("node:crypto");
+      if (native?.createPrivateKey && native.sign) {
+        const signingKey = native.createPrivateKey({
+          key: Buffer.from(pkcs8.buffer, pkcs8.byteOffset, pkcs8.byteLength),
+          format: "der",
+          type: "pkcs8",
+        });
+        return {
+          publicKey,
+          sign: async (data) => native.sign(null, data, signingKey),
+        };
+      }
       const key = await subtle.importKey(
         "pkcs8",
-        toArrayBuffer(pkcs8FromSeed(normalized)),
+        toArrayBuffer(pkcs8),
         { name: "Ed25519" },
         false,
         ["sign"],
-      );
-      const publicKey = base64urlEncode(
-        nacl.sign.keyPair.fromSeed(normalized).publicKey,
       );
       return {
         publicKey,

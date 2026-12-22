@@ -153,8 +153,8 @@ impl LiveTelemetryOwner {
         }
     }
 
-    fn base(&self) -> Vec<KeyValue> {
-        vec![
+    fn base(&self) -> [KeyValue; 2] {
+        [
             KeyValue::new("trellis.kind", self.kind_str()),
             KeyValue::new("trellis.side", self.side.as_str()),
         ]
@@ -164,14 +164,14 @@ impl LiveTelemetryOwner {
         if self.phase == Some(next) {
             return;
         }
-        let mut previous = self.base();
         if let Some(phase) = self.phase {
-            previous.push(KeyValue::new("trellis.phase", phase.as_str()));
+            let [kind, side] = self.base();
+            let previous = [kind, side, KeyValue::new("trellis.phase", phase.as_str())];
             add_updown(UpDownFamily::LiveSessions, -1, &previous);
         }
         self.phase = Some(next);
-        let mut attributes = self.base();
-        attributes.push(KeyValue::new("trellis.phase", next.as_str()));
+        let [kind, side] = self.base();
+        let attributes = [kind, side, KeyValue::new("trellis.phase", next.as_str())];
         add_updown(UpDownFamily::LiveSessions, 1, &attributes);
     }
 
@@ -232,8 +232,12 @@ impl LiveTelemetryOwner {
         if self.phase != Some(LivePhase::Closing) {
             self.transition(LivePhase::Closing);
         }
-        let mut attributes = self.base();
-        attributes.push(KeyValue::new("trellis.reason", end.reason().as_str()));
+        let [kind, side] = self.base();
+        let attributes = [
+            kind,
+            side,
+            KeyValue::new("trellis.reason", end.reason().as_str()),
+        ];
         add_counter(CounterFamily::LiveEnds, 1, &attributes);
     }
 
@@ -257,25 +261,49 @@ impl LiveTelemetryOwner {
         }
         self.removed = true;
         if let Some(phase) = self.phase.take() {
-            let mut attributes = self.base();
-            attributes.push(KeyValue::new("trellis.phase", phase.as_str()));
+            let [kind, side] = self.base();
+            let attributes = [kind, side, KeyValue::new("trellis.phase", phase.as_str())];
             add_updown(UpDownFamily::LiveSessions, -1, &attributes);
         }
     }
 
     /// Count one admitted outgoing or verified incoming live frame.
     pub(crate) fn frame(&self, class: LiveFrameClass, direction: LiveDirection) {
-        let mut attributes = self.base();
-        attributes.push(KeyValue::new("trellis.class", class.as_str()));
-        attributes.push(KeyValue::new("trellis.direction", direction.as_str()));
+        let [kind, side] = self.base();
+        let attributes = [
+            kind,
+            side,
+            KeyValue::new("trellis.class", class.as_str()),
+            KeyValue::new("trellis.direction", direction.as_str()),
+        ];
         add_counter(CounterFamily::LiveFrames, 1, &attributes);
     }
 
     /// Count one rejected message by fixed category.
     pub(crate) fn rejection(&self, reason: LiveRejection) {
-        let mut attributes = self.base();
-        attributes.push(KeyValue::new("trellis.reason", reason.as_str()));
+        let [kind, side] = self.base();
+        let attributes = [kind, side, KeyValue::new("trellis.reason", reason.as_str())];
         add_counter(CounterFamily::LiveRejections, 1, &attributes);
+    }
+
+    /// Charge one staged publication until handoff, error or cancellation.
+    pub(crate) fn stage(&self, bytes: i64) -> impl Drop {
+        struct Staged {
+            attributes: [KeyValue; 2],
+            bytes: i64,
+        }
+        impl Drop for Staged {
+            fn drop(&mut self) {
+                add_updown(
+                    UpDownFamily::LiveBufferedBytes,
+                    -self.bytes,
+                    &self.attributes,
+                );
+            }
+        }
+        let attributes = self.base();
+        add_updown(UpDownFamily::LiveBufferedBytes, bytes, &attributes);
+        Staged { attributes, bytes }
     }
 
     /// Transfer retained serialized payload accounting.
@@ -404,14 +432,14 @@ mod tests {
 
         let buffered = UpDownFamily::LiveBufferedBytes.name();
         let net_before = values(&capture, buffered);
-        owner.buffered(8192);
+        let staged = owner.stage(8192);
         let after_add = values(&capture, buffered);
         assert_eq!(
             delta(&net_before, &after_add),
             BTreeMap::from([(base_key(), 8192.0)]),
             "buffering adds the retained byte count"
         );
-        owner.buffered(-8192);
+        drop(staged);
         assert_eq!(
             delta(&after_add, &values(&capture, buffered)),
             BTreeMap::from([(base_key(), -8192.0)]),

@@ -41,14 +41,15 @@ const service = options.serviceSeed
     }).orThrow()
   : undefined;
 const store = service ? await service.store.files.open().orThrow() : undefined;
-for (const size of options.sizes) {
-  await pipeline(
-    Readable.from(payloadChunks(size, chunk)),
-    createWriteStream(`${options.output}/body-${size}.bin`, {
-      highWaterMark: chunk,
-    }),
-  );
-}
+if (!options.directStreams)
+  for (const size of options.sizes) {
+    await pipeline(
+      Readable.from(payloadChunks(size, chunk)),
+      createWriteStream(`${options.output}/body-${size}.bin`, {
+        highWaterMark: chunk,
+      }),
+    );
+  }
 /** Wall clock with sub-millisecond resolution, comparable across processes. */
 const wall = () => performance.timeOrigin + performance.now();
 

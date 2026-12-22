@@ -254,22 +254,35 @@ export class LiveTimer {
   readonly #onDue: () => void;
   #clear: (() => void) | undefined;
   #generation = 0;
+  #deadline: number | undefined;
 
   constructor(clock: LiveClock, onDue: () => void) {
     this.#clock = clock;
     this.#onDue = onDue;
   }
 
-  /** Schedule the next wake for `deadlineMs`, replacing any pending one. */
+  /** Keep an earlier wake when a deadline moves out. Recheck before acting. */
   arm(deadlineMs: number | undefined): void {
+    const previous = this.#deadline;
+    this.#deadline = deadlineMs;
+    if (
+      deadlineMs !== undefined &&
+      previous !== undefined &&
+      deadlineMs >= previous
+    )
+      return;
     this.#clear?.();
     this.#clear = undefined;
+    const generation = ++this.#generation;
     if (deadlineMs === undefined) return;
-    const generation = this.#generation;
     this.#clear = this.#clock.scheduleAt(deadlineMs, () => {
       if (generation !== this.#generation) return;
-      if (this.#clock.nowMs() < deadlineMs) {
-        this.arm(deadlineMs);
+      const due = this.#deadline;
+      this.#clear = undefined;
+      this.#deadline = undefined;
+      if (due === undefined) return;
+      if (this.#clock.nowMs() < due) {
+        this.arm(due);
         return;
       }
       this.#onDue();
@@ -278,8 +291,6 @@ export class LiveTimer {
 
   /** Invalidate queued callbacks and clear the timer. */
   dispose(): void {
-    this.#generation += 1;
-    this.#clear?.();
-    this.#clear = undefined;
+    this.arm(undefined);
   }
 }

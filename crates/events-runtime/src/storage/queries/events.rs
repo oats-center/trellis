@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Postgres, QueryBuilder};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -15,7 +16,7 @@ use super::metadata::{
     advance_projected_through, mark_gap, metadata_sequence, metadata_text,
     projected_through_sequence, raise_observed, record_missing_through, set_metadata,
 };
-use super::{sanitize_pg_json, sanitize_pg_text, sql_sequence, timestamp_nanos, u64_from_i64};
+use super::{sanitize_pg_text, sql_sequence, timestamp_nanos, u64_from_i64};
 
 #[derive(sqlx::FromRow)]
 struct EventSummaryRow {
@@ -37,16 +38,11 @@ struct EventSummaryRow {
     authorization_context_digest: Option<String>,
     trace_id: Option<String>,
     payload_size_bytes: i64,
-    headers_json: Value,
+    header_count: i64,
 }
 
 impl EventSummaryRow {
     fn into_json(self) -> Value {
-        let header_count = self
-            .headers_json
-            .as_object()
-            .map(serde_json::Map::len)
-            .unwrap_or(0);
         json!({
             "eventId": self.event_id.unwrap_or_default(),
             "eventTime": self.event_time,
@@ -66,7 +62,7 @@ impl EventSummaryRow {
             "authorizationContextDigest": self.authorization_context_digest,
             "traceId": self.trace_id,
             "payloadSizeBytes": u64_from_i64(self.payload_size_bytes),
-            "headerCount": header_count,
+            "headerCount": self.header_count,
         })
     }
 }
@@ -90,18 +86,51 @@ struct EventInspectRow {
     authorization_context_digest: Option<String>,
     trace_id: Option<String>,
     payload_size_bytes: i64,
-    payload_bytes: Vec<u8>,
-    headers_json: Value,
+    payload_bytes: Option<Vec<u8>>,
+    headers_json: Option<Value>,
+    message_digest: Option<Vec<u8>>,
 }
 
 impl EventInspectRow {
-    fn into_json(self) -> Value {
-        let headers_map =
-            serde_json::from_value::<BTreeMap<String, Vec<String>>>(self.headers_json.clone())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(name, values)| (name, values.join(",")))
-                .collect::<BTreeMap<_, _>>();
+    async fn inspect(
+        self,
+        runtime: &crate::EventsRuntime,
+    ) -> Result<Option<Value>, EventsStoreError> {
+        let (payload, headers) = match (self.payload_bytes, self.headers_json, self.message_digest)
+        {
+            (Some(payload), Some(headers), None) => (payload.into(), headers),
+            (None, None, Some(expected)) => {
+                let sequence = u64_from_i64(self.stream_sequence);
+                let Some(message) = runtime
+                    .stream_message(sequence)
+                    .await
+                    .map_err(EventsStoreError::Broker)?
+                else {
+                    return Ok(None);
+                };
+                let headers = crate::projector::headers_json(Some(&message.headers));
+                if message.sequence != sequence
+                    || message.subject.as_str() != self.subject
+                    || message_digest(&self.subject, &headers, &message.payload)?[..] != expected
+                {
+                    return Err(EventsStoreError::MessageMismatch(sequence));
+                }
+                (message.payload, headers)
+            }
+            _ => {
+                return Err(EventsStoreError::MessageMismatch(u64_from_i64(
+                    self.stream_sequence,
+                )))
+            }
+        };
+        let headers_map = serde_json::from_value::<BTreeMap<String, Vec<String>>>(headers)
+            .map_err(|error| EventsStoreError::EncodeJson {
+                model: "event headers",
+                details: error.to_string(),
+            })?
+            .into_iter()
+            .map(|(name, values)| (name, values.join(",")))
+            .collect::<BTreeMap<_, _>>();
         let summary = EventSummaryRow {
             stream_sequence: self.stream_sequence,
             event_id: self.event_id,
@@ -121,17 +150,47 @@ impl EventInspectRow {
             authorization_context_digest: self.authorization_context_digest,
             trace_id: self.trace_id,
             payload_size_bytes: self.payload_size_bytes,
-            headers_json: self.headers_json,
+            header_count: headers_map.len() as i64,
         }
         .into_json();
-        json!({
+        Ok(Some(json!({
             "event": {
                 "row": summary,
                 "headers": headers_map,
-                "payload": STANDARD.encode(self.payload_bytes),
+                "payload": STANDARD.encode(payload),
             }
-        })
+        })))
     }
+}
+
+// Use a stable order for names even when the broker returns a differently
+// ordered header map. Repeated values retain their original order. Frame
+// both variable-width fields so no header bytes can move into the body.
+fn message_digest(
+    subject: &str,
+    headers: &Value,
+    payload: &[u8],
+) -> Result<[u8; 32], EventsStoreError> {
+    let mut hash = Sha256::new();
+    hash.update((subject.len() as u64).to_be_bytes());
+    hash.update(subject.as_bytes());
+    let fields = headers
+        .as_object()
+        .ok_or_else(|| EventsStoreError::EncodeJson {
+            model: "event headers",
+            details: "expected a header map".into(),
+        })?;
+    let encoded =
+        serde_json::to_vec(&fields.iter().collect::<BTreeMap<_, _>>()).map_err(|error| {
+            EventsStoreError::EncodeJson {
+                model: "event headers",
+                details: error.to_string(),
+            }
+        })?;
+    hash.update((encoded.len() as u64).to_be_bytes());
+    hash.update(encoded);
+    hash.update(payload);
+    Ok(hash.finalize().into())
 }
 
 pub(crate) async fn contains_stream_sequence(
@@ -170,7 +229,14 @@ pub(crate) async fn prune_history(
     let cutoff_ns = i64::try_from(cutoff.unix_timestamp_nanos())
         .map_err(|_| EventsStoreError::InvalidTimestamp(cutoff.to_string()))?;
     let mut tx = pool.begin().await?;
-    let projected_through = projected_through_sequence(&mut *tx, tenant_id).await?;
+    let projected_through = sqlx::query_scalar!(
+        "SELECT events_stream_sequence FROM trellis_events.projection_checkpoints
+         WHERE tenant_id = $1 FOR UPDATE",
+        tenant_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or_default();
     let candidates = sqlx::query!(
         r#"
         SELECT stream_sequence, projected_at_ns
@@ -180,7 +246,7 @@ pub(crate) async fn prune_history(
         LIMIT $3
         "#,
         tenant_id,
-        sql_sequence(projected_through)?,
+        projected_through,
         sql_sequence(batch)?,
     )
     .fetch_all(&mut *tx)
@@ -198,16 +264,18 @@ pub(crate) async fn prune_history(
     let Some(through) = through else {
         return Ok(0);
     };
-    sqlx::query!(
+    let sources = sqlx::query_scalar!(
         r#"
         DELETE FROM trellis_events.events
         WHERE tenant_id = $1 AND stream_sequence <= $2
+        RETURNING source_id
         "#,
         tenant_id,
         sql_sequence(through)?,
     )
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    prune_sources(&mut tx, tenant_id, sources).await?;
 
     if metadata_sequence(&mut *tx, tenant_id, "pruned_through_sequence").await? < through {
         set_metadata(
@@ -233,26 +301,61 @@ pub(crate) async fn prune_subject_events(
     batch: u64,
 ) -> Result<u64, EventsStoreError> {
     let mut tx = pool.begin().await?;
-    let result = sqlx::query!(
+    sqlx::query!(
+        "SELECT tenant_id FROM trellis_events.projection_checkpoints
+         WHERE tenant_id = $1 FOR UPDATE",
+        tenant_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let sources = sqlx::query_scalar!(
         r#"
         DELETE FROM trellis_events.events
         WHERE tenant_id = $1
           AND stream_sequence IN (
               SELECT stream_sequence
               FROM trellis_events.events
-              WHERE tenant_id = $1 AND subject = $2
+              WHERE tenant_id = $1 AND (
+                (source_id IS NULL AND subject = $2)
+                OR source_id = ANY(ARRAY(SELECT source_id FROM trellis_events.event_sources
+                                          WHERE tenant_id = $1 AND subject = $2))
+              )
               ORDER BY stream_sequence
               LIMIT $3
           )
+        RETURNING source_id
         "#,
         tenant_id,
         subject,
         sql_sequence(batch)?,
     )
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    let removed = sources.len() as u64;
+    prune_sources(&mut tx, tenant_id, sources).await?;
     tx.commit().await?;
-    Ok(result.rows_affected())
+    Ok(removed)
+}
+
+async fn prune_sources(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tenant_id: &str,
+    sources: Vec<Option<i64>>,
+) -> Result<(), EventsStoreError> {
+    let ids: Vec<_> = sources.into_iter().flatten().collect();
+    if !ids.is_empty() {
+        sqlx::query!(
+            "DELETE FROM trellis_events.event_sources s
+             WHERE tenant_id = $1 AND source_id = ANY($2)
+               AND NOT EXISTS (SELECT FROM trellis_events.events e
+                               WHERE e.tenant_id = $1 AND e.source_id = s.source_id)",
+            tenant_id,
+            &ids,
+        )
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn record_stream_bounds(
@@ -326,13 +429,16 @@ pub(crate) async fn insert_event(
     let event_time_ns = timestamp_nanos(&event.event_time)?;
     let projected_at_ns = timestamp_nanos(&event.projected_at)?;
     let payload_size_bytes = sql_sequence(event.payload_bytes.len() as u64)?;
-    let mut headers_json: Value = serde_json::from_str(&event.headers_json).map_err(|error| {
+    let headers_json: Value = serde_json::from_str(&event.headers_json).map_err(|error| {
         EventsStoreError::EncodeJson {
             model: "event headers",
             details: error.to_string(),
         }
     })?;
-    sanitize_pg_json(&mut headers_json);
+    let digest = message_digest(&event.subject, &headers_json, &event.payload_bytes)?;
+    let header_count = headers_json
+        .as_object()
+        .map_or(0, |fields| fields.len() as i32);
     let event_id = event.event_id.as_deref().map(sanitize_pg_text);
     let subject = sanitize_pg_text(&event.subject);
     let authorization_context_digest = event
@@ -342,62 +448,12 @@ pub(crate) async fn insert_event(
     let trace_id = event.trace_id.as_deref().map(sanitize_pg_text);
     let traceparent = event.traceparent.as_deref().map(sanitize_pg_text);
 
-    let mut tx = pool.begin().await?;
-    sqlx::query!(
-        r#"
-        INSERT INTO trellis_events.events (
-            tenant_id, stream_sequence, event_id, event_time, event_time_ns, subject,
-            owner_contract_id, owner_event_name, resolution, verification_status,
-            publisher_kind, publisher_deployment_id, publisher_instance_id,
-            publisher_participant_id, publisher_principal_id, publisher_connection_id,
-            publisher_login_session_id, authorization_context_digest, trace_id, traceparent,
-            payload_size_bytes, payload_bytes, headers_json, projected_at, projected_at_ns
-        ) VALUES (
-            $1, $2, $3, $4, $5, $6,
-            $7, $8, $9, $10,
-            $11, $12, $13,
-            $14, $15, $16,
-            $17, $18, $19, $20,
-            $21, $22, $23, $24, $25
-        )
-        ON CONFLICT (tenant_id, stream_sequence) DO UPDATE SET
-            event_id = EXCLUDED.event_id,
-            event_time = EXCLUDED.event_time,
-            event_time_ns = EXCLUDED.event_time_ns,
-            subject = EXCLUDED.subject,
-            owner_contract_id = EXCLUDED.owner_contract_id,
-            owner_event_name = EXCLUDED.owner_event_name,
-            resolution = EXCLUDED.resolution,
-            verification_status = EXCLUDED.verification_status,
-            publisher_kind = EXCLUDED.publisher_kind,
-            publisher_deployment_id = EXCLUDED.publisher_deployment_id,
-            publisher_instance_id = EXCLUDED.publisher_instance_id,
-            publisher_participant_id = EXCLUDED.publisher_participant_id,
-            publisher_principal_id = EXCLUDED.publisher_principal_id,
-            publisher_connection_id = EXCLUDED.publisher_connection_id,
-            publisher_login_session_id = EXCLUDED.publisher_login_session_id,
-            authorization_context_digest = EXCLUDED.authorization_context_digest,
-            trace_id = EXCLUDED.trace_id,
-            traceparent = EXCLUDED.traceparent,
-            payload_size_bytes = EXCLUDED.payload_size_bytes,
-            payload_bytes = EXCLUDED.payload_bytes,
-            headers_json = EXCLUDED.headers_json,
-            payload_json = EXCLUDED.payload_json,
-            payload_text = EXCLUDED.payload_text,
-            decode_error = EXCLUDED.decode_error,
-            projected_at = EXCLUDED.projected_at,
-            projected_at_ns = EXCLUDED.projected_at_ns
-        "#,
-        tenant_id,
-        seq_i64,
-        event_id.as_deref(),
-        &event.event_time,
-        event_time_ns,
+    // JSON preserves field boundaries, nulls and empty strings. Include every
+    // field that may vary independently of the publishing session.
+    let source = (
         subject.as_ref(),
         event.owner_contract_id.as_deref(),
         event.owner_event_name.as_deref(),
-        &event.resolution,
-        &event.verification_status,
         event.publisher_kind.as_deref(),
         event.publisher_deployment_id.as_deref(),
         event.publisher_instance_id.as_deref(),
@@ -406,20 +462,73 @@ pub(crate) async fn insert_event(
         event.publisher_connection_id.as_deref(),
         event.publisher_login_session_id.as_deref(),
         authorization_context_digest.as_deref(),
+    );
+    let fingerprint = Sha256::digest(serde_json::to_vec(&source).map_err(|error| {
+        EventsStoreError::EncodeJson {
+            model: "event source",
+            details: error.to_string(),
+        }
+    })?);
+    let mut tx = pool.begin().await?;
+    // The checkpoint upsert locks this tenant even if observed has already
+    // advanced. Retention takes the same lock before removing unused sources.
+    raise_observed(&mut *tx, tenant_id, event.stream_sequence).await?;
+    sqlx::query!(
+        r#"
+        WITH existing AS (
+            SELECT source_id FROM trellis_events.event_sources
+            WHERE tenant_id = $1 AND fingerprint = $2
+        ), created AS (
+            INSERT INTO trellis_events.event_sources (
+                tenant_id, fingerprint, subject, owner_contract_id, owner_event_name,
+                publisher_kind, publisher_deployment_id, publisher_instance_id,
+                publisher_participant_id, publisher_principal_id, publisher_connection_id,
+                publisher_login_session_id, authorization_context_digest
+            )
+            SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
+            WHERE NOT EXISTS (SELECT FROM existing)
+              AND NOT EXISTS (SELECT FROM trellis_events.events
+                              WHERE tenant_id = $1 AND stream_sequence = $14)
+            RETURNING source_id
+        )
+        INSERT INTO trellis_events.events (
+            tenant_id, source_id, stream_sequence, event_id, event_time, event_time_ns,
+            resolution, verification_status, trace_id, traceparent,
+            payload_size_bytes, message_digest, header_count, projected_at_ns
+        )
+        SELECT $1, source_id, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25
+        FROM (SELECT * FROM existing UNION ALL SELECT * FROM created) AS sources
+        ON CONFLICT (tenant_id, stream_sequence) DO NOTHING
+        "#,
+        tenant_id,
+        fingerprint.as_slice(),
+        source.0,
+        source.1,
+        source.2,
+        source.3,
+        source.4,
+        source.5,
+        source.6,
+        source.7,
+        source.8,
+        source.9,
+        source.10,
+        seq_i64,
+        event_id.as_deref(),
+        &event.event_time,
+        event_time_ns,
+        &event.resolution,
+        &event.verification_status,
         trace_id.as_deref(),
         traceparent.as_deref(),
         payload_size_bytes,
-        event.payload_bytes.as_slice(),
-        headers_json,
-        &event.projected_at,
+        digest.as_slice(),
+        header_count,
         projected_at_ns,
     )
     .execute(&mut *tx)
     .await?;
 
-    raise_observed(&mut *tx, tenant_id, event.stream_sequence).await?;
-    // The upsert above holds the checkpoint lock even if the batch
-    // already raised the observed sequence.
     let checkpoint = sqlx::query!(
         "SELECT events_stream_sequence, metadata->>'retention_gap_sequence' AS gap,
                 metadata->>'complete_since_sequence' AS complete
@@ -483,18 +592,13 @@ pub(crate) async fn query_events(
         "DESC"
     };
 
+    // Resolve the page before fetching its publisher details. In particular,
+    // sorting by size should only sort narrow keys, even with a large history.
     let mut select_builder = QueryBuilder::<Postgres>::new(
-        "SELECT stream_sequence, event_id, event_time, subject, \
-         owner_contract_id, owner_event_name, resolution, verification_status, \
-         publisher_kind, publisher_deployment_id, publisher_instance_id, \
-         publisher_participant_id, publisher_principal_id, \
-         publisher_connection_id, publisher_login_session_id, \
-         authorization_context_digest, trace_id, payload_size_bytes, \
-         headers_json \
-         FROM trellis_events.events WHERE tenant_id = ",
+        "WITH page AS (SELECT tenant_id, stream_sequence FROM trellis_events.events WHERE tenant_id = ",
     );
     select_builder.push_bind(tenant_id);
-    push_event_filter_predicates(&mut select_builder, filter);
+    push_event_filter_predicates(&mut select_builder, tenant_id, filter);
 
     if let Some((value, sequence)) = &filter.after {
         let comparison = if order_direction == "ASC" { ">" } else { "<" };
@@ -523,20 +627,115 @@ pub(crate) async fn query_events(
         select_builder.push("))");
     }
 
-    select_builder.push(" ORDER BY ");
-    select_builder.push(order_field);
-    select_builder.push(" ");
-    select_builder.push(order_direction);
-    select_builder.push(", stream_sequence ");
-    select_builder.push(order_direction);
+    let order =
+        format!(" ORDER BY {order_field} {order_direction}, stream_sequence {order_direction}");
+    select_builder.push(&order);
     select_builder.push(" LIMIT ");
     select_builder.push_bind(sql_sequence(filter.limit.saturating_add(1))?);
+    select_builder.push(") ");
+    select_builder.push(
+        "SELECT stream_sequence, event_id, event_time, subject, \
+         owner_contract_id, owner_event_name, resolution, verification_status, \
+         publisher_kind, publisher_deployment_id, publisher_instance_id, \
+         publisher_participant_id, publisher_principal_id, \
+         publisher_connection_id, publisher_login_session_id, \
+         authorization_context_digest, trace_id, payload_size_bytes, \
+         COALESCE(header_count, (SELECT count(*) FROM jsonb_object_keys(headers_json))) AS header_count \
+         FROM page JOIN trellis_events.event_details USING (tenant_id, stream_sequence) ",
+    );
+    select_builder.push(order);
 
     let rows: Vec<EventSummaryRow> = select_builder.build_query_as().fetch_all(pool).await?;
     Ok(rows.into_iter().map(EventSummaryRow::into_json).collect())
 }
 
-fn push_event_filter_predicates(builder: &mut QueryBuilder<Postgres>, filter: &EventsFilter) {
+fn push_event_filter_predicates(
+    builder: &mut QueryBuilder<Postgres>,
+    tenant_id: &str,
+    filter: &EventsFilter,
+) {
+    if filter.subject.is_some()
+        || filter.owner_contract_id.is_some()
+        || filter.owner_event_name.is_some()
+        || !filter.include_event_types.is_empty()
+        || !filter.exclude_event_types.is_empty()
+        || filter.publisher_deployment_id.is_some()
+        || filter.publisher_participant_id.is_some()
+    {
+        // Evaluate all attribution predicates on the same source. Older
+        // rows carry the same fields inline until their retention expires.
+        builder.push(" AND (source_id = ANY(ARRAY(SELECT source_id FROM trellis_events.event_sources WHERE tenant_id = ");
+        builder.push_bind(tenant_id.to_owned());
+        push_source_filters(builder, filter);
+        builder.push(")) OR (source_id IS NULL");
+        push_source_filters(builder, filter);
+        builder.push("))");
+    }
+    if let Some(value) = filter.since {
+        builder.push(" AND event_time_ns >= ");
+        builder.push_bind(value);
+    }
+    if !filter.resolution.is_empty() {
+        builder.push(" AND resolution = ANY(");
+        builder.push_bind(filter.resolution.clone());
+        builder.push(")");
+    }
+    if !filter.verification_status.is_empty() {
+        builder.push(" AND verification_status = ANY(");
+        builder.push_bind(filter.verification_status.clone());
+        builder.push(")");
+    }
+    if filter.integrity_exception_only {
+        builder.push(" AND (resolution != 'resolved' OR verification_status != 'verified')");
+    }
+    if let Some(value) = filter
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let pattern = format!(
+            "%{}%",
+            value
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        // Match repeated names once per source. Keeping the ID/trace
+        // predicates on the event table allows optional trigram indexes.
+        builder.push(" AND (event_id ILIKE ");
+        builder.push_bind(pattern.clone());
+        builder.push(" OR trace_id ILIKE ");
+        builder.push_bind(pattern.clone());
+        builder
+            .push(" OR source_id = ANY(ARRAY(SELECT source_id FROM trellis_events.event_sources ");
+        builder.push("WHERE tenant_id = ");
+        builder.push_bind(tenant_id.to_owned());
+        builder.push(" AND (");
+        push_source_search(builder, &pattern);
+        builder.push("))) OR (source_id IS NULL AND (");
+        push_source_search(builder, &pattern);
+        builder.push(")))");
+    }
+}
+
+fn push_source_search(builder: &mut QueryBuilder<Postgres>, pattern: &str) {
+    let mut fields = builder.separated(" OR ");
+    for field in [
+        "subject",
+        "owner_contract_id",
+        "owner_event_name",
+        "publisher_deployment_id",
+        "publisher_participant_id",
+    ] {
+        fields
+            .push(field)
+            .push_unseparated(" ILIKE ")
+            .push_bind_unseparated(pattern.to_owned());
+    }
+}
+
+fn push_source_filters(builder: &mut QueryBuilder<Postgres>, filter: &EventsFilter) {
     if let Some(value) = filter.subject.as_deref() {
         builder.push(" AND subject = ");
         builder.push_bind(value.to_owned());
@@ -583,56 +782,11 @@ fn push_event_filter_predicates(builder: &mut QueryBuilder<Postgres>, filter: &E
         builder.push(" AND publisher_participant_id = ");
         builder.push_bind(value.to_owned());
     }
-    if let Some(value) = filter.since {
-        builder.push(" AND event_time_ns >= ");
-        builder.push_bind(value);
-    }
-    if !filter.resolution.is_empty() {
-        builder.push(" AND resolution = ANY(");
-        builder.push_bind(filter.resolution.clone());
-        builder.push(")");
-    }
-    if !filter.verification_status.is_empty() {
-        builder.push(" AND verification_status = ANY(");
-        builder.push_bind(filter.verification_status.clone());
-        builder.push(")");
-    }
-    if filter.integrity_exception_only {
-        builder.push(" AND (resolution != 'resolved' OR verification_status != 'verified')");
-    }
-    if let Some(value) = filter
-        .search
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        let pattern = format!(
-            "%{}%",
-            value
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
-        builder.push(" AND (event_id ILIKE ");
-        builder.push_bind(pattern.clone());
-        builder.push(" ESCAPE '\\' OR subject ILIKE ");
-        builder.push_bind(pattern.clone());
-        builder.push(" ESCAPE '\\' OR owner_contract_id ILIKE ");
-        builder.push_bind(pattern.clone());
-        builder.push(" ESCAPE '\\' OR owner_event_name ILIKE ");
-        builder.push_bind(pattern.clone());
-        builder.push(" ESCAPE '\\' OR publisher_deployment_id ILIKE ");
-        builder.push_bind(pattern.clone());
-        builder.push(" ESCAPE '\\' OR publisher_participant_id ILIKE ");
-        builder.push_bind(pattern.clone());
-        builder.push(" ESCAPE '\\' OR trace_id ILIKE ");
-        builder.push_bind(pattern);
-        builder.push(" ESCAPE '\\')");
-    }
 }
 
 pub(crate) async fn inspect_event(
     pool: &PgPool,
+    runtime: &crate::EventsRuntime,
     tenant_id: &str,
     event_id: Option<&str>,
     stream_sequence: Option<u64>,
@@ -641,14 +795,16 @@ pub(crate) async fn inspect_event(
         sqlx::query_as!(
             EventInspectRow,
             r#"
-            SELECT stream_sequence, event_id, event_time, subject,
-                owner_contract_id, owner_event_name, resolution, verification_status,
+            SELECT stream_sequence AS "stream_sequence!", event_id,
+                event_time AS "event_time!", subject AS "subject!",
+                owner_contract_id, owner_event_name, resolution AS "resolution!",
+                verification_status AS "verification_status!",
                 publisher_kind, publisher_deployment_id, publisher_instance_id,
                 publisher_participant_id, publisher_principal_id,
                 publisher_connection_id, publisher_login_session_id,
                 authorization_context_digest, trace_id,
-                payload_size_bytes, payload_bytes, headers_json
-            FROM trellis_events.events
+                payload_size_bytes AS "payload_size_bytes!", payload_bytes, headers_json, message_digest
+            FROM trellis_events.event_details
             WHERE tenant_id = $1 AND stream_sequence = $2
             ORDER BY stream_sequence DESC
             LIMIT 1
@@ -662,14 +818,16 @@ pub(crate) async fn inspect_event(
         sqlx::query_as!(
             EventInspectRow,
             r#"
-            SELECT stream_sequence, event_id, event_time, subject,
-                owner_contract_id, owner_event_name, resolution, verification_status,
+            SELECT stream_sequence AS "stream_sequence!", event_id,
+                event_time AS "event_time!", subject AS "subject!",
+                owner_contract_id, owner_event_name, resolution AS "resolution!",
+                verification_status AS "verification_status!",
                 publisher_kind, publisher_deployment_id, publisher_instance_id,
                 publisher_participant_id, publisher_principal_id,
                 publisher_connection_id, publisher_login_session_id,
                 authorization_context_digest, trace_id,
-                payload_size_bytes, payload_bytes, headers_json
-            FROM trellis_events.events
+                payload_size_bytes AS "payload_size_bytes!", payload_bytes, headers_json, message_digest
+            FROM trellis_events.event_details
             WHERE tenant_id = $1 AND event_id = $2
             ORDER BY stream_sequence DESC
             LIMIT 1
@@ -682,7 +840,12 @@ pub(crate) async fn inspect_event(
     } else {
         None
     };
-    Ok(row.map(EventInspectRow::into_json))
+    match row {
+        Some(row) if event_id.is_none() || row.event_id.as_deref() == event_id => {
+            row.inspect(runtime).await
+        }
+        _ => Ok(None),
+    }
 }
 
 pub(crate) async fn metrics(
@@ -692,40 +855,69 @@ pub(crate) async fn metrics(
     resource_id: Option<&str>,
 ) -> Result<Value, EventsStoreError> {
     let since_ns = window.map(|(since, _, _)| since);
-    let summary = sqlx::query!(
+    let bucket_ns = window.map(|(_, _, seconds)| seconds * 1_000_000_000);
+    // Collapse repeated messages before resolving their source. Rows from
+    // before migration 0004 still carry their subject and owner inline.
+    // A source can span every bucket. Count by source and by time separately
+    // so their combinations never need to be materialized. The outer query
+    // uses source counts only for types and subjects, avoiding double counting.
+    let rows = sqlx::query!(
         r#"
-        SELECT
-            COUNT(*) AS "total!",
-            COUNT(DISTINCT subject) AS "unique_subjects!",
-            COALESCE(SUM(payload_size_bytes), 0)::BIGINT AS "payload_bytes!",
-            COUNT(*) FILTER (
-                WHERE resolution != 'resolved' OR verification_status != 'verified'
-            ) AS "integrity_exceptions!"
-        FROM trellis_events.events
-        WHERE tenant_id = $1
-          AND ($2::BIGINT IS NULL OR event_time_ns >= $2)
+        WITH batches AS (
+            SELECT source_id, subject, owner_contract_id, owner_event_name,
+                   resolution, verification_status, (event_time_ns / $3::bigint) * $3 AS bucket,
+                   grouping(source_id) = 0 AS by_source,
+                   count(*) AS n, sum(payload_size_bytes) AS bytes
+            FROM trellis_events.events
+            WHERE tenant_id = $1 AND ($2::bigint IS NULL OR event_time_ns >= $2)
+            GROUP BY GROUPING SETS ((source_id, subject, owner_contract_id, owner_event_name),
+                                    (resolution, verification_status, bucket))
+        ), labeled AS (
+            SELECT coalesce(s.subject, b.subject) AS subject,
+                   coalesce(s.owner_contract_id, b.owner_contract_id) AS owner_contract_id,
+                   coalesce(s.owner_event_name, b.owner_event_name) AS owner_event_name,
+                   b.by_source, b.bucket, b.resolution, b.verification_status, b.n, b.bytes
+            FROM batches b LEFT JOIN trellis_events.event_sources s
+              ON s.tenant_id = $1 AND s.source_id = b.source_id
+        )
+        SELECT owner_contract_id AS "owner_contract_id?", owner_event_name AS "owner_event_name?",
+               resolution AS "resolution?", verification_status AS "verification_status?",
+               bucket AS "start_ns?", by_source AS "event_type!",
+               (SELECT count(DISTINCT subject) FROM labeled) AS "unique_subjects!",
+               coalesce(sum(n), 0)::bigint AS "count!",
+               coalesce(sum(bytes), 0)::bigint AS "payload_size_bytes!",
+               coalesce(sum(n) FILTER (
+                   WHERE resolution != 'resolved' OR verification_status != 'verified'
+               ), 0)::bigint AS "integrity_exceptions!",
+               COALESCE(SUM(n) FILTER (WHERE resolution = 'resolved'), 0)::bigint AS "resolved!",
+               COALESCE(SUM(n) FILTER (WHERE resolution = 'unresolved'), 0)::bigint AS "unresolved!",
+               COALESCE(SUM(n) FILTER (WHERE resolution = 'malformed'), 0)::bigint AS "malformed!",
+               COALESCE(SUM(n) FILTER (WHERE verification_status = 'verified'), 0)::bigint AS "verified!",
+               COALESCE(SUM(n) FILTER (WHERE verification_status = 'missing-proof'), 0)::bigint AS "missing_proof!",
+               COALESCE(SUM(n) FILTER (WHERE verification_status = 'invalid-signature'), 0)::bigint AS "invalid_signature!",
+               COALESCE(SUM(n) FILTER (WHERE verification_status = 'missing-session'), 0)::bigint AS "missing_session!",
+               COALESCE(SUM(n) FILTER (WHERE verification_status = 'subject-denied'), 0)::bigint AS "subject_denied!",
+               COALESCE(SUM(n) FILTER (WHERE verification_status = 'outside-session-window'), 0)::bigint AS "outside_session_window!",
+               COALESCE(SUM(n) FILTER (WHERE verification_status = 'auth-unavailable'), 0)::bigint AS "auth_unavailable!"
+        FROM labeled
+        GROUP BY by_source, GROUPING SETS ((), (owner_contract_id, owner_event_name),
+                                          (resolution), (verification_status), (bucket))
+        HAVING by_source = (grouping(owner_contract_id) = 0)
+           AND (grouping(bucket) = 1 OR bucket IS NOT NULL)
+        ORDER BY sum(n) DESC, owner_contract_id, owner_event_name
         "#,
         tenant_id,
         since_ns,
+        bucket_ns,
     )
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await?;
-
-    // One pass over the window for all three breakdowns. Null owner
-    // fields are valid on unresolved events, which still count by status.
-    let breakdowns = sqlx::query!(
-        r#"SELECT owner_contract_id, owner_event_name, resolution AS "resolution?",
-                  verification_status AS "verification_status?", count(*) AS "count!"
-           FROM trellis_events.events
-           WHERE tenant_id = $1 AND ($2::bigint IS NULL OR event_time_ns >= $2)
-           GROUP BY GROUPING SETS ((owner_contract_id,owner_event_name), (resolution), (verification_status))
-           ORDER BY count(*) DESC, owner_contract_id, owner_event_name"#,
-        tenant_id, since_ns
-    ).fetch_all(pool).await?;
+    let mut buckets_by_start = BTreeMap::new();
+    let (mut total, mut unique_subjects, mut payload_bytes, mut exceptions) = (0, 0, 0, 0);
     let mut event_types = Vec::new();
     let mut by_resolution = serde_json::Map::new();
     let mut by_verification = serde_json::Map::new();
-    for row in breakdowns {
+    for row in rows {
         if let Some(resolution) = row.resolution {
             by_resolution.insert(resolution, json!(u64_from_i64(row.count)));
         } else if let Some(status) = row.verification_status {
@@ -740,61 +932,16 @@ pub(crate) async fn metrics(
             }
             .to_owned();
             by_verification.insert(key, json!(u64_from_i64(row.count)));
-        } else if let (Some(contract), Some(event)) = (row.owner_contract_id, row.owner_event_name)
-        {
-            event_types.push(json!({
-                "ownerContractId": contract,
-                "ownerEventName": event,
-                "count": u64_from_i64(row.count),
-            }));
-        }
-    }
-
-    let buckets = if let Some((since, window_seconds, bucket_seconds)) = window {
-        let bucket_ns = bucket_seconds * 1_000_000_000;
-        let bucket_rows = sqlx::query!(
-            r#"
-            SELECT
-                ((event_time_ns / $3) * $3) AS "start_ns!",
-                COUNT(*) AS "total!",
-                COALESCE(SUM(payload_size_bytes), 0)::BIGINT AS "payload_size_bytes!",
-                COUNT(*) FILTER (
-                    WHERE resolution != 'resolved' OR verification_status != 'verified'
-                ) AS "integrity_exceptions!",
-                COUNT(*) FILTER (WHERE resolution = 'resolved') AS "resolved!",
-                COUNT(*) FILTER (WHERE resolution = 'unresolved') AS "unresolved!",
-                COUNT(*) FILTER (WHERE resolution = 'malformed') AS "malformed!",
-                COUNT(*) FILTER (WHERE verification_status = 'verified') AS "verified!",
-                COUNT(*) FILTER (WHERE verification_status = 'missing-proof') AS "missing_proof!",
-                COUNT(*) FILTER (WHERE verification_status = 'invalid-signature') AS "invalid_signature!",
-                COUNT(*) FILTER (WHERE verification_status = 'missing-session') AS "missing_session!",
-                COUNT(*) FILTER (WHERE verification_status = 'subject-denied') AS "subject_denied!",
-                COUNT(*) FILTER (WHERE verification_status = 'outside-session-window') AS "outside_session_window!",
-                COUNT(*) FILTER (WHERE verification_status = 'auth-unavailable') AS "auth_unavailable!"
-            FROM trellis_events.events
-            WHERE tenant_id = $1 AND event_time_ns >= $2
-            GROUP BY 1
-            ORDER BY 1
-            "#,
-            tenant_id,
-            since,
-            bucket_ns,
-        )
-        .fetch_all(pool)
-        .await?;
-
-        let mut buckets_by_start = bucket_rows
-            .into_iter()
-            .filter_map(|row| {
-                let start = OffsetDateTime::from_unix_timestamp_nanos(row.start_ns.into())
-                    .ok()?
-                    .format(&Rfc3339)
-                    .ok()?;
-                Some((
-                    row.start_ns,
+        } else if let Some(timestamp) = row.start_ns {
+            if let Some(start) = OffsetDateTime::from_unix_timestamp_nanos(timestamp.into())
+                .ok()
+                .and_then(|date| date.format(&Rfc3339).ok())
+            {
+                buckets_by_start.insert(
+                    timestamp,
                     json!({
                         "start": start,
-                        "total": u64_from_i64(row.total),
+                        "total": u64_from_i64(row.count),
                         "payloadSizeBytes": u64_from_i64(row.payload_size_bytes),
                         "integrityExceptions": u64_from_i64(row.integrity_exceptions),
                         "byResolution": {
@@ -812,10 +959,25 @@ pub(crate) async fn metrics(
                             "authUnavailable": u64_from_i64(row.auth_unavailable),
                         }
                     }),
-                ))
-            })
-            .collect::<BTreeMap<_, _>>();
+                );
+            }
+        } else if row.event_type {
+            if let (Some(contract), Some(event)) = (row.owner_contract_id, row.owner_event_name) {
+                event_types.push(json!({
+                    "ownerContractId": contract,
+                    "ownerEventName": event,
+                    "count": u64_from_i64(row.count),
+                }));
+            }
+        } else {
+            total = u64_from_i64(row.count);
+            unique_subjects = u64_from_i64(row.unique_subjects);
+            payload_bytes = u64_from_i64(row.payload_size_bytes);
+            exceptions = u64_from_i64(row.integrity_exceptions);
+        }
+    }
 
+    let buckets = if let (Some((since, window_seconds, _)), Some(bucket_ns)) = (window, bucket_ns) {
         let start = since.div_euclid(bucket_ns) * bucket_ns;
         let end = (since + window_seconds * 1_000_000_000).div_euclid(bucket_ns) * bucket_ns;
         (start..=end)
@@ -879,12 +1041,12 @@ pub(crate) async fn metrics(
 
     Ok(json!({
         "summary": {
-            "total": u64_from_i64(summary.total),
-            "uniqueSubjects": u64_from_i64(summary.unique_subjects),
-            "payloadSizeBytes": u64_from_i64(summary.payload_bytes),
-            "integrityExceptions": u64_from_i64(summary.integrity_exceptions),
-            "byResolution": Value::Object(by_resolution),
-            "byVerificationStatus": Value::Object(by_verification),
+            "total": total,
+            "uniqueSubjects": unique_subjects,
+            "payloadSizeBytes": payload_bytes,
+            "integrityExceptions": exceptions,
+            "byResolution": by_resolution,
+            "byVerificationStatus": by_verification,
             "eventTypes": event_types,
             "deadLettersByState": dead_letters_by_state,
         },

@@ -392,6 +392,7 @@ export function connectClientWithDeps<T extends AppRequestDescriptor>(
             {
               sessionKey: admission.auth.sessionKey,
               sign: admission.auth.sign,
+              signLiveData: admission.auth.signLiveData,
               currentIat: admission.auth.currentIat,
               contextDigest: () => activeConnection.owner.ownDigest ?? "",
               authorityOwner: activeConnection.owner,

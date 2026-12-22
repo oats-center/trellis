@@ -377,14 +377,17 @@ pub(crate) async fn serve(
     chunk: usize,
     files: StoreHandle,
     tls: Option<TlsMaterial>,
+    direct_streams: bool,
 ) -> Result<(), Error> {
-    for size in &sizes {
-        let mut file = BufWriter::with_capacity(
-            chunk,
-            tokio::fs::File::create(output.join(format!("http-body-{size}"))).await?,
-        );
-        tokio::io::copy(&mut Payload::new(*size), &mut file).await?;
-        file.flush().await?;
+    if !direct_streams {
+        for size in &sizes {
+            let mut file = BufWriter::with_capacity(
+                chunk,
+                tokio::fs::File::create(output.join(format!("http-body-{size}"))).await?,
+            );
+            tokio::io::copy(&mut Payload::new(*size), &mut file).await?;
+            file.flush().await?;
+        }
     }
     let state = Arc::new(HttpState {
         output: output.clone(),

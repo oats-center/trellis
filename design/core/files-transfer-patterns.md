@@ -215,6 +215,10 @@ Rules:
   backpressured stream handed to the running handler exactly once; bytes arrive
   before the object is verified, so a handler must be able to abandon partial
   work when its stream ends in an error
+- a handler that takes ownership of a verified upload chunk consumes its
+  remaining bytes immediately. A preceding partial read and the owned
+  remainder earn credit for exactly one frame. The application bounds any
+  chunks it retains after taking ownership
 - receive grants are served from a service store key or from any provider byte
   source whose size and SHA-256 digest are declared up front; the grant binds
   the declared metadata and a source that ends differently fails integrity
@@ -264,11 +268,11 @@ Rules:
   logical `FileInfo`) are JSON integers bounded by 2^53 - 1, like every other
   Trellis size field
 - upload frames carry session-bound request proofs over a compact digest binding
-  transfer id, direction, sequence, control discriminator, and payload hash;
+  transfer id, direction, sequence, kind and body commitment;
   there is no payload-sized proof copy or per-DATA request/reply
 - provider frames/signals use a separate transfer-specific proof domain binding
-  the actual subject, current covered context, pinned identity, and payload
-  hash; Live's server-proof domain is not reused
+  the actual subject, current covered context, pinned identity and body
+  commitment under a separate domain from Live
 - controls use the exact signal subject as reply, with authenticated monotonic
   control sequences and cumulative cursors
 - senders obey both outstanding-frame and outstanding-byte windows; received
@@ -282,7 +286,24 @@ Rules:
 Frames are capped at 1 MiB; effective frame size also accounts for both peers'
 NATS payload limits and a 4 KiB header reserve. Outstanding windows are chosen
 by the receiver, up to protocol maxima of 1,024 frames and 64 MiB. The default
-offer is 64 frames and 16 MiB, from a 256 MiB process budget:
+offer is 64 frames and 16 MiB, from a 256 MiB process budget.
+
+When a Live session shares the connection, the SDKs limit bulk traffic to
+256 KiB frames and 1.5 MiB outstanding per transfer. At that window size the receiver returns credit after 1 MiB, leaving
+512 KiB for further sends. The provider can lower
+the grant or download activation limits. The client can lower the receive
+offer or send within a smaller local window. Starting Live after activation
+leaves the negotiated grant and receive reservation intact. While Live is
+active, Rust senders form new frames of at most 256 KiB and wait until the
+next handoff fits within 1.5 MiB outstanding. A frame formed before the
+observation started can still be larger. TypeScript senders wait when at
+least one credit step is outstanding. Both senders use only authenticated
+consumption to release capacity. Data already handed to the transport
+can still delay an opening. Node gives the event loop a turn after each
+MiB of bulk sends so the socket can service other work. Multiple transfers
+still share socket capacity.
+
+Receive budget accounting works as follows.
 
 - the receiver admits its window from one process-wide receive budget before
   any frame can arrive, and releases it when the transfer ends on any path;
@@ -295,42 +316,61 @@ offer is 64 frames and 16 MiB, from a 256 MiB process budget:
   sender obeys it
 - both SDKs share one offer policy, compiled from the protocol crate
 
-The consumer also reports its receive frame limit at activation. Credit is sent after eight newly consumed frames, 1
-MiB of newly consumed bytes, or 25 ms of pending consumption, with final credit
-during terminal handling. These are runtime protocol limits, not application
-knobs.
+The consumer also reports its receive frame limit at activation. Credit follows
+whole-frame consumption. With a receive window of at least 16 frames and
+8 MiB, the receiver schedules credit after eight frames, 4 MiB or 6 ms of
+pending consumption, whichever comes first. Smaller windows use eight frames,
+1 MiB or 25 ms. This keeps the smaller Live window moving and bounds the
+delay when consumption pauses short of a full step. The activation window
+sets this policy for the transfer. Terminal handling sends final credit. Crossing either threshold makes credit immediately
+eligible for publication. TypeScript starts a due publication in the same turn.
+The timer bounds the wait for partial consumption.
+An in-flight publication still owns its lane. These limits are internal to
+the runtime.
 
 When a frame's signed context digest matches the retained peer guard, reuse its
-verified immutable material rather than preparing the same replacement again.
-Every frame still verifies its signature/proof and checks current authority,
+verified immutable material and the grant for that exact transfer action.
+Both SDKs verify provider signatures with the key retained for the pinned
+session. Rust can also reuse the original signed API coordinates while the
+authority digest matches. Every frame still verifies its signature/proof and checks current authority,
 expiry, revocation, coverage and issuer trust. A changed digest takes the full
 replacement path and commits only after successful frame authentication.
 
-### Proposed: One-Pass Frame Proofs (Not Implemented)
+### One-pass DATA proofs
 
-Status: proposal for review; Transfer v1 currently binds each DATA proof to
-SHA-256 of that frame's payload.
+A service sending bytes to another service, a generated download for a client
+and a staged upload all use the same DATA proof. Neither endpoint needs to
+seek, retain prior frames or open a store. Each endpoint feeds the ordered
+bytes into one running SHA-256. It finalizes a copy at each frame boundary
+and keeps the running state for the next frame and the terminal check.
 
-Every DATA byte is hashed twice at each endpoint: once for the compact frame
-digest its request or server proof signs, and once into the object's running
-SHA-256 that completion and EOF verify. Both SDKs now hash DATA natively, so
-the second pass is pure duplicate work: it roughly doubles per-byte hashing at
-each endpoint.
+Every DATA message carries exactly one `trellis-transfer-prefix` header.
+Its canonical unpadded base64url value encodes 48 bytes, in order:
 
-Proposal: bind each frame's proof to the object's running digest after that
-frame instead of a separate payload hash. Both endpoints already maintain the
-running hash; finalizing a copy of its state costs one block, not a pass over
-the payload. Sequence validation already requires strictly ordered frames, so
-the receiver checks frame N against its own running state after N frames.
+1. The byte offset before this frame, unsigned 64-bit big-endian.
+2. The raw frame length, unsigned 64-bit big-endian.
+3. The 32-byte SHA-256 of all bytes from the start through this frame.
 
-- Integrity is unchanged: the final frame's proof covers the whole object, and
-  every earlier proof covers its exact prefix.
-- A frame cannot be verified out of order or in isolation; v1 already rejects
-  out-of-order DATA.
-- It changes the frame digest's definition, so it is a v1 wire change in both
-  SDKs and the pinned message-digest vectors.
-- TypeScript needs a running-hash copy: `node:crypto` `Hash.copy()` provides
-  it; the portable fallback needs an equivalent incremental state copy.
+The frame digest is SHA-256 of three components, each preceded by its
+unsigned 32-bit big-endian byte length. They are the UTF-8 domain
+`trellis.transfer-prefix.v1`, the canonical JSON descriptor and the 48
+decoded bytes. The descriptor binds direction, transfer ID, sequence and
+kind. Caller and provider proofs wrap this digest as before. Non-DATA
+messages retain the original domain and SHA-256 of the raw payload.
+
+The receiver computes an in-order candidate from its own admitted offset
+and the received bytes. It checks the exact header, signature, authority,
+sequence and limits before committing the candidate or exposing bytes.
+A signature on a header alone cannot authenticate the delivered bytes.
+An authenticated sequence gap terminates delivery. Even if prior bytes
+are missing, Rust can authenticate the signed descriptor and commitment
+before reporting a gap. Credit still tracks consumption. Completion and
+EOF still verify final sequence, size and object SHA-256, including empty
+streams. A per-frame proof authenticates a prefix, without promising that a
+later frame will arrive or that storage will commit.
+
+This is a breaking change within Transfer v1. Upgrade both peers together.
+There is no fallback to proofs over individual frame hashes.
 
 ### Flow Control Is Not Durability
 
@@ -385,7 +425,10 @@ available prefix is sent rather than waiting for a full frame or EOF, so slow
 producers still make progress, and source reads stay cancellation-safe inside
 the session. Source prefetch is bounded to about one formed frame. Streaming
 source blocks are snapshotted before advancing an iterator that may reuse its
-scratch buffer. Both SDKs fill ready frames up to the negotiated limit. Exact buffer and frame-formation sizes are private implementation
+scratch buffer. TypeScript snapshots adjacent producer chunks into consecutive
+slices of an owned buffer. It can publish the ready slices as one view.
+Rust grows a full initial read buffer directly to the frame limit. Exact
+buffer and frame-formation sizes are private implementation
 policy, documented in source, not public tuning fields. Store-reader
 cancellation and teardown remain session-owned; an application's
 uninterruptible iterator cannot pin SDK cleanup. Producer-provided backing

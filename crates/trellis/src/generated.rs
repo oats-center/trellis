@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use serde::{de::DeserializeOwned, Serialize};
 
+pub use trellis_protocol::live::LiveDelivery;
 pub use trellis_protocol::model::{
     assert_model_binding, decode_typed_error, serde_base64, serde_f64, serde_i64, serde_u64,
     BareUlid, Bytes, Codec, CodecError, CursorPage, CursorPageInfo, CursorQuery, Int64,
@@ -549,6 +550,8 @@ pub trait EventDescriptor {
 
 /// Metadata emitted for one generated live action.
 pub trait LiveDescriptor {
+    /// Source admission policy declared by the Live contract.
+    const DELIVERY: LiveDelivery = LiveDelivery::Ordered;
     /// Live subscription input type.
     type Input: Codec + Serialize + DeserializeOwned;
     /// Live event payload type.

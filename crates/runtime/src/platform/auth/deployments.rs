@@ -666,7 +666,9 @@ impl PostgresAuthorizationStore {
                             direction: match identity.kind {
                                 ActionKind::Rpc => InteractionDirection::Call,
                                 ActionKind::Operation => InteractionDirection::Invoke,
-                                ActionKind::Event => InteractionDirection::Publish,
+                                ActionKind::Event | ActionKind::Broadcast => {
+                                    InteractionDirection::Publish
+                                }
                                 ActionKind::Live => InteractionDirection::Subscribe,
                             },
                         })

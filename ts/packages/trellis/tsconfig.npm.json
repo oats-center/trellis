@@ -20,6 +20,7 @@
   },
   "files": [
     "index.ts",
+    "live/proof_worker.ts",
     "generated.ts",
     "auth.ts",
     "auth/browser.ts",

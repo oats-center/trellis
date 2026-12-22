@@ -713,7 +713,7 @@ pub(super) async fn settle_operation_upload(
     }
 }
 
-pub(super) async fn coalesce_operation_upload_progress(
+pub(super) async fn coalesce_operation_upload_progress<D: OperationDescriptor>(
     repository: KvOperationRepository,
     fence: OwnerFence,
     gate: Arc<Mutex<()>>,
@@ -733,8 +733,15 @@ pub(super) async fn coalesce_operation_upload_progress(
             let due = progress.as_ref().expect("pending progress exists").1
                 + std::time::Duration::from_millis(250);
             deadline = Some(due);
+            // Direct streams have no staged bytes to recover. Keep the first
+            // checkpoint prompt, then coalesce observations on fast streams.
+            let step = if D::STREAM && persisted_bytes != 0 {
+                16 * 1024 * 1024
+            } else {
+                1024 * 1024
+            };
             if progress.as_ref().is_some_and(|value| {
-                value.0.transferred_bytes.saturating_sub(persisted_bytes) >= 1024 * 1024
+                value.0.transferred_bytes.saturating_sub(persisted_bytes) >= step
             }) || tokio::time::Instant::now() >= due
             {
                 let progress = progress.expect("pending progress exists").0;

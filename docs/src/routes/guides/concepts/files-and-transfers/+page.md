@@ -91,6 +91,12 @@ so a slow handler slows the caller instead of buffering the object. The stream
 ends only after Trellis verified the caller's final size and SHA-256 digest and
 recorded the delivery; any transfer failure ends it with an error instead.
 
+If the handler needs the SHA-256 of the original upload, read the stream to
+successful completion and reuse the digest from `transfer.completed()` in
+TypeScript or `operation.upload().await?` in Rust. This avoids hashing the
+same input again. Compute a separate digest for transformed output or to
+independently verify what reached a downstream sink.
+
 Choose `upload` when the work must survive a provider crash. A `stream`
 Operation stages nothing, so its bytes cannot be replayed: an interrupted
 attempt fails, and the caller starts a new Operation to resend.

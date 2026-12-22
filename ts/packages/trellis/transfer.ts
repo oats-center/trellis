@@ -1,3 +1,4 @@
+import type { LiveSessionManager } from "./live/manager.ts";
 import {
   AsyncResult,
   isErr,
@@ -7,6 +8,7 @@ import {
 import Type, { type Static } from "typebox";
 import { Value } from "typebox/value";
 import { type Msg, NoRespondersError } from "@nats-io/nats-core";
+import { transferDataPrefix } from "./auth/message_digests.ts";
 import { base64urlEncode } from "./auth/utils.ts";
 import type { TrellisAuth } from "./session.ts";
 import { TransferError } from "./errors/TransferError.ts";
@@ -34,8 +36,12 @@ import {
   recordCatalogCounter,
   recordCatalogDuration,
 } from "./telemetry/mod.ts";
-import { recordCatalogUpDown } from "./telemetry/metrics.ts";
-import { frames, type TransferBody } from "./transfer/frames.ts";
+import { recordCatalogUpDown, transferLabels } from "./telemetry/metrics.ts";
+import {
+  frames,
+  transferLimits,
+  type TransferBody,
+} from "./transfer/frames.ts";
 
 /** Failures a transfer handle operation can report. */
 export type TransferOperationError = TransferError | TransportError;
@@ -99,6 +105,8 @@ class ClientSession {
   readonly committed = Promise.withResolvers<FileInfo>();
   readonly terminal = Promise.withResolvers<void>();
   window: SenderWindow | undefined;
+  consumedBytes = 0;
+  readonly live: LiveSessionManager;
   ingress: TransferIngress | undefined;
   #controlSeq = 0n;
   #controlLane = Promise.resolve();
@@ -116,19 +124,27 @@ class ClientSession {
   windowBytes = 0;
   #receiveWindow: [number, number] | undefined;
 
+  readonly limits: ReturnType<typeof transferLimits>;
   readonly session: TransferSession;
   readonly activationDeadlineMs: number;
   readonly timeoutMs: number;
 
   constructor(
     session: TransferSession,
+    live: LiveSessionManager,
     activationDeadlineMs: number,
     timeoutMs: number,
   ) {
     this.session = session;
+    this.live = live;
     this.activationDeadlineMs = activationDeadlineMs;
     this.timeoutMs = timeoutMs;
     const transport = requireNatsStreamTransport(session.grant);
+    this.limits = transferLimits(
+      live,
+      transport.maxFrameBytes,
+      transport.windowBytes,
+    );
     // Reject only through owned cancellation races; no unobserved rejected gates.
     session.subscriptions.push(
       session.lease.nc.subscribe(transport.signalSubject, {
@@ -212,23 +228,27 @@ class ClientSession {
         this.activated.resolve(signal.maxFrameBytes);
         break;
       }
-      case "credit":
+      case "credit": {
         if (!this.#active || !this.window) {
           throw new Error("unexpected transfer credit");
         }
+        const consumedBytes = transferParseCounter(signal.consumedBytes);
         if (
           this.window.applyCredit(
             BigInt(signal.receivedSeq),
             BigInt(signal.consumedSeq),
-            transferParseCounter(signal.consumedBytes),
+            consumedBytes,
           )
         )
           throw new Error("invalid transfer credit");
-        recordCatalogCounter("trellis.transfer.credit.controls", 1, {
-          "trellis.direction": "upload",
-          "trellis.side": "client",
-        });
+        this.consumedBytes = Number(consumedBytes);
+        recordCatalogCounter(
+          "trellis.transfer.credit.controls",
+          1,
+          transferLabels.upload.client,
+        );
         break;
+      }
       case "committed":
         if (
           !this.#active ||
@@ -325,9 +345,8 @@ class ClientSession {
 
   /** Largest raw DATA frame both this connection and the grant can carry. */
   #maxFrameBytes(): number {
-    const transport = requireNatsStreamTransport(this.session.grant);
     const maxFrameBytes = Math.min(
-      transport.maxFrameBytes,
+      this.limits.maxFrameBytes,
       (this.session.lease.nc.info?.max_payload ?? 0) -
         transferConstants().headerReserve,
     );
@@ -352,7 +371,7 @@ class ClientSession {
     if (!offered) throw new Error("transfer receive capacity exhausted");
     const window: [number, number] = [
       Math.min(offered[0], transport.windowFrames),
-      Math.min(offered[1], transport.windowBytes),
+      Math.min(offered[1], this.limits.windowBytes),
     ];
     const release = budget.reserve(window[1]);
     if (!release) throw new Error("transfer receive capacity exhausted");
@@ -425,6 +444,7 @@ class ClientSession {
 }
 
 abstract class BaseTransferHandle {
+  readonly #live: LiveSessionManager;
   readonly transport: TrellisTransportProvider;
   readonly auth: TrellisAuth;
   readonly timeoutMs: number;
@@ -433,7 +453,9 @@ abstract class BaseTransferHandle {
     transport: TrellisTransportProvider,
     auth: TrellisAuth,
     timeoutMs: number,
+    live: LiveSessionManager,
   ) {
+    this.#live = live;
     this.transport = transport;
     this.auth = auth;
     this.timeoutMs = timeoutMs;
@@ -467,6 +489,7 @@ abstract class BaseTransferHandle {
     );
     return new ClientSession(
       new TransferSession(grant, lease, this.auth, false),
+      this.#live,
       activationDeadlineMs,
       this.timeoutMs,
     );
@@ -482,8 +505,9 @@ export class SendTransferHandle extends BaseTransferHandle {
     auth: TrellisAuth,
     timeoutMs: number,
     grant: SendTransferGrant,
+    live: LiveSessionManager,
   ) {
-    super(transport, auth, timeoutMs);
+    super(transport, auth, timeoutMs, live);
     this.grant = grant;
   }
 
@@ -501,7 +525,10 @@ export class SendTransferHandle extends BaseTransferHandle {
           const window = (client.window = new SenderWindow({
             maxFrameBytes,
             windowFrames: client.windowFrames,
-            windowBytes: client.windowBytes,
+            windowBytes: Math.min(
+              client.windowBytes,
+              client.limits.windowBytes,
+            ),
           }));
           const hasher = createSha256();
           let size = 0;
@@ -517,7 +544,14 @@ export class SendTransferHandle extends BaseTransferHandle {
               (this.grant.maxBytes !== undefined && size > this.grant.maxBytes)
             )
               throw new Error("transfer maximum size exceeded");
-            while (window.validateFrameSlot(frame.length) === "window_full") {
+            // A Live observation can start after activation. Let bulk traffic
+            // drain to one credit step before handing off the next frame.
+            while (
+              window.validateFrameSlot(frame.length) === "window_full" ||
+              (size - frame.length - client.consumedBytes >=
+                transferConstants().creditByteStep &&
+                (client.live.consumerCount() || client.live.providerCount()))
+            ) {
               const started = performance.now();
               try {
                 await transferWait(window.waitCredit(), session.abort.signal);
@@ -540,9 +574,14 @@ export class SendTransferHandle extends BaseTransferHandle {
             if (seq === undefined) {
               throw new Error("transfer sequence exhausted");
             }
+            hasher.update(frame);
             const headers = await session.requestHeaders(
               transport.dataSubject,
-              frame,
+              transferDataPrefix(
+                size - frame.length,
+                frame.length,
+                hasher.snapshot(),
+              ),
               seq,
             );
             session.throwIfAborted();
@@ -560,7 +599,6 @@ export class SendTransferHandle extends BaseTransferHandle {
               headers,
               frame.length,
             );
-            hasher.update(frame);
           }
           const digest = `SHA-256=${base64urlEncode(hasher.digest())}`;
           const completion = new TextEncoder().encode(
@@ -631,8 +669,9 @@ export class ReceiveTransferHandle extends BaseTransferHandle {
     auth: TrellisAuth,
     timeoutMs: number,
     grant: ReceiveTransferGrant,
+    live: LiveSessionManager,
   ) {
-    super(transport, auth, timeoutMs);
+    super(transport, auth, timeoutMs, live);
     this.grant = grant;
   }
 
@@ -663,13 +702,12 @@ export class ReceiveTransferHandle extends BaseTransferHandle {
           let pendingFrames = 0;
           let pendingBytes = 0;
           let consumedBytes = 0;
+          // The provider sends within the window this consumer admits.
+          const [receiveFrames, receiveBytes] = client.admitReceiveWindow();
           const scheduler = new TransferCredit(
             session,
-            {
-              frameStep: C.creditFrameStep,
-              byteStep: C.creditByteStep,
-              maxDelayMs: C.creditMaxDelayMs,
-            },
+            receiveFrames,
+            receiveBytes,
             (received, consumed) =>
               client!.control(
                 "credit",
@@ -679,8 +717,6 @@ export class ReceiveTransferHandle extends BaseTransferHandle {
                 consumedBytes,
               ),
           );
-          // The provider sends within the window this consumer admits.
-          const [receiveFrames, receiveBytes] = client.admitReceiveWindow();
           const ingress = new TransferIngress(
             transport.maxFrameBytes,
             receiveFrames,
@@ -693,7 +729,7 @@ export class ReceiveTransferHandle extends BaseTransferHandle {
             "download",
           );
           client.ingress = ingress;
-          const hash = createSha256();
+          let hash = createSha256();
           let streamController:
             ReadableStreamDefaultController<Uint8Array> | undefined;
           let streamTerminated = false;
@@ -737,10 +773,7 @@ export class ReceiveTransferHandle extends BaseTransferHandle {
                   recordCatalogUpDown(
                     "trellis.transfer.buffered.bytes",
                     -msg.data.length,
-                    {
-                      "trellis.direction": "download",
-                      "trellis.side": "client",
-                    },
+                    transferLabels.download.client,
                   );
                 };
                 lane = lane
@@ -768,11 +801,21 @@ export class ReceiveTransferHandle extends BaseTransferHandle {
                             ),
                           )
                         : undefined;
+                    const candidate =
+                      control === "data" ? hash.copy() : undefined;
+                    candidate?.update(msg.data);
                     await session.verifyProvider(
                       msg,
                       seq.toString(),
                       control,
                       terminal,
+                      candidate
+                        ? transferDataPrefix(
+                            size,
+                            msg.data.length,
+                            candidate.snapshot(),
+                          )
+                        : undefined,
                     );
                     if (control === "eof") {
                       if (
@@ -791,7 +834,7 @@ export class ReceiveTransferHandle extends BaseTransferHandle {
                       }
                       ingress.close(seq);
                     } else {
-                      if (control !== "data" || seq !== received + 1n) {
+                      if (!candidate || seq !== received + 1n) {
                         throw new Error("transfer DATA sequence gap");
                       }
                       received = seq;
@@ -799,7 +842,7 @@ export class ReceiveTransferHandle extends BaseTransferHandle {
                       if (size > this.grant.info.size) {
                         throw new Error("transfer download size exceeded");
                       }
-                      hash.update(msg.data);
+                      hash = candidate;
                       handoff();
                       ingress.push(seq, msg.data);
                     }
@@ -812,7 +855,7 @@ export class ReceiveTransferHandle extends BaseTransferHandle {
                 recordCatalogUpDown(
                   "trellis.transfer.buffered.bytes",
                   msg.data.length,
-                  { "trellis.direction": "download", "trellis.side": "client" },
+                  transferLabels.download.client,
                 );
                 session.run(lane);
               },
@@ -920,7 +963,7 @@ export class ReceiveTransferHandle extends BaseTransferHandle {
           recordCatalogUpDown(
             "trellis.transfer.buffered.bytes",
             retainedBytes,
-            { "trellis.direction": "download", "trellis.side": "client" },
+            transferLabels.download.client,
           );
           let offset = 0;
           while (true) {
@@ -941,7 +984,7 @@ export class ReceiveTransferHandle extends BaseTransferHandle {
           recordCatalogUpDown(
             "trellis.transfer.buffered.bytes",
             -retainedBytes,
-            { "trellis.direction": "download", "trellis.side": "client" },
+            transferLabels.download.client,
           );
           reader.releaseLock();
         }
@@ -958,6 +1001,7 @@ export function createTransferHandle(
   auth: TrellisAuth,
   timeoutMs: number,
   grant: SendTransferGrant,
+  live: LiveSessionManager,
 ): SendTransferHandle;
 /** Create a helper for a runtime-issued download grant. */
 export function createTransferHandle(
@@ -965,6 +1009,7 @@ export function createTransferHandle(
   auth: TrellisAuth,
   timeoutMs: number,
   grant: ReceiveTransferGrant,
+  live: LiveSessionManager,
 ): ReceiveTransferHandle;
 /** Create the direction-specific helper without moving an in-flight generation. */
 export function createTransferHandle(
@@ -972,16 +1017,18 @@ export function createTransferHandle(
   auth: TrellisAuth,
   timeoutMs: number,
   grant: TransferGrant,
+  live: LiveSessionManager,
 ): TransferHandle;
 export function createTransferHandle(
   transport: TrellisTransportProvider,
   auth: TrellisAuth,
   timeoutMs: number,
   grant: TransferGrant,
+  live: LiveSessionManager,
 ): TransferHandle {
   return grant.direction === "send"
-    ? new SendTransferHandle(transport, auth, timeoutMs, grant)
-    : new ReceiveTransferHandle(transport, auth, timeoutMs, grant);
+    ? new SendTransferHandle(transport, auth, timeoutMs, grant, live)
+    : new ReceiveTransferHandle(transport, auth, timeoutMs, grant, live);
 }
 
 function observe(

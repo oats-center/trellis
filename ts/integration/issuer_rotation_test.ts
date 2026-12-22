@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { deadline } from "@nats-io/nats-core";
 import { Result, newId } from "@oatscenter/trellis";
 import {
   connectNativeClient,
@@ -383,65 +384,47 @@ test("a renewal holding authority from the previous key survives the next rotati
         (key) => key.state === "active",
       );
       assert(original);
-      // A renewal asks the broker who this attachment is, asks Auth for its
-      // authority, then asks the broker again. Withhold that second answer,
-      // so the renewal holds authority the first successor signed.
-      let answers = 0;
-      const hold = gate.armResponseHold(
-        "$SYS.REQ.USER.INFO",
-        proxy.id,
-        () => ++answers === 2,
-      );
+      // Hold the actual admission reply the first successor signed.
+      const hold = gate.armResponseHold("trellis.auth.admission.", proxy.id);
       try {
         const first = await runtime.callAdminRpc("authIssuersRotate", {
           expectedCurrentKeyId: original.keyId,
           idempotencyKey: newId("idempotencyKey"),
         });
-        await hold.held;
+        await deadline(hold.held, 10_000);
         const mark = gate.connection(proxy.id)?.outboundContexts.length ?? 0;
         const published = () =>
           gate
             .connection(proxy.id)
             ?.outboundContexts.slice(mark)
             .map(({ subject }) => subject) ?? [];
-        // The original key is still in its overlap, so the second rotation's
-        // notice re-reads it. Verifying that answer follows the chain to the
-        // newest key: one material read finds the new link and the next finds
-        // none, so the second read means the pin has moved while the renewal
-        // is held.
-        await runtime.callAdminRpc("authIssuersRotate", {
+        // Verify a caller signed by the newest key on the original socket.
+        // This advances the provider's issuer chain while the earlier signed
+        // renewal is still in flight.
+        const second = await runtime.callAdminRpc("authIssuersRotate", {
           expectedCurrentKeyId: first.keyId,
           idempotencyKey: newId("idempotencyKey"),
         });
-        await runtime.waitFor(
-          () => {
-            const subjects = published();
-            const read = subjects.indexOf("trellis.auth.metadata.get");
-            return read >= 0 &&
-              subjects
-                .slice(read)
-                .filter((subject) =>
-                  subject.startsWith("$JS.API.STREAM.MSG.GET."),
-                ).length >= 2
-              ? true
-              : undefined;
-          },
-          { timeoutMs: 10_000, intervalMs: 20 },
+        await signingWith(runtime, second.keyId);
+        const caller = await runtime.connectClient({
+          name: "overlap-caller",
+          contract: apps.Caller.request,
+        });
+        assert.deepEqual(
+          await caller.echo({ value: "during renewal" }).orThrow(),
+          { value: "during renewal" },
         );
         await hold.release();
         // The held renewal completes under the first successor, which is still
         // live, and the notice renews again under the newest key.
         await runtime.waitFor(
           () =>
-            published().filter((subject) => subject === "$SYS.REQ.USER.INFO")
-              .length >= 2 || undefined,
+            published().some((subject) =>
+              subject.startsWith("trellis.auth.admission."),
+            ) || undefined,
           { timeoutMs: 10_000, intervalMs: 50 },
         );
         assert.equal(gate.isClosed(proxy.id), false);
-        const caller = await runtime.connectClient({
-          name: "overlap-caller",
-          contract: apps.Caller.request,
-        });
         assert.deepEqual(
           await caller.echo({ value: "after both rotations" }).orThrow(),
           { value: "after both rotations" },

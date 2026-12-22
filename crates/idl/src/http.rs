@@ -241,6 +241,15 @@ impl HttpApi {
                 .api(&hook.api)
                 .ok_or_else(|| miette!("missing hook API"))?;
             ensure!(
+                api.definition()
+                    .subjects()
+                    .events
+                    .get(&hook.name)
+                    .is_none_or(|subject| subject.base.starts_with("events.")),
+                "HTTP delivery requires an application Event, got platform notification '{}'",
+                hook.name
+            );
+            ensure!(
                 if hook.customer {
                     api.definition().hooks().contains_key(&hook.name)
                 } else {

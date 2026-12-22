@@ -1,9 +1,14 @@
 //! Authenticated first-context retrieval for an already admitted runtime.
 
+use crate::platform::webhooks::limits::BoundedLru;
 use futures_util::StreamExt as _;
 use serde_json::{json, Value};
 use sqlx::PgConnection;
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use trellis_protocol::{
     sign_admission_context, verify_admission_get, AdmissionContext, SignedAdmissionContext,
     SignedAdmissionGet, ADMISSION_GET_DOMAIN_V1,
@@ -23,6 +28,54 @@ pub(crate) struct OwnContextService {
     client: async_nats::Client,
     material: async_nats::jetstream::kv::Store,
     store: Arc<PostgresAuthorizationStore>,
+}
+
+/// Read only the last revision of each previously acknowledged catalog.
+/// Any absent or unconfirmed key takes the normal acknowledged write path.
+/// A short inactivity limit cleans up even when admission is cancelled.
+async fn retained_catalogs(
+    material: &async_nats::jetstream::kv::Store,
+    known: std::collections::HashMap<String, u64>,
+) -> std::collections::HashSet<String> {
+    use async_nats::jetstream::consumer::{self, AckPolicy, DeliverPolicy};
+    let mut confirmed = std::collections::HashSet::new();
+    if known.is_empty() {
+        return confirmed;
+    }
+    let prefix = format!("{}api.", material.prefix);
+    let probe = async {
+        let Ok(reader) = material
+            .stream
+            .create_consumer(consumer::pull::Config {
+                filter_subjects: known.keys().cloned().collect(),
+                deliver_policy: DeliverPolicy::LastPerSubject,
+                ack_policy: AckPolicy::None,
+                headers_only: true,
+                inactive_threshold: Duration::from_secs(5),
+                ..Default::default()
+            })
+            .await
+        else {
+            return;
+        };
+        if let Ok(mut batch) = reader.fetch().max_messages(known.len()).messages().await {
+            while let Some(Ok(message)) = batch.next().await {
+                let Ok(info) = message.info() else { break };
+                let subject = message.subject.as_str();
+                if known.get(subject) == Some(&info.stream_sequence) {
+                    if let Some(key) = subject.strip_prefix(&prefix) {
+                        confirmed.insert(key.to_owned());
+                    }
+                }
+            }
+        }
+        let _ = material
+            .stream
+            .delete_consumer(&reader.cached_info().name)
+            .await;
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(250), probe).await;
+    confirmed
 }
 
 impl OwnContextService {
@@ -61,6 +114,12 @@ impl OwnContextService {
     ) -> Result<(), AuthError> {
         tokio::pin!(shutdown);
         let mut requests = tokio::task::JoinSet::new();
+        // Scoped to this responder and its broker account. Eviction can
+        // cause an extra put but never releases a waiting admission.
+        let catalogs = Arc::new(Mutex::new(BoundedLru::<
+            String,
+            Arc<tokio::sync::Mutex<Option<(Instant, u64)>>>,
+        >::new(64)));
         loop {
             tokio::select! {
                 _=&mut shutdown=>break,
@@ -115,6 +174,8 @@ impl OwnContextService {
                     let store = self.store.clone();
                     let client = self.client.clone();
                     let material = self.material.clone();
+                    let catalogs = Arc::clone(&catalogs);
+                    let received = Instant::now();
                     requests.spawn(async move {
                         let result = store
                             .own_context_with_digest(
@@ -151,16 +212,65 @@ impl OwnContextService {
                         let Ok((bytes, digest, dependencies)) = result else {
                             return Ok(());
                         };
-                        // A successful own-context reply makes application I/O immediately usable.
-                        // Publish its exact immutable dependency closure before exposing that
-                        // reply; the durable
-                        // outbox remains the crash-recovery owner and may idempotently repeat this
-                        // put.
+                        // Await the exact dependency closure before releasing the
+                        // reply. The durable outbox independently repairs crashes.
                         store.publish_issuer_chain(&material).await?;
-                        for (kind, key) in dependencies {
-                            store
-                                .publish_verification_material(&material, kind, &key)
-                                .await?;
+                        // A remembered put alone is insufficient after a purge.
+                        // Compare its stream revision with the latest record for
+                        // each exact key, without downloading the catalog bodies.
+                        let known = {
+                            let mut cache = catalogs
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            dependencies
+                                .iter()
+                                .filter(|(kind, _)| *kind == "catalog")
+                                .filter_map(|(_, key)| {
+                                    let (_, rev) = (*cache.get_mut(key)?.try_lock().ok()?)?;
+                                    Some((format!("{}api.{key}", material.prefix), rev))
+                                })
+                                .collect()
+                        };
+                        let confirmed = retained_catalogs(&material, known).await;
+                        for group in dependencies.chunks(4) {
+                            let mut pending = futures_util::stream::FuturesUnordered::new();
+                            for (kind, key) in group {
+                                if *kind == "catalog" && confirmed.contains(key.as_str()) {
+                                    continue;
+                                }
+                                let catalog = (*kind == "catalog").then(|| {
+                                    catalogs
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .get_or_insert_with(key.clone(), Default::default)
+                                        .clone()
+                                });
+                                let (store, material) = (&store, &material);
+                                pending.push(async move {
+                                    let Some(catalog) = catalog else {
+                                        return store
+                                            .publish_verification_material(material, kind, key)
+                                            .await
+                                            .map(|_| ());
+                                    };
+                                    // A concurrent put may already cover this request.
+                                    // Record the start, never the end: an older put
+                                    // may already have been evicted before this request.
+                                    let mut published = catalog.lock().await;
+                                    if published.is_some_and(|(start, _)| start > received) {
+                                        return Ok(());
+                                    }
+                                    let start = Instant::now();
+                                    let revision = store
+                                        .publish_verification_material(material, kind, key)
+                                        .await?;
+                                    *published = revision.map(|revision| (start, revision));
+                                    Ok(())
+                                });
+                            }
+                            while let Some(result) = pending.next().await {
+                                result?;
+                            }
                         }
                         store
                             .publish_verification_material(&material, "authority", &digest)
@@ -323,6 +433,22 @@ impl PostgresAuthorizationStore {
                             Err(error) => Err(error),
                         }
                     }
+                    IssuerMetadataQuery::CatalogResolve { catalog_digest } => {
+                        // The default account uses shared system signatures. Other
+                        // workspaces have their own account-bound copies.
+                        sqlx::query_scalar::<_, Vec<u8>>(
+                            "SELECT signed_bytes FROM trellis_platform.api_verification_snapshots \
+                             WHERE snapshot_digest = $1 AND (tenant_id = $2 \
+                                OR ($2 = 'default' AND tenant_id = 'system'))",
+                        )
+                        .bind(catalog_digest)
+                        .bind(self.tenant_id())
+                        .fetch_optional(tx.conn())
+                        .await
+                        .map_err(AuthError::from)
+                        .and_then(|bytes| bytes.ok_or_else(|| AuthError::NotFound("catalog".into())))
+                        .and_then(super::authorization_sessions::signed_text)
+                    }
                     IssuerMetadataQuery::AuthorityResolve { context_digest } => {
                         super::rpc_credentials::read_authority(tx.conn(), context_digest)
                             .await
@@ -369,7 +495,7 @@ impl PostgresAuthorizationStore {
         admitted: &trellis_protocol::TransportAuthorizationV1,
         attachment: &str,
     ) -> Result<Value, AuthError> {
-        let mut registry = admission_registry(conn, self.tenant_id(), &plan.issuer).await?;
+        let mut registry = plan.registry.clone();
         registry["transportAuthorization"] = serde_json::to_value(desired)?;
         registry["admittedTransportAuthorization"] = serde_json::to_value(admitted)?;
         registry["attachmentId"] = Value::String(attachment.into());
@@ -425,7 +551,7 @@ impl PostgresAuthorizationStore {
                 "companion":null
             })));
         }
-        let graph = projection.graph()?;
+        let graph = projection.graph(conn).await?;
         let installed = graph
             .packages()
             .values()
@@ -542,28 +668,11 @@ impl PostgresAuthorizationStore {
         self.transaction("own_context", |tx| {
             let request = request.clone();
             Box::pin(async move {
-                self.current_signer(tx.conn()).await?;
-                let count: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(DISTINCT s.authorization_session_id) \
-                     FROM trellis_platform.authorization_sessions s \
-                     JOIN trellis_platform.attachments a \
-                       ON a.authorization_session_id = s.authorization_session_id \
-                     WHERE s.runtime_id = $1 \
-                       AND s.session_public_key = $2 \
-                       AND s.state = 'active' \
-                       AND a.state IN ('pending', 'admitted')",
-                )
-                .bind(&request.request.runtime_id)
-                .bind(&request.request.session_public_key)
-                .fetch_one(tx.conn())
-                .await?;
-                // A key reused across different bindings is ambiguous, not permission
-                // to choose whichever principal has the most authority.
-                if count != 1 {
-                    return Err(AuthError::Denied);
-                }
-                let record: Option<(String, String, Value)> = sqlx::query_as(
-                    "SELECT s.authorization_session_id, a.attachment_id, a.transport_policy_json \
+                // Require the exact live attachment and reject a key shared
+                // by different active sessions, even across tenant boundaries.
+                let record = sqlx::query_as::<_, (String, String, Value, Option<String>, String)>(
+                    "SELECT s.authorization_session_id, a.attachment_id, a.transport_policy_json, \
+                            s.original_refresh_family_id, a.context_digest \
                      FROM trellis_platform.authorization_sessions s \
                      JOIN trellis_platform.attachments a \
                        ON a.authorization_session_id = s.authorization_session_id \
@@ -571,7 +680,14 @@ impl PostgresAuthorizationStore {
                        AND s.session_public_key = $2 \
                        AND a.attachment_id = $3 AND s.tenant_id = $4 \
                        AND s.state = 'active' \
-                       AND a.state IN ('pending', 'admitted')",
+                       AND a.state IN ('pending', 'admitted') \
+                       AND NOT EXISTS ( \
+                          SELECT 1 FROM trellis_platform.authorization_sessions other \
+                          JOIN trellis_platform.attachments b USING (authorization_session_id) \
+                          WHERE other.runtime_id = $1 AND other.session_public_key = $2 \
+                            AND other.state = 'active' AND b.state IN ('pending', 'admitted') \
+                            AND other.authorization_session_id <> s.authorization_session_id \
+                       )",
                 )
                 .bind(&request.request.runtime_id)
                 .bind(&request.request.session_public_key)
@@ -579,16 +695,9 @@ impl PostgresAuthorizationStore {
                 .bind(self.tenant_id())
                 .fetch_optional(tx.conn())
                 .await?;
-                let (session, attachment, admitted) = record.ok_or(AuthError::Denied)?;
+                let (session, attachment, admitted, refresh_family_id, attached_digest) =
+                    record.ok_or(AuthError::Denied)?;
                 let credential = session_credential(tx.conn(), &session).await?;
-                let refresh_family_id: Option<String> = sqlx::query_scalar(
-                    "SELECT original_refresh_family_id \
-                     FROM trellis_platform.authorization_sessions \
-                     WHERE authorization_session_id = $1",
-                )
-                .bind(&session)
-                .fetch_one(tx.conn())
-                .await?;
                 let identity = AdmissionIdentity {
                     credential,
                     refresh_family_id,
@@ -602,7 +711,13 @@ impl PostgresAuthorizationStore {
                     return Err(AuthError::Denied);
                 }
                 let (issued, plan) = match self
-                    .issue_admission_in_transaction(tx, &identity, Some(&session), now)
+                    .issue_admission_in_transaction(
+                        tx,
+                        &identity,
+                        Some(&session),
+                        Some(&attached_digest),
+                        now,
+                    )
                     .await?
                 {
                     Ok(issued) => issued,
@@ -634,7 +749,7 @@ impl PostgresAuthorizationStore {
                         request_nonce: request.request.request_nonce,
                         request_subject: subject.into(),
                         reply_subject: reply.into(),
-                        session_authority: super::postgres::json(&issued.authority)?,
+                        session_authority: plan.authority_json,
                         registry,
                         issued_at: now,
                         expires_at: issued

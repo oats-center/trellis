@@ -144,9 +144,21 @@ pub(crate) async fn verify_event(
     let descriptor =
         trellis_protocol::decode_event_descriptor_identity(header("Trellis-Event-Descriptor")?)
             .map_err(|_| EventVerificationFailure::Rejected(("invalid event descriptor").into()))?;
-    trellis_protocol::validate_event_descriptor_subject(&descriptor, &input.subject).map_err(
-        |_| EventVerificationFailure::Rejected("event subject differs from descriptor".into()),
-    )?;
+    // The broker retains pre-upgrade platform records at their original
+    // sequences. Validate the descriptor shape in today's namespace, but
+    // authenticate the original subject and payload below, byte for byte.
+    let historical_subject = match (descriptor.api_id(), input.subject.strip_prefix("events.")) {
+        ("trellis.auth@v1", Some(path)) => Some(format!("auth.{path}")),
+        ("trellis.health@v1", Some(path)) => Some(format!("health.{path}")),
+        _ => None,
+    };
+    trellis_protocol::validate_event_descriptor_subject(
+        &descriptor,
+        historical_subject.as_deref().unwrap_or(&input.subject),
+    )
+    .map_err(|_| {
+        EventVerificationFailure::Rejected("event subject differs from descriptor".into())
+    })?;
     if event.subject != input.subject
         || descriptor.api_id() != event.api_id
         || descriptor.event_name() != event.action

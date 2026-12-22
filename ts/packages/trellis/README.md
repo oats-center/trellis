@@ -8,6 +8,14 @@ The npm package contains ESM JavaScript and TypeScript declarations. Use
 removed. Node and Deno adapters remain available as ESM subpaths. The package is
 published to npm.
 
+Node uses WASM by default. To accelerate verification of inbound session requests,
+Live provider proofs and Transfer DATA, install the matching `@oatscenter/trellis-verifier` package with stable
+Rust, Cargo and a linker, then start Node with `TRELLIS_VERIFIER=native`.
+To sign Live DATA with the package, independently set
+`TRELLIS_LIVE_SIGNER=native` in the provider process. This lets the add-on
+import the ephemeral session seed on first use. Node crypto handles DATA by
+default. Either native option requires the module to load at startup.
+
 For AI-agent context, start with the generated package `TRELLIS.md` files and
 the raw docs index:
 

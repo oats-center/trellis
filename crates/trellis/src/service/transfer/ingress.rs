@@ -1,4 +1,4 @@
-//! Frame ownership at the storage streaming boundary.
+//! Frame ownership for storage and handler-owned upload streams.
 
 use std::{
     io,
@@ -13,7 +13,7 @@ use tokio::{
     sync::{mpsc, watch},
 };
 
-/// Latest whole-frame consumption; storage reads, not network admission, advance it.
+/// Latest whole-frame consumption by storage or the application.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Consumed {
     pub seq: u64,
@@ -47,6 +47,56 @@ impl FrameReader {
             complete: false,
         }
     }
+
+    // Both read paths share the current frame. Only a validated completion
+    // may return false, even when the endpoint has closed its channel.
+    fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        if self.complete {
+            return Poll::Ready(Ok(false));
+        }
+        if self.current.is_none() {
+            match self.receiver.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ingress::Frame { seq, bytes })) => {
+                    self.current = Some((seq, bytes.len() as u64, bytes));
+                }
+                Poll::Ready(Some(Ingress::Complete)) => {
+                    self.complete = true;
+                    return Poll::Ready(Ok(false));
+                }
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(io::Error::other(
+                        "upload transfer aborted before validated completion",
+                    )))
+                }
+            }
+        }
+
+        Poll::Ready(Ok(true))
+    }
+
+    fn take_frame(&mut self) -> io::Result<bytes::Bytes> {
+        let (seq, len, payload) = self.current.take().expect("frame installed");
+        let previous = *self.consumed.borrow();
+        let total = previous
+            .bytes
+            .checked_add(len)
+            .ok_or_else(|| io::Error::other("upload consumed byte count overflow"))?;
+        self.consumed.send_replace(Consumed {
+            seq,
+            frame_bytes: len,
+            bytes: total,
+        });
+        Ok(payload.into_bytes())
+    }
+
+    pub(super) async fn next_chunk(&mut self) -> io::Result<Option<bytes::Bytes>> {
+        if std::future::poll_fn(|cx| self.poll_frame(cx)).await? {
+            self.take_frame().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 impl AsyncRead for FrameReader {
@@ -56,41 +106,15 @@ impl AsyncRead for FrameReader {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if buf.remaining() == 0 || this.complete {
+        if buf.remaining() == 0 || !std::task::ready!(this.poll_frame(cx))? {
             return Poll::Ready(Ok(()));
         }
-        if this.current.is_none() {
-            match this.receiver.poll_recv(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ingress::Frame { seq, bytes })) => {
-                    this.current = Some((seq, bytes.len() as u64, bytes));
-                }
-                Poll::Ready(Some(Ingress::Complete)) => {
-                    this.complete = true;
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(None) => {
-                    return Poll::Ready(Err(io::Error::other(
-                        "upload transfer aborted before validated completion",
-                    )))
-                }
-            }
-        }
-        let (seq, len, bytes) = this.current.as_mut().expect("frame installed");
+        let (_, _, bytes) = this.current.as_mut().expect("frame installed");
         let count = buf.remaining().min(bytes.len());
         buf.put_slice(&bytes[..count]);
         bytes.bytes.advance(count);
         if bytes.is_empty() {
-            let previous = *this.consumed.borrow();
-            let Some(total) = previous.bytes.checked_add(*len) else {
-                return Poll::Ready(Err(io::Error::other("upload consumed byte count overflow")));
-            };
-            this.consumed.send_replace(Consumed {
-                seq: *seq,
-                frame_bytes: *len,
-                bytes: total,
-            });
-            this.current = None;
+            this.take_frame()?;
         }
         Poll::Ready(Ok(()))
     }
@@ -122,10 +146,11 @@ mod tests {
         reader.read_exact(&mut first).await.unwrap();
         assert_eq!(&first, b"ab");
         assert_eq!(progress.borrow().bytes, 0);
-        reader.read_exact(&mut first).await.unwrap();
-        assert_eq!(&first, b"cd");
+        let rest = reader.next_chunk().await.unwrap().unwrap();
+        assert_eq!(&rest[..], b"cd");
         assert_eq!(progress.borrow().bytes, 4);
         drop(tx);
+        assert!(reader.next_chunk().await.is_err());
         assert!(reader.read(&mut first).await.is_err());
     }
 
@@ -155,9 +180,13 @@ mod tests {
         .await
         .unwrap();
         tx.send(Ingress::Complete).await.unwrap();
+        let first = reader.next_chunk().await.unwrap().unwrap();
+        assert_eq!(progress.borrow().bytes, 3);
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await.unwrap();
-        assert_eq!(bytes, b"onetwo");
+        assert_eq!(&first[..], b"one");
+        assert_eq!(bytes, b"two");
+        assert!(reader.next_chunk().await.unwrap().is_none());
         assert_eq!(progress.borrow().seq, 2);
         assert_eq!(progress.borrow().bytes, 6);
     }

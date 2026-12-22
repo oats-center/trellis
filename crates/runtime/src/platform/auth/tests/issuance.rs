@@ -402,7 +402,13 @@ async fn optional_reduction_requires_new_logical_id_and_old_admission_stays_clos
     let admission_bytes = fixture_admission(&f, &nkey, NOW).await;
     let (attachment, _) = f
         .store
-        .admit_connection(&admission_bytes, &nkey, &nkey, "broker", 1, NOW)
+        .admit_connection(
+            &admission_bytes,
+            &nkey,
+            &nkey,
+            ("broker", 1, "challenge-1"),
+            NOW,
+        )
         .await
         .unwrap();
     policy(

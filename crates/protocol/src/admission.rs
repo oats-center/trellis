@@ -9,6 +9,24 @@ use sha2::{Digest as _, Sha256};
 use crate::authorization::{authorization_error, signed_json_digest};
 use crate::{AuthorityIssuerKey, AuthorityIssuerState, AuthorizationErrorCode, ProtocolError};
 
+/// Derive the socket selector from the NKey and the broker challenge signed
+/// during CONNECT. This is a public identifier, never evidence of admission.
+pub fn admission_attachment_id(nkey: &str, nonce: &[u8]) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"trellis.auth.attachment\0")
+        .chain_update(nkey.as_bytes())
+        .chain_update(b"\0")
+        .chain_update(nonce)
+        .finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    format!(
+        "{}{}",
+        crate::model::IdKind::Attachment.prefix(),
+        ulid::Ulid::from_bytes(bytes)
+    )
+}
+
 /// Signature domain for the OAuth token-response admission extension.
 pub const OAUTH_ADMISSION_FORMAT_V1: &str = "trellis.oauth-admission.v1";
 

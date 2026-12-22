@@ -1724,7 +1724,7 @@ pub(super) async fn seen(
     sqlx::query(
         "UPDATE trellis_platform.instances \
          SET last_seen_at = $2 \
-         WHERE principal_id = ( \
+         WHERE (last_seen_at IS NULL OR last_seen_at < $2) AND principal_id = ( \
              SELECT principal_id \
              FROM trellis_platform.authorization_sessions \
              WHERE authorization_session_id = $1 \

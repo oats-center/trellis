@@ -36,6 +36,8 @@ export function toArrayBuffer(data: Uint8Array): ArrayBuffer {
 }
 
 export function base64urlEncode(data: Uint8Array): string {
+  if ("toBase64" in data && typeof data.toBase64 === "function")
+    return data.toBase64({ alphabet: "base64url", omitPadding: true });
   const b64 = btoa(String.fromCharCode(...data));
   return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }

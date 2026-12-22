@@ -73,7 +73,7 @@ pub struct CatalogCapability {
 }
 
 /// Immutable signed source identities and deployment-local acceptance counters.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SignedCatalogSnapshot {
     /// Exact catalog format/signature domain.

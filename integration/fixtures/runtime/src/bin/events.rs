@@ -55,6 +55,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server =
         trellis_rs::auth::discover_native_oauth(&url, &trellis_runtime_acceptance::trust_roots())
             .await?;
+    if std::env::var("BROADCAST_READERS").as_deref() == Ok("true") {
+        use futures_util::StreamExt;
+        use runtime_trellis::{
+            apis::runtime_trellis_positions_v1::Client as Positions,
+            participants::runtime_trellis_position_display::Participant as Display,
+        };
+        let display = Display::connect(ServiceConnectOptions::new(
+            server.nats_servers,
+            server.trust,
+            &identity,
+        ))
+        .await?;
+        let positions = Positions::from_generated(display.generated_client());
+        let lifecycle = display.lifecycle();
+        let task = tokio::spawn(display.run());
+        let mut slow = positions.subscribe_position().await?;
+        let mut fast = positions.subscribe_position().await?;
+        println!("readers-ready");
+        // A publication on the fast reader releases the stalled reader.
+        // Report the handoffs, never the multi-megabyte payloads.
+        for _ in 0..2 {
+            let first = slow.next().await.ok_or("slow reader ended")??;
+            println!("slow {}", first.site);
+            loop {
+                let site = fast.next().await.ok_or("fast reader ended")??.site;
+                println!("fast {site}");
+                if site == "release" {
+                    break;
+                }
+            }
+            loop {
+                let site = slow.next().await.ok_or("slow reader ended")??.site;
+                println!("slow {site}");
+                if site == "end" {
+                    break;
+                }
+            }
+            let end = fast.next().await.ok_or("fast reader ended")??;
+            println!("fast {}", end.site);
+        }
+        lifecycle.stop();
+        task.await??;
+        return Ok(());
+    }
     let mut service = Participant::connect(ServiceConnectOptions::new(
         server.nats_servers,
         server.trust,

@@ -18,6 +18,15 @@ test("port reservations exclude other listeners until their release completes", 
     await assert.rejects(() => reserveLocalPort(first.port), {
       code: "EADDRINUSE",
     });
+    // An early connection must not keep the reservation alive while the
+    // real service waits for the port.
+    const early = createConnection(first.port, "127.0.0.1");
+    try {
+      await once(early, "connect");
+      await once(early, "close", { signal: AbortSignal.timeout(2000) });
+    } finally {
+      early.destroy();
+    }
     await first.releaseForSpawn();
     await promisify(execFile)(process.execPath, [
       "--input-type=module",

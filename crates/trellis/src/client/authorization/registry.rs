@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use trellis_protocol::{
     parse_session_authority, AuthenticatedCatalog, AuthenticatedProviderCertificate,
     SignedCatalogSnapshot, SignedIssuerRotation, SignedProviderCertificate, SignedSessionAuthority,
-    MAX_ADMISSION_RESPONSE_BYTES, MAX_SESSION_AUTHORITY_BYTES,
+    VerifiedSessionAuthority, MAX_ADMISSION_RESPONSE_BYTES, MAX_SESSION_AUTHORITY_BYTES,
 };
 
 use super::super::TrellisClientError;
@@ -33,7 +33,12 @@ pub(crate) enum UnverifiedMaterial {
 /// use rechecks only issuer revocation, trust scope and validity time.
 #[derive(Clone, Debug)]
 pub(crate) enum RegistryMaterial {
-    Authority(Box<SignedSessionAuthority>),
+    Authority {
+        signed: Box<SignedSessionAuthority>,
+        // Only a successful live verification can fill this slot. Retained
+        // events still require their own authenticated publication cutoff.
+        live: tokio::sync::OnceCell<std::sync::Arc<VerifiedSessionAuthority>>,
+    },
     Catalog(std::sync::Arc<AuthenticatedCatalog>),
     Provider(std::sync::Arc<AuthenticatedProviderCertificate>),
 }
@@ -58,7 +63,8 @@ impl AuthorizationRegistryReader {
         client: &async_nats::Client,
         kind: MaterialKind,
         digest: &str,
-    ) -> Result<UnverifiedMaterial, TrellisClientError> {
+        inline: Option<&[u8]>,
+    ) -> Result<Option<UnverifiedMaterial>, TrellisClientError> {
         let decoded = URL_SAFE_NO_PAD.decode(digest).map_err(|_| {
             TrellisClientError::AuthorizationUnavailable("invalid material digest".into())
         })?;
@@ -72,24 +78,24 @@ impl AuthorizationRegistryReader {
             MaterialKind::Catalog => ("api", MAX_ADMISSION_RESPONSE_BYTES),
             MaterialKind::Provider => ("provider", MAX_ADMISSION_RESPONSE_BYTES),
         };
-        let bytes = Self::read(
-            client,
-            MATERIAL_BUCKET,
-            &format!("{prefix}.{digest}"),
-            maximum_bytes,
-        )
-        .await?
-        .ok_or_else(|| {
-            TrellisClientError::AuthorizationUnavailable(
-                "record missing from the verification registry".into(),
-            )
-        })?;
+        let fetched;
+        let bytes = if let Some(bytes) = inline {
+            bytes
+        } else {
+            let Some(value) =
+                Self::read(client, &format!("{prefix}.{digest}"), maximum_bytes).await?
+            else {
+                return Ok(None);
+            };
+            fetched = value;
+            &fetched
+        };
         let material = match kind {
             MaterialKind::Authority => UnverifiedMaterial::Authority(Box::new(
-                parse_session_authority(&bytes, maximum_bytes)?,
+                parse_session_authority(bytes, maximum_bytes)?,
             )),
-            MaterialKind::Catalog => UnverifiedMaterial::Catalog(serde_json::from_slice(&bytes)?),
-            MaterialKind::Provider => UnverifiedMaterial::Provider(serde_json::from_slice(&bytes)?),
+            MaterialKind::Catalog => UnverifiedMaterial::Catalog(serde_json::from_slice(bytes)?),
+            MaterialKind::Provider => UnverifiedMaterial::Provider(serde_json::from_slice(bytes)?),
         };
         let actual = match &material {
             UnverifiedMaterial::Authority(authority) => authority.digest()?,
@@ -101,7 +107,7 @@ impl AuthorizationRegistryReader {
                 "verification material digest mismatch".into(),
             ));
         }
-        Ok(material)
+        Ok(Some(material))
     }
 
     pub(crate) async fn rotation(
@@ -110,7 +116,6 @@ impl AuthorizationRegistryReader {
     ) -> Result<Option<SignedIssuerRotation>, TrellisClientError> {
         Self::read(
             client,
-            MATERIAL_BUCKET,
             &format!("rotation.{sequence}"),
             MAX_SESSION_AUTHORITY_BYTES,
         )
@@ -121,29 +126,55 @@ impl AuthorizationRegistryReader {
 
     async fn read(
         client: &async_nats::Client,
-        bucket: &str,
         key: &str,
         maximum_bytes: usize,
     ) -> Result<Option<Vec<u8>>, TrellisClientError> {
-        let store = jetstream::new(client.clone())
-            .get_key_value(bucket)
+        // Bind the known material stream locally on the lease's socket.
+        // A Stream owns its Client, so retaining it on the shared authority
+        // owner would pin a superseded generation. No STREAM.INFO is needed.
+        let stream = jetstream::new(client.clone())
+            .get_stream_no_info(format!("KV_{MATERIAL_BUCKET}"))
             .await
             .map_err(|_| {
                 TrellisClientError::AuthorizationUnavailable(
                     "verification registry unavailable".into(),
                 )
             })?;
-        let value = store.get(key).await.map_err(|_| {
-            TrellisClientError::AuthorizationUnavailable("verification registry read failed".into())
-        })?;
-        match value {
-            Some(value) if !value.is_empty() && value.len() <= maximum_bytes => {
-                Ok(Some(value.to_vec()))
+        let subject = format!("$KV.{MATERIAL_BUCKET}.{key}");
+        let message = match stream.get_last_raw_message_by_subject(&subject).await {
+            Ok(message) => message,
+            Err(error)
+                if error.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound =>
+            {
+                return Ok(None);
             }
-            Some(_) => Err(TrellisClientError::AuthorizationUnavailable(
-                "verification material exceeds size budget".into(),
-            )),
-            None => Ok(None),
+            Err(_) => {
+                return Err(TrellisClientError::AuthorizationUnavailable(
+                    "verification registry read failed".into(),
+                ))
+            }
+        };
+        if message.subject.as_str() != subject {
+            return Err(TrellisClientError::AuthorizationUnavailable(
+                "verification registry subject mismatch".into(),
+            ));
         }
+        // Preserve KV deletion semantics when reading the underlying stream.
+        if matches!(
+            message.headers.get("KV-Operation").map(|v| v.as_str()),
+            Some("DEL" | "PURGE")
+        ) || message
+            .headers
+            .get(async_nats::header::NATS_MARKER_REASON)
+            .is_some()
+        {
+            return Ok(None);
+        }
+        if message.payload.is_empty() || message.payload.len() > maximum_bytes {
+            return Err(TrellisClientError::AuthorizationUnavailable(
+                "verification material exceeds size budget".into(),
+            ));
+        }
+        Ok(Some(message.payload.to_vec()))
     }
 }

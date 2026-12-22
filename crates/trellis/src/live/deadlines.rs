@@ -214,6 +214,11 @@ impl LiveDeadlines {
         self.credit.note_pending(now, newly_consumed, 0);
     }
 
+    /// Return already released credit promptly under byte pressure.
+    pub(crate) fn prompt_credit(&mut self, now: Instant) {
+        self.credit.force(now);
+    }
+
     /// Reset the consumption-stall clock without scheduling consumer credit.
     ///
     /// Used by the provider, which applies credit but never sends consumption
@@ -519,9 +524,17 @@ mod tests {
         deadlines.credit_sent();
         assert_eq!(deadlines.evaluate(base), None);
         deadlines.note_consumption(base, 1);
-        assert_eq!(deadlines.evaluate(base), None);
+        let next = at(base, ACK_MAX_DELAY_MS / 2);
+        deadlines.note_consumption(next, 2);
+        assert_eq!(deadlines.evaluate(next), None);
+        deadlines.prompt_credit(next);
+        assert_eq!(deadlines.evaluate(next), Some(DeadlineAction::CreditDue));
+        deadlines.credit_sent();
+        deadlines.note_consumption(next, 1);
+        deadlines.note_consumption(at(base, ACK_MAX_DELAY_MS), 2);
+        assert_eq!(deadlines.evaluate(at(base, ACK_MAX_DELAY_MS)), None);
         assert_eq!(
-            deadlines.evaluate(base + Duration::from_millis(ACK_MAX_DELAY_MS)),
+            deadlines.evaluate(next + Duration::from_millis(ACK_MAX_DELAY_MS)),
             Some(DeadlineAction::CreditDue)
         );
     }

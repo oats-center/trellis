@@ -318,6 +318,14 @@ pub fn derive_operation_subject(api_id: &str, action: &str) -> Result<String, Pr
     derive_api_subject("operations", api_id, action)
 }
 
+/// Return the shared base for a contract Broadcast. A publisher appends its runtime ID.
+///
+/// # Errors
+/// Rejects malformed API or action identifiers.
+pub fn derive_broadcast_subject(api_id: &str, action: &str) -> Result<String, ProtocolError> {
+    derive_api_subject("broadcast", api_id, action)
+}
+
 /// Derive an API-qualified event base subject.
 ///
 /// # Errors
@@ -327,7 +335,18 @@ pub fn derive_operation_subject(api_id: &str, action: &str) -> Result<String, Pr
 pub fn derive_event_subject(api_id: &str, action: &str) -> Result<String, ProtocolError> {
     crate::validate_api_id(api_id)?;
     validate_logical_name(action)?;
-    Ok(format!("events.v1.{}.{}", subject_token(api_id), action))
+    // These platform notifications share the signed message envelope, but
+    // must never enter the application Event stream.
+    let namespace = match api_id {
+        "trellis.health@v1" => "health",
+        "trellis.auth@v1" => "auth",
+        _ => "events",
+    };
+    Ok(format!(
+        "{namespace}.v1.{}.{}",
+        subject_token(api_id),
+        action
+    ))
 }
 
 /// Derive an event subscription subject with one wildcard per parameter.

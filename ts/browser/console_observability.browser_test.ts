@@ -560,12 +560,27 @@ test("B44 Health renders its real participant query", async () => {
           .waitFor({ state: "visible", timeout: 30_000 });
         // Storage reports this installation's measured streams and databases.
         const storage = main.getByTestId("storage");
-        const eventStream = storage
-          .getByRole("row")
-          .filter({ hasText: "Event stream" });
-        await eventStream.waitFor({ state: "visible", timeout: 30_000 });
-        assert.match(await eventStream.innerText(), /\d B|KB|MB|GB/);
-        assert.match(await eventStream.innerText(), /7 days/);
+        // A switched label can mislead an operator into believing that
+        // application history expires with the much shorter Health stream.
+        const nc = await runtime.connectNats();
+        try {
+          const { streams } = await jetstreamManager(nc);
+          for (const [name, label, unit] of [
+            ["trellis", "Event stream", "days"],
+            ["TRELLIS_HEALTH", "Health reports", "hours"],
+          ] as const) {
+            const { config } = await streams.info(name);
+            const hours = config.max_age / 3_600_000_000_000;
+            const duration = unit === "days" ? hours / 24 : hours;
+            const row = storage.getByRole("row").filter({ hasText: label });
+            await row
+              .getByRole("cell", { name: `${duration} ${unit}`, exact: true })
+              .waitFor({ state: "visible" });
+            assert.match(await row.innerText(), /\d B|KB|MB|GB/);
+          }
+        } finally {
+          await nc.close();
+        }
         await storage
           .getByRole("row")
           .filter({ hasText: "Event history" })

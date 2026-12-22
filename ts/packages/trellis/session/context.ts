@@ -101,6 +101,8 @@ export type LiveRegistrationEntry = {
 
 /** Signed request proof payload returned by `createRequestProof`. */
 export type RequestProofResult = {
+  /** Exact UTF-8 bytes covered by the proof and reused for publication. */
+  payloadBytes: Uint8Array;
   proof: string;
   iat: number;
   requestId: string;

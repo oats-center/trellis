@@ -1,10 +1,11 @@
-import { type Authenticator, nkeyAuthenticator } from "@nats-io/nats-core";
-import { fromSeed, Prefix } from "@nats-io/nkeys";
+import type { Authenticator } from "@nats-io/nats-core";
+import { encode, fromSeed, Prefix } from "@nats-io/nkeys";
 
 import type { SessionAuthorityOwner } from "./authority.ts";
 import { trellisCrypto } from "./crypto.ts";
 import { createProof, type RequestSignature } from "./proof.ts";
 import {
+  NativeLiveDataSigner,
   signAdmissionGetWasm,
   type AdmissionGet,
   type SessionRequest,
@@ -25,6 +26,8 @@ export type NatsConnectOptions = {
 export type TrellisAuth = {
   sessionKey: string; // base64url raw public key
   sessionNkey: string;
+  /** Optional session-key signer for Live DATA digests only. */
+  signLiveData?: (digest: Uint8Array) => Uint8Array;
   sign: (data: Uint8Array) => Promise<Uint8Array>;
   currentIat: () => number;
   setServerClockOffsetMs: (clockOffsetMs: number) => void;
@@ -64,6 +67,15 @@ export async function createAuth(opts: {
   const seed = base64urlDecode(opts.sessionKeySeed);
   const signer = await (await trellisCrypto()).signerFromSeed(seed);
   const sessionKey = signer.publicKey;
+  // Import once, only in sessions that actually publish DATA. Never send
+  // the seed to workers or attach it to an authorization record.
+  let dataSigner:
+    InstanceType<NonNullable<typeof NativeLiveDataSigner>> | undefined;
+  const DataSigner = NativeLiveDataSigner;
+  const signLiveData = DataSigner
+    ? (digest: Uint8Array) =>
+        (dataSigner ??= new DataSigner(seed)).signDigest(digest)
+    : undefined;
   const encodedSeed = encodeNatsSeed(Prefix.User, seed);
   const sessionNkey = fromSeed(encodedSeed).getPublicKey();
   let serverClockOffsetMs = 0;
@@ -78,17 +90,14 @@ export async function createAuth(opts: {
     return digest;
   };
 
-  const sign = async (data: Uint8Array): Promise<Uint8Array> => {
-    return await signer.sign(data);
-  };
-
   const currentIat = (): number =>
     correctedIatSeconds(Date.now(), serverClockOffsetMs);
 
   return {
     sessionKey,
     sessionNkey,
-    sign,
+    sign: signer.sign,
+    signLiveData,
     currentIat,
     setServerClockOffsetMs: (clockOffsetMs) => {
       serverClockOffsetMs = clockOffsetMs;
@@ -100,26 +109,29 @@ export async function createAuth(opts: {
       signAdmissionGetWasm(request, subject, reply, seed),
     natsConnectOptions: (options) => {
       return Promise.resolve({
-        authenticator: [
-          nkeyAuthenticator(encodedSeed),
-          () => ({ jwt: options.natsSentinel }),
-          (nonce) => {
-            if (options.authorizationUsable?.() === false) {
-              throw new Error("authorization context is suspended");
-            }
-            if (!nonce) throw new Error("NATS server nonce is required");
-            const admission =
-              typeof options.admission === "function"
-                ? options.admission()
-                : options.admission;
-            if (!admission) {
-              throw new Error("signed admission is required for NATS connect");
-            }
-            return {
-              auth_token: admission,
-            };
-          },
-        ],
+        authenticator: async (nonce?: string) => {
+          if (!nonce) throw new Error("NATS server nonce is required");
+          // Reuse the session key, but sign every broker challenge afresh.
+          const sig = encode(
+            await signer.sign(new TextEncoder().encode(nonce)),
+          );
+          if (options.authorizationUsable?.() === false) {
+            throw new Error("authorization context is suspended");
+          }
+          const admission =
+            typeof options.admission === "function"
+              ? options.admission()
+              : options.admission;
+          if (!admission) {
+            throw new Error("signed admission is required for NATS connect");
+          }
+          return {
+            nkey: sessionNkey,
+            sig,
+            jwt: options.natsSentinel,
+            auth_token: admission,
+          };
+        },
         inboxPrefix: options.inboxPrefix,
       });
     },

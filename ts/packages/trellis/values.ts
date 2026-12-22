@@ -146,6 +146,14 @@ export type IdKind = keyof typeof ID_PREFIXES;
  * @returns The ID, for example `J01JD4Y9Q8B4N4R4E9B4S7G3T2`.
  */
 export function newId(kind: IdKind): Ulid {
+  if (kind === "event") {
+    // The ULID encoder draws one fraction per base32 digit. Fill all 16
+    // bytes at once, with fresh randomness for every publication.
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    let index = 0;
+    const id = ulid(Date.now(), () => bytes[index++] / 256);
+    return codecs.ulid.decode(`${ID_PREFIXES[kind]}${id}`);
+  }
   return codecs.ulid.decode(`${ID_PREFIXES[kind]}${ulid()}`);
 }
 

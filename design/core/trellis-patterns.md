@@ -96,6 +96,49 @@ Rules:
 
 ### Communication Patterns
 
+#### Broadcasts
+
+A Broadcast sends one signed publication over Core NATS to all current
+subscribers authorized for the same API action. It has no snapshot, replay,
+storage acknowledgement, per-reader credit or application delivery receipt.
+Subscription grants cover all publishers of the action. Use a separate action
+or an authorized Live session when readers may see different data.
+
+Each Rust and TypeScript listener admits at most 64 waiting Broadcast frames
+and 8 MiB of signed frame payloads, including the sequence and proof. Whichever
+limit binds first applies. A frame that does not fit is discarded locally and
+a rate-limited warning identifies the route. Already queued frames remain in
+arrival order. The reader verifies each proof when it takes the frame from the
+queue. A proof that expired during the wait fails verification. Only verified
+frames advance replay state. Subscriptions on a replacement connection start
+with fresh queues and retain their replay watermarks.
+
+The budget excludes the item being verified or handled, socket and transport
+buffers, and application-owned data. There is no per-key replacement. Use Live
+when consumption must limit publication.
+
+The subject is `broadcast.v1.<A>.<Name>.<runtimeId>`, where `A` encodes the
+qualified API ID as unpadded base64url. Auth grants a publisher only its own
+runtime suffix. A subscriber receives the wildcard suffix. Both directions
+use the existing Event permissions in the authorization catalog. A subscriber
+checks the verified publisher runtime against the actual route.
+
+A frame contains a 32-byte authority digest, API generation and accepted
+revision (u64 each), issue time (i64 Unix seconds), 28 ASCII bytes of event ID,
+64 signature bytes, a u64 publisher sequence and the JSON payload. Integers
+are big-endian. SessionEvent binds the concrete subject and payload starting
+with the sequence. The event timestamp is reconstructed at whole-second
+precision. The receiver checks authority and freshness before updating the
+highest sequence per runtime for this subscription. Duplicates and backward
+steps are dropped, gaps are allowed. At the verification policy's entry limit
+only expired watermarks can be evicted. An unseen publisher may therefore be
+dropped under pressure.
+
+A newly opened listener has no previous watermark. The runtime route prevents
+a second authorized publisher from forwarding another sender's captured frame
+under its own grant. The original sender can still repeat a valid reading within
+its freshness window. Applications choose which readings remain useful.
+
 #### Events
 
 Events announce state changes. Publishers fire and forget.
@@ -170,7 +213,7 @@ session subjects):
 ```text
 live.v1.route.<b64(apiId)>.<b64(providerDeploymentId)>.<action>
 <base>.observe.<b64(providerConnectionId)>.<sessionId>
-live.v1.data.<b64(providerConnectionId)>.<b64(consumerConnectionId)>.<sessionId>
+live.v1.data.<b64(providerConnectionId)>.<b64(consumerConnectionId)>.<openId>.<sessionId>
 ```
 
 Rules:

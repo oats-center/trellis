@@ -128,3 +128,27 @@ test("a prefetched source failure cannot become successful EOF", async () => {
   release.resolve();
   await assert.rejects(iterator.next(), (error) => error === failure);
 });
+
+test("streamed borrowed chunks survive split frame boundaries and producer reuse", async () => {
+  const scratch = new Uint8Array(37003);
+  const expected = new Uint8Array(scratch.length * 11);
+  const source = (async function* () {
+    for (let i = 0; i < 11; i++) {
+      scratch.fill(i + 1);
+      expected.set(scratch, i * scratch.length);
+      yield scratch;
+    }
+    scratch.fill(0);
+  })();
+  const received: Uint8Array[] = [];
+  for await (const frame of frames(
+    source,
+    100003,
+    new AbortController().signal,
+    "download",
+  )) {
+    assert(frame.length > 0 && frame.length <= 100003);
+    received.push(frame);
+  }
+  assert.deepEqual(Buffer.concat(received), Buffer.from(expected));
+});

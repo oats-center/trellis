@@ -106,9 +106,14 @@ impl FlowError {
 }
 
 /// Pure sender accounting ledger. Only consumed credit releases capacity.
+///
+/// One publication carries one or more consecutive sequences and one byte
+/// charge. Credit frees a slot per sequence, and the charge once the last
+/// sequence of its publication is consumed.
 #[derive(Clone, Debug)]
 pub struct SenderWindowState {
     limits: FlowLimits,
+    /// Last sequence and byte charge of each outstanding publication.
     outstanding: VecDeque<(u64, u64)>,
     outstanding_bytes: u64,
     highest_sent: u64,
@@ -153,7 +158,7 @@ impl SenderWindowState {
     /// Current unconsumed frame count in flight.
     #[must_use]
     pub fn outstanding_frames(&self) -> u64 {
-        self.outstanding.len() as u64
+        self.highest_sent - self.highest_consumed
     }
 
     /// Whether every handed-off frame has been consumed.
@@ -187,7 +192,7 @@ impl SenderWindowState {
         if len > self.limits.max_frame_bytes.min(max_frame_bytes) {
             return Err(FlowError::PayloadTooLarge);
         }
-        if self.outstanding.len() as u64 >= self.limits.window_frames
+        if self.outstanding_frames() >= self.limits.window_frames
             || len
                 > self
                     .limits
@@ -201,13 +206,23 @@ impl SenderWindowState {
 
     /// Commit a handed-off frame after transport handoff succeeds.
     pub fn commit_frame(&mut self, seq: u64, len: u64) -> Result<(), FlowError> {
+        self.commit_group(seq, 1, len)
+    }
+
+    /// Commit one publication carrying `count` sequences from `first`.
+    pub fn commit_group(&mut self, first: u64, count: u64, len: u64) -> Result<(), FlowError> {
         self.validate_frame_slot(len, self.limits.max_frame_bytes)?;
-        let next = self.next_frame_seq()?;
-        if seq != next {
+        if count == 0 || first != self.next_frame_seq()? {
             return Err(FlowError::InvalidCursor);
         }
-        self.highest_sent = seq;
-        self.outstanding.push_back((seq, len));
+        let last = first
+            .checked_add(count - 1)
+            .ok_or(FlowError::SequenceExhausted)?;
+        if last - self.highest_consumed > self.limits.window_frames {
+            return Err(FlowError::WindowFull);
+        }
+        self.highest_sent = last;
+        self.outstanding.push_back((last, len));
         self.outstanding_bytes = self.outstanding_bytes.saturating_add(len);
         Ok(())
     }
@@ -249,15 +264,14 @@ impl SenderWindowState {
         expected_consumed_bytes: Option<u128>,
     ) -> Result<bool, FlowError> {
         self.validate_credit(received_through, consumed_through, expected_consumed_bytes)?;
-        let mut released_any = false;
-        while let Some(&(seq, len)) = self.outstanding.front() {
-            if seq > consumed_through {
+        let released_any = consumed_through > self.highest_consumed;
+        while let Some(&(last, len)) = self.outstanding.front() {
+            if last > consumed_through {
                 break;
             }
             self.outstanding.pop_front();
             self.outstanding_bytes = self.outstanding_bytes.saturating_sub(len);
             self.consumed_bytes += u128::from(len);
-            released_any = true;
         }
         self.highest_received = received_through;
         self.highest_consumed = consumed_through;
@@ -327,5 +341,26 @@ mod tests {
         assert!(window.outstanding_empty());
         assert_eq!(window.consumed_bytes(), 1500);
         assert_eq!(window.validate_complete(2), Ok(()));
+    }
+
+    #[test]
+    fn a_group_frees_slots_as_read_and_its_bytes_after_the_last_member() {
+        let mut window = SenderWindowState::new(FlowLimits {
+            max_frame_bytes: 100,
+            window_frames: 5,
+            window_bytes: 120,
+        });
+        window.commit_group(1, 4, 100).unwrap();
+        assert_eq!(window.commit_group(5, 2, 10), Err(FlowError::WindowFull));
+        assert_eq!(window.apply_credit(4, 3, None), Ok(true));
+        assert_eq!(window.apply_credit(4, 3, None), Ok(false));
+        assert_eq!(window.outstanding_frames(), 1);
+        assert_eq!(
+            window.validate_frame_slot(21, 100),
+            Err(FlowError::WindowFull)
+        );
+        window.apply_credit(4, 4, None).unwrap();
+        window.commit_group(5, 5, 100).unwrap();
+        assert_eq!(window.highest_sent(), 9);
     }
 }

@@ -110,13 +110,21 @@ unchanged in IDL references and generated API paths. Generated language symbols
 may use PascalCase names such as `Orders`.
 
 API bodies contain title, description, optional human version, named RPC,
-Operation, Event, and Live declarations, API-scoped named errors, and one
+Operation, Event, Broadcast, and Live declarations, API-scoped named errors, and one
 roles block. Action names are exact unquoted identifiers or dot paths.
 Inputs, outputs, progress, events, and error payloads reference top-level types.
 Error payloads must resolve to a model and cannot declare the reserved Trellis
 error envelope fields (`id`, `type`, `message`, `context`, `traceId`).
 There is no `rpc internal`, `EventClass`, per-action version, general transfer
 block, participant-local schema, or API State.
+
+A Live action may declare `delivery ordered;`, `delivery latest;` or
+`delivery best_effort;`. Omission means ordered. Canonical IDL omits the
+default and preserves the delivery policy in the API and selected surface
+digests. Key selection and replacement across multiple entities belong to the
+application. Changing the mode on an existing action is incompatible. Declare a
+separate action to offer a different guarantee. See
+[Live delivery under pressure](../core/live-observation-sessions.md#delivery-under-pressure).
 
 A `///` comment directly above a model, field, enum, type alias, or action is
 its description. Descriptions are presentation: they appear in the presentation
@@ -338,6 +346,25 @@ block with positive total `attempts` and exactly `attempts - 1` positive,
 ordered `backoff` durations. `attempts 1` requires `backoff []`. Omitting retry
 uses five deliveries with `[5s, 30s, 2m, 10m]`; omitting deadline declares no
 deadline.
+
+### Broadcasts
+
+Declare a Broadcast when everyone allowed to subscribe may receive every future
+reading, and a missed reading can be replaced by a later one. For example, a
+depot wallboard can display positions from multiple vehicles.
+
+```trellis
+broadcast Position { payload Sample; }
+```
+
+Grant each direction in the appropriate role with
+`allows { publish broadcast Position; }` or
+`allows { subscribe broadcast Position; }`. Each Broadcast has a payload only.
+The compiler preserves its kind in canonical source and compatibility checks.
+It shares the Event publication permission namespace, so the same API cannot
+also declare an Event named `Position`. A Broadcast cannot source a durable
+consumer or customer hook. Use an Event if missing a publication would lose a
+business fact.
 
 ## HTTP declarations and customer hooks
 

@@ -65,6 +65,7 @@ pub fn action_documentation(
     let kind = match id.kind {
         ActionKind::Rpc => "rpc",
         ActionKind::Operation => "operation",
+        ActionKind::Broadcast => "broadcast",
         ActionKind::Event => "event",
         ActionKind::Live => "live",
     };
@@ -92,14 +93,21 @@ pub fn action_documentation(
         ActionDefinition::Operation { errors, .. } => {
             (Some(errors), &[InteractionDirection::Invoke][..])
         }
-        ActionDefinition::Event { .. } => (
+        ActionDefinition::Event { .. } | ActionDefinition::Broadcast { .. } => (
             None,
             &[
                 InteractionDirection::Publish,
                 InteractionDirection::Subscribe,
             ][..],
         ),
-        ActionDefinition::Live { .. } => (None, &[InteractionDirection::Subscribe][..]),
+        ActionDefinition::Live { delivery, .. } => {
+            paragraphs.push(match delivery {
+                crate::LiveDelivery::Ordered => "Ordered delivery waits for the reader to make space.",
+                crate::LiveDelivery::Latest => "Latest value replaces the pending snapshot for this observation when the reader falls behind.",
+                crate::LiveDelivery::BestEffort => "Best effort can discard samples, including the last, when the reader falls behind.",
+            }.to_owned());
+            (None, &[InteractionDirection::Subscribe][..])
+        }
     };
     if let Some(errors) = errors.filter(|errors| !errors.is_empty()) {
         paragraphs.push(format!(

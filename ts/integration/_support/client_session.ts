@@ -10,6 +10,7 @@ export async function admitRawNativeClient(
   try {
     const authority = own.authority;
     const contextDigest = own.digest;
+    const openingAuthority = admitted.owner.openingAuthority(contextDigest);
     const options = await login.session.auth.natsConnectOptions({
       inboxPrefix: authority.inboxPrefix,
       admission: login.session.admission,
@@ -27,6 +28,7 @@ export async function admitRawNativeClient(
         auth: login.session.auth,
         authority,
         contextDigest,
+        openingAuthority,
         ...options,
       };
     } catch (error) {

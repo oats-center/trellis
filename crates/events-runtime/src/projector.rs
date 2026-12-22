@@ -15,10 +15,9 @@ pub(crate) type EventMessageStream = trellis_rs::service::EventsMessageStream;
 
 const EVENT_STREAM: &str = "trellis";
 const EVENT_SUBJECT_WILDCARD: &str = "events.v1.>";
-/// Health heartbeats are owned by `TRELLIS_HEALTH` / `trellis_health`; projecting
-/// every high-frequency heartbeat into `trellis_events` would dominate event storage.
-pub(crate) const HEALTH_HEARTBEAT_SUBJECT: &str =
-    trellis_runtime_apis::apis::trellis_health_v1::events::Heartbeat::SUBJECT;
+/// Older installations retained signed heartbeat copies in the application
+/// stream. Never project these during recovery or a historical rebuild.
+pub(crate) const HEALTH_HEARTBEAT_SUBJECT: &str = "events.v1.dHJlbGxpcy5oZWFsdGhAdjE.Heartbeat";
 const PROJECTOR_BATCH_SIZE: usize = 100;
 const PROJECTOR_CONCURRENCY: usize = 32;
 const EVENT_ID_HEADER: &str = "Nats-Msg-Id";
@@ -164,6 +163,32 @@ pub async fn start_events_projector(
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
+            }
+            // The Health projector owns these payloads. Advance the Event
+            // checkpoint once, before ACK, only for a gap-free heartbeat batch.
+            if let Some(first) = batch[0].info().ok().map(|info| info.stream_sequence) {
+                let contiguous = batch.iter().enumerate().all(|(offset, message)| {
+                    message.subject.as_str() == HEALTH_HEARTBEAT_SUBJECT
+                        && message.info().is_ok_and(|info| {
+                            Some(info.stream_sequence) == first.checked_add(offset as u64)
+                        })
+                });
+                if contiguous {
+                    let last = first + (batch.len() - 1) as u64;
+                    let advanced = loop {
+                        match store.advance_heartbeats(first, last).await {
+                            Ok(advanced) => break advanced,
+                            Err(error) => retry(error, &mut backoff).await?,
+                        }
+                    };
+                    if advanced {
+                        backoff.succeeded();
+                        for message in batch {
+                            let _ = message.ack().await;
+                        }
+                        continue;
+                    }
+                }
             }
             if let Some(observed) = batch
                 .iter()
@@ -509,10 +534,7 @@ pub(crate) fn normalized_event_time(value: &str) -> String {
 }
 
 pub(crate) fn resolve_event_identity(subject: &str) -> (Option<String>, Option<String>) {
-    if let Some((api_id, event_name)) = builtin_event_identity(subject) {
-        return (Some(api_id.to_owned()), Some(event_name.to_owned()));
-    }
-    let mut tokens = subject.split('.');
+    let mut tokens = subject.splitn(4, '.');
     if tokens.next() != Some("events") || tokens.next() != Some("v1") {
         return (None, None);
     }
@@ -531,58 +553,17 @@ pub(crate) fn resolve_event_identity(subject: &str) -> (Option<String>, Option<S
     if trellis_protocol::validate_api_id(&api_id).is_err() {
         return (None, None);
     }
-    // A trailing token can be either part of a dotted event name or a parameter.
-    let event_name = tokens.next().is_none().then(|| event_name.to_owned());
-    (Some(api_id), event_name)
-}
-
-fn builtin_event_identity(subject: &str) -> Option<(&'static str, &'static str)> {
-    use trellis_runtime_apis::apis::{
-        trellis_auth_v1::events as auth, trellis_health_v1::events as health,
+    // Legacy platform notices had dotted action names and no parameters.
+    // Historical recovery must keep the full name, even for a rejected proof.
+    let name = if matches!(api_id.as_str(), "trellis.auth@v1" | "trellis.health@v1") {
+        trellis_protocol::derive_event_subject(&api_id, event_name)
+            .ok()
+            .map(|_| event_name.to_owned())
+    } else {
+        // A trailing token can be part of a dotted name or a parameter.
+        (!event_name.contains('.')).then(|| event_name.to_owned())
     };
-
-    [
-        (
-            auth::ConnectionsClosed::SUBSCRIBE_SUBJECT,
-            auth::ConnectionsClosed::API_ID,
-            auth::ConnectionsClosed::DESCRIPTOR_NAME,
-        ),
-        (
-            auth::ConnectionsKicked::SUBSCRIBE_SUBJECT,
-            auth::ConnectionsKicked::API_ID,
-            auth::ConnectionsKicked::DESCRIPTOR_NAME,
-        ),
-        (
-            auth::ConnectionsOpened::SUBSCRIBE_SUBJECT,
-            auth::ConnectionsOpened::API_ID,
-            auth::ConnectionsOpened::DESCRIPTOR_NAME,
-        ),
-        (
-            auth::AuthorizationSessionsRetired::SUBSCRIBE_SUBJECT,
-            auth::AuthorizationSessionsRetired::API_ID,
-            auth::AuthorizationSessionsRetired::DESCRIPTOR_NAME,
-        ),
-        (
-            auth::IssuersRevoked::SUBSCRIBE_SUBJECT,
-            auth::IssuersRevoked::API_ID,
-            auth::IssuersRevoked::DESCRIPTOR_NAME,
-        ),
-        (
-            auth::IssuersRotated::SUBSCRIBE_SUBJECT,
-            auth::IssuersRotated::API_ID,
-            auth::IssuersRotated::DESCRIPTOR_NAME,
-        ),
-        (
-            health::StatusChanged::SUBSCRIBE_SUBJECT,
-            health::StatusChanged::API_ID,
-            health::StatusChanged::DESCRIPTOR_NAME,
-        ),
-    ]
-    .into_iter()
-    .find(|(filter, _, _)| nats_subject_matches(filter, subject))
-    .and_then(|(_, api_id, descriptor_name)| {
-        Some((api_id, descriptor_name.strip_prefix("event.")?))
-    })
+    (Some(api_id), name)
 }
 
 fn nats_subject_matches(filter: &str, subject: &str) -> bool {
@@ -607,7 +588,7 @@ fn header_value<'a>(message: &'a jetstream::Message, name: &str) -> Option<&'a s
         .map(|value| value.as_str())
 }
 
-fn headers_json(headers: Option<&async_nats::HeaderMap>) -> Value {
+pub(crate) fn headers_json(headers: Option<&async_nats::HeaderMap>) -> Value {
     let mut object = serde_json::Map::new();
     if let Some(headers) = headers {
         for (name, value) in headers.iter() {
@@ -747,11 +728,9 @@ mod tests {
     }
 
     #[test]
-    fn event_identity_uses_full_generated_descriptor_name() {
+    fn historical_auth_notice_preserves_its_dotted_action() {
         assert_eq!(
-            resolve_event_identity(
-                trellis_runtime_apis::apis::trellis_auth_v1::events::ConnectionsOpened::SUBJECT,
-            ),
+            resolve_event_identity("events.v1.dHJlbGxpcy5hdXRoQHYx.Connections.Opened",),
             (
                 Some("trellis.auth@v1".to_owned()),
                 Some("Connections.Opened".to_owned())

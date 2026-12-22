@@ -172,6 +172,26 @@ test("VT-timer the production timer adapter fires the same transitions", () => {
   assert.deepEqual(fired, 1);
 });
 
+test("moving the Live deadline defers or advances one effective wake", () => {
+  const clock = new ManualLiveClock();
+  const fired: number[] = [];
+  const timer = new LiveTimer(clock, () => fired.push(clock.nowMs()));
+  timer.arm(10);
+  timer.arm(20);
+  clock.advanceTo(10);
+  assert.deepEqual(fired, []);
+  clock.advanceTo(20);
+  assert.deepEqual(fired, [20]);
+  timer.arm(50);
+  timer.arm(35);
+  clock.advanceTo(35);
+  assert.deepEqual(fired, [20, 35]);
+  timer.arm(60);
+  timer.arm(undefined);
+  clock.advanceTo(75);
+  assert.deepEqual(fired, [20, 35]);
+});
+
 test("VT-timer dispose invalidates queued callbacks", () => {
   const clock = new ManualLiveClock();
   const d = LiveDeadlines.reserved(clock.nowMs());

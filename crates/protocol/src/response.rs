@@ -1,7 +1,7 @@
 //! Provider responses bind exact bytes to an authenticated opening request.
 
 use crate::authorization::{
-    authorization_error, decode_base64url, push_component, validate_id, validate_subject,
+    authorization_error, decode_base64url, digest_components, validate_id, validate_subject,
     validate_text,
 };
 use crate::{
@@ -116,8 +116,7 @@ pub(crate) fn response_signing_digest_sha256(
         SessionResponseKind::Success => "success",
         SessionResponseKind::Error => "error",
     };
-    let mut transcript = Vec::new();
-    for component in [
+    digest_components(&[
         MESSAGE_RESPONSE_DOMAIN_V1.as_bytes(),
         response.trellis_instance_id.as_bytes(),
         response.transport_audience.as_bytes(),
@@ -133,10 +132,7 @@ pub(crate) fn response_signing_digest_sha256(
         kind.as_bytes(),
         payload_hash.as_slice(),
         issued_at.as_slice(),
-    ] {
-        push_component(&mut transcript, component)?;
-    }
-    Ok(Sha256::digest(transcript).into())
+    ])
 }
 
 /// Sign response bytes using the provider runtime's ephemeral key.

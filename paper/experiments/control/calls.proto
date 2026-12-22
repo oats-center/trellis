@@ -1,0 +1,20 @@
+syntax = "proto3";
+service Data {
+  rpc Echo (Query) returns (Item);
+  rpc Watch (Query) returns (stream Readings);
+}
+message Query {
+  string value = 1;
+  string nonce = 2;
+  string timestamp = 3;
+  bool proofs = 4;
+  string signature = 5;
+}
+message Item {
+  string value = 1;
+  string signature = 2;
+}
+message Readings {
+  repeated string values = 1;
+  string signature = 2;
+}

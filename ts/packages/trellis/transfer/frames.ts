@@ -1,4 +1,5 @@
-import { recordCatalogUpDown } from "../telemetry/metrics.ts";
+import type { LiveSessionManager } from "../live/manager.ts";
+import { recordCatalogUpDown, transferLabels } from "../telemetry/metrics.ts";
 import { transferWait } from "./session.ts";
 
 /**
@@ -15,17 +16,34 @@ export type TransferBody =
   | ReadableStream<Uint8Array>
   | AsyncIterable<Uint8Array>;
 
+/** Bound queued bulk bytes when Live shares the logical connection. */
+export function transferLimits(
+  live: LiveSessionManager,
+  maxFrameBytes: number,
+  windowBytes: number,
+) {
+  if (live.providerCount() || live.consumerCount()) {
+    // Leave half a MiB for pipelining beyond the one MiB credit step.
+    return {
+      maxFrameBytes: Math.min(maxFrameBytes, 256 * 1024),
+      windowBytes: Math.min(windowBytes, 1536 * 1024),
+    };
+  }
+  return { maxFrameBytes, windowBytes };
+}
+
 /** Combine ready chunks without waiting to fill a frame or buffering the object. */
 export async function* frames(
   body: TransferBody,
   maxBytes: number,
   signal: AbortSignal,
-  direction: "upload" | "download",
+  sourceKind: "upload" | "download" | "store",
 ): AsyncGenerator<Uint8Array> {
-  // Ready frames fill up to the negotiated limit, as in Rust. With native
-  // hashing, 1 MiB frames kept loaded Live and RPC p95 within 25% of 256 KiB
-  // frames while raising bulk throughput by about 30%
-  // (benchmarks/runtime/TRANSFER_PERFORMANCE.md).
+  const labels =
+    sourceKind === "upload"
+      ? transferLabels.upload.client
+      : transferLabels.download.provider;
+  // Fill frames up to the negotiated limit while input is available.
   const reader = body instanceof ReadableStream ? body.getReader() : undefined;
   const owned = !(body instanceof ArrayBuffer || body instanceof Uint8Array);
   const source: AsyncIterable<Uint8Array> =
@@ -48,6 +66,11 @@ export async function* frames(
   let bufferedBytes = 0;
   let sourceChunk: Uint8Array | undefined;
   let sourceOffset = 0;
+  // Snapshot borrowed chunks into consecutive, never-reused slices. Ready
+  // slices can then move to NATS as one view without a second frame copy.
+  const snapshot = owned && sourceKind !== "store";
+  let block = new Uint8Array(0);
+  let used = 0;
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
   // The platform serializes pulls and bounds queued bytes (plus one bounded
   // block). It can refill while the previous frame is signed or backpressured.
@@ -68,21 +91,34 @@ export async function* frames(
           sourceChunk = next.value;
           sourceOffset = 0;
         }
-        const view = sourceChunk.subarray(
-          sourceOffset,
-          sourceOffset + maxBytes,
-        );
-        // An iterator may reuse its scratch buffer on its next call. Snapshot
-        // only this bounded block before allowing source prefetch to advance.
-        const chunk = owned ? new Uint8Array(view) : view;
+        if (snapshot && used === block.length) {
+          // Keep the first allocation small for short and slow sources.
+          const capacity = block.length
+            ? maxBytes
+            : Math.min(maxBytes, Math.max(65536, sourceChunk.length));
+          block = new Uint8Array(capacity);
+          used = 0;
+        }
+        const available = snapshot ? block.length - used : maxBytes;
+        const view =
+          sourceOffset === 0 && sourceChunk.length <= available
+            ? sourceChunk
+            : sourceChunk.subarray(sourceOffset, sourceOffset + available);
+        let chunk = view;
+        if (snapshot) {
+          block.set(view, used);
+          chunk = block.subarray(used, used + view.length);
+          used += view.length;
+        }
         sourceOffset += view.length;
         if (sourceOffset === sourceChunk.length) sourceChunk = undefined;
         if (owned) {
           bufferedBytes += chunk.length;
-          recordCatalogUpDown("trellis.transfer.buffered.bytes", chunk.length, {
-            "trellis.direction": direction,
-            "trellis.side": direction === "upload" ? "client" : "provider",
-          });
+          recordCatalogUpDown(
+            "trellis.transfer.buffered.bytes",
+            chunk.length,
+            labels,
+          );
         }
         controller.enqueue(chunk);
       },
@@ -103,8 +139,16 @@ export async function* frames(
   if (signal.aborted) stop();
   let completed = false;
   let pending: Uint8Array | undefined;
+  let sentSinceYield = 0;
   try {
     while (!completed) {
+      // Ready producers can otherwise fill a whole credit window in one
+      // microtask chain, delaying socket reads, RPCs and cancellation.
+      if (sentSinceYield >= 1024 * 1024 && typeof setImmediate === "function") {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        signal.throwIfAborted();
+        sentSinceYield = 0;
+      }
       let chunk = pending;
       pending = undefined;
       if (!chunk) {
@@ -116,15 +160,17 @@ export async function* frames(
         chunk = next.value;
       }
       if (!chunk.length) continue;
-      const first = chunk.subarray(0, maxBytes);
-      const pieces = [first];
+      // Pull already bounds each slice. Only discontiguous store reads
+      // need a pieces array and a second copy.
+      const first = chunk;
+      let pieces: Uint8Array[] | undefined;
       let length = first.length;
-      if (chunk.length > length) pending = chunk.subarray(length);
       // desiredSize proves a read is already queued; never await a producer
       // after obtaining the first available bytes of this frame.
       while (
         !pending &&
         length < maxBytes &&
+        (!snapshot || first.byteOffset + length < first.buffer.byteLength) &&
         (controller?.desiredSize ?? maxBytes) < maxBytes
       ) {
         const next = await buffered.read();
@@ -133,12 +179,20 @@ export async function* frames(
           break;
         }
         const count = Math.min(next.value.length, maxBytes - length);
-        pieces.push(next.value.subarray(0, count));
+        if (!snapshot)
+          (pieces ??= [first]).push(
+            count === next.value.length
+              ? next.value
+              : next.value.subarray(0, count),
+          );
         length += count;
         if (next.value.length > count) pending = next.value.subarray(count);
       }
-      let frame = first;
-      if (pieces.length > 1) {
+      let frame =
+        snapshot && length !== first.length
+          ? new Uint8Array(first.buffer, first.byteOffset, length)
+          : first;
+      if (pieces) {
         frame = new Uint8Array(length);
         let offset = 0;
         for (const piece of pieces) {
@@ -148,16 +202,14 @@ export async function* frames(
       }
       try {
         yield frame;
+        sentSinceYield += frame.length;
       } finally {
         if (owned) {
           bufferedBytes -= frame.length;
           recordCatalogUpDown(
             "trellis.transfer.buffered.bytes",
             -frame.length,
-            {
-              "trellis.direction": direction,
-              "trellis.side": direction === "upload" ? "client" : "provider",
-            },
+            labels,
           );
         }
       }
@@ -169,9 +221,10 @@ export async function* frames(
     buffered.releaseLock();
     reader?.releaseLock();
     if (bufferedBytes)
-      recordCatalogUpDown("trellis.transfer.buffered.bytes", -bufferedBytes, {
-        "trellis.direction": direction,
-        "trellis.side": direction === "upload" ? "client" : "provider",
-      });
+      recordCatalogUpDown(
+        "trellis.transfer.buffered.bytes",
+        -bufferedBytes,
+        labels,
+      );
   }
 }

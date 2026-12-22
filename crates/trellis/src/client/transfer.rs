@@ -168,6 +168,7 @@ async fn activate(
         )
         .map_err(fail)?,
     );
+    let (max_frame, byte_budget) = transfer::transfer_limits(client, max_frame, coordinates.bytes);
     // A receiving consumer admits its own window from the process budget and
     // declares it; the provider sends within the smaller of it and the grant.
     let (limit_frames, limit_bytes, reservation) =
@@ -177,7 +178,7 @@ async fn activate(
                 .offer(max_frame)
                 .ok_or_else(|| fail("transfer receive capacity exhausted"))?;
             let frames = frames.min(coordinates.frames);
-            let bytes = bytes.min(coordinates.bytes);
+            let bytes = bytes.min(byte_budget);
             let reservation = budget
                 .reserve(bytes)
                 .ok_or_else(|| fail("transfer receive capacity exhausted"))?;
@@ -356,7 +357,8 @@ async fn activate(
         local,
         max_frame,
         window_frames,
-        window_bytes,
+        // For upload the provider owns the grant. We can always send less.
+        window_bytes: window_bytes.min(byte_budget),
         _reservation: reservation,
     })
 }
@@ -505,10 +507,15 @@ pub(crate) async fn put_upload_grant_from_with_cancel<R: AsyncRead + Unpin + Sen
     let mut credit_wait = None;
     let outcome = async {
         loop {
+            // A Watch can start while the sender already holds a grant. Drain
+            // outstanding DATA before refilling a smaller local window.
+            let (frame_limit, byte_limit) =
+                transfer::transfer_limits(client, active.max_frame, active.window_bytes);
             if let Some(bytes) = &staged {
-                if window
-                    .validate_frame_slot(bytes.len() as u64, active.max_frame)
-                    .is_ok()
+                if transferred - consumed_bytes + bytes.len() as u64 <= byte_limit
+                    && window
+                        .validate_frame_slot(bytes.len() as u64, active.max_frame)
+                        .is_ok()
                 {
                     if let Some(wait) = credit_wait.take() {
                         crate::telemetry::lifecycle::Observation::finish(wait, "ok");
@@ -543,16 +550,21 @@ pub(crate) async fn put_upload_grant_from_with_cancel<R: AsyncRead + Unpin + Sen
                         kind: TransferFrameKind::Data,
                         terminal: None,
                     };
+                    hasher.update(&bytes);
+                    let prefix = transfer_data_prefix(
+                        transferred,
+                        bytes.len() as u64,
+                        hasher.clone().finalize().into(),
+                    );
                     let headers = wire::caller_headers(
                         client,
                         &coordinates.action,
                         &transport.data_subject,
                         &transport.signal_subject,
                         &descriptor,
-                        &bytes,
+                        &prefix,
                     )
                     .map_err(fail)?;
-                    hasher.update(&bytes);
                     let len = bytes.len() as u64;
                     let header_bytes = transfer::telemetry::header_bytes(&headers);
                     active
@@ -672,7 +684,7 @@ pub(crate) async fn put_upload_grant_from_with_cancel<R: AsyncRead + Unpin + Sen
                 () = &mut cancel_settled, if cancelled_sent => {
                     return Err(TrellisClientError::Timeout);
                 },
-                bytes = transfer::read_ready_frame(reader, active.max_frame as usize),
+                bytes = transfer::read_ready_frame(reader, frame_limit as usize),
                     if !source_done && staged.is_none() && !cancelled_sent =>
                 {
                     let bytes = bytes?;
@@ -835,7 +847,8 @@ pub(crate) async fn get_download_grant_into_with_cancel<W: AsyncWrite + Unpin + 
     let mut hasher = Sha256::new();
     let mut eof: Option<TransferTerminal> = None;
     let mut control_seq = 1u64;
-    let mut scheduler: CreditScheduler = transfer::credit_scheduler();
+    let mut scheduler: CreditScheduler =
+        transfer::credit_scheduler(active.window_frames, active.window_bytes);
     let mut reported = 0u64;
     let mut reported_bytes = 0u64;
     let mut changes = active.peer.guard.subscribe_changes();
@@ -923,13 +936,13 @@ pub(crate) async fn get_download_grant_into_with_cancel<W: AsyncWrite + Unpin + 
                                 &mut queue,
                                 &mut eof,
                                 &mut admitted_bytes,
+                                &mut hasher,
                                 grant.info.size,
                             )
                             .await?;
                         },
                     }
                 }
-                hasher.update(&bytes);
                 transferred = transferred
                     .checked_add(bytes.len() as u64)
                     .ok_or_else(|| fail("download size overflow"))?;
@@ -1043,6 +1056,7 @@ pub(crate) async fn get_download_grant_into_with_cancel<W: AsyncWrite + Unpin + 
                         &mut queue,
                         &mut eof,
                         &mut admitted_bytes,
+                        &mut hasher,
                         grant.info.size,
                     )
                     .await?;
@@ -1107,12 +1121,25 @@ async fn admit_download(
     queue: &mut VecDeque<(u64, transfer::telemetry::Payload)>,
     eof: &mut Option<TransferTerminal>,
     admitted_bytes: &mut u64,
+    hasher: &mut Sha256,
     expected_size: u64,
 ) -> Result<(), TrellisClientError> {
     if message.subject.as_str() != coordinates.data {
         return Ok(());
     }
     let descriptor = match wire::descriptor(&message, coordinates.id, coordinates.direction) {
+        Ok(value) => value,
+        Err(_) => return Ok(()),
+    };
+    let candidate = match wire::candidate_prefix(
+        &message,
+        &descriptor,
+        window
+            .next_frame_seq()
+            .map_err(|e| fail(format!("download sequence: {e:?}")))?,
+        *admitted_bytes,
+        hasher,
+    ) {
         Ok(value) => value,
         Err(_) => return Ok(()),
     };
@@ -1127,13 +1154,7 @@ async fn admit_download(
             window
                 .validate_frame_slot(message.payload.len() as u64, coordinates.max_frame)
                 .map_err(|e| fail(format!("download window violation: {e:?}")))?;
-            if descriptor.sequence.get()
-                != window
-                    .next_frame_seq()
-                    .map_err(|e| fail(format!("download sequence: {e:?}")))?
-            {
-                return Err(fail("verified download delivery gap"));
-            }
+            let next = candidate.ok_or_else(|| fail("verified download delivery gap"))?;
             *admitted_bytes = admitted_bytes
                 .checked_add(message.payload.len() as u64)
                 .ok_or_else(|| fail("download size overflow"))?;
@@ -1143,6 +1164,7 @@ async fn admit_download(
             window
                 .commit_frame(descriptor.sequence.get(), message.payload.len() as u64)
                 .map_err(|e| fail(format!("download window: {e:?}")))?;
+            *hasher = next;
             queue.push_back((
                 descriptor.sequence.get(),
                 transfer::telemetry::Payload::new(

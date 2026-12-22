@@ -1,11 +1,12 @@
 /**
- * Per-frame hashing cost on the TypeScript Transfer path. Times every SHA-256
- * pass a frame takes: the WASM compact frame digest (request proof input), the
- * portable `@noble/hashes` object hash, the Object Store SDK's default
- * `js-sha256`, and native `node:crypto`. Single-threaded, warm, in-process.
+ * Compare a running native SHA-256 plus the shared WASM DATA proof digest
+ * with three standalone SHA-256 implementations. The Node SDK computes its
+ * DATA proof digest natively. Single-threaded, warm, in-process.
  *
  *   node tools/perf/frame_digest.ts
  */
+import "@oatscenter/trellis/service";
+import { transferDataPrefix } from "../../ts/packages/trellis/auth/message_digests.ts";
 import { createHash } from "node:crypto";
 import { sha256 as noble } from "@noble/hashes/sha256";
 import { sha256 as jsSha256 } from "js-sha256";
@@ -25,9 +26,11 @@ for (const frameBytes of [256 * 1024, 1024 * 1024]) {
   const frames = totalBytes / frameBytes;
   const paths: Array<[string, () => void]> = [
     [
-      "WASM transferFrameDigest",
+      "native SHA-256 + WASM prefix proof",
       () => {
-        for (let seq = 1; seq <= frames; seq++)
+        const hash = createHash("sha256");
+        for (let seq = 1; seq <= frames; seq++) {
+          hash.update(frame);
           transferFrameDigest(
             {
               transferId,
@@ -35,8 +38,13 @@ for (const frameBytes of [256 * 1024, 1024 * 1024]) {
               sequence: String(seq),
               kind: "data",
             },
-            frame,
+            transferDataPrefix(
+              (seq - 1) * frameBytes,
+              frameBytes,
+              hash.copy().digest(),
+            ),
           );
+        }
       },
     ],
     [

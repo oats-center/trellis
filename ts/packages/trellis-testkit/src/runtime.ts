@@ -421,7 +421,11 @@ export class TcpProxy {
       // partition that lands in that interval closes both sides instead of
       // silently forwarding through the outage.
       if (this.#interrupted) return;
+      // Match the native clients. Nagle on the forwarding sockets can hold
+      // small DATA frames behind a delayed ACK on a high-latency link.
+      client.setNoDelay(true);
       upstream = createConnection({
+        noDelay: true,
         ...this.#target,
         signal: this.#outage.signal,
       });

@@ -31,6 +31,8 @@ await buildTypeScriptPackage(
         import: "./telemetry/browser.js",
       },
     },
+    peerDependencies: config.peerDependencies,
+    peerDependenciesMeta: config.peerDependenciesMeta,
     dependencies: {
       ...runtimeDependencies([
         "@opentelemetry/api",

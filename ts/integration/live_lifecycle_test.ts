@@ -236,14 +236,34 @@ test("L24/L25 finite source delivers ordered values and one normal end", async (
         "trellis.kind": "live",
         "trellis.side": "provider",
       });
+      const received = (frameClass: "data" | "control") =>
+        metricsCapture.total("trellis.live.frames", {
+          "trellis.kind": "live",
+          "trellis.side": "consumer",
+          "trellis.direction": "receive",
+          "trellis.class": frameClass,
+        });
+      const beforeData = received("data");
+      const beforeControl = received("control");
 
       const handle = await client.runtimeWatch({}).orThrow();
       const seen: unknown[] = [];
       for await (const value of handle) seen.push(value);
-      assert.deepEqual(seen.length, 4);
+      const receipt = await handle.close().orThrow();
+      assert.equal(receipt.end.reason, "complete");
+      assert.equal(receipt.remote, "confirmed");
+      assert.equal(receipt.cleanup, "complete");
+      assert.deepEqual(await handle.close().orThrow(), receipt);
+      assert.deepEqual(
+        seen,
+        [1, 2, 3, 4].map((frame) => ({ value: `ordered-${frame}` })),
+      );
       await runtime.waitFor(() => cleanups === 1, { timeoutMs: 10_000 });
       await metricsCapture.flush();
 
+      assert.equal(received("data") - beforeData, seen.length);
+      // Only the activation challenge and END are control frames on the data subject.
+      assert.equal(received("control") - beforeControl, 2);
       assert.deepEqual(starts, 1);
       assert.deepEqual(cleanups, 1);
       assert.deepEqual(

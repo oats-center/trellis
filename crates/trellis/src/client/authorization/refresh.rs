@@ -7,7 +7,7 @@ use futures_util::StreamExt as _;
 use trellis_protocol::{AdmissionGet, SignedAdmissionContext};
 
 use super::own_context::{AuthorizationContextCache, PreparedOwnCandidate};
-use super::transport::read_own_admission;
+use super::transport::confirm_own_admission;
 use crate::client::{SessionAuth, TransportGenerationManager, TrellisClientError};
 
 /// Collaborators retained by the one logical connection's renewal worker.
@@ -22,7 +22,6 @@ pub(crate) struct OwnContextReply {
     pub(crate) signed: trellis_protocol::SignedSessionAuthority,
     pub(crate) desired: trellis_protocol::TransportAuthorizationV1,
     pub(crate) admitted: trellis_protocol::TransportAuthorizationV1,
-    pub(crate) attachment_id: String,
     pub(crate) authorization: Option<serde_json::Value>,
 }
 
@@ -33,33 +32,17 @@ pub(crate) async fn fetch_own_context(
     cache: &AuthorizationContextCache,
     auth: &SessionAuth,
     nats: &async_nats::Client,
+    attachment: &str,
     timeout: Duration,
 ) -> Result<OwnContextReply, TrellisClientError> {
     tokio::time::timeout(timeout, async {
-        let broker_marker = read_own_admission(nats, timeout).await?;
-        let attachment_id = broker_marker
-            .authenticated_user
-            .strip_prefix("trellis.auth.v1:")
-            .and_then(|id| {
-                trellis_protocol::model::parse_id(
-                    id,
-                    &[trellis_protocol::model::IdKind::Attachment],
-                )
-                .ok()
-            })
-            .ok_or_else(|| {
-                TrellisClientError::AuthorizationUnavailable(
-                    "broker attachment identity malformed".into(),
-                )
-            })?
-            .to_string();
         let subject = trellis_protocol::admission_get_subject(&auth.session_key)?;
         let reply = nats.new_inbox();
         let request = AdmissionGet {
             trellis_instance_id: cache.trust.instance_id.clone(),
             runtime_id: cache.runtime.runtime_id.clone(),
             session_public_key: auth.session_key.clone(),
-            attachment_id: attachment_id.clone(),
+            attachment_id: attachment.to_owned(),
             request_nonce: URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>()),
             issued_at: super::super::proof::now_iat_seconds() as i64,
         };
@@ -69,24 +52,30 @@ pub(crate) async fn fetch_own_context(
             &reply,
             auth.live_signing_key(),
         )?;
-        let mut responses = nats
-            .subscribe(reply.clone())
+        let lookup = async {
+            let mut responses = nats
+                .subscribe(reply.clone())
+                .await
+                .map_err(|error| TrellisClientError::TransportUnavailable(error.to_string()))?;
+            // SUB and PUB are ordered on the same connection. The signed reply
+            // confirms the exchange, so there is no separate flush barrier.
+            nats.publish_with_reply(
+                subject.clone(),
+                reply.clone(),
+                serde_json::to_vec(&proof)?.into(),
+            )
             .await
             .map_err(|error| TrellisClientError::TransportUnavailable(error.to_string()))?;
-        // Flush establishes subscription visibility before the request is sent.
-        nats.flush()
-            .await
-            .map_err(|error| TrellisClientError::TransportUnavailable(error.to_string()))?;
-        nats.publish_with_reply(
-            subject.clone(),
-            reply.clone(),
-            serde_json::to_vec(&proof)?.into(),
-        )
-        .await
-        .map_err(|error| TrellisClientError::TransportUnavailable(error.to_string()))?;
-        let response = responses.next().await.ok_or_else(|| {
-            TrellisClientError::TransportUnavailable("own-authority response unavailable".into())
-        })?;
+            responses.next().await.ok_or_else(|| {
+                TrellisClientError::TransportUnavailable(
+                    "own-authority response unavailable".into(),
+                )
+            })
+        };
+        // The signed CONNECT challenge selects the socket. Only the broker
+        // can confirm which attachment actually received the ACL.
+        let ((), response) =
+            tokio::try_join!(confirm_own_admission(nats, attachment, timeout), lookup)?;
         if response.payload.len() > trellis_protocol::MAX_ADMISSION_RESPONSE_BYTES {
             return Err(TrellisClientError::AuthorizationUnavailable(
                 "own-authority response too large".into(),
@@ -156,24 +145,24 @@ pub(crate) async fn fetch_own_context(
                 TrellisClientError::AuthorizationUnavailable(
                     "signed attachment identity unavailable".into(),
                 )
-            })?
-            .to_owned();
+            })?;
         if attachment_id != request.attachment_id {
             return Err(TrellisClientError::AuthorizationUnavailable(
                 "signed attachment identity mismatch".into(),
             ));
         }
-        let current_marker = read_own_admission(nats, timeout).await?;
-        if current_marker.authenticated_user != broker_marker.authenticated_user {
-            return Err(TrellisClientError::AuthorizationUnavailable(
-                "broker attachment changed during own-authority read".into(),
+        // The generation refuses a second authenticated CONNECT. Its
+        // broker marker therefore identifies this socket for its lifetime.
+        // The signed reply above binds that exact marker to our nonce.
+        if nats.connection_state() != async_nats::connection::State::Connected {
+            return Err(TrellisClientError::TransportUnavailable(
+                "broker disconnected during own-authority read".into(),
             ));
         }
         Ok(OwnContextReply {
             signed,
             desired: policy,
             admitted,
-            attachment_id,
             authorization: envelope.response.registry.get("authorization").cloned(),
         })
     })
@@ -186,10 +175,11 @@ pub(crate) async fn fetch_own_context(
 pub(crate) async fn read_own_context(
     cache: &AuthorizationContextCache,
     auth: &SessionAuth,
-    nats: &async_nats::Client,
+    lease: &crate::client::TransportLease,
     timeout: Duration,
 ) -> Result<PreparedOwnCandidate, TrellisClientError> {
-    let response = fetch_own_context(cache, auth, nats, timeout).await?;
+    let nats = lease.nats();
+    let response = fetch_own_context(cache, auth, nats, lease.attachment_id(), timeout).await?;
     cache
         .prepare_authority(
             nats,
@@ -220,7 +210,7 @@ pub(crate) async fn install_prepared_authorization(
         result = read_own_context(
             &runtime.contexts,
             &runtime.auth,
-            lease.nats(),
+            &lease,
             Duration::from_secs(10)
         ) => result?,
     };

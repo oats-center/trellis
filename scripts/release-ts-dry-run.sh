@@ -22,7 +22,7 @@ dest=dist/npm
 rm -rf "$dest"
 mkdir -p "$dest"
 # Dependencies first: a package publishes only after what it depends on.
-for package in result trellis trellis-svelte trellis-testkit; do
+for package in result trellis-verifier trellis trellis-svelte trellis-testkit; do
   npm pack --json --pack-destination "$dest" "ts/packages/$package/npm"
 done | jq -s '[.[][] | {name, version, filename, integrity}]' > "$dest/packages.json"
 # Live-registry npm publish dry-run only runs when preparing an unpublished

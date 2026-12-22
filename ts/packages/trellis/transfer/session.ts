@@ -12,8 +12,8 @@ import { TransportError } from "../errors/TransportError.ts";
 import { LiveAuthorityGuard } from "../live/authority.ts";
 import type { TransportLease } from "../transport/generations.ts";
 import type { TransferGrant } from "../transfer.ts";
-import { type CreditPolicy, CreditScheduler } from "../data_plane/credit.ts";
-import { recordCatalogCounter } from "../telemetry/mod.ts";
+import { CreditScheduler } from "../data_plane/credit.ts";
+import { recordCatalogCounter, transferLabels } from "../telemetry/metrics.ts";
 import {
   transferConstants,
   type TransferFrameDescriptor,
@@ -22,6 +22,7 @@ import {
 } from "../auth/protocol_wasm.ts";
 import {
   sessionRequestSigningDigest,
+  TRANSFER_PREFIX_HEADER,
   transferFrameDigest,
   transferServerProofDigest,
   transferVerifyServerProof,
@@ -42,10 +43,8 @@ export function recordTransferMessage(
   messageHeaders: MsgHdrs | undefined,
   payloadBytes: number,
 ): void {
-  const labels = {
-    "trellis.direction": direction === "send" ? "upload" : "download",
-    "trellis.side": side,
-  } as const;
+  const labels =
+    transferLabels[direction === "send" ? "upload" : "download"][side];
   let headerBytes = 0;
   if (messageHeaders) {
     // `NATS/1.0\r\n`, one `name: value\r\n` per value, then a blank line.
@@ -285,6 +284,8 @@ export class TransferSession {
     result.set("Trellis-Api-Generation", api.generation);
     result.set("Trellis-Accepted-Revision", api.acceptedRevision);
     if (seq !== undefined) {
+      if (control === "data")
+        result.set(TRANSFER_PREFIX_HEADER, base64urlEncode(payload));
       result.set(transferConstants().sequenceHeader, seq.toString());
       result.set(transferConstants().controlHeader, control);
     }
@@ -326,6 +327,8 @@ export class TransferSession {
     result.set("authorization-context", contextDigest);
     result.set("session-key", this.auth.sessionKey);
     const C = transferConstants();
+    if (control === "data")
+      result.set(TRANSFER_PREFIX_HEADER, base64urlEncode(payload));
     result.set(C.proofHeader, base64urlEncode(proof));
     result.set(C.sequenceHeader, seq);
     result.set(C.controlHeader, control);
@@ -339,6 +342,7 @@ export class TransferSession {
     seq: string,
     control: TransferFrameDescriptor["kind"],
     terminal?: TransferTerminalWire,
+    prefix?: Uint8Array,
   ): Promise<void> {
     const single = (name: string) => {
       const values = msg.headers?.values(name);
@@ -354,25 +358,40 @@ export class TransferSession {
     }
     const C = transferConstants();
     if (
+      (control === "data"
+        ? !prefix || single(TRANSFER_PREFIX_HEADER) !== base64urlEncode(prefix)
+        : prefix || msg.headers?.values(TRANSFER_PREFIX_HEADER)?.length) ||
       single(C.sequenceHeader) !== seq ||
       single(C.controlHeader) !== control ||
       (!terminal && msg.headers?.values(C.terminalHeader)?.length)
     )
       throw new Error("transfer provider frame descriptor mismatch");
-    await transferVerifyServerProof(
-      single(C.proofHeader),
-      contextDigest,
-      msg.subject,
-      {
-        transferId: this.grant.transferId,
-        direction: this.grant.direction,
-        sequence: seq,
-        kind: control,
-        ...(terminal ? { terminal } : {}),
-      },
-      msg.data,
-      sessionKey,
-    );
+    const descriptor = {
+      transferId: this.grant.transferId,
+      direction: this.grant.direction,
+      sequence: seq,
+      kind: control,
+      ...(terminal ? { terminal } : {}),
+    };
+    const proof = single(C.proofHeader);
+    if (this.peerGuard) {
+      const digest = await transferServerProofDigest(
+        contextDigest,
+        msg.subject,
+        descriptor,
+        prefix ?? msg.data,
+      );
+      this.peerGuard.verifyProofDigest(proof, digest);
+    } else {
+      await transferVerifyServerProof(
+        proof,
+        contextDigest,
+        msg.subject,
+        descriptor,
+        prefix ?? msg.data,
+        sessionKey,
+      );
+    }
     recordTransferMessage(
       this.grant.direction,
       "client",
@@ -536,12 +555,19 @@ export class TransferCredit {
 
   constructor(
     session: TransferSession,
-    policy: CreditPolicy,
+    windowFrames: number,
+    windowBytes: number,
     send: (received: bigint, consumed: bigint) => Promise<void>,
   ) {
     this.session = session;
     this.send = send;
-    this.#scheduler = new CreditScheduler(policy);
+    const C = transferConstants();
+    const bulk = windowFrames >= 16 && windowBytes >= 8 * C.creditByteStep;
+    this.#scheduler = new CreditScheduler({
+      frameStep: C.creditFrameStep,
+      byteStep: bulk ? 4 * C.creditByteStep : C.creditByteStep,
+      maxDelayMs: bulk ? 6 : C.creditMaxDelayMs,
+    });
   }
 
   /** Schedule credit only after downstream ownership handoff. */
@@ -561,16 +587,21 @@ export class TransferCredit {
 
   #arm(): void {
     if (this.#closed || this.#work) return;
-    if (this.#timer !== undefined) clearTimeout(this.#timer);
     const due = this.#scheduler.nextDue();
     if (due === undefined) return;
-    this.#timer = setTimeout(
-      () => {
-        this.#timer = undefined;
-        this.session.run(this.flush());
-      },
-      Math.max(0, due - performance.now()),
-    );
+    const delay = due - performance.now();
+    if (delay <= 0) {
+      // A full credit step is ready now. The publication lane coalesces
+      // updates while it is busy without adding a timer turn.
+      this.session.run(this.flush());
+      return;
+    }
+    // Partial consumption keeps the first outstanding deadline.
+    if (this.#timer !== undefined) return;
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined;
+      this.session.run(this.flush());
+    }, delay);
   }
 
   /** Force the exact latest cumulative cursor before terminal settlement. */
@@ -599,14 +630,15 @@ export class TransferCredit {
       });
     } finally {
       this.#work = undefined;
-      if (this.#consumed > this.#reportedSeq) {
-        this.#scheduler.notePending(
-          performance.now(),
-          Number(this.#consumed - this.#reportedSeq),
-          this.#bytes - this.#reportedBytes,
-        );
-        this.#arm();
-      }
+    }
+    // A failed publication is terminal. Only rearm after successful handoff.
+    if (!this.#closed && this.#consumed > this.#reportedSeq) {
+      this.#scheduler.notePending(
+        performance.now(),
+        Number(this.#consumed - this.#reportedSeq),
+        this.#bytes - this.#reportedBytes,
+      );
+      this.#arm();
     }
   }
 

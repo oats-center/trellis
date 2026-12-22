@@ -14,7 +14,7 @@
 //! Bound Live:     live.v1.route.<b64(apiId)>.<b64(providerDeploymentId)>.<action>
 //! Operation base: operation.v1.<b64(apiId)>.<b64(providerDeploymentId)>.<action>
 //! Owner control:  <base>.observe.<b64(P)>.<sessionId>
-//! Live delivery:  live.v1.data.<b64(P)>.<b64(C)>.<sessionId>
+//! Live delivery:  live.v1.data.<b64(P)>.<b64(C)>.<openId>.<sessionId>
 //! ```
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -34,6 +34,8 @@ use crate::{identifiers::validate_logical_name, subjects, ProtocolError};
 pub const LIVE_VERSION: &str = "trellis.live.v1";
 /// Provider server-message proof signature domain.
 pub const LIVE_SERVER_PROOF_DOMAIN_V1: &str = "trellis.live-server-proof.v1";
+/// Domain separating consumer credit proofs from every other signature.
+pub const LIVE_CREDIT_PROOF_DOMAIN_V1: &str = "trellis.live-credit-proof.v1";
 
 /// Time from reservation to successful delivery-path activation.
 pub const OPEN_RESERVATION_MS: u64 = 15_000;
@@ -43,18 +45,47 @@ pub const CONTROL_TIMEOUT_MS: u64 = 5_000;
 pub const HEARTBEAT_INTERVAL_MS: u64 = 10_000;
 /// Re-send interval for the same outstanding challenge.
 pub const CHALLENGE_RETRY_MS: u64 = 2_000;
+/// Provider admission policy for a standalone Live action, before sequencing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LiveDelivery {
+    /// Wait for capacity for each source value.
+    #[default]
+    Ordered,
+    /// Replace the single waiting snapshot when a newer one arrives.
+    Latest,
+    /// Discard a source value that does not fit immediately.
+    BestEffort,
+}
+
+impl LiveDelivery {
+    /// Canonical delivery keyword in a Trellis contract.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ordered => "ordered",
+            Self::Latest => "latest",
+            Self::BestEffort => "best_effort",
+        }
+    }
+}
+
 /// Deadline since the last fresh challenge response.
 pub const PEER_INACTIVITY_MS: u64 = 35_000;
 /// No consumption progress while application data is outstanding.
 pub const CONSUMER_STALL_MS: u64 = 35_000;
-/// Maximum delay to send accumulated consumption credit.
-pub const ACK_MAX_DELAY_MS: u64 = 50;
-/// Send credit after this many newly consumed frames.
-pub const ACK_FRAME_THRESHOLD: u64 = 16;
-/// Maximum unconsumed, published application frames.
-pub const WINDOW_FRAMES: u64 = 64;
+/// Maximum coalescing delay for small values below the frame threshold.
+/// Large frames can exhaust the byte window first and prompt earlier credit.
+pub const ACK_MAX_DELAY_MS: u64 = 250;
+/// Absolute ceiling on unconsumed, published application frames.
+pub const WINDOW_FRAMES: u64 = 512;
 /// Maximum body bytes of those frames.
 pub const WINDOW_BYTES: u64 = 1_048_576;
+
+/// Consumed readings that make cumulative credit due: half a window.
+pub const ACK_FRAME_THRESHOLD: u64 = WINDOW_FRAMES / 2;
+/// Consumed DATA body bytes that make cumulative credit due: half a window.
+pub const ACK_BYTE_THRESHOLD: u64 = WINDOW_BYTES / 2;
+
 /// Reserve for NATS headers when deriving the negotiated body limit.
 pub const PROTOCOL_HEADER_RESERVE_BYTES: u64 = 4_096;
 /// Limit for the complete opening envelope, including input.
@@ -389,20 +420,15 @@ fn decode_base64url<const N: usize>(
     tokens: &[&'static str],
     code: LiveProtocolErrorCode,
 ) -> Result<[u8; N], ProtocolError> {
-    let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| {
-        live_error(
+    let mut bytes = [0; N];
+    // NO_PAD also rejects padding and noncanonical trailing bits.
+    if URL_SAFE_NO_PAD.decode_slice(encoded, &mut bytes) != Ok(N) {
+        return Err(live_error(
             code,
             tokens.iter().copied(),
-            "value is not canonical unpadded base64url",
-        )
-    })?;
-    let bytes: [u8; N] = bytes.try_into().map_err(|_| {
-        live_error(
-            code,
-            tokens.iter().copied(),
-            "decoded value has the wrong length",
-        )
-    })?;
+            "expected canonical unpadded base64url of the required length",
+        ));
+    }
     Ok(bytes)
 }
 
@@ -536,7 +562,7 @@ impl U64s {
 
 impl Serialize for U64s {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0.to_string())
+        serializer.collect_str(&self.0)
     }
 }
 
@@ -831,35 +857,6 @@ pub enum LiveControlKind {
     Control,
 }
 
-/// Consumer control activating the prepared subscription.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct LiveControlActivate {
-    /// Literal `activate` action.
-    pub action: ActivateAction,
-    /// Starting received cursor, always zero.
-    pub received_seq: U64s,
-    /// Starting consumed cursor, always zero.
-    pub consumed_seq: U64s,
-    /// Exact protocol discriminator.
-    pub format: String,
-    /// Literal `control` discriminant.
-    #[serde(rename = "type")]
-    pub kind: LiveControlKind,
-    /// Session identifier this control addresses.
-    pub session_id: String,
-    /// Logical idempotence sequence.
-    pub control_seq: U64s,
-}
-
-/// Discriminant for `activate`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ActivateAction {
-    /// Literal `activate`.
-    Activate,
-}
-
 /// Consumer control answering an outstanding delivery challenge.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -889,35 +886,6 @@ pub struct LiveControlPulse {
 pub enum PulseAction {
     /// Literal `pulse`.
     Pulse,
-}
-
-/// Consumer control conveying accumulated consumption credit.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct LiveControlCredit {
-    /// Literal `ack` action.
-    pub action: AckAction,
-    /// Received cursor.
-    pub received_seq: U64s,
-    /// Consumed cursor.
-    pub consumed_seq: U64s,
-    /// Exact protocol discriminator.
-    pub format: String,
-    /// Literal `control` discriminant.
-    #[serde(rename = "type")]
-    pub kind: LiveControlKind,
-    /// Session identifier this control addresses.
-    pub session_id: String,
-    /// Logical idempotence sequence.
-    pub control_seq: U64s,
-}
-
-/// Discriminant for `ack`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AckAction {
-    /// Literal `ack`.
-    Ack,
 }
 
 /// Consumer control explicitly closing the observation.
@@ -985,12 +953,8 @@ pub enum EndAckAction {
 /// One validated consumer control.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LiveControl {
-    /// Activate the prepared subscription.
-    Activate(LiveControlActivate),
     /// Answer an outstanding challenge.
     Pulse(LiveControlPulse),
-    /// Convey accumulated credit.
-    Ack(LiveControlCredit),
     /// Explicitly close the observation.
     Close(LiveControlClose),
     /// Acknowledge a verified terminal sequence.
@@ -1002,9 +966,7 @@ impl LiveControl {
     #[must_use]
     pub const fn control_seq(&self) -> U64s {
         match self {
-            Self::Activate(control) => control.control_seq,
             Self::Pulse(control) => control.control_seq,
-            Self::Ack(control) => control.control_seq,
             Self::Close(control) => control.control_seq,
             Self::EndAck(control) => control.control_seq,
         }
@@ -1014,9 +976,7 @@ impl LiveControl {
     #[must_use]
     pub fn session_id(&self) -> &str {
         match self {
-            Self::Activate(control) => &control.session_id,
             Self::Pulse(control) => &control.session_id,
-            Self::Ack(control) => &control.session_id,
             Self::Close(control) => &control.session_id,
             Self::EndAck(control) => &control.session_id,
         }
@@ -1026,9 +986,7 @@ impl LiveControl {
     #[must_use]
     pub const fn action(&self) -> &'static str {
         match self {
-            Self::Activate(_) => "activate",
             Self::Pulse(_) => "pulse",
-            Self::Ack(_) => "ack",
             Self::Close(_) => "close",
             Self::EndAck(_) => "end-ack",
         }
@@ -1038,9 +996,7 @@ impl LiveControl {
     #[must_use]
     pub const fn received_seq(&self) -> Option<U64s> {
         match self {
-            Self::Activate(_) => None,
             Self::Pulse(control) => Some(control.received_seq),
-            Self::Ack(control) => Some(control.received_seq),
             Self::Close(control) => Some(control.received_seq),
             Self::EndAck(control) => Some(control.received_seq),
         }
@@ -1050,9 +1006,7 @@ impl LiveControl {
     #[must_use]
     pub const fn consumed_seq(&self) -> Option<U64s> {
         match self {
-            Self::Activate(_) => None,
             Self::Pulse(control) => Some(control.consumed_seq),
-            Self::Ack(control) => Some(control.consumed_seq),
             Self::Close(control) => Some(control.consumed_seq),
             Self::EndAck(control) => Some(control.consumed_seq),
         }
@@ -1063,28 +1017,16 @@ impl LiveControl {
     /// # Errors
     ///
     /// Returns [`ProtocolError::Live`] for an invalid cursor relationship,
-    /// session id, challenge id, or activate invariant.
+    /// session id or challenge id.
     pub fn validate(&self) -> Result<(), ProtocolError> {
         parse_nonce(self.session_id(), TokenKind::LiveSession, ["sessionId"])?;
         match self {
-            Self::Activate(control) => {
-                if control.received_seq.get() != 0 || control.consumed_seq.get() != 0 {
-                    return Err(live_error(
-                        LiveProtocolErrorCode::InvalidCounter,
-                        ["activate"],
-                        "activation cursors must both be zero",
-                    ));
-                }
-            }
             Self::Pulse(control) => {
                 parse_nonce(
                     &control.challenge_id,
                     TokenKind::LiveChallenge,
                     ["challengeId"],
                 )?;
-                validate_cursors(control.received_seq, control.consumed_seq)?;
-            }
-            Self::Ack(control) => {
                 validate_cursors(control.received_seq, control.consumed_seq)?;
             }
             Self::Close(control) => {
@@ -1153,9 +1095,7 @@ pub fn parse_live_control(raw: &[u8]) -> Result<LiveControl, ProtocolError> {
         .unwrap_or_default()
         .to_owned();
     let control = match action.as_str() {
-        "activate" => LiveControl::Activate(serde_json::from_value(value)?),
         "pulse" => LiveControl::Pulse(serde_json::from_value(value)?),
-        "ack" => LiveControl::Ack(serde_json::from_value(value)?),
         "close" => LiveControl::Close(serde_json::from_value(value)?),
         "end-ack" => LiveControl::EndAck(serde_json::from_value(value)?),
         _ => {
@@ -1203,12 +1143,8 @@ pub struct LiveControlAck {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LiveControlAckAction {
-    /// Activation acknowledged.
-    Activate,
     /// Challenge response acknowledged.
     Pulse,
-    /// Credit acknowledged.
-    Ack,
     /// Close acknowledged.
     Close,
     /// Terminal sequence acknowledged.
@@ -1435,6 +1371,20 @@ pub fn parse_live_frame(raw: &[u8], max_data_body_bytes: u64) -> Result<LiveFram
     if raw.is_empty() || raw.len() as u64 > pre_bound {
         return Err(body_too_large());
     }
+    // Both SDKs emit format and type first. Deserialize that common DATA
+    // envelope straight into the strict type, allocating a JSON tree only for
+    // its value. Other field orders and spellings use the general decoder.
+    if raw.len() as u64 <= max_data_body_bytes
+        && raw
+            .strip_prefix(br#"{"format":""#)
+            .and_then(|tail| tail.strip_prefix(LIVE_VERSION.as_bytes()))
+            .is_some_and(|tail| tail.starts_with(br#"","type":"data","#))
+    {
+        if let Ok(data) = serde_json::from_slice::<LiveDataFrame>(raw) {
+            parse_nonce(&data.session_id, TokenKind::LiveSession, ["sessionId"])?;
+            return Ok(LiveFrame::Data(data));
+        }
+    }
     let value: Value = serde_json::from_slice(raw)?;
     let format = value
         .get("format")
@@ -1503,23 +1453,43 @@ fn body_too_large() -> ProtocolError {
     )
 }
 
+/// Subscription for one opening before the responder and session are known.
+/// Only an exact verified offer can pin a delivery subject.
+///
+/// # Errors
+///
+/// Returns a protocol error for an invalid consumer identity or opening nonce.
+pub fn derive_live_data_subscription(
+    consumer_connection_id: &str,
+    open_id: &str,
+) -> Result<String, ProtocolError> {
+    validate_logical_identity(consumer_connection_id, "consumerConnectionId")?;
+    let consumer = subjects::encode_subject_token(consumer_connection_id);
+    let open = parse_nonce(open_id, TokenKind::LiveOpen, ["openId"])?;
+    Ok(format!("live.v1.data.*.{consumer}.{open}.*"))
+}
+
 /// Derive the exact live delivery subject for one observation.
 ///
 /// # Errors
 ///
 /// Returns [`ProtocolError::Live`] when either connection id is not the
-/// canonical subject-token encoding or the session id is not a random nonce.
+/// canonical subject-token encoding or either nonce is invalid.
 pub fn derive_live_data_subject(
     provider_connection_id: &str,
     consumer_connection_id: &str,
+    open_id: &str,
     session_id: &str,
 ) -> Result<String, ProtocolError> {
     validate_logical_identity(provider_connection_id, "providerConnectionId")?;
     validate_logical_identity(consumer_connection_id, "consumerConnectionId")?;
     let provider = subjects::encode_subject_token(provider_connection_id);
     let consumer = subjects::encode_subject_token(consumer_connection_id);
+    let open = parse_nonce(open_id, TokenKind::LiveOpen, ["openId"])?;
     let session = parse_nonce(session_id, TokenKind::LiveSession, ["sessionId"])?;
-    Ok(format!("live.v1.data.{provider}.{consumer}.{session}"))
+    Ok(format!(
+        "live.v1.data.{provider}.{consumer}.{open}.{session}"
+    ))
 }
 
 /// Derive the exact owner-directed control subject for one session.
@@ -1611,13 +1581,14 @@ pub fn validate_live_subject(subject: &str) -> Result<(), ProtocolError> {
         )
     };
     let tokens = subject.split('.').collect::<Vec<_>>();
-    if tokens.len() == 6
+    if tokens.len() == 7
         && tokens[0] == "live"
         && tokens[1] == "v1"
         && tokens[2] == "data"
         && is_canonical_token(tokens[3])
         && is_canonical_token(tokens[4])
-        && parse_nonce(tokens[5], TokenKind::LiveSession, ["sessionId"]).is_ok()
+        && parse_nonce(tokens[5], TokenKind::LiveOpen, ["openId"]).is_ok()
+        && parse_nonce(tokens[6], TokenKind::LiveSession, ["sessionId"]).is_ok()
     {
         return Ok(());
     }
@@ -1650,17 +1621,95 @@ pub fn validate_live_subject(subject: &str) -> Result<(), ProtocolError> {
     }
 }
 
-fn push_length_prefixed(bytes: &mut Vec<u8>, component: &[u8]) -> Result<(), ProtocolError> {
-    let length = u32::try_from(component.len()).map_err(|_| {
-        live_error(
-            LiveProtocolErrorCode::InvalidFormat,
-            ["proof"],
-            "proof component exceeds the unsigned 32-bit length-prefix range",
-        )
-    })?;
-    bytes.extend_from_slice(&length.to_be_bytes());
-    bytes.extend_from_slice(component);
-    Ok(())
+// Only callers requesting the transcript need to materialize it. Both paths
+// hash the same length prefixes and exact bytes in the same order.
+fn hash_live_server_proof(
+    context_digest: &str,
+    subject: &str,
+    raw_body: &[u8],
+    transcript: Option<&mut Vec<u8>>,
+) -> Result<[u8; 32], ProtocolError> {
+    let context = decode_base64url::<32>(
+        context_digest,
+        &["authorization-context"],
+        LiveProtocolErrorCode::InvalidFormat,
+    )?;
+    hash_live_server_bytes(&context, subject, raw_body, transcript)
+}
+
+/// Compute the same digest as [`build_live_server_proof_input`] directly
+/// from the binary authority digest carried by a compact DATA frame.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::Live`] if a component exceeds the length-prefix range.
+pub fn live_server_proof_digest_bytes(
+    context: &[u8; 32],
+    subject: &str,
+    raw_body: &[u8],
+) -> Result<[u8; 32], ProtocolError> {
+    hash_live_server_bytes(context, subject, raw_body, None)
+}
+
+/// Compute the digest a consumer signs for one credit.
+///
+/// The control subject binds the session. `signed` holds the tag, cumulative
+/// cursors and authority digest, so credit needs no nonce or timestamp.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::Live`] if a component exceeds the length-prefix range.
+pub fn live_credit_proof_digest(subject: &str, signed: &[u8]) -> Result<[u8; 32], ProtocolError> {
+    hash_length_prefixed(
+        &[
+            LIVE_CREDIT_PROOF_DOMAIN_V1.as_bytes(),
+            subject.as_bytes(),
+            signed,
+        ],
+        None,
+    )
+}
+
+fn hash_live_server_bytes(
+    context: &[u8; 32],
+    subject: &str,
+    raw_body: &[u8],
+    transcript: Option<&mut Vec<u8>>,
+) -> Result<[u8; 32], ProtocolError> {
+    hash_length_prefixed(
+        &[
+            LIVE_SERVER_PROOF_DOMAIN_V1.as_bytes(),
+            context,
+            subject.as_bytes(),
+            &sha256(raw_body),
+        ],
+        transcript,
+    )
+}
+
+fn hash_length_prefixed(
+    components: &[&[u8]],
+    mut transcript: Option<&mut Vec<u8>>,
+) -> Result<[u8; 32], ProtocolError> {
+    let mut digest = Sha256::new();
+    for component in components {
+        let length = u32::try_from(component.len())
+            .map_err(|_| {
+                live_error(
+                    LiveProtocolErrorCode::InvalidFormat,
+                    ["proof"],
+                    "proof component exceeds the unsigned 32-bit length-prefix range",
+                )
+            })?
+            .to_be_bytes();
+        digest.update(length);
+        digest.update(component);
+        if let Some(bytes) = &mut transcript {
+            bytes.extend_from_slice(&length);
+            bytes.extend_from_slice(component);
+        }
+    }
+    Ok(digest.finalize().into())
 }
 
 /// Canonical provider server-message proof input and digest.
@@ -1686,7 +1735,10 @@ impl LiveServerProofInput {
 
 /// One unpadded base64url Ed25519 provider server-message proof.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LiveServerProof(String);
+pub struct LiveServerProof {
+    encoded: String,
+    signature: Signature,
+}
 
 impl LiveServerProof {
     /// Parse and strictly validate an encoded provider proof.
@@ -1697,18 +1749,21 @@ impl LiveServerProof {
     /// Ed25519 signature.
     pub fn parse(encoded: impl Into<String>) -> Result<Self, ProtocolError> {
         let encoded = encoded.into();
-        decode_base64url::<64>(
+        let bytes = decode_base64url::<64>(
             &encoded,
             &["trellis-live-proof"],
             LiveProtocolErrorCode::InvalidSignature,
         )?;
-        Ok(Self(encoded))
+        Ok(Self {
+            encoded,
+            signature: Signature::from_bytes(&bytes),
+        })
     }
 
     /// Return the encoded proof.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.encoded
     }
 }
 
@@ -1725,17 +1780,9 @@ pub fn build_live_server_proof_input(
     subject: &str,
     raw_body: &[u8],
 ) -> Result<LiveServerProofInput, ProtocolError> {
-    let context_digest = decode_base64url::<32>(
-        context_digest,
-        &["authorization-context"],
-        LiveProtocolErrorCode::InvalidFormat,
-    )?;
-    let mut bytes = Vec::new();
-    push_length_prefixed(&mut bytes, LIVE_SERVER_PROOF_DOMAIN_V1.as_bytes())?;
-    push_length_prefixed(&mut bytes, &context_digest)?;
-    push_length_prefixed(&mut bytes, subject.as_bytes())?;
-    push_length_prefixed(&mut bytes, &sha256(raw_body))?;
-    let digest = sha256(&bytes);
+    let mut bytes =
+        Vec::with_capacity(4 * 4 + LIVE_SERVER_PROOF_DOMAIN_V1.len() + subject.len() + 64);
+    let digest = hash_live_server_proof(context_digest, subject, raw_body, Some(&mut bytes))?;
     Ok(LiveServerProofInput { bytes, digest })
 }
 
@@ -1751,10 +1798,12 @@ pub fn sign_live_server_proof(
     raw_body: &[u8],
     provider_key: &SigningKey,
 ) -> Result<LiveServerProof, ProtocolError> {
-    let input = build_live_server_proof_input(context_digest, subject, raw_body)?;
-    Ok(LiveServerProof(
-        URL_SAFE_NO_PAD.encode(provider_key.sign(input.digest()).to_bytes()),
-    ))
+    let digest = hash_live_server_proof(context_digest, subject, raw_body, None)?;
+    let signature = provider_key.sign(&digest);
+    Ok(LiveServerProof {
+        encoded: URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+        signature,
+    })
 }
 
 /// Verify one provider-origin message against the pinned provider key.
@@ -1770,14 +1819,9 @@ pub fn verify_live_server_proof(
     raw_body: &[u8],
     provider_key: &VerifyingKey,
 ) -> Result<(), ProtocolError> {
-    let input = build_live_server_proof_input(context_digest, subject, raw_body)?;
-    let proof_bytes = decode_base64url::<64>(
-        proof.as_str(),
-        &["trellis-live-proof"],
-        LiveProtocolErrorCode::InvalidSignature,
-    )?;
+    let digest = hash_live_server_proof(context_digest, subject, raw_body, None)?;
     provider_key
-        .verify_strict(input.digest(), &Signature::from_bytes(&proof_bytes))
+        .verify_strict(&digest, &proof.signature)
         .map_err(|_| {
             live_error(
                 LiveProtocolErrorCode::InvalidSignature,
@@ -1826,8 +1870,8 @@ pub fn live_server_proof_digest(
     subject: &str,
     raw_body: &[u8],
 ) -> Result<String, ProtocolError> {
-    let input = build_live_server_proof_input(context_digest, subject, raw_body)?;
-    Ok(URL_SAFE_NO_PAD.encode(input.digest()))
+    let digest = hash_live_server_proof(context_digest, subject, raw_body, None)?;
+    Ok(URL_SAFE_NO_PAD.encode(digest))
 }
 
 /// Inputs identifying one logical open attempt for duplicate detection.
@@ -1913,9 +1957,7 @@ pub fn logical_open_hash(identity: &LogicalOpenIdentity) -> Result<String, Proto
 /// as canonical JSON.
 pub fn logical_control_hash(control: &LiveControl) -> Result<String, ProtocolError> {
     let value = match control {
-        LiveControl::Activate(body) => serde_json::to_value(body)?,
         LiveControl::Pulse(body) => serde_json::to_value(body)?,
-        LiveControl::Ack(body) => serde_json::to_value(body)?,
         LiveControl::Close(body) => serde_json::to_value(body)?,
         LiveControl::EndAck(body) => serde_json::to_value(body)?,
     };
@@ -1981,14 +2023,15 @@ mod tests {
 
     #[test]
     fn subject_derivation_matches_the_wire_grammar() {
+        let open = nonce(TokenKind::LiveOpen, 2);
         let session = nonce(TokenKind::LiveSession, 3);
         let provider = "01JYPROVIDER0000000000000";
         let consumer = "01JYCONSUMER0000000000000";
         let provider_token = encode_subject_token(provider);
         let consumer_token = encode_subject_token(consumer);
         assert_eq!(
-            derive_live_data_subject(provider, consumer, &session).unwrap(),
-            format!("live.v1.data.{provider_token}.{consumer_token}.{session}")
+            derive_live_data_subject(provider, consumer, &open, &session).unwrap(),
+            format!("live.v1.data.{provider_token}.{consumer_token}.{open}.{session}")
         );
         let base = crate::derive_live_subject("trellis.health@v1", "Watch").unwrap();
         assert_eq!(
@@ -1999,7 +2042,7 @@ mod tests {
             derive_live_observe_wildcard_subject(&base, provider).unwrap(),
             format!("{base}.observe.{provider_token}.*")
         );
-        assert!(derive_live_data_subject("", consumer, &session).is_err());
+        assert!(derive_live_data_subject("", consumer, &open, &session).is_err());
         validate_live_subject(&derive_live_observe_subject(&base, provider, &session).unwrap())
             .unwrap();
         let operation = crate::derive_operation_subject("acme.documents@v2", "Work").unwrap();
@@ -2010,12 +2053,18 @@ mod tests {
 
     #[test]
     fn live_subject_validation_accepts_only_canonical_routes() {
+        let open = nonce(TokenKind::LiveOpen, 2);
         let session = nonce(TokenKind::LiveSession, 4);
         let provider_token = encode_subject_token("provider-connection");
         let consumer_token = encode_subject_token("consumer-connection");
         assert!(validate_live_subject(
-            &derive_live_data_subject("provider-connection", "consumer-connection", &session)
-                .unwrap()
+            &derive_live_data_subject(
+                "provider-connection",
+                "consumer-connection",
+                &open,
+                &session
+            )
+            .unwrap()
         )
         .is_ok());
         let base = "operation.v1.YXBpQHYx.ZGVwLTAx.Refund.Start";
@@ -2026,7 +2075,7 @@ mod tests {
         assert!(validate_live_subject("live.v1.data.*.consumer.session").is_err());
         assert!(validate_live_subject("events.v1.X.Y").is_err());
         assert!(validate_live_subject(&format!(
-            "live.v1.data.{provider_token}.{consumer_token}.short"
+            "live.v1.data.{provider_token}.{consumer_token}.{session}.{open}"
         ))
         .is_err());
     }
@@ -2129,13 +2178,14 @@ mod tests {
     #[test]
     fn control_parsing_is_strict_and_ordered() {
         let session = nonce(TokenKind::LiveSession, 5);
+        let challenge = nonce(TokenKind::LiveChallenge, 5);
         let body = format!(
-            r#"{{"format":"{LIVE_VERSION}","type":"control","sessionId":"{session}","controlSeq":"2","action":"ack","receivedSeq":"4","consumedSeq":"4"}}"#
+            r#"{{"format":"{LIVE_VERSION}","type":"control","sessionId":"{session}","controlSeq":"2","action":"pulse","challengeId":"{challenge}","receivedSeq":"4","consumedSeq":"4"}}"#
         );
         let control = parse_live_control(body.as_bytes()).unwrap();
         assert_eq!(control.control_seq(), U64s::new(2));
         assert_eq!(control.received_seq(), Some(U64s::new(4)));
-        assert_eq!(control.action(), "ack");
+        assert_eq!(control.action(), "pulse");
 
         for invalid in [
             body.replace("\"2\"", "\"02\""),
@@ -2143,7 +2193,7 @@ mod tests {
             body.replace("\"4\",\"consumedSeq\":\"4\"", "\"4\",\"consumedSeq\":\"5\""),
             body.replace("trellis.live.v1", "trellis.live.v2"),
             format!("{body},\"extra\":true"),
-            body.replace("\"ack\"", "\"unknown\""),
+            body.replace("\"pulse\"", "\"unknown\""),
         ] {
             assert!(parse_live_control(invalid.as_bytes()).is_err(), "{invalid}");
         }
@@ -2268,17 +2318,19 @@ mod tests {
     }
 
     #[test]
-    fn logical_control_hash_distinguishes_body_not_transport_metadata() {
-        let session = nonce(TokenKind::LiveSession, 7);
-        let body = format!(
-            r#"{{"format":"{LIVE_VERSION}","type":"control","sessionId":"{session}","controlSeq":"1","action":"activate","receivedSeq":"0","consumedSeq":"0"}}"#
-        );
-        let first = parse_live_control(body.as_bytes()).unwrap();
-        let second = parse_live_control(body.as_bytes()).unwrap();
-        assert_eq!(
-            logical_control_hash(&first).unwrap(),
-            logical_control_hash(&second).unwrap()
-        );
+    fn pulse_replay_identity_binds_the_challenge() {
+        let mut pulse = serde_json::json!({
+            "format": LIVE_VERSION, "type": "control", "action": "pulse",
+            "sessionId": nonce(TokenKind::LiveSession, 7), "controlSeq": "1",
+            "challengeId": nonce(TokenKind::LiveChallenge, 8),
+            "receivedSeq": "0", "consumedSeq": "0",
+        });
+        let hash =
+            |body: Vec<u8>| logical_control_hash(&parse_live_control(&body).unwrap()).unwrap();
+        let original = hash(serde_json::to_vec(&pulse).unwrap());
+        assert_eq!(original, hash(serde_json::to_vec_pretty(&pulse).unwrap()));
+        pulse["challengeId"] = nonce(TokenKind::LiveChallenge, 9).into();
+        assert_ne!(original, hash(serde_json::to_vec(&pulse).unwrap()));
     }
 
     #[test]

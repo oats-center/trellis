@@ -623,7 +623,16 @@ export async function requestMessage<TA extends RuntimeApi, TRequests>(
             expire();
             return;
           }
-          nc.publish(args.subject, args.payload, { headers, reply });
+          if (ctx.transport.isClosed()) {
+            response.reject(
+              new Error("connection closed before RPC publication"),
+            );
+            return;
+          }
+          nc.publish(args.subject, authHeaders.payloadBytes, {
+            headers,
+            reply,
+          });
         };
         const abort = () => {
           waitFailure = {
@@ -719,6 +728,11 @@ export async function requestMessage<TA extends RuntimeApi, TRequests>(
           )
             response.reject(error);
         });
+        // A logical close can precede the subscription's physical drain by
+        // a full request deadline. Settle now and detach on every exit.
+        const stopClosing = ctx.transport.subscribeClose?.(() =>
+          response.reject(new Error("connection closed before RPC response")),
+        );
         const timer = setTimeout(expire, Math.max(1, deadlineMs - Date.now()));
         args.signal?.addEventListener("abort", abort, { once: true });
         try {
@@ -734,6 +748,7 @@ export async function requestMessage<TA extends RuntimeApi, TRequests>(
           clearTimeout(resend);
           args.signal?.removeEventListener("abort", abort);
           stopWatching();
+          stopClosing?.();
           subscription.unsubscribe();
         }
       });
