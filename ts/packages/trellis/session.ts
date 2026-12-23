@@ -418,9 +418,11 @@ export class Trellis<
     this.#inboxPrefix = inboxPrefix;
     this.api = (api ?? EMPTY_TRELLIS_API) as TA;
     this.#log = (opts?.log ?? logger).child({ lib: "trellis" });
+    // Internal service requests can run before a connection handle exists.
+    const kind = opts?.connection?.status.kind;
     this.timeout =
       opts?.timeout ??
-      (opts?.connection?.status.kind === "service" ? 5_000 : 30_000);
+      (kind === "client" || kind === "device" ? 30_000 : 5_000);
     this.stream = opts?.stream ?? "trellis";
     this.contractId = opts?.contractId;
     this.contractDigest = opts?.contractDigest;

@@ -8,6 +8,7 @@ import {
   NativeOAuthClient,
   MemoryNativeOAuthCustody,
 } from "../native.ts";
+import { TransportError } from "../errors/TransportError.ts";
 import { LiveStreamError } from "../live/types.ts";
 import type { OperationRefData } from "../operations.ts";
 
@@ -122,7 +123,24 @@ try {
     assert(error instanceof LiveStreamError);
   }
   assert.equal((await live.closed).isComplete(), false);
-  assert(isErr(await caller.echo({ value: "revoked" }).take()));
+  // Revoking a required grant can leave the caller waiting for readmission.
+  // Bound that probe separately from the upload and live session.
+  const denied = await caller
+    .echo({ value: "revoked" }, { timeout: 5_000 })
+    .take();
+  assert(isErr(denied));
+  assert(denied.error instanceof TransportError);
+  if (denied.error.code === "trellis.request.timeout") {
+    // A lost reply would leave execution uncertain. The caller must be
+    // waiting for authorization or a connection before it can send.
+    const { timeoutPhase } = denied.error.getContext();
+    assert(timeoutPhase === "authority" || timeoutPhase === "transport");
+  } else {
+    assert(
+      denied.error.code === "trellis.request.denied" ||
+        denied.error.code === "trellis.request.closed",
+    );
+  }
   await live.close();
   console.log(JSON.stringify({ stage: "complete" }));
 } finally {
