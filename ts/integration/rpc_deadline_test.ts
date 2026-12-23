@@ -40,6 +40,8 @@ test("a request whose deadline passes before it is sent is never sent", async ()
             String(outcome.error),
           );
           assert.equal(outcome.error.code, "trellis.request.timeout");
+          assert.equal(outcome.error.getContext().timeoutSource, "client");
+          return outcome.error.getContext();
         };
 
         // With no provider the broker answers no-responders and the request is
@@ -66,7 +68,6 @@ test("a request whose deadline passes before it is sent is never sent", async ()
         const received: string[] = [];
         await service.handleEcho(async ({ input }) => {
           received.push(input.value);
-          if (input.value === "delayed") await delay(3_200);
           return Result.ok(input);
         });
         assert.deepEqual(await client.echo({ value: "ready" }).orThrow(), {
@@ -91,11 +92,36 @@ test("a request whose deadline passes before it is sent is never sent", async ()
           { received, sentAfterDeadline: echoesSent() - sentBeforeStall - 2 },
           { received: ["ready", "normal"], sentAfterDeadline: 0 },
         );
-        // A slow downstream call can outlive the explicit three-second
-        // deadline above while fitting within the default session budget.
-        assert.deepEqual(await client.echo({ value: "delayed" }).orThrow(), {
-          value: "delayed",
-        });
+        // Delay actual signed replies in transit. A slow connection can take
+        // longer than five seconds even when the provider responds immediately.
+        const slow = gate.armResponseHold(ECHO);
+        const delayed = client.echo({ value: "delayed" });
+        try {
+          assert.equal(
+            (
+              await Promise.race([
+                slow.held,
+                Promise.resolve(delayed).then(() => undefined),
+              ])
+            )?.requestSubject,
+            ECHO,
+          );
+          await delay(5_500);
+        } finally {
+          await slow.release();
+        }
+        assert.deepEqual(await delayed.orThrow(), { value: "delayed" });
+
+        const withheld = gate.armResponseHold(ECHO);
+        try {
+          const short = client.echo({ value: "short" }, { timeout: 1_000 });
+          const context = assertTimedOut(await short);
+          assert.equal(context.timeoutPhase, "reply");
+          assert.equal(context.timeoutMs, 1_000);
+          assert.equal(received.filter((value) => value === "short").length, 1);
+        } finally {
+          await withheld.release();
+        }
       } finally {
         await client.connection.close();
         await stopService?.();

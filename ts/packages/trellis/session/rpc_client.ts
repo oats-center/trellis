@@ -388,7 +388,10 @@ export async function acquireRequestTransport<TA extends RuntimeApi, TRequests>(
                 : "trellis.request.timeout",
               message: args.signal?.aborted
                 ? "The request was cancelled."
-                : "The request timed out waiting for verified authority.",
+                : "The client timed out waiting for verified authority before sending the request.",
+              context: args.signal?.aborted
+                ? undefined
+                : { timeoutPhase: "authority" },
               hint: "Wait for verified authority before making another request.",
               method: args.method,
               subject: args.subject,
@@ -531,9 +534,9 @@ export async function requestMessage<TA extends RuntimeApi, TRequests>(
           return err(
             requestFailedTransportError({
               code: "trellis.request.timeout",
-              message:
-                "The request was not sent: its deadline passed before it was signed.",
-              hint: "Send it again, or allow a longer timeout.",
+              message: `The client timed out after ${args.timeout} ms before signing the request. It was not sent.`,
+              hint: "Check your connection and try again, or allow a longer timeout.",
+              context: { timeoutPhase: "signing", timeoutMs: args.timeout },
               method: args.method,
               subject: args.subject,
             }),
@@ -767,8 +770,15 @@ export async function requestMessage<TA extends RuntimeApi, TRequests>(
             message:
               waitFailure.kind === "cancelled"
                 ? "The request wait was cancelled."
-                : "The request deadline elapsed.",
-            hint: "Stopping the wait does not undo work already accepted by the service.",
+                : `The client timed out after ${args.timeout} ms waiting for a verified reply. The request may still complete.`,
+            hint:
+              waitFailure.kind === "cancelled"
+                ? "Stopping the wait does not undo work already accepted by the service."
+                : "Check your connection and confirm the outcome before retrying.",
+            context:
+              waitFailure.kind === "timeout"
+                ? { timeoutPhase: "reply", timeoutMs: args.timeout }
+                : undefined,
             cause,
             method: args.method,
             subject: args.subject,
