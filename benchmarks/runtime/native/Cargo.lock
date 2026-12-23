@@ -2728,7 +2728,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-rs"
-version = "0.105.4"
+version = "0.105.5"
 dependencies = [
  "async-nats",
  "base64 0.23.1",

@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.105.5] - 2026-12-23
+
 ### Fixed
 
 - TypeScript RPC providers unsubscribe when a retiring connection cannot finish draining or can no longer accept requests. A lost broker acknowledgement no longer holds shutdown open. [#305](https://github.com/oats-center/trellis/issues/305)
