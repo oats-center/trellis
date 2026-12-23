@@ -252,7 +252,9 @@ job_build_upgrade_clients() (
   mkdir -p "$temp" "$dest/previous"
   work="$(mktemp -d "$temp/upgrade-client.XXXXXXXX")"
   trap 'rm -rf "$work"' EXIT
-  git archive "$revision" | tar -xf - -C "$work"
+  # The archived built-in contracts crate embeds CARGO_MANIFEST_DIR. Extract
+  # with fresh mtimes so Cargo never reuses a path to a deleted client tree.
+  git archive "$revision" | tar -xmf - -C "$work"
   cp integration/fixtures/testkit/tests/{upgrade,installation_move,service_move}.rs "$work/integration/fixtures/testkit/tests/"
   cp integration/fixtures/testkit/tests/support/previous_release.rs "$work/integration/fixtures/testkit/tests/support/"
   (
