@@ -1462,10 +1462,15 @@ jobs:
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          # `latest` follows the newest prerelease until a stable release exists.
-          stable="$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
-            --limit 1 --json tagName --jq length)"
-          if [[ "$tag" != *-* || "$stable" == 0 ]]; then latest=true; else latest=false; fi
+          # Publication order differs from version order on maintenance lines.
+          stable="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+            sort -V | tail -n 1)"
+          latest=false
+          if [[ -z "$stable" ]] || { [[ "$tag" != *-* ]] &&
+            [[ "$(printf '%s\n' "$stable" "$tag" | sort -V | tail -n 1)" == "$tag" ]]; }; then
+            latest=true
+          fi
           echo "latest=$latest" >> "$GITHUB_OUTPUT"
 
       - name: Set up Rust
@@ -1780,6 +1785,7 @@ jobs:
       contents: read
       id-token: write
     env:
+      RELEASE_TAG: ${{ needs.release-metadata.outputs.tag }}
       LATEST: ${{ needs.release-metadata.outputs.latest }}
     steps:
       - name: Set up Node
@@ -1802,7 +1808,13 @@ jobs:
         run: |
           set -euo pipefail
           npm_tag=latest
-          if [[ "$LATEST" != true ]]; then npm_tag=rc; fi
+          if [[ "$LATEST" != true ]]; then
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              npm_tag=rc
+            else
+              npm_tag="maintenance-${RELEASE_TAG%.*}"
+            fi
+          fi
           missing=()
           for entry in $(jq -r '.[] | @base64' packages.json); do
             field() { base64 -d <<<"$entry" | jq -r ".$1"; }
@@ -1905,7 +1917,7 @@ jobs:
           if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true ]; then
             flags=()
             # GitHub never marks a prerelease as latest.
-            if [[ "$RELEASE_TAG" != *-* ]]; then flags+=(--latest); fi
+            if [[ "$RELEASE_TAG" != *-* ]]; then flags+=(--latest="$LATEST"); fi
             gh release edit "$RELEASE_TAG" --draft=false "${flags[@]}"
           fi
           tagged="$(git ls-remote "https://github.com/$GH_REPO" "refs/tags/$RELEASE_TAG" | cut -f1)"

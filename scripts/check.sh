@@ -309,13 +309,18 @@ job_browser() {
 }
 
 # Each public crate's Rust API must fit its version bump against the latest
-# stable release on crates.io; a release candidate is never the baseline.
+# stable release no newer than the candidate, even for a maintenance patch.
 job_rust_packages() {
-  local crate baseline
+  local crate baseline ceiling
+  ceiling="$(native_version)"
+  ceiling="${ceiling%%-*}"
   for crate in trellis-protocol trellis-models trellis-rs trellis-testkit; do
     baseline="$(curl -fsSL -A "trellis-check (https://github.com/oats-center/trellis)" \
       "https://crates.io/api/v1/crates/$crate/versions" |
-      jq -r '[.versions[] | select(.yanked | not) | .num | select(contains("-") | not)][0] // empty')"
+      jq -r --arg ceiling "$ceiling" '
+        def parts: split(".") | map(tonumber);
+        [.versions[] | select(.yanked | not) | .num | select(contains("-") | not)
+          | select(parts <= ($ceiling | parts))] | max_by(parts) // empty')"
     if [[ -z "$baseline" ]]; then
       echo "$crate has no stable release to compare against"
       continue

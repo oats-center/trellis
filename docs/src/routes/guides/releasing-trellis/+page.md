@@ -212,7 +212,7 @@ The container builds the CLI and server with Cargo's development profile on ordi
 
 Pull requests whose head branch lives outside this repository (forks) run every job on GitHub-hosted runners, so their code never runs on the self-hosted machines. That is the trust boundary for the persistent caches: the self-hosted `target/` directories, `TRELLIS_CI_TARGET_ROOT`, the Docker build cache `build` uses for the release executables, the Playwright browsers and the installed Cargo tools are written only by code from people with write access (pushes, manual runs, and pull requests from this repository's own branches), and release runs read them. A fork's GitHub-hosted jobs use the Actions cache, whose entries GitHub scopes to the pull request, so `main` and release runs never restore them. Keep anything that runs code no writer has reviewed (a bot opening pull requests from a branch of this repository, for example) on GitHub-hosted runners too. Image builds and publication run on GitHub-hosted runners, which download faster. Each runner keeps its own `target/` unless its environment sets `TRELLIS_CI_TARGET_ROOT` (for example in the runner's `.env` file) to a directory every runner on that host can write. Runners in separate containers need that directory mounted into each container at the same path; then each compile job links `target/` to `$TRELLIS_CI_TARGET_ROOT/<job>`, so a host warms once for all its runners, and Cargo's lock serializes two runners building the same job at once. These directories grow over time; delete them to reclaim disk.
 
-The `Deploy Site to GitHub Pages` workflow deploys on every push to `main`. The Pipeline's `docs` job checks and builds the same site (`npm run check` and `npm run build` in the `@trellis/docs` workspace) on every push and on each pull request that touches `docs/`, `design/` or the root npm manifests. A pull request that changes only Markdown, design docs or `docs/static/` skips the build and test graph; site code under `docs/src` (Svelte, TypeScript, configuration) runs the whole graph. The site root shows the newest stable release and `/current/` shows `main`; until the first stable release exists, the root shows the newest prerelease. After a release publishes, `publish-docs` starts that workflow so the root moves to the new release; it does so for stable releases, and for prereleases only while no stable release exists. The workflow installs each worktree's locked APIs from source before building the released and current guide and Console sites.
+The `Deploy Site to GitHub Pages` workflow deploys on every push to `main`. The Pipeline's `docs` job checks and builds the same site (`npm run check` and `npm run build` in the `@trellis/docs` workspace) on every push and on each pull request that touches `docs/`, `design/` or the root npm manifests. A pull request that changes only Markdown, design docs or `docs/static/` skips the build and test graph; site code under `docs/src` (Svelte, TypeScript, configuration) runs the whole graph. The site root shows the newest stable release and `/current/` shows `main`; until the first stable release exists, the root shows the newest prerelease. After a release publishes, `publish-docs` starts that workflow so the root moves to the new release; it does so when the release advances `latest`. The workflow installs each worktree's locked APIs from source before building the released and current guide and Console sites.
 
 The npm publish set is:
 
@@ -254,8 +254,8 @@ prepare` compares each with what was published and moves a changed one to the
 release's version, along with everything that depends on it (see
 [Component versions](#component-versions)). The pipeline runs
 `cargo-semver-checks` for each public crate against its latest stable crates.io
-release, never against an earlier prerelease of the same line: an
-`0.100.0-rc.N` must be a semver-valid successor of the latest stable release.
+release no newer than the candidate. A maintenance patch therefore compares
+against its own release line even after a newer minor release.
 Server/compiler/bootstrap implementation crates are private and non-publishable.
 
 `publish-crates` restores `check-generated` from the same run. Pipeline
@@ -466,7 +466,7 @@ version that already exists with different content, and it runs before any
 crate is published.
 
 `cargo-semver-checks` in the pipeline confirms the Rust public API against the
-latest stable release. A model snapshot change that alters generated Rust types
+latest stable release no newer than the candidate. A model snapshot change that alters generated Rust types
 is breaking for the clients bound to them, so a stable release carrying one
 needs an incompatible bump (`0.MINOR` before 1.0, `MAJOR` after):
 
@@ -673,7 +673,9 @@ git push origin HEAD:refs/heads/release/$RELEASE_TAG
 
 For example, `RELEASE_TAG=v0.100.0-rc.1` pushes `release/v0.100.0-rc.1`.
 
-Wait for the release run's **Acceptance gate** to succeed, then push that same commit to `main`. A push to `main` does not start another Pipeline. To verify a ref without publishing, use `gh workflow run release.yml --ref main -f runtime_profile=release` or `cargo xtask release pretag-check --tag "$RELEASE_TAG" --ref main`. The latter watches the run returned by GitHub. The tag identifies the intended release, while the selected ref supplies the source and versions.
+For a maintenance patch, start from the last released branch on that line. When a newer stable version exists, the patch publishes to npm under `maintenance-vX.Y` and keeps the current GitHub, npm and image defaults. After acceptance, port only the fixes to `main`.
+
+For a release from `main`, wait for the release run's **Acceptance gate** to succeed, then push that same commit to `main`. A push to `main` does not start another Pipeline. To verify a ref without publishing, use `gh workflow run release.yml --ref main -f runtime_profile=release` or `cargo xtask release pretag-check --tag "$RELEASE_TAG" --ref main`. The latter watches the run returned by GitHub. The tag identifies the intended release, while the selected ref supplies the source and versions.
 
 ```sh
 git push origin HEAD:main
@@ -693,7 +695,7 @@ and the `rc` and `latest` channels move last.
 - `publish-crates` publishes the crates as described above
 - `publish-images` pushes each verified image archive, digest preserved, under the version's own tags (`$RELEASE_TAG` and `sha-<commit>`) and requires the registry to report the recorded digest
 - `publish-npm` publishes the verified tarballs once the crates and images are published
-- `publish-release` points the `rc` and `latest` image tags at the verified digests (unless a newer release has already pushed its versioned images, so retrying an older release never moves them back, even after a newer release failed partway; releases promote one at a time, so two can't interleave), then publishes the draft release, which creates the tag on the verified commit and, for a stable release, marks it latest
+- `publish-release` points the `rc` and `latest` image tags at the verified digests (unless a newer release has already pushed its versioned images, so retrying an older release never moves them back, even after a newer release failed partway; releases promote one at a time, so two can't interleave), then publishes the draft release, which creates the tag on the verified commit and marks it latest if it is the newest stable version
 - `publish-docs` deploys the docs site when the release is `latest`
 
 npm trusted publishing authorizes `npm publish` but not `npm dist-tag`, so an
