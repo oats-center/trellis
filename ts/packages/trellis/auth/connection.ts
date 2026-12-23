@@ -45,6 +45,7 @@ export type ProvisionedConnectionOptions = {
   /** Sentinel user JWT from the installation's metadata. */
   natsSentinel: string;
   seed: string;
+  /** Timeout in milliseconds. Device requests default to 30 seconds. */
   timeout?: number;
   signal?: AbortSignal;
 };
@@ -59,7 +60,7 @@ const TRANSPORT_PING_INTERVAL_MS = 25_000;
 /** Missed keepalive pings before nats.js emits staleConnection and closes the generation. */
 const TRANSPORT_MAX_PING_OUT = 2;
 /** Bounded RTT probe timeout when a suspended browser tab or network wakes up. */
-const WAKE_LIVENESS_PROBE_TIMEOUT_MS = 3_000;
+const WAKE_LIVENESS_PROBE_TIMEOUT_MS = 15_000;
 /** Authority remaining-lifetime threshold on tab wake that triggers an immediate renewal. */
 const WAKE_RENEWAL_LEAD_SECONDS = 75;
 

@@ -87,6 +87,9 @@ export function requestFailedTransportError(args: {
     context: {
       subject: args.subject,
       ...(args.method === undefined ? {} : { method: args.method }),
+      ...(args.code === "trellis.request.timeout"
+        ? { timeoutSource: "client" }
+        : {}),
       ...(args.context ?? {}),
     },
   });
@@ -211,6 +214,9 @@ export function mapTransportAcquireFailure(args: {
           ? {}
           : { requiredCapabilities: args.callerCapabilities }),
         generationCode: cause.code,
+        ...(cause.code === "trellis.transport.timeout"
+          ? { timeoutPhase: "transport" }
+          : {}),
       },
     });
   }

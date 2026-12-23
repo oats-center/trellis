@@ -8,6 +8,10 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- TypeScript apps and devices now wait up to 30 seconds by default for requests on slow connections. Client timeouts identify which step expired. Explicit deadlines still apply, and a late reply can mean the service has already acted.
+
 ### Fixed
 
 - TypeScript RPC providers unsubscribe when a retiring connection cannot finish draining or can no longer accept requests. A lost broker acknowledgement no longer holds shutdown open. [#305](https://github.com/oats-center/trellis/issues/305)

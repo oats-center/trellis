@@ -418,7 +418,9 @@ export class Trellis<
     this.#inboxPrefix = inboxPrefix;
     this.api = (api ?? EMPTY_TRELLIS_API) as TA;
     this.#log = (opts?.log ?? logger).child({ lib: "trellis" });
-    this.timeout = opts?.timeout ?? 5000;
+    this.timeout =
+      opts?.timeout ??
+      (opts?.connection?.status.kind === "service" ? 5_000 : 30_000);
     this.stream = opts?.stream ?? "trellis";
     this.contractId = opts?.contractId;
     this.contractDigest = opts?.contractDigest;

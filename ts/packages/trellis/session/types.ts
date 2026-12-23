@@ -159,7 +159,8 @@ export type TrellisOpts<TA extends RuntimeApi> = {
 
 /** Bounds the caller's request wait, not work already accepted by a service. */
 export type RequestOpts = {
-  /** Request deadline in milliseconds; expiry returns trellis.request.timeout. */
+  /** Overrides the connection deadline in milliseconds. On local expiry,
+   * trellis.request.timeout carries timeoutSource "client" and timeoutPhase in getContext(). */
   timeout?: number;
   /** Cancels the wait with trellis.request.cancelled, including after publication. */
   signal?: AbortSignal;

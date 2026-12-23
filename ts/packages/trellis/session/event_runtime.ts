@@ -331,10 +331,10 @@ function dispatch<TA extends RuntimeApi, TRequests>(
           const error = requestFailedTransportError({
             code: "trellis.request.timeout",
             message:
-              "The event was not published: its deadline passed before it was signed.",
+              "The client timed out before signing the event. It was not published.",
             hint: "Publish it again, or allow a longer timeout.",
             subject: event.subject,
-            context: { event: event.event },
+            context: { event: event.event, timeoutPhase: "signing" },
           });
           recordRuntimeError(error, {
             surface: "event",

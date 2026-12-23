@@ -2579,9 +2579,9 @@ export function rateLimitRetryDelayMs(
 function transportTimeoutError(cause?: unknown): TransportError {
   return new TransportError({
     code: "trellis.transport.timeout",
-    message:
-      "The Trellis runtime did not establish the required transport authority in time.",
-    hint: "Retry the operation. If it keeps failing, check Trellis runtime health.",
+    message: "The client timed out waiting for a verified Trellis connection.",
+    hint: "Check your connection and try again once it reconnects.",
+    context: { timeoutSource: "client", timeoutPhase: "transport" },
     ...(cause !== undefined ? { cause } : {}),
   });
 }

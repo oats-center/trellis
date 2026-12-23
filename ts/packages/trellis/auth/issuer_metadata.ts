@@ -1,4 +1,5 @@
 import { createInbox, type NatsConnection } from "@nats-io/nats-core";
+import { TransportError } from "../errors/TransportError.ts";
 import {
   issuerMetadataSubjectWasm,
   verifyIssuerMetadataWasm,
@@ -79,9 +80,22 @@ export async function requestIssuerMetadata(options: {
   let ordered = Promise.resolve();
   const abort = () =>
     pending.reject(new Error("issuer metadata request cancelled"));
+  const timeoutMs = options.timeoutMs ?? 30_000;
   const timer = setTimeout(
-    () => pending.reject(new Error("issuer metadata unavailable")),
-    options.timeoutMs ?? 3000,
+    () =>
+      pending.reject(
+        new TransportError({
+          code: "trellis.transport.timeout",
+          message: `The client timed out after ${timeoutMs} ms waiting for verified issuer metadata.`,
+          hint: "Check your connection and try again.",
+          context: {
+            timeoutSource: "client",
+            timeoutPhase: "issuer_metadata",
+            timeoutMs,
+          },
+        }),
+      ),
+    timeoutMs,
   );
   options.signal?.addEventListener("abort", abort, { once: true });
   try {
