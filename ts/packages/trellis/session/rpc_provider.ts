@@ -1,4 +1,5 @@
 import {
+  deadline,
   headers as natsHeaders,
   type Msg,
   type NatsConnection,
@@ -321,10 +322,7 @@ export async function installProviderIngress<TA extends RuntimeApi, TRequests>(
       }
     }
     for (const registration of ctx.rpcRegistrations.values()) {
-      ingress.retireFns.push({
-        owner: "rpc",
-        ...installRpcIngress(ctx, ingress, registration),
-      });
+      ingress.retireFns.push(installRpcIngress(ctx, ingress, registration));
     }
     if (!reinstateGeneric) {
       for (const registration of ctx.liveRegistrations.values()) {
@@ -525,18 +523,9 @@ async function releaseDetached<TA extends RuntimeApi, TRequests>(
 
 function installRpcIngress<TA extends RuntimeApi, TRequests>(
   ctx: SessionContext<TA, TRequests>,
-  ingress: {
-    id: number;
-    nc: NatsConnection;
-    lease?: () => TransportLease;
-    retireFns: Array<{
-      intakeId?: string;
-      drain: () => Promise<void>;
-      done: Promise<void>;
-    }>;
-  },
+  ingress: ProviderIngress,
   registration: RpcRegistration<TA, TRequests>,
-): { drain: () => Promise<void>; done: Promise<void> } {
+): ProviderIngress["retireFns"][number] {
   const sub = ingress.nc.subscribe(registration.subject, {
     queue: routeQueueGroup(registration.subject),
   });
@@ -555,7 +544,20 @@ function installRpcIngress<TA extends RuntimeApi, TRequests>(
     () => completion.resolve(),
   );
   return {
-    drain: () => sub.drain().catch(() => undefined),
+    owner: "rpc",
+    drain: async () => {
+      try {
+        // Bound the broker flush, never the handler already holding a lease.
+        await deadline(sub.drain(), 2_000);
+      } catch (error) {
+        if (sub.isClosed()) return;
+        sub.unsubscribe();
+        ctx.log.warn(
+          { error, method: registration.method, generation: ingress.id },
+          "RPC drain failed, unsubscribed from the retiring transport",
+        );
+      }
+    },
     done: completion.promise,
   };
 }
@@ -574,9 +576,14 @@ function runRpcIntake<TA extends RuntimeApi, TRequests>(
       if (leaseFactory) {
         try {
           lease = leaseFactory();
-        } catch {
-          // The generation is no longer admitted; never execute unpinned.
-          continue;
+        } catch (error) {
+          // A lost generation must leave the queue group immediately.
+          sub.unsubscribe();
+          ctx.log.warn(
+            { error, method },
+            "Stopped RPC intake on a lost transport",
+          );
+          break;
         }
       }
       try {

@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { deadline } from "@nats-io/nats-core";
 import { Result } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
-import { participants } from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
+import {
+  apis,
+  participants,
+} from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
 import { withTrellisRuntime } from "./_support/runtime.ts";
 
 test("an RPC mount rejects when the broker never confirms its subscription", async () => {
@@ -49,6 +53,52 @@ test("an RPC mount rejects when the broker never confirms its subscription", asy
         runtime.restoreNativeTransport();
         await service.stop();
         await serviceExit;
+      }
+    },
+    { interruptibleNativeProxy: true },
+  );
+});
+
+test("RPC provider shutdown finishes when the broker drain acknowledgement is lost", async () => {
+  await withTrellisRuntime(
+    async (runtime) => {
+      const contract = participants.EchoProvider.participant;
+      const identity = await runtime.registerService({
+        name: "drain-provider",
+        contract,
+      });
+      const service = await TrellisService.connect({
+        trellisUrl: runtime.trellisUrl,
+        participant: contract,
+        seed: identity.seed,
+      }).orThrow();
+      const exit = service.wait();
+      const gate = runtime.nativeTransportGate();
+      let hold: ReturnType<typeof gate.holdNextPong> | undefined;
+      try {
+        await service.handleEcho(({ input }) => Result.ok(input));
+        await service.ready;
+        const connection = gate
+          .connections()
+          .find(
+            (c) =>
+              !c.closed &&
+              c.subs.some(
+                (s) =>
+                  s.subject === apis.runtime.API.actions["rpc:Echo"].subject,
+              ),
+          );
+        assert(connection);
+        hold = gate.holdNextPong(connection.id);
+        const stopped = service.stop();
+        await deadline(hold.held, 5_000);
+        // Finishing before the service's 25s shutdown limit proves intake
+        // released its generation without waiting for the missing PONG.
+        await deadline(Promise.all([stopped, exit]), 10_000);
+      } finally {
+        await hold?.release();
+        await service.stop();
+        await exit;
       }
     },
     { interruptibleNativeProxy: true },
