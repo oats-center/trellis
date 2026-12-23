@@ -1,3 +1,14 @@
+import { credsAuthenticator } from "@nats-io/nats-core";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { connect } from "@nats-io/transport-node";
+import {
+  apps,
+  participants,
+} from "../../integration/fixtures/runtime/packages/runtime-trellis/index.js";
+import {
+  execPostgresSql,
+  queryPostgresJson,
+} from "../packages/trellis-testkit/src/postgres.ts";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -146,3 +157,87 @@ test(
     });
   },
 );
+
+test("Events projection passes a superseded publisher without a historical cutoff", async () => {
+  await withTrellisRuntime(async (runtime) => {
+    await runtime.registerService({
+      name: "projector",
+      contract: participants.EventService.participant,
+    });
+    const reader = await connectAdmin(runtime, "projector-reader");
+    const old = await runtime.connectClient({
+      name: "old",
+      contract: apps.Alpha.request,
+    });
+    const current = await runtime.connectClient({
+      name: "current",
+      contract: apps.Alpha.request,
+    });
+    const broker = await connect({
+      servers: runtime.natsUrl,
+      authenticator: credsAuthenticator(
+        await runtime.natsCredentials("trellis"),
+      ),
+    });
+    try {
+      const manager = await jetstreamManager(broker);
+      const event = old.publishAlpha
+        .prepare({ site: "lag", value: "old" })
+        .orThrow();
+      const next = current.publishAlpha
+        .prepare({ site: "lag", value: "next" })
+        .orThrow();
+      // Hold the checkpoint while the real publication's session passes
+      // into the state left by disconnected-session cleanup.
+      const lock = await holdTableLock(
+        runtime.postgresUrl,
+        "trellis_events.projection_checkpoints",
+      );
+      try {
+        await old.publishPrepared(event).orThrow();
+        const source = await manager.streams.getMessage("trellis", {
+          last_by_subj: event.subject,
+        });
+        const digest = source?.header?.get("authorization-context");
+        assert(digest);
+        await execPostgresSql(
+          runtime.postgresUrl,
+          `
+          UPDATE trellis_platform.authorization_sessions
+             SET state = 'superseded', retired_at = extract(epoch FROM now())::bigint, revision = revision + 1
+           WHERE authorization_session_id = (SELECT authorization_session_id FROM trellis_platform.session_authorities WHERE context_digest = '${digest}')`,
+        );
+        await current.publishPrepared(next).orThrow();
+      } finally {
+        await lock.release();
+      }
+      await runtime.waitFor(
+        async () => {
+          const rows = await queryPostgresJson(
+            runtime.postgresUrl,
+            `
+          SELECT 1 FROM trellis_events.projection_checkpoints c
+          JOIN trellis_events.events e USING (tenant_id)
+          WHERE e.event_id = '${next.header.id}' AND c.events_stream_sequence >= e.stream_sequence`,
+          );
+          return rows.length > 0;
+        },
+        { timeoutMs: 20_000 },
+      );
+      for (const [eventId, status] of [
+        [event.header.id, "auth-unavailable"],
+        [next.header.id, "verified"],
+      ] as const) {
+        const detail = await reader.eventsInspect({ eventId }).orThrow();
+        assert.equal(detail.event.row.verificationStatus, status);
+      }
+    } finally {
+      await broker.close();
+      await Promise.all([
+        old.connection.close(),
+        current.connection.close(),
+        reader.connection.close(),
+      ]);
+    }
+  });
+});

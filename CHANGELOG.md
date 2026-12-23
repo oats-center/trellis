@@ -8,6 +8,11 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- TypeScript RPC providers unsubscribe when a retiring connection cannot finish draining or can no longer accept requests. A lost broker acknowledgement no longer holds shutdown open. [#305](https://github.com/oats-center/trellis/issues/305)
+- Events history advances past retired publishers whose authorization cutoff is missing. The Console records these events as `auth-unavailable` without attributing a publisher. Temporary verification failures retry with backoff and rate-limited warnings. [#306](https://github.com/oats-center/trellis/issues/306)
+
 ## [0.105.4] - 2026-12-19
 
 ### Changed

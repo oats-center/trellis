@@ -223,6 +223,11 @@ issue time fails step 5, because the broker records it after the cutoff.
 Renewal, reconnection and outbox backlogs never make a genuine event fail, and
 a publish never fails because the session renewed while it waited.
 
+The Events projector records `auth-unavailable` without publisher attribution
+when the issuer confirms a missing session or a retired session without a
+signed cutoff. The checkpoint advances after that row is stored. Temporary
+metadata failures leave the event pending for redelivery with bounded backoff.
+
 ## Authenticated verification material
 
 Catalog snapshots and provider certificates are signed and content-addressed.

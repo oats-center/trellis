@@ -245,6 +245,20 @@ async fn start_inner(
                     .historical_status(&transport, &event.authority_digest)
                     .await
                     .map_err(|error| EventVerificationFailure::Retryable(error.to_string()))?;
+                // This reply is signed for the publisher's exact session. A
+                // superseded session can lack a cutoff even before pruning.
+                // Never grant publisher identity without that evidence.
+                if matches!(
+                    status.result(),
+                    trellis_protocol::IssuerMetadataResult::Missing
+                ) || matches!(status.value(), Some(trellis_protocol::IssuerMetadataValue::Status(session))
+                        if session.state != trellis_protocol::AuthorizationSessionState::Active
+                            && session.revocation.is_none())
+                {
+                    return Err(EventVerificationFailure::Rejected(
+                        trellis_events_runtime::AUTH_UNAVAILABLE.into(),
+                    ));
+                }
                 let action = trellis_protocol::CatalogActionIdentity {
                     kind: ApiSurfaceKind::Event,
                     name: event.action.clone(),
