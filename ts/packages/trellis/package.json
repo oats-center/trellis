@@ -1,6 +1,6 @@
 {
   "name": "@oatscenter/trellis",
-  "version": "0.106.0",
+  "version": "0.106.1",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
@@ -21,10 +21,10 @@
     "build": "node scripts/build_npm.ts"
   },
   "dependencies": {
-    "@oatscenter/result": "0.106.0"
+    "@oatscenter/result": "0.106.1"
   },
   "peerDependencies": {
-    "@oatscenter/trellis-verifier": "0.106.0"
+    "@oatscenter/trellis-verifier": "0.106.1"
   },
   "peerDependenciesMeta": {
     "@oatscenter/trellis-verifier": {
