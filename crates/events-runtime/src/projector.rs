@@ -193,17 +193,17 @@ pub async fn start_events_projector(
                 let verifier = Arc::clone(&verifier);
                 async move { verify_message(store, message, verifier).await }
             }))
-            .buffered(PROJECTOR_CONCURRENCY);
+            .buffered(PROJECTOR_CONCURRENCY)
+            .filter_map(std::future::ready);
             let mut failure = None;
             let mut projected = false;
-            while let Some(result) = verified.next().await {
+            while let Some((message, result)) = verified.next().await {
                 match result {
-                    Ok(Some((message, event))) => {
+                    Ok(event) => {
                         projected = true;
                         persist_message(store.clone(), message, event).await;
                     }
-                    Ok(None) => {}
-                    Err((message, error)) => {
+                    Err(error) => {
                         let delay = verification_backoff
                             .next_delay()
                             .max(Duration::from_secs(5));
@@ -323,7 +323,7 @@ async fn verify_message(
     store: EventsStore,
     message: jetstream::Message,
     verifier: EventVerifier,
-) -> Result<Option<(jetstream::Message, ProjectedEvent)>, (jetstream::Message, String)> {
+) -> Option<(jetstream::Message, Result<ProjectedEvent, String>)> {
     let stream_sequence = match message.info() {
         Ok(info) => info.stream_sequence,
         Err(error) => {
@@ -331,7 +331,7 @@ async fn verify_message(
             let _ = message
                 .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
                 .await;
-            return Ok(None);
+            return None;
         }
     };
     if message.subject.as_str() == HEALTH_HEARTBEAT_SUBJECT {
@@ -346,7 +346,7 @@ async fn verify_message(
                     .await;
             }
         }
-        return Ok(None);
+        return None;
     }
     let already_projected = match store.contains_stream_sequence(stream_sequence).await {
         Ok(already_projected) => already_projected,
@@ -355,17 +355,15 @@ async fn verify_message(
             let _ = message
                 .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
                 .await;
-            return Ok(None);
+            return None;
         }
     };
     if already_projected {
         let _ = message.ack().await;
-        return Ok(None);
+        return None;
     }
-    match project_message_inner(&message, verifier).await {
-        Ok(event) => Ok(Some((message, event))),
-        Err(error) => Err((message, error)),
-    }
+    let result = project_message_inner(&message, verifier).await;
+    Some((message, result))
 }
 
 async fn persist_message(store: EventsStore, message: jetstream::Message, event: ProjectedEvent) {

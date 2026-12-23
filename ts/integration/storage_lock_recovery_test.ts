@@ -230,6 +230,10 @@ test("Events projection passes a superseded publisher without a historical cutof
       ] as const) {
         const detail = await reader.eventsInspect({ eventId }).orThrow();
         assert.equal(detail.event.row.verificationStatus, status);
+        assert.equal(
+          Boolean(detail.event.row.publisherKind),
+          status === "verified",
+        );
       }
     } finally {
       await broker.close();

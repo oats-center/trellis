@@ -248,13 +248,17 @@ async fn start_inner(
                 // This reply is signed for the publisher's exact session. A
                 // superseded session can lack a cutoff even before pruning.
                 // Never grant publisher identity without that evidence.
-                if matches!(
-                    status.result(),
-                    trellis_protocol::IssuerMetadataResult::Missing
-                ) || matches!(status.value(), Some(trellis_protocol::IssuerMetadataValue::Status(session))
-                        if session.state != trellis_protocol::AuthorizationSessionState::Active
-                            && session.revocation.is_none())
-                {
+                use trellis_protocol::{
+                    AuthorizationSessionState, IssuerMetadataResult, IssuerMetadataValue,
+                };
+                let missing_cutoff = match status.value() {
+                    Some(IssuerMetadataValue::Status(session)) => {
+                        session.state != AuthorizationSessionState::Active
+                            && session.revocation.is_none()
+                    }
+                    _ => matches!(status.result(), IssuerMetadataResult::Missing),
+                };
+                if missing_cutoff {
                     return Err(EventVerificationFailure::Rejected(
                         trellis_events_runtime::AUTH_UNAVAILABLE.into(),
                     ));
