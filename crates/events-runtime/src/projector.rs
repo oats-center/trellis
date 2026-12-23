@@ -13,6 +13,9 @@ use crate::storage::{now_timestamp_string, EventsStore, EventsStoreError, Projec
 
 pub(crate) type EventMessageStream = trellis_rs::service::EventsMessageStream;
 
+/// The issuer confirmed that historical authorization evidence is gone.
+pub const AUTH_UNAVAILABLE: &str = "auth-unavailable";
+
 const EVENT_STREAM: &str = "trellis";
 const EVENT_SUBJECT_WILDCARD: &str = "events.v1.>";
 /// Older installations retained signed heartbeat copies in the application
@@ -140,6 +143,8 @@ pub async fn start_events_projector(
         // A database another process holds locked, or a passing I/O error,
         // fails a store step; the step is tried again after a growing wait.
         let mut backoff = trellis_runtime_support::Backoff::default();
+        let mut verification_backoff = trellis_runtime_support::Backoff::default();
+        let mut verification_log = trellis_runtime_support::LogLimit::default();
         loop {
             let mut batch = Vec::new();
             let mut messages = consumer
@@ -213,10 +218,38 @@ pub async fn start_events_projector(
                 let verifier = Arc::clone(&verifier);
                 async move { verify_message(store, message, verifier).await }
             }))
-            .buffered(PROJECTOR_CONCURRENCY);
-            while let Some(result) = verified.next().await {
-                if let Some((message, event)) = result? {
-                    persist_message(store.clone(), message, event).await;
+            .buffered(PROJECTOR_CONCURRENCY)
+            .filter_map(std::future::ready);
+            let mut failure = None;
+            let mut projected = false;
+            while let Some((message, result)) = verified.next().await {
+                match result {
+                    Ok(event) => {
+                        projected = true;
+                        persist_message(store.clone(), message, event).await;
+                    }
+                    Err(error) => {
+                        let delay = verification_backoff
+                            .next_delay()
+                            .max(Duration::from_secs(5));
+                        let _ = message.ack_with(AckKind::Nak(Some(delay))).await;
+                        failure.get_or_insert_with(|| (message.subject.clone(), error));
+                    }
+                }
+            }
+            // A delayed NAK only slows one sequence. During an Auth outage
+            // thousands of other deliveries can be immediately available.
+            if let Some((subject, error)) = failure {
+                let delay = verification_backoff.failed();
+                if let Some(suppressed) = verification_log.admit() {
+                    tracing::warn!(%error, %subject, suppressed, retry_in_ms = delay.as_millis(),
+                        "retrying temporarily unverifiable Events batch");
+                }
+                tokio::time::sleep(delay).await;
+            } else if projected {
+                verification_backoff.succeeded();
+                if verification_log.recovered() {
+                    tracing::info!("Events verification recovered");
                 }
             }
             match reconcile_unprojected(&runtime, &store).await {
@@ -315,7 +348,7 @@ async fn verify_message(
     store: EventsStore,
     message: jetstream::Message,
     verifier: EventVerifier,
-) -> Result<Option<(jetstream::Message, ProjectedEvent)>, ServerError> {
+) -> Option<(jetstream::Message, Result<ProjectedEvent, String>)> {
     let stream_sequence = match message.info() {
         Ok(info) => info.stream_sequence,
         Err(error) => {
@@ -323,7 +356,7 @@ async fn verify_message(
             let _ = message
                 .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
                 .await;
-            return Ok(None);
+            return None;
         }
     };
     if message.subject.as_str() == HEALTH_HEARTBEAT_SUBJECT {
@@ -338,7 +371,7 @@ async fn verify_message(
                     .await;
             }
         }
-        return Ok(None);
+        return None;
     }
     let already_projected = match store.contains_stream_sequence(stream_sequence).await {
         Ok(already_projected) => already_projected,
@@ -347,23 +380,15 @@ async fn verify_message(
             let _ = message
                 .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
                 .await;
-            return Ok(None);
+            return None;
         }
     };
     if already_projected {
         let _ = message.ack().await;
-        return Ok(None);
+        return None;
     }
-    match project_message_inner(&message, verifier).await {
-        Ok(event) => Ok(Some((message, event))),
-        Err(error) => {
-            tracing::warn!(%error, subject = %message.subject, "retrying temporarily unverifiable Events message");
-            let _ = message
-                .ack_with(AckKind::Nak(Some(Duration::from_secs(5))))
-                .await;
-            Ok(None)
-        }
-    }
+    let result = project_message_inner(&message, verifier).await;
+    Some((message, result))
 }
 
 async fn persist_message(store: EventsStore, message: jetstream::Message, event: ProjectedEvent) {
@@ -602,6 +627,9 @@ pub(crate) fn headers_json(headers: Option<&async_nats::HeaderMap>) -> Value {
 }
 
 fn classify_rejection(error: &str) -> &'static str {
+    if error == AUTH_UNAVAILABLE {
+        return AUTH_UNAVAILABLE;
+    }
     let error = error.to_ascii_lowercase();
     if error.contains("subject") || error.contains("permission") || error.contains("granted") {
         "subject-denied"

@@ -26,7 +26,7 @@ pub use management::{
 };
 pub use projector::{
     projector_consumer_name, start_events_projector, EventAuthorizationInput, EventVerifier,
-    EventsProjectorHandle, EventsRuntime, VerifiedEventPublisher,
+    EventsProjectorHandle, EventsRuntime, VerifiedEventPublisher, AUTH_UNAVAILABLE,
 };
 pub use query::{EventsQuery, EventsQueryError};
 pub use retention::{apply_retention, RetentionPass};

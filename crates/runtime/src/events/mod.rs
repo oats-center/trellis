@@ -178,6 +178,21 @@ pub(crate) async fn verify_event(
         .historical_status(&transport, &event.authority_digest)
         .await
         .map_err(|error| EventVerificationFailure::Retryable(error.to_string()))?;
+    // This reply is signed for the publisher's exact session. A
+    // superseded session can lack a cutoff even before pruning.
+    // Never grant publisher identity without that evidence.
+    use trellis_protocol::{AuthorizationSessionState, IssuerMetadataResult, IssuerMetadataValue};
+    let missing_cutoff = match status.value() {
+        Some(IssuerMetadataValue::Status(session)) => {
+            session.state != AuthorizationSessionState::Active && session.revocation.is_none()
+        }
+        _ => matches!(status.result(), IssuerMetadataResult::Missing),
+    };
+    if missing_cutoff {
+        return Err(EventVerificationFailure::Rejected(
+            trellis_events_runtime::AUTH_UNAVAILABLE.into(),
+        ));
+    }
     let action = trellis_protocol::CatalogActionIdentity {
         kind: ApiSurfaceKind::Event,
         name: event.action.clone(),
