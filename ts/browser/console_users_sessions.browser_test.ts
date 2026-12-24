@@ -487,6 +487,10 @@ test("an expired role shows when it ended, and Renew gives its access back", asy
         .waitFor({ timeout: 30_000 });
       assert.equal(await row.getByText(/· (ended|until)\s/).count(), 0);
       assert.equal(await holds(), true);
+      // Removal must use the renewed assignment's revision, not its initial one.
+      page.once("dialog", (dialog) => void dialog.accept());
+      await row.getByRole("button", { name: "Remove", exact: true }).click();
+      await runtime.waitFor(async () => ((await holds()) ? undefined : true));
     } finally {
       await context.close();
     }
@@ -579,6 +583,21 @@ test("a role batch that partly fails finishes after Refresh without regranting",
           : undefined,
       );
       assert.equal(await notice.count(), 0);
+      // Remove just the direct grant made here, keeping the other admin's grant.
+      const monitor = main.getByRole("listitem").filter({
+        hasText: "Monitor health",
+      });
+      page.once("dialog", (dialog) => void dialog.accept());
+      await monitor
+        .getByRole("button", { name: "Remove", exact: true })
+        .click();
+      assert.deepEqual(
+        await runtime.waitFor(async () => {
+          const ids = await granted();
+          return ids.length === 1 ? ids : undefined;
+        }),
+        ["trellis.jobs.v1:operator"],
+      );
     } finally {
       await context.close();
     }
