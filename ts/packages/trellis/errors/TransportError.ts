@@ -13,6 +13,26 @@ export const TransportErrorDataSchema = Type.Object({
 
 export type TransportErrorData = Static<typeof TransportErrorDataSchema>;
 
+/** A service may itself have been a client. Report its deadline from the caller's perspective. */
+export function remoteTransportTimeout(data: {
+  type: string;
+  context?: Record<string, unknown>;
+}) {
+  if (
+    data.type !== "TransportError" ||
+    !("code" in data) ||
+    (data.code !== "trellis.request.timeout" &&
+      data.code !== "trellis.transport.timeout")
+  ) {
+    return undefined;
+  }
+  return {
+    message: "The service reported a timeout while handling the request.",
+    hint: "Check the outcome before retrying. The request may still complete.",
+    context: { ...data.context, timeoutSource: "server" },
+  };
+}
+
 /**
  * Error for Trellis runtime transport failures.
  */

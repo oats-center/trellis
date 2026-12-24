@@ -29,7 +29,7 @@ import type {
 import { StoreError } from "./StoreError.ts";
 import type { StoreErrorData } from "./StoreError.ts";
 import { StoreErrorDataSchema } from "./StoreError.ts";
-import { TransportError } from "./TransportError.ts";
+import { remoteTransportTimeout, TransportError } from "./TransportError.ts";
 import type { TransportErrorData } from "./TransportError.ts";
 import { TransportErrorDataSchema } from "./TransportError.ts";
 import { TransferError } from "./TransferError.ts";
@@ -185,6 +185,7 @@ export const BUILTIN_RPC_ERRORS = {
         id: data.id,
         context: data.context,
         traceId: data.traceId,
+        ...remoteTransportTimeout(data),
       });
     },
   },

@@ -11,6 +11,7 @@ and this project adheres to
 ### Fixed
 
 - Events history catches up after a storage stall without exhausting the metadata reads shared with live traffic. [#307](https://github.com/oats-center/trellis/issues/307)
+- TypeScript callers can distinguish a local deadline (`timeoutSource: "client"`) from a transport timeout returned by a service (`timeoutSource: "server"`) through `error.getContext()`.
 
 ## [0.106.1] - 2026-12-23
 

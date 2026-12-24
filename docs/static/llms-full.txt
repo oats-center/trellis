@@ -2480,10 +2480,15 @@ application's control flow. Native cursor-paginated RPCs add lazy `.pages()` and
 
 App and device requests default to 30 seconds. Set `timeout` in milliseconds
 on the connection or override it for one RPC with `RequestOpts.timeout`.
-A local deadline returns `trellis.request.timeout`. Check
-`error.getContext().timeoutSource === "client"` and `timeoutPhase`
-(`authority`, `transport`, `signing`, or `reply`). A reply timeout leaves
-the outcome uncertain. Check the operation's state before retrying.
+For Trellis transport timeouts, check `error.getContext().timeoutSource`.
+`"client"` means this caller's own deadline expired. For a local
+`trellis.request.timeout`, `timeoutPhase` identifies the wait
+(`authority`, `transport`, `signing`, or `reply`). `"server"` means the
+service returned a `trellis.request.timeout` or `trellis.transport.timeout`,
+possibly from a downstream call. This applies to both declared
+`TransportError` and wrapped `RemoteError`. An absent source is inconclusive.
+A reply timeout leaves the outcome uncertain. Check the operation's state
+before retrying.
 `RequestOpts.signal` cancels the wait with `trellis.request.cancelled`,
 including after publication. Neither timeout nor cancellation undoes accepted work.
 `TransportError` code `trellis.request.unavailable` with `noResponders: true`

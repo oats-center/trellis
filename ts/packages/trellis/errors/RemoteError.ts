@@ -13,7 +13,10 @@ import type {
   OperationNotFoundErrorData,
 } from "./OperationLifecycleError.ts";
 import type { StoreErrorData } from "./StoreError.ts";
-import type { TransportErrorData } from "./TransportError.ts";
+import {
+  remoteTransportTimeout,
+  type TransportErrorData,
+} from "./TransportError.ts";
 import type { TransferErrorData } from "./TransferError.ts";
 import { TrellisError } from "./TrellisError.ts";
 import { ValidationError } from "./ValidationError.ts";
@@ -70,8 +73,16 @@ export class RemoteError extends TrellisError<RemoteErrorData> {
     },
   ) {
     const { error, ...baseOptions } = options;
-    super(`Remote error: ${error.message}`, baseOptions);
-    this.remoteError = error;
+    const timeout = remoteTransportTimeout(error);
+    const reported = timeout ? { ...error, ...timeout } : error;
+    if (timeout) {
+      baseOptions.context = {
+        ...baseOptions.context,
+        timeoutSource: timeout.context.timeoutSource,
+      };
+    }
+    super(`Remote error: ${reported.message}`, baseOptions);
+    this.remoteError = reported;
   }
 
   /**

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { type BaseError } from "@oatscenter/result";
-import { Result, TransportError } from "@oatscenter/trellis";
+import { RemoteError, Result, TransportError } from "@oatscenter/trellis";
 import { TrellisService } from "@oatscenter/trellis/service";
 import {
   apis,
@@ -67,6 +67,16 @@ test("a request whose deadline passes before it is sent is never sent", async ()
         };
         const received: string[] = [];
         await service.handleEcho(async ({ input }) => {
+          if (input.value === "downstream") {
+            // Lose only the provider's outgoing request. The original caller
+            // receives a real signed error while its own deadline is still open.
+            const dropped = gate.dropNextRequest(ECHO);
+            const call = service.echo({ value: "inner" }, { timeout: 500 });
+            assert.equal(await Promise.race([dropped, call]), ECHO);
+            const result = await call;
+            assertTimedOut(result);
+            return result;
+          }
           received.push(input.value);
           return Result.ok(input);
         });
@@ -122,6 +132,17 @@ test("a request whose deadline passes before it is sent is never sent", async ()
         } finally {
           await withheld.release();
         }
+
+        const remote = await client.echo({ value: "downstream" });
+        assert(remote.isErr());
+        assert(remote.error instanceof RemoteError, String(remote.error));
+        assert.equal(remote.error.getContext().timeoutSource, "server");
+        const reported = remote.error.remoteError;
+        assert("code" in reported);
+        assert.equal(reported.code, "trellis.request.timeout");
+        assert.equal(reported.context?.timeoutSource, "server");
+        assert.equal(reported.context?.timeoutPhase, "reply");
+        assert.equal(reported.context?.timeoutMs, 500);
       } finally {
         await client.connection.close();
         await stopService?.();

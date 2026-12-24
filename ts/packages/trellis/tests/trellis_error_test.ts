@@ -105,6 +105,32 @@ test("Verify errors serialize and validate", async (t) => {
     assert.deepEqual(reconstructed.toSerializable().traceId, "trace-123");
   });
 
+  await t.test(
+    "a declared transport timeout is attributed to the server after decoding",
+    () => {
+      const downstream = new TransportError({
+        code: "trellis.transport.timeout",
+        message: "The client timed out waiting for verified issuer metadata.",
+        hint: "Check your connection.",
+        context: { timeoutSource: "client", timeoutPhase: "issuer_metadata" },
+        traceId: "trace-issuer",
+      });
+      const descriptor = getBuiltinRpcError("TransportError");
+      assert(descriptor);
+      const decoded = descriptor.fromSerializable(
+        RemoteError.parseJSON(downstream.toJSON()).orThrow(),
+      );
+      assert(decoded instanceof TransportError);
+      assert.equal(decoded.getContext().timeoutSource, "server");
+      assert.equal(decoded.getContext().timeoutPhase, "issuer_metadata");
+      assert.equal(decoded.id, downstream.id);
+      assert.equal(
+        decoded.toSerializable().traceId,
+        downstream.toSerializable().traceId,
+      );
+    },
+  );
+
   await t.test("OperationNotFoundError", () => {
     const error = new OperationNotFoundError({ operationId: "op-missing" });
     const result = RemoteError.parseJSON(error.toJSON());
