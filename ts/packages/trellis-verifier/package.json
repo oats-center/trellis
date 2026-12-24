@@ -1,6 +1,6 @@
 {
   "name": "@oatscenter/trellis-verifier",
-  "version": "0.106.1",
+  "version": "0.106.2",
   "description": "Optional Node-API signature verification and Live DATA signing for the Trellis SDK.",
   "type": "module",
   "license": "Apache-2.0",
