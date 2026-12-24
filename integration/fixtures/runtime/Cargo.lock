@@ -24,7 +24,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -2730,7 +2729,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -3071,7 +3070,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-builtin-contracts"
-version = "0.105.5"
+version = "0.105.6"
 dependencies = [
  "miette",
  "trellis-idl",
@@ -3079,7 +3078,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-codegen-rust"
-version = "0.105.5"
+version = "0.105.6"
 dependencies = [
  "prettyplease",
  "semver",
@@ -3094,7 +3093,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-idl"
-version = "0.105.5"
+version = "0.105.6"
 dependencies = [
  "base64 0.23.1",
  "jsonschema",
@@ -3140,7 +3139,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-rs"
-version = "0.105.5"
+version = "0.105.6"
 dependencies = [
  "async-nats",
  "base64 0.23.1",
@@ -3200,7 +3199,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-runtime-apis"
-version = "0.105.5"
+version = "0.105.6"
 dependencies = [
  "futures-util",
  "serde",
@@ -3212,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "trellis-runtime-support"
-version = "0.105.5"
+version = "0.105.6"
 dependencies = [
  "jiff",
  "tokio",

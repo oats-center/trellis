@@ -1,6 +1,6 @@
 [package]
 name = "trellis-test-fixture"
-version = "0.105.5"
+version = "0.105.6"
 
 [sources]
 echo = "contract.trellis"
