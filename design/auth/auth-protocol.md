@@ -301,6 +301,9 @@ The Events projector records `auth-unavailable` without publisher attribution
 when the issuer confirms a missing session or a retired session without a
 signed cutoff. The checkpoint advances after that row is stored. Temporary
 metadata failures leave the event pending for redelivery with bounded backoff.
+During catch-up the projector limits concurrent verifications to leave room
+for live requests in the shared metadata reader. Each retained event still
+gets a fresh signed status check.
 
 ## Authenticated verification material
 

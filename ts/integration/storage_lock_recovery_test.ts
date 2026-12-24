@@ -107,7 +107,7 @@ test(
   },
 );
 
-test("Events projection passes a superseded publisher without a historical cutoff", async () => {
+test("Events projection drains a backlog without redelivery when a retired publisher lacks a cutoff", async () => {
   await withTrellisRuntime(async (runtime) => {
     await runtime.registerService({
       name: "projector",
@@ -130,9 +130,13 @@ test("Events projection passes a superseded publisher without a historical cutof
     });
     try {
       const manager = await jetstreamManager(broker);
-      const event = old.publishAlpha
-        .prepare({ site: "lag", value: "old" })
-        .orThrow();
+      const projector = (await manager.consumers.list("trellis").next()).find(
+        (consumer) => consumer.name.startsWith("events-projector-"),
+      );
+      assert(projector);
+      const backlog = Array.from({ length: 240 }, (_, i) =>
+        old.publishAlpha.prepare({ site: "lag", value: String(i) }).orThrow(),
+      );
       const next = current.publishAlpha
         .prepare({ site: "lag", value: "next" })
         .orThrow();
@@ -143,9 +147,16 @@ test("Events projection passes a superseded publisher without a historical cutof
         "trellis_events.projection_checkpoints",
       );
       try {
-        await old.publishPrepared(event).orThrow();
+        // Accumulate several pulls behind the same stalled checkpoint.
+        for (let i = 0; i < backlog.length; i += 12) {
+          await Promise.all(
+            backlog
+              .slice(i, i + 12)
+              .map((event) => old.publishPrepared(event).orThrow()),
+          );
+        }
         const source = await manager.streams.getMessage("trellis", {
-          last_by_subj: event.subject,
+          last_by_subj: next.subject,
         });
         const digest = source?.header?.get("authorization-context");
         assert(digest);
@@ -173,8 +184,27 @@ test("Events projection passes a superseded publisher without a historical cutof
         },
         { timeoutMs: 20_000 },
       );
+      const stored = await queryPostgresJson<{ event_id: string }>(
+        runtime.postgresUrl,
+        `SELECT event_id FROM trellis_events.events
+          WHERE verification_status = 'auth-unavailable'`,
+      );
+      assert.deepEqual(
+        stored.map((row) => row.event_id).sort(),
+        backlog.map((event) => event.header.id).sort(),
+      );
+      // On this fresh stream every redelivery consumes an extra consumer
+      // sequence without advancing the stream's sequence.
+      const { delivered } = await manager.consumers.info(
+        "trellis",
+        projector.name,
+      );
+      assert.equal(
+        delivered.consumer_seq - projector.delivered.consumer_seq,
+        delivered.stream_seq - projector.delivered.stream_seq,
+      );
       for (const [eventId, status] of [
-        [event.header.id, "auth-unavailable"],
+        [backlog[0].header.id, "auth-unavailable"],
         [next.header.id, "verified"],
       ] as const) {
         const detail = await reader.eventsInspect({ eventId }).orThrow();

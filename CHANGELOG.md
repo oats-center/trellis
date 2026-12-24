@@ -8,6 +8,10 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Events history catches up after a storage stall without exhausting the metadata reads shared with live traffic. [#307](https://github.com/oats-center/trellis/issues/307)
+
 ## [0.106.1] - 2026-12-23
 
 ### Changed
