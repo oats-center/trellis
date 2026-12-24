@@ -23,7 +23,9 @@ const EVENT_SUBJECT_WILDCARD: &str = "events.v1.>";
 pub(crate) const HEALTH_HEARTBEAT_SUBJECT: &str =
     trellis_runtime_apis::apis::trellis_health_v1::events::Heartbeat::SUBJECT;
 const PROJECTOR_BATCH_SIZE: usize = 100;
-const PROJECTOR_CONCURRENCY: usize = 32;
+// Each verification can need a fresh issuer read. The owner rejects excess
+// reads instead of queuing them, so leave half its 16 slots for live traffic.
+const PROJECTOR_CONCURRENCY: usize = 8;
 const EVENT_ID_HEADER: &str = "Nats-Msg-Id";
 const EVENT_TIME_HEADER: &str = "Trellis-Event-Time";
 pub(crate) const CONSUMER_METADATA_MANAGED_BY: &str = "trellis.managed_by";
